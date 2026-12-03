@@ -16,7 +16,8 @@ origin="$(git remote get-url origin 2>/dev/null)" || { printf 'no origin remote\
 slug="$(sed -E 's#^[a-z+]+://##; s#^[^@/]+@##; s#:([^0-9/][^/]*/)#/\1#; s#\.git/?$##' <<<"$origin" | cut -d/ -f2-3)"
 [[ "$slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { printf 'cannot read owner/repo from origin %s\n' "$origin" >&2; exit 1; }
 
-milestones="$(gh api "repos/$slug/milestones?state=all&per_page=100")"
+# 마일스톤이 100개를 넘으면 최근 것이 뒤 페이지에 있다 — 모든 페이지를 읽어 한 배열로 합친다.
+milestones="$(gh api --paginate "repos/$slug/milestones?state=all&per_page=100" | jq -s 'add // []')"
 current="$(jq -r --arg t "v$version" '[.[]? | select(.title == $t and .state == "open") | .number][0] // ""' <<<"$milestones")"
 if [[ -n "$current" ]]; then
   gh api -X PATCH "repos/$slug/milestones/$current" -f state=closed --silent
