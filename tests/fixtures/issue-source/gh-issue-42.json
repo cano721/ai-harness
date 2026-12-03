@@ -1,0 +1,19 @@
+{
+  "number": 42,
+  "url": "https://github.com/acme/svc/issues/42",
+  "title": "Login fails",
+  "body": "재현 절차\n\n## 수용 기준\n\n- [ ] 로그인 성공 시 홈으로 이동\n- [x] 실패 시 오류 표시\n\n## 참고\n\n- 기준 아님\n",
+  "labels": [
+    {
+      "name": "bug"
+    },
+    {
+      "name": "harness:queued"
+    }
+  ],
+  "author": {
+    "login": "alice"
+  },
+  "state": "OPEN",
+  "createdAt": "2026-11-02T10:00:00Z"
+}

@@ -95,6 +95,34 @@ HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안�
 HM_IMPACT_HINT_DAYS=30
 ```
 
+<a id="issue-source"></a>
+
+## 이슈 소스 (`scripts/issue-source.sh`)
+
+이슈 기반 실행이 GitHub·Jira·사용자 명령(command) 이슈를 같은 형식으로 읽고 상태를 표시할 때 쓰는 설정입니다. 아래 순서로 처음 찾은 것 하나를 씁니다(autofix monitor 설정과 같은 우선순위).
+
+1. 개인 로컬 파일 `~/.ai-harness/issues/<project_id>.json` — 저장소에 커밋하지 않습니다. 파일이 있는데 JSON 객체가 아니거나 `source`가 없으면 다음 단계로 넘어가지 않고 실패합니다(exit 4).
+2. 기준 브랜치 `.ai-harness/harness.json`의 `issue_source`.
+3. 둘 다 없으면 `origin`이 GitHub(`github.com` 또는 `GH_HOST`)일 때 그 저장소를 GitHub 소스로 씁니다. 아니면 설정 없음(exit 5)입니다.
+
+Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`ABC-123`)만으로는 Jira를 부르지 않습니다. `project_id`는 manifest의 `project_id`, 없으면 저장소 이름입니다.
+
+```json
+{"source": "github", "repo": "acme/svc", "labels": ["auto"], "authors": ["alice"], "state_label_prefix": "harness:"}
+{"source": "jira", "base_url": "https://acme.atlassian.net", "jql": "project = ABC AND labels = auto", "acceptance_field": "customfield_10100"}
+{"source": "command", "command": "scripts/tracker.sh", "hosts": ["tracker.example.com"]}
+```
+
+| 출처 | 키 |
+|---|---|
+| github | `repo`(생략하면 origin), `labels`·`authors`(후보를 거르는 허용 라벨·작성자, 비우면 거르지 않음), `state_label_prefix`(기본 `harness:`) |
+| jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택), `state_label_prefix`(기본 `harness-`) |
+| command | `command`(저장소 루트 기준 상대 경로. `/`로 시작하거나 `..`가 들면 거부), `hosts`(이 호스트의 이슈 URL을 command로 보냄) |
+
+- **상태(`set_state`)** 는 `queued`·`working`·`pr-open`·`done`·`needs-info`·`needs-decision`·`needs-review`·`failed` 8개입니다. 그 밖의 값은 exit 2입니다. 상태 라벨은 `<접두어><상태>`(GitHub `harness:working`, Jira `harness-working`) 하나만 남기고 같은 접두어의 다른 상태 라벨은 뗍니다. Jira `working`은 statusCategory가 진행 중(indeterminate)인 전환도 함께 합니다. `done`은 라벨만 붙이고 이슈를 닫지 않습니다. 이미 완료된 이슈(GitHub 닫힘, Jira 완료 category)는 바꾸지 않습니다. GitHub는 붙일 상태 라벨이 저장소에 없으면 붙이기 전에 그 라벨을 만듭니다(`gh label create`, 라벨을 만들 권한이 필요). 이미 있는 라벨의 색·설명은 바꾸지 않습니다. Jira 라벨은 붙일 때 생기므로 따로 만들지 않습니다.
+- **Jira 자격증명**은 설정 파일에 두지 않습니다. `JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`을 프로세스 환경 → `~/.claude/settings.json`의 `env` → `~/.ai-harness/secrets.env`(`/setup`이 쓰는 파일) 순으로 찾습니다. GitHub는 `gh` 로그인을 씁니다.
+- **command 계약**: `<command> <동작> <인자...>`를 저장소 루트에서 실행합니다. `fetch <id>`는 이슈 객체, `candidates --since <ISO>`·`comments <id> [--since <ISO>]`는 배열을 JSON으로 냅니다. 빠진 키는 빈 값으로 채웁니다. `set_state`·`comment`·`link_pr`은 종료 코드를 그대로 돌려줍니다. command 설정이면 URL이 아닌 ref는 모두 command로 갑니다.
+
 저장 위치를 바꾸려면 셸 프로파일에 설정합니다.
 
 ```bash
