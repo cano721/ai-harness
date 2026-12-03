@@ -27,6 +27,18 @@ git clone -q "$SYNC_ORIGIN" "$TEST_TMP/sync-repo-clone" 2>/dev/null
 git -C "$TEST_TMP/sync-repo-clone" checkout -q develop
 jq -cn --arg a "$TEST_TMP/sync-repo-clone" '{kind:"session",cwd:$a}' >>"$SYNC_DATA/events/sync.jsonl"
 assert_eq "1" "$(sync_cmd outdated | jq -s 'map(select(.project=="sync-svc")) | length')" "separate clones of one project yield one row"
+# 접을 때는 PR을 열 수 있는 원격(GitHub·Bitbucket URL)을 가진 clone을 고른다 — 로컬 경로를 origin으로 둔
+# 임시 사본이 정렬상 앞서도 그 사본으로 sync하면 open-pr.sh --check가 실패해 매번 left_for_user로 끝난다.
+git clone -q "$SYNC_ORIGIN" "$TEST_TMP/sync-pick-a-local" 2>/dev/null
+git clone -q "$SYNC_ORIGIN" "$TEST_TMP/sync-pick-z-hosted" 2>/dev/null
+git -C "$TEST_TMP/sync-pick-z-hosted" remote set-url origin "https://github.com/example/sync-svc.git"
+SYNC_PICK_HOSTED="$(cd "$TEST_TMP/sync-pick-z-hosted" && pwd -P)"
+assert_eq "$SYNC_PICK_HOSTED" "$(sync_cmd outdated --root "$TEST_TMP/sync-pick-a-local" --root "$TEST_TMP/sync-pick-z-hosted" | jq -r '.repo')" \
+  "outdated prefers the clone whose origin can open a PR"
+assert_eq "$SYNC_PICK_HOSTED" "$(sync_cmd repos --root "$TEST_TMP/sync-pick-a-local" --root "$TEST_TMP/sync-pick-z-hosted" | jq -r '.repo')" \
+  "repos prefers the clone whose origin can open a PR"
+assert_eq "$(cd "$TEST_TMP/sync-pick-a-local" && pwd -P)" "$(sync_cmd outdated --root "$TEST_TMP/sync-pick-a-local" | jq -r '.repo')" \
+  "a clone with only a local origin is still found when it is the only one"
 
 # 알림: 저장소·플러그인 버전 조합당 한 번. 자동 sync가 꺼져 있으면 수동 명령과 켜는 법을 안내한다.
 sync_notify() { printf '{"cwd":"%s"}' "$1" | sync_cmd notify; }
