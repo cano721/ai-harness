@@ -51,7 +51,7 @@ run_stale_guard() { # command [cwd] → 출력(차단이면 JSON)
 assert_eq "3" "$(jq -r '.hooks[0].timeout' <<<"$STALE_HOOK")" "stale reset guard stays inside a short budget"
 assert_contains "$STALE_CMD" "$LITERAL_PLUGIN_ROOT" "stale reset guard runs from the quoted plugin root"
 assert_contains "$STALE_CMD" "scripts/stale-reset-guard.sh" "Bash PreToolUse hook runs the stale reset guard"
-assert_eq "5" "$(jq '.hooks.PreToolUse | length' "$ROOT/hooks/hooks.json")" "PreToolUse has five hooks with the stale reset guard"
+assert_eq "6" "$(jq '.hooks.PreToolUse | length' "$ROOT/hooks/hooks.json")" "PreToolUse has six hooks with the stale reset and PR delivery guards"
 pass "stale reset guard is registered as a plugin PreToolUse(Bash) hook"
 
 # H1: #594처럼 HEAD의 조상이 아닌 origin/develop 위로 soft reset하면 막고 rebase를 안내한다.

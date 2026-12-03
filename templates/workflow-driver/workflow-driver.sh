@@ -29,7 +29,9 @@
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
 #   - git: harness.json의 git_policy가 pr-only·direct면 쓰기 노드 뒤 로컬 체크포인트 커밋을 남기고, publish 노드가
-#     커밋·일반 push·PR을 맡는다. 그 밖의 값이면 커밋하지 않는다. review는 publish 노드가 없어 수리를 커밋하지 않고 남긴다.
+#     커밋·일반 push·PR을 맡는다. 그 밖의 값이면 커밋하지 않는다. review는 체크포인트 커밋 없이 수리를 작업 트리에 남긴다.
+#     단, 개인 단계가 merge·deploy이고 검토 대상이 이 저장소에 체크아웃한 작업 브랜치(base 아님·요청에 PR URL 없음·scope target local)면
+#     검토 통과 뒤 publish가 검토한 트리 그대로 커밋·push·PR하고 feature와 같은 remote_ci → merge → post_merge_verify를 거친다(#701).
 #     publish 밖에서 이 스크립트가 아닌 누군가 HEAD를 움직이면 멈춘다.
 #   - 원격 CI: push했으면 remote_ci 노드가 그 커밋의 원격 CI가 끝날 때까지 본다. 실패는 repair로 돌아가 다시 push하고,
 #     볼 수단이 없으면 done이 아니라 사람에게 미확인으로 넘긴다. 로컬에서 같은 명령이 통과해도 원격 CI를 대신하지 못한다.
@@ -38,7 +40,7 @@
 #   - 병합: 개인 자동화 단계가 merge·deploy면 원격 CI 뒤 merge 노드에서 이 스크립트가 PR 호스트(gh·Bitbucket API)에서 직접 읽은 상태로
 #     저장소 호스트 규칙(브랜치 보호의 필수 승인·필수 체크)과 충돌 없음·draft 아님·변경 요청 없음을 판정하고, 모두 맞을 때만 head를 고정해 병합한다.
 #     조건이 아직 안 맞으면 exit 30으로 멈추고 resume이 다시 본다. 무인 실행(HM_INTERNAL_SESSION=1)은 병합하지 않는다.
-#     막힘이 기준 브랜치 충돌뿐이고 그래프에 sync_base가 있으면(feature·bug-fix) sync_base가 최신 origin/<base>를 일반 merge로 들이고
+#     막힘이 기준 브랜치 충돌뿐이고 그래프에 sync_base가 있으면(feature·bug-fix·review 전달) sync_base가 최신 origin/<base>를 일반 merge로 들이고
 #     (충돌은 에이전트 세션이 풀고 커밋·push는 이 스크립트가), 런의 검사를 다시 통과해야 일반 push한 뒤 remote_ci → merge를 다시 거친다.
 #     remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
@@ -1161,7 +1163,8 @@ print_brief() {
     (if (.needs_human // [] | length) > 0 then "\n== 사람이 정할 점 ==\n" + (.needs_human | map("- " + .) | join("\n")) else empty end))' "$STATE"
   if [[ "${1:-}" == auto ]]; then
     if [[ "$WORKFLOW" == review ]]; then
-      printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\n수리 범위는 %s에 남는다. 수리는 커밋하지 않고 작업 트리에 남긴다.\n' "$RUN/brief.md"
+      printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\n수리 범위는 %s에 남는다. %s\n' "$RUN/brief.md" \
+        "$(state 'if .review_delivery.eligible then "수리는 재검토를 거쳐 publish가 검토한 트리 그대로 커밋·push한다(개인 단계 " + .review_delivery.level + ")." else "수리는 커밋하지 않고 작업 트리에 남긴다." end')"
     # direct는 PR 없이 push까지 가므로 "병합 전에 뒤집는다"가 성립하지 않는다.
     elif [[ "$(jq -r '.git_policy // ""' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)" == direct ]]; then
       printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\nBrief와 결정 사항은 %s와 마지막 커밋 메시지에 남는다. git_policy direct라 PR 없이 push되므로, 결정을 뒤집으려면 이후 커밋으로 되돌린다.\n' "$RUN/brief.md"
@@ -1395,12 +1398,33 @@ checks_ran_text() {
     else "Checks the driver ran: " + (.checks + (.final_checks // []) | join(" ; ")) end'
 }
 
+# review 전달(#701): 검토 통과를 publish로 잇는다. review 런에는 승인 Brief가 없으므로 brief.md를 검토 범위·수리한 finding·전달 단계로
+# 다시 쓰고, 개인 단계 설정(merge·deploy)을 근거로 그 brief_hash에 승인(source delivery-level)을 남긴다 — publish·sync_base의 승인 불변식은 그대로다.
+# 수리 동의(await_repair)는 이것과 따로 HM_APPROVAL을 따른다.
+review_delivery_go() { # node outcome [jq-filter [jq args...]]
+  local node="$1" outcome="$2" pre=. rd_level rd_fixed rd_checks rd_hash
+  shift 2
+  if (($#)); then pre="$1"; shift; fi
+  state_vars 'rd_level=(.policy.delivery.level // .review_delivery.level // "")' \
+    'rd_fixed=((.repaired_all // []) | if length == 0 then "- 없음" else map("- " + (split("\n") | first)) | unique | join("\n") end)' \
+    'rd_checks=(.checks | map("- " + .) | join("\n"))'
+  {
+    printf '## 전달: 개인 단계 %s\n\n검토를 통과한 현재 작업 브랜치를 PR·원격 CI·병합·병합 뒤 검증까지 잇는다. 개인 자동화 단계 설정이 이 전달의 동의다.\n\n' "$rd_level"
+    printf '## 검토 범위\n\n%s\n\n## 수리한 blocking finding\n\n%s\n\n## 드라이버가 돌린 검증\n\n%s\n' "$(<"$RUN/scope.md")" "$rd_fixed" "$rd_checks"
+  } >"$RUN/brief.md"
+  rd_hash="$(git hash-object "$RUN/brief.md")"
+  go "$node" "$outcome" "($pre) | .brief_hash = \$rd_h | .presented_at = \$rd_t
+    | .approval = {source: \"delivery-level\", level: \$rd_l, at: \$rd_t, brief: \$rd_b, brief_hash: \$rd_h, recorded_at: \$rd_t}" \
+    "$@" --arg rd_h "$rd_hash" --arg rd_t "$(now_utc)" --arg rd_l "$rd_level" --arg rd_b "$RUN/brief.md"
+  log "approved by delivery-level ($rd_level)"
+}
+
 # 리뷰 노드(review·classify·re_review)의 출구. findings·needs_user_decision·ui_scenarios는 상태에 있다.
 route_review() { # node
-  local node="$1" n_findings n_ui needs attempts n_final diff_base reread=""
-  # 출구 판정 값과 final_gate·ui_backstop이 볼 값을 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
-  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
-    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head)')"
+  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver reread=""
+  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부를 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
+  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
+    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head), (.review_delivery.eligible // false)')"
   if [[ "$n_findings" -eq 0 && "$n_final" -gt 0 ]]; then
     final_gate || true
     # final_gate가 고친 상태(findings 등)로 화면 백스톱과 출구를 판정한다.
@@ -1437,6 +1461,8 @@ route_review() { # node
       finish user_decision 20 "$legacy"
     fi
     go "$node" no_blocking_findings_ui_affected
+  elif [[ "$deliver" == true ]] && has_edge "$node" no_blocking_findings_and_delivery; then
+    review_delivery_go "$node" no_blocking_findings_and_delivery '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   else
     go "$node" no_blocking_findings '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   fi
@@ -1672,7 +1698,12 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
     failed)
       state_set '.findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI failed: " + .))
         | .needs_user_decision = false'
-      go remote_ci remote_ci_failed
+      # review는 원격 CI 실패도 blocking finding과 같은 수리 동의를 거친다(HM_APPROVAL=auto면 바로 진행).
+      if [[ "$WORKFLOW" == review ]]; then
+        await_repair remote_ci remote_ci_failed
+      else
+        go remote_ci remote_ci_failed
+      fi
       ;;
     pending) finish incomplete 30 "remote CI for $head is still running${pr_url:+ ($pr_url)}; run resume to check again" ;;
     *)
@@ -3080,8 +3111,9 @@ execute() {
           if [[ "$WORKFLOW" == polish && "$(state '.polish_outcome // ""')" == nothing_to_fix ]]; then
             finish "done" 0 "nothing to polish$(state 'if (.items // [] | length) > 0 then ": no major item (approval auto selects major items only); the minor items are listed" else ": the critique found nothing to fix" end') in $RUN/brief.md; nothing was changed"
           fi
-          if [[ "$WORKFLOW" == review ]]; then
-            finish "done" 0 "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')"
+          # review 전달 런(.publish 있음)은 아래 공용 요약(PR·원격 CI·병합·병합 뒤 검증)을 낸다.
+          if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
+            finish "done" 0 "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')"
           fi
           finish "done" 0 "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
@@ -3596,6 +3628,7 @@ $(brief_context)" "$REVIEW_SCHEMA"
 
 You are the scope node of the change-review graph. Do not edit any file.
 Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair.
+target: local when the change under review is the work checked out here (the current branch with its commits and uncommitted changes), pull_request when the request names a pull request or another person's branch, other for anything else (a commit range, a tag, files outside the current branch).
 Return only JSON matching the schema.
 
 Request:
@@ -3613,7 +3646,10 @@ $(state .request)" "$SCOPE_SCHEMA"
         jq -r --arg d "$diff_base" '.summary + "\n\nBase: \(.base) (\($d))\nChanged files:\n" + (.files | map("- " + .) | join("\n"))
           + "\n\nRequest:\n"' "$RUN/scope.out" >"$RUN/scope.md"
         state .request >>"$RUN/scope.md"
-        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)' \
+        # review 전달(#701)은 검토 대상이 이 저장소의 작업 브랜치(target local)일 때만이다. 남의 PR·다른 범위면 검토에서 끝난다.
+        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)
+          | if (.review_delivery.eligible // false) and ($s[0].target // "") != "local"
+            then .review_delivery = (.review_delivery + {eligible: false, reason: "the scope target is \($s[0].target // "not given"), not the local work branch"}) else . end' \
           --arg d "$diff_base" --slurpfile s "$RUN/scope.out"
         go scope ""
         ;;
@@ -3652,8 +3688,9 @@ $(brief_context)" "$REVIEW_SCHEMA"
         route_review re_review
         ;;
       ui_review)
-        local ui_label ui_out evidence
-        ui_label="ui-review-$(state .attempts)"
+        local ui_label ui_out evidence ui_attempts ui_deliver
+        IFS=$'\037' read -r ui_attempts ui_deliver <<<"$(state_fields '.attempts, (.review_delivery.eligible // false)')"
+        ui_label="ui-review-$ui_attempts"
         evidence="$RUN/$ui_label"
         # resume이 같은 시도를 다시 돌 때 이전 캡처가 이번 근거로 섞이지 않게 한다.
         rm -rf "${RUN:?}/$ui_label"
@@ -3706,7 +3743,11 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
               | (.ui_review.summary | sub("\\s+\\z"; "")) + (if ($alt | length) > 0 then "; not renderable: " + ($alt | join("; ")) else "" end)
                 + (if (.ui_review.engines | length) > 0 then "; rendered in: " + (.ui_review.engines | join(", ")) else "" end))' \
             --arg t "$(worktree_tree)" --slurpfile r "$ui_out"
-          go ui_review ui_verified
+          if [[ "$ui_deliver" == true ]] && has_edge ui_review ui_verified_and_delivery; then
+            review_delivery_go ui_review ui_verified_and_delivery
+          else
+            go ui_review ui_verified
+          fi
         elif [[ "$(state .ui_review.status)" == issues && "$(jq '.blocking_findings | length' "$ui_out")" -gt 0 ]]; then
           state_set '.findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' --slurpfile r "$ui_out"
           if [[ "$WORKFLOW" != review ]]; then
@@ -3743,7 +3784,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           go repair "$escalate"
           continue
         fi
-        state_set '.attempts += 1 | .repaired_findings = .findings'
+        state_set '.attempts += 1 | .repaired_findings = .findings | if .workflow == "review" then .repaired_all = ((.repaired_all // []) + .findings) else . end'
         fp_now
         before_fix="$FP"
         run_node repair "repair-$(state .attempts)" "$CONTEXT
@@ -4008,15 +4049,43 @@ case "$CMD" in
     fi
     approval_setting="$(approval_mode)" || exit 2
     read -r approval approval_source <<<"$approval_setting"
+    # review 전달(#701): 개인 단계가 merge·deploy이고 검토 대상이 이 저장소에 체크아웃한 작업 브랜치면, 검토 통과 뒤 feature와 같이
+    # publish → remote_ci → merge → post_merge_verify로 잇는다. 판정은 결정적 검사만 쓰고(scope 노드의 target이 local인지도 뒤에서 본다),
+    # 결과·이유는 상태 .review_delivery에 남긴다. 조건이 맞지 않으면 지금처럼 검토에서 끝난다(커밋·push 없음).
+    review_delivery=null review_delivers=""
+    if [[ "$WORKFLOW" == review ]]; then
+      rd_reason="" rd_level=""
+      read -r rd_level _ <<<"$(delivery_level)" || true
+      rd_branch="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+      rd_base="$manifest_base"
+      [[ -n "$rd_base" ]] || { rd_base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"; rd_base="${rd_base#origin/}"; }
+      if [[ "$rd_level" != merge && "$rd_level" != deploy ]]; then
+        rd_reason="the delivery level is ${rd_level:-not set} (merge or deploy delivers a review)"
+      elif [[ "$git_policy" != pr-only ]]; then
+        rd_reason="git_policy '${manifest_git_policy:-unset}' does not open pull requests"
+      elif ! has_edge classify no_blocking_findings_and_delivery; then
+        rd_reason="the project review graph has no delivery edge; sync the harness (/harness-init --sync)"
+      elif [[ -z "$rd_branch" ]]; then
+        rd_reason="HEAD is detached, not a work branch"
+      elif [[ -z "$rd_base" ]]; then
+        rd_reason="no base branch (merge_policy.base or origin/HEAD) to deliver to"
+      elif [[ "$rd_branch" == "$rd_base" ]]; then
+        rd_reason="HEAD is the base branch $rd_base, not a work branch"
+      elif [[ "$REQUEST" =~ /(pull|pull-requests|merge_requests)/[0-9]+ ]]; then
+        rd_reason="the request names a pull request (${BASH_REMATCH[0]}); a review of another pull request is not delivered"
+      fi
+      [[ -n "$rd_reason" ]] || review_delivers=1
+      review_delivery="$(jq -cn --arg l "$rd_level" --arg r "$rd_reason" '{eligible: ($r == ""), level: (if $l == "" then null else $l end)} + (if $r == "" then {} else {reason: $r} end)')"
+    fi
     target_ci="wait" target_ci_source="default"
-    if [[ -n "$commits_workflow" ]]; then
+    if [[ -n "$commits_workflow$review_delivers" ]]; then
       target_ci_choice="$(target_ci_setting)" || exit 2
       read -r target_ci target_ci_source <<<"$target_ci_choice"
     fi
     # 병합 여부는 개인 자동화 단계만 정한다. 없으면 PR까지다. 저장소 git_policy는 커밋·PR 범위만 정한다:
     # pr-only → PR(단계가 merge·deploy면 러너가 병합), direct → PR 없이 push(병합할 PR이 없다), 그 밖 → 커밋하지 않는다.
     delivery=null
-    if [[ -n "$commits_workflow" ]] && read -r level level_source <<<"$(delivery_level)" && [[ -n "$level" ]]; then
+    if [[ -n "$commits_workflow$review_delivers" ]] && read -r level level_source <<<"$(delivery_level)" && [[ -n "$level" ]]; then
       [[ "$level" =~ ^(pr|merge|deploy)$ ]] \
         || { printf '%s in ~/.ai-harness/config is "%s"; the delivery level must be pr, merge, or deploy\n' "${level_source%%:*}" "$level" >&2; exit 2; }
       note=""
@@ -4056,7 +4125,7 @@ case "$CMD" in
     if [[ "$WORKFLOW" == release && "$git_policy" == merge ]]; then
       # 릴리스 병합의 기준은 release_policy.base다(merge_policy.base는 기능 PR의 기준). 병합 뒤에는 병합 커밋의 CI만 보고, 배포 확인은 verify 노드가 한다.
       merge_policy="$(jq -c '{verify: ["target_ci"], deploy_check_cmd: "", deploy_timeout_minutes: 60, smoke_cmd: "", base: .base, target_ci: "wait", target_ci_source: "release"}' <<<"$release_policy")"
-    elif [[ "$git_policy" == merge && -n "$commits_workflow" ]]; then
+    elif [[ "$git_policy" == merge && -n "$commits_workflow$review_delivers" ]]; then
       # 기준 브랜치·배포·스모크 명령과 쓸 수 있는 검증은 저장소 사실이다. 병합 조건·방식은 merge 노드가 호스트에서 읽는다.
       # merge는 타깃 CI까지, deploy는 저장소에 있는 배포·스모크(·재발 추적)까지.
       merge_policy="$(jq -c --arg lvl "$level" '(.merge_policy // {}) as $r
@@ -4095,7 +4164,7 @@ case "$CMD" in
     fi
     # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
     final_gate_mode=local
-    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
+    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
       final_gate_mode=remote_ci
     fi
     monitor_error=null
@@ -4119,7 +4188,7 @@ case "$CMD" in
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
       --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" \
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
-      --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" \
+      --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
       --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
@@ -4130,7 +4199,7 @@ case "$CMD" in
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate},
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
-        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
+        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
         | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}' >"$STATE"
     ;;
@@ -4214,9 +4283,9 @@ cat >"$INSPECT_SCHEMA" <<'EOF'
   "ui_scenarios":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","base","files","checks"],
+{"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],
  "properties":{"summary":{"type":"string"},"base":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
-  "checks":{"type":"array","items":{"type":"string"}}}}
+  "checks":{"type":"array","items":{"type":"string"}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
 EOF
 cat >"$REPORT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["outcome","slug","summary","report","comment"],

@@ -23,6 +23,19 @@
 - 끄기: `HM_STALE_RESET_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
 - 한계: Claude Code의 플러그인 hook이라 Codex 세션은 막지 못합니다. 그래프 러너는 publish 전후와 병합 직전에 [되돌림 검사](workflows.md#merge-policy)로 같은 결과를 잡습니다
 
+<a id="pr-delivery-guard"></a>
+
+## PR delivery guard
+
+개인 자동화 단계가 `merge`·`deploy`인 저장소에서 러너 밖 `gh pr create`로 연 PR은 병합 없이 끝납니다. 병합은 그래프 러너 merge 노드 하나가 맡으므로, Claude Code의 Bash 실행 전에 `PreToolUse` hook(`scripts/pr-delivery-guard.sh`)이 이런 직접 PR 생성을 막고 [review 전달](workflows.md#review-delivery)로 안내합니다. 기본으로 켜져 있습니다.
+
+- 판정: `;`·`&&`·`||`·`|`·`&`·줄바꿈으로 나눈 조각마다 앞쪽 변수 대입(`FOO=bar`)을 건너뛰고, `gh`(또는 경로로 부른 `*/gh`)와 그 전역 옵션 다음이 `pr create`인 조각이 있을 때만 봅니다. 저장소는 hook 입력의 `tool_input.cwd` → `cwd` → 현재 위치에서 `git rev-parse --show-toplevel`로 구합니다(명령 안의 `cd`는 따라가지 않습니다). 그 저장소에 러너(`.ai-harness/workflows/workflow-driver.sh`)와 `publish` 노드가 있는 review 그래프가 있을 때만 판정합니다 — 이어 갈 경로가 없는 저장소는 막지 않습니다
+- 단계: 러너와 같은 규칙입니다. project key는 `.ai-harness/harness.json`의 `project_id` → origin URL 끝 이름(`.git` 제외) → git common dir 이름 → 루트 디렉터리 이름 순, 단계는 `HM_DELIVERY_LEVEL_REPOS`의 `<key>=<값>`(쉼표·공백 구분, 같은 키는 마지막 값) → `HM_DELIVERY_LEVEL` 순입니다. `merge`·`deploy`일 때만 stderr에 `[PR delivery guard]`로 시작하는 안내를 쓰고 exit 2로 막습니다. `pr`·미설정·잘못된 값은 통과합니다
+- 안내: 변경을 커밋한 뒤 `/review`로 이어 가면 리뷰·PR·원격 CI·병합·병합 뒤 검증까지 합니다. PR만 필요하면 보드 하네스 설정에서 그 저장소 단계를 `pr`로 바꿉니다
+- 통과: 러너·무인 실행이 띄운 세션(`AI_HARNESS_HEADLESS=1` 또는 `HM_INTERNAL_SESSION=1`)은 보지 않습니다 — 러너 publish 노드가 바로 이 명령을 씁니다. `gh pr view`·`gh pr list` 같은 다른 명령, 인자 안의 문자열(`echo "gh pr create"`)도 통과합니다. jq가 없거나 입력을 읽지 못하는 등 판정할 수 없으면 통과합니다(fail-open)
+- 끄기: `HM_PR_DELIVERY_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
+- 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다(Codex 플러그인에는 hook이 없습니다). `gh pr create` 밖의 PR 생성 수단(`hub`·API 직접 호출·Bitbucket)은 보지 않습니다
+
 <a id="data-retention"></a>
 
 ## 수집 데이터와 보관
