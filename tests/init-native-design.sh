@@ -193,6 +193,11 @@ assert_contains "$FIGMA_MCP" "**Sizing is not a token value.**" "sizing to match
 assert_contains "$FIGMA_MCP" "**A View seat has a small MCP tool-call limit**" "Figma preflight warns that a View seat cannot finish the loop"
 assert_contains "$FIGMA_MCP" "never swap in a nearby variable" "a value with no variable keeps the spec value"
 assert_contains "$FIGMA_MCP" "**The library's fonts load in the target.**" "every Figma writer checks library fonts before writing text"
+# #695: 세션 재개 뒤 다른 Claude 계정으로 Figma 좌석이 바뀌어 쓰기가 실패했다.
+for FIGMA_PHRASE in "After a resume, restart, or context summary, call \`whoami\` again before the first write" \
+  "per Claude account" "--scope user" "claude mcp login figma" "new session"; do
+  assert_contains "$FIGMA_MCP" "$FIGMA_PHRASE" "Figma preflight rechecks the seat after resume: $FIGMA_PHRASE"
+done
 assert_contains "$FIGMA_MCP" "**Hidden layers are not part of the design.**" "hidden spec layers are not read as differences"
 assert_contains "$AUDIT" "## Figma 프레임이 대상일 때" "design-audit scores Figma frames"
 assert_contains "$(<"$ROOT/templates/design-audit/SKILL.md")" "references/figma-mcp.md" "design-audit reads the Figma MCP rules"
@@ -647,10 +652,10 @@ for TM_COPY in skills/landing-page/references/design-skills.md skills/design-sys
   .claude/skills/design-audit/references/design-skills.md .agents/skills/design-audit/references/design-skills.md; do
   cmp -s "$ROOT/$TM_COPY" "$TM_SRC" || fail "$TM_COPY must match templates/ui-review/references/design-skills.md byte for byte"
 done
-TM_README="$(grep '^| 제품 화면 다듬기 |' "$ROOT/README.md")"
+TM_README="$(grep '^| 제품 화면 다듬기 |' "$ROOT/docs/skills.md")"
 assert_contains "$TM_README" "| \`/design-polish\` |" "README polish row is led by /design-polish"
 assert_contains "$TM_README" "\`impeccable\`(비평)" "README polish row keeps impeccable as critique"
-assert_contains "$(grep '^| 랜딩·소개 |' "$ROOT/README.md")" "\`design-references\`" "README landing row lists design-references"
+assert_contains "$(grep '^| 랜딩·소개 |' "$ROOT/docs/skills.md")" "\`design-references\`" "README landing row lists design-references"
 pass "design skill map defines design terms and design-polish leads polishing (#514)"
 
 finish_tests

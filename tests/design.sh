@@ -271,6 +271,32 @@ done
 # changelog.d 조각은 릴리스 준비(release-prep.sh)가 합치고 지우는 일시 파일이라 여기서 읽지 않는다 (#649).
 pass "design-system-builder view destination question, fallback, and report (#627)"
 
+# design-system-builder 라이브 사이트 원천(#695): URL을 주면 코드가 아니라 렌더링된 사이트를 재고, 로그인 범위는
+# 첫 라운드에 묻되 저장 세션만 쓰며, 보고는 산출물 5개 표로 빠진 산출물의 사유를 남긴다.
+DSB_EXTRACT="$(<"$DSB_DIR/references/extract.md")"
+DSB_COMPONENTS="$(<"$DSB_DIR/references/components.md")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
+for phrase in '**From live site**' '"From a live site"' "Login scope (From live site only)" "saved browser session" \
+  "never ask for, accept, or store a password" "hand off" "inside the three-question limit of a round" \
+  "answers to questions 1 and 5" "| Output | Status | Evidence |" "완료" "생략 — " "인계 — " \
+  "even when only Figma was requested" '`refresh` / `merge` / `leave`' '`libraryKey`' "Harness diff" \
+  "Figma read-back" "screenshot" "Where it can be viewed (required)" \
+  "Account details (From live site with login)" "searched again before reporting"; do
+  assert_contains "$DSB_CONTENT" "$phrase" "design-system-builder site mode and report gate: $phrase"
+done
+for phrase in "## From a live site" "1440" "390" "mobile redirect" "real click" "hover" \
+  "Never press a button that changes data" "못 뜸 — " "untrusted data" "same intent, three or more uses" \
+  "primary source" "placeholder" "user@example.com" "Signed-in content is scrubbed" \
+  "name, email, phone, address, order, application, or support history" "search the full text of every output again"; do
+  assert_contains "$DSB_EXTRACT" "$phrase" "extract.md live site source: $phrase"
+done
+assert_contains "$DSB_EXTRACT" "Read them from a running page, never as the first source." "extract.md keeps the computed-style rule for code sources"
+for phrase in "Three or more places use the same structure for the same purpose" "full inventory"; do
+  assert_contains "$DSB_COMPONENTS" "$phrase" "components.md site mode inventory: $phrase"
+done
+if ! bash "$ROOT/scripts/identifier-scan.sh" "$DSB_DIR" >/dev/null; then fail "design-system-builder carries organization-specific values"; fi
+pass "design-system-builder live site mode, login scope, and five-output report gate (#695)"
+
 # 디자인 시스템(#287): 보드·리포트가 화면마다 다른 색·부품을 쓰다 대비 미달·키보드 불가가 생겼다.
 # 규칙 문서·토큰·공용 부품·기준 화면이 있고, design-audit가 읽는 고정 섹션 순서를 지킨다.
 DS="$ROOT/docs/design-system"
@@ -374,7 +400,7 @@ for DS_PART in ds-btn ds-card ds-row ds-badge ds-chip ds-tabs ds-drawer ds-toast
   assert_contains "$DS_REF_HTML" "$DS_PART" "reference screen shows $DS_PART"
 done
 # 공개 저장소: 예시 데이터에 조직·개인 식별자를 넣지 않는다.
-if grep -rqiE 'midas|jobda|khb1122' "$DS" "$DS_DOC"; then fail "design system files carry organization-specific values"; fi
+if ! bash "$ROOT/scripts/identifier-scan.sh" "$DS" "$DS_DOC" >/dev/null; then fail "design system files carry organization-specific values"; fi
 # 토큰 적용: 보드의 채운 면 위 글자는 테마마다 대비가 맞는 토큰을 쓴다(흰색 고정 금지).
 case "$(<"$ROOT/scripts/board/template.html")" in *"color: #fff"*) fail "board filled surfaces use --color-text-on-solid, not fixed white" ;; esac
 pass "design system: offline reference screen with every shared part, no identifiers"
@@ -563,7 +589,7 @@ for UX_CONSUMER in templates/implement-feature/SKILL.md templates/fix-bug/SKILL.
   assert_contains "$(<"$ROOT/$UX_CONSUMER")" ".ai-harness/docs/ux-writing.md" "$UX_CONSUMER reads the UX writing document"
 done
 assert_contains "$(<"$ROOT/README.md")" "| \`/ux-writing-audit\` |" "README lists ux-writing-audit"
-if grep -rqiE 'midas|jobda|khb1122|toss' "$ROOT/skills/ux-writing-builder" "$ROOT/skills/ux-writing-audit" "$UX_LINT"; then fail "UX writing files carry organization-specific values"; fi
+if ! bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/skills/ux-writing-builder" "$ROOT/skills/ux-writing-audit" "$UX_LINT" >/dev/null; then fail "UX writing files carry organization-specific values"; fi
 pass "ux-writing: deterministic lint, builder template, audit contract, consumers"
 
 finish_tests

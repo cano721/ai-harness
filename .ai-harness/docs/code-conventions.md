@@ -23,7 +23,7 @@
 
 - Skill은 `skills/<name>/SKILL.md`(frontmatter `name`·`description`)와 선택적 `references/`·`agents/openai.yaml`. Claude·Codex가 같은 파일을 읽으므로 한쪽 도구 전용 문법을 본문에 쓰지 않는다.
 - 다른 프로젝트에 생성되는 파일은 `templates/`에 두고 `templates/managed-files.json`에 등록한다(`mode: copy`는 바이트 그대로, `render`는 렌더링). 같은 내용을 여러 곳에 두는 사본(예: `design-handoff.md`, `design-skills.md`, `figma-mcp.md`)은 바이트 동일을 유지한다 — `tests/run.sh`가 검사한다.
-- 생성물 계약(그래프 노드·러너 동작)을 바꾸면 `skills/harness-init/SKILL.md`·README 서술도 함께 맞춘다.
+- 생성물 계약(그래프 노드·러너 동작)을 바꾸면 `skills/harness-init/SKILL.md`·`docs/workflows.md` 서술도 함께 맞춘다.
 
 ## 듀얼 매니페스트
 
@@ -32,7 +32,7 @@
 
 ## 공개 저장소
 
-- 회사명·사내 도메인·사내 URL·개인 이름·이메일·토큰을 코드·예시·fixture·문서·CHANGELOG에 넣지 않는다. 예시는 `acme`, `example.com`, 가짜 UUID를 쓴다. 일부 경로는 `tests/run.sh`가 조직 식별자를 grep으로 막는다.
+- 회사명·사내 도메인·사내 URL·개인 이름·이메일·토큰을 코드·예시·fixture·문서·CHANGELOG에 넣지 않는다. 예시는 `acme`, `example.com`, 가짜 UUID를 쓴다. `scripts/identifier-scan.sh`가 저장소 밖 금지어 목록(`HM_IDENTIFIER_DENYLIST` 환경변수 → `~/.ai-harness/config`)으로 추적 파일 전체를 검사하고 `파일:줄`만 출력한다(CI `lint` job은 같은 이름의 secret, 목록이 없으면 건너뜀). 경로별로 보호하는 테스트도 금지어를 소스에 적지 않고 이 스크립트를 경로 인자로 부른다.
 
 ## 커밋·PR
 

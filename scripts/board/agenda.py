@@ -13,12 +13,15 @@
 - 발견 순서: 플러그인 scripts/board/agenda/*/ → HM_CLAUDE_SKILLS_DIR/*/ → HM_CODEX_SKILLS_DIR/*/. 같은 id는 먼저 찾은
   쪽이 쓴다(기본 어댑터를 사용자 파일이 가로채지 못한다). 잘못된 선언은 그 소스만 '선언 오류'로 보인다.
 - fetch는 `--since ISO --until ISO`를 덧붙여 부르고, stdout JSONL 한 줄이 항목 하나다
-  {id, kind: event|reply|todo, title, start?, end?, due?, created?, from?, shared?, url?, detail?, done?, status?, status_category?}.
+  {id, kind: event|reply|todo, title, start?, end?, due?, created?, from?, shared?, url?, detail?, images?, done?, status?, status_category?}.
   잘못된 줄은 건너뛰고 센다. 소스당 500개까지.
   status(#668)는 원본의 상태 이름(40자까지), status_category는 그 분류 new|indeterminate|done(그 밖의 값은 필드만 버린다).
   화면은 status가 있으면 제목 옆 칩으로 보이고(분류가 indeterminate면 진행 색), [Jira] 출처 필터에서 진행 중/할 일로 묶는다.
   url(link도 받는다)은 http(s) 또는 허용한 앱 딥링크(#592. APP_LINK_SCHEMES — 지금은 `msteams:`)만 남긴다. 그 밖의 스킴
   (javascript:·file:·data: 등)은 url만 버리고 항목은 남긴다. 앱이 없는 사용자를 위해 웹 링크를 줄지는 어댑터가 정한다.
+  images(#691)는 첨부 이미지 data URI 문자열 배열이다. data:image/(jpeg|png|webp);base64,<payload>만 받고, base64가 올바르며
+  디코드한 크기가 장당 200KB(204800바이트) 이하인 값만 입력 순서대로 앞의 3장까지 남긴다. 그 밖의 값(다른 스킴·svg·gif·
+  base64 오류·크기 초과)은 그 값만 버리고 항목은 남긴다. 남는 값이 없으면 images 키를 넣지 않는다.
   due(#539)는 reply·todo의 기한: 날짜(YYYY-MM-DD) 또는 날짜·시각(ISO 8601). 읽을 수 없는 기한은 버리고 항목은 남긴다.
   created(#567)는 받은·만든 시각(ISO 8601, 읽을 수 없으면 버린다), from은 요청자(60자까지), shared는 event가 팀·공유
   캘린더 일정이면 true. 화면이 할 일을 새로 맡겨진 것·쌓인 것으로 가르고 경과일·요청자를 보이며 공유 일정을 접는 데 쓴다.
@@ -42,14 +45,14 @@
   confirm:true가 없으면 set을 부르지 않고 거부한다(화면이 확인 대화를 띄운다). 끄기·빼기만 있는 변경은 바로 저장한다.
 데이터는 <data>/board/agenda/ 아래(sources.json·cache/<id>.json·done.json·todos.json·brief.json·completed.json, 모두 600)에 둔다.
 완료함(#567) completed.json은 최근 7일 완료(직접 적은 할 일·보드에만 숨긴 항목·어댑터 done)의 출처·id·제목·url·시각만
-남기고 본문(detail)은 남기지 않는다. 7일이 지난 줄은 읽고 쓸 때 지우고, 다시 열면 그 줄을 지운다.
+남기고 본문(detail)과 이미지(images)는 남기지 않는다. 7일이 지난 줄은 읽고 쓸 때 지우고, 다시 열면 그 줄을 지운다.
 아침 요약(#539): 스킬의 정기 작업이 `board.sh brief set`으로 요약 글을 남기면 화면 맨 위에 보이고, `board.sh agenda summary`는
 그 요약을 만들 재료(오늘 일정·답할 것·기한순 할 일)를 JSON으로 낸다.
 메일·채팅·일정 본문은 이 폴더에만 있고 harvest·지표 수집 대상(events/)에 쓰지 않는다.
 설정 세션 지시문(setup_prompt())은 서버가 만든다: 소스 선언의 setup_prompt를 고정 머리말·꼬리말(비밀 값은 대화로 받지 않음)로
 감싼다. 없으면 None — 화면은 setup_hint만 펼친다. 플러그인 구글 소스는 공용 클라이언트(#519)로 준비물이 없어 설정 세션이 없다.
 """
-import fcntl, glob, json, os, re, secrets, signal, subprocess, sys, threading, time
+import base64, fcntl, glob, json, os, re, secrets, signal, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 
 DIR = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +78,9 @@ FETCH_TIMEOUT = float(os.environ.get("BOARD_AGENDA_FETCH_TIMEOUT") or 60)
 CONNECT_TIMEOUT = 300
 ACTION_TIMEOUT = 60
 WAIT_ON_READ = 1.5  # 화면이 읽을 때 막 시작한 수집을 기다리는 최대 시간. 느린 소스는 다음 읽기에 보인다
+IMAGE_RE = re.compile(r"^data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})\Z")
+IMAGES_MAX = 3
+IMAGE_BYTES_MAX = 200 * 1024
 SETTING_TYPES = ("multi-select", "toggle", "number")
 MAX_OPTIONS = 200
 
@@ -336,6 +342,26 @@ def discover(dirs=None, warn=None):
     return out
 
 
+def _images(value):
+    """images → 규칙에 맞는 data URI 앞의 3장. 하나도 없으면 빈 목록."""
+    if not isinstance(value, list):
+        return []
+    out = []
+    for v in value:
+        if len(out) >= IMAGES_MAX:
+            break
+        m = IMAGE_RE.match(v) if isinstance(v, str) else None
+        if not m:
+            continue
+        try:
+            size = len(base64.b64decode(m.group(2), validate=True))
+        except ValueError:
+            continue
+        if size <= IMAGE_BYTES_MAX:
+            out.append(v)
+    return out
+
+
 def _normalize(raw, source_id):
     """fetch 한 줄 → 항목. 쓸 수 없으면 None."""
     if not isinstance(raw, dict):
@@ -371,6 +397,9 @@ def _normalize(raw, source_id):
         item["url"] = url[:2000]
     if isinstance(raw.get("detail"), str) and raw["detail"].strip():
         item["detail"] = _short(raw["detail"], 500)
+    images = _images(raw.get("images"))
+    if images:
+        item["images"] = images
     if raw.get("done") is True:
         item["done"] = True
     return item
