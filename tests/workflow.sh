@@ -288,6 +288,28 @@ assert_contains "$(<"$REVIEW_SKILL")" "do not report completion while a blocking
 assert_contains "$HARNESS_INIT_CONTENT" "templates/review/" "harness init uses the local review template"
 pass "review graph adapters"
 
+# review 전달 단계(#701): 원본·생성물이 같고, publish 뒤 전이는 feature와 같으며, 전달 노드가 없는 옛 그래프도 유효하다.
+cmp -s "$REVIEW_GRAPH" "$ROOT/.ai-harness/workflows/review-graph.json" || fail "the generated review graph is byte-identical to its template"
+"$ROOT/scripts/validate-review-graph.sh" "$ROOT/.ai-harness/workflows/review-graph.json" >/dev/null || fail "the generated review graph is valid"
+DELIVERY_EDGES='[.transitions[] | select(.from | IN("publish", "remote_ci", "merge", "sync_base", "post_merge_verify")) | "\(.from) \(.to) \(.when)"] | sort'
+assert_eq "$(jq -c "$DELIVERY_EDGES" "$FEATURE_GRAPH")" "$(jq -c "$DELIVERY_EDGES" "$REVIEW_GRAPH")" "review delivery transitions match the feature graph"
+assert_eq "$(jq -c '.nodes | {publish, remote_ci, merge, sync_base, post_merge_verify}' "$FEATURE_GRAPH")" \
+  "$(jq -c '.nodes | {publish, remote_ci, merge, sync_base, post_merge_verify}' "$REVIEW_GRAPH")" "review delivery nodes match the feature graph"
+assert_eq "classify:publish re_review:publish ui_review:publish" \
+  "$(jq -r '[.transitions[] | select(.when // "" | test("_and_delivery$")) | "\(.from):\(.to)"] | join(" ")' "$REVIEW_GRAPH")" "every passing review exit has a delivery edge"
+jq '.transitions += [{"from": "ui_review", "to": "merge", "when": "ui_verified_and_delivery"}]' "$REVIEW_GRAPH" >"$INVALID_GRAPH"
+if "$ROOT/scripts/validate-review-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1; then fail "a ui_verified exit to a node other than done or publish is invalid"; fi
+for when in no_blocking_findings_and_delivery ui_verified_and_delivery; do
+  jq --arg w "$when" 'del(.transitions[] | select(.when == $w))' "$REVIEW_GRAPH" >"$INVALID_GRAPH"
+  if "$ROOT/scripts/validate-review-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1; then fail "a review graph with publish but without $when is invalid"; fi
+done
+jq 'del(.transitions[] | select(.from == "merge" and .to == "sync_base"))' "$REVIEW_GRAPH" >"$INVALID_GRAPH"
+if "$ROOT/scripts/validate-review-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1; then fail "a review graph whose delivery transitions differ from feature is invalid"; fi
+jq 'del(.nodes.publish, .nodes.remote_ci, .nodes.merge, .nodes.sync_base, .nodes.post_merge_verify, .limits.max_base_syncs)
+  | .transitions |= map(select([.from, .to] | any(IN("publish", "remote_ci", "merge", "sync_base", "post_merge_verify")) | not))' "$REVIEW_GRAPH" >"$INVALID_GRAPH"
+"$ROOT/scripts/validate-review-graph.sh" "$INVALID_GRAPH" >/dev/null || fail "an old review graph without delivery nodes stays valid"
+pass "review delivery graph matches the feature delivery tail and stays optional"
+
 # investigate 템플릿은 코드를 바꾸지 않는 원인 조사 진입점이다. triage·reproduce는 fix-bug와 같은 정의를 쓴다. (#338)
 INVESTIGATE_SKILL="$ROOT/templates/investigate/SKILL.md"
 INVESTIGATE_GRAPH="$ROOT/templates/investigate/references/investigate-graph.json"

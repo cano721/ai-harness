@@ -142,9 +142,15 @@ case "$node:$scenario" in
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
   fix:bug_noop|fix:bug_fix_noop) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
-  scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c]}' >"$out" ;;
-  scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[]}' >"$out" ;;
-  scope:*) jq -n --arg c "$check" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[$c]}' >"$out" ;;
+  scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
+  scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[], target:"local"}' >"$out" ;;
+  # review 전달(#701): 작업 브랜치의 커밋을 origin/main 기준으로 본다. rvd_pr_target은 남의 PR로 판정한다.
+  scope:rvd_pr_target) jq -n --arg c "$check" '{summary:"review pull request 12", base:"origin/main", files:["feature.txt"], checks:[$c], target:"pull_request"}' >"$out" ;;
+  scope:rvd_*) jq -n --arg c "$check" '{summary:"review the work branch", base:"origin/main", files:["feature.txt"], checks:[$c], target:"local"}' >"$out" ;;
+  scope:*) jq -n --arg c "$check" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[$c], target:"local"}' >"$out" ;;
+  inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:["feature.txt: missing case"], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
+  inspect:rvd_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
+  inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_clean*|inspect:scope_bad_base) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_decision) jq -n '{summary:"x", blocking_findings:["pricing rule unclear"], non_blocking_findings:[], needs_user_decision:true, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
@@ -215,19 +221,21 @@ case "$node:$scenario" in
     git commit -qm "feat: add feature"
     git push -q -u origin HEAD 2>/dev/null
     jq -n '{summary:"opened", branch:"feat/add-feature", pr_url:"https://example.test/pr/7"}' >"$out" ;;
+  # rvd_tree: 검토 뒤 파일을 하나 더 바꿔 커밋한다(커밋 트리 ≠ 검토한 트리).
   publish:*)
+    [[ "$scenario" != rvd_tree ]] || echo unreviewed >unreviewed.txt
     [[ "$(git rev-parse --abbrev-ref HEAD)" == feat/add-feature ]] || git checkout -q -b feat/add-feature
     git add -A
     git commit -qm "feat: add feature" || true
     git push -q -u origin HEAD 2>/dev/null
     case "$scenario" in
       dl_bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
-      merge_*|pm_*|dl_*|wtc_*) url="https://github.com/acme/app/pull/7" ;;
+      merge_*|pm_*|dl_*|wtc_*|rvd_*) url="https://github.com/acme/app/pull/7" ;;
       bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
       *) url="https://example.test/pr/7" ;;
     esac
     jq -n --arg u "$url" '{summary:"opened", branch:"feat/add-feature", pr_url:$u}' >"$out" ;;
-  remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once)
+  remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
     if [[ -f "$FAKE_LOG.ci_failed" ]]; then
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
     else
