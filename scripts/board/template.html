@@ -1172,11 +1172,16 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     return t.length > 90 ? t.slice(0, 88) + '…' : t;
   }
   // 대체 제목: "<서비스>에서 난 <에러 종류>". 종류를 모르면 "에러".
+  // 원제목에 근본 예외(" → 클래스: 메시지")가 있으면 그것으로 종류를 가르고 끝에 " · 클래스"를 붙인다 — 같은 서비스의 다른 원인을 구분한다.
   const ERR_KIND = [[/timeout|timed out|did not respond/i, '응답 시간 초과'], [/nullpointer|cannot invoke|undefined is not|is undefined|of null/i, '빈 값 참조 에러'],
     [/staleobjectstate|optimistic|updated or deleted by another/i, '동시 수정 충돌'], [/broken pipe|connection reset|ioexception/i, '연결 끊김'],
     [/out ?of ?memory/i, '메모리 부족'], [/permission|forbidden|unauthori[sz]ed|access denied/i, '권한 거부'], [/not ?found|404/i, '찾지 못함 에러'],
     [/illegalstate/i, '잘못된 상태 에러'], [/illegalargument|validation|invalid/i, '잘못된 입력 에러'], [/typeerror/i, '타입 에러']];
-  const fallbackTitle = (raw, where) => `${where}에서 난 ${(ERR_KIND.find(([re]) => re.test(String(raw || ''))) || [null, '에러'])[1]}`;
+  const fallbackTitle = (raw, where) => {
+    const t = String(raw || ''), at = t.indexOf(' → '), root = at < 0 ? '' : t.slice(at + 3), cls = root.split(':')[0].trim();
+    const kind = (ERR_KIND.find(([re]) => re.test(root || t)) || [null, '에러'])[1];
+    return `${where}에서 난 ${kind}${cls ? ` · ${cls}` : ''}`;
+  };
   // 줄 안의 굵게·코드만 요소로, 나머지는 글자로. innerHTML을 쓰지 않는다(대화·변경 기록은 외부 데이터).
   function mdInline(s, parent) {
     const re = /(\*\*[^*]+\*\*|`[^`]+`)/g; let last = 0, m;
@@ -2751,8 +2756,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   // ---- 자동 수정 탭: 한 줄 상황 + 후보 ----
   const AF_FAIL = { usage_limit: '사용량 한도', auth_expired: '로그인 만료 — claude auth login 또는 claude setup-token', missing_pr_url: '이 저장소 PR 주소를 남기지 않음', agent_error: '에이전트 오류' };
   const AF_RESULT = { pr_opened: 'PR을 열었음', left_for_user: '사람 판단 필요', not_code_bug: '코드 버그 아님', not_reproducible: '재현 불가', no_result: '결과 없음' };
-  const AF_REASON = { new: ['waiting', '후보'], regressed: ['danger', '재발'], reappeared: ['danger', '다시 나옴'], retry: ['waiting', '다시 시도 대기'], stale_attempt: ['waiting', '멈춘 시도 다시 대기'], cooldown_over: ['waiting', '넘긴 지 유예 끝남'] };
-  const AF_REASON_TEXT = { new: '처음 보는 에러입니다.', regressed: '고친 뒤 다시 나왔습니다.', reappeared: '해결된 뒤 다시 목록에 올랐습니다.', retry: '지난 실행이 일시적으로 실패해 다시 시도합니다.', stale_attempt: '지난 시도가 끝나지 않아 다시 시도합니다.', cooldown_over: '사람에게 넘긴 뒤 유예 기간이 끝났습니다.' };
+  const AF_REASON = { new: ['waiting', '후보'], regressed: ['danger', '재발'], reappeared: ['danger', '다시 나옴'], retry: ['waiting', '다시 시도 대기'], stale_attempt: ['waiting', '멈춘 시도 다시 대기'], cooldown_over: ['waiting', '넘긴 지 유예 끝남'], linked: ['waiting', '이전 PR 추적 중'] };
+  const AF_REASON_TEXT = { new: '처음 보는 에러입니다.', regressed: '고친 뒤 다시 나왔습니다.', reappeared: '해결된 뒤 다시 목록에 올랐습니다.', retry: '지난 실행이 일시적으로 실패해 다시 시도합니다.', stale_attempt: '지난 시도가 끝나지 않아 다시 시도합니다.', cooldown_over: '사람에게 넘긴 뒤 유예 기간이 끝났습니다.', linked: '묶음 규칙이 바뀌기 전 시그니처의 PR을 추적하는 중입니다. 그 추적이 끝날 때까지 무인 실행이 따로 고치지 않습니다.' };
   const AF_EVENT = { started: '시작', finished: '끝남', merged: 'PR 병합됨', deployed: '배포 확인', resolved: '해결 확인', regressed: '재발 확인', gave_up: '포기', declined: 'PR 닫힘', skipped: '건너뜀', tracked: '수동 PR 등록', recovered: '상태 복구', verify_error: '검증 오류', state_error: '상태 기록 실패' };
   const AF_SKIP = { daily_max: '하루 상한', busy: '다른 무인 실행 중', usage_backoff: '사용량 한도 휴지', needs_claude: 'claude CLI 없음' };
   const AF_SOURCE = { local: '개인 로컬 설정', manifest: '저장소 설정', none: '없음', unknown: '읽지 못함' };
@@ -2853,6 +2858,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     head.onclick = () => { if (expanded.has(key)) expanded.delete(key); else expanded.add(key); head.setAttribute('aria-expanded', String(expanded.has(key))); det.hidden = !expanded.has(key); };
     const kv = el('dl', 'ds-kv');
     const add = (k, v) => { if (v == null || v === '') return; kv.append(el('dt', null, k)); const d = el('dd'); d.append(v); kv.append(d); };
+    if (c.reason === 'linked' && c.linked_to) { const p = el('p', 'ds-caption b-line', '이 에러를 대표하는 이전 시그니처 '); p.append(el('code', null, c.linked_to)); det.append(p); }
     add('왜 후보인지', AF_REASON_TEXT[c.reason] || '무인 실행이 다음에 고칠 에러입니다.');
     add('서비스', c.culprit);
     add('처음 본 때', c.first_seen ? stamp(c.first_seen) : '');
@@ -3099,6 +3105,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
         ['관찰 끝', it.stage === 'observing' && it.verify_until ? stamp(it.verify_until) : ''],
         ['시그니처', el('code', null, it.signature)],
       ])];
+      if (it.key_rule === 1) parts.push(el('p', 'ds-caption b-line', '이전 묶음 규칙 — 갈라진 에러 모두를 재발로 봄'));
       const now = it.status === 'skipped' && it.outcome === 'left_for_user' ? '무인 실행이 고치지 않고 넘겼습니다. 아래 분석을 보고 고칠지 정하세요.' : bodyOf(it);
       parts.push(block('지금 상황', el('p', null, now)));
       if (it.detail) { const d = el('div', 'b-detailgrid'); d.append(md(it.detail)); parts.push(block('무인 실행이 남긴 분석', d)); }
