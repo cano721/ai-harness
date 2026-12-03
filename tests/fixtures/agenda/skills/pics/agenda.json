@@ -1,0 +1,5 @@
+{
+  "id": "pics",
+  "name": "Example 첨부 이미지",
+  "fetch": ["bash", "fetch.sh"]
+}
