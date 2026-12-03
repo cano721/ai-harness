@@ -5,6 +5,7 @@ Shared components record what the product already does consistently. They are ex
 ## When a pattern becomes a shared component
 
 - **Three or more places use the same structure for the same purpose.** Two similar places stay local; note them as candidates in the report.
+- **From live site mode keeps a full inventory.** List every pattern seen on the screens — including patterns seen once, and open states such as an opened select, dropdown, modal, toast, bottom sheet, or tooltip — with the URL and state where each appears. Only patterns that meet the three-place rule above become shared components in code; the rest stay in the inventory as candidates.
 - Reuse the project's existing component names and class or prop conventions (`.btn`, `<Button>`, `AppButton`).
 - One purpose, one component. Variants express real differences in meaning (primary vs. danger), not one-off layout tweaks.
 - Components consume semantic tokens. Add component-layer tokens only under the condition in `tokens.md`.

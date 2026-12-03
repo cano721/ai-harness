@@ -193,6 +193,11 @@ assert_contains "$FIGMA_MCP" "**Sizing is not a token value.**" "sizing to match
 assert_contains "$FIGMA_MCP" "**A View seat has a small MCP tool-call limit**" "Figma preflight warns that a View seat cannot finish the loop"
 assert_contains "$FIGMA_MCP" "never swap in a nearby variable" "a value with no variable keeps the spec value"
 assert_contains "$FIGMA_MCP" "**The library's fonts load in the target.**" "every Figma writer checks library fonts before writing text"
+# #695: 세션 재개 뒤 다른 Claude 계정으로 Figma 좌석이 바뀌어 쓰기가 실패했다.
+for FIGMA_PHRASE in "After a resume, restart, or context summary, call \`whoami\` again before the first write" \
+  "per Claude account" "--scope user" "claude mcp login figma" "new session"; do
+  assert_contains "$FIGMA_MCP" "$FIGMA_PHRASE" "Figma preflight rechecks the seat after resume: $FIGMA_PHRASE"
+done
 assert_contains "$FIGMA_MCP" "**Hidden layers are not part of the design.**" "hidden spec layers are not read as differences"
 assert_contains "$AUDIT" "## Figma 프레임이 대상일 때" "design-audit scores Figma frames"
 assert_contains "$(<"$ROOT/templates/design-audit/SKILL.md")" "references/figma-mcp.md" "design-audit reads the Figma MCP rules"
