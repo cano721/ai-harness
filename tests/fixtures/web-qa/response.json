@@ -1,0 +1,11 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "name": "Jane Doe",
+  "phone": "010-1234-5678",
+  "email": "jane@example.com",
+  "accessToken": "fake-access-RAWTOKEN0004",
+  "password": "fake-pass-RAW0003",
+  "residentNo": "fake-resident-RAW0005",
+  "status": "ACTIVE",
+  "memo": "Jane Doe asked to call 01098765432, header was Bearer fake-bearer-RAWTOKEN0001"
+}

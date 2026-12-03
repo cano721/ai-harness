@@ -1,0 +1,375 @@
+<title>__TITLE__</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+KR:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: issue tracker draft — header, sticky filter bar, defaults, then one Jira-shaped card per issue (description left, fields right) */
+:root {
+  --bg: #F3F4F7; --surface: #FFFFFF; --sunk: #F7F8FA; --fg: #172B4D; --muted: #5E6C84; --line: #DFE1E6;
+  --accent: #0C66E4; --accent-soft: #E9F2FF; --ok: #1F845A; --ok-soft: #DCFFF1; --warn: #A54800; --warn-soft: #FFF3EB;
+  --p0: #AE2E24; --p0-soft: #FFECEB; --p1: #C25100; --p1-soft: #FFF3EB; --p2: #946F00; --p2-soft: #FFF7D6; --p3: #44546F; --p3-soft: #EBECF0;
+  --purple: #6E5DC6; --purple-soft: #F3F0FF; --teal: #206A83; --teal-soft: #E7F9FF;
+  --code-bg: #F4F5F7; --shadow: 0 1px 1px rgba(9,30,66,.13), 0 0 1px rgba(9,30,66,.2);
+  --font-body: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #161A1D; --surface: #1D2125; --sunk: #22272B; --fg: #DEE4EA; --muted: #9FADBC; --line: #384148;
+  --accent: #579DFF; --accent-soft: #1C2B41; --ok: #4BCE97; --ok-soft: #164B35; --warn: #FEC195; --warn-soft: #4A2B0F;
+  --p0: #FD9891; --p0-soft: #42221F; --p1: #FEC195; --p1-soft: #4A2B0F; --p2: #F5CD47; --p2-soft: #3D3308; --p3: #B6C2CF; --p3-soft: #2C333A;
+  --purple: #B8ACF6; --purple-soft: #2B273F; --teal: #9DD9EE; --teal-soft: #1E3137;
+  --code-bg: #22272B; --shadow: 0 0 0 1px #384148; color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #161A1D; --surface: #1D2125; --sunk: #22272B; --fg: #DEE4EA; --muted: #9FADBC; --line: #384148;
+  --accent: #579DFF; --accent-soft: #1C2B41; --ok: #4BCE97; --ok-soft: #164B35; --warn: #FEC195; --warn-soft: #4A2B0F;
+  --p0: #FD9891; --p0-soft: #42221F; --p1: #FEC195; --p1-soft: #4A2B0F; --p2: #F5CD47; --p2-soft: #3D3308; --p3: #B6C2CF; --p3-soft: #2C333A;
+  --purple: #B8ACF6; --purple-soft: #2B273F; --teal: #9DD9EE; --teal-soft: #1E3137;
+  --code-bg: #22272B; --shadow: 0 0 0 1px #384148; color-scheme: dark; }
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 14px; line-height: 1.6; }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
+.wrap { max-width: 1180px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 72px; display: flex; flex-direction: column; gap: 22px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; line-height: 1.3; }
+h1 { font-size: clamp(22px, 3.6vw, 30px); font-weight: 700; }
+p { margin: 0; }
+a { color: var(--accent); }
+code, .mono { font-family: var(--font-mono); font-size: 12.5px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.muted { color: var(--muted); }
+.eyebrow { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+header.top { display: flex; flex-direction: column; gap: 10px; }
+.lede { max-width: 78ch; color: var(--muted); }
+.box { background: var(--surface); border-radius: 8px; box-shadow: var(--shadow); padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.box h2 { font-size: 15px; }
+.status { font-size: 12.5px; color: var(--muted); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.dot.on { background: var(--ok); } .dot.off { background: var(--warn); }
+.filterbar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; padding: 8px 12px; background: var(--surface); border-radius: 8px; box-shadow: var(--shadow); }
+.filterbar .muted { font-size: 13px; }
+.fgroup { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.fgroup + .fgroup { border-left: 1px solid var(--line); padding-left: 12px; }
+.linkbtn { font: inherit; font-size: 12.5px; font-weight: 500; background: none; border: 0; padding: 2px 4px; color: inherit; text-decoration: underline; cursor: pointer; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px; }
+.f { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.f label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.f input, .f select, .f textarea { font: inherit; font-size: 13px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--fg); min-width: 0; width: 100%; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.btn { font: inherit; font-size: 13px; font-weight: 500; padding: 6px 12px; border-radius: 4px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; white-space: nowrap; }
+.btn:hover { background: var(--sunk); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.btn.small { font-size: 12px; padding: 3px 8px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.tabbtn { font: inherit; font-size: 14px; font-weight: 600; padding: 10px 14px; background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.tabbtn[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.tabbtn .n { font-family: var(--font-mono); font-size: 12px; font-weight: 500; margin-left: 6px; color: var(--muted); }
+.rvbox { border-radius: 6px; padding: 10px 12px; background: var(--sunk); display: flex; flex-direction: column; gap: 8px; border-left: 3px solid var(--muted); }
+.rvbox.s-repro { border-left-color: var(--p0); } .rvbox.s-fixed { border-left-color: var(--ok); } .rvbox.s-changed { border-left-color: var(--purple); } .rvbox.s-na { border-left-color: var(--muted); }
+.rvbox p { margin: 0; font-size: 13.5px; }
+.rvpill { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; }
+.rvpill.s-repro { color: var(--p0); } .rvpill.s-fixed { color: var(--ok); } .rvpill.s-changed { color: var(--purple); } .rvpill.s-na { color: var(--muted); }
+.rvbox details summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.rvsum { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 13px; }
+.chip { font: inherit; font-size: 12.5px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); cursor: pointer; }
+.chip[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.issue { background: var(--surface); border-radius: 8px; box-shadow: var(--shadow); display: grid; grid-template-columns: minmax(0, 1fr) 300px; scroll-margin-top: 70px; }
+@media (max-width: 860px) { .issue { grid-template-columns: 1fr; } .side { border-left: 0 !important; border-top: 1px solid var(--line); border-radius: 0 0 8px 8px !important; } }
+.main { padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.side { padding: 16px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; background: var(--sunk); border-radius: 0 8px 8px 0; min-width: 0; }
+.ihead { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ihead h2 { font-size: 18px; font-weight: 600; flex-basis: 100%; }
+.pill { font-family: var(--font-mono); font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 3px; }
+.pill.P0 { background: var(--p0-soft); color: var(--p0); } .pill.P1 { background: var(--p1-soft); color: var(--p1); } .pill.P2 { background: var(--p2-soft); color: var(--p2); } .pill.P3 { background: var(--p3-soft); color: var(--p3); }
+.tagp { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid transparent; }
+.tagp.bug { background: var(--p0-soft); color: var(--p0); }
+.tagp.imp { background: var(--teal-soft); color: var(--teal); }
+.tagp.proto { background: var(--purple-soft); color: var(--purple); }
+.tagp.noproto { background: transparent; color: var(--muted); border-color: var(--line); }
+.tag { font-size: 12px; color: var(--muted); }
+.desc { display: flex; flex-direction: column; gap: 8px; }
+.desc h3 { font-size: 16px; margin-top: 6px; }
+.desc h4 { font-size: 14px; margin: 4px 0 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.desc ul, .desc ol { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 2px; }
+.desc li { overflow-wrap: anywhere; }
+.desc pre { margin: 0; background: var(--code-bg); border-radius: 4px; padding: 10px 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; white-space: pre; max-height: 360px; overflow-y: auto; }
+.desc hr { border: 0; border-top: 1px solid var(--line); margin: 6px 0; width: 100%; }
+.protonote { background: var(--purple-soft); color: var(--fg); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+.protonote b { color: var(--purple); }
+.media { display: flex; gap: 8px; flex-wrap: wrap; }
+.media figure { margin: 0; display: flex; flex-direction: column; gap: 4px; width: 170px; }
+.media .thumb { all: unset; cursor: zoom-in; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; height: 200px; background: var(--sunk); display: block; }
+.media .thumb:focus-visible { outline: 2px solid var(--accent); }
+.media img { width: 100%; height: 100%; object-fit: cover; object-position: top left; display: block; }
+.media video { width: 170px; height: 200px; border: 1px solid var(--line); border-radius: 4px; background: #000; }
+.media figcaption { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; display: flex; gap: 4px; align-items: flex-start; justify-content: space-between; }
+.side h3 { font-size: 13px; color: var(--muted); font-weight: 600; }
+.btn.nb { color: var(--p0); border-color: var(--p0); }
+.btn.nb[aria-pressed="true"] { background: var(--p0); border-color: var(--p0); color: var(--surface); }
+.issue.isnb .main > :not(.nbbar) { opacity: .45; }
+.issue.isnb .side .fixed { opacity: .45; pointer-events: none; }
+.nbbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; background: var(--p0-soft); color: var(--p0); border-radius: 6px; padding: 8px 10px; font-size: 13px; font-weight: 600; }
+.nbbar input { flex: 1 1 200px; min-width: 0; font: inherit; font-weight: 400; font-size: 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--fg); }
+.saved { font-size: 11.5px; color: var(--muted); min-height: 1em; }
+.inc { display: flex; gap: 6px; align-items: center; font-weight: 600; font-size: 13px; }
+.panel-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.panel-list ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.passlist li b { font-family: var(--font-mono); font-size: 12px; color: var(--purple); }
+dialog { border: 0; padding: 0; background: transparent; max-width: min(94vw, 1100px); }
+dialog::backdrop { background: rgba(9,30,66,.6); }
+dialog .frame { background: var(--surface); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+dialog img { max-height: 82vh; max-width: 100%; display: block; margin: 0 auto; }
+.toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 6px; font-size: 13px; z-index: 20; }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<div class="wrap">
+  <header class="top">
+    <span class="eyebrow" id="eyebrow"></span>
+    <h1 id="h1"></h1>
+    <p class="lede" id="lede"></p>
+    <div class="rvsum" id="rvSum"></div>
+    <div class="status"><span class="dot" id="dbDot"></span><span id="dbStatus">필드 저장소 연결 중…</span></div>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="검증 묶음">
+  </div>
+
+  <section class="box defaults" aria-labelledby="defH">
+    <div class="row" style="justify-content:space-between"><h2 id="defH">공통 필드 (이 탭의 등록 대상 이슈에 한 번에 적용)</h2><span class="saved" id="defSaved"></span></div>
+    <div class="grid">
+      <div class="f"><label for="d_parent">상위 항목</label><input id="d_parent"></div>
+      <div class="f"><label for="d_priority">우선 순위</label><input id="d_priority" list="prioList" placeholder="예: C"></div>
+      <div class="f"><label for="d_fixVersion">수정 버전</label><input id="d_fixVersion"></div>
+      <div class="f"><label for="d_sprint">Sprint</label><input id="d_sprint" placeholder="스프린트 이름"></div>
+      <div class="f"><label for="d_assignee">담당자</label><input id="d_assignee" placeholder="이름 또는 이메일"></div>
+      <div class="f"><label for="d_labels">레이블 (쉼표 구분)</label><input id="d_labels"></div>
+      <div class="f" style="grid-column: span 2"><label for="d_account">환경정보 · 계정 (본문에 들어감)</label><input id="d_account"></div>
+    </div>
+    <datalist id="prioList"><option value="A"><option value="B"><option value="C"><option value="D"><option value="E"><option value="Highest"><option value="High"><option value="Medium"><option value="Low"><option value="Lowest"></datalist>
+    <div class="row">
+      <button class="btn primary" id="applyAll" type="button">이 탭의 등록 대상 이슈에 공통 필드 적용</button>
+      <button class="btn" id="saveDef" type="button">공통 필드만 저장</button>
+    </div>
+  </section>
+
+  <div class="filterbar">
+    <div class="fgroup" id="fStatus" role="group" aria-label="등록 상태"></div>
+    <div class="fgroup" id="fType" role="group" aria-label="유형"></div>
+    <div class="fgroup" id="fProto" role="group" aria-label="기준 문서"></div>
+    <div class="fgroup" id="fSev" role="group" aria-label="심각도"></div>
+    <div class="fgroup" id="fRv" role="group" aria-label="재검증"></div>
+    <span class="muted" id="incCount"></span>
+  </div>
+
+  <section id="list" style="display:flex;flex-direction:column;gap:16px"></section>
+
+  <section class="panel-list">
+    <div class="box"><h2 id="passedH"></h2><ul class="passlist" id="passed"></ul></div>
+    <div class="box"><h2>확인하지 못한 것</h2><ul id="untested"></ul></div>
+    <div class="box"><h2>등록 방법</h2><ul>
+      <li>이슈마다 오른쪽 필드를 채우거나, 위 공통 필드를 정한 뒤 "적용"을 누릅니다. 값은 자동 저장됩니다.</li>
+      <li>Claude에게 "지라 올려"라고 하면 저장된 값으로 등록 대상 이슈를 Jira에 만들고 첨부파일까지 올립니다.</li>
+      <li>직접 올릴 때는 "제목 복사", "본문 복사(Markdown)"를 쓰고, 첨부파일은 각 파일의 "저장"으로 내려받습니다.</li>
+      <li id="tokLegend"></li>
+    </ul></div>
+  </section>
+</div>
+<dialog id="lb"><div class="frame"><img id="lbImg" alt=""><div class="row" style="justify-content:space-between"><span class="muted" id="lbCap"></span><button class="btn small" id="lbClose" type="button">닫기</button></div></div></dialog>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById('data').textContent);
+const FIELDS = ['include', 'notBug', 'notBugReason', 'parent', 'priority', 'fixVersion', 'sprint', 'assignee', 'labels'];
+const DEF_KEYS = ['parent', 'priority', 'fixVersion', 'sprint', 'assignee', 'labels', 'account'];
+const TABS = [{ key: 'todo', label: '작업 필요' }, { key: 'all', label: '전체' }].concat(D.tabs || []);
+const SPEC = D.specLabel || '기준 문서';
+const state = { issues: {}, defaults: { labels: D.defaultLabels || '', account: D.accountDefault }, f: { status: 'all', type: 'all', proto: 'all', sev: 'all', rv: 'all' }, tab: 'todo' };
+const RVC = { '재현': 's-repro', '수정됨': 's-fixed', '변경': 's-changed', '확인 불가': 's-na' };
+const rvShort = (D.rvDate || '').slice(5).replace('-', '/');
+const rvLabel = i => i.rv ? rvShort + ' ' + i.rv.status + (i.rv.code ? ' (코드 확인)' : '') : '';
+try { const tb = localStorage.getItem('jira_tab'); if (TABS.some(x => x.key === tb)) state.tab = tb; } catch (e) {}
+const isTodo = i => !i.rv || i.rv.status !== '수정됨';
+const inTab = i => state.tab === 'all' || (state.tab === 'todo' ? isTodo(i) : i.tab === state.tab);
+D.issues.forEach(i => state.issues[i.id] = { include: true, notBug: false, notBugReason: '', parent: '', priority: '', fixVersion: '', sprint: '', assignee: '', labels: '' });
+let db = null;
+const $ = id => document.getElementById(id);
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function toast(t) { const d = document.createElement('div'); d.className = 'toast'; d.textContent = t; document.body.appendChild(d); setTimeout(() => d.remove(), 1800); }
+async function copy(text, label) { try { await navigator.clipboard.writeText(text); toast(label + ' 복사됨'); } catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast(label + ' 복사됨'); } catch (x) { toast('복사가 막혔어요. 직접 선택해 복사해 주세요.'); } ta.remove(); } }
+
+const typeLabel = i => i.type === 'imp' ? '개선' : '버그';
+const protoLabel = i => i.proto ? SPEC + ' 관련' : SPEC + ' 무관';
+
+// ---------- body ----------
+function rvCurls(i) { const out = []; ((i.rv && i.rv.curl) || []).forEach(k => (D.curls[k] || []).forEach((x, n) => out.push(Object.assign({ key: k + '#' + n }, x)))); return out; }
+function curlsOf(i) { const out = []; (i.curl || []).forEach(k => (D.curls[k] || []).forEach((x, n) => out.push(Object.assign({ key: k + '#' + n }, x)))); return out; }
+function bodyMd(i) {
+  const acc = state.defaults.account || '';
+  const L = [];
+  L.push('## 환경정보');
+  L.push('* 환경: ' + i.env);
+  L.push('* URL: ' + i.url);
+  if (acc) L.push('* 계정: ' + acc);
+  L.push('* 구분: ' + typeLabel(i) + ' / ' + protoLabel(i) + (i.protoRef ? ' (' + i.protoRef + ')' : ''));
+  L.push(''); L.push('## 상세내용'); L.push('');
+  (i.media || []).forEach(m => L.push((/\.webm$/.test(m) ? '동영상: ' : '') + '!' + m + '|width=360!'));
+  L.push('');
+  L.push('* 재현 방법');
+  i.steps.forEach((s, k) => L.push('    ' + (k + 1) + '. ' + s));
+  L.push('* 현재 상황: ' + i.actual);
+  L.push('* 기대결과: ' + i.expected);
+  if (i.protoNote) L.push('* ' + SPEC + ': ' + i.protoNote);
+  if (i.note) L.push('* 참고: ' + i.note);
+  curlsOf(i).forEach(x => { L.push(''); L.push('### curl — ' + x.title); L.push('```'); L.push(x.cmd); L.push('```'); if (x.note) L.push(x.note); L.push('### 응답'); L.push('```'); L.push(x.resp); L.push('```'); });
+  if (i.rv) { L.push(''); L.push('## 재검증 (' + D.rvDate + ') — ' + i.rv.status); L.push(i.rv.note); i.rv.media.forEach(m => L.push('!' + m + '|width=360!')); rvCurls(i).forEach(x => { L.push(''); L.push('### curl — ' + x.title); L.push('```'); L.push(x.cmd); L.push('```'); L.push('### 응답'); L.push('```'); L.push(x.resp); L.push('```'); }); }
+  L.push(''); L.push('---'); L.push(D.footer + ' ' + i.id + (i.rv ? ' · 재검증 ' + D.rvDate : ''));
+  return L.join('\n');
+}
+function thumbsHtml(list) { return '<div class="media">' + list.map(m => { const src = 'media/' + m; return `<figure><button class="thumb" type="button" data-src="${esc(src)}" data-cap="${esc(m)}" aria-label="${esc(m)} 크게 보기"><img src="${esc(src)}" alt="" loading="lazy"></button><figcaption><span>${esc(m)}</span><button class="linkbtn dl" type="button" data-src="${esc(src)}" data-name="${esc(m)}">저장</button></figcaption></figure>`; }).join('') + '</div>'; }
+function rvHtml(i) {
+  if (!i.rv) return '';
+  let h = `<div class="rvbox ${RVC[i.rv.status]}"><p><b>${esc(D.rvDate)} 재검증 · ${esc(i.rv.status)}${i.rv.code ? ' (화면 대신 배포 코드로 확인)' : ''}</b></p><p>${esc(i.rv.note)}</p>`;
+  if (i.rv.media.length) h += thumbsHtml(i.rv.media);
+  const rc = rvCurls(i);
+  if (rc.length) h += '<details><summary>재검증 curl ' + rc.length + '개</summary>' + rc.map(x => `<h4>curl · ${esc(x.title)} <button class="btn small cp" type="button" data-k="${esc(x.key)}">curl 복사</button></h4><pre>${esc(x.cmd)}</pre>` + (x.note ? `<p class="muted">${esc(x.note)}</p>` : '') + `<h4>응답</h4><pre>${esc(x.resp)}</pre>`).join('') + '</details>';
+  return h + '</div>';
+}
+function bodyHtml(i) {
+  const acc = state.defaults.account || '';
+  let h = rvHtml(i) + '<h3>환경정보</h3><ul><li>환경: ' + esc(i.env) + '</li><li>URL: <span class="mono">' + esc(i.url) + '</span></li>' + (acc ? '<li>계정: ' + esc(acc) + '</li>' : '') + '</ul>';
+  h += '<h3>상세내용</h3>';
+  if ((i.media || []).length) h += '<div class="media">' + i.media.map(m => { const src = 'media/' + m; const isV = /\.webm$/.test(m); return '<figure>' + (isV ? `<video src="${esc(src)}" controls muted playsinline preload="metadata"></video>` : `<button class="thumb" type="button" data-src="${esc(src)}" data-cap="${esc(m)}" aria-label="${esc(m)} 크게 보기"><img src="${esc(src)}" alt="" loading="lazy"></button>`) + `<figcaption><span>${esc(m)}</span><button class="linkbtn dl" type="button" data-src="${esc(src)}" data-name="${esc(m)}">저장</button></figcaption></figure>`; }).join('') + '</div>';
+  h += '<ul><li><b>재현 방법</b><ol>' + i.steps.map(s => '<li>' + esc(s) + '</li>').join('') + '</ol></li><li><b>현재 상황</b>: ' + esc(i.actual) + '</li><li><b>기대결과</b>: ' + esc(i.expected) + '</li>' + (i.note ? '<li><b>참고</b>: ' + esc(i.note) + '</li>' : '') + '</ul>';
+  if (i.protoNote) h += '<p class="protonote"><b>' + esc(SPEC) + ' ' + esc(i.protoRef || '') + '</b> ' + esc(i.protoNote) + '</p>';
+  curlsOf(i).forEach(x => { h += `<h4>curl · ${esc(x.title)} <button class="btn small cp" type="button" data-k="${esc(x.key)}">curl 복사</button></h4><pre>${esc(x.cmd)}</pre>` + (x.note ? `<p class="muted">${esc(x.note)}</p>` : '') + `<h4>응답</h4><pre>${esc(x.resp)}</pre>`; });
+  h += '<hr><p class="muted">' + esc(D.footer) + ' ' + esc(i.id) + '</p>';
+  return h;
+}
+
+// ---------- list ----------
+const reasonOpen = {};
+function visible(i) {
+  const s = state.issues[i.id], f = state.f;
+  if (!inTab(i)) return false;
+  if (f.status === 'inc' && !s.include) return false;
+  if (f.status === 'exc' && (s.include || s.notBug)) return false;
+  if (f.status === 'nb' && !s.notBug) return false;
+  if (f.type !== 'all' && i.type !== f.type) return false;
+  if (f.proto === 'y' && !i.proto) return false;
+  if (f.proto === 'n' && i.proto) return false;
+  if (f.sev !== 'all' && i.sev !== f.sev) return false;
+  if (f.rv !== 'all' && (!i.rv || i.rv.status !== f.rv)) return false;
+  return true;
+}
+function render() {
+  const list = $('list'); list.innerHTML = '';
+  const shown = D.issues.filter(visible);
+  if (!shown.length) { const p = document.createElement('p'); p.className = 'muted'; p.textContent = '조건에 맞는 이슈가 없어요. 위 필터를 바꿔 보세요.'; list.appendChild(p); }
+  shown.forEach(i => {
+    const s = state.issues[i.id];
+    const el = document.createElement('article'); el.className = 'issue' + (s.notBug ? ' isnb' : ''); el.id = i.id;
+    el.innerHTML = `<div class="main">${s.notBug ? `<div class="nbbar">버그 아님 · Jira에 올리지 않아요${(s.notBugReason || reasonOpen[i.id]) ? `<input id="${i.id}_notBugReason" value="${esc(s.notBugReason)}" placeholder="사유">` : `<button class="linkbtn" type="button" data-act="reason">사유 추가</button>`}</div>` : ''}<div class="ihead"><span class="pill ${i.sev}">${i.sev}</span><span class="tagp ${i.type === 'imp' ? 'imp' : 'bug'}">${typeLabel(i)}</span><span class="tagp ${i.proto ? 'proto' : 'noproto'}">${protoLabel(i)}${i.protoRef ? ' · ' + esc(i.protoRef) : ''}</span>${i.rv ? `<span class="rvpill ${RVC[i.rv.status]}">${esc(rvLabel(i))}</span>` : ''}<span class="tag mono">${i.id}</span><span class="tag">${esc(i.area)}</span><h2>${esc(i.title)}</h2></div>
+      <div class="row"><button class="btn small" type="button" data-act="title">제목 복사</button><button class="btn small" type="button" data-act="body">본문 복사 (Markdown)</button><button class="btn small nb" type="button" data-act="nb" aria-pressed="${s.notBug}">${s.notBug ? '버그 아님 취소' : '버그 아님'}</button></div>
+      <div class="desc">${bodyHtml(i)}</div></div>
+      <aside class="side"><label class="inc"><input type="checkbox" id="${i.id}_include" ${s.include ? 'checked' : ''}> Jira 등록 대상</label>
+        <div class="fixed"><h3>고정한 필드</h3>
+        ${[['parent', '상위 항목', ''], ['priority', '우선 순위', ''], ['fixVersion', '수정 버전', ''], ['sprint', 'Sprint', ''], ['assignee', '담당자', '']].map(([k, l, ph]) => `<div class="f"><label for="${i.id}_${k}">${l}</label><input id="${i.id}_${k}" ${k === 'priority' ? 'list="prioList"' : ''} value="${esc(s[k])}" placeholder="${esc(ph || ('공통: ' + (state.defaults[k] || '-')))}"></div>`).join('')}
+        <h3>세부 사항</h3>
+        <div class="f"><label for="${i.id}_labels">레이블</label><input id="${i.id}_labels" value="${esc(s.labels)}" placeholder="공통: ${esc(state.defaults.labels || '')}"></div>
+        <p class="muted" style="font-size:12px">권장 심각도 ${i.sev}. 빈 칸은 공통 필드 값을 씁니다.</p>
+        </div><span class="saved" id="${i.id}_saved"></span></aside>`;
+    list.appendChild(el);
+    el.querySelector('[data-act="title"]').onclick = () => copy(i.title, '제목');
+    el.querySelector('[data-act="body"]').onclick = () => copy(bodyMd(i), '본문');
+    el.querySelector('[data-act="nb"]').onclick = () => { const on = !s.notBug; s.notBug = on; s.include = !on; writeIssue(i.id); render(); toast(on ? i.id + ' 버그 아님으로 표시했어요' : i.id + ' 다시 등록 대상으로 돌렸어요'); };
+    const ra = el.querySelector('[data-act="reason"]'); if (ra) ra.onclick = () => { reasonOpen[i.id] = true; render(); const r = $(i.id + '_notBugReason'); r && r.focus(); };
+    el.querySelectorAll('.cp').forEach(b => b.onclick = () => { const x = curlsOf(i).concat(rvCurls(i)).find(c => c.key === b.dataset.k); x && copy(x.cmd, 'curl'); });
+    el.querySelectorAll('.thumb[data-src]').forEach(b => b.onclick = () => { $('lbImg').src = b.dataset.src; $('lbCap').textContent = b.dataset.cap; $('lb').showModal(); });
+    el.querySelectorAll('.dl').forEach(b => b.onclick = () => saveFile(b.dataset.src, b.dataset.name));
+    FIELDS.forEach(k => { const inp = $(i.id + '_' + k); if (!inp) return; inp.addEventListener(k === 'include' ? 'change' : 'input', () => { state.issues[i.id][k] = k === 'include' ? inp.checked : inp.value; if (k === 'include' && inp.checked && state.issues[i.id].notBug) { state.issues[i.id].notBug = false; queueSave(i.id); render(); return; } queueSave(i.id); counts(); }); });
+  });
+  counts();
+}
+function counts() { const T = D.issues.filter(inTab), n = T.filter(i => state.issues[i.id].include).length, nb = T.filter(i => state.issues[i.id].notBug).length, v = D.issues.filter(visible).length; $('incCount').textContent = `보이는 ${v}건 · 등록 대상 ${n} / ${T.length}건` + (nb ? ` · 버그 아님 ${nb}건` : ''); }
+$('lbClose').onclick = () => $('lb').close();
+
+// ---------- filters ----------
+function chips(boxId, key, opts) {
+  const box = $(boxId); box.innerHTML = '';
+  opts.forEach(([v, l]) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'chip'; b.textContent = l; b.setAttribute('aria-pressed', state.f[key] === v ? 'true' : 'false'); b.onclick = () => { state.f[key] = v; box.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', 'false')); b.setAttribute('aria-pressed', 'true'); render(); }; box.appendChild(b); });
+}
+const cnt = fn => D.issues.filter(i => inTab(i) && fn(i)).length;
+function buildChips() {
+chips('fStatus', 'status', [['all', '전체'], ['inc', '등록 대상'], ['exc', '제외'], ['nb', '버그 아님']]);
+chips('fType', 'type', [['all', '버그+개선'], ['bug', `버그 ${cnt(i => i.type === 'bug')}`], ['imp', `개선 ${cnt(i => i.type === 'imp')}`]]);
+$('fProto').hidden = !D.issues.some(i => i.proto);
+chips('fProto', 'proto', [['all', SPEC + ' 전체'], ['y', `관련 ${cnt(i => i.proto)}`], ['n', `무관 ${cnt(i => !i.proto)}`]]);
+chips('fSev', 'sev', [['all', '심각도 전체'], ['P1', `P1 ${cnt(i => i.sev === 'P1')}`], ['P2', `P2 ${cnt(i => i.sev === 'P2')}`], ['P3', `P3 ${cnt(i => i.sev === 'P3')}`]]);
+chips('fRv', 'rv', [['all', '재검증 전체']].concat(['재현', '수정됨', '변경', '확인 불가'].filter(s => cnt(i => i.rv && i.rv.status === s)).map(s => [s, `${s} ${cnt(i => i.rv && i.rv.status === s)}`])));
+}
+function showTab() {
+  TABS.forEach(({ key: k }) => { const b = $('tab_' + k); b.setAttribute('aria-selected', state.tab === k ? 'true' : 'false'); b.tabIndex = state.tab === k ? 0 : -1; $('tabN_' + k).textContent = D.issues.filter(i => k === 'all' || (k === 'todo' ? isTodo(i) : i.tab === k)).length + '건'; });
+  $('lede').textContent = (D.ledes || {})[state.tab] || (D.ledes || {}).all || '';
+  const T = D.issues.filter(inTab), c = s => T.filter(i => i.rv && i.rv.status === s).length;
+  $('rvSum').hidden = !D.rvDate; $('rvSum').innerHTML = '<b>' + D.rvDate + ' 재검증</b>' + ['재현', '수정됨', '변경', '확인 불가'].filter(s => c(s)).map(s => `<span class="rvpill ${RVC[s]}">${s} ${c(s)}</span>`).join('');
+  $('passed').innerHTML = D.passed.filter(r => state.tab === 'all' || state.tab === 'todo' || r.tab === state.tab).map(r => `<li><b>${esc(r.ref)}</b> ${esc(r.text)}</li>`).join('') || '<li class="muted">없음</li>';
+  $('untested').innerHTML = D.untested.filter(r => state.tab === 'all' || state.tab === 'todo' || !r.tab || r.tab === state.tab).map(r => `<li>${esc(r.text)}</li>`).join('') || '<li class="muted">없음</li>';
+  buildChips();
+}
+$('eyebrow').textContent = D.eyebrow || ''; $('h1').textContent = D.title; $('passedH').textContent = D.passedTitle || '확인했고 기대대로 동작한 것 (이슈 제외)';
+$('tokLegend').innerHTML = 'curl의 토큰: ' + (D.tokenLegend || []).map(([v, d]) => '<code>$' + esc(v) + '</code> ' + esc(d)).join(' · ') + '. 각 사이트 요청의 Authorization Bearer 값입니다.';
+$('tokLegend').hidden = !(D.tokenLegend || []).length;
+document.querySelector('.tabs').innerHTML = TABS.map(x => `<button class="tabbtn" role="tab" type="button" data-tab="${esc(x.key)}" id="tab_${esc(x.key)}">${esc(x.label)}<span class="n" id="tabN_${esc(x.key)}"></span></button>`).join('');
+Object.entries(D.fieldHints || {}).forEach(([k, v]) => { const el = $('d_' + k); if (el) el.placeholder = v; });
+document.querySelectorAll('.tabbtn').forEach(b => { b.onclick = () => { state.tab = b.dataset.tab; state.f = { status: 'all', type: 'all', proto: 'all', sev: 'all', rv: 'all' }; try { localStorage.setItem('jira_tab', state.tab); } catch (e) {} showTab(); render(); }; b.onkeydown = e => { if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { const order = TABS.map(x => x.key), ix = order.indexOf(b.dataset.tab), o = order[(ix + (e.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length]; $('tab_' + o).click(); $('tab_' + o).focus(); } }; });
+showTab();
+
+// ---------- defaults ----------
+function fillDefaults() { DEF_KEYS.forEach(k => { const el = $('d_' + k); if (el && document.activeElement !== el) el.value = state.defaults[k] || ''; }); }
+function readDefaults() { DEF_KEYS.forEach(k => state.defaults[k] = $('d_' + k).value.trim()); }
+$('saveDef').onclick = async () => { readDefaults(); await saveDefaults(); render(); };
+$('applyAll').onclick = async () => {
+  readDefaults(); await saveDefaults();
+  const keys = ['parent', 'priority', 'fixVersion', 'sprint', 'assignee', 'labels'];
+  for (const i of D.issues) { if (!inTab(i) || !state.issues[i.id].include) continue; keys.forEach(k => { if (state.defaults[k]) state.issues[i.id][k] = state.defaults[k]; }); await writeIssue(i.id); }
+  render(); toast('공통 필드를 등록 대상 이슈에 적용했어요');
+};
+DEF_KEYS.forEach(k => $('d_' + k).addEventListener('change', async () => { readDefaults(); await saveDefaults(); if (k === 'account') render(); }));
+
+// ---------- persistence ----------
+const timers = {};
+function queueSave(id) { clearTimeout(timers[id]); $(id + '_saved') && ($(id + '_saved').textContent = '저장 대기…'); timers[id] = setTimeout(() => writeIssue(id), 700); }
+async function writeIssue(id) {
+  const body = {}; FIELDS.forEach(k => body[k] = state.issues[id][k]); body.updatedAt = new Date().toISOString();
+  const s = $(id + '_saved');
+  if (db) { try { await db.doc('issues/' + id).set(body); s && (s.textContent = '저장됨'); } catch (e) { s && (s.textContent = '저장 실패: ' + (e.code || '')); } }
+  else { try { localStorage.setItem('jira_' + id, JSON.stringify(body)); s && (s.textContent = '이 브라우저에만 저장됨'); } catch (e) {} }
+}
+async function saveDefaults() {
+  const body = Object.assign({}, state.defaults, { updatedAt: new Date().toISOString() });
+  if (db) { try { await db.doc('settings/defaults').set(body); $('defSaved').textContent = '저장됨'; } catch (e) { $('defSaved').textContent = '저장 실패: ' + (e.code || ''); } }
+  else { try { localStorage.setItem('jira_defaults', JSON.stringify(body)); $('defSaved').textContent = '이 브라우저에만 저장됨'; } catch (e) {} }
+}
+async function saveFile(src, name) {
+  try { const dl = await claude.use('downloads'); if (!dl) { toast('이 화면에서는 저장할 수 없어요'); return; } const blob = await (await fetch(src)).blob(); await dl.save({ filename: name, data: blob }); }
+  catch (e) { if (e && e.code === 'declined') return; toast('저장하지 못했어요' + (e && e.code ? ' (' + e.code + ')' : '')); }
+}
+
+fillDefaults(); render();
+(async () => {
+  const timer = setTimeout(() => { if (!db) { $('dbStatus').textContent = '필드 저장소에 연결하지 못했어요. 입력값은 이 브라우저에만 저장됩니다.'; $('dbDot').className = 'dot off'; } }, 10000);
+  try { db = window.claude && claude.use ? await claude.use('db') : null; } catch (e) { db = null; }
+  if (!db) {
+    clearTimeout(timer); $('dbStatus').textContent = '필드 저장소를 쓸 수 없어 이 브라우저에만 저장됩니다.'; $('dbDot').className = 'dot off';
+    try { const d = JSON.parse(localStorage.getItem('jira_defaults') || 'null'); if (d) Object.assign(state.defaults, d); D.issues.forEach(i => { const v = JSON.parse(localStorage.getItem('jira_' + i.id) || 'null'); if (v) Object.assign(state.issues[i.id], v); }); } catch (e) {}
+    fillDefaults(); render(); return;
+  }
+  db.doc('settings/defaults').onSnapshot(s => { if (s.exists) { Object.assign(state.defaults, s.data()); fillDefaults(); } }, () => {});
+  db.collection('issues').onSnapshot(snap => {
+    clearTimeout(timer); $('dbStatus').textContent = '필드 값은 자동 저장되고 Claude가 읽어 Jira 등록에 씁니다.'; $('dbDot').className = 'dot on';
+    let changed = false;
+    snap.docs.forEach(d => { const id = d.id; if (!state.issues[id]) return; const v = d.data(); FIELDS.forEach(k => { if (v[k] !== undefined && state.issues[id][k] !== v[k]) { const el = $(id + '_' + k); if (el && document.activeElement === el) return; state.issues[id][k] = v[k]; changed = true; } }); });
+    if (changed) render();
+  }, e => { $('dbStatus').textContent = '필드 저장소 연결이 끊겼어요 (' + e.code + ').'; $('dbDot').className = 'dot off'; });
+})();
+</script>
