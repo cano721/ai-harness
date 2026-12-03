@@ -93,6 +93,7 @@ design-stack
 workflow-publish-auto
 workflow-publish-ci-state
 workflow-stop
+workflow-wait
 workflow-feature-claude
 workflow-polish-layout-sibling
 workflow-release-deploy
