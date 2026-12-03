@@ -63,6 +63,13 @@
 #   - 이슈 입력(start --issue, #714): 요청문을 이슈 소스 어댑터(scripts/issue-source.sh)의 fetch 결과로 만들고 상태 .issue에 출처·ID를 남긴다.
 #     본문은 <issue-data> 데이터 블록에 넣는다. publish에 이슈 참조를 지시하고, 결과가 정해진 종착(done·사람 판단)에서 수용 기준 대조 코멘트를 한 번 단다.
 #     이슈 쓰기(상태 라벨·코멘트·PR 링크)가 실패해도 런은 막지 않는다.
+#   - 권한 경계(guard, #710): 무인 autofix(scripts/autofix-auto.sh)는 start --guard <file>로 노드 세션의 권한 목록을 넘긴다.
+#     러너는 검증한 값을 state의 policy.guard에 두고 resume·approve·revise도 그 값을 다시 읽는다(끄는 옵션·환경변수 없음).
+#     guard 실행의 쓰기·명령 노드는 무제한 Bash 대신 guard allow만 dontAsk로 허용하고, disallow·settings(자격증명 env 비우기)를 붙이며,
+#     세션 환경에서 unset_env를 빼고 HM_INTERNAL_SESSION=1로 띄운다. guard는 명령 단위 허용 목록이 있는 claude 런타임만 받는다.
+#     러너가 bash -c로 돌리는 Brief의 checks·final_checks도 guard allow의 Bash 패턴 안이어야 한다 — 밖이면 정책 승인을 하지 않고,
+#     사람이 승인하지 않은 채 검사에 닿으면 하나도 돌리지 않고 user_decision으로 끝난다(Brief는 외부 입력을 읽은 노드가 쓴다).
+#     guard 실행의 러너 자신은 무인(unattended)이 아니다 — 개인 자동화 단계(HM_DELIVERY_LEVEL)대로 merge 노드가 병합한다.
 #   - 기다림(wait, #704): 세션과 분리해 띄운 러너의 끝을 상태에 기록된 러너 프로세스(.process.pid·lstart)로 기다리고, 결과 한 줄과
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
@@ -91,6 +98,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
           [--check "<검증 명령>"]...                    Brief(review는 수리 범위)가 제안한 검증에 더할 명령
           [--monitor-error <file>]                      고치는 모니터링 에러(/autofix candidates의 한 줄). 단계 deploy에서 merge_policy.verify의 monitor가 병합 뒤 재발 추적에 올린다
           [--investigation <file>]                      bug-fix만: /investigate의 조사 보고. 그래프에 triage → brief 전이가 있으면 triage·reproduce를 건너뛴다
+          [--guard <file>]                              노드 세션 권한 경계(JSON: allow·disallow·unset_env·settings·branch_prefix). 무인 autofix가 넘긴다.
+                                                        claude 런타임만 받고, state에 남아 resume·approve·revise도 같은 제한을 쓴다. guard 실행은 무인 실행이 아니다
           [--version <x.y.z>]                           release만: 릴리스할 버전. 없으면 plan 노드가 제안한다. release는 --request를 생략할 수 있다
   revise  --feedback "<바꿀 점>"                         승인 대기 중인 Brief를 피드백으로 다시 만든다. 그래프에 deliver → brief(brief_revised)가 있으면
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
@@ -149,6 +158,7 @@ FEEDBACK=""
 WORKFLOW=""
 CLI_CHECKS=()
 MONITOR_ERROR=""
+GUARD_FILE=""
 INVESTIGATION_FILE=""
 ACCEPT_CHANGES=""
 SELECT=""
@@ -188,6 +198,7 @@ while (($#)); do
       shift 2 ;;
     --check) [[ $# -ge 2 ]] || usage; CLI_CHECKS+=("$2"); shift 2 ;;
     --monitor-error) [[ $# -ge 2 && -f "$2" ]] || usage; MONITOR_ERROR="$(<"$2")"; shift 2 ;;
+    --guard) [[ $# -ge 2 && -f "$2" ]] || usage; GUARD_FILE="$2"; shift 2 ;;
     --investigation) [[ $# -ge 2 && -s "$2" ]] || usage; INVESTIGATION_FILE="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift 2 ;;
     -h|--help) usage ;;
     *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
@@ -219,10 +230,23 @@ fi
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
 [[ -z "$REASON" || "$CMD" == stop ]] || { printf -- '--reason is an option of stop\n' >&2; exit 2; }
+[[ -z "$GUARD_FILE" || "$CMD" == start ]] || { printf -- '--guard is an option of start; resume, approve, and revise reuse the guard stored in the run\n' >&2; exit 2; }
 [[ -z "$WAIT_TIMEOUT" || "$CMD" == wait ]] || { printf -- '--timeout is an option of wait\n' >&2; usage; }
 [[ -z "$WAIT_TIMEOUT" || "$WAIT_TIMEOUT" =~ ^[0-9]+$ ]] || { printf -- '--timeout must be a whole number of seconds (0 or more), not %s\n' "$WAIT_TIMEOUT" >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
+# 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.
+GUARD_JSON=null
+if [[ -n "$GUARD_FILE" ]]; then
+  GUARD_JSON="$(jq -c 'def strs: type == "array" and all(.[]; type == "string" and length > 0 and (test("\n") | not));
+    if type == "object" and (.allow | strs) and (.allow | length > 0) and (.disallow | strs) and (.unset_env | strs)
+      and all(.unset_env[]; test("^[A-Za-z_][A-Za-z0-9_]*$")) and (.settings | type == "object")
+      and (.branch_prefix | type == "string" and test("^[A-Za-z0-9._-]+/$"))
+      and (.pr_tool == null or (.pr_tool | type == "string" and test("^/[^\\s]+$")))
+    then {allow, disallow, unset_env, settings, branch_prefix} + (if .pr_tool == null then {} else {pr_tool} end) else empty end' "$GUARD_FILE" 2>/dev/null || true)"
+  [[ -n "$GUARD_JSON" ]] \
+    || { printf -- '--guard needs a JSON object with allow, disallow, unset_env (arrays of one-line strings), settings (object), branch_prefix (like fix/), and an optional pr_tool (absolute path without spaces)\n' >&2; exit 2; }
+fi
 REPO="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || { printf 'not a git repository: %s\n' "$REPO" >&2; exit 2; }
 
 # 되돌림 검사(#601): head가 base의 최근 변경을 옛 내용으로 되돌리거나(규칙 a) base에 최근 추가된 남의 changelog.d 조각을 지웠는지(규칙 b).
@@ -490,9 +514,10 @@ now_utc() {
 # 이어 가는 명령이 시작 판단에 쓰는 값도 같은 jq로 읽는다(#640). 아래 resume 분기까지 이 러너는 상태를 쓰지 않는다.
 run_workflow="" RUN_RUNTIME="" run_pid="" run_lstart="" run_child_pgid="" run_child_lstart="" run_approval="" run_node="" run_awaiting=""
 if [[ "$CMD" != start && -f "$STATE" ]]; then
+  # 권한 경계는 start가 남긴 state 값만 쓴다 — 이어 가는 명령에는 바꾸거나 끄는 길이 없다(#710).
   run_fields="$(state_fields '(.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
-    (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // "")')"
-  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting <<<"$run_fields"
+    (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.policy.guard // null | tojson)')"
+  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting GUARD_JSON <<<"$run_fields"
   unset run_fields
   [[ -z "$WORKFLOW" || "$WORKFLOW" == "$run_workflow" ]] \
     || { printf 'run %s is a %s run, not %s\n' "$RUN_ID" "$run_workflow" "$WORKFLOW" >&2; exit 2; }
@@ -924,10 +949,52 @@ run_tee() { # log command... → 출력을 사람이 보는 stderr와 로그에 
   "$@" 2>&1 | tee "$file" >&2
 }
 in_repo() { cd "$REPO" && "$@"; }
+# 권한 경계(#710)를 claude 인자·세션 환경으로 펼친다. guard 실행에서 처음 쓸 때 한 번만 읽는다(guard 없는 실행은 jq를 더 부르지 않는다).
+GUARD_ALLOW=() GUARD_DISALLOW=() GUARD_ENV=() GUARD_SETTINGS="" GUARD_LOADED=""
+guard_load() {
+  [[ -z "$GUARD_LOADED" ]] || return 0
+  local kind value
+  while IFS=$'\t' read -r kind value; do
+    case "$kind" in
+      A) GUARD_ALLOW+=("$value") ;;
+      D) GUARD_DISALLOW+=("$value") ;;
+      U) GUARD_ENV+=(-u "$value") ;;
+      S) GUARD_SETTINGS="$value" ;;
+    esac
+  done <<<"$(jq -r '(.allow[] | "A\t" + .), (.disallow[] | "D\t" + .), (.unset_env[] | "U\t" + .), ("S\t" + (.settings | tojson))' <<<"$GUARD_JSON")"
+  GUARD_LOADED=1
+}
+# guard 실행에서 러너가 bash -c로 돌릴 검사 명령(Brief의 checks·final_checks)도 노드 세션과 같은 Bash 허용 목록 안이어야 한다.
+# Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 목록 밖 명령은 정책 승인이나 러너 실행으로 통과시키지 않는다.
+# 셸 제어 문자(; & | < > ` $ 괄호 줄바꿈)가 든 명령은 패턴의 *가 그 뒤를 삼키지 못하게 목록 밖으로 본다.
+guard_check_gaps() { # commands-json → 허용 목록 밖 명령(한 줄에 하나). guard가 없으면 출력 없음
+  [[ "$GUARD_JSON" != null ]] || return 0
+  # shellcheck disable=SC2016  # jq 프로그램의 $·백틱을 문자 그대로 넘긴다
+  jq -r --argjson c "$1" '[.allow[] | select(startswith("Bash(") and endswith(")")) | .[5:-1]
+      | if endswith(":*") then .[:-2] + "*" else . end
+      | "^" + (gsub("(?<x>[.^$+?()\\[\\]{}|\\\\])"; "\\\(.x)") | gsub("\\*"; ".*")) + "$"] as $re
+    | $c[] | select(test("[;&|<>`$()\\n\\r]") or (. as $cmd | any($re[]; . as $r | $cmd | test($r)) | not))' <<<"$GUARD_JSON"
+}
+# pr_tool이 있으면 PR도 그 도구로 연다: guard는 curl 같은 명령을 막아 /bitbucket 같은 PR 도구가 돌지 않는다(GitHub 밖 호스트).
+guard_publish_rule() { # guard 실행의 publish 지시: push 허용 목록이 이 접두어의 브랜치만 받는다
+  [[ "$GUARD_JSON" != null ]] || return 0
+  local prefix tool
+  prefix="$(jq -r '.branch_prefix' <<<"$GUARD_JSON")"
+  tool="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
+  printf '\n- The work branch name must start with %s (for example %s<short-summary>); this run may push only branches under %s.' "$prefix" "$prefix" "$prefix"
+  [[ -n "$tool" ]] || return 0
+  printf '\n- This run denies commands outside its allow list, so PR tools that call curl or other CLIs (such as /bitbucket) do not work here. Open the pull request with %s --ready --base %s --title "<title>" --body-file <file> (it handles GitHub and Bitbucket; --ready opens it as ready for review, because the merge node never merges a draft, and the allow list accepts only --ready for opening); write the body file outside the repository (for example under /tmp), because an untracked file left in the repository fails publish. Find an already open PR for this branch with %s --list-open. Never call %s --merge or --decline.' \
+    "$tool" "${RV_BASE:-<base>}" "$tool" "$tool"
+}
 claude_session() { # label args... — 세션 출력은 도구 호출 줄과 result만 남긴다(stream_progress)
-  local label="$1"
+  local label="$1" envp=(env)
   shift
-  (cd "$REPO" && AI_HARNESS_HEADLESS=1 claude "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
+  # guard 실행의 노드 세션은 모니터링 자격증명을 빼고 내부 세션(하네스 지표·harvest에서 제외)으로 표시한다.
+  if [[ "$GUARD_JSON" != null ]]; then
+    guard_load
+    envp+=(${GUARD_ENV[@]+"${GUARD_ENV[@]}"} HM_INTERNAL_SESSION=1)
+  fi
+  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 claude "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
 }
 stop_run() { # reason
   local status node pid pgid child targets
@@ -1075,13 +1142,29 @@ run_agent() {
       # --tools는 내장 도구만 제한한다. MCP 도구(IDE 파일 편집 등)는 --strict-mcp-config로 함께 끈다.
       # 쓰기 노드는 Agent로 프로젝트 페르소나에 위임할 수 있다.
       local args=(-p --strict-mcp-config --output-format stream-json --verbose)
-      if [[ "$writable" == true ]]; then
+      if [[ "$GUARD_JSON" != null && ( "$writable" == true || "$commands" == true ) ]]; then
+        # 권한 경계(#710): 무제한 Bash 대신 guard의 허용 목록만 묻지 않고 허용한다(dontAsk — 그 밖은 거부). 읽기 전용 노드는 아래에서 금지 목록만 더한다.
+        guard_load
+        if [[ "$writable" == true ]]; then
+          args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent")
+        else
+          args+=(--tools "Read,Grep,Glob,Bash")
+        fi
+        args+=(--permission-mode dontAsk --allowedTools "${GUARD_ALLOW[@]}")
+        ((${#GUARD_DISALLOW[@]} == 0)) || args+=(--disallowedTools "${GUARD_DISALLOW[@]}")
+        args+=(--settings "$GUARD_SETTINGS")
+      elif [[ "$writable" == true ]]; then
         args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent" --permission-mode acceptEdits --allowedTools "Bash")
       elif [[ "$commands" == true ]]; then
         # 재현·원격 CI 조회·화면 검증은 명령이 필요하다. 작업 트리를 바꾸면 run_node의 지문 비교가 멈춘다.
         args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --allowedTools "Bash")
       else
         args+=(--tools "Read,Grep,Glob" --permission-mode dontAsk)
+        # 읽기 노드도 외부 입력(에러 본문)을 읽는다. guard 실행이면 데이터 디렉토리·자격증명 읽기 금지를 같이 건다.
+        if [[ "$GUARD_JSON" != null ]]; then
+          guard_load
+          ((${#GUARD_DISALLOW[@]} == 0)) || args+=(--disallowedTools "${GUARD_DISALLOW[@]}")
+        fi
       fi
       [[ -n "$schema" ]] && args+=(--json-schema "$(<"$schema")")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
@@ -1183,6 +1266,14 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   has_passes="${lines%%$'\n'*}"
   lines="${lines#*$'\n'}"
   lines="${lines%x}"
+  # guard 실행(#710): 허용 목록 밖 검사 명령은 사람이 직접 승인한 Brief에서만 돌린다. 정책 승인·승인 없음이면 하나도 돌리지 않고 사람에게 넘긴다.
+  if [[ "$GUARD_JSON" != null ]]; then
+    local gaps
+    gaps="$(guard_check_gaps "$(printf '%s' "$lines" | jq -Rsc 'split("\n") | map(select(length > 0))')")"
+    if [[ -n "$gaps" ]] && ! jq -e '.approval.source // "" | IN("terminal", "claude-transcript", "codex-transcript")' "$STATE" >/dev/null; then
+      finish user_decision "check commands fall outside the guard allow list, so the driver ran none of them: $(printf '%s' "$gaps" | paste -sd ';' - | sed 's/;/ ; /g'). A person must review them (revise the checks, or approve the brief in a terminal)"
+    fi
+  fi
   while IFS= read -r cmd; do
     if is_full_regression "$cmd"; then full="$cmd"; break; fi
   done <<<"$lines"
@@ -1761,7 +1852,7 @@ You are the publish node. The approved change below passed the checks the driver
 - pr-only or merge: push the work branch with a normal push that sets its upstream, then open a pull request against the base branch. Put the approved brief and the checks below in the PR body. If a pull request for this branch is already open (a repair after remote CI failed), push to it and return its URL instead of opening another.
 - direct: push the current branch with a normal push that sets its upstream; open a pull request only when the project workflow requires one.
 - If the brief has a \"결정 사항\" section, the agent made those choices without asking a person. Copy it unchanged into a PR body section titled \"결정 사항\" so a person can overturn them before merging; when no PR is opened, put it in the body of the last commit message instead.
-- Never merge (under merge the driver merges later, once the merge conditions hold), never force-push, never push to the base branch under pr-only or merge, and do not change file contents: the committed tree must equal the reviewed one.$is_line
+- Never merge (under merge the driver merges later, once the merge conditions hold), never force-push, never push to the base branch under pr-only or merge, and do not change file contents: the committed tree must equal the reviewed one.$is_line$(guard_publish_rule)
 Return only JSON matching the schema; pr_url is empty when no PR was opened.
 
 $(checks_ran_text)
@@ -2625,7 +2716,8 @@ post_merge_verify() {
         rc=0
         if [[ -n "$project" && -f "$af" ]]; then
           jq -c '.monitor_error' "$STATE" >"$RUN/monitor-error.json"
-          bash "$af" track --project "$project" --candidate "$(<"$RUN/monitor-error.json")" --pr "$(state .publish.pr_url)" \
+          # 이 실행을 띄운 autofix가 같은 시그니처를 다시 세지 않게 실행 ID를 넘긴다(#710).
+          HM_WORKFLOW_RUN_ID="$RUN_ID" bash "$af" track --project "$project" --candidate "$(<"$RUN/monitor-error.json")" --pr "$(state .publish.pr_url)" \
             >"$RUN/post-merge-monitor.log" 2>&1 </dev/null || rc=$?
         else
           rc=127
@@ -3599,6 +3691,9 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             else
               log "approval is auto, but the brief does not map every completion condition ($gap) after $MAX_BRIEF_REWRITES rewrites and the graph declares no brief_coverage_incomplete edge; waiting for a person"
             fi
+          elif [[ "$GUARD_JSON" != null ]] && gap="$(guard_check_gaps "$(state '(.checks // []) + (.final_checks // [])')")" && [[ -n "$gap" ]]; then
+            # guard 실행(#710): 허용 목록 밖 검사 명령은 러너가 bash -c로 돌리므로 정책이 승인하지 않는다. 사람이 Brief의 검사를 확인한다.
+            log "approval is auto, but check commands fall outside the guard allow list ($(printf '%s' "$gap" | paste -sd ';' - | sed 's/;/ ; /g')); waiting for a person"
           elif ! has_edge approval auto_approved_by_policy; then
             log "approval is auto, but the graph declares no auto_approved_by_policy edge; waiting for a person"
           else
@@ -4198,6 +4293,9 @@ case "$CMD" in
       *) usage ;;
     esac
     command -v "$RUNTIME" >/dev/null || { printf '%s not found\n' "$RUNTIME" >&2; exit 2; }
+    # codex는 명령 단위 허용 목록을 줄 수 없어 권한 경계를 지킬 수 없다(#710).
+    [[ "$GUARD_JSON" == null || "$RUNTIME" == claude ]] \
+      || { printf -- '--guard needs the claude runtime (codex cannot limit commands one by one); got %s\n' "$RUNTIME" >&2; exit 2; }
     refuse_claude_protected "$RUNTIME"
     # 릴리스는 manifest release_policy(태그 방식)가 있어야 시작한다. 릴리스 브랜치는 러너가 origin/<source>에서 따므로
     # 미커밋 변경이 없어야 하고, base·source 브랜치 위에서는 시작하지 않는다(그 브랜치에 커밋을 쌓지 않는다).
@@ -4390,7 +4488,7 @@ case "$CMD" in
     fp_now "$REPO_HEAD_OUT"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
-      --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" \
+      --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" --argjson guard "$GUARD_JSON" \
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
       --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" --argjson issue "$ISSUE_STATE" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
@@ -4399,8 +4497,9 @@ case "$CMD" in
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
-        policy:{git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release") | not)),
-          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate},
+        policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release") | not)),
+          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
+          + (if $guard == null then {} else {guard:$guard} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}

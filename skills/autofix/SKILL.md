@@ -5,7 +5,7 @@ description: 모니터링 도구(Sentry·Datadog·사용자 어댑터)에 쌓인
 
 # /autofix — 모니터링 기반 자동 버그 수정과 해결 검증
 
-모니터링 도구의 에러 묶음을 골라 프로젝트 `fix-bug` 워크플로로 고치고, draft PR을 연다. 병합 뒤에는 스크립트가 배포 반영과 재발 여부를 지켜보다 **해결(resolved)** 또는 **재발(regressed)** 로 판정한다. 병합은 언제나 사람이 한다.
+모니터링 도구의 에러 묶음을 골라 프로젝트 `fix-bug` 워크플로로 고치고 PR을 연다. 병합 뒤에는 스크립트가 배포 반영과 재발 여부를 지켜보다 **해결(resolved)** 또는 **재발(regressed)** 로 판정한다. 병합은 경로에 따라 다르다: 저장소에 프로젝트 러너가 있는 **러너 경로**면 개인 자동화 단계(`~/.ai-harness/config`의 `HM_DELIVERY_LEVEL_REPOS` > `HM_DELIVERY_LEVEL`)가 `merge`·`deploy`일 때 러너 merge 노드가 호스트 보호 규칙대로 병합하고 `pr`(또는 설정 없음)이면 리뷰를 거친 PR까지다. 러너가 없는 **headless 경로**는 draft PR까지만 만들고 병합은 사람이 한다. autofix 스크립트는 어느 경로에서도 따로 병합하지 않는다(sweep이 병합하던 #280 안은 러너 merge 노드로 대체됐다).
 
 경로 표기: 아래 `$ROOT` = 이 SKILL.md가 있는 디렉토리의 두 단계 상위(플러그인 루트).
 
@@ -32,7 +32,8 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 
 | 상태 | 뜻 |
 |---|---|
-| `pr_open` | draft PR이 열려 있다. 병합을 기다린다 |
+| `pr_open` | PR이 열려 있다(headless는 draft, 러너 경로는 draft 아님). 병합을 기다린다 |
+| `awaiting_approval` | 러너 경로에서 러너가 수정 계획(Brief) 승인을 기다린다 — 사람 판단. 보드 러너 카드의 `workflow-driver.sh approve --run <id>`(또는 대화의 "승인" 뒤 `resume`)로 잇는다. 이 상태인 동안 같은 에러를 다시 시작하지 않는다 |
 | `verifying` | 병합됨. 배포 반영 → 유예 → 관찰 창 동안 같은 에러가 다시 나오는지 본다 |
 | `resolved` | 관찰 창 내내 재발 없음 — 해결 확인 |
 | `regressed` | 배포 뒤에도 같은 에러가 나왔다. 다음 정기 실행이 지난 PR과 재발 근거를 넘겨 다시 고친다 |
@@ -67,6 +68,18 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 3. **재현**: 프로젝트 테스트 정책대로 이 에러를 재현하는 실패 테스트를 먼저 만든다. 테스트로 재현할 수 없으면 코드만 고치지 않는다 → 결과 `not_reproducible`(원인 가설은 보고에 남긴다).
 4. **수정**: 근본 원인을 최소 변경으로 고친다. 증상만 감추는 수정(예외 삼키기, 로그 레벨 낮추기, 모니터링 필터)은 하지 않는다. `previous.prs`가 있으면 그 수정이 왜 재발을 막지 못했는지부터 밝힌다.
 5. **검증**: 재현 테스트가 통과하고 프로젝트 검증 명령(워크플로가 정한 targeted·전체 테스트, 빌드·lint)이 통과해야 한다. 실패가 그래프 수리 한도를 넘으면 → 결과 `left_for_user`.
+
+## 무인 실행 경로
+
+정기 실행(`scripts/autofix-auto.sh sweep`)은 기준 브랜치를 checkout한 작업 전용 clone을 만들고, 그 clone에 따라 경로를 고른다.
+
+- **러너 경로**: clone에 `.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`이 있으면 `workflow-driver.sh start --workflow bug-fix --runtime claude --request "<에러 요약>" --monitor-error <후보 파일> --guard <권한 경계 파일>`로 고친다. 그래프가 review를 publish 앞에 강제하고, 리뷰 finding은 그래프 수리 한도 안에서 고치며 넘으면 사람에게 넘긴다. 후보·권한 경계 파일은 clone 밖(`~/.ai-harness/autofix/pending/`)에 둔다.
+  - 권한 경계(`--guard`): 노드 세션의 Bash는 headless와 같은 목록(빌드·테스트 도구, `HM_AUTOFIX_BASH_ALLOW`, 좁은 git — push는 `fix/*`만)에 CI 조회용 `gh pr view|checks`·`gh run view|list`와 origin에 고정된 PR 도구(`open-pr.sh`)만 더한다. PR 도구는 draft가 아닌 PR 생성(`--ready`)과 조회(`--list-open`·`--status`·`--check`)만 허용한다 — 러너 merge 노드는 draft PR을 병합하지 않기 때문이다. `gh pr create`·`gh pr merge`는 없고, `--repo`·`-R`로 다른 저장소를 겨눈 gh는 막는다. 모니터링 자격증명은 노드 세션 환경에서 지우고, 하네스 데이터 디렉토리·러너 실행 디렉토리 쓰기와 자격증명 파일 읽기는 막는다. 러너는 이 값을 실행 state에 두어 `resume`·`approve`·`revise`도 같은 제한을 쓰고, 끄는 옵션은 없다. 러너가 직접 돌리는 Brief의 검사 명령도 같은 Bash 목록 안이어야 하며, 밖이면 정책 승인 없이 사람의 승인을 기다린다(`awaiting_approval`).
+  - 결과 대응: 병합됨 → `verifying`, PR이 열리고 병합 전 → `pr_open`, 승인 대기(exit 10) → `awaiting_approval`, reproduce에서 사람 판단 → `skipped`(`not_reproducible`), 그 밖의 PR 없는 사람 판단 → `skipped`(`left_for_user`), 시작 뒤 실패·PR 없는 시간 초과 → `failed`. 실행 기록(`runs.jsonl`)의 `started`·`finished`와 시그니처에 러너 실행 ID(`runner_run`·`runner.run_id`)를 남긴다.
+  - 승인 대기·미완료·멈춤으로 끝난 러너는 clone을 남긴다(이어 가기에 필요). 다음 `verify`가 러너 state를 LLM 없이 읽어 같은 대응표로 옮기고, 러너가 끝나면 clone을 지운다. 미완료 러너를 자동으로 `resume`하지는 않는다 — PR이 있으면 PR 상태 검증이 병합을 따라간다.
+  - 단계 `deploy`에서 러너 post_merge monitor가 이 시그니처를 track하면(실행 ID를 넘긴다) 시도 횟수를 다시 세지 않는다.
+  - 러너가 run을 만들기 전에 끝나면(옛 러너의 `unknown option: --guard`, 시작 조건 불만족) 같은 clone에서 아래 headless 경로로 돌아간다.
+- **headless 경로**: 러너가 없으면 이 Skill을 `--auto`로 띄운다(아래).
 
 ## 무인 실행 (`--auto`)
 

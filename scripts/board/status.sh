@@ -338,7 +338,7 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         {kind: "runner", project: $proj, cwd: .repo, state: "blocked", at: (.finished_at // .started_at), title: $title,
          detail: "알 수 없는 상태: \(.status) (노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
       end
-    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null)}' "$s" >> "$tmp/runner.jsonl" 2>/dev/null || true
+    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null), run_id: ($st.run_id // null)}' "$s" >> "$tmp/runner.jsonl" 2>/dev/null || true
 done
 jq -s . "$tmp/runner.jsonl" > "$tmp/runner.json"
 
