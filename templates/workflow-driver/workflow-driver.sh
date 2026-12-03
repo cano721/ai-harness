@@ -1142,7 +1142,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     local gaps
     gaps="$(guard_check_gaps "$(printf '%s' "$lines" | jq -Rsc 'split("\n") | map(select(length > 0))')")"
     if [[ -n "$gaps" ]] && ! jq -e '.approval.source // "" | IN("terminal", "claude-transcript", "codex-transcript")' "$STATE" >/dev/null; then
-      finish user_decision 20 "check commands fall outside the guard allow list, so the driver ran none of them: $(printf '%s' "$gaps" | paste -sd ';' - | sed 's/;/ ; /g'). A person must review them (revise the checks, or approve the brief in a terminal)"
+      finish user_decision "check commands fall outside the guard allow list, so the driver ran none of them: $(printf '%s' "$gaps" | paste -sd ';' - | sed 's/;/ ; /g'). A person must review them (revise the checks, or approve the brief in a terminal)"
     fi
   fi
   while IFS= read -r cmd; do
