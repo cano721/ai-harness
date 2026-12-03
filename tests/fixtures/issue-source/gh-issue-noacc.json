@@ -1,0 +1,12 @@
+{
+  "number": 43,
+  "url": "https://github.com/acme/svc/issues/43",
+  "title": "Tidy the settings page",
+  "body": "설정 화면이 어수선하다.\n",
+  "labels": [],
+  "author": {
+    "login": "alice"
+  },
+  "state": "OPEN",
+  "createdAt": "2026-11-02T10:00:00Z"
+}
