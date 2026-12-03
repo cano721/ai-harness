@@ -1,0 +1,651 @@
+#!/usr/bin/env bash
+# 이슈 소스 어댑터: GitHub(gh CLI)·Jira(REST v3)·사용자 명령(command) 이슈를 한 계약으로 다룬다.
+# 이슈 기반 실행(#712)의 러너·감시 큐가 트래커마다 다른 조회·상태 전환을 몰라도 되게 한다.
+#   detect <ref>                   ref(번호·키·URL)의 출처 판별 {"source","id"}
+#   config                         해석된 설정(개인 로컬 > 기준 브랜치 manifest > origin GitHub 기본값)과 출처(from)
+#   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author}
+#   candidates --since <ISO8601>   공통 이슈 객체 배열(생성 시각 오름차순)
+#   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). 완료 이슈는 바꾸지 않는다
+#   comment <ref> <file>           파일 본문을 코멘트로 단다
+#   comments <ref> [--since <ISO>] [{id,author,body,created}]
+#   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
+# 종료 코드(monitor-fetch.sh와 같다): 2 인자 오류, 3 요청 실패, 4 설정·자격증명 오류, 5 설정 없음(그 출처를 쓸 수 없음).
+# 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib.sh
+source "$DIR/lib.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  issue-source.sh detect <ref>
+  issue-source.sh config
+  issue-source.sh fetch <ref>
+  issue-source.sh candidates --since <ISO8601>
+  issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
+  issue-source.sh comment <ref> <file>
+  issue-source.sh comments <ref> [--since <ISO8601>]
+  issue-source.sh link_pr <ref> <url>
+ref: 123 · #123 (GitHub), ABC-123 (Jira, HM_ISSUE_RE), 이슈 URL. command 설정이면 URL이 아닌 ref는 모두 command로 간다.
+env:
+  HM_ISSUE_HTTP   테스트용 HTTP 실행기: "<cmd> <METHOD> <URL> [<body>]" → 응답 본문
+EOF
+  exit 2
+}
+
+die() { printf '%s\n' "$1" >&2; exit "${2:-3}"; }
+
+STATES="queued working pr-open done needs-info needs-decision needs-review failed"
+is_state() { [[ -n "$1" && "$1" != *" "* && " $STATES " == *" $1 "* ]]; }
+
+ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# ── jq 공용 정의 ───────────────────────────────────────────────────────────────
+# shellcheck disable=SC2016  # jq 변수($l·$s 등)를 문자 그대로 쓴다
+JQ_LIB='
+def strip: sub("^\\s+"; "") | sub("\\s+$"; "");
+def acc_title: test("^(수용 기준|acceptance( criteria)?)\\s*:?$"; "i");
+# ISO8601(소수 초·Z·+0900·+09:00) → epoch. 못 읽으면 null.
+def iso_epoch:
+  ((tostring | capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})?$")) // null) as $m
+  | if $m == null then null else
+      (($m.d + "Z") | fromdateiso8601) - (
+        if ($m.z // "Z") == "Z" then 0 else
+          ($m.z | sub(":"; "")) as $z
+          | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end)
+        end)
+    end;
+def since_ok($since; f): $since == null or ((f | iso_epoch) as $e | $e != null and $e >= $since);
+def uniq_keep: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+# Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 목록 항목. 체크박스 표시는 뗀다.
+def md_acceptance:
+  (split("\n") | map(sub("\r$"; ""))) as $l
+  | ([range(0; $l | length) | select($l[.] | test("^#{1,3}\\s*(수용 기준|acceptance( criteria)?)\\s*:?\\s*$"; "i"))] | first) as $s
+  | if $s == null then [] else
+      reduce $l[($s + 1):][] as $x ({stop: false, items: []};
+        if .stop then .
+        elif ($x | test("^#{1,6}\\s")) then .stop = true
+        elif ($x | test("^\\s*[-*]\\s+")) then .items += [$x | sub("^\\s*[-*]\\s+(\\[[ xX]\\]\\s+)?"; "") | strip]
+        else . end)
+      | .items | map(select(length > 0))
+    end;
+# Atlassian Document Format → 평문. 블록 노드 끝에 줄바꿈.
+def adf_text:
+  if type == "string" then .
+  elif type == "array" then map(adf_text) | join("")
+  elif type == "object" then
+    if .type == "text" then (.text // "")
+    elif .type == "hardBreak" then "\n"
+    elif .type == "mention" or .type == "emoji" then (.attrs.text // .attrs.shortName // "")
+    else ((.content // []) | map(adf_text) | join(""))
+      + (if ((.type // "") | test("^(paragraph|heading|codeBlock|taskItem|rule)$")) then "\n" else "" end)
+    end
+  else "" end;
+def adf_acceptance:
+  if type == "string" then md_acceptance
+  elif type == "object" then
+    [.. | objects | select(.type == "taskItem") | adf_text | strip]
+    + (reduce (.content // [])[] as $n ({on: false, items: []};
+        if $n.type == "heading" then .on = ($n | adf_text | strip | acc_title)
+        elif .on and ($n.type == "bulletList" or $n.type == "orderedList") then .items += [$n.content[]? | adf_text | strip]
+        else . end) | .items)
+  else [] end;
+def field_items:
+  if type == "string" then split("\n") | map(sub("^\\s*([-*]\\s+)?(\\[[ xX]\\]\\s+)?"; "") | strip)
+  elif type == "array" then map(if type == "object" then (.text // .name // .value // "") elif type == "string" then . else tostring end | tostring | strip)
+  elif type == "object" then adf_text | split("\n") | map(strip)
+  else [] end;
+def gh_issue: {
+  id: (.number | tostring), source: "github", url: (.url // ""), title: (.title // ""), body: (.body // ""),
+  type: (if any((.labels // [])[]; .name == "bug") then "bug-fix" else "feature" end),
+  labels: [(.labels // [])[] | .name], acceptance: ((.body // "") | md_acceptance), author: (.author.login // "")};
+def jira_issue($base; $af):
+  .fields as $f | ($f.description // null) as $d | {
+  id: .key, source: "jira", url: ($base + "/browse/" + .key), title: ($f.summary // ""),
+  body: ($d | adf_text | sub("\\s+$"; "")),
+  type: (if (($f.issuetype.name // "") | ascii_downcase) == "bug" then "bug-fix" else "feature" end),
+  labels: ($f.labels // []),
+  acceptance: (($d | adf_acceptance) + (if $af == "" then [] else ($f[$af] | field_items) end) | map(select(length > 0)) | uniq_keep),
+  author: ($f.reporter.displayName // $f.reporter.accountId // "")};
+def text_of: if type == "object" then (.text // .name // .login // .displayName // "") else (. // "") end | tostring;
+def cmd_issue: {
+  id: ((.id // "") | tostring), source: "command", url: ((.url // "") | tostring), title: ((.title // "") | tostring),
+  body: ((.body // "") | tostring),
+  type: (if (((.type // "") | tostring) as $t | $t == "bug-fix" or $t == "bug") then "bug-fix" else "feature" end),
+  labels: [(.labels // [])[]? | text_of], acceptance: [(.acceptance // [])[]? | text_of], author: (.author | text_of)};
+'
+
+# ── 설정 해석 ──────────────────────────────────────────────────────────────────
+CONFIG=""; CONFIG_FROM=""; CONFIG_LOADED=0; PROJECT_ID=""; ORIGIN_HOST=""; ORIGIN_REPO=""
+URL_HOST=""; URL_PATH=""
+
+split_url() { # $1=URL·scp 주소 → URL_HOST(소문자, 사용자·포트 제외) URL_PATH(앞 / 없음, 쿼리 제외)
+  local url="$1" rest=""
+  URL_HOST=""; URL_PATH=""
+  case "$url" in
+    *://*) rest="${url#*://}"; URL_HOST="${rest%%/*}"; if [[ "$rest" == */* ]]; then URL_PATH="${rest#*/}"; fi ;;
+    *@*:*) rest="${url#*@}"; URL_HOST="${rest%%:*}"; URL_PATH="${rest#*:}" ;;
+    *) return 1 ;;
+  esac
+  URL_HOST="${URL_HOST##*@}"
+  URL_HOST="$(printf '%s' "${URL_HOST%%:*}" | tr '[:upper:]' '[:lower:]')"
+  URL_PATH="${URL_PATH%%[?#]*}"
+  [[ -n "$URL_HOST" ]]
+}
+
+is_github_host() { [[ "$1" == github.com || ( -n "${GH_HOST:-}" && "$1" == "$GH_HOST" ) ]]; }
+
+read_origin() {
+  local url="" path=""
+  url="$(git -C "$ROOT_DIR" remote get-url origin 2>/dev/null)" || return 0
+  split_url "$url" || return 0
+  ORIGIN_HOST="$URL_HOST"
+  path="${URL_PATH%/}"
+  path="${path%.git}"
+  if [[ "$path" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then ORIGIN_REPO="$path"; fi
+}
+
+# autofix monitor(hm_resolve_monitor)와 같은 우선순위: 개인 로컬 파일 > 기준 브랜치 manifest > origin GitHub 기본값.
+# 로컬 파일이 있는데 깨졌으면 manifest로 넘어가지 않고 실패한다 — 고친 줄 알았던 설정이 조용히 바뀌지 않게.
+load_config() {
+  if (( CONFIG_LOADED )); then return 0; fi
+  CONFIG_LOADED=1
+  local manifest="" file="" cfg=""
+  manifest="$(git -C "$ROOT_DIR" show "$(hm_resolve_base "$ROOT_DIR" --no-fetch):.ai-harness/harness.json" 2>/dev/null \
+    || cat "$ROOT_DIR/.ai-harness/harness.json" 2>/dev/null || true)"
+  PROJECT_ID="$(jq -r '.project_id // empty' <<<"$manifest" 2>/dev/null || true)"
+  [[ -n "$PROJECT_ID" ]] || PROJECT_ID="$(project_id_for_cwd "$ROOT_DIR")"
+  read_origin
+  if [[ "$PROJECT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -e "$HM_DATA_DIR/issues/$PROJECT_ID.json" ]]; then
+    file="$HM_DATA_DIR/issues/$PROJECT_ID.json"
+    cfg="$(jq -cs 'if length == 1 and (.[0] | type == "object" and (.source | type == "string" and length > 0))
+      then .[0] else empty end' "$file" 2>/dev/null || true)"
+    [[ -n "$cfg" ]] || die "로컬 이슈 소스 설정이 올바르지 않습니다(JSON 객체 하나, source 필요): $file" 4
+    CONFIG_FROM="local"
+  else
+    cfg="$(jq -c '.issue_source // empty | select(type == "object")' <<<"$manifest" 2>/dev/null || true)"
+    if [[ -n "$cfg" ]]; then
+      CONFIG_FROM="manifest"
+    elif [[ -n "$ORIGIN_REPO" ]] && is_github_host "$ORIGIN_HOST"; then
+      cfg="$(jq -cn --arg r "$ORIGIN_REPO" '{source: "github", repo: $r}')"
+      CONFIG_FROM="default"
+    fi
+  fi
+  if [[ -n "$cfg" ]]; then
+    case "$(jq -r '.source // "" | tostring' <<<"$cfg")" in
+      github|jira|command) ;;
+      *) die "이슈 소스 source는 github·jira·command 중 하나여야 합니다($CONFIG_FROM 설정)" 4 ;;
+    esac
+  fi
+  CONFIG="$cfg"
+}
+
+cfg() { # $1=키 → 문자열 값(문자열이 아니면 JSON)
+  local c="$CONFIG"
+  [[ -n "$c" ]] || c='{}'
+  jq -r --arg k "$1" '.[$k] // empty | if type == "string" then . else tojson end' <<<"$c"
+}
+cfg_json() { # $1=키 → JSON 값(없으면 $2)
+  local c="$CONFIG"
+  [[ -n "$c" ]] || c='{}'
+  jq -c --arg k "$1" --argjson d "$2" '.[$k] // $d' <<<"$c"
+}
+cfg_source() { cfg source; }
+
+# ── 출처 판별 ──────────────────────────────────────────────────────────────────
+REF_SOURCE=""; REF_ID=""; REF_REPO=""
+
+jira_host_ok() { # $1=host — *.atlassian.net 또는 Jira 설정 base_url의 호스트
+  local base=""
+  if [[ "$1" =~ ^[a-z0-9-]+\.atlassian\.net$ ]]; then return 0; fi
+  [[ "$(cfg_source)" == jira ]] || return 1
+  base="$(cfg base_url)"
+  [[ -n "$base" ]] && split_url "$base" && [[ "$URL_HOST" == "$1" ]]
+}
+
+detect_ref() { # $1=ref → REF_SOURCE·REF_ID(·REF_REPO). 판별 못 하면 rc 1
+  local ref="$1" path="" host="" key="" key_re="^(${HM_ISSUE_RE})$"
+  REF_SOURCE=""; REF_ID=""; REF_REPO=""
+  [[ -n "$ref" && "$ref" != -* && "$ref" != *[[:space:]]* ]] || return 1
+  load_config
+  if [[ "$ref" =~ ^https?:// ]]; then
+    split_url "$ref" || return 1
+    host="$URL_HOST"
+    path="/${URL_PATH%/}"
+    if is_github_host "$host" && [[ "$path" =~ ^/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/issues/([0-9]+)$ ]]; then
+      REF_SOURCE="github"; REF_REPO="${BASH_REMATCH[1]}"; REF_ID="${BASH_REMATCH[2]}"
+      return 0
+    fi
+    if [[ "$path" =~ ^/browse/([^/]+)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      if [[ "$key" =~ $key_re ]] && jira_host_ok "$host"; then
+        REF_SOURCE="jira"; REF_ID="$key"
+        return 0
+      fi
+    fi
+    if [[ "$(cfg_source)" == command ]] && jq -e --arg h "$host" 'any((.hosts // [])[]?; tostring | ascii_downcase == $h)' <<<"$CONFIG" >/dev/null 2>&1; then
+      REF_SOURCE="command"; REF_ID="$ref"
+      return 0
+    fi
+    return 1
+  fi
+  # command 트래커의 ID 형식은 알 수 없으므로, command 설정이면 URL이 아닌 ref는 모두 그 트래커의 것으로 본다.
+  if [[ "$(cfg_source)" == command ]]; then
+    REF_SOURCE="command"; REF_ID="${ref#\#}"
+    return 0
+  fi
+  if [[ "$ref" =~ ^#?([0-9]+)$ ]]; then
+    REF_SOURCE="github"; REF_ID="${BASH_REMATCH[1]}"
+    return 0
+  fi
+  if [[ "$ref" =~ $key_re ]]; then
+    REF_SOURCE="jira"; REF_ID="$ref"
+    return 0
+  fi
+  return 1
+}
+
+need_ref() { detect_ref "$1" || die "이슈 출처를 판별할 수 없습니다: $1" 2; }
+
+result_json() { jq -cn --argjson c "$1" --arg s "$STATE" --arg r "$2" '{changed: $c, state: $s, reason: $r}'; }
+
+# ── GitHub (gh CLI) ────────────────────────────────────────────────────────────
+GH_REPO=""; GH_PREFIX="harness:"
+GH_FIELDS="number,url,title,body,labels,author,state,createdAt"
+
+gh_setup() {
+  local configured=""
+  if [[ "$(cfg_source)" == github ]]; then
+    configured="$(cfg repo)"
+    GH_PREFIX="$(cfg state_label_prefix)"
+    [[ -n "$GH_PREFIX" ]] || GH_PREFIX="harness:"
+  fi
+  GH_REPO="${REF_REPO:-$configured}"
+  if [[ -z "$GH_REPO" ]] && is_github_host "$ORIGIN_HOST"; then GH_REPO="$ORIGIN_REPO"; fi
+  [[ -n "$GH_REPO" ]] || die "GitHub 저장소 설정 없음: issue_source.repo 또는 GitHub origin이 필요합니다" 5
+  [[ "$GH_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "GitHub repo는 <owner>/<name>이어야 합니다: $GH_REPO" 4
+}
+
+gh_view() { # $1=--json 필드
+  gh issue view "$REF_ID" --repo "$GH_REPO" --json "$1" || die "gh issue view 실패: $GH_REPO#$REF_ID" 3
+}
+
+gh_fetch() {
+  local raw=""
+  raw="$(gh_view "$GH_FIELDS")"
+  jq -c "$JQ_LIB gh_issue" <<<"$raw" || die "gh 응답을 읽지 못했습니다: $GH_REPO#$REF_ID" 3
+}
+
+gh_candidates() {
+  local raw="" labels="[]" authors="[]"
+  if [[ "$(cfg_source)" == github ]]; then
+    labels="$(cfg_json labels '[]')"
+    authors="$(cfg_json authors '[]')"
+  fi
+  raw="$(gh issue list --repo "$GH_REPO" --state open --search "created:>=$SINCE" --json "$GH_FIELDS" --limit 100)" \
+    || die "gh issue list 실패: $GH_REPO" 3
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --argjson since "$SINCE_EPOCH" --argjson labels "$labels" --argjson authors "$authors" "$JQ_LIB"'
+    [ .[]? | select(since_ok($since; .createdAt // ""))
+      | select(($labels | length) == 0 or any((.labels // [])[]; .name as $n | any($labels[]; . == $n)))
+      | select(($authors | length) == 0 or ((.author.login // "") as $a | any($authors[]; . == $a))) ]
+    | sort_by(.createdAt | iso_epoch) | map(gh_issue)' <<<"$raw" || die "gh 응답을 읽지 못했습니다" 3
+}
+
+# gh issue edit --add-label은 저장소에 없는 라벨을 붙이지 못한다("'<label>' not found"). 없을 때만 만든다 —
+# 있는 라벨에 --force create를 부르면 색이 바뀌므로 먼저 목록을 본다. --force는 동시에 만든 경우를 받는다.
+gh_ensure_label() {
+  local name="$1" list=""
+  list="$(gh label list --repo "$GH_REPO" --json name --limit 1000)" || die "gh label list 실패: $GH_REPO" 3
+  # shellcheck disable=SC2016  # jq 변수
+  if [[ "$(jq -r --arg n "$name" '($n | ascii_downcase) as $l | any(.[]?; (.name // "" | ascii_downcase) == $l)' <<<"$list")" == true ]]; then return 0; fi
+  gh label create "$name" --repo "$GH_REPO" --description "ai-harness 이슈 상태" --force >/dev/null \
+    || die "gh label create 실패: $GH_REPO ($name)" 3
+}
+
+gh_set_state() {
+  local raw="" plan="" target="" r=""
+  local -a args=()
+  raw="$(gh_view state,labels)"
+  # shellcheck disable=SC2016  # jq 변수
+  plan="$(jq -c --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" '
+    ($states | split(" ") | map($p + .)) as $sl | ($p + $t) as $target
+    | [(.labels // [])[] | .name | select(. as $n | any($sl[]; . == $n))] as $cur
+    | {closed: ((.state // "") | ascii_upcase == "CLOSED"), target: $target,
+       has: any($cur[]; . == $target), remove: ($cur - [$target])}' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
+  if [[ "$(jq -r .closed <<<"$plan")" == true ]]; then result_json false 'done'; return 0; fi
+  if [[ "$(jq -r '.has and (.remove | length == 0)' <<<"$plan")" == true ]]; then result_json false already; return 0; fi
+  target="$(jq -r .target <<<"$plan")"
+  gh_ensure_label "$target"
+  args=(issue edit "$REF_ID" --add-label "$target")
+  while IFS= read -r r; do
+    if [[ -n "$r" ]]; then args+=(--remove-label "$r"); fi
+  done <<<"$(jq -r '.remove[]' <<<"$plan")"
+  args+=(--repo "$GH_REPO")
+  gh "${args[@]}" >/dev/null || die "gh issue edit 실패: $GH_REPO#$REF_ID ($target)" 3
+  result_json true applied
+}
+
+gh_comment() {
+  local url=""
+  url="$(gh issue comment "$REF_ID" --body-file "$FILE" --repo "$GH_REPO")" || die "gh issue comment 실패: $GH_REPO#$REF_ID" 3
+  jq -cn --arg u "$url" '{commented: true, url: $u}'
+}
+
+gh_comments() {
+  local raw=""
+  raw="$(gh_view comments)"
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
+    [(.comments // [])[] | select(since_ok($since; .createdAt // ""))
+      | {id: ((.id // "") | tostring), author: (.author.login // ""), body: (.body // ""), created: (.createdAt // "")}]' <<<"$raw" \
+    || die "gh 응답을 읽지 못했습니다" 3
+}
+
+gh_link_pr() {
+  local line="Closes #$REF_ID"
+  if [[ -n "$REF_REPO" && "$REF_REPO" != "$ORIGIN_REPO" ]]; then line="Closes $REF_REPO#$REF_ID"; fi
+  jq -cn --arg k "$REF_ID" --arg l "$line" '{key: $k, closes: $l}'
+}
+
+# ── Jira (REST v3, Basic 인증) ─────────────────────────────────────────────────
+JIRA_BASE=""; JIRA_USER=""; JIRA_TOKEN=""; JIRA_PREFIX="harness-"; JIRA_AF=""
+
+secrets_env_value() { # $1=KEY → setup.sh가 쓴 `export KEY='값'` 줄의 값(source하지 않는다)
+  local file="$HM_DATA_DIR/secrets.env" line="" v="" re="^export $1='(.*)'\$" q="'"
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ $re ]]; then
+      v="${BASH_REMATCH[1]}"
+      printf '%s' "${v//$q\\$q$q/$q}"
+      return 0
+    fi
+  done <"$file"
+}
+
+jira_secret() { # $1=KEY → 프로세스 환경 → Claude settings.json env → secrets.env
+  local v="${!1:-}"
+  if [[ -z "$v" ]]; then
+    v="$(jq -r --arg k "$1" '.env[$k] // empty' "${HARNESS_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}" 2>/dev/null || true)"
+  fi
+  if [[ -z "$v" ]]; then v="$(secrets_env_value "$1")"; fi
+  printf '%s' "$v"
+}
+
+jira_setup() {
+  local base="" cred_base="" cred_host=""
+  [[ "$(cfg_source)" == jira ]] || die "Jira 설정 없음: $HM_DATA_DIR/issues/${PROJECT_ID:-<project_id>}.json 또는 .ai-harness/harness.json의 issue_source에 source \"jira\"를 두세요" 5
+  JIRA_USER="$(jira_secret ATLASSIAN_USER)"
+  JIRA_TOKEN="$(jira_secret ATLASSIAN_API_TOKEN)"
+  cred_base="$(jira_secret JIRA_BASE_URL)"
+  [[ -n "$JIRA_USER" && -n "$JIRA_TOKEN" ]] || die "Jira 자격증명 없음: ATLASSIAN_USER·ATLASSIAN_API_TOKEN(환경변수·~/.claude/settings.json env·secrets.env)" 4
+  base="$(cfg base_url)"
+  # 저장소 manifest가 자격증명을 보낼 곳을 정하지 못하게 한다: manifest의 base_url은 *.atlassian.net이나 자격증명과 같은 호스트만.
+  if [[ -n "$base" && "$CONFIG_FROM" == manifest ]]; then
+    if [[ -n "$cred_base" ]] && split_url "$cred_base"; then cred_host="$URL_HOST"; fi
+    split_url "$base" || die "issue_source.base_url이 URL이 아닙니다: $base" 4
+    if [[ ! "$base" =~ ^https://[A-Za-z0-9-]+\.atlassian\.net/?$ && "$URL_HOST" != "$cred_host" ]]; then
+      die "manifest의 issue_source.base_url은 *.atlassian.net 또는 JIRA_BASE_URL과 같은 호스트만 받습니다: $base" 4
+    fi
+  fi
+  [[ -n "$base" ]] || base="$cred_base"
+  [[ -n "$base" ]] || die "Jira 주소 없음: issue_source.base_url 또는 JIRA_BASE_URL" 4
+  [[ "$base" =~ ^https?://[^[:space:]]+$ ]] || die "Jira 주소가 URL이 아닙니다: $base" 4
+  JIRA_BASE="${base%/}"
+  JIRA_PREFIX="$(cfg state_label_prefix)"
+  [[ -n "$JIRA_PREFIX" ]] || JIRA_PREFIX="harness-"
+  JIRA_AF="$(cfg acceptance_field)"
+}
+
+curl_quote() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+
+# 자격증명은 프로세스 인자(ps에 보임) 대신 curl -K - 의 stdin 설정으로 넘긴다. $1=METHOD $2=URL [$3=body]
+http() {
+  if [[ -n "${HM_ISSUE_HTTP:-}" ]]; then
+    local -a cmd=()
+    read -r -a cmd <<<"$HM_ISSUE_HTTP"
+    "${cmd[@]}" "$@" || die "요청 실패: $1 $2" 3
+    return 0
+  fi
+  local response="" status=""
+  local -a data_args=()
+  if [[ -n "${3:-}" ]]; then data_args=(-H 'Content-Type: application/json' --data-binary "$3"); fi
+  response="$(printf 'user = "%s"\n' "$(curl_quote "$JIRA_USER:$JIRA_TOKEN")" \
+    | curl -sS --max-time 30 -K - -H 'Accept: application/json' -X "$1" "${data_args[@]+"${data_args[@]}"}" -w '\n%{http_code}' "$2")" \
+    || die "요청 실패: $1 $2" 3
+  status="${response##*$'\n'}"
+  [[ "$status" == 2* ]] || die "HTTP $status: $1 $2 — $(printf '%s' "${response%$'\n'*}" | head -c 200)" 3
+  printf '%s\n' "${response%$'\n'*}"
+}
+
+jira_json() { # $1=METHOD $2=URL [$3=body] → JSON 객체 응답
+  local resp=""
+  resp="$(http "$@")"
+  jq -e 'type == "object"' <<<"$resp" >/dev/null 2>&1 || die "Jira 응답이 JSON 객체가 아닙니다: $1 $2" 3
+  printf '%s\n' "$resp"
+}
+
+jira_fetch() {
+  local raw=""
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID")"
+  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" "$JQ_LIB"' jira_issue($base; $af)' <<<"$raw" || die "Jira 응답을 읽지 못했습니다" 3
+}
+
+jira_candidates() {
+  local jql="" from="" query="" fields="" body="" resp="" all="[]" token="" page=0
+  jql="$(cfg jql)"
+  [[ -n "$jql" ]] || die "Jira candidates에는 issue_source.jql(검색 범위)이 필요합니다" 4
+  # JQL 날짜는 Jira 사용자 시간대로 읽힌다. 어느 시간대여도 놓치지 않게 12시간 앞당겨 검색하고, 정확한 경계는 created로 다시 거른다.
+  from="$(jq -rn --argjson e "$((SINCE_EPOCH - 43200))" '$e | strftime("%Y-%m-%d %H:%M")')"
+  query="($jql) AND created >= \"$from\" ORDER BY created ASC"
+  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","status"] + (if $af == "" then [] else [$af] end)')"
+  while :; do
+    # shellcheck disable=SC2016  # jq 변수
+    body="$(jq -cn --arg q "$query" --argjson f "$fields" --arg t "$token" \
+      '{jql: $q, fields: $f, maxResults: 100} + (if $t == "" then {} else {nextPageToken: $t} end)')"
+    resp="$(jira_json POST "$JIRA_BASE/rest/api/3/search/jql" "$body")"
+    all="$(jq -c --argjson a "$all" '$a + (.issues // [])' <<<"$resp")"
+    token="$(jq -r 'if .isLast == true then "" else (.nextPageToken // "") end' <<<"$resp")"
+    page=$((page + 1))
+    if [[ -z "$token" || "$page" -ge 50 ]]; then break; fi
+  done
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
+    [.[] | select(since_ok($since; .fields.created // ""))] | sort_by(.fields.created | iso_epoch) | map(jira_issue($base; $af))' <<<"$all"
+}
+
+jira_put_labels() { # $1=대상 라벨 $2=뗄 라벨 JSON 배열
+  local body=""
+  # shellcheck disable=SC2016  # jq 변수
+  body="$(jq -cn --arg add "$1" --argjson rm "$2" '{update: {labels: ([{add: $add}] + ($rm | map({remove: .})))}}')"
+  http PUT "$JIRA_BASE/rest/api/3/issue/$REF_ID" "$body" >/dev/null
+}
+
+# working만 statusCategory를 indeterminate로 전환한다(이름 하드코딩 없이). 나머지는 상태 라벨만 — queued도 new로 되돌리지 않는다.
+jira_set_state() {
+  local raw="" plan="" category="" target="" remove="" tid="" changed=false
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID?fields=status,labels")"
+  # shellcheck disable=SC2016  # jq 변수
+  plan="$(jq -c --arg p "$JIRA_PREFIX" --arg t "$STATE" --arg states "$STATES" '
+    ($states | split(" ") | map($p + .)) as $sl | ($p + $t) as $target
+    | [(.fields.labels // [])[] | tostring | select(. as $n | any($sl[]; . == $n))] as $cur
+    | {category: (.fields.status.statusCategory.key // ""), target: $target,
+       label_ok: ($cur == [$target]), remove: ($cur - [$target])}' <<<"$raw")" || die "Jira 응답을 읽지 못했습니다" 3
+  category="$(jq -r .category <<<"$plan")"
+  if [[ "$category" == "done" ]]; then result_json false 'done'; return 0; fi
+  if [[ "$STATE" == working && "$category" != indeterminate ]]; then
+    tid="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID/transitions" \
+      | jq -r 'first((.transitions // [])[] | select(.to.statusCategory.key == "indeterminate") | .id | tostring) // empty')"
+    [[ -n "$tid" ]] || die "진행 중(indeterminate)으로 가는 Jira 전환이 없습니다: $REF_ID" 3
+    http POST "$JIRA_BASE/rest/api/3/issue/$REF_ID/transitions" "$(jq -cn --arg id "$tid" '{transition: {id: $id}}')" >/dev/null
+    changed=true
+  fi
+  if [[ "$(jq -r .label_ok <<<"$plan")" != true ]]; then
+    target="$(jq -r .target <<<"$plan")"
+    remove="$(jq -c .remove <<<"$plan")"
+    jira_put_labels "$target" "$remove"
+    changed=true
+  fi
+  if [[ "$changed" == true ]]; then result_json true applied; else result_json false already; fi
+}
+
+jira_comment() {
+  local body="" resp=""
+  body="$(jq -cRs '{body: {type: "doc", version: 1, content: (sub("\n+$"; "") | split("\n")
+    | map({type: "paragraph", content: (if . == "" then [] else [{type: "text", text: .}] end)}))}}' <"$FILE")"
+  resp="$(jira_json POST "$JIRA_BASE/rest/api/3/issue/$REF_ID/comment" "$body")"
+  jq -c '{commented: true, id: ((.id // "") | tostring)}' <<<"$resp"
+}
+
+jira_comments() {
+  local resp="" all="[]" start=0 n=0 total=0
+  while :; do
+    resp="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID/comment?orderBy=created&startAt=$start&maxResults=100")"
+    all="$(jq -c --argjson a "$all" '$a + (.comments // [])' <<<"$resp")"
+    n="$(jq '(.comments // []) | length' <<<"$resp")"
+    total="$(jq '.total // 0' <<<"$resp")"
+    start=$((start + n))
+    if [[ "$n" -eq 0 || "$start" -ge "$total" || "$start" -ge 5000 ]]; then break; fi
+  done
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
+    [.[] | select(since_ok($since; .created // ""))
+      | {id: ((.id // "") | tostring), author: (.author.displayName // .author.accountId // ""),
+         body: (.body | adf_text | sub("\\s+$"; "")), created: (.created // "")}]' <<<"$all"
+}
+
+jira_link_pr() {
+  local body=""
+  # shellcheck disable=SC2016  # jq 변수
+  body="$(jq -cn --arg u "$PR_URL" '{object: {url: $u, title: ((($u | capture("/pull/(?<n>[0-9]+)") | "PR #" + .n) // "Pull request"))}}')"
+  jira_json POST "$JIRA_BASE/rest/api/3/issue/$REF_ID/remotelink" "$body" >/dev/null
+  jq -cn --arg k "$REF_ID" '{key: $k, branch_hint: $k, commit_hint: $k}'
+}
+
+# ── command (저장소 안 사용자 스크립트, 같은 JSON 계약) ─────────────────────────
+CMD_PATH=""
+
+cmd_setup() {
+  [[ "$(cfg_source)" == command ]] || die "command 설정 없음: issue_source에 source \"command\"와 command를 두세요" 5
+  CMD_PATH="$(cfg command)"
+  if [[ -z "$CMD_PATH" || "$CMD_PATH" == /* || "$CMD_PATH" == *..* ]]; then
+    die "issue_source.command는 저장소 루트 기준 상대 경로여야 합니다(/로 시작하거나 ..가 든 경로 불가): $CMD_PATH" 4
+  fi
+  [[ -f "$ROOT_DIR/$CMD_PATH" && -x "$ROOT_DIR/$CMD_PATH" ]] || die "issue_source.command를 실행할 수 없습니다: $CMD_PATH" 4
+}
+
+cmd_run() { (cd "$ROOT_DIR" && hm_run_with_timeout 120 "$ROOT_DIR/$CMD_PATH" "$@"); }
+
+cmd_read() { # $1=기대 JSON 타입(object|array) $2...=동작·인자 → 검증한 출력
+  local want="$1" out="" rc=0
+  shift
+  out="$(cmd_run "$@")" || rc=$?
+  (( rc == 0 )) || die "command 실패(rc=$rc): $CMD_PATH $1" 3
+  jq -se --arg t "$want" 'length == 1 and (.[0] | type) == $t' <<<"$out" >/dev/null 2>&1 \
+    || die "command 출력이 JSON $want 하나가 아닙니다: $CMD_PATH $1" 3
+  printf '%s\n' "$out"
+}
+
+cmd_write() { # 쓰기 동작: 스크립트의 종료 코드를 그대로 돌려준다. JSON 출력은 그대로, 아니면 감싼다
+  local out="" rc=0 ok=true
+  out="$(cmd_run "$@")" || rc=$?
+  if (( rc != 0 )); then ok=false; fi
+  if jq -se 'length == 1' <<<"$out" >/dev/null 2>&1; then
+    jq -c . <<<"$out"
+  else
+    jq -cn --argjson ok "$ok" --arg o "$out" '{ok: $ok, output: $o}'
+  fi
+  exit "$rc"
+}
+
+cmd_comments() {
+  local out=""
+  if [[ -n "$SINCE" ]]; then out="$(cmd_read array comments "$REF_ID" --since "$SINCE")"; else out="$(cmd_read array comments "$REF_ID")"; fi
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
+    [.[] | select(since_ok($since; .created // ""))
+      | {id: ((.id // "") | tostring), author: (.author | text_of), body: ((.body // "") | tostring), created: ((.created // "") | tostring)}]' <<<"$out"
+}
+
+# ── 진입 ───────────────────────────────────────────────────────────────────────
+SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""
+
+parse_since() { # $1=ISO8601
+  [[ -n "$1" ]] || usage
+  SINCE="$1"
+  SINCE_EPOCH="$(iso_to_epoch "$1")"
+  [[ "$SINCE_EPOCH" =~ ^[0-9]+$ ]] || die "--since는 ISO8601 시각이어야 합니다: $1" 2
+}
+
+dispatch() { # $1=동작 → REF_SOURCE별 함수
+  case "$REF_SOURCE" in
+    github) gh_setup; "gh_$1" ;;
+    jira) jira_setup; "jira_$1" ;;
+    command) cmd_setup; "cmd_$1" ;;
+    *) die "알 수 없는 출처: $REF_SOURCE" 2 ;;
+  esac
+}
+
+cmd_fetch() { cmd_read object fetch "$REF_ID" | jq -c "$JQ_LIB cmd_issue"; }
+cmd_candidates() { cmd_read array candidates --since "$SINCE" | jq -c "$JQ_LIB map(cmd_issue)"; }
+cmd_set_state() { cmd_write set_state "$REF_ID" "$STATE"; }
+cmd_comment() { cmd_write comment "$REF_ID" "$FILE"; }
+cmd_link_pr() { cmd_write link_pr "$REF_ID" "$PR_URL"; }
+
+action="${1:-}"
+shift || true
+case "$action" in
+  detect)
+    [[ $# -eq 1 ]] || usage
+    need_ref "$1"
+    jq -cn --arg s "$REF_SOURCE" --arg i "$REF_ID" '{source: $s, id: $i}'
+    ;;
+  config)
+    [[ $# -eq 0 ]] || usage
+    load_config
+    [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: $HM_DATA_DIR/issues/${PROJECT_ID:-<project_id>}.json, .ai-harness/harness.json의 issue_source, GitHub origin 중 어느 것도 없습니다" 5
+    jq -c --arg f "$CONFIG_FROM" '. + {from: $f}' <<<"$CONFIG"
+    ;;
+  fetch)
+    [[ $# -eq 1 ]] || usage
+    need_ref "$1"
+    dispatch fetch
+    ;;
+  candidates)
+    [[ $# -eq 2 && "$1" == --since ]] || usage
+    parse_since "$2"
+    load_config
+    [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: candidates를 쓸 출처가 없습니다" 5
+    REF_SOURCE="$(cfg_source)"
+    dispatch candidates
+    ;;
+  set_state)
+    [[ $# -eq 2 ]] || usage
+    is_state "$2" || die "알 수 없는 상태: $2 (가능: $STATES)" 2
+    STATE="$2"
+    need_ref "$1"
+    dispatch set_state
+    ;;
+  comment)
+    [[ $# -eq 2 ]] || usage
+    [[ -f "$2" && -r "$2" ]] || die "코멘트 파일을 읽을 수 없습니다: $2" 2
+    FILE="$2"
+    need_ref "$1"
+    dispatch comment
+    ;;
+  comments)
+    if [[ $# -eq 3 && "$2" == --since ]]; then parse_since "$3"; elif [[ $# -ne 1 ]]; then usage; fi
+    need_ref "$1"
+    dispatch comments
+    ;;
+  link_pr)
+    [[ $# -eq 2 ]] || usage
+    [[ "$2" =~ ^https?://[^[:space:]]+$ ]] || die "PR URL이 아닙니다: $2" 2
+    PR_URL="$2"
+    need_ref "$1"
+    dispatch link_pr
+    ;;
+  *) usage ;;
+esac

@@ -1,0 +1,50 @@
+[
+  {
+    "number": 10,
+    "url": "https://github.com/acme/svc/issues/10",
+    "title": "old",
+    "body": "",
+    "labels": [
+      {
+        "name": "auto"
+      }
+    ],
+    "author": {
+      "login": "alice"
+    },
+    "state": "OPEN",
+    "createdAt": "2026-10-30T00:00:00Z"
+  },
+  {
+    "number": 11,
+    "url": "https://github.com/acme/svc/issues/11",
+    "title": "by alice",
+    "body": "## Acceptance Criteria\n- works",
+    "labels": [
+      {
+        "name": "auto"
+      }
+    ],
+    "author": {
+      "login": "alice"
+    },
+    "state": "OPEN",
+    "createdAt": "2026-11-02T00:00:00Z"
+  },
+  {
+    "number": 12,
+    "url": "https://github.com/acme/svc/issues/12",
+    "title": "by bob",
+    "body": "",
+    "labels": [
+      {
+        "name": "bug"
+      }
+    ],
+    "author": {
+      "login": "bob"
+    },
+    "state": "OPEN",
+    "createdAt": "2026-11-01T00:00:00Z"
+  }
+]

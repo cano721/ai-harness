@@ -1,0 +1,31 @@
+{
+  "transitions": [
+    {
+      "id": "11",
+      "name": "Backlog-x",
+      "to": {
+        "statusCategory": {
+          "key": "new"
+        }
+      }
+    },
+    {
+      "id": "21",
+      "name": "Doing-x",
+      "to": {
+        "statusCategory": {
+          "key": "indeterminate"
+        }
+      }
+    },
+    {
+      "id": "31",
+      "name": "Shipped-x",
+      "to": {
+        "statusCategory": {
+          "key": "done"
+        }
+      }
+    }
+  ]
+}
