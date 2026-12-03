@@ -1069,4 +1069,34 @@ assert calls() == ["UNSET|agents --json --all"]
 ' "$ROOT/scripts/board/board-server.py" "$BS_T/bin" "$BS_T/cwd" || fail "the board calls claude with the item's own settings folder for send, stop and the stopped check, and without the variable otherwise"
 pass "board server passes an item's settings folder to claude and drops CLAUDE_CONFIG_DIR when it has none"
 
+# 같은 러너 폴더(runs/<r>/)에 더 나중 실행이 있으면 앞선 미완료 실행은 대체된 것이라 카드가 아니라 done이다(#703). 가장 나중 실행·단독 실행은 기존 판정 그대로다.
+SU_DATA="$TEST_TMP/board-runner-superseded"
+su_state() { # <러너폴더> <실행폴더> <status> <repo> <분 전> [extra jq 객체]
+  local d="$SU_DATA/runs/$1/$2" extra="${6:-}"
+  [ -n "$extra" ] || extra='{}'
+  mkdir -p "$d" "$SU_DATA/repos/$4"
+  jq -cn --arg id "$2" --arg status "$3" --arg repo "$SU_DATA/repos/$4" --arg at "$(st_ago "$5")" --argjson extra "$extra" \
+    '{run_id: $id, workflow: "bug-fix", status: $status, node: "await_fix", repo: $repo, request: "대체 판정 \($repo | split("/") | .[-1])", started_at: $at, presented_at: $at, message: "확인 필요"} + $extra' >"$d/state.json"
+}
+su_state a 20261101T000000Z-1 user_decision su-a 30
+su_state a 20261101T010000Z-2 "done" su-a 10 "$(jq -cn --arg at "$(st_ago 5)" '{finished_at: $at}')"
+su_state b 20261101T000000Z-1 user_decision su-b 30
+su_state c 20261101T000000Z-1 user_decision su-c 30
+su_state c 20261101T010000Z-2 running su-c 10 '{"node": "implement"}'
+SU_OUT="$(env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$SU_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+  BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
+su_item() { jq -c --arg l "$SU_DATA/runs/$1/$2/state.json" '[.items[] | select(.log == $l)][0]' <<<"$SU_OUT"; }
+# 러너 폴더 A: 앞선 user_decision은 다음 실행(done)으로 대체됨
+assert_eq "done" "$(su_item a 20261101T000000Z-1 | jq -r '.state')" "an earlier unfinished run is done once a later run exists in the same runner folder"
+assert_contains "$(su_item a 20261101T000000Z-1 | jq -r '.detail')" "대체됨" "a superseded run says it was replaced by the next run"
+assert_eq "null" "$(su_item a 20261101T000000Z-1 | jq -c '.cmd')" "a superseded run has no command"
+assert_eq "done" "$(su_item a 20261101T010000Z-2 | jq -r '.state')" "the latest run keeps its own verdict"
+# 러너 폴더 B: 단독 실행은 기존 판정 그대로
+assert_eq "needs_human" "$(su_item b 20261101T000000Z-1 | jq -r '.state')" "a lone unfinished run stays needs_human"
+# 러너 폴더 C: 나중 실행이 도는 중이어도 앞선 실행은 대체됨
+assert_eq "done" "$(su_item c 20261101T000000Z-1 | jq -r '.state')" "an earlier run is superseded by a later running run"
+assert_contains "$(su_item c 20261101T000000Z-1 | jq -r '.detail')" "대체됨" "an earlier run replaced by a running run says so"
+assert_eq "running" "$(su_item c 20261101T010000Z-2 | jq -r '.state')" "the later running run stays running"
+pass "board status folds an earlier unfinished runner run into done when a later run exists in the same runner folder"
+
 finish_tests
