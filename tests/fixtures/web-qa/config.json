@@ -1,0 +1,4 @@
+{
+  "tokenVars": { "a": "ADMIN_TOKEN" },
+  "redact": { "names": ["Jane Doe"], "keys": ["residentNo"] }
+}

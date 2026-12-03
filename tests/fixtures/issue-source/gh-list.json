@@ -13,7 +13,8 @@
       "login": "alice"
     },
     "state": "OPEN",
-    "createdAt": "2026-10-30T00:00:00Z"
+    "createdAt": "2026-10-30T00:00:00Z",
+    "updatedAt": "2026-10-30T00:00:00Z"
   },
   {
     "number": 11,
@@ -29,7 +30,8 @@
       "login": "alice"
     },
     "state": "OPEN",
-    "createdAt": "2026-11-02T00:00:00Z"
+    "createdAt": "2026-11-02T00:00:00Z",
+    "updatedAt": "2026-11-03T01:00:00Z"
   },
   {
     "number": 12,
@@ -45,6 +47,7 @@
       "login": "bob"
     },
     "state": "OPEN",
-    "createdAt": "2026-11-01T00:00:00Z"
+    "createdAt": "2026-11-01T00:00:00Z",
+    "updatedAt": "2026-11-03T12:00:00+09:00"
   }
 ]

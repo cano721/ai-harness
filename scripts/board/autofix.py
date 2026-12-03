@@ -24,7 +24,7 @@ RECENT_RUNS = 20
 RUNS_WINDOW = 100000  # 비용 합계·마지막 실행을 볼 이벤트 수. runs.jsonl은 이벤트 몇 줄씩만 늘어 사실상 전체다
 READY_TTL = 30
 CHECK_LABEL = {0: "접근됨", 3: "요청 실패", 4: "자격증명·설정 오류", 5: "설정 없음"}
-CANDIDATE_KEYS = ("signature", "title", "culprit", "count", "first_seen", "last_seen", "reason", "link", "provider", "meta")
+CANDIDATE_KEYS = ("signature", "title", "culprit", "count", "first_seen", "last_seen", "reason", "link", "provider", "meta", "linked_to")
 DETAIL_MAX = 8000  # 펼친 줄에 보일 원문(스택·샘플) 길이 상한
 RUN_KEYS = ("at", "event", "project", "signature", "reason", "outcome", "artifact", "duration_s", "cost_usd", "exit_code", "next")
 DISCOVER_HOURS = (24, 168)
@@ -298,7 +298,7 @@ class Store:
                     "detail": s.get("summary"), "link": pr, "signature": sig, "stage": stg, "stage_label": word,
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
-                    "runner_run_id": s.get("runner_run_id"),
+                    "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
                     "followups": followups_of(s),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,

@@ -363,6 +363,8 @@ command_verify() {
 
 # ── 후보 선정 ─────────────────────────────────────────────────────────────────
 # 새 에러, 재발한 에러(시도 횟수 남음), 일시 실패(횟수 남음), 유예가 끝난 skipped, 해결 뒤 다시 목록에 오른 에러.
+# 묶음 규칙이 바뀌어 옛 시그니처(meta.legacy_hash)에서 갈라진 새 시그니처는 옛 시그니처가 진행 중인 동안 linked로 낸다 —
+# 옛 PR이 갈라진 에러 전부를 대표하므로 sweep이 같은 에러를 또 시도하지 않는다.
 candidates_for() { # $1=repo json → JSON lines
   local row="$1" project="" repo=""
   project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
@@ -370,7 +372,11 @@ candidates_for() { # $1=repo json → JSON lines
     | jq -c --argjson st "$(state_get "$project")" --argjson max_attempts "$MAX_ATTEMPTS" --argjson max_fails "$MAX_FAILS" \
         --arg cooldown "$(days_ago_iso "$SKIP_COOLDOWN_DAYS")" --arg stale "$(epoch_iso $(( $(date +%s) - TIMEOUT_MIN * 120 )))" '
       . as $c | ($st.signatures[$c.signature] // null) as $r
-      | if $r == null then $c + {reason:"new"}
+      | (if ($c.meta.legacy_hash // "") == "" then null else "\($c.provider):\($c.meta.legacy_hash)" end) as $old
+      | if $r == null and $old != null
+          and (($st.signatures[$old].status // "") | IN("pr_open", "verifying", "attempting", "awaiting_approval"))
+        then $c + {reason:"linked", linked_to:$old}
+        elif $r == null then $c + {reason:"new"}
         elif $r.status == "regressed" and (($r.attempts // 0) < $max_attempts) then $c + {reason:"regressed"}
         elif $r.status == "resolved" and (($r.attempts // 0) < $max_attempts) then $c + {reason:"reappeared"}
         elif $r.status == "failed" and (($r.fails // 0) < $max_fails) then $c + {reason:"retry"}
@@ -431,7 +437,7 @@ sweep_once() {
 
   while IFS= read -r row; do
     project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
-    cand="$(candidates_for "$row" | head -n 1)"
+    cand="$(candidates_for "$row" | jq -c 'select(.reason != "linked")' | head -n 1)"
     [[ -n "$cand" ]] || continue
     sig="$(jq -r '.signature' <<<"$cand")"
     # 상한·동시 실행 제한은 상태를 바꾸지 않는다 — 다음 sweep에서 같은 후보를 다시 고른다.
@@ -794,11 +800,12 @@ command_run() {
   CAND_REASON="$(jq -r '.reason' <<<"$cand")" RUN_LOG="$log_file"
 
   base="$(hm_resolve_base "$repo")"
-  work_dir="$WORK_TREES_DIR/autofix-$(hm_short_key "$project")-$(date +%s)"
   mkdir -p "$WORK_TREES_DIR"
-  if ! make_work_dir "$repo" "$base" "$work_dir" >/dev/null 2>&1; then
+  # 이름은 실행마다 새로 만든다 — 같은 초에 시작한 실행이 이어 가려고 남긴 clone(승인 대기·미완료)과 겹치면 clone이 실패한다.
+  work_dir="$(mktemp -d "$WORK_TREES_DIR/autofix-$(hm_short_key "$project")-$(date +%s)-XXXXXX" 2>/dev/null)" || work_dir=""
+  if [[ -z "$work_dir" ]] || ! make_work_dir "$repo" "$base" "$work_dir" >/dev/null 2>&1; then
     log_started "$project" "$sig"
-    find "$work_dir" -depth -delete 2>/dev/null || true
+    [[ -z "$work_dir" ]] || find "$work_dir" -depth -delete 2>/dev/null || true
     printf '작업 디렉토리 생성 실패: %s (%s)\n' "$repo" "$base" >"$log_file"
     exit_code=70
   else
@@ -938,7 +945,9 @@ command_run() {
 SIG_VIEW='{status, title, attempts, fails, pr, merged_at, deployed_at, verify_until, resolved_at, outcome,
   regressions:((.regressions // []) | length), updated_at,
   count:(.baseline.count // null), link, provider, meta, first_detected_at, launched_at, skipped_at, last_check_at, manual,
-  summary, last_log, last_reason, recovered, runner_run_id:(.runner.run_id // null), followups}'
+  summary, last_log, last_reason, recovered, runner_run_id:(.runner.run_id // null), followups,
+  key_rule:(.meta.rule // (if .provider == "datadog" then 1 else null end)),
+  legacy_signature:(if (.meta.legacy_hash // "") == "" then null else "datadog:\(.meta.legacy_hash)" end)}'
 
 # 상태 파일이 있는 프로젝트는 그 파일을, 상태 파일이 통째로 없는데 실행 기록만 있는 프로젝트는 실행 기록에서 되살린
 # 시그니처를 보여 준다(recovered:"runs" — 다음 검증이 상태 파일에 남긴다). 사람에게 넘긴 에러가 화면에서 빠지지 않게.

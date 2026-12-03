@@ -41,6 +41,8 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 | `declined` | 사람이 PR을 닫았다. 다시 시도하지 않는다 |
 | `skipped` | 코드 버그가 아니거나 재현 불가. 유예(`HM_AUTOFIX_SKIP_COOLDOWN_DAYS`, 7일) 뒤 아직 나오면 다시 본다 |
 
+Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 묶는다. 스택(`error.stack`, 비어 있으면 message 안의 스택)에 `Caused by:`가 있으면 마지막 `Caused by:`의 예외 클래스와 그 구간의 첫 비래퍼 프레임(줄 번호·숫자·uuid·hex 정규화, 예외 메시지는 키에 넣지 않음)으로, 없으면 첫 프레임 또는 message 첫 줄로 묶는다. 맨 앞의 프레임워크 디스패치 래퍼(Spring Kafka listener·DispatcherServlet·InvocableHandlerMethod·reflection — 목록은 `DD_WRAPPER_FRAMES`)는 건너뛴다. 원인 체인이 있으면 제목 끝에 ` → <근본 예외>: <메시지>`가 붙는다. 새 후보의 `meta.rule`은 2이고, 이전 규칙에서 다른 시그니처였으면 `meta.legacy_hash`에 그 해시를 남긴다. `meta.rule`이 없는(규칙을 바꾸기 전에 추적을 시작한) 시그니처는 이전 규칙(rule 1)으로 재발을 본다 — 새 규칙으로 갈라진 에러 중 하나라도 다시 나오면 재발이라 거짓으로 해결 처리되지 않는다. 그 옛 시그니처가 진행 중(`pr_open`·`verifying`·`attempting`·`awaiting_approval`)인 동안 갈라진 새 시그니처는 후보에 `reason: "linked"`·`linked_to`(옛 시그니처)로 나오고 무인 실행이 따로 고치지 않는다(보드 '이전 PR 추적 중'). `status`는 `key_rule`(1·2)과 `legacy_signature`를 함께 보여 준다.
+
 관찰 창은 `quiet_hours`와 "수정 전 빈도로 3건이 나왔을 시간" 중 긴 쪽(최대 14일)이다 — 드문 에러를 짧게 보고 해결로 판정하지 않는다. `gave_up`·`regressed`가 있으면 재발 근거(`regressions`)를 함께 보여 준다. 무인 실행이 남긴 원인 분석 요약(`summary`, 비밀값 가림)이 있으면 함께 보여 준다.
 
 상태 기록은 실행 기록(`runs.jsonl`)과 맞춘다: 실행 시작 상태를 남기지 못하면 실행하지 않고(`state_error`), 결과 상태를 남기지 못한 실행과 상태 파일을 통째로 잃은 프로젝트는 다음 검증(`verify`·sweep)이 실행 기록의 `finished`로 되살린다(`recovered`). 그 전까지도 `status`는 실행 기록에서 되살린 시그니처를 `recovered: "runs"`로 보여 준다. 상태 파일 안에서 일부러 지운 시그니처는 되살리지 않는다.

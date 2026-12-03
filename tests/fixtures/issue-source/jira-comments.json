@@ -6,7 +6,8 @@
     {
       "id": "1",
       "author": {
-        "displayName": "Alice"
+        "displayName": "Alice",
+        "accountId": "acc-alice-1"
       },
       "body": {
         "type": "doc",
@@ -28,7 +29,8 @@
     {
       "id": "2",
       "author": {
-        "displayName": "Bob"
+        "displayName": "Bob",
+        "accountId": "acc-bob-2"
       },
       "body": {
         "type": "doc",
