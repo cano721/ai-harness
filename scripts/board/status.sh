@@ -226,13 +226,26 @@ fi
 # running인데 그 사이 기록이 없거나, 러너가 중간에 끝낸 incomplete·stop으로 멈춘 stopped는 '중단됨'(stall)이고 resume으로 이어 간다.
 # 결정 대기(needs_user_decision·await 노드·user_decision·waiting_approval)는 사람 필요지만, presented_at부터
 # DECISION_STALE_DAYS일이 지나면 막힘(decision_stale)으로 내린다. 모르는 status는 '작업 중'이 아니라 막힘으로 둔다(#564).
+# 같은 러너 폴더(runs/<러너>/)에 더 나중 실행(폴더명 사전순)이 있으면 앞선 미완료 실행은 대체된 것이라 끝남으로 내린다(#703).
 RUNNER_STALE_MIN="${BOARD_RUNNER_STALE_MIN:-60}"
 case "$RUNNER_STALE_MIN" in ''|*[!0-9]*) RUNNER_STALE_MIN=60 ;; esac
 DECISION_STALE_DAYS="${BOARD_DECISION_STALE_DAYS:-7}"
 case "$DECISION_STALE_DAYS" in ''|*[!0-9]*) DECISION_STALE_DAYS=7 ;; esac
 : > "$tmp/runner.jsonl"
+runner_states=()
 for s in "$DATA"/runs/*/*/state.json; do
-  [ -f "$s" ] || continue
+  [ -f "$s" ] && [ ! -L "${s%/*}" ] || continue
+  runner_states[${#runner_states[@]}]="$s"
+done
+i=0
+while [ "$i" -lt "${#runner_states[@]}" ]; do
+  s="${runner_states[$i]}"
+  next="${runner_states[$((i + 1))]:-}"
+  i=$((i + 1))
+  superseded=false
+  if [ -n "$next" ] && [ "${next%/*/*}" = "${s%/*/*}" ]; then
+    superseded=true
+  fi
   quiet=false
   if [ "$(jq -r '.status // ""' "$s" 2>/dev/null)" = running ] \
     && [ -z "$(find "${s%/*}" -maxdepth 1 -type f -mmin "-$RUNNER_STALE_MIN" 2>/dev/null | head -n 1)" ]; then
@@ -244,8 +257,8 @@ for s in "$DATA"/runs/*/*/state.json; do
   repo_branch=""
   gone=false
   IFS=$'\037' read -r st_status st_branch st_repo st_head st_start <<<"$(jq -r '[(.status // ""), (.branch // .publish.branch? // ""), (.repo // ""), (.head // ""), (.start_head // "")] | join("\u001f")' "$s" 2>/dev/null || true)"
-  case "$st_status" in
-    done|abandoned|fix_list) ;;
+  case "$superseded:$st_status" in
+    true:*|*:done|*:abandoned|*:fix_list) ;;
     *)
       if { [ "$st_status" != running ] || [ "$quiet" = true ]; } && [ -n "$st_repo" ]; then
         if [ ! -d "$st_repo" ]; then
@@ -260,7 +273,8 @@ for s in "$DATA"/runs/*/*/state.json; do
       ;;
   esac
   jq -c --arg since "$since" --arg path "$s" --argjson quiet "$quiet" --arg stale_min "$RUNNER_STALE_MIN" \
-    --argjson now "$now_e" --argjson decision_days "$DECISION_STALE_DAYS" --arg repo_branch "$repo_branch" --argjson gone "$gone" '
+    --argjson now "$now_e" --argjson decision_days "$DECISION_STALE_DAYS" --arg repo_branch "$repo_branch" --argjson gone "$gone" \
+    --argjson superseded "$superseded" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
     . as $st
     | (.branch // .publish.branch? // (if $repo_branch == "" then null else $repo_branch end)) as $branch
@@ -276,6 +290,12 @@ for s in "$DATA"/runs/*/*/state.json; do
                     else "워크플로 끝남(\(.status)) · 노드 \(.node)" end),
            link: (.publish.pr_url? // null), log: $path, cmd: null}
         else empty end
+      elif $superseded then
+        (.finished_at // .presented_at // .started_at) as $at
+        | if $at >= $since then
+            {kind: "runner", project: $proj, cwd: .repo, state: "done", at: $at, title: $title,
+             detail: "다음 실행으로 대체됨(\(.status) · 노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
+          else empty end
       elif $gone and (.publish.pr_url? // null) == null then
         if (.finished_at // .started_at) >= $since then
           {kind: "runner", project: $proj, cwd: .repo, state: "done", at: (.finished_at // .started_at), title: $title,
