@@ -29,6 +29,7 @@ monitor_run() { # scenario [--monitor-error 파일] → monitor 설정·project_
 mkdir -p "$DRIVER_TMP/plugin/scripts"
 cat >"$DRIVER_TMP/plugin/scripts/autofix-auto.sh" <<'EOF'
 printf 'autofix %s\n' "$*" >>"$FAKE_LOG"
+printf '%s\n' "${HM_WORKFLOW_RUN_ID:-}" >>"$FAKE_LOG.run-id"
 [[ "$FAKE_SCENARIO" != pm_monitor_fail ]] || { echo "state lock failed" >&2; exit 1; }
 EOF
 printf '%s\n' '{"signature":"sig-42","title":"NullPointerException in Checkout","count":12,"meta":{"id":"42"}}' >"$DRIVER_TMP/monitor-error.json"
@@ -37,6 +38,8 @@ monitor_run pm_monitor --monitor-error "$DRIVER_TMP/monitor-error.json"
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the monitor step finishes the run once the error is tracked"
 assert_contains "$(<"$FAKE_LOG")" "autofix track --project acme-app --candidate {\"window_hours\":168,\"signature\":\"sig-42\"" "the fixed error is registered with /autofix, with the manifest's observation window"
 assert_contains "$(<"$FAKE_LOG")" "--pr https://github.com/acme/app/pull/7" "the tracked pull request is the merged one"
+# 이 실행을 띄운 autofix가 같은 시도를 다시 세지 않게 실행 ID를 넘긴다(#710).
+assert_eq "$(run_state .run_id)" "$(<"$FAKE_LOG.run-id")" "track gets the runner run id"
 assert_eq "target_ci,monitor" "$(run_state '.post_merge | keys_unsorted | join(",")')" "post-merge checks run in the fixed order whatever order the manifest lists"
 assert_contains "$DRIVER_OUT" "monitor tracked (recurrence of sig-42 is handed to /autofix" "done says the recurrence check continues in /autofix"
 monitor_run pm_monitor_none

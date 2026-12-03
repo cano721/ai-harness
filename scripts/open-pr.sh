@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# 현재 저장소의 origin을 보고 draft PR을 연다. GitHub는 gh, Bitbucket Cloud는 REST API.
+# 현재 저장소의 origin을 보고 draft PR을 연다(--ready면 draft가 아닌 PR). GitHub는 gh, Bitbucket Cloud는 REST API.
 # 자동 harvest가 curl 같은 범용 네트워크 권한 없이 PR을 만들 수 있게 하는 좁은 진입점이다.
 # 성공 시 PR URL 한 줄을 출력한다.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <branch>]
+usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <branch>] [--ready]
+         --ready: draft가 아닌 PR을 연다 — 무인 autofix의 러너 실행은 이것으로 열어 러너 merge 노드(draft는 병합하지 않음)가 병합할 수 있게 한다
        open-pr.sh --check     # push 전에 PR을 열 수 있는지(원격 종류·인증·접근)만 확인
        open-pr.sh --status <PR URL>   # {state:open|merged|closed, merged_at, merge_commit, activity} — activity는 코멘트·리뷰·승인 수(GitHub는 봇 제외)
        open-pr.sh --decline <PR URL> [--comment <text>]   # PR을 병합 없이 닫는다(GitHub close, Bitbucket decline)
@@ -20,7 +21,7 @@ EOF
   exit 2
 }
 
-title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"
+title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"; draft=true
 while (( $# > 0 )); do
   case "$1" in
     --check) check=1; shift ;;
@@ -34,6 +35,7 @@ while (( $# > 0 )); do
     --body-file) body_file="${2:-}"; shift 2 ;;
     --base) base="${2:-}"; shift 2 ;;
     --head) head="${2:-}"; shift 2 ;;
+    --ready) draft=false; shift ;;
     *) usage ;;
   esac
 done
@@ -297,14 +299,16 @@ case "$host" in
   github.com)
     if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
       jq -cn --arg slug "$slug" --arg base "$base" --arg head "$head" --arg title "$title" \
-        '{provider:"github",slug:$slug,base:$base,head:$head,title:$title,draft:true}'
+        --argjson draft "$draft" '{provider:"github",slug:$slug,base:$base,head:$head,title:$title,draft:$draft}'
       exit 0
     fi
-    gh pr create --draft --base "$base" --head "$head" --title "$title" --body-file "$body_file"
+    draft_flag=()
+    [[ "$draft" != true ]] || draft_flag=(--draft)
+    gh pr create ${draft_flag[@]+"${draft_flag[@]}"} --base "$base" --head "$head" --title "$title" --body-file "$body_file"
     ;;
   bitbucket.org)
-    payload="$(jq -cn --arg title "$title" --rawfile body "$body_file" --arg base "$base" --arg head "$head" '{
-      title:$title, description:$body, draft:true,
+    payload="$(jq -cn --arg title "$title" --rawfile body "$body_file" --arg base "$base" --arg head "$head" --argjson draft "$draft" '{
+      title:$title, description:$body, draft:$draft,
       source:{branch:{name:$head}}, destination:{branch:{name:$base}}
     }')"
     if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
