@@ -206,12 +206,15 @@ HM_HARVEST_AUTO_MERGE=1    # 자동 harvest PR
 | 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 |
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume` 안내 코멘트(clone은 이어 가기용으로 남김) |
+| exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김) |
+| 결정 답 resume이 exit 2(알 수 없는 id·아직 묻지 않은 결정·반영된 답) | `needs-decision` 유지, `decision_rejected` 기록 |
 | 러너가 `skipped:`(수용 기준 없음) | `needs-info`+코멘트 |
 | exit 2·30·40, 시간 상한, 예산 초과, PR 없는 exit 0, clone·fetch 실패 | `failed`+사유 코멘트, 자동 재시도 없음 |
 | 사용량 한도·로그인 만료 | 실패로 세지 않고 `queued`로 되돌림, 오늘 시작 수에서 뺌 |
 
 `harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
 
+- **결정 답(`/harness`, #716)**: 회차마다 러너 런·작업 clone이 남은 `needs-decision` 기록의 새 코멘트를 어댑터 `comments --since <커서>`로 읽습니다. 허용 작성자(`HM_ISSUE_AUTO_AUTHORS`, 코멘트의 `author_id`로 비교)의 `/harness D1 A`(→ `--decide D1=A`)·`/harness D2 <자유 서술>`(→ `D2=<글>`)·`/harness all recommended`(→ `all=recommended`) 줄을 모아(한 코멘트에 여러 줄 가능) 같은 lock으로 `workflow-driver.sh resume --run <id> --repo <clone> --decide … --decided-by issue:<author_id>`를 띄웁니다. 인자는 기록 디렉토리의 파일로 넘기고, 기록은 `working`으로 두되 라벨은 러너가 바꿉니다(모든 결정이 확정됐을 때만 `working`). 허용되지 않은 작성자의 `/harness` 코멘트는 쓰지 않고 `decision_comment_ignored`(author_id·코멘트 id)로 남깁니다. 기록의 `decision_cursor`(마지막 코멘트 시각과 그 시각의 코멘트 id들)로 같은 코멘트를 다시 처리하지 않고, lock 때문에 못 띄운 답은 다음 회차에 같은 인자로 띄웁니다. 새 코멘트가 없으면 resume을 부르지 않습니다 — 시간이 지났다고 이어 가거나 기본값을 확정하지 않습니다. 이어 가기는 하루 시작 수에 세지 않습니다(`resumed` 기록).
 - **커서·중복 방지**: 출처별 커서(`state.json`의 `cursors`, UTC `YYYY-MM-DDTHH:MM:SSZ`)를 페이지의 최대 `updated`로 옮기고, 경계의 같은 시각 이슈는 처리 기록(`issues[<project>#<id>]`의 상태·마지막으로 본 갱신 시각·런 ID·PR)으로 거릅니다. 같은 초의 이슈만으로 100건이 꽉 차면 커서를 옮기지 않고 `cursor_stalled`를 남깁니다. 첫 실행은 커서를 지금으로 잡습니다 — 켜기 전의 이슈는 `harness:auto`·`harness:retry`가 붙어 갱신될 때 잡힙니다. 진행 상태(`queued`·`working`·`pr-open`·`needs-review`·`needs-decision`)이거나 기록상 진행 중 런·열린 PR이 있는 이슈는 시작하지 않습니다.
 - **상한**: 동시 실행 1(자동 harvest·sync·autofix와 같은 `running.lock`, 이슈에는 `harness:working`), 하루 시작 `HM_ISSUE_AUTO_DAILY_MAX`(5, `unlimited`=1000), 시간 `HM_ISSUE_AUTO_TIMEOUT_MIN`(120분, 넘으면 `workflow-driver.sh stop --run`). 하루 상한·실행 중 lock·사용량 한도 휴지·같은 회차 로그인 만료에 걸리면 시작하지 않고 `queued`로 남깁니다.
 - **예산**: 러너에는 예산 옵션이 없어, worker가 폴링 때마다 러너 실행 폴더의 노드 로그(stream-json `result` 이벤트의 `total_cost_usd`) 합계를 보고 `HM_ISSUE_AUTO_BUDGET_USD`($10)를 넘으면 `stop --run`으로 멈춘 뒤 `failed`+예산 사유 코멘트를 남깁니다. **codex 런타임은 비용 정보를 내지 않아 시간 상한만 적용됩니다.** `unlimited`면 감시하지 않습니다.
