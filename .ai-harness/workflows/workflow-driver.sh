@@ -70,6 +70,11 @@
 #     러너가 bash -c로 돌리는 Brief의 checks·final_checks도 guard allow의 Bash 패턴 안이어야 한다 — 밖이면 정책 승인을 하지 않고,
 #     사람이 승인하지 않은 채 검사에 닿으면 하나도 돌리지 않고 user_decision으로 끝난다(Brief는 외부 입력을 읽은 노드가 쓴다).
 #     guard 실행의 러너 자신은 무인(unattended)이 아니다 — 개인 자동화 단계(HM_DELIVERY_LEVEL)대로 merge 노드가 병합한다.
+#   - 결정 묻기(#716): feature·bug-fix Brief는 사람만 정할 선택지형 결정을 ask({id, question, options, recommended, rationale, depends_on})로 낸다.
+#     러너는 그것을 $RUN/decisions.json에 모으고(round·status·answer·answered_by·answered_at·applied), approval 노드 맨 앞에서 답이 안 된 결정이
+#     남았으면 승인 모드와 상관없이 waiting_decision(10)으로 멈춘다. 이슈 런이면 질문(5건 이상이면 하위 이슈 분할 제안) 코멘트와 needs-decision을 단다.
+#     resume --decide <ID>=<KEY|글>·all=recommended로 답을 받고, 모두 답하면 답 요약을 피드백으로 Brief를 다시 써 기존 승인 게이트를 다시 탄다.
+#     시간이 지났다고 기본값·추천안으로 확정하지 않는다. 승인으로 반영된 답(applied)은 바꾸지 않고 revise를 안내한다.
 #   - 기다림(wait, #704): 세션과 분리해 띄운 러너의 끝을 상태에 기록된 러너 프로세스(.process.pid·lstart)로 기다리고, 결과 한 줄과
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
@@ -105,6 +110,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
   resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다
+          [--decide <ID>=<KEY|답>]... [--decided-by <출처>]  결정 대기(waiting_decision)에 답한다. KEY가 옵션 key와 같으면(대소문자 무시) 그 옵션,
+                                                        아니면 자유 서술 답이다. all=recommended는 지금 열린 결정 중 추천안이 있는 것 전부(명시한 ID가 우선).
+                                                        --decided-by는 답한 곳(기본 terminal, 이슈 감시는 issue:<author_id>). 알 수 없는 id·아직 묻지 않은 결정·
+                                                        승인으로 반영된 답·결정 대기가 아닌 런은 2로 거부하고 아무것도 바꾸지 않는다. 남은 결정이 있으면 다시 묻고 10,
+                                                        모두 답하면 Brief를 다시 써 승인 게이트로 간다. --decide 없는 resume은 결정 대기를 바꾸지 않고 10
   approve [--accept-changes]                            터미널에서 사람이 Brief(review는 수리 범위)를 보고 승인한 뒤 이어 간다
           resume·approve·revise는 에이전트를 부르기 전에 러너가 멈춘 때의 기준점(HEAD·작업 트리)과 지금을 대조한다.
           바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다
@@ -140,9 +150,9 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
         분리 감시(watch-target-ci)에 맡기고 끝난다.
   최종 관문: feature·bug-fix 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
-exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인 대기 · 20 사람 판단 · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
+exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단 · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
 exit(stop): 0 멈춤(이미 끊긴 런은 stopped로만 기록) · 2 런이 없거나 실행 중이 아님. 실행 중인 런에 resume·approve·revise는 2로 거부한다
-exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
+exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인·결정 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
 EOF
   exit 2
 }
@@ -170,6 +180,8 @@ REVERT_SINCE=""
 REVERT_ISSUES=""
 ISSUE_REF=""
 REQUEST_GIVEN=""
+DECIDES=()
+DECIDED_BY=""
 while (($#)); do
   case "$1" in
     --repo) [[ $# -ge 2 ]] || usage; REPO="$2"; shift 2 ;;
@@ -197,6 +209,8 @@ while (($#)); do
       fi
       shift 2 ;;
     --check) [[ $# -ge 2 ]] || usage; CLI_CHECKS+=("$2"); shift 2 ;;
+    --decide) [[ $# -ge 2 ]] || usage; DECIDES+=("$2"); shift 2 ;;
+    --decided-by) [[ $# -ge 2 && -n "$2" && "$2" != *$'\n'* ]] || usage; DECIDED_BY="$2"; shift 2 ;;
     --monitor-error) [[ $# -ge 2 && -f "$2" ]] || usage; MONITOR_ERROR="$(<"$2")"; shift 2 ;;
     --guard) [[ $# -ge 2 && -f "$2" ]] || usage; GUARD_FILE="$2"; shift 2 ;;
     --investigation) [[ $# -ge 2 && -s "$2" ]] || usage; INVESTIGATION_FILE="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift 2 ;;
@@ -230,6 +244,14 @@ fi
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
 [[ -z "$REASON" || "$CMD" == stop ]] || { printf -- '--reason is an option of stop\n' >&2; exit 2; }
+# 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
+[[ ${#DECIDES[@]} -eq 0 || "$CMD" == resume ]] || { printf -- '--decide is an option of resume (answers to the decisions a run waits for)\n' >&2; exit 2; }
+[[ -z "$DECIDED_BY" || ${#DECIDES[@]} -gt 0 ]] || { printf -- '--decided-by goes with --decide\n' >&2; exit 2; }
+for decide_arg in ${DECIDES[@]+"${DECIDES[@]}"}; do
+  [[ "$decide_arg" == *=* && -n "${decide_arg%%=*}" && "${decide_arg#*=}" =~ [^[:space:]] && "$decide_arg" != *$'\n'* ]] \
+    || { printf -- '--decide needs <ID>=<answer> on one line (for example D1=A, D2="free text", all=recommended), not: %s\n' "$decide_arg" >&2; exit 2; }
+done
+unset decide_arg
 [[ -z "$GUARD_FILE" || "$CMD" == start ]] || { printf -- '--guard is an option of start; resume, approve, and revise reuse the guard stored in the run\n' >&2; exit 2; }
 [[ -z "$WAIT_TIMEOUT" || "$CMD" == wait ]] || { printf -- '--timeout is an option of wait\n' >&2; usage; }
 [[ -z "$WAIT_TIMEOUT" || "$WAIT_TIMEOUT" =~ ^[0-9]+$ ]] || { printf -- '--timeout must be a whole number of seconds (0 or more), not %s\n' "$WAIT_TIMEOUT" >&2; usage; }
@@ -512,12 +534,13 @@ now_utc() {
 
 # 이어 가는 실행은 그 실행의 워크플로를 따른다. 워크플로를 바꾸면 다른 그래프로 같은 상태를 해석하게 된다.
 # 이어 가는 명령이 시작 판단에 쓰는 값도 같은 jq로 읽는다(#640). 아래 resume 분기까지 이 러너는 상태를 쓰지 않는다.
-run_workflow="" RUN_RUNTIME="" run_pid="" run_lstart="" run_child_pgid="" run_child_lstart="" run_approval="" run_node="" run_awaiting=""
+run_workflow="" RUN_RUNTIME="" run_pid="" run_lstart="" run_child_pgid="" run_child_lstart="" run_approval="" run_node="" run_awaiting="" run_status="" run_issue_ref=""
 if [[ "$CMD" != start && -f "$STATE" ]]; then
   # 권한 경계는 start가 남긴 state 값만 쓴다 — 이어 가는 명령에는 바꾸거나 끄는 길이 없다(#710).
   run_fields="$(state_fields '(.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
-    (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.policy.guard // null | tojson)')"
-  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting GUARD_JSON <<<"$run_fields"
+    (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.status // ""), (.issue.ref // ""),
+    (.policy.guard // null | tojson)')"
+  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON <<<"$run_fields"
   unset run_fields
   [[ -z "$WORKFLOW" || "$WORKFLOW" == "$run_workflow" ]] \
     || { printf 'run %s is a %s run, not %s\n' "$RUN_ID" "$run_workflow" "$WORKFLOW" >&2; exit 2; }
@@ -582,11 +605,164 @@ node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_
 status_exit_code() { # status → stdout: 종료 코드
   case "$1" in
     done|fix_list) printf 0 ;;
-    waiting_approval) printf 10 ;;
+    waiting_approval|waiting_decision) printf 10 ;;
     incomplete|stopped|stale) printf 30 ;;
     invariant_violation) printf 40 ;;
     *) printf 20 ;;
   esac
+}
+
+# ---- 결정 묻기(#716) ----
+# $RUN/decisions.json: Brief ask를 모은 배열. 항목 {id, question, options, recommended, rationale, depends_on, round, status, answer, answered_by,
+# answered_at, applied}. status는 open(지금 묻는다)·answered·deferred(의존 결정이 답을 기다림, round null). applied는 그 답으로 승인을 통과했다는 러너 표시다.
+# round: 의존이 모두 답된 미답 항목을 열 때마다 현재 최대 round+1(처음은 1). 의존이 순환해 열 것이 없으면 남은 것을 한꺼번에 연다(답 없이 멈추지 않게).
+DEC_JQ_LIB='
+def dec_ready($done; $ids): all((.depends_on // [])[]; . as $p | any($done[]; . == $p) or all($ids[]; . != $p));
+def dec_rounds:
+  ([.[] | select(.status == "answered") | .id]) as $done | ([.[] | .id]) as $ids | ([.[] | .round // 0] | max // 0) as $max
+  | map(if .status == "answered" or .status == "open" then .
+      elif dec_ready($done; $ids) then .status = "open" | .round = ($max + 1) | ._opened = true
+      else .status = "deferred" | .round = null end)
+  | if any(.[]; .status == "open") or all(.[]; .status == "answered") then .
+    else map(if .status == "deferred" then .status = "open" | .round = ($max + 1) | ._opened = true else . end) end;
+def dec_answer_text: if .answer == null then "" else .answer as $a | (first(.options[] | select(.key == $a) | .text) // null) as $t
+  | if $t == null then $a else "\($a) (\($t))" end end;'
+
+# Brief 노드: 새 ask를 기존 결정에 합친다. 이미 답한 id는 그대로(다시 묻지 않음), 열림·나중 항목은 질문을 새로 쓰고, 새 id는 더한다.
+# 새 round가 열렸으면 다음 approval이 질문 코멘트를 달도록 표시한다(상태 쓰기는 전이와 함께).
+decisions_merge() { # brief-output
+  local dm_args=(--argjson dm_old '[[]]') dm_out
+  [[ ! -f "$RUN/decisions.json" ]] || dm_args=(--slurpfile dm_old "$RUN/decisions.json")
+  dm_out="$(jq -c "${dm_args[@]}" "$DEC_JQ_LIB"'
+    def q: {question, options, recommended: (.recommended // ""), rationale: (.rationale // ""), depends_on: (.depends_on // [])};
+    (.ask // []) as $ask | ($dm_old[0] // []) as $o
+    | ($o | map(. as $x | (first($ask[] | select(.id == $x.id)) // null) as $n
+        | if $n == null or $x.status == "answered" then $x else $x + ($n | q) end))
+      + [$ask[] | select(.id as $i | all($o[]; .id != $i)) | {id} + q + {round: null, status: null, answer: null, answered_by: null, answered_at: null, applied: false}]
+    | dec_rounds | (map(del(._opened)), any(.[]; ._opened == true))' "$1")"
+  printf '%s\n' "${dm_out%%$'\n'*}" >"$RUN/decisions.json.tmp.$$" && mv "$RUN/decisions.json.tmp.$$" "$RUN/decisions.json"
+  [[ "${dm_out##*$'\n'}" != true ]] || state_defer '.decisions_notify = true'
+}
+
+# brief.md의 결정 기록 절: 답한 결정마다 "Dn 질문 → 답 — 근거 · 답한 곳 · 시각". publish가 PR 본문 '결정 기록' 절로 옮긴다.
+decisions_record() {
+  jq -j "$DEC_JQ_LIB"'map(select(.status == "answered")) | if length == 0 then empty
+    else "\n\n## 결정 기록\n\n" + (map("- \(.id) \(.question) → \(dec_answer_text) — \(.rationale) · \(.answered_by) · \(.answered_at)") | join("\n")) end' "$RUN/decisions.json"
+}
+
+# 질문 코멘트 본문($RUN/decisions-comment.md)과 한 줄 요약(DEC_SUMMARY). 답이 안 된 결정이 5건 이상이면 하위 이슈 분할 제안으로 쓴다.
+DEC_SUMMARY=""
+decisions_text() {
+  local dt_out
+  dt_out="$(jq -r --arg run "$RUN_ID" --arg wf "$WORKFLOW" "$DEC_JQ_LIB"'
+    def cell: tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+    def line: tostring | gsub("[\r\n]+"; " ");
+    . as $all | map(select(.status == "open")) as $open | map(select(.status == "deferred")) as $later
+    | (($open | length) + ($later | length)) as $left | ($left >= 5) as $split
+    | ($open[0] // $later[0]) as $ex1 | ($open[1] // $ex1) as $ex2
+    | "waiting for decisions: open \($open | map(.id) | join(", "))\(if ($later | length) > 0 then "; later \($later | map(.id) | join(", "))" else "" end); answer with resume --decide <ID>=<KEY> (or /harness <ID> <KEY> on the issue)",
+      (if $split then "## ai-harness 하위 이슈 분할 제안 · 런 \($run)\n\n답이 안 된 결정이 \($left)건이라 한 이슈에서 정하기에 많다. 아래 결정을 하위 이슈로 나누는 것을 제안한다. 나누지 않고 그대로 답해도 된다. 런은 파일을 바꾸기 전에 멈춰 있고, 시간이 지나도 기본값으로 확정하지 않음.\n\n### 하위 이슈 후보\n\n"
+         + ([$open[], $later[]] | map(. as $d | "- 제목: \($d.question | line) (\($d.id))"
+             + (if ($d.recommended // "") != "" then " — 추천 ★ \($d.recommended): \((first($d.options[] | select(.key == $d.recommended) | .text) // "") | line) (\($d.rationale | line))" else "" end))
+           | join("\n"))
+       else "## ai-harness 결정 요청 · 런 \($run)\n\n사람이 정해야 할 결정이 있어 런이 파일을 바꾸기 전에 멈췄다. 시간이 지나도 기본값으로 확정하지 않음 — 답(추천안 일괄 채택 포함)을 명시해야 이어 간다.\n\n### 열린 결정 (round \([$open[].round] | max // 1))\n\n"
+         + ($open | to_entries | map((.key + 1) as $n | .value as $d
+             | "\($n). **\($d.id)** \($d.question | line)\n"
+             + ($d.options | map("   - \(.key): \(.text | line)\(if .key == $d.recommended then " ★" else "" end)") | join("\n"))
+             + (if ($d.recommended // "") != "" then "\n   - 추천 ★ \($d.recommended) — \($d.rationale | line)" elif ($d.rationale // "") != "" then "\n   - 근거: \($d.rationale | line)" else "" end))
+           | join("\n\n")) end)
+      + "\n\n### 상태\n\n| ID | 질문 | 상태 | 답 |\n|---|---|---|---|\n"
+      + ($all | map("| \(.id) | \(.question | cell) | "
+          + (if .status == "answered" then "확정" elif .status == "open" then "대기" else (.depends_on // []) as $deps | "나중에 물음 (\([$all[] | select(.id as $i | any($deps[]; . == $i)) | select(.status != "answered") | .id] | join(", ")) 답 뒤)" end)
+          + " | \(dec_answer_text | cell) |") | join("\n"))
+      + "\n\n### 답하는 법\n\n이 이슈에 코멘트로 답한다. 한 줄에 하나씩, 여러 줄을 한 코멘트에 써도 된다:\n\n"
+      + "    /harness \($ex1.id) \($ex1.options[0].key // "<KEY>")\n    /harness \($ex2.id) <자유 서술>\n    /harness all recommended\n\n"
+      + "옵션 key가 아니면 자유 서술 답으로 받는다. all recommended는 지금 열린 결정 중 추천안(★)이 있는 것만 채택한다. 나중에 물음 항목은 앞 결정에 답한 뒤 묻는다.\n"
+      + "터미널: workflow-driver.sh resume --decide \($ex1.id)=\($ex1.options[0].key // "<KEY>") [--decide \($ex2.id)=\"<자유 서술>\"] [--decide all=recommended] --run \($run) --workflow \($wf)"' "$RUN/decisions.json")"
+  DEC_SUMMARY="${dt_out%%$'\n'*}"
+  printf '%s\n' "${dt_out#*$'\n'}" >"$RUN/decisions-comment.md"
+}
+
+# 결정 대기(waiting_decision): 새로 물을 것이 있으면 질문 코멘트(이슈 런) 또는 stdout·progress.log로 알리고 needs-decision을 건 뒤 10으로 끝난다.
+decisions_wait() { # notify(true|false) issue-ref
+  decisions_text
+  cat "$RUN/decisions-comment.md"
+  if [[ "$1" == true ]]; then
+    [[ ! -d "$RUN" ]] || { printf '%s decisions asked:\n' "$(date +%H:%M:%S)"; cat "$RUN/decisions-comment.md"; } >>"$RUN/progress.log"
+    if [[ -n "$2" ]]; then
+      issue_write comment "$2" "$RUN/decisions-comment.md" && log "issue: asked the open decisions on $2"
+      issue_write set_state "$2" needs-decision || true
+    fi
+  fi
+  state_set '.status = "waiting_decision" | .decisions_notify = null | .message = $m' --arg m "$DEC_SUMMARY"
+  log "$DEC_SUMMARY: run $RUN_ID"
+  exit "$(status_exit_code waiting_decision)"
+}
+
+# 승인을 통과하면 그때까지 답한 결정은 반영된 것(applied)이다. 그 뒤의 재답은 revise로만 바꾼다.
+decisions_apply() {
+  [[ -f "$RUN/decisions.json" ]] || return 0
+  jq -c 'map(if .status == "answered" then .applied = true else . end)' "$RUN/decisions.json" >"$RUN/decisions.json.tmp.$$" \
+    && mv "$RUN/decisions.json.tmp.$$" "$RUN/decisions.json"
+}
+
+# resume --decide: 답을 모두 검증한 뒤에만 쓴다. 남은 결정이 있으면 다시 묻고 10, 모두 답했으면 Brief 재작성을 표시하고 이어 간다.
+decide_resume() {
+  local dr_out dr_left dr_dec dr_fb
+  if [[ ${#DECIDES[@]} -eq 0 ]]; then
+    # 결정 대기에서 답 없이 부른 resume은 아무것도 바꾸지 않는다. 시간이 지났다고 기본값으로 확정하지 않는다.
+    decisions_text
+    cat "$RUN/decisions-comment.md"
+    log "$DEC_SUMMARY: run $RUN_ID"
+    exit "$(status_exit_code waiting_decision)"
+  fi
+  [[ -f "$RUN/decisions.json" ]] || { printf 'run %s has no decisions to answer (status %s)\n' "$RUN_ID" "$run_status" >&2; exit 2; }
+  dr_out="$(jq -r --arg st "$run_status" --arg by "${DECIDED_BY:-terminal}" --arg t "$(now_utc)" --arg run "$RUN_ID" "$DEC_JQ_LIB"'
+    . as $d
+    | def find($k): first($d[] | select((.id | ascii_upcase) == ($k | ascii_upcase))) // null;
+    ($ARGS.positional | map(capture("^(?<k>[^=]+)=(?<v>.*)$"; "s") | .k |= gsub("^\\s+|\\s+$"; "") | .v |= gsub("^\\s+|\\s+$"; ""))) as $in
+    | [$in[] | select((.k | ascii_downcase) == "all")] as $alls
+    | [$in[] | select((.k | ascii_downcase) != "all")] as $ex
+    | [$alls[] | select((.v | ascii_downcase) != "recommended") | .v] as $bad_all
+    | [$ex[] | select(find(.k) == null) | .k] as $unknown
+    | [$ex[] | find(.k) as $x | select($x != null and $x.status == "deferred")
+        | "\($x.id) is asked after \([($x.depends_on // [])[] as $p | $d[] | select(.id == $p and .status != "answered") | .id] | join(", ")) is answered"] as $deferred
+    | [$ex[] | find(.k) as $x | select($x != null and $x.status == "answered" and $x.applied == true) | $x.id] | unique as $applied
+    | if ($applied | length) > 0 then "E\u001f\($applied | join(", ")) was already applied when the brief was approved; to change it, revise the brief (revise --feedback \"<the new answer>\" --run \($run)) so it is approved again"
+      elif $st != "waiting_decision" then "E\u001frun \($run) is not waiting for decisions (status \($st)); --decide answers a run in waiting_decision"
+      elif ($bad_all | length) > 0 then "E\u001fall takes only recommended (all=recommended), not all=\($bad_all | join(", "))"
+      elif ($unknown | length) > 0 then "E\u001funknown decision id: \($unknown | join(", ")) (ids: \($d | map(.id) | join(", ")))"
+      elif ($deferred | length) > 0 then "E\u001f\($deferred | join("; ")); answer that first"
+      else
+        (reduce $ex[] as $e ({}; .[find($e.k).id] = $e.v)) as $map
+        | ($d | map(if $map[.id] != null then $map[.id] as $v
+              | (first(.options[] | select((.key | ascii_downcase) == ($v | ascii_downcase)) | .key) // $v) as $a
+              | .answer = $a | .status = "answered" | .answered_by = $by | .answered_at = $t | .applied = false
+            elif ($alls | length) > 0 and .status == "open" and (.recommended // "") != "" then
+              .answer = .recommended | .status = "answered" | .answered_by = $by | .answered_at = $t | .applied = false
+            else . end) | dec_rounds | map(del(._opened))) as $n
+        | "O\u001f\($n | map(select(.status != "answered")) | length)\u001f\($n | tojson)\u001f"
+          + "[runner] A person answered the decisions this brief asked (decided by \($by)). Rewrite the brief so it follows every answer below, keep the decision ids, and do not ask the answered decisions again; list only new decisions in ask:\n"
+          + ($n | map(select(.status == "answered") | "- \(.id) \(.question) → \(dec_answer_text)") | join("\n"))
+      end' "$RUN/decisions.json" --args "${DECIDES[@]}")" || { printf 'cannot read the decisions of run %s (%s)\n' "$RUN_ID" "$RUN/decisions.json" >&2; exit 2; }
+  if [[ "$dr_out" == E$'\037'* ]]; then
+    printf '%s\n' "${dr_out#E$'\037'}" >&2
+    exit 2
+  fi
+  dr_out="${dr_out#O$'\037'}"
+  dr_left="${dr_out%%$'\037'*}"
+  dr_out="${dr_out#*$'\037'}"
+  dr_dec="${dr_out%%$'\037'*}"
+  dr_fb="${dr_out#*$'\037'}"
+  printf '%s\n' "$dr_dec" >"$RUN/decisions.json.tmp.$$" && mv "$RUN/decisions.json.tmp.$$" "$RUN/decisions.json"
+  log "decisions answered by ${DECIDED_BY:-terminal}: $(printf '%s ' "${DECIDES[@]}")"
+  if [[ "$dr_left" -gt 0 ]]; then
+    decisions_wait true "$run_issue_ref"
+  fi
+  # 모두 답했다. 라벨은 이때만 working으로 돌린다(부분 답마다 흔들리지 않게). approval이 Brief로 돌아가 답을 반영해 다시 쓴다.
+  [[ -z "$run_issue_ref" ]] || issue_write set_state "$run_issue_ref" working || true
+  state_set '.feedback = $f | .decisions_rewrite = true' --arg f "$dr_fb"
+  log "every decision is answered; rewriting the brief with the answers"
 }
 
 # 이슈 런(#714)의 종료 대조 코멘트: 결과·PR·수용 기준별 충족 여부·남은 항목을 $RUN/issue-comment.md에 쓰고 이슈에 한 번 단다.
@@ -1042,6 +1218,7 @@ wait_run() { # [timeout-seconds]
     state_vars 'ws=.status' 'wp=(.process.pid // "")' 'wpl=(.process.lstart // "")' 'wg=(.process.child_pgid // "")' 'wl=(.process.child_lstart // "")' \
       'wm=(if .status == "stopped" then "stopped at \(.stopped.node // .node) \(.stopped.at // ""): \(.stopped.reason // ""); continue with resume"
       elif .status == "waiting_approval" then "waiting for approval at \(.node); approve, then resume"
+      elif .status == "waiting_decision" then (.message // "waiting for decisions; answer with resume --decide <ID>=<KEY>")
       else (.message // "") end)'
     # 기다리는 사이 다른 러너가 이 실행을 이어 받았으면(resume) 그 러너를 기다린다.
     if [[ "$ws" == running && -n "$wp" && "$wp" != "$run_pid" ]] && runner_alive "$wp" "$wpl"; then
@@ -1852,6 +2029,7 @@ You are the publish node. The approved change below passed the checks the driver
 - pr-only or merge: push the work branch with a normal push that sets its upstream, then open a pull request against the base branch. Put the approved brief and the checks below in the PR body. If a pull request for this branch is already open (a repair after remote CI failed), push to it and return its URL instead of opening another.
 - direct: push the current branch with a normal push that sets its upstream; open a pull request only when the project workflow requires one.
 - If the brief has a \"결정 사항\" section, the agent made those choices without asking a person. Copy it unchanged into a PR body section titled \"결정 사항\" so a person can overturn them before merging; when no PR is opened, put it in the body of the last commit message instead.
+- If the brief has a \"결정 기록\" section, a person answered those decisions during the run. Copy the 결정 기록 section unchanged into a PR body section titled \"결정 기록\"; when no PR is opened, put it in the body of the last commit message instead.
 - Never merge (under merge the driver merges later, once the merge conditions hold), never force-push, never push to the base branch under pr-only or merge, and do not change file contents: the committed tree must equal the reviewed one.$is_line$(guard_publish_rule)
 Return only JSON matching the schema; pr_url is empty when no PR was opened.
 
@@ -2819,6 +2997,8 @@ Project contract from the discover node:
 $(cat "$RUN/discover.out")"
   fi
   role+="
+ask: the decisions only a person can make that have discrete options and change what gets built (a product choice between behaviors, a format or rule the request leaves open). One entry each: id (D1, D2, ... in order), question, options [{key, text}] with short keys (A, B, ...), recommended (the key you recommend, or an empty string), rationale, depends_on (ids of decisions that must be answered before this one can be asked). Leave ask empty when there is none. Every entry stops the run before any change until a person answers it on the issue or with resume --decide; do not put a choice you can make from the project's documents there.$(decisions_prompt)"
+  role+="
 acceptance_map: list every completion condition of the request and of any issue it quotes or links (each scope item, each done or acceptance criterion, each required test), one entry per condition in the request's words. Do not drop or merge conditions. For each, name in covered_by the acceptance case or verification command of this brief that covers it, or, when the brief leaves it out of scope, give the reason in out_of_scope_reason; use an empty string for the other field. The driver shows this map in the brief and the review checks the change against it."
   printf '%s\n\n%s\n%s\n%s\n\n%s\n%s' "$CONTEXT" "$role" "$UI_SCENARIO_RULE" "$(if [[ "$bp_approval" == auto ]]; then cat <<'EOF'
 approval is auto: no person reads this brief before the change is made, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one, write the brief to follow it, and record it in decisions as {question, choice, rationale}.
@@ -2827,6 +3007,13 @@ The driver does not approve a brief whose acceptance_map is empty or leaves a co
 EOF
 else printf 'Put anything the person must decide in open_questions.\n'; fi)" "$inputs" \
     "$(if [[ "$bp_feedback" != "" ]]; then printf '\nPrevious brief:\n%s\n\nRevise it with this feedback from the person:\n%s\n' "$(<"$RUN/brief.md")" "$bp_feedback"; fi)$(brief_changes_so_far)"
+}
+
+# 이 런에 이미 있는 결정(#716). 답한 결정은 다시 묻지 않고, 새 결정은 기존 id 다음 번호를 쓰게 한다. 결정이 없는 런은 jq를 부르지 않는다.
+decisions_prompt() {
+  [[ -f "$RUN/decisions.json" ]] || return 0
+  printf '\nDecisions already in this run. Do not ask them again and keep their ids; give a new decision the next id after the highest one. Follow the answered ones:\n'
+  jq -r "$DEC_JQ_LIB"'.[] | "- \(.id) [\(.status // "open")\(if .status == "answered" then ": " + dec_answer_text else "" end)] \(.question)"' "$RUN/decisions.json"
 }
 
 # revise로 쓰기 노드에서 Brief로 돌아왔으면 그 실행이 이미 바꾼 것을 Brief에 알린다. 되돌리지 않고 그 위에서 이어 간다.
@@ -3622,7 +3809,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         go handoff ""
         ;;
       brief)
-        local b_label bp_hist bp_request bp_approval bp_source bp_feedback bp_revised bp_start b_out b_checks
+        local b_label bp_hist bp_request bp_approval bp_source bp_feedback bp_revised bp_start b_out b_checks b_ask
         # 프롬프트와 승인 모드 표시에 쓰는 값을 jq 한 번에 읽는다(#640). 에이전트는 상태를 쓰지 않고, policy·request·start_head는 바뀌지 않는다.
         state_vars 'bp_hist=(.history | length)' 'bp_request=.request' 'bp_approval=(.policy.approval // "human")' \
           'bp_source=(.policy.approval_source // "legacy")' 'bp_feedback=(.feedback // "")' \
@@ -3631,14 +3818,22 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         run_node brief "$b_label" "$(brief_prompt)" "$BRIEF_SCHEMA"
         brief="$RUN/$b_label.out"
         # human은 open_questions, auto는 decisions·needs_human을 낸다. auto에서 예전 형식이 오면 승인 노드가 사람을 기다린다.
-        jq -e '(.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
+        # 사람에게 물을 결정(ask, #716)은 두 모드 공통이고 없던 예전 출력도 받는다. 같은 jq가 결정 수를 낸다 — 결정이 없으면 jq를 더 부르지 않는다.
+        b_ask="$(jq -r 'if (.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
           and ((.open_questions | type) == "array"
             or ((.needs_human | type) == "array" and (.decisions | type) == "array"
               and all(.decisions[]; (.question | type) == "string" and (.choice | type) == "string" and (.rationale | type) == "string")))
           and ((has("acceptance_map") | not) or ((.acceptance_map | type) == "array"
-            and all(.acceptance_map[]; (.criterion | type) == "string" and (.covered_by | type) == "string" and (.out_of_scope_reason | type) == "string")))' \
-          "$brief" >/dev/null 2>&1 || finish incomplete "brief output does not match the schema ($brief)"
+            and all(.acceptance_map[]; (.criterion | type) == "string" and (.covered_by | type) == "string" and (.out_of_scope_reason | type) == "string")))
+          and ((.ask // []) | type == "array" and all(.[]; (.id | type) == "string" and (.id | test("^[A-Za-z][A-Za-z0-9_-]*$")) and (.id | ascii_downcase) != "all"
+            and (.question | type) == "string" and (.options | type) == "array"
+            and all(.options[]; (.key | type) == "string" and (.key | test("^\\S+$")) and (.text | type) == "string")
+            and ((.recommended // "") | type) == "string" and ((.rationale // "") | type) == "string" and ((.depends_on // []) | type) == "array")
+            and (map(.id) | length) == (map(.id) | unique | length))
+          then (.ask // []) | length else empty end' "$brief" 2>/dev/null || true)"
+        [[ -n "$b_ask" ]] || finish incomplete "brief output does not match the schema ($brief)"
         cp "$brief" "$RUN/brief.json"
+        [[ "$b_ask" -eq 0 && ! -f "$RUN/decisions.json" ]] || decisions_merge "$brief"
         jq -r '.brief + if (.decisions // [] | length) > 0
           then "\n\n## 결정 사항\n\n" + (.decisions | map("- \(.question) → \(.choice) — \(.rationale)") | join("\n")) else "" end
           + if (.acceptance_map // [] | length) > 0
@@ -3647,6 +3842,10 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             | join("\n")) else "" end
           + if (.ui_scenarios // [] | length) > 0
           then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end' "$brief" >"$RUN/brief.md"
+        # 사람이 답한 결정은 '결정 기록' 절로 승인 대상(brief_hash)에 들어가고 publish가 PR 본문으로 옮긴다.
+        if [[ -f "$RUN/decisions.json" ]]; then
+          { printf '%s' "$(<"$RUN/brief.md")"; decisions_record; printf '\n'; } >"$RUN/brief.md.tmp" && mv "$RUN/brief.md.tmp" "$RUN/brief.md"
+        fi
         printf '\n\n---\n승인 모드: %s (출처: %s)\n' "$bp_approval" "$bp_source" >>"$RUN/brief.md"
         # 승인 대상은 Brief 본문(결정 사항 포함)과 검증 명령 전체다. 둘 중 하나라도 바뀌면 이전 승인은 무효다.
         local b_filter='.checks = ([.cli_checks[], $bf_b[0].checks[]] | map(select(length > 0)) | unique)
@@ -3668,7 +3867,17 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         go brief ""
         ;;
       approval)
-        local a_approved a_mode a_presented
+        local a_approved a_mode a_presented a_left a_notify a_rewrite a_ref
+        # 결정 대기(#716): 결정 목록이 있는 런만 jq로 센다. 모두 답했으면 답을 반영해 Brief를 다시 쓰고, 남았으면 승인 모드와 상관없이 쓰기 노드 전에 멈춘다.
+        if [[ -f "$RUN/decisions.json" ]]; then
+          IFS=$'\037' read -r a_left a_notify a_rewrite a_ref <<<"$(jq -r --slurpfile ad "$RUN/decisions.json" \
+            '[($ad[0] | map(select(.status != "answered")) | length), (.decisions_notify // false), (.decisions_rewrite // false), (.issue.ref // "")] | map(tostring) | join("\u001f")' "$STATE")"
+          if [[ "$a_rewrite" == true ]]; then
+            go approval brief_changed_or_not_approved '.decisions_rewrite = null'
+            continue
+          fi
+          [[ "$a_left" -eq 0 ]] || decisions_wait "$a_notify" "$a_ref"
+        fi
         # 승인 여부·모드·Brief를 보인 시각을 jq 한 번에 읽는다. 아래 auto 분기가 상태를 바꾸면 전이하거나 끝나므로 이어지는 판정에 그대로 쓴다.
         IFS=$'\037' read -r a_approved a_mode a_presented <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at')"
         if [[ "$a_approved" != true && "$a_mode" == auto ]]; then
@@ -3698,6 +3907,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             log "approval is auto, but the graph declares no auto_approved_by_policy edge; waiting for a person"
           else
             print_brief auto >&2
+            decisions_apply
             # record_approval과 같은 기록·로그를 전이와 한 번에 쓴다.
             log "approved by auto-policy"
             go approval auto_approved_by_policy '.approval = {source: "auto-policy", at: $t, brief: $b, brief_hash: .brief_hash, recorded_at: $t}' \
@@ -3717,6 +3927,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           exit "$(status_exit_code waiting_approval)"
         fi
         if [[ "$a_approved" == true ]]; then
+          decisions_apply
           go approval user_explicitly_approved
         else
           state_set '.status = "waiting_approval"'
@@ -4564,25 +4775,33 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","decisions","needs_human"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","decisions","needs_human","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "decisions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["question","choice","rationale"],
    "properties":{"question":{"type":"string"},"choice":{"type":"string"},"rationale":{"type":"string"}}}},
-  "needs_human":{"type":"array","items":{"type":"string"}}}}
+  "needs_human":{"type":"array","items":{"type":"string"}},
+  "ask":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","question","options","recommended","rationale","depends_on"],
+   "properties":{"id":{"type":"string"},"question":{"type":"string"},
+    "options":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","text"],"properties":{"key":{"type":"string"},"text":{"type":"string"}}}},
+    "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","open_questions"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","open_questions","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
-  "open_questions":{"type":"array","items":{"type":"string"}}}}
+  "open_questions":{"type":"array","items":{"type":"string"}},
+  "ask":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","question","options","recommended","rationale","depends_on"],
+   "properties":{"id":{"type":"string"},"question":{"type":"string"},
+    "options":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","text"],"properties":{"key":{"type":"string"},"text":{"type":"string"}}}},
+    "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
 fi
-# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·완료 조건 대응표는 없다 — 이슈가 아니라 버전·노트를 승인한다).
-[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "acceptance_map"]) + ["version"]) | del(.properties.ui_scenarios, .properties.acceptance_map) | .properties.version = {"type": "string"}' \
+# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
+[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision"],
@@ -4801,6 +5020,7 @@ case "$CMD" in
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command else "" end)'
     [[ "$(state .status)" == waiting_approval && -f "$RUN/brief.json" ]] && print_brief
+    if [[ "$run_status" == waiting_decision && -f "$RUN/decisions.json" ]]; then decisions_text; cat "$RUN/decisions-comment.md"; fi
     # 가장 최근 검사의 명령별 결과와 소요 시간(#513). 전체 이력은 progress.log에 있다.
     latest_checks="$(state '.last_checks // ""')"
     [[ -z "$latest_checks" || ! -f "$RUN/$latest_checks.checks.json" ]] || jq -r --arg l "$latest_checks" '.[]
@@ -4854,6 +5074,10 @@ case "$CMD" in
     fi
     state_set '.feedback = $f | .brief_rewrites = 0' --arg f "$FEEDBACK"
     go "$node" "$revise_edge"
+    ;;
+  resume)
+    # 결정 답(#716)은 결정 대기 런만 받는다. 답 없는 resume도 결정 대기를 바꾸지 않고 다시 10으로 끝난다.
+    if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
     ;;
   approve)
     [[ "$(state .status)" == waiting_approval ]] || { printf 'nothing to approve (node: %s)\n' "$(state .node)" >&2; exit 2; }

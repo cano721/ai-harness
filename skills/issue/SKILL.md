@@ -29,7 +29,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
    bash .ai-harness/workflows/workflow-driver.sh wait --run <id>
    ```
 
-   끝나면 종료 코드와 `status`로 결과를 기록한다: `0` done(PR 링크 확인) · `10` 승인 대기(사용자가 Brief를 승인하고 `resume`해야 함 — 이슈별 요약에 알린다) · `20` 사람 판단 필요 · `30` 미완료 · `2` 시작 실패(이슈 조회 실패·어댑터 없음 등). 실패나 `20`·`10`이어도 멈추지 말고 다음 이슈로 간다.
+   끝나면 종료 코드와 `status`로 결과를 기록한다: `0` done(PR 링크 확인) · `10` 승인·결정 대기(승인 대기면 사용자가 Brief를 승인하고 `resume`, 결정 대기 `waiting_decision`이면 이슈의 질문 코멘트에 `/harness <ID> <답>`으로 답하거나 `resume --run <id> --decide <ID>=<답>`으로 잇는다 — 이슈별 요약에 알린다) · `20` 사람 판단 필요 · `30` 미완료 · `2` 시작 실패(이슈 조회 실패·어댑터 없음 등). 실패나 `20`·`10`이어도 멈추지 말고 다음 이슈로 간다.
 5. **요약**: 모든 이슈를 마치면 이슈별로 PR URL, 상태(done·승인 대기·사람 판단·실패), 다음에 사람이 할 일을 표로 보인다.
 
 ## 규칙
@@ -65,6 +65,18 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 ### status
 
 `$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다.
+
+### 결정 답하기 (/harness 코멘트)
+
+러너가 사람만 정할 결정을 물으며 멈추면(`waiting_decision`, 이슈 `needs-decision`) 이슈에 번호 매긴 질문 코멘트가 달린다(답이 안 된 결정이 5건 이상이면 하위 이슈 분할 제안). 허용 작성자(`--authors`의 author_id)가 이슈에 아래 줄을 코멘트로 달면 다음 감시 회차가 그 답으로 러너를 `resume --decide`로 잇는다. 한 코멘트에 여러 줄을 써도 된다.
+
+```text
+/harness D1 A                 # 옵션 key로 답
+/harness D2 날짜를 붙여 덮어쓰지 않는다   # 자유 서술 답
+/harness all recommended      # 지금 열린 결정 중 추천안(★)이 있는 것 전부
+```
+
+일부만 답하면 그 결정만 확정되고 의존이 풀린 결정이 다음 round로 열려 새 질문 코멘트가 달린다. 모두 답하면 러너가 이슈를 `working`으로 돌리고 Brief를 다시 써 승인 게이트를 다시 탄다. 허용되지 않은 사람의 `/harness` 코멘트는 무시되고 기록(`decision_comment_ignored`)만 남는다. 시간이 지나도 기본값·추천안으로 확정하지 않는다. 감시 큐를 쓰지 않으면 같은 답을 그 런의 clone에서 `bash .ai-harness/workflows/workflow-driver.sh resume --run <id> --decide D1=A [--decide all=recommended]`로 준다.
 
 ### runs
 

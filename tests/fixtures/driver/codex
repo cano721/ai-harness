@@ -179,6 +179,21 @@ case "$node:$scenario" in
     jq -n --arg c "$check" --argjson m "$map" '{brief:"# Brief\n- add feature.txt", checks:[$c], acceptance_map:$m, decisions:[], needs_human:[]}' >"$out" ;;
   brief:auto_legacy) jq -n --arg c "$check" '{brief:"# Brief", checks:[$c], open_questions:[]}' >"$out" ;;
   brief:nocheck) jq -n '{brief:"# Brief", checks:[], open_questions:[]}' >"$out" ;;
+  # 결정 묻기(#716): is_decide*는 사람이 정할 결정 3건(D1·D2 독립, D3은 D1 뒤), is_decide_new는 피드백으로 다시 쓰면 D4가 더 생긴다.
+  # is_many*는 서로 독립인 결정 5건. 완료 조건 대응은 is_*와 같다.
+  brief:is_decide*|brief:is_many*)
+    if [[ "$scenario" == is_many* ]]; then
+      ask='[range(1; 6) | {id:("D\(.)"), question:("결정 \(.)"), options:[{key:"A", text:"첫째안"}, {key:"B", text:"둘째안"}], recommended:"A", rationale:"작은 범위", depends_on:[]}]'
+    else
+      ask='[{id:"D1", question:"내보내기 형식", options:[{key:"A", text:"CSV"}, {key:"B", text:"XLSX"}], recommended:"A", rationale:"가장 단순", depends_on:[]},
+        {id:"D2", question:"파일 이름 규칙", options:[{key:"A", text:"orders.csv"}, {key:"B", text:"orders-<날짜>.csv"}], recommended:"B", rationale:"덮어쓰지 않는다", depends_on:[]},
+        {id:"D3", question:"구분자", options:[{key:"A", text:"쉼표"}, {key:"B", text:"세미콜론"}], recommended:"A", rationale:"CSV 기본", depends_on:["D1"]}]'
+      [[ "$scenario" == is_decide_new && "$prompt" == *"Revise it with this feedback"* ]] \
+        && ask="$ask + [{id:\"D4\", question:\"인코딩\", options:[{key:\"A\", text:\"UTF-8\"}, {key:\"B\", text:\"EUC-KR\"}], recommended:\"A\", rationale:\"표준\", depends_on:[]}]"
+    fi
+    jq -n --arg c "$check" --arg auto "$auto" "{brief:\"# Brief\\n- add feature.txt\", checks:[\$c], acceptance_map:[
+      {criterion:\"내보낸 파일에 주문 번호가 들어간다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"}], ask:($ask)}
+      + if \$auto == \"yes\" then {decisions:[], needs_human:[]} else {open_questions:[]} end" >"$out" ;;
   # 이슈 입력(#714): 이슈 기준 셋 중 하나는 공백만 다르게 대응, 하나는 범위 밖, 하나는 표에 없다(gh-issue-runner.json).
   brief:is_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},

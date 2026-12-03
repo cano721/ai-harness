@@ -9,7 +9,7 @@
 #                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
-#   comments <ref> [--since <ISO>] [{id,author,body,created}]
+#   comments <ref> [--since <ISO>] [{id,author,author_id,body,created}] — author_id는 fetch와 같은 식별자(허용 작성자 판정용)
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
 # 종료 코드(monitor-fetch.sh와 같다): 2 인자 오류, 3 요청 실패, 4 설정·자격증명 오류, 5 설정 없음(그 출처를 쓸 수 없음).
 # 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
@@ -349,7 +349,7 @@ gh_comments() {
   # shellcheck disable=SC2016  # jq 변수
   jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
     [(.comments // [])[] | select(since_ok($since; .createdAt // ""))
-      | {id: ((.id // "") | tostring), author: (.author.login // ""), body: (.body // ""), created: (.createdAt // "")}]' <<<"$raw" \
+      | {id: ((.id // "") | tostring), author: (.author.login // ""), author_id: (.author.login // ""), body: (.body // ""), created: (.createdAt // "")}]' <<<"$raw" \
     || die "gh 응답을 읽지 못했습니다" 3
 }
 
@@ -522,7 +522,7 @@ jira_comments() {
   # shellcheck disable=SC2016  # jq 변수
   jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
     [.[] | select(since_ok($since; .created // ""))
-      | {id: ((.id // "") | tostring), author: (.author.displayName // .author.accountId // ""),
+      | {id: ((.id // "") | tostring), author: (.author.displayName // .author.accountId // ""), author_id: (.author.accountId // ""),
          body: (.body | adf_text | sub("\\s+$"; "")), created: (.created // "")}]' <<<"$all"
 }
 
@@ -576,7 +576,7 @@ cmd_comments() {
   # shellcheck disable=SC2016  # jq 변수
   jq -c --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
     [.[] | select(since_ok($since; .created // ""))
-      | {id: ((.id // "") | tostring), author: (.author | text_of), body: ((.body // "") | tostring), created: ((.created // "") | tostring)}]' <<<"$out"
+      | {id: ((.id // "") | tostring), author: (.author | text_of), author_id: (.author_id | text_of), body: ((.body // "") | tostring), created: ((.created // "") | tostring)}]' <<<"$out"
 }
 
 # ── 진입 ───────────────────────────────────────────────────────────────────────

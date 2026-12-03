@@ -68,11 +68,12 @@ cmd="$1"; shift
 if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
 printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
 mode() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$IA_STUB/runner-mode.json" 2>/dev/null; }
-ref=""; req=""
+ref=""; req=""; rid=""
 while (( $# > 0 )); do
   case "$1" in
     --issue) ref="$2"; shift 2 ;;
     --request-file) req="$2"; shift 2 ;;
+    --run) rid="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -80,7 +81,7 @@ done
 issue() { [[ -z "$ref" ]] || bash "$HM_PLUGIN_ROOT/scripts/issue-source.sh" "$@" >/dev/null 2>&1 || true; }
 trace() { [[ -z "$ref" ]] || jq -c --arg n "$ref" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json" >>"$IA_STUB/label-trace.log"; }
 if [[ "$(mode skipped)" == true ]]; then echo "skipped: issue $ref has no acceptance criteria (unattended run)" >&2; exit 0; fi
-id="r$$"; run="$IA_STUB/runs/$id"; mkdir -p "$run"
+id="${rid:-r$$}"; run="$IA_STUB/runs/$id"; mkdir -p "$run"
 printf '[00:00:00] run %s · progress: %s/progress.log · follow with: bash x\n' "$id" "$run"
 trace
 issue set_state "$ref" working
@@ -500,6 +501,70 @@ assert_not_file "$IA_STUB/repos-called"
 ia_tick "$TEST_TMP/ia-tick-on" 1
 assert_file "$IA_STUB/repos-called"
 pass "backfill-due runs the issue queue only when opted in"
+
+# A19. 결정 대기(#716): 러너가 waiting_decision(exit 10)으로 멈추면 needs-decision 라벨만 달고 worker 코멘트(decision_text)는 달지 않는다 —
+# 러너가 이미 질문 코멘트를 달았다. 허용 작성자의 /harness 코멘트는 resume --decide로 이어 가고, 허용되지 않은 작성자의 것은 무시·기록한다.
+# 같은 코멘트는 다음 회차에 다시 처리하지 않고(커서), 새 코멘트가 없으면 resume을 부르지 않는다(시간 경과로 확정하지 않음).
+ia_comment() { # $1=번호 $2=코멘트 id $3=작성자 login $4=본문 $5=createdAt
+  jq --argjson n "$1" --arg i "$2" --arg a "$3" --arg b "$4" --arg c "$5" \
+    '(.[] | select(.number == $n)) |= (.comments = ((.comments // []) + [{id:$i, author:{login:$a}, body:$b, createdAt:$c}]))' \
+    "$IA_STUB/issues.json" >"$TEST_TMP/iss" && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+}
+ia_resumes() { grep -c '^resume ' "$IA_STUB/runner.log" || true; }
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 111 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-decision"]' "$(ia_labels 111)" "waiting_decision run is labelled needs-decision"
+assert_eq 0 "$(grep -c '^111	' "$IA_STUB/comments.log" || true)" "the worker does not add its decision comment on top of the runner's questions"
+run_id="$(ia_rec 111 .run_id)"
+clone="$(ia_rec 111 .clone)"
+assert_file "$clone/.ai-harness/workflows/workflow-driver.sh"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_resumes)" "no new comment, no resume"
+# 러너 자신의 질문 코멘트(허용 작성자 계정으로 달려도)에 든 답하는 법 예시는 답이 아니다.
+ia_comment 111 IC_9 alice $'## ai-harness 결정 요청 · 런 x\n\n    /harness D1 A\n/harness all recommended' 2098-12-31T00:00:00Z
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_resumes)" "the runner's own question comment is not an answer"
+ia_comment 111 IC_10 alice $'고민해 봤다\n/harness D1 A\n/harness D2 B' 2099-01-01T00:00:00Z
+ia_comment 111 IC_11 mallory '/harness all recommended' 2099-01-01T00:00:01Z
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_resumes)" "allowed answers resume the run once"
+assert_eq "resume --run $run_id --repo $clone --decide D1=A --decide D2=B --decided-by issue:alice" "$(grep '^resume ' "$IA_STUB/runner.log")" "answers become --decide arguments"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"decision_comment_ignored"' "a /harness comment from an unlisted author is recorded"
+assert_contains "$(grep decision_comment_ignored "$IA_DATA/issue-auto/runs.jsonl")" '"author_id":"mallory"' "the ignored comment names its author_id"
+assert_contains "$(grep decision_comment_ignored "$IA_DATA/issue-auto/runs.jsonl")" '"comment":"IC_11"' "the ignored comment names its id"
+assert_eq '["harness:needs-decision"]' "$(ia_labels 111)" "still waiting after a partial answer"
+assert_eq needs-decision "$(ia_rec 111 .status)" "record waits for the next answers"
+assert_eq "$clone" "$(ia_rec 111 .clone)" "the clone is kept for the next resume"
+assert_eq 0 "$(grep -c '^111	' "$IA_STUB/comments.log" || true)" "the resumed worker adds no decision comment"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_resumes)" "the same comments are not processed again"
+pass "issue-auto resumes decisions from allowed /harness comments"
+
+# A20. 허용 작성자의 /harness all recommended는 --decide all=recommended로 간다. 러너가 이어 가 PR을 내면 needs-review.
+ia_comment 111 IC_12 alice '/harness all recommended' 2099-01-01T00:00:02Z
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_resumes)" "a new answer comment resumes again"
+assert_eq "resume --run $run_id --repo $clone --decide all=recommended --decided-by issue:alice" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "all recommended is passed through"
+assert_eq needs-review "$(ia_rec 111 .status)" "the resumed run reaches the PR"
+pass "issue-auto passes /harness all recommended"
+
+# A21. 러너가 답을 거부하면(exit 2) 기록하고 needs-decision을 유지한다. 기존 승인 대기(waiting_approval) exit 10은 worker 코멘트를 그대로 단다(A12).
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 112 alice "" "$ACC"
+ia run >/dev/null 2>&1
+ia_comment 112 IC_20 alice '/harness D9 A' 2099-01-01T00:00:00Z
+ia_mode '{"exit":2,"status":"waiting_decision"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_resumes)" "the answer was tried"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"decision_rejected"' "a rejected answer is recorded"
+assert_eq needs-decision "$(ia_rec 112 .status)" "a rejected answer keeps needs-decision"
+assert_eq '["harness:needs-decision"]' "$(ia_labels 112)" "the label stays needs-decision"
+[[ "$(ia_rec 112 .clone)" != null ]] || fail "the clone is kept after a rejected answer"
+pass "issue-auto keeps needs-decision when the runner rejects the answer"
 
 # D1. issue 스킬에 setup·status·runs 절, setup은 제어 라벨만 확인 후 만든다.
 skill="$(cat "$ROOT/skills/issue/SKILL.md")"

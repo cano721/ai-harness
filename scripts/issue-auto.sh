@@ -5,7 +5,9 @@
 # 허용 작성자는 바뀌지 않는 식별자(어댑터 author_id: GitHub login·Jira accountId)로 비교한다 — Jira 표시 이름은 누구나 바꿀 수 있다.
 # 진행은 이슈의 상태 라벨 하나로 보인다(어댑터 set_state):
 #   queued → working(러너) → pr-open(러너) → needs-review(사람 리뷰·병합 대기) → done(PR 병합) | failed(PR 닫힘)
-#   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
+#   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
+# 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
+# 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈가 다시 큐에 들어가고, `<prefix>skip`은 늘 제외한다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
 # 실행은 한 번에 하나(autofix·harvest와 같은 running.lock)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
@@ -346,7 +348,92 @@ command_tick() {
   TICK_STARTED="$(now_iso)"
   sync_records "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
-  launch_next "$rows"
+  # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다 — 같은 lock을 쓰므로 한 회차에 하나만 돈다.
+  collect_decisions "$rows" || launch_next "$rows"
+}
+
+# ── 결정 답 수집(#716) ───────────────────────────────────────────────────────
+# needs-decision 기록 중 러너 런·작업 clone이 있는 것만 본다. 어댑터 comments --since <커서>로 새 코멘트를 읽고,
+# 허용 작성자(author_id)의 `/harness D1 A`·`/harness D2 <글>`·`/harness all recommended` 줄(앞 공백만 허용)을 --decide 인자로 바꾼다.
+# ai-harness 자신의 코멘트(러너 질문·감시 큐 안내)는 같은 계정으로 달려도 답이 아니다 — 답하는 법 예시를 답으로 읽지 않는다.
+# 허용되지 않은 작성자의 /harness 코멘트는 쓰지 않고 decision_comment_ignored로 남긴다. 커서는 마지막 코멘트 시각과
+# 그 시각의 코멘트 id들이라, 같은 코멘트를 다시 처리하지 않는다. 답이 있으면 resume worker를 띄우고 0을 돌려준다(이번 회차는 끝).
+DECISION_LINES='
+  def ep: (tostring | capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
+    | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
+        | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);
+  def at: (.created // "" | ep? // 0);
+  ($cur.at | ep? // 0) as $c0
+  | [ .[] | at as $e | select($e > $c0 or ($e == $c0 and ((.id | tostring) as $i | any($cur.ids[]; . == $i) | not))) ]
+  | sort_by(at)
+  | . as $new
+  | [ $new[] | select(.body // "" | tostring | test("^\\s*(## ai-harness|ai-harness 이슈 감시 큐)") | not)
+      | (.body // "" | tostring | split("\n") | map(sub("\r$"; "")) | map(select(test("^\\s*/harness\\s+\\S+\\s+\\S")))) as $lines
+      | select(($lines | length) > 0)
+      | {id: (.id | tostring), author_id: (.author_id // "" | tostring), allowed: ((.author_id // "") as $a | $a != "" and any($authors[]; . == $a)),
+         decides: [ $lines[] | capture("^\\s*/harness\\s+(?<k>\\S+)\\s+(?<v>.*?)\\s*$")
+           | if (.k | ascii_downcase) == "all" and (.v | ascii_downcase) == "recommended" then "all=recommended" else .k + "=" + .v end ]} ] as $cmds
+  | ([$new[] | at] | max // $c0) as $e
+  | {decides: [$cmds[] | select(.allowed) | .decides[]],
+     authors: ([$cmds[] | select(.allowed) | .author_id] | unique),
+     ignored: [$cmds[] | select(.allowed | not) | {author_id, comment: .id}],
+     cursor: (if ($new | length) == 0 then $cur else {at: ($e | todate), ids: ([$new[] | select(at == $e) | .id | tostring]
+       + (if $e == $c0 then $cur.ids else [] end) | unique)} end)}'
+collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으면 0
+  local rows="$1" key="" project="" id="" pending="" since="" repo="" cur="" comments="" res="" err="" n="" file="" by=""
+  while IFS=$'\037' read -r key project id pending since cur; do
+    [[ -n "$key" ]] || continue
+    repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+    [[ -n "$repo" ]] || continue
+    # 앞 회차에 모은 답을 lock 때문에 넘기지 못했으면 코멘트를 다시 읽지 않고 그 답으로 띄운다.
+    if [[ -n "$pending" && -f "$pending" ]]; then
+      lock_busy && { log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'; return 0; }
+      launch_resume "$key"
+      return 0
+    fi
+    source_info "$repo" || continue
+    err="$(mktemp "${TMPDIR:-/tmp}/issue-auto.XXXXXX")"
+    comments="$(src "$repo" comments "$id" --since "$since" 2>"$err")" || comments=""
+    if ! jq -e 'type == "array"' <<<"$comments" >/dev/null 2>&1; then
+      log_event "$project" comments_error "$key" "$(jq -cn --arg e "$(head -c 300 "$err")" '{error:$e}')"
+      find "$err" -delete 2>/dev/null
+      continue
+    fi
+    find "$err" -delete 2>/dev/null
+    res="$(jq -c --argjson cur "$cur" --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" "$DECISION_LINES" <<<"$comments")" || continue
+    while IFS=$'\t' read -r n by; do
+      [[ -z "$n" ]] || log_event "$project" decision_comment_ignored "$key" "$(jq -cn --arg a "$by" --arg c "$n" '{author_id:$a, comment:$c}')"
+    done <<<"$(jq -r '.ignored[] | [.comment, .author_id] | @tsv' <<<"$res")"
+    if [[ "$(jq '.decides | length' <<<"$res")" == 0 ]]; then
+      rec_set "$key" '{decision_cursor:$c}' --argjson c "$(jq -c .cursor <<<"$res")" || true
+      continue
+    fi
+    # 답 인자는 한 줄에 하나씩 파일로 넘긴다(자유 서술에 공백·따옴표가 들어간다). 기록 디렉토리 안에 둔다.
+    mkdir -p "$PENDING_DIR"
+    file="$PENDING_DIR/decide-$(hm_short_key "$key")-$(date +%s)-$$.args"
+    jq -r '(.decides[] | "--decide", .), "--decided-by", ("issue:" + (.authors | join(",")))' <<<"$res" >"$file"
+    rec_set "$key" '{decision_cursor:$c, resume_args:$f}' --argjson c "$(jq -c .cursor <<<"$res")" --arg f "$file" || continue
+    log_event "$project" decision_received "$key" "$(jq -c '{decides, authors}' <<<"$res")"
+    if lock_busy; then log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'; return 0; fi
+    launch_resume "$key"
+    return 0
+  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
+    | select(.value.status == "needs-decision" and (.value.run_id // "") != "" and (.value.clone // "") != "" and ((.value.project // "") | IN($ps[])))
+    | [.key, .value.project, .value.id, (.value.resume_args // ""),
+       (.value.decision_cursor.at // .value.finished_at // .value.started_at // ""),
+       (.value.decision_cursor // {at: (.value.finished_at // .value.started_at // ""), ids: []} | tojson)] | join("\u001f")')"
+  return 1
+}
+# 결정 답 resume: 라벨은 바꾸지 않는다(러너가 모든 결정이 확정됐을 때만 working으로 바꾼다). 기록만 working으로 두어 다음 회차가 겹치지 않게 한다.
+launch_resume() { # $1=key
+  rec_set "$1" '{status:"working", launched_at:$now, worker_pid:null}' || return 0
+  if [[ "${HM_ISSUE_AUTO_FOREGROUND:-0}" == "1" ]]; then
+    "$DIR/issue-auto.sh" worker "$1"
+  else
+    nohup "$DIR/issue-auto.sh" worker "$1" </dev/null >/dev/null 2>&1 &
+    rec_set "$1" '{worker_pid:$pid}' --argjson pid "$!" || true
+    disown 2>/dev/null || true
+  fi
 }
 
 # 러너 진행 줄 "run <id> · progress: <실행 디렉토리>/progress.log · follow with: …"에서 실행 ID와 실행 디렉토리를 읽는다.
@@ -432,12 +519,15 @@ decision_text() { # $1=exit $2=run id
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" fail="" outcome="" reason="" next="" keep=""
-  local merge_gate=false body=""
+  local merge_gate=false body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local -a args=()
   rec="$(rec_get "$key")"
   [[ "$(jq -r '.status // ""' <<<"$rec")" == working ]] || return 0
   project="$(jq -r '.project' <<<"$rec")"; id="$(jq -r '.id' <<<"$rec")"; type="$(jq -r '.type // "feature"' <<<"$rec")"
   [[ "$type" == bug-fix ]] || type=feature
+  # 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
+  IFS=$'\037' read -r resume_file resume_run resume_clone resume_dir <<<"$(jq -r '[(.resume_args // ""), (.run_id // ""), (.clone // ""), (.runner_dir // "")] | join("\u001f")' <<<"$rec")"
+  [[ -n "$resume_file" ]] || resume_run="" resume_clone="" resume_dir=""
   row="$(allowed_rows "$project" | head -n 1)"
   repo="$(jq -r '.repo // empty' <<<"$row" 2>/dev/null)"
   if [[ -z "$repo" ]]; then
@@ -447,6 +537,12 @@ command_worker() {
   fi
   mkdir -p "$LOG_DIR" "${RUN_LOCK%/*}"
   if ! hm_acquire_lock "$RUN_LOCK" 1; then
+    # 결정 답은 이미 커서를 지나 읽었으므로 버리지 않는다 — needs-decision으로 되돌리고 다음 회차가 같은 인자 파일로 다시 띄운다.
+    if [[ -n "$resume_file" ]]; then
+      rec_set "$key" '{status:"needs-decision", worker_pid:null}' || true
+      log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'
+      return 0
+    fi
     rec_set "$key" '{status:"queued", worker_pid:null}' || true
     log_event "$project" skipped "$key" '{"reason":"busy"}'
     return 0
@@ -457,13 +553,30 @@ command_worker() {
   [[ "$action" != merge ]] || merge_gate=true
   start_epoch="$(date +%s)"
   log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
-  rec_set "$key" '{worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null}' \
-    --argjson pid "$$" --arg a "$action" --arg l "$log_file" || true
-  log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" \
-    '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end)')"
+  if [[ -n "$resume_file" ]]; then
+    # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다.
+    rec_set "$key" '{worker_pid:$pid, log:$l, resume_args:null}' --argjson pid "$$" --arg l "$log_file" || true
+    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" '{runner_run:$r, log:$l}')"
+  else
+    rec_set "$key" '{worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null}' \
+      --argjson pid "$$" --arg a "$action" --arg l "$log_file" || true
+    log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" \
+      '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end)')"
+  fi
 
   RUNNER_ID="" RUNNER_DIR="" rc=0
   local timed_out=0 budget_hit=0
+  if [[ -n "$resume_file" ]]; then
+    work_dir="$resume_clone" RUNNER_ID="$resume_run" RUNNER_DIR="$resume_dir"
+    if [[ -z "$resume_run" || ! -f "$resume_clone/$RUNNER_REL" || ! -f "$resume_file" ]]; then
+      printf '이어 갈 런·작업 clone이 없습니다: %s %s\n' "$resume_run" "$resume_clone" >"$log_file"
+      fail="resume_unavailable"
+    else
+      args=(resume --run "$resume_run" --repo "$work_dir")
+      while IFS= read -r a; do args+=("$a"); done <"$resume_file"
+    fi
+    find "$resume_file" -delete 2>/dev/null || true
+  else
   base="$(hm_resolve_base "$repo")"
   work_dir="$WORK_TREES_DIR/issue-$(hm_short_key "$project")-$start_epoch-$$"
   mkdir -p "$WORK_TREES_DIR"
@@ -486,6 +599,7 @@ command_worker() {
     fi
   elif [[ -z "$fail" ]]; then
     args=(start --issue "$id" --workflow "$type" --repo "$work_dir")
+  fi
   fi
 
   if [[ -z "$fail" ]]; then
@@ -531,6 +645,9 @@ command_worker() {
     next=failed reason="budget_exceeded"
   elif (( timed_out )); then
     next=failed reason="timeout"
+  elif [[ -n "$resume_file" && "$rc" == 2 ]]; then
+    # 러너가 답을 거부했다(알 수 없는 id·아직 묻지 않은 결정·이미 반영된 답 등). 런은 그대로 결정을 기다린다.
+    next=needs-decision reason="decision_rejected"
   elif [[ -z "$RUNNER_ID" && "$rc" == 0 ]] && grep -q '^skipped:' "$log_file" 2>/dev/null; then
     next=needs-info reason="no_acceptance"
   elif [[ "$action" == triage ]]; then
@@ -569,7 +686,12 @@ command_worker() {
       ;;
     needs-decision)
       set_label "$project" "$repo" "$key" "$id" needs-decision
-      post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID")"
+      # 결정 대기(waiting_decision)는 러너가 질문 코멘트를 이미 달았다. 답 거부도 같은 질문이 유효하다 — 코멘트를 겹쳐 달지 않는다.
+      if [[ "$reason" == decision_rejected ]]; then
+        log_event "$project" decision_rejected "$key" "$(jq -cn --arg id "$RUNNER_ID" --arg e "$(tail -n 5 "$log_file" 2>/dev/null | head -c 600)" '{runner_run:$id, error:$e}')"
+      elif [[ "$rc" != 10 || "$rstatus" != waiting_decision ]]; then
+        post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID")"
+      fi
       outcome=needs_decision
       ;;
     needs-review)
