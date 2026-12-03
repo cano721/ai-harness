@@ -792,11 +792,12 @@ command_run() {
   CAND_REASON="$(jq -r '.reason' <<<"$cand")" RUN_LOG="$log_file"
 
   base="$(hm_resolve_base "$repo")"
-  work_dir="$WORK_TREES_DIR/autofix-$(hm_short_key "$project")-$(date +%s)"
   mkdir -p "$WORK_TREES_DIR"
-  if ! make_work_dir "$repo" "$base" "$work_dir" >/dev/null 2>&1; then
+  # 이름은 실행마다 새로 만든다 — 같은 초에 시작한 실행이 이어 가려고 남긴 clone(승인 대기·미완료)과 겹치면 clone이 실패한다.
+  work_dir="$(mktemp -d "$WORK_TREES_DIR/autofix-$(hm_short_key "$project")-$(date +%s)-XXXXXX" 2>/dev/null)" || work_dir=""
+  if [[ -z "$work_dir" ]] || ! make_work_dir "$repo" "$base" "$work_dir" >/dev/null 2>&1; then
     log_started "$project" "$sig"
-    find "$work_dir" -depth -delete 2>/dev/null || true
+    [[ -z "$work_dir" ]] || find "$work_dir" -depth -delete 2>/dev/null || true
     printf '작업 디렉토리 생성 실패: %s (%s)\n' "$repo" "$base" >"$log_file"
     exit_code=70
   else
