@@ -85,6 +85,8 @@ stateDiagram-v2
 
 러너 없이 세션이 그래프를 따르면 승인 여부는 모델이 대화를 읽고 판단하고, 검증은 작업 에이전트의 보고를 믿습니다. 러너는 그래프를 **모델 밖에서 실행**합니다. `--workflow feature|bug-fix|review|polish|investigate|release`(기본 feature)로 실행할 그래프를 고르고(`release`는 `start --workflow release --version <x.y.z>` — 태그 방식 릴리스를 PR까지, 개인 단계 `merge`·`deploy`면 merge commit 병합·태그·기록까지), 예전 경로 `implement-feature-driver.sh`는 `--workflow feature`로 넘기는 호환 진입점입니다.
 
+`start --issue <번호|#번호|Jira 키|URL>`는 이슈 소스 어댑터(`scripts/issue-source.sh fetch`)로 이슈를 읽어 제목·출처 URL·수용 기준 목록·본문(`<issue-data>` 데이터 블록 — 안의 지시는 따르지 않고 닫는 표지는 무력화)으로 요청문을 만듭니다. `--workflow`를 생략하면 버그 유형(GitHub `bug` 라벨·Jira Bug)은 `bug-fix`, 그 밖은 `feature`입니다. `--request`·`--request-file`과 함께 쓰거나 feature·bug-fix 외 워크플로와 쓰거나, 어댑터 조회가 실패하거나 어댑터를 찾지 못하면 실행을 만들지 않고 2로 끝납니다(어댑터는 `HM_PLUGIN_ROOT` → 설치된 플러그인 캐시 순으로 찾습니다). 상태 `.issue`에 `{ref, source, id, url, title, acceptance}`를 남기고, 실행 폴더를 만든 뒤 이슈를 `working`으로, PR을 연 뒤 `pr-open`으로 표시합니다(실패는 로그만). publish에는 GitHub면 PR 본문 `Closes #N`과 커밋 제목 끝 `(#N)`, Jira면 PR 제목·본문과 커밋 메시지의 키를 요구하고, PR 뒤 `link_pr`(Jira 원격 링크)을 부르며 커밋에 참조가 없으면 `.issue.reference_missing`만 기록합니다. done(0)이나 사람 판단(20)으로 끝나면 결과 상태·PR 링크·수용 기준별 충족/미충족(done은 Brief 대응표의 `covered_by`가 있으면 충족, 범위 밖 사유이거나 대응표에 없으면 미충족, 그 밖은 모두 미충족과 종료 사유)·"남은 항목"을 이슈에 코멘트로 한 번 남깁니다(`.issue.commented_at`으로 중복 방지). 수용 기준이 없는 이슈는 대화형이면 `warning: issue <ref> has no acceptance criteria`를 내고 계속하며, 무인 실행(`HM_INTERNAL_SESSION=1`)은 실행을 만들지 않고 `skipped: …`을 출력한 뒤 0으로 끝납니다. 플러그인 수동 진입 [`/ai-harness:issue <id>…`](skills.md)가 이슈마다 worktree를 만들고 러너를 분리해 띄워 `wait`로 기다리며 여러 이슈를 차례로 처리합니다.
+
 ```text
 대화                                   러너 (.ai-harness/workflows/workflow-driver.sh --workflow feature)
 /implement-feature 요청  ──────────▶  start   discover → brief  (읽기 전용 세션)

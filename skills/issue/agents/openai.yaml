@@ -1,0 +1,4 @@
+interface:
+  display_name: "Issue"
+  short_description: "Run the project's graph runner for one or more issues, one by one."
+  default_prompt: "Use $issue to run the project runner for each issue in order and summarize the PRs: $ARGUMENTS"
