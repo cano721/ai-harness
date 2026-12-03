@@ -122,6 +122,8 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 
 종료 코드: `0` done · `10` 승인 대기 · `20` 사람 판단 · `30` 미완료(원인을 고친 뒤 `resume`) · `40` 불변식 위반. `status`로 현재 노드와 이력을 봅니다.
 
+러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>] [--timeout <초>]`로 기다립니다(도구의 백그라운드 실행으로 돌려 완료 알림을 받습니다). 상태에 기록된 러너 프로세스(`.process.pid`·시작 시각)가 살아 있는 동안 기다리고(`HM_WAIT_POLL_SECONDS` 간격, 기본 2초), 끝나면 `run <id> · <status> · <message>` 한 줄을 내고 러너와 같은 코드로 끝납니다. 이미 끝난 실행은 바로 그 코드로, `stopped`와 러너 없이 `running`인 실행(`stale`)은 기다리지 않고 `30`으로, 실행이 없으면 `2`로 끝납니다. `--timeout`이 지나도 러너가 살아 있으면 `still running`과 함께 `124`로 끝나고 러너는 그대로 둡니다. 상태 → 종료 코드 표는 러너 안의 하나(`status_exit_code`)를 러너 종료와 `wait`이 같이 씁니다. `pgrep -f`·명령줄 패턴으로 기다리지 않습니다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸립니다.
+
 <a id="merge-policy"></a>
 #### 병합 (개인 단계 `merge`·`deploy`)
 

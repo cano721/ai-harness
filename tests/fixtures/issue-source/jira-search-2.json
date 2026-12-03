@@ -1,0 +1,22 @@
+{
+  "issues": [
+    {
+      "key": "ABC-2",
+      "fields": {
+        "summary": "second",
+        "description": null,
+        "issuetype": {
+          "name": "bug"
+        },
+        "labels": [
+          "x"
+        ],
+        "reporter": {
+          "accountId": "acc-2"
+        },
+        "created": "2026-11-02T09:00:00.000+0000"
+      }
+    }
+  ],
+  "isLast": true
+}

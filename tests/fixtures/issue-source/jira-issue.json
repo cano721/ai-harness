@@ -1,0 +1,135 @@
+{
+  "key": "ABC-123",
+  "fields": {
+    "summary": "로그인 실패",
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "로그인이 "
+            },
+            {
+              "type": "text",
+              "text": "실패한다"
+            }
+          ]
+        },
+        {
+          "type": "taskList",
+          "content": [
+            {
+              "type": "taskItem",
+              "attrs": {
+                "state": "TODO"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "토큰 갱신"
+                }
+              ]
+            },
+            {
+              "type": "taskItem",
+              "attrs": {
+                "state": "DONE"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "오류 메시지"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Acceptance Criteria"
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "세션 유지"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "메모"
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "기준 아님"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "issuetype": {
+      "name": "Bug"
+    },
+    "labels": [
+      "backend",
+      "harness-queued"
+    ],
+    "reporter": {
+      "displayName": "Alice",
+      "accountId": "acc-1"
+    },
+    "status": {
+      "name": "Todo-x",
+      "statusCategory": {
+        "key": "new"
+      }
+    },
+    "created": "2026-11-02T10:00:00.000+0900",
+    "customfield_10100": "필드 기준 A\n필드 기준 B"
+  }
+}
