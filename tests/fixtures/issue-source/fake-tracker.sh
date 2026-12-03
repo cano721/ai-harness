@@ -3,7 +3,7 @@
 printf '%s\n' "$*" >>"${FAKE_TRACKER_LOG:-/dev/null}"
 [[ "${FAKE_TRACKER_MODE:-}" == bad ]] && { echo "not json"; exit 0; }
 case "$1" in
-  fetch) jq -cn --arg id "$2" '{id:$id,title:("T " + $id),labels:["x"],type:"bug",author:"carol"}' ;;
+  fetch) jq -cn --arg id "$2" '{id:$id,title:("T " + $id),labels:["x"],type:"bug",author:"carol",author_id:"u-7"}' ;;
   candidates) jq -cn '[{id:1,title:"one"},{id:"2",title:"two",url:"https://tracker.example.com/t/2",acceptance:["a"]}]' ;;
   comments) jq -cn '[{id:"c1",author:"dave",body:"hi",created:"2026-11-02T00:00:00Z"}]' ;;
   set_state|comment|link_pr) echo '{"ok":true}'; exit "${FAKE_TRACKER_RC:-0}" ;;

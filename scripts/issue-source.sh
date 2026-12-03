@@ -3,9 +3,11 @@
 # 이슈 기반 실행(#712)의 러너·감시 큐가 트래커마다 다른 조회·상태 전환을 몰라도 되게 한다.
 #   detect <ref>                   ref(번호·키·URL)의 출처 판별 {"source","id"}
 #   config                         해석된 설정(개인 로컬 > 기준 브랜치 manifest > origin GitHub 기본값)과 출처(from)
-#   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author}
-#   candidates --since <ISO8601>   공통 이슈 객체 배열(생성 시각 오름차순)
-#   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). 완료 이슈는 바꾸지 않는다
+#   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author,author_id,created,updated}(시각은 UTC Z)
+#                                  author는 표시용, author_id는 바뀌지 않는 식별자(GitHub login·Jira accountId·command author_id) — 허용 판정은 author_id로
+#   candidates --since <ISO8601> [--by created|updated]
+#                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
+#   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
 #   comments <ref> [--since <ISO>] [{id,author,body,created}]
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
@@ -23,7 +25,7 @@ usage:
   issue-source.sh detect <ref>
   issue-source.sh config
   issue-source.sh fetch <ref>
-  issue-source.sh candidates --since <ISO8601>
+  issue-source.sh candidates --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
@@ -57,6 +59,8 @@ def iso_epoch:
           | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end)
         end)
     end;
+# UTC Z 문자열(YYYY-MM-DDTHH:MM:SSZ). 못 읽으면 빈 문자열.
+def zulu: iso_epoch as $e | if $e == null then "" else ($e | floor | todate) end;
 def since_ok($since; f): $since == null or ((f | iso_epoch) as $e | $e != null and $e >= $since);
 def uniq_keep: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
 # Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 목록 항목. 체크박스 표시는 뗀다.
@@ -100,7 +104,8 @@ def field_items:
 def gh_issue: {
   id: (.number | tostring), source: "github", url: (.url // ""), title: (.title // ""), body: (.body // ""),
   type: (if any((.labels // [])[]; .name == "bug") then "bug-fix" else "feature" end),
-  labels: [(.labels // [])[] | .name], acceptance: ((.body // "") | md_acceptance), author: (.author.login // "")};
+  labels: [(.labels // [])[] | .name], acceptance: ((.body // "") | md_acceptance), author: (.author.login // ""), author_id: (.author.login // ""),
+  created: (.createdAt | zulu), updated: (.updatedAt | zulu)};
 def jira_issue($base; $af):
   .fields as $f | ($f.description // null) as $d | {
   id: .key, source: "jira", url: ($base + "/browse/" + .key), title: ($f.summary // ""),
@@ -108,13 +113,15 @@ def jira_issue($base; $af):
   type: (if (($f.issuetype.name // "") | ascii_downcase) == "bug" then "bug-fix" else "feature" end),
   labels: ($f.labels // []),
   acceptance: (($d | adf_acceptance) + (if $af == "" then [] else ($f[$af] | field_items) end) | map(select(length > 0)) | uniq_keep),
-  author: ($f.reporter.displayName // $f.reporter.accountId // "")};
+  author: ($f.reporter.displayName // $f.reporter.accountId // ""), author_id: ($f.reporter.accountId // ""),
+  created: ($f.created | zulu), updated: ($f.updated | zulu)};
 def text_of: if type == "object" then (.text // .name // .login // .displayName // "") else (. // "") end | tostring;
 def cmd_issue: {
   id: ((.id // "") | tostring), source: "command", url: ((.url // "") | tostring), title: ((.title // "") | tostring),
   body: ((.body // "") | tostring),
   type: (if (((.type // "") | tostring) as $t | $t == "bug-fix" or $t == "bug") then "bug-fix" else "feature" end),
-  labels: [(.labels // [])[]? | text_of], acceptance: [(.acceptance // [])[]? | text_of], author: (.author | text_of)};
+  labels: [(.labels // [])[]? | text_of], acceptance: [(.acceptance // [])[]? | text_of], author: (.author | text_of), author_id: (.author_id | text_of),
+  created: (.created | zulu), updated: (.updated | zulu)};
 '
 
 # ── 설정 해석 ──────────────────────────────────────────────────────────────────
@@ -253,7 +260,7 @@ result_json() { jq -cn --argjson c "$1" --arg s "$STATE" --arg r "$2" '{changed:
 
 # ── GitHub (gh CLI) ────────────────────────────────────────────────────────────
 GH_REPO=""; GH_PREFIX="harness:"
-GH_FIELDS="number,url,title,body,labels,author,state,createdAt"
+GH_FIELDS="number,url,title,body,labels,author,state,createdAt,updatedAt"
 
 gh_setup() {
   local configured=""
@@ -284,14 +291,15 @@ gh_candidates() {
     labels="$(cfg_json labels '[]')"
     authors="$(cfg_json authors '[]')"
   fi
-  raw="$(gh issue list --repo "$GH_REPO" --state open --search "created:>=$SINCE" --json "$GH_FIELDS" --limit 100)" \
+  # 오름차순 앞 100건을 받는다 — 100건을 넘으면 호출한 쪽이 커서를 이 페이지의 마지막 시각으로 옮겨 다음 회차에 잇는다.
+  raw="$(gh issue list --repo "$GH_REPO" --state open --search "$BY:>=$SINCE sort:$BY-asc" --json "$GH_FIELDS" --limit 100)" \
     || die "gh issue list 실패: $GH_REPO" 3
   # shellcheck disable=SC2016  # jq 변수
-  jq -c --argjson since "$SINCE_EPOCH" --argjson labels "$labels" --argjson authors "$authors" "$JQ_LIB"'
-    [ .[]? | select(since_ok($since; .createdAt // ""))
+  jq -c --argjson since "$SINCE_EPOCH" --argjson labels "$labels" --argjson authors "$authors" --arg key "${BY}At" "$JQ_LIB"'
+    [ .[]? | select(since_ok($since; .[$key] // ""))
       | select(($labels | length) == 0 or any((.labels // [])[]; .name as $n | any($labels[]; . == $n)))
       | select(($authors | length) == 0 or ((.author.login // "") as $a | any($authors[]; . == $a))) ]
-    | sort_by(.createdAt | iso_epoch) | map(gh_issue)' <<<"$raw" || die "gh 응답을 읽지 못했습니다" 3
+    | sort_by(.[$key] | iso_epoch) | map(gh_issue)' <<<"$raw" || die "gh 응답을 읽지 못했습니다" 3
 }
 
 # gh issue edit --add-label은 저장소에 없는 라벨을 붙이지 못한다("'<label>' not found"). 없을 때만 만든다 —
@@ -305,17 +313,18 @@ gh_ensure_label() {
     || die "gh label create 실패: $GH_REPO ($name)" 3
 }
 
+# 닫힌 이슈는 done 라벨 맞춤만 한다 — PR 병합으로 닫힌 이슈에 needs-review가 남지 않게.
 gh_set_state() {
   local raw="" plan="" target="" r=""
   local -a args=()
   raw="$(gh_view state,labels)"
   # shellcheck disable=SC2016  # jq 변수
   plan="$(jq -c --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" '
-    ($states | split(" ") | map($p + .)) as $sl | ($p + $t) as $target
+    (($states | split(" ") | map($p + .)) + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | ($p + $t) as $target
     | [(.labels // [])[] | .name | select(. as $n | any($sl[]; . == $n))] as $cur
     | {closed: ((.state // "") | ascii_upcase == "CLOSED"), target: $target,
        has: any($cur[]; . == $target), remove: ($cur - [$target])}' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
-  if [[ "$(jq -r .closed <<<"$plan")" == true ]]; then result_json false 'done'; return 0; fi
+  if [[ "$STATE" != "done" && "$(jq -r .closed <<<"$plan")" == true ]]; then result_json false 'done'; return 0; fi
   if [[ "$(jq -r '.has and (.remove | length == 0)' <<<"$plan")" == true ]]; then result_json false already; return 0; fi
   target="$(jq -r .target <<<"$plan")"
   gh_ensure_label "$target"
@@ -437,10 +446,10 @@ jira_candidates() {
   local jql="" from="" query="" fields="" body="" resp="" all="[]" token="" page=0
   jql="$(cfg jql)"
   [[ -n "$jql" ]] || die "Jira candidates에는 issue_source.jql(검색 범위)이 필요합니다" 4
-  # JQL 날짜는 Jira 사용자 시간대로 읽힌다. 어느 시간대여도 놓치지 않게 12시간 앞당겨 검색하고, 정확한 경계는 created로 다시 거른다.
+  # JQL 날짜는 Jira 사용자 시간대로 읽힌다. 어느 시간대여도 놓치지 않게 12시간 앞당겨 검색하고, 정확한 경계는 created·updated로 다시 거른다.
   from="$(jq -rn --argjson e "$((SINCE_EPOCH - 43200))" '$e | strftime("%Y-%m-%d %H:%M")')"
-  query="($jql) AND created >= \"$from\" ORDER BY created ASC"
-  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","status"] + (if $af == "" then [] else [$af] end)')"
+  query="($jql) AND $BY >= \"$from\" ORDER BY $BY ASC"
+  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","updated","status"] + (if $af == "" then [] else [$af] end)')"
   while :; do
     # shellcheck disable=SC2016  # jq 변수
     body="$(jq -cn --arg q "$query" --argjson f "$fields" --arg t "$token" \
@@ -452,8 +461,8 @@ jira_candidates() {
     if [[ -z "$token" || "$page" -ge 50 ]]; then break; fi
   done
   # shellcheck disable=SC2016  # jq 변수
-  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" --argjson since "$SINCE_EPOCH" "$JQ_LIB"'
-    [.[] | select(since_ok($since; .fields.created // ""))] | sort_by(.fields.created | iso_epoch) | map(jira_issue($base; $af))' <<<"$all"
+  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" --argjson since "$SINCE_EPOCH" --arg by "$BY" "$JQ_LIB"'
+    [.[] | select(since_ok($since; .fields[$by] // ""))] | sort_by(.fields[$by] | iso_epoch) | map(jira_issue($base; $af))' <<<"$all"
 }
 
 jira_put_labels() { # $1=대상 라벨 $2=뗄 라벨 JSON 배열
@@ -464,17 +473,18 @@ jira_put_labels() { # $1=대상 라벨 $2=뗄 라벨 JSON 배열
 }
 
 # working만 statusCategory를 indeterminate로 전환한다(이름 하드코딩 없이). 나머지는 상태 라벨만 — queued도 new로 되돌리지 않는다.
+# 완료 category 이슈는 done 라벨 맞춤만 한다(PR 병합으로 닫힌 이슈에 needs-review가 남지 않게).
 jira_set_state() {
   local raw="" plan="" category="" target="" remove="" tid="" changed=false
   raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID?fields=status,labels")"
   # shellcheck disable=SC2016  # jq 변수
   plan="$(jq -c --arg p "$JIRA_PREFIX" --arg t "$STATE" --arg states "$STATES" '
-    ($states | split(" ") | map($p + .)) as $sl | ($p + $t) as $target
+    (($states | split(" ") | map($p + .)) + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | ($p + $t) as $target
     | [(.fields.labels // [])[] | tostring | select(. as $n | any($sl[]; . == $n))] as $cur
     | {category: (.fields.status.statusCategory.key // ""), target: $target,
        label_ok: ($cur == [$target]), remove: ($cur - [$target])}' <<<"$raw")" || die "Jira 응답을 읽지 못했습니다" 3
   category="$(jq -r .category <<<"$plan")"
-  if [[ "$category" == "done" ]]; then result_json false 'done'; return 0; fi
+  if [[ "$STATE" != "done" && "$category" == "done" ]]; then result_json false 'done'; return 0; fi
   if [[ "$STATE" == working && "$category" != indeterminate ]]; then
     tid="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID/transitions" \
       | jq -r 'first((.transitions // [])[] | select(.to.statusCategory.key == "indeterminate") | .id | tostring) // empty')"
@@ -570,7 +580,7 @@ cmd_comments() {
 }
 
 # ── 진입 ───────────────────────────────────────────────────────────────────────
-SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""
+SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"
 
 parse_since() { # $1=ISO8601
   [[ -n "$1" ]] || usage
@@ -614,8 +624,9 @@ case "$action" in
     dispatch fetch
     ;;
   candidates)
-    [[ $# -eq 2 && "$1" == --since ]] || usage
+    [[ $# -ge 2 && "$1" == --since ]] || usage
     parse_since "$2"
+    if [[ $# -eq 4 && "$3" == --by && ( "$4" == created || "$4" == updated ) ]]; then BY="$4"; elif [[ $# -ne 2 ]]; then usage; fi
     load_config
     [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: candidates를 쓸 출처가 없습니다" 5
     REF_SOURCE="$(cfg_source)"

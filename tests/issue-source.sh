@@ -136,8 +136,9 @@ pass "issue-source config priority"
 # 6. GitHub fetch — 공통 형식 아홉 키, bug 라벨 → bug-fix, 수용 기준 절의 체크박스 항목
 is_reset_logs
 out="$(is_run fetch 42)"
-assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "gh fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "gh fetch keys"
 assert_eq '42|github|bug-fix|alice|Login fails' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "gh fetch fields"
+assert_eq alice "$(jq -r .author_id <<<"$out")" "gh author_id is the login"
 assert_eq '["로그인 성공 시 홈으로 이동","실패 시 오류 표시"]' "$(jq -c .acceptance <<<"$out")" "gh acceptance"
 assert_eq '["bug","harness:queued"]' "$(jq -c .labels <<<"$out")" "gh labels"
 assert_contains "$(cat "$IS_STUB/gh.log")" "issue view 42" "gh view called"
@@ -151,7 +152,7 @@ pass "issue-source github fetch"
 # 7. GitHub candidates — since 이전 제외, 생성 오름차순, 허용 라벨·작성자 필터
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["12","11"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates since and order"
-assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","body","id","labels","source","title","type","url"])' <<<"$out")" "gh candidates common shape"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"])' <<<"$out")" "gh candidates common shape"
 assert_contains "$(cat "$IS_STUB/gh.log")" "created:>=2026-11-01T00:00:00Z" "gh search since"
 is_local '{"source":"github","repo":"acme/svc","labels":["auto"]}'
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
@@ -169,8 +170,9 @@ JIRA_CFG='{"source":"jira","jql":"project = ABC","acceptance_field":"customfield
 is_local "$JIRA_CFG"
 is_reset_logs
 out="$(is_run fetch ABC-123)"
-assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "jira fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "jira fetch keys"
 assert_eq 'ABC-123|jira|bug-fix|Alice|로그인 실패' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "jira fetch fields"
+assert_eq acc-1 "$(jq -r .author_id <<<"$out")" "jira author_id is the accountId, not the editable display name"
 assert_eq 'https://acme.atlassian.net/browse/ABC-123' "$(jq -r .url <<<"$out")" "jira url"
 assert_contains "$(jq -r .body <<<"$out")" "로그인이 실패한다" "jira adf body"
 assert_eq '["토큰 갱신","오류 메시지","세션 유지","필드 기준 A","필드 기준 B"]' "$(jq -c .acceptance <<<"$out")" "jira acceptance"
@@ -187,6 +189,7 @@ is_reset_logs
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["ABC-1","ABC-2"]' "$(jq -c 'map(.id)' <<<"$out")" "jira candidates pages"
 assert_eq 'feature|bug-fix|acc-2' "$(jq -r '[.[0].type,.[1].type,.[1].author]|join("|")' <<<"$out")" "jira candidates normalized"
+assert_eq acc-2 "$(jq -r '.[1].author_id' <<<"$out")" "jira candidates author_id"
 args="$(cat "$IS_STUB/http-args.log")"
 assert_contains "$args" "(project = ABC) AND created >=" "jira jql"
 assert_contains "$args" "ORDER BY created ASC" "jira jql order"
@@ -202,12 +205,13 @@ mkdir -p "$IS_REPO/scripts"
 cp "$IS_FIX/fake-tracker.sh" "$IS_REPO/scripts/fake-tracker.sh"
 is_local '{"source":"command","command":"scripts/fake-tracker.sh","hosts":["tracker.example.com"]}'
 out="$(is_run fetch 7)"
-assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "command fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "command fetch keys"
 assert_eq '7|command|bug-fix|carol|T 7' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "command fetch fields"
+assert_eq u-7 "$(jq -r .author_id <<<"$out")" "command author_id passes through"
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["1","2"]' "$(jq -c 'map(.id)' <<<"$out")" "command candidates"
 assert_eq '["a"]' "$(jq -c '.[1].acceptance' <<<"$out")" "command candidates acceptance"
-assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","body","id","labels","source","title","type","url"] and .source == "command")' <<<"$out")" "command candidates shape"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"] and .source == "command")' <<<"$out")" "command candidates shape"
 out="$(is_run detect https://tracker.example.com/t/2)"
 assert_eq command "$(jq -r .source <<<"$out")" "command host detect"
 rc=0; FAKE_TRACKER_MODE=bad is_run fetch 7 >/dev/null 2>&1 || rc=$?
@@ -237,6 +241,11 @@ is_reset_logs
 out="$(IS_GH_VIEW="$TEST_TMP/gh-closed.json" is_run set_state 42 needs-info)"
 assert_eq 0 "$(grep -c '^issue edit' "$IS_STUB/gh.log" || true)" "gh closed no edit"
 assert_eq 'false|done' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "gh closed"
+jq '.state="CLOSED" | .labels=[{name:"bug"},{name:"harness:needs-review"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-closed-review.json"
+is_reset_logs
+out="$(IS_GH_VIEW="$TEST_TMP/gh-closed-review.json" is_run set_state 42 'done')"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--add-label harness:done --remove-label harness:needs-review" "gh closed done relabels"
+assert_eq true "$(jq -r .changed <<<"$out")" "gh closed done changed"
 is_reset_logs
 is_run set_state 42 'done' >/dev/null
 assert_contains "$(cat "$IS_STUB/gh.log")" "--add-label harness:done" "gh done label"
@@ -293,6 +302,13 @@ is_reset_logs
 out="$(is_run set_state ABC-123 failed)"
 assert_eq 0 "$(grep -c -E '^(POST|PUT) ' "$IS_STUB/http.log" || true)" "jira done no write"
 assert_eq 'false|done' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "jira done category"
+jira_issue 'done' '["backend","harness-needs-review"]'
+is_reset_logs
+out="$(is_run set_state ABC-123 'done')"
+assert_eq 0 "$(grep -c '^POST ' "$IS_STUB/http.log" || true)" "jira done category no transition"
+put="$(grep '^PUT ' "$IS_STUB/http-args.log")"
+assert_contains "$put" '{"add":"harness-done"}' "jira done category relabels"
+assert_contains "$put" '{"remove":"harness-needs-review"}' "jira done category removes needs-review"
 jira_issue indeterminate '["backend","harness-working"]'
 is_reset_logs
 is_run set_state ABC-123 pr-open >/dev/null
@@ -353,6 +369,44 @@ assert_contains "$(grep '^POST .*/rest/api/3/issue/ABC-123/remotelink ' "$IS_STU
 assert_eq ABC-123 "$(jq -r .key <<<"$out")" "jira link key"
 is_local_rm
 pass "issue-source link_pr"
+
+# 15b. candidates --by updated(#715) — GitHub 검색어 updated:>= + sort:updated-asc, 기본은 created·sort:created-asc,
+# 출력 created·updated는 UTC Z, Jira는 ORDER BY updated ASC, set_state queued는 <prefix>retry도 뗀다
+is_reset_logs
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_contains "$(cat "$IS_STUB/gh.log")" "created:>=2026-11-01T00:00:00Z sort:created-asc" "gh default created ascending"
+is_reset_logs
+out="$(is_run candidates --since 2026-11-01T00:00:00Z --by updated)"
+assert_contains "$(cat "$IS_STUB/gh.log")" "updated:>=2026-11-01T00:00:00Z sort:updated-asc" "gh by updated ascending"
+assert_eq '["11","12"]' "$(jq -c 'map(.id)' <<<"$out")" "gh by updated order"
+assert_eq '2026-11-02T00:00:00Z|2026-11-03T01:00:00Z' "$(jq -r '.[0] | [.created,.updated] | join("|")' <<<"$out")" "gh created updated zulu"
+assert_eq '2026-11-03T03:00:00Z' "$(jq -r '.[1].updated' <<<"$out")" "gh updated offset normalized to Z"
+rc=0; is_run candidates --since 2026-11-01T00:00:00Z --by nope >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "candidates bad --by"
+is_local "$JIRA_CFG"
+is_reset_logs
+out="$(is_run candidates --since 2026-11-01T00:00:00Z --by updated)"
+args="$(cat "$IS_STUB/http-args.log")"
+assert_contains "$args" "(project = ABC) AND updated >=" "jira jql updated"
+assert_contains "$args" "ORDER BY updated ASC" "jira jql order updated"
+assert_eq '2026-11-01T09:00:00Z' "$(jq -r '.[0].created' <<<"$out")" "jira created zulu"
+is_local_rm
+jq '.labels=[{name:"bug"},{name:"harness:failed"},{name:"harness:retry"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-retry.json"
+printf 'harness:queued\nharness:retry\nharness:failed\n' >>"$IS_STUB/gh-labels"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-retry.json" is_run set_state 42 queued >/dev/null
+edit="$(grep '^issue edit' "$IS_STUB/gh.log")"
+assert_contains "$edit" "--remove-label harness:retry" "queued removes retry"
+assert_contains "$edit" "--remove-label harness:failed" "queued removes failed"
+# needs-info도 retry를 소비한다 — 남으면 기준 없는 이슈가 회차마다 다시 판정돼 코멘트가 반복된다.
+printf 'harness:needs-info\n' >>"$IS_STUB/gh-labels"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-retry.json" is_run set_state 42 needs-info >/dev/null
+assert_contains "$(grep '^issue edit' "$IS_STUB/gh.log")" "--remove-label harness:retry" "needs-info removes retry"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-retry.json" is_run set_state 42 working >/dev/null
+[[ "$(grep '^issue edit' "$IS_STUB/gh.log")" != *harness:retry* ]] || fail "working must not remove retry"
+pass "issue-source candidates --by and retry removal"
 
 # 16. 인자 오류 — usage와 exit 2
 rc=0; err="$(is_run fetch 2>&1 >/dev/null)" || rc=$?
