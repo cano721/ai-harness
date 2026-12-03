@@ -51,6 +51,20 @@ discover_dirs() {
     | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null)
 }
 
+# 같은 프로젝트의 clone이 여럿이면 앞에 온 하나만 쓴다. PR을 열 수 있는 원격(open-pr.sh가 아는 URL 형식)을 가진
+# 경로를 앞에 둔다 — 로컬 경로를 origin으로 둔 임시 사본이 이름순으로 앞서 고르면 sync가 PR 확인에서 매번 멈춘다.
+hosted_first() { # stdin=dir 목록 → 같은 목록, PR 원격이 있는 경로 먼저(각 무리 안의 순서는 유지)
+  local dir="" url="" rest=""
+  while IFS= read -r dir; do
+    url="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
+    case "$url" in
+      git@*:*|ssh://*|http://*|https://*) printf '%s\n' "$dir" ;;
+      *) rest+="$dir"$'\n' ;;
+    esac
+  done
+  printf '%s' "$rest"
+}
+
 command_outdated() {
   local fetch="--no-fetch" plugin="" dir="" repo="" base="" manifest="" version="" project=""
   local -a roots=()
@@ -81,7 +95,7 @@ command_outdated() {
     seen+="project:$project"$'\n'
     jq -cn --arg repo "$repo" --arg project "$project" --arg base "$base" --arg version "$version" --arg plugin "$plugin" \
       '{repo:$repo,project:$project,base:$base,version:$version,plugin:$plugin}'
-  done < <(if (( ${#roots[@]} > 0 )); then printf '%s\n' "${roots[@]}"; else discover_dirs; fi)
+  done < <(if (( ${#roots[@]} > 0 )); then printf '%s\n' "${roots[@]}"; else discover_dirs; fi | hosted_first)
 }
 
 command_repos() {
@@ -106,7 +120,7 @@ command_repos() {
     seen+="project:$project"$'\n'
     jq -cn --arg repo "$repo" --arg project "$project" --arg base "$base" --argjson manifest "$manifest" \
       '{repo:$repo,project:$project,base:$base,manifest:$manifest}'
-  done < <(if (( ${#roots[@]} > 0 )); then printf '%s\n' "${roots[@]}"; else discover_dirs; fi)
+  done < <(if (( ${#roots[@]} > 0 )); then printf '%s\n' "${roots[@]}"; else discover_dirs; fi | hosted_first)
 }
 
 # SessionStart 3초 예산 안에서 돈다: 네트워크 없이 로컬에 있는 기준 브랜치 ref의 manifest를 본다 —
