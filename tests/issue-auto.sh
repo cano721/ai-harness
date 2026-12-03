@@ -425,4 +425,112 @@ done
 assert_contains "$skill" "상태 라벨 8개는 만들지 않는다" "setup leaves state labels to set_state"
 pass "issue skill documents setup, status and runs"
 
+# E1. 보드가 issue-auto 출력만 읽게(gh를 다시 부르지 않게): tick마다 마지막 확인 시각(last_tick)을 state에 남기고 status가 낸다.
+# 이벤트가 없는 tick도 남긴다. 큐 항목·queued·finished 이벤트는 어댑터 후보의 이슈 제목·url을 싣는다.
+ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+ia_reset
+ia run >/dev/null 2>&1
+[[ "$(ia status | jq -r '.last_tick // ""')" =~ $ISO_RE ]] || fail "a tick without events still records last_tick ($(ia status | jq -c .last_tick))"
+assert_not_file "$IA_DATA/issue-auto/runs.jsonl"
+jq '.last_tick = "2000-01-01T00:00:00Z"' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+tick2="$(ia status | jq -r '.last_tick // ""')"
+[[ "$tick2" =~ $ISO_RE && "$tick2" != "2000-01-01T00:00:00Z" ]] || fail "the next tick updates last_tick ($tick2)"
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 121 alice "" "$ACC"
+ia_issue 122 alice "" "$ACC" 2026-11-02T00:00:01Z
+ia run >/dev/null 2>&1
+st="$(ia status)"
+assert_eq '["issue 121","issue 122"]' "$(jq -c '[.queue[].title]' <<<"$st")" "queue entries carry the issue title"
+assert_eq "https://github.com/acme/svc/issues/121" "$(jq -r '.queue[0].url' <<<"$st")" "queue entries carry the issue url"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | head -n 1)" '"title":"issue 121"' "the queued event carries the title"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | head -n 1)" '"url":"https://github.com/acme/svc/issues/121"' "the queued event carries the url"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | head -n 1)"
+assert_contains "$fin" '"title":"issue 121"' "the finished event carries the title"
+assert_contains "$fin" '"url":"https://github.com/acme/svc/issues/121"' "the finished event carries the url"
+assert_eq "issue 121" "$(jq -r '.waiting[] | select(.key == "acme#121") | .title' <<<"$(ia status)")" "waiting entries carry the title"
+pass "issue-auto records last_tick and keeps issue titles for the board"
+
+# E2. 보드의 결정 답(answer): needs-decision 기록의 런에 답을 검증해 답 인자 파일과 decision_received(authors board)를 남긴다.
+# lock이 차 있으면 skipped busy resume만 남기고 다음 tick이 같은 답으로 잇는다. 틀린 답·다른 런은 exit 2이고 아무것도 쓰지 않는다.
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 131 alice "" "$ACC"
+ia run >/dev/null 2>&1
+rid="$(ia_rec 131 .run_id)"
+clone="$(ia_rec 131 .clone)"
+rdir="$(ia_rec 131 .runner_dir)"
+assert_eq needs-decision "$(ia_rec 131 .status)" "the run waits for decisions"
+jq -n '[{id:"D1", question:"내보내기 형식?", options:[{key:"A", text:"CSV"}, {key:"B", text:"XLSX"}], recommended:"A", rationale:"가장 단순",
+    depends_on:[], round:1, status:"open", answer:null, answered_by:null, answered_at:null, applied:false},
+  {id:"D2", question:"이름?", options:[{key:"A", text:"x"}], recommended:"", rationale:"", depends_on:["D1"],
+    round:null, status:"deferred", answer:null, answered_by:null, answered_at:null, applied:false}]' >"$rdir/decisions.json"
+cp "$IA_DATA/issue-auto/state.json" "$TEST_TMP/ans-state"
+cp "$IA_DATA/issue-auto/runs.jsonl" "$TEST_TMP/ans-runs"
+for bad in "--run $rid --decide D9=A" "--run $rid --decide D1=Z" "--run $rid --decide D2=A" "--run other-run --decide D1=A" "--run $rid --decide all=everything"; do
+  read -r -a bad_args <<<"$bad"
+  rc=0; out="$(ia answer "${bad_args[@]}" --decided-by board 2>&1)" || rc=$?
+  assert_eq 2 "$rc" "answer refuses: $bad ($out)"
+  [[ -n "$out" ]] || fail "answer explains the refusal: $bad"
+done
+rc=0; out="$(ia answer --run "$rid" --decide $'D1=A\nB' --decided-by board 2>&1)" || rc=$?
+assert_eq 2 "$rc" "answer refuses a line break in the answer ($out)"
+rc=0; out="$(ia answer --run "$rid" --decide "D1=$(printf 'x%.0s' $(seq 1 501))" --decided-by board 2>&1)" || rc=$?
+assert_eq 2 "$rc" "answer refuses a free-form answer over 500 characters"
+cmp -s "$TEST_TMP/ans-state" "$IA_DATA/issue-auto/state.json" || fail "refused answers leave the state as it was"
+cmp -s "$TEST_TMP/ans-runs" "$IA_DATA/issue-auto/runs.jsonl" || fail "refused answers leave the run log as it was"
+[[ -z "$(find "$IA_DATA/issue-auto" -name 'decide-*.args' 2>/dev/null)" ]] || fail "refused answers write no answer file"
+# lock busy: 답 인자 파일과 기록만 남기고 다음 tick이 잇는다.
+mkdir -p "$IA_DATA/harvest-auto/running.lock"
+printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+resumes0="$(grep -c '^resume ' "$IA_STUB/runner.log" || true)"
+rc=0; out="$(ia answer --run "$rid" --decide D1=a --decided-by board 2>&1)" || rc=$?
+assert_eq 0 "$rc" "a valid answer is accepted ($out)"
+args_file="$(ia_rec 131 .resume_args)"
+assert_file "$args_file"
+assert_eq $'--decide\nD1=A\n--decided-by\nboard' "$(cat "$args_file")" "the answer file holds one argument per line with the option key"
+assert_eq needs-decision "$(ia_rec 131 .status)" "the record keeps waiting while the lock is busy"
+recv="$(grep '"event":"decision_received"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_contains "$recv" '"authors":["board"]' "decision_received names the board"
+assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy","resume":true' "a busy lock leaves the resume to the next tick"
+assert_eq "$resumes0" "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "no resume while the lock is busy"
+rc=0; ia answer --run "$rid" --decide D1=B --decided-by board >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "a second answer while one is pending is refused"
+rm -rf "$IA_DATA/harvest-auto/running.lock"
+ia run >/dev/null 2>&1
+assert_eq "resume --run $rid --repo $clone --decide D1=A --decided-by board" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "the next tick resumes with the board answer"
+assert_eq needs-decision "$(ia_rec 131 .status)" "the run waits again for the remaining decision"
+# lock이 비어 있으면 바로 worker가 이어 간다.
+rc=0; out="$(ia answer --run "$rid" --decide all=recommended --decided-by board 2>&1)" || rc=$?
+assert_eq 0 "$rc" "all=recommended is accepted ($out)"
+assert_eq "resume --run $rid --repo $clone --decide all=recommended --decided-by board" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "a free lock resumes right away"
+pass "issue-auto answer validates board answers and resumes through the same path as comments"
+
+# E3. SessionStart 요약(notify): 마지막 알림 뒤의 결정 필요·실패를 이슈 키·제목과 함께 한 번만 알리고, 처리 완료 건수와 아직 답을 기다리는 결정 수를 붙인다.
+ia_reset
+{
+  jq -cn '{at:"2026-11-10T00:00:00Z", event:"finished", project:"acme", issue:"acme#141", title:"결정 이슈", outcome:"needs_decision"}'
+  jq -cn '{at:"2026-11-10T00:01:00Z", event:"finished", project:"acme", issue:"acme#142", title:"실패 이슈", outcome:"failed", reason:"runner_exit_1"}'
+  jq -cn '{at:"2026-11-10T00:02:00Z", event:"finished", project:"acme", issue:"acme#143", title:"완료 이슈", outcome:"pr_opened", pr:"https://github.com/acme/svc/pull/9"}'
+} >"$IA_DATA/issue-auto/runs.jsonl"
+jq '.issues["acme#141"] = {project:"acme", id:"141", status:"needs-decision", title:"결정 이슈"}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+msg="$(ia notify | jq -r '.systemMessage // empty')"
+for s in "ai-harness 이슈 감시" "결정 필요 1건" "실패 1건" "acme#141" "결정 이슈" "acme#142" "실패 이슈" "처리 완료 1건" "답을 기다리는 결정 1건"; do
+  assert_contains "$msg" "$s" "notify says $s"
+done
+assert_eq "" "$(ia notify)" "the same records are not announced twice"
+ia_reset
+assert_eq "" "$(ia notify)" "no records, no notice"
+jq -cn '{at:"2026-11-10T00:03:00Z", event:"finished", project:"acme", issue:"acme#144", title:"세션 이슈", outcome:"failed"}' >"$IA_DATA/issue-auto/runs.jsonl"
+rm -f "$IA_DATA/config"
+ss="$(printf '{}' | env -u HM_INTERNAL_SESSION HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_UPDATE_RELEASE_URL="file://$ROOT/release.json" \
+  PATH="$IA_STUB/bin:$PATH" "$ROOT/scripts/session-start.sh" 2>/dev/null | jq -r '.systemMessage // empty')"
+assert_contains "$ss" "실패 1건" "session start carries the issue queue notice"
+assert_contains "$ss" "세션 이슈" "session start names the issue"
+pass "issue-auto notify summarizes decisions and failures once for SessionStart"
+
 finish_tests

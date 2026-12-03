@@ -78,6 +78,15 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 일부만 답하면 그 결정만 확정되고 의존이 풀린 결정이 다음 round로 열려 새 질문 코멘트가 달린다. 모두 답하면 러너가 이슈를 `working`으로 돌리고 Brief를 다시 써 승인 게이트를 다시 탄다. 허용되지 않은 사람의 `/harness` 코멘트는 무시되고 기록(`decision_comment_ignored`)만 남는다. 시간이 지나도 기본값·추천안으로 확정하지 않는다. 감시 큐를 쓰지 않으면 같은 답을 그 런의 clone에서 `bash .ai-harness/workflows/workflow-driver.sh resume --run <id> --decide D1=A [--decide all=recommended]`로 준다.
 
+### 보드에서 보기·답하기
+
+Harness Board(`/ai-harness:board`)도 같은 상태를 보인다. GitHub을 다시 부르지 않고 `issue-auto.sh status`·`runs`만 읽는다.
+
+- **하네스 동작 탭 '이슈 감시' 절**: 감시 켜짐·마지막 확인 시각·오늘 시작 수/하루 상한·오늘 비용·실행당 예산, 저장소별 커서(멈춤 표시), 대기 큐(이슈 제목·키·들어온 사유), 처리 이력(결과·PR·소요 시간).
+- **작업 현황의 이슈 런 카드**: 출처 이슈 링크와, `waiting_decision` 런이면 열린 결정마다 선택지 버튼(추천안 ★)·"추천안으로 모두 답하기". 의존 결정은 앞 결정에 답한 뒤 열린다. 감시 큐가 띄운 런은 `issue-auto.sh answer --run <id> --decide D1=A --decided-by board`로 `/harness` 코멘트와 같은 경로(다음 회차 또는 비어 있으면 바로 `resume`)를 타고, 큐 밖 이슈 런은 그 clone에서 `workflow-driver.sh resume --decide … --decided-by board`로 잇는다. 결정 기록의 답한 사람은 `board`다.
+- **하네스 설정 > 하네스 동작 '이슈 감시' 묶음**: 감시 켜기, 저장소별 조치 단계(분류만·PR까지·병합까지), 하루 상한, 실행당 예산, 허용 작성자, 무인 병합(`HM_ISSUE_AUTO_MERGE`). 값 검증은 `issue-auto.sh configure`와 같다. 감시 저장소 목록은 위 setup에서 바꾼다.
+- 새 처리 결과(처리 완료·결정 필요·실패)는 보드 토스트로, 보드를 열지 않았으면 다음 세션 시작 알림(`issue-auto.sh notify`)으로 한 번 알린다.
+
 ### runs
 
 `$ROOT/scripts/issue-auto.sh runs --limit 20`의 실행 기록(started·finished·queued·skipped 등)을 시각·이슈·결과·사유로 요약한다. `merge_gate_pending:true`는 조치 단계가 merge였지만 `HM_ISSUE_AUTO_MERGE`가 꺼져 있어 PR까지만 했다는 뜻이다. 켜져 있으면 `finished`의 `merge_gate`(`queued`·`skipped`·`error`)와 `merge_gate_reason`이 관문 결과이고, 병합 뒤 검증은 `post_merge_verified`·`post_merge_failed`로 남는다. 관문 조건(수용 기준·크기·금지 경로·독립 리뷰)과 병합 뒤 검증 규칙은 `docs/automation.md` 자동 병합 절(`#auto-merge`)에 있다.

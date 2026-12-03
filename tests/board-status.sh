@@ -1099,4 +1099,29 @@ assert_contains "$(su_item c 20261101T000000Z-1 | jq -r '.detail')" "대체됨" 
 assert_eq "running" "$(su_item c 20261101T010000Z-2 | jq -r '.state')" "the later running run stays running"
 pass "board status folds an earlier unfinished runner run into done when a later run exists in the same runner folder"
 
+# 결정 대기 이슈 런: waiting_decision은 '알 수 없는 상태'가 아니라 사람 필요(결정 필요)다. 런 항목에 이슈 제목·출처와
+# 열린 결정(옵션·추천·앞 결정 충족 여부)만 싣는다 — 보드가 결정 버튼을 그린다.
+WD_DATA="$TEST_TMP/board-runner-decision"
+wd_dir="$WD_DATA/runs/svc-1234abcd/20261101T000000Z-7"
+mkdir -p "$wd_dir" "$WD_DATA/repos/svc"
+jq -cn --arg repo "$WD_DATA/repos/svc" --arg at "$(st_ago 5)" '{run_id:"20261101T000000Z-7", workflow:"feature", status:"waiting_decision", node:"approval",
+  repo:$repo, request:"이슈 #42: 내보내기", started_at:$at, presented_at:$at,
+  issue:{ref:"42", source:"github", id:"42", url:"https://github.com/acme/svc/issues/42", title:"CSV 내보내기 추가", acceptance:["내보낸다"]}}' >"$wd_dir/state.json"
+jq -n '[{id:"D1", question:"형식?", options:[{key:"A", text:"CSV"}, {key:"B", text:"XLSX"}], recommended:"A", rationale:"단순", depends_on:[], round:1, status:"open"},
+  {id:"D2", question:"이름?", options:[{key:"A", text:"날짜"}], recommended:"", rationale:"", depends_on:[], round:1, status:"answered", answer:"A"},
+  {id:"D3", question:"범위?", options:[{key:"A", text:"전체"}, {key:"B", text:"선택"}], recommended:"B", rationale:"", depends_on:["D1"], round:null, status:"open"}]' \
+  >"$wd_dir/decisions.json"
+WD_OUT="$(env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$WD_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+  BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
+wd_item="$(jq -c --arg l "$wd_dir/state.json" '[.items[] | select(.log == $l)][0]' <<<"$WD_OUT")"
+assert_eq needs_human "$(jq -r .state <<<"$wd_item")" "waiting_decision is a person's turn"
+assert_contains "$(jq -r .detail <<<"$wd_item")" "결정 필요" "the card says a decision is needed"
+[[ "$(jq -r .detail <<<"$wd_item")" != *"알 수 없는 상태"* ]] || fail "waiting_decision is not an unknown state"
+assert_eq "CSV 내보내기 추가|https://github.com/acme/svc/issues/42|42" "$(jq -r '"\(.issue.title)|\(.issue.url)|\(.issue.id)"' <<<"$wd_item")" "the card carries the issue title and source"
+assert_eq '["D1","D3"]' "$(jq -c '[.decisions[].id]' <<<"$wd_item")" "only open decisions are listed"
+assert_eq 'A,B|A' "$(jq -r '.decisions[0] | "\([.options[].key] | join(","))|\(.recommended)"' <<<"$wd_item")" "a decision carries option keys and the recommendation"
+assert_eq "true|false" "$(jq -r '[.decisions[].ready] | map(tostring) | join("|")' <<<"$wd_item")" "a decision waiting on an unanswered one is not ready"
+assert_eq "형식?|CSV" "$(jq -r '.decisions[0] | "\(.question)|\(.options[0].text)"' <<<"$wd_item")" "a decision carries its question and option text"
+pass "board status shows waiting_decision runs with the issue and open decisions"
+
 finish_tests

@@ -203,4 +203,45 @@ assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a brief witho
 assert_not_file "$(dec_run_dir)/decisions.json"
 pass "runs without decisions do not create decisions.json"
 
+# A15: 보드 경로 — issue-auto.sh answer가 이슈 감시 기록의 런에 답을 넘기면 worker가 같은 lock으로 driver resume --decide ... --decided-by board를
+# 부르고, driver가 이슈 코멘트 결정 표를 갱신한다(답한 곳 board). 모두 답하면 이슈가 working으로 돌아간다.
+dec_repo is_decide_board
+mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
+# 작업 clone의 러너 자리에는 원본 러너로 넘기는 껍데기를 둔다(원본 옆 그래프 파일을 그대로 쓰게).
+printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$DRIVER" >"$DRIVER_REPO/.ai-harness/workflows/workflow-driver.sh"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m runner
+dec_driver start --runtime codex --issue 42
+assert_eq 10 "$DRIVER_RC" "the issue run waits for decisions ($DRIVER_OUT)"
+BA_RUN="$(run_state .run_id)"
+BA_PROJ="$(basename "$DRIVER_REPO")"
+mkdir -p "$DRIVER_TMP/data/issue-auto"
+jq -n --arg k "$BA_PROJ#42" --arg p "$BA_PROJ" --arg r "$BA_RUN" --arg d "$(dec_run_dir)" --arg c "$DRIVER_REPO" \
+  '{cursors:{}, issues:{($k):{project:$p, id:"42", status:"needs-decision", run_id:$r, runner_dir:$d, clone:$c, title:"내보내기"}}}' >"$DRIVER_TMP/data/issue-auto/state.json"
+printf 'HM_ISSUE_AUTO_REPOS=%s\n' "$BA_PROJ" >>"$DRIVER_TMP/data/config"
+cat >"$TEST_TMP/ba-repos" <<EOF
+#!/usr/bin/env bash
+jq -cn --arg r "$DRIVER_REPO" --arg p "$BA_PROJ" '{repo:\$r, project:\$p, base:"HEAD", manifest:{project_id:\$p}}'
+EOF
+chmod +x "$TEST_TMP/ba-repos"
+ba_answer() { # args... → BA_RC, BA_OUT
+  BA_RC=0
+  BA_OUT="$(env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING HM_APPROVAL='' HM_APPROVAL_REPOS='' HM_RUNTIME='' HM_RUNTIME_REPOS='' HM_TARGET_CI='' \
+    HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs" CLAUDE_CONFIG_DIR="$DRIVER_TMP/claude" CODEX_HOME="$DRIVER_TMP/codex" \
+    FAKE_LOG="$FAKE_LOG" FAKE_SCENARIO="$FAKE_SCENARIO" FAKE_DRIVER="$DRIVER" FAKE_CHECK=true PATH="$ID_BIN:$ROOT/tests/fixtures/driver:$PATH" \
+    HARNESS_CLAUDE_SETTINGS="$TEST_TMP/none.json" ATLASSIAN_USER='' ATLASSIAN_API_TOKEN='' JIRA_BASE_URL='' GH_HOST='' HM_ISSUE_RE='' \
+    HM_ISSUE_AUTO_REPOS_CMD="$TEST_TMP/ba-repos" HM_ISSUE_AUTO_FOREGROUND=1 HM_ISSUE_AUTO_POLL_SECONDS=0.05 \
+    "$ROOT/scripts/issue-auto.sh" answer --run "$BA_RUN" "$@" --decided-by board 2>&1 </dev/null)" || BA_RC=$?
+}
+ba_answer --decide D1=A
+assert_eq 0 "$BA_RC" "issue-auto answer accepts the board answer ($BA_OUT)"
+assert_eq "answered|A|board" "$(dec_item D1 '"\(.status)|\(.answer)|\(.answered_by)"')" "the driver records the answer as from the board"
+assert_contains "$(grep '| D1 |' <<<"$(last_comment)")" "확정" "the issue comment table shows D1 answered"
+assert_eq waiting_decision "$(run_state .status)" "the run waits for the rest"
+assert_eq needs-decision "$(jq -r --arg k "$BA_PROJ#42" '.issues[$k].status' "$DRIVER_TMP/data/issue-auto/state.json")" "the queue record waits again"
+ba_answer --decide D2=B --decide all=recommended
+assert_eq 0 "$BA_RC" "the rest of the answers are accepted ($BA_OUT)"
+assert_eq true "$(dec 'all(.[]; .status == "answered")')" "every decision is answered"
+assert_contains "$(cat "$ID_GH_LOG")" "issue edit 42 --add-label harness:working" "the issue goes back to working once every decision is answered"
+pass "board answers go through issue-auto to the driver and update the issue comment"
+
 finish_tests
