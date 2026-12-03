@@ -116,6 +116,16 @@ af_auto track --project af-svc --candidate "$(jq -c 'del(.detail, .previous)' "$
 assert_eq "2|true" "$(af_sig '"\(.attempts)|\(.manual)"')" "a manual track still counts and marks manual"
 pass "A5: a runner-tracked signature is not counted twice"
 
+# #729 AC5 (승인 대기·상태 유실 블록이 남기는 상태 전에 둔다): 러너 경로는 결과 표식이 없다. state.json 옆 승인된 brief.json의 followups를 headless와 같은 규칙으로 시그니처 상태에 옮긴다.
+af_reset
+FAKE_RUNNER_MODE=pr FAKE_RUNNER_BRIEF='{"brief":"# Bug Fix Brief","followups":[{"title":"채널 생성 경로 고치기","location":"notify/companies.py:12","reason":"외부 등록이 채널을 만들지 않는다 token=abcd1234secretvalue"}]}' af_auto sweep
+assert_eq "pr_open|1|채널 생성 경로 고치기|notify/companies.py:12" "$(af_sig '"\(.status)|\(.followups | length)|\(.followups[0].title)|\(.followups[0].location)"')" "the brief's followups move to the signature state"
+case "$(af_sig '.followups[0].reason')" in *abcd1234secretvalue*) fail "a secret in a runner followup is redacted" ;; esac
+af_reset
+FAKE_RUNNER_MODE=pr FAKE_RUNNER_BRIEF='{"brief":"# Implementation Brief"}' af_auto sweep
+assert_eq "false" "$(jq '.signatures["sentry:101"] | has("followups")' "$AF_DATA/autofix/p-af-svc/state.json")" "a brief without followups writes no followups"
+pass "#729 AC5: the runner path stores the approved brief's followups"
+
 # A6: 승인 대기는 다음 sweep이 다시 시작하지 않는다. clone이 남고 lock은 풀리며, verify가 러너 state를 따라간다.
 af_reset
 FAKE_RUNNER_MODE=approval af_auto sweep
@@ -159,5 +169,17 @@ assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "HM_DELIVERY_LEVEL" "SKILL
 assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "awaiting_approval" "SKILL.md explains the approval wait"
 [[ -n "$(find "$ROOT/changelog.d" -maxdepth 1 -name '710-*.md' | head -n 1)" ]] || fail "a changelog fragment for #710 exists"
 pass "A10: autofix docs describe the runner path"
+
+# #729 AC9: autofix 수정 절차와 fix-bug Brief 규칙이 영향·데이터 출처·후속 항목·자체 점검을 적는다.
+AF729_SKILL="$(<"$ROOT/skills/autofix/SKILL.md")"
+for w in "data_origin" "impact" "followups=.ai-harness-stage/autofix/followups.json" "**자체 점검**" "저장소 밖: <근거>" "## 데이터 출처" "## 영향" "## 후속 조치"; do
+  assert_contains "$AF729_SKILL" "$w" "skills/autofix/SKILL.md names $w"
+done
+AF729_FIX="$(<"$ROOT/templates/fix-bug/SKILL.md")"
+for w in "impact" "data_origin" "followups" "fix_origin" "저장소 밖: <evidence>" "Review treats a defensive fix alone"; do
+  assert_contains "$AF729_FIX" "$w" "templates/fix-bug/SKILL.md names $w"
+done
+[[ -n "$(find "$ROOT/changelog.d" -maxdepth 1 -name '729-*.md' | head -n 1)" ]] || fail "a changelog fragment for #729 exists"
+pass "#729 AC9: the autofix procedure and the fix-bug brief describe impact, data origin, and followups"
 
 finish_tests

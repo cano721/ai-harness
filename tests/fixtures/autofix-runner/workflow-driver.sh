@@ -39,6 +39,8 @@ dir="$AF_RUNNER_RUNS/$id"
 mkdir -p "$dir"
 st="$dir/state.json"
 printf '%s\n' "$st" >"$AF_STUB/runner-state-path"
+# FAKE_RUNNER_BRIEF: 실제 러너처럼 state.json 옆에 승인된 Brief(brief.json)를 남긴다(#729 후속 항목).
+[[ -z "${FAKE_RUNNER_BRIEF:-}" ]] || printf '%s\n' "$FAKE_RUNNER_BRIEF" >"$dir/brief.json"
 printf '[workflow-driver] run %s · progress: %s/progress.log · follow with: bash x watch --workflow bug-fix --repo %s\n' "$id" "$dir" "$repo" >&2
 pr="https://github.com/acme/svc/pull/77"
 write() { jq -n --arg id "$id" --arg repo "$repo" --arg pr "$pr" "{run_id:\$id, repo:\$repo, workflow:\"bug-fix\"} + ($1)" >"$st"; }

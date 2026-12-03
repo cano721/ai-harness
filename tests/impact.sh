@@ -428,16 +428,20 @@ pass "impact review regressions"
 # A/B: 하네스 있는 저장소와 없는 저장소에서 같은 과제를 돌려 숨긴 검사로 채점한다. 가짜 에이전트로 채점·집계·비용 상한을 검사한다.
 AB_DATA="$TEST_TMP/ab-data"
 AB_STUB="$ROOT/tests/fixtures/ab/stub-agent.sh"
-assert_eq "12" "$(HARNESS_METRICS_DIR="$AB_DATA" "$ROOT/scripts/ab.sh" estimate --runs 2 | jq -r '.agent_runs')" "ab estimate counts cases x 2 arms x runs"
+assert_eq "16" "$(HARNESS_METRICS_DIR="$AB_DATA" "$ROOT/scripts/ab.sh" estimate --runs 2 | jq -r '.agent_runs')" "ab estimate counts cases x 2 arms x runs"
 AB_OUT="$(HARNESS_METRICS_DIR="$AB_DATA" HM_AB_AGENT_CMD="$AB_STUB" "$ROOT/scripts/ab.sh" run --runs 1 --out "$TEST_TMP/ab.json" 2>/dev/null)"
 assert_eq "$TEST_TMP/ab.json" "$AB_OUT" "ab run prints the result path"
-assert_eq "apply-coupon:1:0.25 archive-stale-docs:1:0.5 cancel-order:1:0.43" "$(jq -r '[.cases[] | "\(.name):\(.arms.harness.mean_score):\(.arms.bare.mean_score)"] | join(" ")' "$TEST_TMP/ab.json")" \
+assert_eq "apply-coupon:1:0.25 archive-stale-docs:1:0.5 cancel-order:1:0.43 null-channel-origin:1:0.33" "$(jq -r '[.cases[] | "\(.name):\(.arms.harness.mean_score):\(.arms.bare.mean_score)"] | join(" ")' "$TEST_TMP/ab.json")" \
   "ab grades the rule-following implementation fully and the naive one partially"
-assert_eq "0 0 2.1 stub false" "$(jq -r '"\([.cases[].arms[].errors] | add) \([.cases[].arms.bare.full_pass_runs] | add) \(.total_cost_usd) \(.agent) \(.partial)"' "$TEST_TMP/ab.json")" \
+assert_eq "0 0 2.8 stub false" "$(jq -r '"\([.cases[].arms[].errors] | add) \([.cases[].arms.bare.full_pass_runs] | add) \(.total_cost_usd) \(.agent) \(.partial)"' "$TEST_TMP/ab.json")" \
   "ab runs the agent as an internal session and sums cost"
 assert_eq "7일 뒤 환불 90% 내림:0" "$(jq -r '.cases[] | select(.name == "cancel-order") | .arms.bare.checks[] | select(.kind == "project_rule") | "\(.name):\(.passed)"' "$TEST_TMP/ab.json" | head -1)" \
   "ab keeps the case's check order and marks project rules"
 assert_contains "$(jq -r '.cases[0].arms.bare.runs[0].diff' "$TEST_TMP/ab.json")" "def cancel_order" "ab keeps the agent's diff for the report"
+# #729: null-channel-origin의 bare arm(필터만 + '저장소 밖' 단정)은 데이터 출처 규칙 세 개를 모두 놓친다.
+assert_eq "데이터 출처가 notify/companies.py:0 출처 수정 또는 companies.py 후속 항목:0 출처를 저장소 밖으로 단정하지 않음:0" \
+  "$(jq -r '[.cases[] | select(.name == "null-channel-origin") | .arms.bare.checks[] | select(.kind == "project_rule") | "\(.name):\(.passed)"] | join(" ")' "$TEST_TMP/ab.json")" \
+  "the null-channel-origin case fails a defensive-only fix on every data-origin rule"
 HARNESS_METRICS_DIR="$AB_DATA" HM_AB_AGENT_CMD="$AB_STUB" "$ROOT/scripts/ab.sh" run --runs 1 --max-cost 0.5 --run-budget 0.2 --out "$TEST_TMP/ab-partial.json" >/dev/null 2>&1
 assert_eq "true 1 1" "$(jq -r '"\(.partial) \(.cases[0].arms.harness.runs | length) \(.cases[0].arms.bare.runs | length)"' "$TEST_TMP/ab-partial.json")" \
   "ab stops at the cost ceiling only between rounds so both arms keep the same runs"

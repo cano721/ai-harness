@@ -151,4 +151,60 @@ assert_eq "develop" "$(run_state '.policy.merge.base')" "the runner merges into 
 [[ -n "$(run_state '.publish.pr_url // empty')" ]] || fail "the guarded bug-fix run from the autofix clone reaches publish"
 pass "A8: a guarded run started in the autofix clone uses the autofix base branch"
 
+# #729 AC1: bug-fix Brief의 impact가 비면 러너가 거부하고 다시 요청한다. 다시 낸 Brief가 채우면 승인을 기다린다.
+# feature Brief는 impact 없이 지금처럼 통과하고 brief.md에 새 절이 없다.
+run_file() { printf '%s/%s' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")" "$1"; }
+new_driver_repo rc_impact_once
+FAKE_BUG_BRIEF='{"impact":"  "}' FAKE_BUG_BRIEF_ONCE=1 driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a rewritten brief with impact waits for approval"
+assert_eq "2" "$(grep -c '^brief ' "$FAKE_LOG")" "the rejected brief was asked for again"
+assert_contains "$(<"$FAKE_LOG.revise")" "impact is empty" "the request again says why"
+new_driver_repo rc_feature
+driver start --runtime claude --request "add feature"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a feature brief needs no impact"
+assert_eq "1" "$(grep -c '^brief ' "$FAKE_LOG")" "the feature brief was asked for once"
+case "$(<"$(run_file brief.md)")" in *"## 영향"*) fail "a feature brief has no impact section" ;; esac
+jq -e '.properties.impact' "$(run_file brief-schema.json)" >/dev/null && fail "the feature brief schema has no impact"
+pass "#729 AC1: a bug-fix brief without impact is rejected and asked for again; a feature brief is unchanged"
+
+# #729 AC2: 출처 없는 방어 수정·근거 없는 '저장소 밖'·저장소 안 출처의 none·빈 followup은 한도까지 다시 요청한 뒤 끝난다.
+rc_n=0
+for bad in '{"impact":""}' '{"defensive_fix":true,"data_origin":" "}' '{"defensive_fix":true,"data_origin":"저장소 밖:  ","origin_action":"none"}' \
+  '{"defensive_fix":true,"data_origin":"src/orders.ts:12 — 생성 경로가 할인 0을 빼먹는다","origin_action":"none"}' \
+  '{"defensive_fix":true,"data_origin":"src/orders.ts:12 — x","origin_action":"followup","followups":[]}'; do
+  rc_n=$((rc_n + 1))
+  new_driver_repo "rc_bad$rc_n"
+  FAKE_BUG_BRIEF="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+  assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that stays invalid is not approved: $bad"
+  assert_eq "3" "$(grep -c '^brief ' "$FAKE_LOG")" "the brief was asked for again up to the limit: $bad"
+  assert_contains "$(run_state .message)" "brief was rejected" "the stop says why: $bad"
+  assert_eq "null" "$(run_state '.approval // null')" "nothing approved the brief: $bad"
+done
+new_driver_repo rc_valid
+FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"src/orders.ts:12 — 생성 경로가 채널을 채우지 않는다","origin_action":"followup","followups":[{"title":"생성 경로에서 채널 채우기","location":"src/orders.ts:12","reason":"다른 팀 승인이 필요하다"}]}' \
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a valid defensive brief waits for approval"
+RC_MD="$(<"$(run_file brief.md)")"
+assert_contains "$RC_MD" "## 데이터 출처" "brief.md has the data origin section"
+assert_contains "$RC_MD" "src/orders.ts:12 — 생성 경로가 채널을 채우지 않는다" "the data origin is shown"
+assert_contains "$RC_MD" "## 영향" "brief.md has the impact section"
+assert_contains "$RC_MD" "하루 22건" "the impact is shown"
+assert_contains "$RC_MD" "## 후속 조치" "brief.md has the followups section"
+assert_contains "$RC_MD" "- 생성 경로에서 채널 채우기 — src/orders.ts:12: 다른 팀 승인이 필요하다" "each followup is listed"
+new_driver_repo rc_outside
+FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"저장소 밖: rg channel_id 결과 생성 코드 없음","origin_action":"none"}' \
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "an outside origin with evidence needs no origin action"
+pass "#729 AC2: invalid root-cause briefs are rejected; a valid one renders data origin, impact, and followups"
+
+# #729 AC3: bug-fix review는 출처 처리 없는 방어 수정을 blocking으로 본다.
+new_driver_repo rc_review
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the bug-fix run finishes"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "A defensive fix alone" "the review prompt names the defensive-fix rule"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "origin_action fix_origin and the diff does not change the origin" "the review prompt blocks a fix_origin brief without an origin change"
+pass "#729 AC3: the bug-fix review blocks a defensive fix without origin handling"
+
 finish_tests

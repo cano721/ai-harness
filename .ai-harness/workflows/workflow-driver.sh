@@ -24,6 +24,8 @@
 #     feature·bug-fix Brief는 요청·이슈의 완료 조건을 항목마다 대응표(acceptance_map)로 낸다. auto는 대응표가 비었거나 대응도 범위 밖 사유도 없는
 #     조건이 있으면 승인하지 않고 Brief를 다시 쓰게 하며(limits.max_brief_rewrites, 기본 2), 넘으면 brief_coverage_incomplete 엣지로 사람에게 넘긴다.
 #     review는 원 요청의 완료 조건과도 대조해 빠진 조건을 blocking으로 낸다.
+#     bug-fix Brief는 impact·defensive_fix·data_origin·origin_action·followups를 더 내고(#729), 빈 영향·출처 없는 방어 수정 등은
+#     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
@@ -929,6 +931,26 @@ coverage_gap() { # brief-json
   jq -r 'if (.acceptance_map // [] | length) == 0 then "acceptance_map is empty"
     else [.acceptance_map[] | select(((.covered_by // "") | test("\\S") | not) and ((.out_of_scope_reason // "") | test("\\S") | not)) | .criterion]
       | if length == 0 then "" else "completion conditions with neither covered_by nor out_of_scope_reason: " + join("; ") end end' "$1"
+}
+
+# bug-fix Brief의 영향·데이터 출처·후속 항목(#729) 빈틈(없으면 빈 값). 모델 없이 정해지는 것만 본다 — diff가 출처를 실제로 고쳤는지는 review가 본다.
+root_cause_gap() { # brief-json
+  jq -r 'def blank: test("\\S") | not;
+    def outside: test("^\\s*저장소 밖");
+    if (.impact | type) != "string" or (.impact | blank) then "impact is empty"
+    elif (.defensive_fix | type) != "boolean" then "defensive_fix is not a boolean"
+    elif (.data_origin | type) != "string" then "data_origin is not a string"
+    elif ((.origin_action | type) != "string") or (.origin_action | IN("fix_origin", "followup", "none") | not) then "origin_action is not fix_origin, followup, or none"
+    elif (.followups | type) != "array"
+      or any(.followups[]; type != "object" or ([.title, .location, .reason] | any(type != "string")) or (.title | blank))
+      then "followups is not a list of {title, location, reason} with a title"
+    elif .defensive_fix and (.data_origin | blank) then "a defensive fix has no data_origin"
+    elif (.data_origin | outside) and ((.data_origin | sub("^\\s*저장소 밖\\s*"; "") | test("^[:：]\\s*\\S")) | not)
+      then "data_origin says 저장소 밖 without evidence after the colon"
+    elif .defensive_fix and ((.data_origin | outside) | not) and .origin_action == "none"
+      then "a defensive fix with an origin in this repository has origin_action none; fix the origin (fix_origin) or record followups (followup)"
+    elif .origin_action == "followup" and (.followups | length) == 0 then "origin_action is followup but followups is empty"
+    else "" end' "$1"
 }
 
 # revise를 받는 노드: 승인 대기와, 그래프가 brief로 돌아가는 brief_revised 엣지를 둔 노드.
@@ -2963,6 +2985,14 @@ BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it a
 
 MERGE_BASE_RULE="A check that the branch did not change certain files (version files, generated files) compares against the merge base: git diff --quiet origin/<base>...HEAD -- <files> (three dots), never the base tip, so commits that land on the base during the run do not count as branch changes."
 
+# bug-fix Brief의 영향·데이터 출처·후속 항목(#729). 빈 값 거르기 같은 방어 수정만으로 끝내지 않고, 잘못된 값이 생기는 곳을 찾게 한다.
+ROOT_CAUSE_RULE="impact: whether a whole processing unit (a message, a batch, a request) fails, how often, and the estimated range of what is affected; when it cannot be judged, write \"모름: <reason>\". Never leave it empty.
+defensive_fix: true when the fix defends against bad data — filtering out null or empty values, substituting a default, or adding exception handling. Swallowing exceptions and lowering log levels stay forbidden; they are not defensive fixes.
+data_origin: \"\" when defensive_fix is false. When it is true, name where the bad value is produced — file:line in this repository, or \"저장소 밖: <evidence>\" — and why the value is wrong there. Write \"저장소 밖\" only with evidence that the producing code is not in this repository (the searches you ran and found nothing); without that evidence, keep looking in the repository.
+origin_action: for a defensive fix whose origin is in this repository, either fix_origin (fix the origin too, with a regression test that reproduces it) or followup (say in the brief why the origin cannot be fixed now and list followups). none only when the fix is not defensive or the origin is outside the repository.
+followups: [{title, location, reason}] for work left for later, such as the unfixed origin; [] otherwise. They are reported, never filed in an issue tracker.
+The driver rejects a brief whose impact is empty, a defensive fix without data_origin, \"저장소 밖\" without evidence after the colon, a defensive fix with an in-repository origin and origin_action none, or origin_action followup without followups, and asks for it again."
+
 # brief 노드가 state_vars로 한 번에 읽어 둔 bp_*(request·approval·feedback·revised·start_head)를 쓴다(#640).
 brief_prompt() {
   local role inputs
@@ -2973,7 +3003,8 @@ Put the exact shell commands that must pass before the fix is done in checks and
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
-$BEHIND_BASE_RULE"
+$BEHIND_BASE_RULE
+$ROOT_CAUSE_RULE"
     inputs="Bug report:
 $(state .request)
 
@@ -3834,7 +3865,14 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         [[ -n "$b_ask" ]] || finish incomplete "brief output does not match the schema ($brief)"
         cp "$brief" "$RUN/brief.json"
         [[ "$b_ask" -eq 0 && ! -f "$RUN/decisions.json" ]] || decisions_merge "$brief"
-        jq -r '.brief + if (.decisions // [] | length) > 0
+        jq -r '.brief + if has("impact") then
+            "\n\n## 데이터 출처\n\n" + (if .defensive_fix != true then "방어 수정 아님"
+              else (.data_origin // "") + "\n\n처리: " + ({fix_origin: "출처도 함께 고친다", followup: "후속 항목으로 남긴다", none: "없음"}[.origin_action // "none"] // .origin_action) end)
+            + "\n\n## 영향\n\n" + (.impact // "")
+            + "\n\n## 후속 조치\n\n" + (if (.followups // [] | length) == 0 then "없음"
+              else (.followups | map("- \(.title) — \(.location): \(.reason)") | join("\n")) end)
+          else "" end
+          + if (.decisions // [] | length) > 0
           then "\n\n## 결정 사항\n\n" + (.decisions | map("- \(.question) → \(.choice) — \(.rationale)") | join("\n")) else "" end
           + if (.acceptance_map // [] | length) > 0
           then "\n\n## 완료 조건 대응\n\n" + (.acceptance_map | map("- \(.criterion) → "
@@ -3847,6 +3885,16 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           { printf '%s' "$(<"$RUN/brief.md")"; decisions_record; printf '\n'; } >"$RUN/brief.md.tmp" && mv "$RUN/brief.md.tmp" "$RUN/brief.md"
         fi
         printf '\n\n---\n승인 모드: %s (출처: %s)\n' "$bp_approval" "$bp_source" >>"$RUN/brief.md"
+        # bug-fix Brief의 영향·데이터 출처 빈틈(#729)은 승인 전에 거부하고 한도까지 다시 요청한다. 넘으면 형식 오류처럼 끝낸다.
+        if [[ "$WORKFLOW" == bug-fix ]] && gap="$(root_cause_gap "$brief")" && [[ -n "$gap" ]]; then
+          if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
+            state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
+              --arg f "[runner] the brief was rejected: $gap. Fill impact, defensive_fix, data_origin, origin_action, and followups as the brief rules say."
+            log "the bug-fix brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
+            continue
+          fi
+          finish incomplete "the bug-fix brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
+        fi
         # 승인 대상은 Brief 본문(결정 사항 포함)과 검증 명령 전체다. 둘 중 하나라도 바뀌면 이전 승인은 무효다.
         local b_filter='.checks = ([.cli_checks[], $bf_b[0].checks[]] | map(select(length > 0)) | unique)
           | .final_checks = (($bf_b[0].final_checks // []) | map(select(length > 0)) | unique) - .checks
@@ -4118,6 +4166,7 @@ Design-audit: baseline $(state '.baseline.audit | if .scored then "\(.total) (A 
 You are the review node. Do not edit any file. Review every change since $rv_start (git diff $rv_start, which includes the driver's checkpoint commits, and untracked files) against the approved brief, including its completion-condition map, and against every completion condition of the original request below and of any issue it quotes or links. The driver already ran the required checks and they passed.
 $(if [[ "$WORKFLOW" == bug-fix ]]; then
   printf 'A blocking finding is incorrect or missing behavior, missing or unconvincing reproduction or regression evidence, a regression, security or data risk, or a material scope violation.'
+  printf ' A defensive fix alone (filtering out null or empty values, a default, added exception handling) whose data origin is in this repository is blocking when the diff neither fixes the origin with a reproducing regression test nor the approved brief lists followups for it. It is also blocking when the brief says origin_action fix_origin and the diff does not change the origin.'
 else
   printf 'A blocking finding is incorrect or missing behavior, a regression, security or data risk, or a material scope violation.'
 fi) A completion condition of the original request or a quoted or linked issue that the change does not meet is blocking unless the approved brief put it out of scope with a reason, even when the brief left the condition out. Everything else is non-blocking.
@@ -4799,6 +4848,15 @@ else
     "options":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","text"],"properties":{"key":{"type":"string"},"text":{"type":"string"}}}},
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
+fi
+# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 낸다(#729). 다른 워크플로의 스키마는 그대로다.
+if [[ "$WORKFLOW" == bug-fix ]]; then
+  jq '.required += ["impact", "defensive_fix", "data_origin", "origin_action", "followups"]
+    | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
+      origin_action: {type: "string", enum: ["fix_origin", "followup", "none"]},
+      followups: {type: "array", items: {type: "object", additionalProperties: false, required: ["title", "location", "reason"],
+        properties: {title: {type: "string"}, location: {type: "string"}, reason: {type: "string"}}}}}' \
+    "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"
 fi
 # release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
 [[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \

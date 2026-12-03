@@ -671,6 +671,14 @@ runner_info() { # $1=로그 → RUNNER_ID, RUNNER_STATE
   [[ -z "$RUNNER_STATE" ]] || RUNNER_STATE="$RUNNER_STATE/state.json"
 }
 
+# 후속 항목(#729): headless는 작업 디렉토리의 이 고정 경로만 읽는다(경로 이탈 방지). 러너는 승인된 brief.json의 followups.
+FOLLOWUPS_REL=".ai-harness-stage/autofix/followups.json"
+clean_followups() { # stdin JSON → [{title,location,reason}] 한 줄(배열이 아니면 출력 없음). 최대 10개, 필드 300자, 비밀값·홈 경로를 가린다
+  jq -cs -L "$DIR" 'include "redact";
+    def field: (if type == "string" then . elif . == null then "" else tojson end) | redact_path("") | redact | .[0:300];
+    .[0] | select(type == "array") | .[0:10] | map(select(type == "object") | {title: (.title | field), location: (.location | field), reason: (.reason | field)})' 2>/dev/null || true
+}
+
 runner_summary() { # $1=러너 state.json → 결과 메시지(비밀값·홈 경로를 가린다)
   [[ -n "${1:-}" && -s "$1" ]] || return 0
   jq -r -L "$DIR" 'include "redact"; (.message // "") | redact_path("") | redact | gsub("^\\s+|\\s+$"; "") | .[0:1500]' "$1" 2>/dev/null || true
@@ -769,7 +777,7 @@ log_started() { # $1=project $2=signature — 실행당 한 번. 러너 경로�
 command_run() {
   local project="$1" repo="$2" cand_file="$3" cand="" sig="" base="" work_dir="" log_file="" exit_code=0
   local start_epoch=0 detail="{}" rel=".ai-harness-stage/autofix/error.json" line="" outcome="" artifact="" cost="null" fail_reason=""
-  local error_json="" err_file="" guard_file="" path="headless" mapped="" mstatus="" keep_clone="" summary=""
+  local error_json="" err_file="" guard_file="" path="headless" mapped="" mstatus="" keep_clone="" summary="" fu_ref="" followups=""
   cand="$(jq -c . "$cand_file" 2>/dev/null)" || { echo "후보 파일을 읽을 수 없습니다: $cand_file" >&2; return 2; }
   find "$cand_file" -delete 2>/dev/null
   sig="$(jq -r '.signature' <<<"$cand")"
@@ -831,6 +839,22 @@ command_run() {
       agent_command "$work_dir" "${base#origin/}" "$rel"
       (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" \
         "${AGENT_ENV[@]}" HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 "${AGENT_CMD[@]}") </dev/null >>"$log_file" 2>&1 || exit_code=$?
+      # 스킬은 마지막에 `AI_HARNESS_AUTOFIX_RESULT outcome=<결과> artifact=<PR URL> [followups=<경로>]` 한 줄을 남긴다.
+      # 에러 본문에 심긴 같은 문구에 속지 않게 에이전트의 최종 응답에서만 읽는다(사용자 정의 실행기는 마지막 줄).
+      # 후속 항목 파일은 작업 디렉토리 안에 있으므로 디렉토리를 지우기 전에 읽는다(#729).
+      line="$({ jq -Rrn '[inputs | fromjson? | objects | select(.type=="result") | .result // empty] | last // empty' "$log_file" 2>/dev/null
+          [[ -n "${HM_AUTOFIX_CMD:-}" ]] && tail -n 1 "$log_file"; } \
+        | grep -o 'AI_HARNESS_AUTOFIX_RESULT outcome=[a-z_-]*\( artifact=[^[:space:]"]*\)\{0,1\}\( followups=[^[:space:]"]*\)\{0,1\}' | tail -n 1)"
+      outcome="$(sed -n 's/.*outcome=\([a-z_-]*\).*/\1/p' <<<"$line")"
+      artifact="$(sed -n 's/.* artifact=\([^[:space:]"]*\).*/\1/p' <<<"$line")"
+      fu_ref="$(sed -n 's/.* followups=\([^[:space:]"]*\).*/\1/p' <<<"$line")"
+      if [[ "$fu_ref" == "$FOLLOWUPS_REL" ]]; then
+        # 링크는 따라가지 않는다 — 작업 디렉토리 밖 파일을 상태로 옮기지 않게.
+        [[ -f "$work_dir/$FOLLOWUPS_REL" && ! -L "$work_dir/$FOLLOWUPS_REL" && ! -L "$work_dir/${FOLLOWUPS_REL%/*}" && ! -L "$work_dir/${FOLLOWUPS_REL%%/*}" ]] \
+          && followups="$(clean_followups <"$work_dir/$FOLLOWUPS_REL")"
+      elif [[ -n "$fu_ref" ]]; then
+        printf '\n[autofix] ignored followups=%s: only %s is read\n' "$fu_ref" "$FOLLOWUPS_REL" >>"$log_file"
+      fi
     else
       log_started "$project" "$sig"
       exit_code="$RUNNER_RC"
@@ -847,16 +871,7 @@ command_run() {
 
   cost="$(jq -Rn '[inputs | fromjson? | objects | .total_cost_usd? // empty] | last // null' "$log_file" 2>/dev/null || printf 'null')"
   fail_reason="$(hm_log_fail_reason "$log_file")"
-  if [[ "$path" == headless ]]; then
-    # 스킬은 마지막에 `AI_HARNESS_AUTOFIX_RESULT outcome=<결과> artifact=<PR URL>` 한 줄을 남긴다.
-    # 에러 본문에 심긴 같은 문구에 속지 않게 에이전트의 최종 응답에서만 읽는다(사용자 정의 실행기는 마지막 줄).
-    line="$({ jq -Rrn '[inputs | fromjson? | objects | select(.type=="result") | .result // empty] | last // empty' "$log_file" 2>/dev/null
-        [[ -n "${HM_AUTOFIX_CMD:-}" ]] && tail -n 1 "$log_file"; } \
-      | grep -o 'AI_HARNESS_AUTOFIX_RESULT outcome=[a-z_-]*\( artifact=[^[:space:]"]*\)\{0,1\}' | tail -n 1)"
-    outcome="$(sed -n 's/.*outcome=\([a-z_-]*\).*/\1/p' <<<"$line")"
-    artifact="$(sed -n 's/.* artifact=\([^[:space:]"]*\).*/\1/p' <<<"$line")"
-    summary="$(log_summary "$log_file")"
-  fi
+  [[ "$path" != headless ]] || summary="$(log_summary "$log_file")"
 
   local state_ok=1
   if [[ "$path" == runner ]]; then
@@ -878,6 +893,9 @@ command_run() {
       fail_reason=""
     fi
     summary="$(runner_summary "$RUNNER_STATE")"
+    # 러너 경로에는 결과 표식이 없다. 승인된 Brief(PR 본문과 같은 출처)의 후속 항목을 같은 규칙으로 옮긴다(#729).
+    [[ -z "$RUNNER_STATE" || ! -f "${RUNNER_STATE%/*}/brief.json" ]] \
+      || followups="$(jq -c '.followups // empty' "${RUNNER_STATE%/*}/brief.json" 2>/dev/null | clean_followups)"
   elif (( exit_code != 0 )) || [[ -z "$outcome" && -n "$fail_reason" ]]; then
     # 사용량 한도·로그인 만료는 시도·실패로 세지 않는다 — 로그인 만료는 사람이 다시 로그인하기 전까지 반드시 실패한다.
     if [[ "$fail_reason" == "usage_limit" || "$fail_reason" == "auth_expired" ]]; then
@@ -906,8 +924,10 @@ command_run() {
     esac
   fi
   # 원인 분석 요약과 로그 위치를 남긴다(보드 카드·다음 시도 판단에 쓴다). 비밀값·홈 경로는 가린다.
-  set_sig "$project" "$sig" '{last_log:$l, last_reason:(if $r == "" then null else $r end)} + (if $s == "" then {} else {summary:$s} end)' \
-    --arg l "$log_file" --arg r "$fail_reason" --arg s "$summary" || state_ok=0
+  # 후속 항목은 결과가 남겼을 때만 쓴다 — 이슈 트래커에 만들지 않고 사람이 보드에서 본다(#729).
+  set_sig "$project" "$sig" '{last_log:$l, last_reason:(if $r == "" then null else $r end)} + (if $s == "" then {} else {summary:$s} end)
+      + (if $f == null then {} else {followups:$f} end)' \
+    --arg l "$log_file" --arg r "$fail_reason" --arg s "$summary" --argjson f "${followups:-null}" || state_ok=0
   log_event "$project" finished "$sig" "$(jq -cn --arg o "$outcome" --arg a "$artifact" --argjson e "$exit_code" \
     --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-null}" --arg r "$fail_reason" --arg log "$log_file" --arg id "${RUNNER_ID:-}" \
     '{outcome:$o,exit_code:$e,duration_s:$d,cost_usd:$cost,log:$log} + (if $a == "" then {} else {artifact:$a} end)
@@ -925,7 +945,7 @@ command_run() {
 SIG_VIEW='{status, title, attempts, fails, pr, merged_at, deployed_at, verify_until, resolved_at, outcome,
   regressions:((.regressions // []) | length), updated_at,
   count:(.baseline.count // null), link, provider, meta, first_detected_at, launched_at, skipped_at, last_check_at, manual,
-  summary, last_log, last_reason, recovered, runner_run_id:(.runner.run_id // null),
+  summary, last_log, last_reason, recovered, runner_run_id:(.runner.run_id // null), followups,
   key_rule:(.meta.rule // (if .provider == "datadog" then 1 else null end)),
   legacy_signature:(if (.meta.legacy_hash // "") == "" then null else "datadog:\(.meta.legacy_hash)" end)}'
 

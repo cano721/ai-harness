@@ -805,6 +805,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
 .b-repohead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--color-border); }
 .b-repohead > .ds-btn { margin-left: auto; }
 .b-raw { word-break: break-all; }
+.b-followup { display: grid; gap: var(--space-1); padding: var(--space-3) var(--space-5); min-width: 0; }
+.b-followup > * { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.b-followup > b { font-weight: var(--font-weight-label); }
 /* 대화 */
 .b-chat { display: grid; gap: var(--space-3); align-content: start; }
 .b-msg { max-width: calc(100% - var(--space-12)); padding: var(--space-2) var(--space-3); border-radius: var(--radius-lg); overflow-wrap: anywhere; display: grid; gap: var(--space-2); }
@@ -1462,6 +1465,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const s = it.session_id && itemsAll().find((x) => x.id === it.session_id);
     const facts = [];
     if (it.kind === 'autofix' && it.count != null) facts.push(`감지 ${it.count}건`);
+    if (it.kind === 'autofix' && (it.followups || []).length) facts.push(`후속 조치 ${it.followups.length}건`);
     if (it.worktree) facts.push(`worktree ${it.worktree}`);
     if (s) facts.push(`이어 보는 세션 ${statusOf(s)[1]}${s.live === false ? ' · 끝난 세션' : ''}`);
     if (facts.length) c.append(el('p', 'ds-caption b-line ds-num', facts.join(' · ')));
@@ -3109,6 +3113,19 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const now = it.status === 'skipped' && it.outcome === 'left_for_user' ? '무인 실행이 고치지 않고 넘겼습니다. 아래 분석을 보고 고칠지 정하세요.' : bodyOf(it);
       parts.push(block('지금 상황', el('p', null, now)));
       if (it.detail) { const d = el('div', 'b-detailgrid'); d.append(md(it.detail)); parts.push(block('무인 실행이 남긴 분석', d)); }
+      // 고치지 못한 데이터 출처 등 사람이 이어 할 일. 이슈 트래커에 만들지 않고 여기서만 보인다.
+      const fus = it.followups || [];
+      if (fus.length) {
+        const rows = el('div', 'ds-rows');
+        for (const f of fus) {
+          const d = el('div', 'ds-row'), b = el('div', 'b-followup');
+          b.append(el('b', null, f.title || '(제목 없음)'));
+          if (f.location) b.append(el('code', null, f.location));
+          if (f.reason) b.append(el('p', 'ds-caption', f.reason));
+          d.append(b); rows.append(d);
+        }
+        parts.push(block(`후속 조치 ${fus.length}건`, rows));
+      }
       parts.push(block('원문 제목', el('pre', 'ds-pre b-raw', it.title || it.signature)));
       const repo = adata && adata.repos.find((r) => r.project === it.project);
       const det = repo && (repo.details || {})[it.signature];

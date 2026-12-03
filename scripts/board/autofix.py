@@ -133,6 +133,18 @@ def stage(sig):
     return st or "unknown"
 
 
+def followups_of(sig):
+    """자동 수정이 남긴 후속 항목(#729). 상태 파일 값을 믿지 않고 {title, location, reason} 문자열만 최대 10개 싣는다."""
+    rows = sig.get("followups")
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows[:10]:
+        if isinstance(r, dict):
+            out.append({k: str(r.get(k) or "")[:300] for k in ("title", "location", "reason")})
+    return out
+
+
 class Store:
     def __init__(self, data):
         self.data = data
@@ -287,6 +299,7 @@ class Store:
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
                     "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
+                    "followups": followups_of(s),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}
