@@ -1,0 +1,16 @@
+{
+  "browser": { "cdp_url": "" },
+  "tabs": {
+    "u": "//www.acme-staging.example.com",
+    "a": "//admin.acme-staging.example.com",
+    "mo": "//m.acme-staging.example.com"
+  },
+  "tokenCookies": ["adminAccessToken", "accessToken"],
+  "tokenVars": { "u": "USER_TOKEN", "a": "ADMIN_TOKEN", "mo": "USER_TOKEN" },
+  "apiPattern": "//api[-.]",
+  "noisePattern": "_next|sentry|analytics|notifications",
+  "redact": {
+    "names": ["Jane Doe", "John Roe"],
+    "keys": ["residentNo", "accountNumber"]
+  }
+}

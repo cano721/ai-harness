@@ -1,0 +1,10 @@
+{
+  "method": "POST",
+  "url": "https://api.example.com/v1/members",
+  "headers": {
+    "Authorization": "Bearer fake-bearer-RAWTOKEN0001",
+    "Content-Type": "application/json",
+    "X-Api-Key": "fake-api-key-RAWKEY0002"
+  },
+  "body": { "name": "Jane Doe", "password": "fake-pass-RAW0003", "role": "member" }
+}

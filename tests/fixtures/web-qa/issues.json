@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "title": "Acme 회원 가입 Jira 이슈",
+    "eyebrow": "Jira 이슈 초안 · 회원 가입 검증",
+    "footer": "회원 가입 검증",
+    "idPrefix": "QA",
+    "tabs": [{ "key": "main", "label": "1차 검증" }],
+    "accountDefault": "관리자 qa-admin (비밀번호는 별도 공유)"
+  },
+  "issues": [
+    {
+      "sev": "P1", "type": "bug", "area": "개인정보",
+      "title": "[관리자] 회원 목록에 휴대폰 번호가 가려지지 않음",
+      "env": "PC Chrome (st)", "url": "https://admin.example.com/members",
+      "steps": ["회원 목록을 연다.", "Jane Doe 행을 본다."],
+      "actual": "Jane Doe의 번호가 010-1234-5678로 그대로 보여요.",
+      "expected": "번호 가운데 자리가 가려져야 해요.",
+      "media": ["shot.png"], "curl": ["MEMBER_CREATE"]
+    },
+    {
+      "sev": "P3", "type": "imp", "area": "문구",
+      "title": "[개선] 가입 완료 안내가 없음",
+      "env": "PC Chrome (st)", "url": "https://www.example.com/join",
+      "steps": ["가입을 마친다."],
+      "actual": "아무 안내 없이 첫 화면으로 가요.",
+      "expected": "가입 완료를 알려 줘야 해요."
+    }
+  ],
+  "passed": [["CASE 1", "이메일 형식 검사가 서버에서도 동작", "main"]],
+  "untested": ["실제 휴대폰 본인인증"]
+}
