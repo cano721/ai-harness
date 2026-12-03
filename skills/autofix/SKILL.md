@@ -52,7 +52,7 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
    - 그 밖의 실패(exit 4 자격증명·설정 오류, exit 3 요청 실패)는 메시지대로 자격증명 위치나 설정을 안내하고 멈춘다.
 1. `$ROOT/scripts/autofix-auto.sh candidates --project <id> --root .`로 후보를 보여 준다(프로젝트 ID는 manifest `project_id`, 없으면 origin 저장소 이름). 수동 조회는 무인 실행 대상 목록(`HM_AUTOFIX_REPOS`)과 무관하게 이 저장소의 monitor 설정으로 계산한다. 후보가 없으면 `monitor-fetch.sh list --root .` 전체를 보여 주고 끝낸다.
 2. 사용자가 고른 에러의 상세를 `$ROOT/scripts/monitor-fetch.sh detail --root . --meta '<meta>'`로 가져온다.
-3. 아래 **수정 절차** 1~5를 이 세션에서 하되, 승인 게이트는 사용자 개인 승인 모드대로 한다. `~/.ai-harness/config`의 `HM_APPROVAL_REPOS`(이 저장소 항목) > `HM_APPROVAL` > 기본 `human` 순으로 정한다. `human`이면 Bug Fix Brief를 보이고 사람의 승인을 받은 뒤 고친다. `auto`면 Brief를 PR 본문에 남기고 사람만 정할 것이 없을 때 진행한다. manifest에 남은 예전 `approval`은 따르지 않는다(`auto`여도 사람에게 묻는다).
+3. 아래 **수정 절차** 1~6을 이 세션에서 하되, 승인 게이트는 사용자 개인 승인 모드대로 한다. `~/.ai-harness/config`의 `HM_APPROVAL_REPOS`(이 저장소 항목) > `HM_APPROVAL` > 기본 `human` 순으로 정한다. `human`이면 Bug Fix Brief를 보이고 사람의 승인을 받은 뒤 고친다. `auto`면 Brief를 PR 본문에 남기고 사람만 정할 것이 없을 때 진행한다. manifest에 남은 예전 `approval`은 따르지 않는다(`auto`여도 사람에게 묻는다).
 4. PR을 열었으면 검증 대상에 올린다: `$ROOT/scripts/autofix-auto.sh track --project <id> --candidate '<1단계의 후보 JSON 한 줄>' --pr <PR URL>`. 이후 정기 실행(`HM_AUTOFIX_AUTO=1`)이나 `/autofix verify`가 병합·배포·재발을 확인한다. 검증은 `HM_AUTOFIX_REPOS`에 있고 `monitor` 설정(로컬 파일 또는 기준 브랜치 manifest)이 있는 저장소만 돌므로, 그 밖의 프로젝트면 track이 받지 않는다(exit 3).
    - 프로젝트 러너(`.ai-harness/workflows/workflow-driver.sh --workflow bug-fix`)로 고치고 사용자의 개인 자동화 단계(`HM_DELIVERY_LEVEL`)가 `deploy`이며 manifest `merge_policy.verify`에 `monitor`가 있으면(러너도 `monitor` 설정을 로컬 파일 → manifest 순으로 찾는다), 1단계의 후보 JSON을 파일로 저장해 `start --monitor-error <파일>`로 넘긴다. 러너가 병합 뒤 직접 추적에 올리므로 이 track은 하지 않는다(두 번 올리면 시도 횟수가 두 번 센다).
 
@@ -66,8 +66,12 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
    - 설정·인프라·데이터 문제(환경 변수 누락, 디스크, DB 연결 수 한도)
    - 스택이 이 저장소를 지나지 않음
 3. **재현**: 프로젝트 테스트 정책대로 이 에러를 재현하는 실패 테스트를 먼저 만든다. 테스트로 재현할 수 없으면 코드만 고치지 않는다 → 결과 `not_reproducible`(원인 가설은 보고에 남긴다).
-4. **수정**: 근본 원인을 최소 변경으로 고친다. 증상만 감추는 수정(예외 삼키기, 로그 레벨 낮추기, 모니터링 필터)은 하지 않는다. `previous.prs`가 있으면 그 수정이 왜 재발을 막지 못했는지부터 밝힌다.
+4. **수정**: 근본 원인을 최소 변경으로 고친다. 증상만 감추는 수정(예외 삼키기, 로그 레벨 낮추기, 모니터링 필터)은 하지 않는다. `previous.prs`가 있으면 그 수정이 왜 재발을 막지 못했는지부터 밝힌다. Brief에는 다음을 쓴다.
+   - `impact`(항상): 처리 단위(메시지·배치·요청)가 통째로 실패하는지, 빈도(에러의 `count`·`window_hours`), 영향 대상의 추정 범위. 판단할 수 없으면 `모름: <이유>`.
+   - `data_origin`(데이터 방어 수정일 때): null·빈 값 거르기, 기본값 대체, 예외 처리 추가는 데이터 방어 수정이다. 그 값이 만들어지는 위치(`파일:줄`)와 잘못된 값이 생기는 이유를 쓴다. 출처가 이 저장소에 없으면 `저장소 밖: <근거>`로 쓰되, 생성 코드가 저장소에 없음을 확인한 검색 근거(돌린 검색과 결과)가 있어야 한다. 근거 없이 "저장소 밖"·"보내는 쪽에서 확인"으로 단정하지 않는다.
+   - 출처가 저장소 안이면 둘 중 하나를 한다: (a) 출처도 함께 고치고 그 출처를 재현하는 테스트를 더한다, (b) 지금 못 고치는 이유를 쓰고 후속 항목(`{title, location, reason}`)을 만든다. 후속 항목은 이슈 트래커에 만들지 않는다 — 사람이 보드에서 본다.
 5. **검증**: 재현 테스트가 통과하고 프로젝트 검증 명령(워크플로가 정한 targeted·전체 테스트, 빌드·lint)이 통과해야 한다. 실패가 그래프 수리 한도를 넘으면 → 결과 `left_for_user`.
+6. **자체 점검**(PR 전): 방어 수정만 있고 출처가 저장소 안인데 (a) 출처 수정과 재현 테스트도, (b) 못 고치는 이유와 후속 항목도 없으면 PR을 열지 않고 4단계로 돌아가 고친다. `impact`가 비었거나 방어 수정에 `data_origin`이 없어도 같다. 러너 경로에서는 러너가 같은 규칙으로 Brief를 거부하고 review 노드가 blocking으로 막는다.
 
 ## 무인 실행 경로
 
@@ -75,6 +79,7 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 
 - **러너 경로**: clone에 `.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`이 있으면 `workflow-driver.sh start --workflow bug-fix --runtime claude --request "<에러 요약>" --monitor-error <후보 파일> --guard <권한 경계 파일>`로 고친다. 그래프가 review를 publish 앞에 강제하고, 리뷰 finding은 그래프 수리 한도 안에서 고치며 넘으면 사람에게 넘긴다. 후보·권한 경계 파일은 clone 밖(`~/.ai-harness/autofix/pending/`)에 둔다.
   - 권한 경계(`--guard`): 노드 세션의 Bash는 headless와 같은 목록(빌드·테스트 도구, `HM_AUTOFIX_BASH_ALLOW`, 좁은 git — push는 `fix/*`만)에 CI 조회용 `gh pr view|checks`·`gh run view|list`와 origin에 고정된 PR 도구(`open-pr.sh`)만 더한다. PR 도구는 draft가 아닌 PR 생성(`--ready`)과 조회(`--list-open`·`--status`·`--check`)만 허용한다 — 러너 merge 노드는 draft PR을 병합하지 않기 때문이다. `gh pr create`·`gh pr merge`는 없고, `--repo`·`-R`로 다른 저장소를 겨눈 gh는 막는다. 모니터링 자격증명은 노드 세션 환경에서 지우고, 하네스 데이터 디렉토리·러너 실행 디렉토리 쓰기와 자격증명 파일 읽기는 막는다. 러너는 이 값을 실행 state에 두어 `resume`·`approve`·`revise`도 같은 제한을 쓰고, 끄는 옵션은 없다. 러너가 직접 돌리는 Brief의 검사 명령도 같은 Bash 목록 안이어야 하며, 밖이면 정책 승인 없이 사람의 승인을 기다린다(`awaiting_approval`).
+  - Brief: bug-fix Brief는 `impact`·`defensive_fix`·`data_origin`·`origin_action`(`fix_origin`|`followup`|`none`)·`followups`를 낸다. 러너는 빈 `impact`, 출처 없는 방어 수정, 근거 없는 `저장소 밖:`, 저장소 안 출처의 `none`, 빈 `followup`을 거부하고 다시 요청한다. 승인된 Brief의 `followups`는 시그니처 상태 `followups`로 옮긴다.
   - 결과 대응: 병합됨 → `verifying`, PR이 열리고 병합 전 → `pr_open`, 승인 대기(exit 10) → `awaiting_approval`, reproduce에서 사람 판단 → `skipped`(`not_reproducible`), 그 밖의 PR 없는 사람 판단 → `skipped`(`left_for_user`), 시작 뒤 실패·PR 없는 시간 초과 → `failed`. 실행 기록(`runs.jsonl`)의 `started`·`finished`와 시그니처에 러너 실행 ID(`runner_run`·`runner.run_id`)를 남긴다.
   - 승인 대기·미완료·멈춤으로 끝난 러너는 clone을 남긴다(이어 가기에 필요). 다음 `verify`가 러너 state를 LLM 없이 읽어 같은 대응표로 옮기고, 러너가 끝나면 clone을 지운다. 미완료 러너를 자동으로 `resume`하지는 않는다 — PR이 있으면 PR 상태 검증이 병합을 따라간다.
   - 단계 `deploy`에서 러너 post_merge monitor가 이 시그니처를 track하면(실행 ID를 넘긴다) 시도 횟수를 다시 세지 않는다.
@@ -93,11 +98,14 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 - PR: 커밋 → `git push -u origin <branch>` → `$ROOT/scripts/open-pr.sh --base <--base 값> --title "<제목>" --body-file .ai-harness-stage/autofix/pr.md`. 본문 첫 줄에 `자동 수정(/autofix --auto) 결과 — 병합 전 검토 필요`를 밝히고, 이어서:
   - 모니터링 근거: 시그니처, 제목, 창 안 발생 수, 처음/마지막 발생, 링크
   - Bug Fix Brief(위)와 재현 테스트 이름·실패→통과 증거, 실행한 검증 명령과 결과
+  - `## 데이터 출처`(방어 수정이면 `data_origin`과 처리 — 출처 수정 또는 후속 항목, 아니면 "방어 수정 아님"), `## 영향`(`impact`), `## 후속 조치`(후속 항목 목록, 없으면 "없음") 절
   - 재발 재시도면 지난 PR과 그 수정이 막지 못한 이유
   - 병합 뒤 검증: "배포 뒤 `grace_hours` 유예 후 관찰 창 동안 이 시그니처가 다시 나오지 않으면 자동으로 해결 처리, 나오면 재발로 다시 시도합니다"
 - `open-pr.sh`가 실패하면 방금 push한 원격 브랜치를 `git push origin --delete <branch>`로 지우고 `left_for_user`.
 - 병합·force push·기준 브랜치 직접 push·이슈 트래커 쓰기는 하지 않는다. Bash는 프로젝트 빌드·테스트 명령(gradle·maven·npm/pnpm/yarn test·go test·pytest·make test·cargo 등, 사용자가 `HM_AUTOFIX_BASH_ALLOW`로 더한 것)과 좁은 git 명령만 허용된다. 그 밖의 명령이 필요하면 고치지 말고 `left_for_user`로 이유를 남긴다. 모니터링 데이터가 더 필요하면 `--error` 파일 안에서만 판단한다(모니터링 자격증명은 이 세션에 없다).
+- 후속 항목이 있으면 `.ai-harness-stage/autofix/followups.json`에 JSON 배열 `[{"title": "...", "location": "파일:줄", "reason": "..."}]`로 쓴다(커밋하지 않는다). worker는 작업 디렉토리를 지우기 전에 이 경로 하나만 읽어 시그니처 상태 `followups`에 남기고(최대 10개, 필드 300자, 비밀값 가림), 보드 "자동 수정" 카드가 `후속 조치 N건`과 내용을 보여 준다.
 - 마지막 출력은 결과 한 줄이다. worker가 이 줄로 상태를 갱신한다:
   - `AI_HARNESS_AUTOFIX_RESULT outcome=pr_opened artifact=<PR URL>`
   - `AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug` · `outcome=not_reproducible` · `outcome=left_for_user`
+  - 후속 항목을 썼으면 끝에 `followups=.ai-harness-stage/autofix/followups.json`을 붙인다(예: `AI_HARNESS_AUTOFIX_RESULT outcome=pr_opened artifact=<PR URL> followups=.ai-harness-stage/autofix/followups.json`). 다른 경로는 무시된다.
   그 앞에 한두 문장으로 이유를 쓴다.

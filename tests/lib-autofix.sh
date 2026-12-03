@@ -54,6 +54,8 @@ n=$(( $(cat "$AF_STUB/agent-count" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$n" >"$AF_STUB/agent-count"
 cp "$1" "$AF_STUB/error-$n.json"
 { pwd -P; git rev-parse --path-format=absolute --git-common-dir; git remote get-url origin; git rev-parse HEAD; git config user.email; } >"$AF_STUB/git-$n.txt" 2>&1
+# AF_STUB_FOLLOWUPS: 작업 디렉토리의 후속 항목 파일 내용(#729). 결과 표식은 AF_STUB_RESULT로 따로 준다.
+if [[ -n "${AF_STUB_FOLLOWUPS:-}" ]]; then mkdir -p .ai-harness-stage/autofix; printf '%s\n' "$AF_STUB_FOLLOWUPS" >.ai-harness-stage/autofix/followups.json; fi
 printf '%s\n' "${AF_STUB_RESULT:-AI_HARNESS_AUTOFIX_RESULT outcome=pr_opened artifact=https://github.com/acme/svc/pull/$n}"
 EOF
 cat >"$AF_STUB/pr" <<'EOF'

@@ -407,4 +407,31 @@ done
 assert_eq "$AFC_BEFORE" "$(<"$AFC_DATA/config")" "a rejected unlimited-like value changes nothing"
 pass "autofix configure accepts unlimited daily max and budget and custom intervals"
 
+# #729 AC4·AC7: headless 결과 표식의 followups=<고정 경로>가 가리키는 파일을 작업 디렉토리를 지우기 전에 읽어 상태 followups에 남긴다.
+# 최대 10개, 필드 300자, 비밀값은 가린다. 정해진 경로가 아니면 무시하고 로그에 남긴다. 표식에 followups가 없으면 상태에 키가 없다.
+af_fu_run() { # $1=signature $2=결과 표식 $3=후속 항목 파일 내용
+  printf '{"signature":"%s","title":"followups","count":10,"meta":{},"reason":"new"}\n' "$1" >"$AF_STUB/fu-cand.json"
+  AF_STUB_RESULT="$2" AF_STUB_FOLLOWUPS="$3" HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_CMD="$AF_STUB/agent" HM_MONITOR_HTTP="$AF_STUB/http" \
+    HM_AUTOFIX_PR_STATUS_CMD="$AF_STUB/pr" "$ROOT/scripts/autofix-auto.sh" run af-svc "$AF_REPO" "$AF_STUB/fu-cand.json" >/dev/null 2>&1 || true
+}
+AF_FU_REL=".ai-harness-stage/autofix/followups.json"
+AF_FU_LONG="$(printf '%0400d' 0 | tr 0 x)"
+AF_FU_ITEMS="$(jq -cn --arg l "$AF_FU_LONG" '[{title:"채널 생성 경로 고치기", location:"notify/companies.py:12", reason:"외부 등록 경로가 채널을 만들지 않는다 token=abcd1234secretvalue"},
+  {title:$l, location:"notify/channels.py", reason:"r"}] + [range(0; 12) | {title:"t\(.)", location:"l", reason:"r"}]')"
+af_fu_run "fu:1" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=$AF_FU_REL" "$AF_FU_ITEMS"
+assert_eq "10" "$(af_sig '.followups | length' fu:1)" "at most ten followups are kept"
+assert_eq "채널 생성 경로 고치기|notify/companies.py:12" "$(af_sig '.followups[0] | "\(.title)|\(.location)"' fu:1)" "the followup title and location are in the status"
+assert_eq "300" "$(af_sig '.followups[1].title | length' fu:1)" "each field is cut at 300 characters"
+case "$(af_sig '.followups[0].reason' fu:1)" in *abcd1234secretvalue*) fail "a secret in a followup is redacted" ;; esac
+assert_eq "true" "$(jq '.signatures["fu:1"].followups | type == "array"' "$AF_DATA/autofix/p-af-svc/state.json")" "the followups are stored in the signature state"
+af_fu_run "fu:2" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=../../etc/followups.json" "$AF_FU_ITEMS"
+assert_eq "false" "$(jq '.signatures["fu:2"] | has("followups")' "$AF_DATA/autofix/p-af-svc/state.json")" "a followups path other than the fixed one is ignored"
+assert_contains "$(<"$(af_sig '.last_log' fu:2)")" "ignored followups=../../etc/followups.json" "the ignored path is logged"
+af_fu_run "fu:3" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug" "$AF_FU_ITEMS"
+assert_eq "false|skipped" "$(jq -r '.signatures["fu:3"] | "\(has("followups"))|\(.status)"' "$AF_DATA/autofix/p-af-svc/state.json")" "a result without followups is handled as before and writes no followups"
+af_fu_run "fu:4" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=$AF_FU_REL" '{"title":"not a list"}'
+assert_eq "false" "$(jq '.signatures["fu:4"] | has("followups")' "$AF_DATA/autofix/p-af-svc/state.json")" "a followups file that is not a JSON array is ignored"
+af_state 'del(.signatures["fu:1"], .signatures["fu:2"], .signatures["fu:3"], .signatures["fu:4"])'
+pass "#729 AC4: the headless result's followups file is stored in the signature state and shown by status"
+
 finish_tests

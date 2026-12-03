@@ -738,4 +738,34 @@ assert_contains "$BAF9_TPL" "x.kind === 'runner' && x.run_id === i.runner_run_id
 assert_contains "$BAF9_TPL" "workflow-driver.sh status --run" "a missing runner card falls back to the run id and the status command"
 pass "A9: the board shows the runner approval wait and links autofix cards to their runner run"
 
+# #729 AC6: 후속 항목이 있는 시그니처의 카드는 '후속 조치 N건'을, 상세 서랍은 같은 제목의 블록에 제목·위치·이유를 보인다.
+# 후속 항목이 없으면 빈 배열이라 카드 표시·블록이 없다. 상태 파일 값은 문자열 필드만 최대 10개로 싣는다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+sigs = [{"project": "shop", "signature": "sentry:1", "status": "pr_open", "title": "TypeError in consumer", "updated_at": "2026-12-03T00:00:00Z",
+         "followups": [{"title": "채널 생성 경로 고치기", "location": "notify/companies.py:12", "reason": "외부 등록이 채널을 만들지 않는다"},
+                       {"title": "확보 경로 고치기", "location": "notify/companies.py:20", "reason": "x" * 400, "extra": 1}]},
+        {"project": "shop", "signature": "sentry:2", "status": "pr_open", "title": "plain", "updated_at": "2026-12-03T00:00:00Z"},
+        {"project": "shop", "signature": "sentry:3", "status": "pr_open", "title": "bad", "updated_at": "2026-12-03T00:00:00Z", "followups": "x"}]
+st = af.Store(sys.argv[2])
+st._cached = lambda args: "".join(json.dumps(s) + "\n" for s in sigs)
+st._load = lambda name: {}
+items = {i["signature"]: i for i in st.items(lambda: [], lambda r: r, ttl=0)}
+f = items["sentry:1"]["followups"]
+assert len(f) == 2 and f[0] == {"title": "채널 생성 경로 고치기", "location": "notify/companies.py:12", "reason": "외부 등록이 채널을 만들지 않는다"}, f
+assert len(f[1]["reason"]) == 300 and "extra" not in f[1], f[1]
+assert items["sentry:2"]["followups"] == [] and items["sentry:3"]["followups"] == [], (items["sentry:2"], items["sentry:3"])
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-729" || fail "autofix items carry cleaned followups, or an empty list"
+BAF729_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BAF729_TPL" "if (it.kind === 'autofix' && (it.followups || []).length) facts.push(\`후속 조치 \${it.followups.length}건\`);" "the card shows the followup count only when there are followups"
+BAF729_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+assert_contains "$BAF729_DRAWER" "if (fus.length) {" "the drawer adds the followup block only when there are followups"
+assert_contains "$BAF729_DRAWER" "parts.push(block(\`후속 조치 \${fus.length}건\`, rows));" "the drawer block is titled with the followup count"
+assert_contains "$BAF729_DRAWER" "b.append(el('b', null, f.title || '(제목 없음)'));" "each followup shows its title as text"
+assert_contains "$BAF729_DRAWER" "b.append(el('code', null, f.location));" "each followup shows its location as text"
+assert_contains "$BAF729_DRAWER" "b.append(el('p', 'ds-caption', f.reason))" "each followup shows its reason as text"
+case "$BAF729_DRAWER" in *"innerHTML"*) fail "followups are not inserted as HTML" ;; esac
+pass "#729 AC6: the autofix card and drawer show followups"
+
 finish_tests
