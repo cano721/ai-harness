@@ -155,12 +155,12 @@ pass "A8: a guarded run started in the autofix clone uses the autofix base branc
 # feature Brief는 impact 없이 지금처럼 통과하고 brief.md에 새 절이 없다.
 run_file() { printf '%s/%s' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")" "$1"; }
 new_driver_repo rc_impact_once
-FAKE_BUG_BRIEF='{"impact":"  "}' FAKE_BUG_BRIEF_ONCE=1 driver start --workflow bug-fix --request "total ignores tax"
+FAKE_BUG_BRIEF='{"impact":"  "}' FAKE_BUG_BRIEF_ONCE=1 driver start --workflow bug-fix --runtime claude --request "total ignores tax"
 assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a rewritten brief with impact waits for approval"
 assert_eq "2" "$(grep -c '^brief ' "$FAKE_LOG")" "the rejected brief was asked for again"
 assert_contains "$(<"$FAKE_LOG.revise")" "impact is empty" "the request again says why"
 new_driver_repo rc_feature
-driver start --request "add feature"
+driver start --runtime claude --request "add feature"
 assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a feature brief needs no impact"
 assert_eq "1" "$(grep -c '^brief ' "$FAKE_LOG")" "the feature brief was asked for once"
 case "$(<"$(run_file brief.md)")" in *"## 영향"*) fail "a feature brief has no impact section" ;; esac
@@ -174,7 +174,7 @@ for bad in '{"impact":""}' '{"defensive_fix":true,"data_origin":" "}' '{"defensi
   '{"defensive_fix":true,"data_origin":"src/orders.ts:12 — x","origin_action":"followup","followups":[]}'; do
   rc_n=$((rc_n + 1))
   new_driver_repo "rc_bad$rc_n"
-  FAKE_BUG_BRIEF="$bad" driver start --workflow bug-fix --request "total ignores tax"
+  FAKE_BUG_BRIEF="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax"
   assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that stays invalid is not approved: $bad"
   assert_eq "3" "$(grep -c '^brief ' "$FAKE_LOG")" "the brief was asked for again up to the limit: $bad"
   assert_contains "$(run_state .message)" "brief was rejected" "the stop says why: $bad"
@@ -182,7 +182,7 @@ for bad in '{"impact":""}' '{"defensive_fix":true,"data_origin":" "}' '{"defensi
 done
 new_driver_repo rc_valid
 FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"src/orders.ts:12 — 생성 경로가 채널을 채우지 않는다","origin_action":"followup","followups":[{"title":"생성 경로에서 채널 채우기","location":"src/orders.ts:12","reason":"다른 팀 승인이 필요하다"}]}' \
-  driver start --workflow bug-fix --request "total ignores tax"
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
 assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a valid defensive brief waits for approval"
 RC_MD="$(<"$(run_file brief.md)")"
 assert_contains "$RC_MD" "## 데이터 출처" "brief.md has the data origin section"
@@ -193,7 +193,7 @@ assert_contains "$RC_MD" "## 후속 조치" "brief.md has the followups section"
 assert_contains "$RC_MD" "- 생성 경로에서 채널 채우기 — src/orders.ts:12: 다른 팀 승인이 필요하다" "each followup is listed"
 new_driver_repo rc_outside
 FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"저장소 밖: rg channel_id 결과 생성 코드 없음","origin_action":"none"}' \
-  driver start --workflow bug-fix --request "total ignores tax"
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
 assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "an outside origin with evidence needs no origin action"
 pass "#729 AC2: invalid root-cause briefs are rejected; a valid one renders data origin, impact, and followups"
 
