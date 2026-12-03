@@ -29,7 +29,9 @@
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
 #   - git: harness.json의 git_policy가 pr-only·direct면 쓰기 노드 뒤 로컬 체크포인트 커밋을 남기고, publish 노드가
-#     커밋·일반 push·PR을 맡는다. 그 밖의 값이면 커밋하지 않는다. review는 publish 노드가 없어 수리를 커밋하지 않고 남긴다.
+#     커밋·일반 push·PR을 맡는다. 그 밖의 값이면 커밋하지 않는다. review는 체크포인트 커밋 없이 수리를 작업 트리에 남긴다.
+#     단, 개인 단계가 merge·deploy이고 검토 대상이 이 저장소에 체크아웃한 작업 브랜치(base 아님·요청에 PR URL 없음·scope target local)면
+#     검토 통과 뒤 publish가 검토한 트리 그대로 커밋·push·PR하고 feature와 같은 remote_ci → merge → post_merge_verify를 거친다(#701).
 #     publish 밖에서 이 스크립트가 아닌 누군가 HEAD를 움직이면 멈춘다.
 #   - 원격 CI: push했으면 remote_ci 노드가 그 커밋의 원격 CI가 끝날 때까지 본다. 실패는 repair로 돌아가 다시 push하고,
 #     볼 수단이 없으면 done이 아니라 사람에게 미확인으로 넘긴다. 로컬에서 같은 명령이 통과해도 원격 CI를 대신하지 못한다.
@@ -38,7 +40,7 @@
 #   - 병합: 개인 자동화 단계가 merge·deploy면 원격 CI 뒤 merge 노드에서 이 스크립트가 PR 호스트(gh·Bitbucket API)에서 직접 읽은 상태로
 #     저장소 호스트 규칙(브랜치 보호의 필수 승인·필수 체크)과 충돌 없음·draft 아님·변경 요청 없음을 판정하고, 모두 맞을 때만 head를 고정해 병합한다.
 #     조건이 아직 안 맞으면 exit 30으로 멈추고 resume이 다시 본다. 무인 실행(HM_INTERNAL_SESSION=1)은 병합하지 않는다.
-#     막힘이 기준 브랜치 충돌뿐이고 그래프에 sync_base가 있으면(feature·bug-fix) sync_base가 최신 origin/<base>를 일반 merge로 들이고
+#     막힘이 기준 브랜치 충돌뿐이고 그래프에 sync_base가 있으면(feature·bug-fix·review 전달) sync_base가 최신 origin/<base>를 일반 merge로 들이고
 #     (충돌은 에이전트 세션이 풀고 커밋·push는 이 스크립트가), 런의 검사를 다시 통과해야 일반 push한 뒤 remote_ci → merge를 다시 거친다.
 #     remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
@@ -58,6 +60,8 @@
 #   - 런타임: 노드 세션을 띄울 CLI는 start의 --runtime > 사용자 설정 HM_RUNTIME_REPOS(저장소별) > HM_RUNTIME > 자동 선택(default_runtime) 순이다.
 #     어디서 부르든 개인이 고른 CLI로 돌게 하려고 설정이 부른 세션보다 앞선다. 설정이 고른 CLI가 없으면 조용히 바꾸지 않고 멈춘다.
 #     고른 출처는 run state의 policy.runtime_source에 남고, resume·approve·revise는 start 때의 런타임을 그대로 쓴다.
+#   - 기다림(wait, #704): 세션과 분리해 띄운 러너의 끝을 상태에 기록된 러너 프로세스(.process.pid·lstart)로 기다리고, 결과 한 줄과
+#     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
 set -euo pipefail
 
@@ -91,6 +95,9 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
+  wait    [--timeout <초>]                              분리해 띄운 러너가 끝날 때까지 상태에 기록된 러너 프로세스로 기다린다(HM_WAIT_POLL_SECONDS 간격, 기본 2).
+                                                        끝나면 "run <id> · <status> · <message>" 한 줄을 내고 러너와 같은 코드로 끝난다. 이미 끝난 런은 바로,
+                                                        러너 없이 running이면 stale로 보고 기다리지 않는다. pgrep -f·명령줄 패턴으로 기다리지 않는다
   watch                                                 실행의 노드 전환·도구 호출을 따라 본다. 호출 때의 최근 실행을 계속 보고, 끝나도 대기한다 (Ctrl+C)
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
                                                         실패·미확인은 progress.log ALERT·상태 alerts·데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
@@ -116,6 +123,7 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
         분리 감시(watch-target-ci)에 맡기고 끝난다.
   최종 관문: feature·bug-fix 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
+exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인 대기 · 20 사람 판단 · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
 exit(stop): 0 멈춤(이미 끊긴 런은 stopped로만 기록) · 2 런이 없거나 실행 중이 아님. 실행 중인 런에 resume·approve·revise는 2로 거부한다
 exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
 EOF
@@ -137,6 +145,7 @@ INVESTIGATION_FILE=""
 ACCEPT_CHANGES=""
 SELECT=""
 REASON=""
+WAIT_TIMEOUT=""
 VERSION_ARG=""
 REVERT_BASE=""
 REVERT_SINCE=""
@@ -153,6 +162,7 @@ while (($#)); do
     --accept-changes) ACCEPT_CHANGES=1; shift ;;
     --select) [[ $# -ge 2 && -n "$2" ]] || usage; SELECT="$2"; shift 2 ;;
     --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; shift 2 ;;
+    --timeout) [[ $# -ge 2 && -n "$2" ]] || usage; WAIT_TIMEOUT="$2"; shift 2 ;;
     --version) [[ $# -ge 2 ]] || usage; VERSION_ARG="$2"; shift 2 ;;
     --base) [[ $# -ge 2 && -n "$2" ]] || usage; REVERT_BASE="$2"; shift 2 ;;
     --since) [[ $# -ge 2 && -n "$2" ]] || usage; REVERT_SINCE="$2"; shift 2 ;;
@@ -184,6 +194,8 @@ fi
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
 [[ -z "$REASON" || "$CMD" == stop ]] || { printf -- '--reason is an option of stop\n' >&2; exit 2; }
+[[ -z "$WAIT_TIMEOUT" || "$CMD" == wait ]] || { printf -- '--timeout is an option of wait\n' >&2; usage; }
+[[ -z "$WAIT_TIMEOUT" || "$WAIT_TIMEOUT" =~ ^[0-9]+$ ]] || { printf -- '--timeout must be a whole number of seconds (0 or more), not %s\n' "$WAIT_TIMEOUT" >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
 REPO="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || { printf 'not a git repository: %s\n' "$REPO" >&2; exit 2; }
@@ -444,21 +456,34 @@ node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_
   fi
 }
 
-finish() { # status exit_code message
-  local message="$3" merged="" notes=""
+# 실행 상태 → 러너가 그 상태로 끝날 때의 종료 코드. finish·승인 대기·stop 신호·wait이 모두 이 표 하나를 쓴다(#704).
+# stopped·stale은 미완료와 같은 다음 행동(resume)이라 30, 표에 없는 상태(user_decision·baseline_changed·종착 노드 이름)는 사람 판단 20이다.
+status_exit_code() { # status → stdout: 종료 코드
+  case "$1" in
+    done|fix_list) printf 0 ;;
+    waiting_approval) printf 10 ;;
+    incomplete|stopped|stale) printf 30 ;;
+    invariant_violation) printf 40 ;;
+    *) printf 20 ;;
+  esac
+}
+
+finish() { # status message — 종료 코드는 status_exit_code가 정한다
+  local message="$2" code merged="" notes=""
+  code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
   # 병합 커밋(아래 쓰기가 바꾸지 않는다)도 같은 jq로 읽는다(#640).
-  [[ "$2" != 0 && "$2" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
+  [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
     'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))'
   message+="${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
-  if [[ "$2" == 0 && -n "$merged" ]]; then
+  if [[ "$code" == 0 && -n "$merged" ]]; then
     cd "$HOME" 2>/dev/null || true
     cleanup_merged_worktree
   fi
   log "$1: $message"
   log "run: $RUN_ID ($RUN)"
-  exit "$2"
+  exit "$code"
 }
 
 # 추적 파일 diff + 미추적 파일 내용까지 포함한 작업 트리 지문. .gitignore 대상(빌드 산출물)은 제외된다.
@@ -541,7 +566,7 @@ guard_head() { # node [read_head로 방금 읽은 REPO_HEAD [상태에서 미리
   [[ "$head" == "$expected" ]] && return 0
   # remote_ci 도중 들어온 base 병합 커밋 하나는 remote_ci가 sync_base로 넘긴다(#508).
   [[ "$1" == remote_ci ]] && outside_base_merge "$head" && return 0
-  finish invariant_violation 40 "HEAD moved during $1; only the driver's checkpoints and the publish node may commit"
+  finish invariant_violation "HEAD moved during $1; only the driver's checkpoints and the publish node may commit"
 }
 
 # 화면을 그리는 파일(템플릿·스타일·컴포넌트)이 바뀌었는지. Brief가 화면 변경을 놓쳐도 화면 검증을 건너뛰지 않게 하는 결정적 백스톱이다.
@@ -631,7 +656,7 @@ checkpoint() { # node [방금 상태에서 읽은 .policy.commits]
   [[ "$(if (($# > 1)); then printf '%s' "$2"; else state '.policy.commits // false'; fi)" == true ]] || return 0
   [[ -n "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]] || return 0
   { git -C "$REPO" add -A && git -C "$REPO" commit -q -m "wip($TEMPLATE): $1 · run $RUN_ID"; } >"$RUN/checkpoint.log" 2>&1 \
-    || finish incomplete 30 "checkpoint commit after $1 failed; see $RUN/checkpoint.log. Fix the cause and run resume"
+    || finish incomplete "checkpoint commit after $1 failed; see $RUN/checkpoint.log. Fix the cause and run resume"
   fp_invalidate
   read_head
   save_baseline --have-head '.head = $h | .checkpoints += [$h]' --arg h "$REPO_HEAD_OUT"
@@ -693,19 +718,19 @@ check_baseline() {
   } >"$report"
   while IFS= read -r line; do log "$line"; done <"$report"
   if is_terminal "$node"; then
-    finish baseline_changed 20 "the repository changed after the run ended at $node, so its result no longer covers the code; undo the change and resume, or start a new run to check it (see $report)"
+    finish baseline_changed "the repository changed after the run ended at $node, so its result no longer covers the code; undo the change and resume, or start a new run to check it (see $report)"
   fi
   # 리뷰를 지난 변경만 push·병합된다. 그 뒤에 받아들인 변경은 검증·리뷰를 다시 거치지 않으므로 새 실행으로 보낸다.
   case "$node" in
     publish|remote_ci|merge|sync_base|post_merge_verify)
-      finish baseline_changed 20 "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
+      finish baseline_changed "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
   esac
   if [[ -z "$ACCEPT_CHANGES" ]]; then
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
     if [[ "$(state .status)" == running ]]; then
-      finish baseline_changed 20 "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
+      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
     fi
-    finish baseline_changed 20 "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
+    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
   fi
   state_set '.head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
   save_baseline
@@ -762,7 +787,7 @@ run_in_group() { # command... → 그 명령의 종료 코드
 on_stop_signal() {
   [[ -z "$CHILD_PGID" ]] || terminate "-$CHILD_PGID"
   log "runner stopped by a signal at $(state .node); continue with resume"
-  exit 30
+  exit "$(status_exit_code stopped)"
 }
 run_tee() { # log command... → 출력을 사람이 보는 stderr와 로그에 함께
   local file="$1"
@@ -803,6 +828,44 @@ stop_run() { # reason
   exit 0
 }
 
+# wait(#704): 세션과 분리해(nohup 등) 띄운 러너의 끝을 상태에 기록된 러너 프로세스(.process.pid·lstart)로 기다린다.
+# 명령줄 패턴으로 찾으면 감시 명령 자신과 다른 실행까지 걸린다. 폴링 중에는 jq를 부르지 않고 sleep으로 쉰다.
+# 끝나면 "run <id> · <status> · <message>" 한 줄을 내고 러너가 그 상태로 끝날 때와 같은 코드(status_exit_code)로 끝난다.
+# 러너 없이 running이면(밖에서 끊김) stale로 보고 기다리지 않는다. --timeout이 지나도 살아 있으면 124다.
+wait_run() { # [timeout-seconds]
+  local timeout="${1:-}" poll="${HM_WAIT_POLL_SECONDS:-2}" s0="$SECONDS" ws="" wm="" wg="" wl="" wp="" wpl=""
+  [[ "$poll" =~ ^[0-9]+(\.[0-9]+)?$ ]] || poll=2
+  while :; do
+    while runner_alive "$run_pid" "$run_lstart"; do
+      if [[ -n "$timeout" ]] && ((SECONDS - s0 > timeout)); then
+        printf 'run %s · running · still running after %ss\n' "$RUN_ID" "$timeout"
+        exit 124
+      fi
+      sleep "$poll"
+    done
+    state_vars 'ws=.status' 'wp=(.process.pid // "")' 'wpl=(.process.lstart // "")' 'wg=(.process.child_pgid // "")' 'wl=(.process.child_lstart // "")' \
+      'wm=(if .status == "stopped" then "stopped at \(.stopped.node // .node) \(.stopped.at // ""): \(.stopped.reason // ""); continue with resume"
+      elif .status == "waiting_approval" then "waiting for approval at \(.node); approve, then resume"
+      else (.message // "") end)'
+    # 기다리는 사이 다른 러너가 이 실행을 이어 받았으면(resume) 그 러너를 기다린다.
+    if [[ "$ws" == running && -n "$wp" && "$wp" != "$run_pid" ]] && runner_alive "$wp" "$wpl"; then
+      run_pid="$wp" run_lstart="$wpl"
+    else
+      break
+    fi
+  done
+  if [[ "$ws" == running ]]; then
+    ws=stale
+    if child_alive "$wg" "$wl"; then
+      wm="runner process ${run_pid:-(none)} is gone but its node process group $wg is still running; stop it first: stop --run $RUN_ID"
+    else
+      wm="runner process ${run_pid:-(none)} is gone (stopped outside the runner); continue with resume"
+    fi
+  fi
+  printf 'run %s · %s · %s\n' "$RUN_ID" "$ws" "${wm//$'\n'/ }"
+  exit "$(status_exit_code "$ws")"
+}
+
 # 이 러너가 방금 쓴 전이의 목적지(#640). 다음 상태 쓰기 전까지 상태의 .node는 이 값이고 .awaiting은 null이라,
 # execute가 다음 반복에서 상태를 다시 읽지 않는다. state_set이 비우고, 서브셸에서 부른 go는 남기지 않는다.
 GO_NODE=""
@@ -814,7 +877,7 @@ go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이
   to="$(edge_to "$from" "$outcome")"
   if [[ -z "$to" ]]; then
     [[ "$pre" == . ]] || state_set "$pre" "$@"
-    finish invariant_violation 40 "graph declares no transition from '$from' on '${outcome:-<always>}'"
+    finish invariant_violation "graph declares no transition from '$from' on '${outcome:-<always>}'"
   fi
   # 어떤 전이든 수리 동의 대기를 끝낸다. 같은 노드를 다시 지날 때(re_review) 남은 대기가 노드 실행을 건너뛰게 하지 않는다.
   state_set "($pre) | .node = \$go_to | .awaiting = null | .history += [{from:\$go_from, outcome:\$go_outcome, to:\$go_to, at:\$go_at}]" \
@@ -910,7 +973,7 @@ run_agent() {
       fi
       ;;
   esac
-  ((rc == 0)) && [[ -s "$out" ]] || finish incomplete 30 "$label session failed (exit $rc); see $RUN/$label.log. Fix the cause and run resume"
+  ((rc == 0)) && [[ -s "$out" ]] || finish incomplete "$label session failed (exit $rc); see $RUN/$label.log. Fix the cause and run resume"
 }
 
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
@@ -920,7 +983,7 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
   if [[ "$writable" == true ]]; then
     [[ "$rn_approved" == true ]] \
-      || finish invariant_violation 40 "write node '$node' reached without approval of the current brief"
+      || finish invariant_violation "write node '$node' reached without approval of the current brief"
     run_agent "$@"
     guard_head "$node" "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'none')" "$rn_head"
   else
@@ -933,7 +996,7 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
     # remote_ci 도중 깨끗한 작업 트리에 base 병합 커밋 하나만 더해진 것은 remote_ci가 sync_base로 넘긴다(#508).
     [[ "$FP" == "$before" ]] \
       || { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; } \
-      || finish invariant_violation 40 "read-only node '$node' changed the working tree: $(git -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
+      || finish invariant_violation "read-only node '$node' changed the working tree: $(git -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
     guard_head "$node" "$REPO_HEAD" "$rn_head"
   fi
 }
@@ -1161,7 +1224,8 @@ print_brief() {
     (if (.needs_human // [] | length) > 0 then "\n== 사람이 정할 점 ==\n" + (.needs_human | map("- " + .) | join("\n")) else empty end))' "$STATE"
   if [[ "${1:-}" == auto ]]; then
     if [[ "$WORKFLOW" == review ]]; then
-      printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\n수리 범위는 %s에 남는다. 수리는 커밋하지 않고 작업 트리에 남긴다.\n' "$RUN/brief.md"
+      printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\n수리 범위는 %s에 남는다. %s\n' "$RUN/brief.md" \
+        "$(state 'if .review_delivery.eligible then "수리는 재검토를 거쳐 publish가 검토한 트리 그대로 커밋·push한다(개인 단계 " + .review_delivery.level + ")." else "수리는 커밋하지 않고 작업 트리에 남긴다." end')"
     # direct는 PR 없이 push까지 가므로 "병합 전에 뒤집는다"가 성립하지 않는다.
     elif [[ "$(jq -r '.git_policy // ""' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)" == direct ]]; then
       printf '\n== 정책 승인 (HM_APPROVAL=auto) ==\nBrief와 결정 사항은 %s와 마지막 커밋 메시지에 남는다. git_policy direct라 PR 없이 push되므로, 결정을 뒤집으려면 이후 커밋으로 되돌린다.\n' "$RUN/brief.md"
@@ -1316,7 +1380,7 @@ await_repair() { # node edge
     if [[ "$(state '.awaiting.node // ""')" != "$node" ]] \
       || ! jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null 2>&1; then
       [[ "$(state '.checks | length')" -gt 0 ]] \
-        || finish incomplete 30 "blocking findings need repair, but there is no verification command to run after it; start again with --check"
+        || finish incomplete "blocking findings need repair, but there is no verification command to run after it; start again with --check"
       state_set '.awaiting = {node: $n, edge: $e}' --arg n "$node" --arg e "$edge"
       state '{findings, checks}' >"$RUN/brief.json"
       state '"## 수리할 blocking finding\n\n" + (.findings | map("- " + (split("\n") | first)) | join("\n"))' >"$RUN/brief.md"
@@ -1337,7 +1401,7 @@ await_repair() { # node edge
     state_set '.status = "waiting_approval"'
     print_brief
     log "waiting for approval to repair: run $RUN_ID"
-    exit 10
+    exit "$(status_exit_code waiting_approval)"
   fi
 }
 
@@ -1395,12 +1459,33 @@ checks_ran_text() {
     else "Checks the driver ran: " + (.checks + (.final_checks // []) | join(" ; ")) end'
 }
 
+# review 전달(#701): 검토 통과를 publish로 잇는다. review 런에는 승인 Brief가 없으므로 brief.md를 검토 범위·수리한 finding·전달 단계로
+# 다시 쓰고, 개인 단계 설정(merge·deploy)을 근거로 그 brief_hash에 승인(source delivery-level)을 남긴다 — publish·sync_base의 승인 불변식은 그대로다.
+# 수리 동의(await_repair)는 이것과 따로 HM_APPROVAL을 따른다.
+review_delivery_go() { # node outcome [jq-filter [jq args...]]
+  local node="$1" outcome="$2" pre=. rd_level rd_fixed rd_checks rd_hash
+  shift 2
+  if (($#)); then pre="$1"; shift; fi
+  state_vars 'rd_level=(.policy.delivery.level // .review_delivery.level // "")' \
+    'rd_fixed=((.repaired_all // []) | if length == 0 then "- 없음" else map("- " + (split("\n") | first)) | unique | join("\n") end)' \
+    'rd_checks=(.checks | map("- " + .) | join("\n"))'
+  {
+    printf '## 전달: 개인 단계 %s\n\n검토를 통과한 현재 작업 브랜치를 PR·원격 CI·병합·병합 뒤 검증까지 잇는다. 개인 자동화 단계 설정이 이 전달의 동의다.\n\n' "$rd_level"
+    printf '## 검토 범위\n\n%s\n\n## 수리한 blocking finding\n\n%s\n\n## 드라이버가 돌린 검증\n\n%s\n' "$(<"$RUN/scope.md")" "$rd_fixed" "$rd_checks"
+  } >"$RUN/brief.md"
+  rd_hash="$(git hash-object "$RUN/brief.md")"
+  go "$node" "$outcome" "($pre) | .brief_hash = \$rd_h | .presented_at = \$rd_t
+    | .approval = {source: \"delivery-level\", level: \$rd_l, at: \$rd_t, brief: \$rd_b, brief_hash: \$rd_h, recorded_at: \$rd_t}" \
+    "$@" --arg rd_h "$rd_hash" --arg rd_t "$(now_utc)" --arg rd_l "$rd_level" --arg rd_b "$RUN/brief.md"
+  log "approved by delivery-level ($rd_level)"
+}
+
 # 리뷰 노드(review·classify·re_review)의 출구. findings·needs_user_decision·ui_scenarios는 상태에 있다.
 route_review() { # node
-  local node="$1" n_findings n_ui needs attempts n_final diff_base reread=""
-  # 출구 판정 값과 final_gate·ui_backstop이 볼 값을 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
-  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
-    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head)')"
+  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver reread=""
+  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부를 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
+  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
+    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head), (.review_delivery.eligible // false)')"
   if [[ "$n_findings" -eq 0 && "$n_final" -gt 0 ]]; then
     final_gate || true
     # final_gate가 고친 상태(findings 등)로 화면 백스톱과 출구를 판정한다.
@@ -1434,9 +1519,11 @@ route_review() { # node
       local legacy="$UI_UNVERIFIED: the project graph has no ui_review node, so the screens were not verified; nothing was published. Sync the harness (/harness-init --sync), then start a new run or verify the screens and publish by hand"
       jq -n --arg m "$legacy" '[$m]' >"$RUN/unresolved.json"
       state_set '.node = "user_decision"'
-      finish user_decision 20 "$legacy"
+      finish user_decision "$legacy"
     fi
     go "$node" no_blocking_findings_ui_affected
+  elif [[ "$deliver" == true ]] && has_edge "$node" no_blocking_findings_and_delivery; then
+    review_delivery_go "$node" no_blocking_findings_and_delivery '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   else
     go "$node" no_blocking_findings '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   fi
@@ -1444,7 +1531,7 @@ route_review() { # node
 
 review_output() { # out-file → 상태의 findings·needs_user_decision(·ui_scenarios)
   jq -e '(.blocking_findings | type) == "array" and (.needs_user_decision | type) == "boolean"' "$1" >/dev/null 2>&1 \
-    || finish incomplete 30 "review output does not match the schema; the change is not done ($1)"
+    || finish incomplete "review output does not match the schema; the change is not done ($1)"
   state_set '.findings = $r[0].blocking_findings | .needs_user_decision = $r[0].needs_user_decision
     | if ($r[0].ui_scenarios | type) == "array" then .ui_scenarios = ($r[0].ui_scenarios | map(select(length > 0))) else . end' --slurpfile r "$1"
 }
@@ -1502,7 +1589,7 @@ publish() {
       ;;
   esac
   [[ "$approved" == true ]] \
-    || finish invariant_violation 40 "write node 'publish' reached without approval of the current brief"
+    || finish invariant_violation "write node 'publish' reached without approval of the current brief"
   if [[ "$WORKFLOW" == release ]]; then
     run_agent publish publish "$CONTEXT
 
@@ -1611,7 +1698,7 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
   out="$RUN/$label.out"
   jq -e '(.status | IN("passed", "failed", "none", "pending", "unverified")) and (.commit | type) == "string"
     and (.summary | type) == "string" and (.failures | type) == "array"' "$out" >/dev/null 2>&1 \
-    || finish incomplete 30 "remote CI output does not match the schema ($out); run resume to check again"
+    || finish incomplete "remote CI output does not match the schema ($out); run resume to check again"
   # 읽기 노드지만 네트워크·Bash가 있다. push한 브랜치가 원격에서 움직였으면(push·force push) 멈춘다.
   # 단 바깥에서 들어온 base 병합 커밋 하나(GitHub "Update branch" 등)는 sync_base가 검사를 다시 돌려 받는다(#508).
   remote="$(git -C "$REPO" ls-remote origin "refs/heads/$branch" 2>/dev/null | cut -f1)"
@@ -1625,8 +1712,8 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
       go remote_ci base_merged_outside
       return
     fi
-    [[ "$remote" == "$head" ]] || finish invariant_violation 40 "remote branch $branch moved during remote_ci; the node may only read CI"
-    finish invariant_violation 40 "HEAD moved during remote_ci; only the driver's checkpoints and the publish node may commit"
+    [[ "$remote" == "$head" ]] || finish invariant_violation "remote branch $branch moved during remote_ci; the node may only read CI"
+    finish invariant_violation "HEAD moved during remote_ci; only the driver's checkpoints and the publish node may commit"
   fi
   status="$(jq -r .status "$out")"
   commit="$(jq -r .commit "$out")"
@@ -1672,9 +1759,14 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
     failed)
       state_set '.findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI failed: " + .))
         | .needs_user_decision = false'
-      go remote_ci remote_ci_failed
+      # review는 원격 CI 실패도 blocking finding과 같은 수리 동의를 거친다(HM_APPROVAL=auto면 바로 진행).
+      if [[ "$WORKFLOW" == review ]]; then
+        await_repair remote_ci remote_ci_failed
+      else
+        go remote_ci remote_ci_failed
+      fi
       ;;
-    pending) finish incomplete 30 "remote CI for $head is still running${pr_url:+ ($pr_url)}; run resume to check again" ;;
+    pending) finish incomplete "remote CI for $head is still running${pr_url:+ ($pr_url)}; run resume to check again" ;;
     *)
       state_set '.findings = ["remote CI unverified: " + .remote_ci.summary]'
       go remote_ci remote_ci_unverified
@@ -1858,7 +1950,7 @@ merge() {
   IFS=$'\037' read -r url head git_pol unattended branch mp rv_since rv_issues \
     <<<"$(state_fields '(.publish.pr_url // ""), .head, .policy.git, (.policy.unattended // false), (.publish.branch // ""), (.policy.merge | tojson), '"$RV_STATE_JQ")"
   [[ "$git_pol" == merge && "$mp" != null && "$unattended" != true ]] \
-    || finish invariant_violation 40 "merge node reached although the run has no merge delivery level or is unattended"
+    || finish invariant_violation "merge node reached although the run has no merge delivery level or is unattended"
   # push 직후에는 호스트가 충돌 여부를 아직 계산 중(pending)일 때가 많다. 사람의 resume 없이 잠깐 기다렸다 다시 읽는다(#542).
   [[ "$pending_max" =~ ^[0-9]+$ ]] || pending_max=8
   [[ "$pending_wait" =~ ^[0-9]+$ ]] || pending_wait=15
@@ -1896,7 +1988,7 @@ merge() {
         # 사람이 먼저 병합했거나, 지난 시도의 병합이 늦게 반영됐다. 병합 후 검증은 그 병합 커밋으로 이어 간다.
         merged_epoch="$(iso_epoch "$f_merged_at")"
         [[ -n "$f_commit" ]] \
-          || finish incomplete 30 "the pull request is merged but the host has not reported the merge commit yet; run resume to check again"
+          || finish incomplete "the pull request is merged but the host has not reported the merge commit yet; run resume to check again"
         state_set '.merge = {commit: $f.merge_commit, base: $f.base, method: (if .merge.requested then (.merge.method // "by the runner") else "outside the runner" end),
             approvals: (.merge.approvals // []), merged_at: $f.merged_at, merged_epoch: ($e | tonumber)}' \
           --argjson f "$facts" --arg e "${merged_epoch:-$(epoch_now)}"
@@ -1982,7 +2074,7 @@ merge() {
   fi
   if [[ "$unmet" != "[]" ]]; then
     state_set '.merge = {waiting: $u, facts: $f, checked_at: $t}' --argjson u "$unmet" --argjson f "$facts" --arg t "$(now_utc)"
-    finish incomplete 30 "waiting for merge conditions on $url: $(jq -r 'join("; ")' <<<"$unmet"); run resume to check again"
+    finish incomplete "waiting for merge conditions on $url: $(jq -r 'join("; ")' <<<"$unmet"); run resume to check again"
   fi
   # 호스트 병합 명령(gh·curl)도 러너 밖 실행이라 그 뒤의 지문은 새로 구한다.
   fp_invalidate
@@ -2002,7 +2094,7 @@ merge() {
     fp_invalidate
   done
   [[ "$f_state" == MERGED && -n "$f_commit" ]] \
-    || finish incomplete 30 "the merge of $url was requested but the host does not report it merged yet; run resume to check again"
+    || finish incomplete "the merge of $url was requested but the host does not report it merged yet; run resume to check again"
   log "merged $url as $f_commit ($method)"
   go merge merged '.merge = (.merge + {commit: $f.merge_commit, base: $f.base, method: $m, merged_at: $f.merged_at, merged_epoch: ($e | tonumber)})
     | if .merge.merged_epoch == null then .merge.merged_epoch = ($n | tonumber) else . end' \
@@ -2047,7 +2139,7 @@ sync_base() {
   label="sync-base-$((n + 1))"
   log="$RUN/$label.log"
   [[ "$(state '.approval.brief_hash // ""')" == "$(state .brief_hash)" ]] \
-    || finish invariant_violation 40 "write node 'sync_base' reached without approval of the current brief"
+    || finish invariant_violation "write node 'sync_base' reached without approval of the current brief"
   if ((n >= MAX_BASE_SYNCS)); then
     base_sync_fail "base sync limit ($MAX_BASE_SYNCS) reached: the pull request still cannot merge after syncing origin/${base:-base} $n time(s); merge the base by hand or start a new run"
     return
@@ -2247,7 +2339,7 @@ watch_target_ci() {
   out="$RUN/$label.out"
   # 감시 프로세스는 노드 자식 그룹을 상태에 기록하지 않고(stop이 런의 자식으로 보지 않게), 세션 실패를 런의 종료로 바꾸지 않는다.
   run_in_group() { "$@"; }
-  finish() { status=unverified; summary="$3"; return 0; }
+  finish() { status=unverified; summary="$2"; return 0; }
   log "watching CI on $base for merge commit $commit (HM_TARGET_CI=notify)"
   if [[ -d "$REPO" ]]; then
     before="$(fingerprint)"
@@ -2334,7 +2426,7 @@ post_merge_verify() {
         run_node post_merge_verify "$label" "$(target_ci_prompt "$commit" "$base" "$mode")" "$REMOTE_CI_SCHEMA"
         out="$RUN/$label.out"
         jq -e '(.status | IN("passed", "failed", "none", "pending", "unverified")) and (.commit | type) == "string" and (.summary | type) == "string"' \
-          "$out" >/dev/null 2>&1 || finish incomplete 30 "post-merge CI output does not match the schema ($out); run resume to check again"
+          "$out" >/dev/null 2>&1 || finish incomplete "post-merge CI output does not match the schema ($out); run resume to check again"
         status="$(target_ci_status "$out" "$commit")"
         # 결과 기록과 통과 표시는 한 번에 쓴다.
         state_set '.post_merge.target_ci = ($r[0] + {status: $s, at: $t})
@@ -2343,7 +2435,7 @@ post_merge_verify() {
         case "$status" in
           passed|none) ;;
           pending)
-            [[ "$mode" == notify ]] || finish incomplete 30 "CI for the merge commit $commit is still running; run resume to check again"
+            [[ "$mode" == notify ]] || finish incomplete "CI for the merge commit $commit is still running; run resume to check again"
             # HM_TARGET_CI=notify: 기다리지 않는다. 분리 감시가 결과를 상태에 남기고 실패를 알린다. 러너는 되돌리지 않는다.
             start_target_ci_watcher
             state_set '.post_merge.target_ci.status = "tracked"
@@ -2373,7 +2465,7 @@ post_merge_verify() {
             waited=$(( ($(epoch_now) - $(state '.merge.merged_epoch // 0')) / 60 ))
             timeout="$(state '.policy.merge.deploy_timeout_minutes')"
             ((waited >= timeout)) \
-              || finish incomplete 30 "the merge commit $commit is not deployed yet (deploy check exit $rc, ${waited} of ${timeout} minutes); run resume to check again"
+              || finish incomplete "the merge commit $commit is not deployed yet (deploy check exit $rc, ${waited} of ${timeout} minutes); run resume to check again"
             fail="the merge commit $commit was not observed as deployed within $timeout minutes (deploy check: $cmd)"
           else
             fail="the smoke check failed twice after the merge (exit $rc): $cmd"
@@ -2689,9 +2781,9 @@ write_investigation_report() {
   dir="$(physical_path "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/investigations/$(investigation_repo_name)")"
   repo_dir="$(cd "$REPO" && pwd -P)"
   case "$dir/" in
-    "$repo_dir"/*) finish incomplete 30 "the investigation folder $dir is inside the repository; set HARNESS_METRICS_DIR to a folder outside it and start again" ;;
+    "$repo_dir"/*) finish incomplete "the investigation folder $dir is inside the repository; set HARNESS_METRICS_DIR to a folder outside it and start again" ;;
   esac
-  mkdir -p "$dir" 2>/dev/null || finish incomplete 30 "cannot create the investigation folder $dir"
+  mkdir -p "$dir" 2>/dev/null || finish incomplete "cannot create the investigation folder $dir"
   chmod 700 "$dir" 2>/dev/null || true
   slug="$(jq -r .slug "$out")"
   [[ "$slug" =~ $slug_re ]] || slug=investigation
@@ -2773,7 +2865,7 @@ release_fail() { # node outcome reason
 }
 release_require_approval() { # node
   [[ "$(state '.approval.brief_hash // ""')" == "$(state .brief_hash)" ]] \
-    || finish invariant_violation 40 "write node '$1' reached without approval of the current release plan"
+    || finish invariant_violation "write node '$1' reached without approval of the current release plan"
 }
 # prepare_cmd를 실행하고 바뀐 것이 있으면 릴리스 커밋으로 남긴다. 실패 이유는 $RUN/release-step.why.
 release_prepare_commit() { # label
@@ -2812,7 +2904,7 @@ release_source_moved() { # node
   local src
   src="$(state .policy.release.source)"
   GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$src" >"$RUN/source-fetch.log" 2>&1 </dev/null \
-    || finish incomplete 30 "git fetch origin $src failed before $1; run resume to check again (see $RUN/source-fetch.log)"
+    || finish incomplete "git fetch origin $src failed before $1; run resume to check again (see $RUN/source-fetch.log)"
   ! git -C "$REPO" merge-base --is-ancestor "origin/$src" HEAD
 }
 release_plan_prompt() { # latest-version
@@ -2847,7 +2939,7 @@ release_plan() {
   jq -e '(.version | type) == "string" and (.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
     and ((.open_questions | type) == "array" or ((.needs_human | type) == "array" and (.decisions | type) == "array"
       and all(.decisions[]; (.question | type) == "string" and (.choice | type) == "string" and (.rationale | type) == "string")))' \
-    "$out" >/dev/null 2>&1 || finish incomplete 30 "plan output does not match the schema ($out)"
+    "$out" >/dev/null 2>&1 || finish incomplete "plan output does not match the schema ($out)"
   version="$(state '.release.version // ""')"
   [[ -n "$version" && "$(state '.release.version_source // ""')" == flag ]] || version="$(jq -r .version "$out")"
   problem="$(release_version_problem "$version" "$tags")"
@@ -2997,7 +3089,7 @@ release_verify() {
   waited=$(( ($(epoch_now) - $(state '.merge.merged_epoch // 0')) / 60 ))
   timeout="$(state '.policy.release.verify_timeout_minutes')"
   ((waited >= timeout)) \
-    || finish incomplete 30 "the release $(state .release.tag) is not verified yet (verify_cmd exit $rc, ${waited} of ${timeout} minutes); run resume to check again"
+    || finish incomplete "the release $(state .release.tag) is not verified yet (verify_cmd exit $rc, ${waited} of ${timeout} minutes); run resume to check again"
   release_fail verify verify_failed "the release $(state .release.tag) was not verified within $timeout minutes (verify_cmd: $cmd); it is tagged and was not reverted"
 }
 release_record() {
@@ -3044,7 +3136,7 @@ release_finish() {
     why+="; finish by hand: gh pr merge ${url:-<release PR>} --merge (a merge commit, never squash), then publish $tag at the merge commit with the notes of \`$(state '.policy.release.notes_cmd // "<notes command>"')\` (gh release create $tag --target <merge commit> --notes-file <notes>, or git tag -a $tag <merge commit> -F <notes> && git push origin $tag)"
   fi
   state_set '.release.stopped_because = (if $w == "" then null else $w end) | .release.pr_url = $u | .release.merge_commit = (.merge.commit // null)' --arg w "$why" --arg u "$url"
-  finish "done" 0 "$(state '.release as $r | "release \($r.tag) (stage \($r.stage))"
+  finish "done" "$(state '.release as $r | "release \($r.tag) (stage \($r.stage))"
     + (if ($r.pr_url // "") != "" then "; PR: " + $r.pr_url else "" end)
     + (if .remote_ci then "; remote CI: " + .remote_ci.status else "" end)
     + (if $r.merge_commit then "; merged: " + $r.merge_commit[:12] + " (" + (.merge.method // "merge") + ")" else "" end)
@@ -3068,22 +3160,23 @@ execute() {
     if is_terminal "$node"; then
       case "$node" in
         fix_list)
-          finish fix_list 0 "critique only — the project has no design rule document and reference screen to score against, so nothing was changed. Fix list: $RUN/brief.md (captures: $(state .baseline.evidence_dir)). To polish with scoring, create the rules with /ai-harness:design-system-builder, or when they already exist enable the design-system stack with /harness-init --reconfigure, then start again" ;;
+          finish fix_list "critique only — the project has no design rule document and reference screen to score against, so nothing was changed. Fix list: $RUN/brief.md (captures: $(state .baseline.evidence_dir)). To polish with scoring, create the rules with /ai-harness:design-system-builder, or when they already exist enable the design-system stack with /harness-init --reconfigure, then start again" ;;
         done)
           [[ "$WORKFLOW" != release ]] || release_finish
           if [[ "$WORKFLOW" == investigate ]]; then
-            finish "done" 0 "$(state '(.investigation_report // {}) as $r
+            finish "done" "$(state '(.investigation_report // {}) as $r
               | ("investigation report: " + ($r.path // "") + (if ($r.comment // "") != "" then "; comment draft: " + $r.comment else "" end)) as $files
               | if $r.outcome == "code_fix_needed" then $files + "; code fix needed — next: " + (.handoff.command // "")
                 else "no code fix needed; " + $files end')"
           fi
           if [[ "$WORKFLOW" == polish && "$(state '.polish_outcome // ""')" == nothing_to_fix ]]; then
-            finish "done" 0 "nothing to polish$(state 'if (.items // [] | length) > 0 then ": no major item (approval auto selects major items only); the minor items are listed" else ": the critique found nothing to fix" end') in $RUN/brief.md; nothing was changed"
+            finish "done" "nothing to polish$(state 'if (.items // [] | length) > 0 then ": no major item (approval auto selects major items only); the minor items are listed" else ": the critique found nothing to fix" end') in $RUN/brief.md; nothing was changed"
           fi
-          if [[ "$WORKFLOW" == review ]]; then
-            finish "done" 0 "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')"
+          # review 전달 런(.publish 있음)은 아래 공용 요약(PR·원격 CI·병합·병합 뒤 검증)을 낸다.
+          if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
+            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')"
           fi
-          finish "done" 0 "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url elif .publish.skipped then "; " + .publish.skipped else "" end),
+          finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
           elif (.publish // {} | has("pr_url")) then "; remote CI: unverified — the project graph has no remote_ci node; sync the harness (/harness-init --sync)" else "" end),
           (if .merge.commit then "; merged: " + .merge.commit[:12] + " (" + .merge.method + ")"
@@ -3094,7 +3187,7 @@ execute() {
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" 20 "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); see $RUN/unresolved.json" ;;
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -3115,7 +3208,7 @@ execute() {
         jq -e '(.status | IN("measured", "unmeasured")) and (.screens | type) == "array" and (.rules.document | type) == "string"
           and (.rules.reference_screen | type) == "string" and (.audit.scored | type) == "boolean" and (.audit.total | type) == "number"
           and (.audit.axes | type) == "object" and (.checks | type) == "array" and (.unmeasured | type) == "array"' "$m_out" >/dev/null 2>&1 \
-          || finish incomplete 30 "measure output does not match the schema ($m_out)"
+          || finish incomplete "measure output does not match the schema ($m_out)"
         # 캡처가 없거나 증거 디렉터리 밖이면 측정하지 않은 것이다. 측정 없는 비교·판정은 하지 않는다.
         if [[ "$(jq -r .status "$m_out")" != measured ]] || ! measure_captures_present "$m_out" "$m_ev" \
           || ! jq -e --arg p "$LAYOUT_PROBE_ID" 'all(.screens[]; .layout.probe == $p and .layout.viewport.w > 0 and (.engine // "") != "")' "$m_out" >/dev/null \
@@ -3165,7 +3258,7 @@ $(state .request)$revise_note" "$DIAGNOSE_SCHEMA"
         jq -e '(.items | type) == "array" and (.needs_decision | type) == "array"
           and all(.items[]; (.id | test("^P[0-9]+$")) and (.severity | IN("major", "minor")) and (.evidence | length) > 0)
           and ([.items[].id] | length == (unique | length))' "$RUN/diagnose.out" >/dev/null 2>&1 \
-          || finish incomplete 30 "diagnose output does not match the schema, or an item has no evidence ($RUN/diagnose.out)"
+          || finish incomplete "diagnose output does not match the schema, or an item has no evidence ($RUN/diagnose.out)"
         state_set '.items = $d[0].items' --slurpfile d "$RUN/diagnose.out"
         # 규칙 문서·기준 화면이 없으면 채점 기준이 없어 통과를 판정할 수 없다. 비평과 고칠 목록까지만 낸다.
         if ! polish_has_rules; then
@@ -3240,7 +3333,7 @@ $(cat "$RUN/triage.out")$(if [[ "$WORKFLOW" == investigate ]]; then
   printf '\n\nCode baseline from the baseline node:\n%s\n\nDomain contract from the domain_docs node:\n%s' "$(cat "$RUN/baseline.out")" "$(cat "$RUN/domain_docs.out")"
 fi)" "$REPRODUCE_SCHEMA"
         jq -e '(.status | IN("reproduced", "evidence_sufficient", "blocked")) and (.evidence | type) == "array" and (.needed | type) == "array"' \
-          "$RUN/reproduce.out" >/dev/null 2>&1 || finish incomplete 30 "reproduce output does not match the schema ($RUN/reproduce.out)"
+          "$RUN/reproduce.out" >/dev/null 2>&1 || finish incomplete "reproduce output does not match the schema ($RUN/reproduce.out)"
         # 근거 없는 "재현됨"은 재현이 아니다. 근거가 비면 사람에게 넘긴다.
         if jq -e '.status != "blocked" and (.evidence | length) > 0' "$RUN/reproduce.out" >/dev/null; then
           # bug-fix는 brief로, investigate는 report로 간다.
@@ -3280,7 +3373,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         jq -e '(.outcome | IN("code_fix_needed", "no_code_fix_needed")) and (.slug | type) == "string"
           and (.summary | type) == "string" and (.summary | test("\\S")) and (.report | type) == "string" and (.report | test("\\S"))
           and (.comment | type) == "string"' "$RUN/report.out" >/dev/null 2>&1 \
-          || finish incomplete 30 "report output does not match the schema ($RUN/report.out)"
+          || finish incomplete "report output does not match the schema ($RUN/report.out)"
         write_investigation_report
         go report "$(jq -r .outcome "$RUN/report.out")"
         ;;
@@ -3309,7 +3402,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
               and all(.decisions[]; (.question | type) == "string" and (.choice | type) == "string" and (.rationale | type) == "string")))
           and ((has("acceptance_map") | not) or ((.acceptance_map | type) == "array"
             and all(.acceptance_map[]; (.criterion | type) == "string" and (.covered_by | type) == "string" and (.out_of_scope_reason | type) == "string")))' \
-          "$brief" >/dev/null 2>&1 || finish incomplete 30 "brief output does not match the schema ($brief)"
+          "$brief" >/dev/null 2>&1 || finish incomplete "brief output does not match the schema ($brief)"
         cp "$brief" "$RUN/brief.json"
         jq -r '.brief + if (.decisions // [] | length) > 0
           then "\n\n## 결정 사항\n\n" + (.decisions | map("- \(.question) → \(.choice) — \(.rationale)") | join("\n")) else "" end
@@ -3336,7 +3429,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         state_defer "$b_filter" --slurpfile bf_b "$RUN/brief.json" --arg bf_t "$b_at"
         state_defer '.brief_hash = $bh_h' --arg bh_h "$({ cat "$RUN/brief.md"; printf '%s' "$b_out"; } | git hash-object --stdin)"
         [[ "$b_checks" -gt 0 ]] \
-          || finish incomplete 30 "the brief has no verification command; revise with a check or start again with --check"
+          || finish incomplete "the brief has no verification command; revise with a check or start again with --check"
         go brief ""
         ;;
       approval)
@@ -3359,7 +3452,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
               continue
             elif has_edge approval brief_coverage_incomplete; then
               go approval brief_coverage_incomplete
-              finish user_decision 20 "approval is auto, but after $MAX_BRIEF_REWRITES rewrites the brief still does not map every completion condition ($gap); nothing was changed. Start again with the completion conditions spelled out in the request, or with HM_APPROVAL=human to judge the brief yourself (see $RUN/brief.md)"
+              finish user_decision "approval is auto, but after $MAX_BRIEF_REWRITES rewrites the brief still does not map every completion condition ($gap); nothing was changed. Start again with the completion conditions spelled out in the request, or with HM_APPROVAL=human to judge the brief yourself (see $RUN/brief.md)"
             else
               log "approval is auto, but the brief does not map every completion condition ($gap) after $MAX_BRIEF_REWRITES rewrites and the graph declares no brief_coverage_incomplete edge; waiting for a person"
             fi
@@ -3383,7 +3476,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           state_set '.approval = null | .status = "waiting_approval"'
           print_brief
           log "no item is selected; choose with revise --select \"P1,P3\": run $RUN_ID"
-          exit 10
+          exit "$(status_exit_code waiting_approval)"
         fi
         if [[ "$a_approved" == true ]]; then
           go approval user_explicitly_approved
@@ -3391,7 +3484,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           state_set '.status = "waiting_approval"'
           print_brief
           log "waiting for approval: run $RUN_ID"
-          exit 10
+          exit "$(status_exit_code waiting_approval)"
         fi
         ;;
       deliver)
@@ -3421,7 +3514,7 @@ $(brief_context)"
           continue
         fi
         fp_now
-        [[ "$FP" != "$before" ]] || finish incomplete 30 "deliver changed nothing; an approved feature cannot be done without a change"
+        [[ "$FP" != "$before" ]] || finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
         checkpoint deliver "$dl_commits"
         go deliver ""
         ;;
@@ -3440,7 +3533,7 @@ $(brief_context)"
         local before_fix denied
         if [[ "$WORKFLOW" == polish ]]; then
           [[ "$(state '.selected | length')" -gt 0 ]] \
-            || finish incomplete 30 "no item is selected to fix; choose with revise --select \"P1,P3\" and approve again"
+            || finish incomplete "no item is selected to fix; choose with revise --select \"P1,P3\" and approve again"
           if [[ "$(state '.needs_user_decision // false')" == true || "$(state .attempts)" -ge "$MAX_REPAIR" ]]; then
             go fix "$(edge_when fix user_decision)"
             continue
@@ -3463,9 +3556,9 @@ $(brief_context)"
             if [[ -n "$denied" ]]; then
               # 권한에 막혀 아무것도 못 바꾼 세션은 수리 시도가 아니다. 횟수를 되돌려 원인을 고친 뒤 resume이 같은 회차로 다시 고친다.
               state_set '.attempts -= 1'
-              finish incomplete 30 "fix changed nothing because the session was denied: $denied. This environment failure does not count as a repair attempt; allow those paths (or move the repository out of a protected folder) and run resume"
+              finish incomplete "fix changed nothing because the session was denied: $denied. This environment failure does not count as a repair attempt; allow those paths (or move the repository out of a protected folder) and run resume"
             fi
-            finish incomplete 30 "fix changed nothing; the selected items cannot be done without a change"
+            finish incomplete "fix changed nothing; the selected items cannot be done without a change"
           fi
           checkpoint "fix-$(state .attempts)"
           go fix ""
@@ -3484,8 +3577,8 @@ $(brief_context)"
         fp_now
         if [[ "$FP" == "$before_fix" ]]; then
           denied="$(session_denials fix)"
-          [[ -z "$denied" ]] || finish incomplete 30 "fix changed nothing because the session was denied: $denied. Allow those paths (or move the repository out of a protected folder) and run resume"
-          finish incomplete 30 "fix changed nothing; an approved bug fix cannot be done without a change to the cause"
+          [[ -z "$denied" ]] || finish incomplete "fix changed nothing because the session was denied: $denied. Allow those paths (or move the repository out of a protected folder) and run resume"
+          finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause"
         fi
         checkpoint fix
         go fix ""
@@ -3509,7 +3602,7 @@ $(brief_context)"
             # 실패 엣지가 없는 그래프(동기화 전)는 실패를 고칠 경로가 없다.
             printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
             state_set '.node = "user_decision"'
-            finish user_decision 20 "required checks failed and the project graph has no verify -> repair edge; sync the harness (/harness-init --sync) or fix the failures by hand; see $RUN/unresolved.json"
+            finish user_decision "required checks failed and the project graph has no verify -> repair edge; sync the harness (/harness-init --sync) or fix the failures by hand; see $RUN/unresolved.json"
           fi
           go verify required_checks_fail
         fi
@@ -3542,7 +3635,7 @@ $(jq -r --argjson s "$(state .selected)" '.items[] | select(.id as $i | $s | ind
 Design-audit: baseline $(state '.baseline.audit | if .scored then "\(.total) (A \(.axes.A) B \(.axes.B) C \(.axes.C) D \(.axes.D) E \(.axes.E)) " + .report else "not scored" end'); after the fix $(state '(.measurements | last).audit | if .scored then "\(.total) (A \(.axes.A) B \(.axes.B) C \(.axes.C) D \(.axes.D) E \(.axes.E)) " + .report else "not scored" end')" "$POLISH_REVIEW_SCHEMA"
           jq -e '(.remaining | type) == "array" and (.regressions | type) == "array" and (.new_findings | type) == "array"
             and (.needs_user_decision | type) == "boolean"' "$RUN/$r_label.out" >/dev/null 2>&1 \
-            || finish incomplete 30 "review output does not match the schema; the polish is not done ($RUN/$r_label.out)"
+            || finish incomplete "review output does not match the schema; the polish is not done ($RUN/$r_label.out)"
           problems="$(polish_verdict "$RUN/$r_label.out")"
           state_set '.polish_review = ($r[0] | {summary, remaining, regressions, new_findings}) + {problems: $p, at: $t}' \
             --slurpfile r "$RUN/$r_label.out" --argjson p "$problems" --arg t "$(now_utc)"
@@ -3596,24 +3689,28 @@ $(brief_context)" "$REVIEW_SCHEMA"
 
 You are the scope node of the change-review graph. Do not edit any file.
 Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair.
+target: local when the change under review is the work checked out here (the current branch with its commits and uncommitted changes), pull_request when the request names a pull request or another person's branch, other for anything else (a commit range, a tag, files outside the current branch).
 Return only JSON matching the schema.
 
 Request:
 $(state .request)" "$SCOPE_SCHEMA"
         jq -e '(.summary | type) == "string" and (.base | type) == "string" and (.files | type) == "array" and (.checks | type) == "array"' \
-          "$RUN/scope.out" >/dev/null 2>&1 || finish incomplete 30 "scope output does not match the schema ($RUN/scope.out)"
+          "$RUN/scope.out" >/dev/null 2>&1 || finish incomplete "scope output does not match the schema ($RUN/scope.out)"
         local base diff_base
         base="$(jq -r .base "$RUN/scope.out")"
         diff_base="$(git -C "$REPO" merge-base "$base" HEAD 2>/dev/null)" \
-          || finish incomplete 30 "the review base '$base' is not a commit in this repository; fetch it or start again with a clearer request"
+          || finish incomplete "the review base '$base' is not a commit in this repository; fetch it or start again with a clearer request"
         # 기준이 HEAD와 같아 검토할 변경이 없으면 finding 없음이 곧 통과가 된다. 대상 브랜치를 체크아웃하지 않은 경우다.
         if git -C "$REPO" diff --quiet "$diff_base" && [[ -z "$(git -C "$REPO" ls-files --others --exclude-standard)" ]]; then
-          finish incomplete 30 "nothing to review: no changes since '$base' ($diff_base); check out the branch under review or start again with the right base"
+          finish incomplete "nothing to review: no changes since '$base' ($diff_base); check out the branch under review or start again with the right base"
         fi
         jq -r --arg d "$diff_base" '.summary + "\n\nBase: \(.base) (\($d))\nChanged files:\n" + (.files | map("- " + .) | join("\n"))
           + "\n\nRequest:\n"' "$RUN/scope.out" >"$RUN/scope.md"
         state .request >>"$RUN/scope.md"
-        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)' \
+        # review 전달(#701)은 검토 대상이 이 저장소의 작업 브랜치(target local)일 때만이다. 남의 PR·다른 범위면 검토에서 끝난다.
+        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)
+          | if (.review_delivery.eligible // false) and ($s[0].target // "") != "local"
+            then .review_delivery = (.review_delivery + {eligible: false, reason: "the scope target is \($s[0].target // "not given"), not the local work branch"}) else . end' \
           --arg d "$diff_base" --slurpfile s "$RUN/scope.out"
         go scope ""
         ;;
@@ -3652,8 +3749,9 @@ $(brief_context)" "$REVIEW_SCHEMA"
         route_review re_review
         ;;
       ui_review)
-        local ui_label ui_out evidence
-        ui_label="ui-review-$(state .attempts)"
+        local ui_label ui_out evidence ui_attempts ui_deliver
+        IFS=$'\037' read -r ui_attempts ui_deliver <<<"$(state_fields '.attempts, (.review_delivery.eligible // false)')"
+        ui_label="ui-review-$ui_attempts"
         evidence="$RUN/$ui_label"
         # resume이 같은 시도를 다시 돌 때 이전 캡처가 이번 근거로 섞이지 않게 한다.
         rm -rf "${RUN:?}/$ui_label"
@@ -3680,7 +3778,7 @@ $(state '.ui_scenarios | map("- " + .) | join("\n")')
 $(brief_context)" "$UI_REVIEW_SCHEMA"
         ui_out="$RUN/$ui_label.out"
         jq -e '(.status | IN("verified", "issues", "unverified")) and (.blocking_findings | type) == "array" and (.unverified | type) == "array"' "$ui_out" >/dev/null 2>&1 \
-          || finish incomplete 30 "ui_review output does not match the schema; the change is not done ($ui_out)"
+          || finish incomplete "ui_review output does not match the schema; the change is not done ($ui_out)"
         state_set '.ui_review = ($r[0] | {status, summary, unverified, evidence_dir: $e,
           engines: ([.scenarios[]? | select((.not_renderable_reason // "") == "") | .engine // "" | select(. != "")] | unique)})' --slurpfile r "$ui_out" --arg e "$evidence"
         # 검증하지 못했는데 문제만 적은 경우도 사람에게 넘긴다. issues인데 발견 사항이 비면 검증 근거가 없는 것이다.
@@ -3706,7 +3804,11 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
               | (.ui_review.summary | sub("\\s+\\z"; "")) + (if ($alt | length) > 0 then "; not renderable: " + ($alt | join("; ")) else "" end)
                 + (if (.ui_review.engines | length) > 0 then "; rendered in: " + (.ui_review.engines | join(", ")) else "" end))' \
             --arg t "$(worktree_tree)" --slurpfile r "$ui_out"
-          go ui_review ui_verified
+          if [[ "$ui_deliver" == true ]] && has_edge ui_review ui_verified_and_delivery; then
+            review_delivery_go ui_review ui_verified_and_delivery
+          else
+            go ui_review ui_verified
+          fi
         elif [[ "$(state .ui_review.status)" == issues && "$(jq '.blocking_findings | length' "$ui_out")" -gt 0 ]]; then
           state_set '.findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' --slurpfile r "$ui_out"
           if [[ "$WORKFLOW" != review ]]; then
@@ -3738,12 +3840,12 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
             # review 그래프는 repair에서 사람에게 가는 엣지가 없다(한도는 re_review가 본다). 검증 실패가 한도까지 반복되면 여기서 넘긴다.
             printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
             state_set '.node = "user_decision"'
-            finish user_decision 20 "a person must decide: $(state '.repair_stall // empty' | grep . || printf 'the repair limit (%s) was reached with blocking findings left' "$MAX_REPAIR"); see $RUN/unresolved.json"
+            finish user_decision "a person must decide: $(state '.repair_stall // empty' | grep . || printf 'the repair limit (%s) was reached with blocking findings left' "$MAX_REPAIR"); see $RUN/unresolved.json"
           fi
           go repair "$escalate"
           continue
         fi
-        state_set '.attempts += 1 | .repaired_findings = .findings'
+        state_set '.attempts += 1 | .repaired_findings = .findings | if .workflow == "review" then .repaired_all = ((.repaired_all // []) + .findings) else . end'
         fp_now
         before_fix="$FP"
         run_node repair "repair-$(state .attempts)" "$CONTEXT
@@ -3761,7 +3863,7 @@ $(brief_context)"
           denied="$(session_denials "repair-$(state .attempts)")"
           if [[ -n "$denied" ]]; then
             state_set '.attempts -= 1'
-            finish incomplete 30 "repair changed nothing because the session was denied: $denied. This environment failure does not count as a repair attempt; allow those paths (or move the repository out of a protected folder) and run resume"
+            finish incomplete "repair changed nothing because the session was denied: $denied. This environment failure does not count as a repair attempt; allow those paths (or move the repository out of a protected folder) and run resume"
           fi
         fi
         checkpoint "repair-$(state .attempts)"
@@ -3801,7 +3903,7 @@ $(brief_context)"
       post_merge_verify)
         post_merge_verify
         ;;
-      *) finish invariant_violation 40 "the driver has no handler for graph node '$node'" ;;
+      *) finish invariant_violation "the driver has no handler for graph node '$node'" ;;
     esac
   done
 }
@@ -4008,15 +4110,43 @@ case "$CMD" in
     fi
     approval_setting="$(approval_mode)" || exit 2
     read -r approval approval_source <<<"$approval_setting"
+    # review 전달(#701): 개인 단계가 merge·deploy이고 검토 대상이 이 저장소에 체크아웃한 작업 브랜치면, 검토 통과 뒤 feature와 같이
+    # publish → remote_ci → merge → post_merge_verify로 잇는다. 판정은 결정적 검사만 쓰고(scope 노드의 target이 local인지도 뒤에서 본다),
+    # 결과·이유는 상태 .review_delivery에 남긴다. 조건이 맞지 않으면 지금처럼 검토에서 끝난다(커밋·push 없음).
+    review_delivery=null review_delivers=""
+    if [[ "$WORKFLOW" == review ]]; then
+      rd_reason="" rd_level=""
+      read -r rd_level _ <<<"$(delivery_level)" || true
+      rd_branch="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+      rd_base="$manifest_base"
+      [[ -n "$rd_base" ]] || { rd_base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"; rd_base="${rd_base#origin/}"; }
+      if [[ "$rd_level" != merge && "$rd_level" != deploy ]]; then
+        rd_reason="the delivery level is ${rd_level:-not set} (merge or deploy delivers a review)"
+      elif [[ "$git_policy" != pr-only ]]; then
+        rd_reason="git_policy '${manifest_git_policy:-unset}' does not open pull requests"
+      elif ! has_edge classify no_blocking_findings_and_delivery; then
+        rd_reason="the project review graph has no delivery edge; sync the harness (/harness-init --sync)"
+      elif [[ -z "$rd_branch" ]]; then
+        rd_reason="HEAD is detached, not a work branch"
+      elif [[ -z "$rd_base" ]]; then
+        rd_reason="no base branch (merge_policy.base or origin/HEAD) to deliver to"
+      elif [[ "$rd_branch" == "$rd_base" ]]; then
+        rd_reason="HEAD is the base branch $rd_base, not a work branch"
+      elif [[ "$REQUEST" =~ /(pull|pull-requests|merge_requests)/[0-9]+ ]]; then
+        rd_reason="the request names a pull request (${BASH_REMATCH[0]}); a review of another pull request is not delivered"
+      fi
+      [[ -n "$rd_reason" ]] || review_delivers=1
+      review_delivery="$(jq -cn --arg l "$rd_level" --arg r "$rd_reason" '{eligible: ($r == ""), level: (if $l == "" then null else $l end)} + (if $r == "" then {} else {reason: $r} end)')"
+    fi
     target_ci="wait" target_ci_source="default"
-    if [[ -n "$commits_workflow" ]]; then
+    if [[ -n "$commits_workflow$review_delivers" ]]; then
       target_ci_choice="$(target_ci_setting)" || exit 2
       read -r target_ci target_ci_source <<<"$target_ci_choice"
     fi
     # 병합 여부는 개인 자동화 단계만 정한다. 없으면 PR까지다. 저장소 git_policy는 커밋·PR 범위만 정한다:
     # pr-only → PR(단계가 merge·deploy면 러너가 병합), direct → PR 없이 push(병합할 PR이 없다), 그 밖 → 커밋하지 않는다.
     delivery=null
-    if [[ -n "$commits_workflow" ]] && read -r level level_source <<<"$(delivery_level)" && [[ -n "$level" ]]; then
+    if [[ -n "$commits_workflow$review_delivers" ]] && read -r level level_source <<<"$(delivery_level)" && [[ -n "$level" ]]; then
       [[ "$level" =~ ^(pr|merge|deploy)$ ]] \
         || { printf '%s in ~/.ai-harness/config is "%s"; the delivery level must be pr, merge, or deploy\n' "${level_source%%:*}" "$level" >&2; exit 2; }
       note=""
@@ -4056,7 +4186,7 @@ case "$CMD" in
     if [[ "$WORKFLOW" == release && "$git_policy" == merge ]]; then
       # 릴리스 병합의 기준은 release_policy.base다(merge_policy.base는 기능 PR의 기준). 병합 뒤에는 병합 커밋의 CI만 보고, 배포 확인은 verify 노드가 한다.
       merge_policy="$(jq -c '{verify: ["target_ci"], deploy_check_cmd: "", deploy_timeout_minutes: 60, smoke_cmd: "", base: .base, target_ci: "wait", target_ci_source: "release"}' <<<"$release_policy")"
-    elif [[ "$git_policy" == merge && -n "$commits_workflow" ]]; then
+    elif [[ "$git_policy" == merge && -n "$commits_workflow$review_delivers" ]]; then
       # 기준 브랜치·배포·스모크 명령과 쓸 수 있는 검증은 저장소 사실이다. 병합 조건·방식은 merge 노드가 호스트에서 읽는다.
       # merge는 타깃 CI까지, deploy는 저장소에 있는 배포·스모크(·재발 추적)까지.
       merge_policy="$(jq -c --arg lvl "$level" '(.merge_policy // {}) as $r
@@ -4095,7 +4225,7 @@ case "$CMD" in
     fi
     # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
     final_gate_mode=local
-    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
+    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
       final_gate_mode=remote_ci
     fi
     monitor_error=null
@@ -4119,7 +4249,7 @@ case "$CMD" in
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
       --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" \
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
-      --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" \
+      --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
       --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
@@ -4130,7 +4260,7 @@ case "$CMD" in
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate},
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
-        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
+        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
         | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}' >"$STATE"
     ;;
@@ -4149,6 +4279,11 @@ case "$CMD" in
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
     stop_run "${REASON:-stopped with the stop command}"
     ;;
+  wait)
+    # 읽기 전용이라 Claude 설정 디렉터리 검사를 하지 않고, 아래 진행 안내·스키마 쓰기 전에 결과 한 줄로 끝난다.
+    [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+    wait_run "$WAIT_TIMEOUT"
+    ;;
   resume|approve|revise|status)
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
     [[ "$CMD" == status ]] || refuse_claude_protected "$RUN_RUNTIME"
@@ -4165,7 +4300,8 @@ case "$CMD" in
   *) usage ;;
 esac
 # 실행을 이어 가는 명령마다 진행 파일 경로를 알린다. 새 세션에서 resume만 부른 에이전트도 모니터할 경로를 얻는다.
-if [[ "$CMD" != status ]]; then
+# status·wait은 실행을 잇지 않는다(wait은 위 분기에서 결과 한 줄로 끝난다).
+if [[ "$CMD" != status && "$CMD" != wait ]]; then
   log "run $RUN_ID · progress: $RUN/progress.log · follow with: bash $(printf '%q' "$SCRIPT_DIR/$(basename "$0")") watch --workflow $WORKFLOW --repo $(printf '%q' "$REPO")"
 fi
 if [[ "$CMD" == start ]]; then
@@ -4214,9 +4350,9 @@ cat >"$INSPECT_SCHEMA" <<'EOF'
   "ui_scenarios":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","base","files","checks"],
+{"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],
  "properties":{"summary":{"type":"string"},"base":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
-  "checks":{"type":"array","items":{"type":"string"}}}}
+  "checks":{"type":"array","items":{"type":"string"}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
 EOF
 cat >"$REPORT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["outcome","slug","summary","report","comment"],
@@ -4468,7 +4604,7 @@ case "$CMD" in
       state_set '.status = "waiting_approval"'
       print_brief
       log "selection changed to $(jq -r 'join(", ")' <<<"$sel"); waiting for approval: run $RUN_ID"
-      exit 10
+      exit "$(status_exit_code waiting_approval)"
     fi
     state_set '.feedback = $f | .brief_rewrites = 0' --arg f "$FEEDBACK"
     go "$node" "$revise_edge"
@@ -4477,14 +4613,14 @@ case "$CMD" in
     [[ "$(state .status)" == waiting_approval ]] || { printf 'nothing to approve (node: %s)\n' "$(state .node)" >&2; exit 2; }
     check_baseline
     # 에이전트의 Bash 도구·codex exec에는 제어 터미널이 없어 여기서 열리지 않는다.
-    (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit 10; }
+    (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit "$(status_exit_code waiting_approval)"; }
     exec 3<>/dev/tty
     print_brief >&3
     printf '\nApprove this and allow file changes? [y/N] ' >&3
     answer=""
     IFS= read -r answer <&3 || true
     exec 3>&-
-    [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]] || { log "not approved; revise or start again"; exit 10; }
+    [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]] || { log "not approved; revise or start again"; exit "$(status_exit_code waiting_approval)"; }
     record_approval "$(jq -n --arg t "$(now_utc)" '{source:"terminal", at:$t}')"
     ;;
 esac

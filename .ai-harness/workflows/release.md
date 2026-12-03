@@ -1,6 +1,6 @@
 # Release — ai-harness
 
-노드·전이의 계약은 `.ai-harness/workflows/release-graph.json`이 단일 출처다. 이 문서는 그 그래프를 이 저장소에서 실행할 때 쓰는 **프로젝트 사실**만 적는다. 저장소 사실(브랜치·접두어·확장점 명령)은 `.ai-harness/harness.json`의 `release_policy`에 있고, 러너(`.ai-harness/workflows/workflow-driver.sh start --workflow release --version <x.y.z>`)가 읽는다. 사람 절차의 원본은 `CONTRIBUTING.md` "릴리스"다.
+노드·전이의 계약은 `.ai-harness/workflows/release-graph.json`이 단일 출처다. 이 문서는 그 그래프를 이 저장소에서 실행할 때 쓰는 **프로젝트 사실**만 적는다. 저장소 사실(브랜치·접두어·확장점 명령)은 `.ai-harness/harness.json`의 `release_policy`에 있고, 러너(`.ai-harness/workflows/workflow-driver.sh start --workflow release --version <x.y.z>`)가 읽는다. 실행 중인 런은 `workflow-driver.sh stop [--run <id>]`로만 멈춘다(그 런이 기록한 프로세스만 끈다). `pkill`·`killall`·`pgrep -f` 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다. 러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>]`로 기다린다(도구의 백그라운드 실행으로 돌려 완료 알림을 받는다). `pgrep -f`·명령줄 패턴으로 기다리지 않는다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸린다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)은 `status`에 보이고 `resume`으로 잇는다. 사람 절차의 원본은 `CONTRIBUTING.md` "릴리스"다.
 
 ## 1. 버전
 

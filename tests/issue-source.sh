@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# 이슈 소스 어댑터(scripts/issue-source.sh): 출처 판별·설정 해석·GitHub(가짜 gh)·Jira(HM_ISSUE_HTTP 스텁)·command 어댑터의
+# 공통 형식(fetch·candidates·comments), set_state 상태 어휘·라벨 교체·완료 이슈 보호, comment·link_pr.
+# 실제 GitHub·Jira는 부르지 않는다. 자격증명은 env -u로 지우고 가짜 settings.json에서만 읽는다.
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+IS_FIX="$ROOT/tests/fixtures/issue-source"
+IS_DATA="$TEST_TMP/is-data"
+IS_STUB="$TEST_TMP/is-stub"
+IS_REPO="$TEST_TMP/is-repo"
+IS_SETTINGS="$TEST_TMP/is-settings.json"
+mkdir -p "$IS_DATA" "$IS_STUB/bin"
+make_repo "$IS_REPO" git@github.com:acme/svc.git
+mkdir -p "$IS_REPO/.ai-harness"
+printf '{"project_id":"is-svc"}\n' >"$IS_REPO/.ai-harness/harness.json"
+printf '{}\n' >"$IS_SETTINGS"
+export IS_STUB IS_FIX
+
+cat >"$IS_STUB/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IS_STUB/gh.log"
+case "$1 $2" in
+  "issue view")
+    if [[ "$*" == *"--json comments"* ]]; then cat "$IS_FIX/gh-comments.json"; else cat "${IS_GH_VIEW:-$IS_FIX/gh-issue-42.json}"; fi ;;
+  "issue list") cat "$IS_FIX/gh-list.json" ;;
+  "issue edit")
+    # 실제 gh처럼 저장소에 없는 라벨은 붙이지 못한다
+    prev=""
+    for a in "$@"; do
+      if [[ "$prev" == --add-label ]] && ! grep -qxF -- "$a" "$IS_STUB/gh-labels" 2>/dev/null; then
+        echo "'$a' not found" >&2; exit 1
+      fi
+      prev="$a"
+    done ;;
+  "issue close") : ;;
+  "label list") jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$IS_STUB/gh-labels" 2>/dev/null || echo '[]' ;;
+  "label create") printf '%s\n' "$3" >>"$IS_STUB/gh-labels" ;;
+  "issue comment") echo "https://github.com/acme/svc/issues/42#issuecomment-1" ;;
+  *) echo "unexpected gh $*" >&2; exit 9 ;;
+esac
+EOF
+cat >"$IS_STUB/http" <<'EOF'
+#!/usr/bin/env bash
+# $1=METHOD $2=URL [$3=body]
+printf '%s %s\n' "$1" "$2" >>"$IS_STUB/http.log"
+printf '%s\n' "$*" >>"$IS_STUB/http-args.log"
+case "$1 $2" in
+  "GET "*/rest/api/3/issue/ABC-123/transitions) cat "$IS_FIX/jira-transitions.json" ;;
+  "POST "*/rest/api/3/issue/ABC-123/transitions) : ;;
+  "GET "*/rest/api/3/issue/ABC-123/comment*) cat "$IS_FIX/jira-comments.json" ;;
+  "POST "*/rest/api/3/issue/ABC-123/comment) echo '{"id":"9"}' ;;
+  "POST "*/rest/api/3/issue/ABC-123/remotelink) echo '{"id":1}' ;;
+  "PUT "*/rest/api/3/issue/ABC-123) : ;;
+  "GET "*/rest/api/3/issue/ABC-123*) cat "${IS_JIRA_ISSUE:-$IS_FIX/jira-issue.json}" ;;
+  "POST "*/rest/api/3/search/jql)
+    if [[ "${3:-}" == *tok2* ]]; then cat "$IS_FIX/jira-search-2.json"; else cat "$IS_FIX/jira-search-1.json"; fi ;;
+  *) echo "unexpected $1 $2" >&2; exit 9 ;;
+esac
+EOF
+chmod +x "$IS_STUB/bin/gh" "$IS_STUB/http"
+
+is_run() { # 저장소 안에서 scripts/issue-source.sh 실행. IS_CWD로 다른 저장소
+  (cd "${IS_CWD:-$IS_REPO}" && env -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u GH_HOST -u HM_ISSUE_RE \
+    HARNESS_METRICS_DIR="$IS_DATA" HARNESS_CLAUDE_SETTINGS="$IS_SETTINGS" HM_ISSUE_HTTP="$IS_STUB/http" \
+    PATH="$IS_STUB/bin:$PATH" "$ROOT/scripts/issue-source.sh" "$@")
+}
+is_reset_logs() { rm -f "$IS_STUB/gh.log" "$IS_STUB/http.log" "$IS_STUB/http-args.log"; touch "$IS_STUB/gh.log" "$IS_STUB/http.log" "$IS_STUB/http-args.log"; }
+is_local() { mkdir -p "$IS_DATA/issues"; printf '%s\n' "$1" >"$IS_DATA/issues/is-svc.json"; }
+is_local_rm() { rm -f "$IS_DATA/issues/is-svc.json"; }
+is_manifest() { printf '%s\n' "$1" >"$IS_REPO/.ai-harness/harness.json"; }
+is_jira_creds() {
+  jq -n '{env:{JIRA_BASE_URL:"https://acme.atlassian.net",ATLASSIAN_USER:"bot@example.com",ATLASSIAN_API_TOKEN:"tok-SECRET-123"}}' >"$IS_SETTINGS"
+}
+is_reset_logs
+
+# 1. 번호·키 판별
+out="$(is_run detect 42)"
+assert_eq '{"source":"github","id":"42"}' "$out" "detect 42"
+out="$(is_run detect '#42')"
+assert_eq '{"source":"github","id":"42"}' "$out" "detect #42"
+out="$(is_run detect ABC-123)"
+assert_eq '{"source":"jira","id":"ABC-123"}' "$out" "detect ABC-123"
+pass "issue-source detect: number and key"
+
+# 2. URL 판별 — 호스트와 경로로 고르고 모르는 것은 exit 2
+out="$(is_run detect https://github.com/acme/svc/issues/7)"
+assert_eq github "$(jq -r .source <<<"$out")" "github url source"
+assert_eq 7 "$(jq -r .id <<<"$out")" "github url id"
+out="$(is_run detect https://acme.atlassian.net/browse/ABC-9)"
+assert_eq '{"source":"jira","id":"ABC-9"}' "$out" "jira url"
+rc=0; is_run detect https://example.com/acme/svc/issues/7 >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "unknown host url"
+rc=0; is_run detect foo >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "unknown ref"
+pass "issue-source detect: urls"
+
+# 3. 설정이 없으면 origin의 GitHub 저장소가 기본값, GitHub가 아니면 exit 5
+out="$(is_run config)"
+assert_eq github "$(jq -r .source <<<"$out")" "default source"
+assert_eq acme/svc "$(jq -r .repo <<<"$out")" "default repo"
+assert_eq default "$(jq -r .from <<<"$out")" "default origin"
+make_repo "$TEST_TMP/is-gitlab" git@gitlab.example.com:acme/svc.git
+rc=0; IS_CWD="$TEST_TMP/is-gitlab" is_run config >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "non-github origin has no config"
+pass "issue-source config: origin github default"
+
+# 4. Jira는 설정 없이 쓰지 않는다 — HTTP 호출 없음
+is_jira_creds
+is_reset_logs
+rc=0; err="$(is_run fetch ABC-123 2>&1 >/dev/null)" || rc=$?
+assert_eq 5 "$rc" "jira without config"
+assert_contains "$err" "Jira 설정 없음" "jira without config message"
+assert_eq "" "$(cat "$IS_STUB/http.log")" "no http call without jira config"
+pass "issue-source jira requires explicit config"
+
+# 5. 로컬 파일이 manifest보다 앞서고, 깨진 로컬 파일은 manifest로 넘어가지 않는다
+is_manifest '{"project_id":"is-svc","issue_source":{"source":"github","repo":"acme/from-manifest"}}'
+out="$(is_run config)"
+assert_eq acme/from-manifest "$(jq -r .repo <<<"$out")" "manifest config"
+assert_eq manifest "$(jq -r .from <<<"$out")" "manifest origin"
+is_local '{"source":"github","repo":"acme/from-local"}'
+out="$(is_run config)"
+assert_eq acme/from-local "$(jq -r .repo <<<"$out")" "local config wins"
+assert_eq local "$(jq -r .from <<<"$out")" "local origin"
+is_local '{"repo":"acme/no-source"}'
+rc=0; is_run config >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "local without source"
+is_local 'not json'
+rc=0; is_run config >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "broken local file"
+is_local_rm
+is_manifest '{"project_id":"is-svc"}'
+pass "issue-source config priority"
+
+# 6. GitHub fetch — 공통 형식 아홉 키, bug 라벨 → bug-fix, 수용 기준 절의 체크박스 항목
+is_reset_logs
+out="$(is_run fetch 42)"
+assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "gh fetch keys"
+assert_eq '42|github|bug-fix|alice|Login fails' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "gh fetch fields"
+assert_eq '["로그인 성공 시 홈으로 이동","실패 시 오류 표시"]' "$(jq -c .acceptance <<<"$out")" "gh acceptance"
+assert_eq '["bug","harness:queued"]' "$(jq -c .labels <<<"$out")" "gh labels"
+assert_contains "$(cat "$IS_STUB/gh.log")" "issue view 42" "gh view called"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--repo acme/svc" "gh repo from origin"
+jq '.labels=[{name:"enhancement"}] | .body="본문만"' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-feature.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-feature.json" is_run fetch 42)"
+assert_eq feature "$(jq -r .type <<<"$out")" "gh feature type"
+assert_eq '[]' "$(jq -c .acceptance <<<"$out")" "gh no acceptance"
+pass "issue-source github fetch"
+
+# 7. GitHub candidates — since 이전 제외, 생성 오름차순, 허용 라벨·작성자 필터
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["12","11"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates since and order"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","body","id","labels","source","title","type","url"])' <<<"$out")" "gh candidates common shape"
+assert_contains "$(cat "$IS_STUB/gh.log")" "created:>=2026-11-01T00:00:00Z" "gh search since"
+is_local '{"source":"github","repo":"acme/svc","labels":["auto"]}'
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["11"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates label filter"
+is_local '{"source":"github","repo":"acme/svc","authors":["bob"]}'
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["12"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates author filter"
+rc=0; is_run candidates >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "candidates without since"
+is_local_rm
+pass "issue-source github candidates"
+
+# 8. Jira fetch — ADF 평문, taskItem·수용 기준 절·체크리스트 필드, 자격증명은 settings .env에서, 토큰은 인자에 없음
+JIRA_CFG='{"source":"jira","jql":"project = ABC","acceptance_field":"customfield_10100"}'
+is_local "$JIRA_CFG"
+is_reset_logs
+out="$(is_run fetch ABC-123)"
+assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "jira fetch keys"
+assert_eq 'ABC-123|jira|bug-fix|Alice|로그인 실패' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "jira fetch fields"
+assert_eq 'https://acme.atlassian.net/browse/ABC-123' "$(jq -r .url <<<"$out")" "jira url"
+assert_contains "$(jq -r .body <<<"$out")" "로그인이 실패한다" "jira adf body"
+assert_eq '["토큰 갱신","오류 메시지","세션 유지","필드 기준 A","필드 기준 B"]' "$(jq -c .acceptance <<<"$out")" "jira acceptance"
+assert_contains "$(cat "$IS_STUB/http.log")" "GET https://acme.atlassian.net/rest/api/3/issue/ABC-123" "jira issue url"
+[[ "$(cat "$IS_STUB/http-args.log")" != *tok-SECRET-123* ]] || fail "jira token leaked into http args"
+printf '{}\n' >"$IS_SETTINGS"
+rc=0; is_run fetch ABC-123 >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "jira without credentials"
+is_jira_creds
+pass "issue-source jira fetch"
+
+# 9. Jira candidates — 설정 jql + created >=, nextPageToken으로 두 페이지, jql 없으면 exit 4
+is_reset_logs
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["ABC-1","ABC-2"]' "$(jq -c 'map(.id)' <<<"$out")" "jira candidates pages"
+assert_eq 'feature|bug-fix|acc-2' "$(jq -r '[.[0].type,.[1].type,.[1].author]|join("|")' <<<"$out")" "jira candidates normalized"
+args="$(cat "$IS_STUB/http-args.log")"
+assert_contains "$args" "(project = ABC) AND created >=" "jira jql"
+assert_contains "$args" "ORDER BY created ASC" "jira jql order"
+assert_contains "$args" "tok2" "jira next page token"
+is_local '{"source":"jira"}'
+rc=0; is_run candidates --since 2026-11-01T00:00:00Z >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "jira candidates without jql"
+is_local "$JIRA_CFG"
+pass "issue-source jira candidates"
+
+# 10. command 어댑터 — 저장소 안 상대 경로 스크립트의 출력을 공통 형식으로, 절대·상위 경로 거부, JSON 아님 exit 3
+mkdir -p "$IS_REPO/scripts"
+cp "$IS_FIX/fake-tracker.sh" "$IS_REPO/scripts/fake-tracker.sh"
+is_local '{"source":"command","command":"scripts/fake-tracker.sh","hosts":["tracker.example.com"]}'
+out="$(is_run fetch 7)"
+assert_eq '["acceptance","author","body","id","labels","source","title","type","url"]' "$(jq -c 'keys' <<<"$out")" "command fetch keys"
+assert_eq '7|command|bug-fix|carol|T 7' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "command fetch fields"
+out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["1","2"]' "$(jq -c 'map(.id)' <<<"$out")" "command candidates"
+assert_eq '["a"]' "$(jq -c '.[1].acceptance' <<<"$out")" "command candidates acceptance"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","body","id","labels","source","title","type","url"] and .source == "command")' <<<"$out")" "command candidates shape"
+out="$(is_run detect https://tracker.example.com/t/2)"
+assert_eq command "$(jq -r .source <<<"$out")" "command host detect"
+rc=0; FAKE_TRACKER_MODE=bad is_run fetch 7 >/dev/null 2>&1 || rc=$?
+assert_eq 3 "$rc" "command non-json output"
+is_local '{"source":"command","command":"/bin/x"}'
+rc=0; is_run fetch 7 >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "command absolute path"
+is_local '{"source":"command","command":"../x"}'
+rc=0; is_run fetch 7 >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "command parent path"
+is_local_rm
+pass "issue-source command adapter"
+
+# 11. GitHub set_state — 상태 라벨 하나만, 이미 그 상태·닫힌 이슈는 쓰지 않음, done은 닫지 않음, 접두어 설정, 어휘 밖 exit 2
+is_reset_logs
+out="$(is_run set_state 42 working)"
+assert_eq 1 "$(grep -c '^issue edit' "$IS_STUB/gh.log")" "gh edit once"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--add-label harness:working --remove-label harness:queued" "gh label swap"
+assert_eq true "$(jq -r .changed <<<"$out")" "gh changed"
+jq '.labels=[{name:"bug"},{name:"harness:working"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-working.json"
+is_reset_logs
+out="$(IS_GH_VIEW="$TEST_TMP/gh-working.json" is_run set_state 42 working)"
+assert_eq 0 "$(grep -c '^issue edit' "$IS_STUB/gh.log" || true)" "gh already no edit"
+assert_eq 'false|already' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "gh already"
+jq '.state="CLOSED"' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-closed.json"
+is_reset_logs
+out="$(IS_GH_VIEW="$TEST_TMP/gh-closed.json" is_run set_state 42 needs-info)"
+assert_eq 0 "$(grep -c '^issue edit' "$IS_STUB/gh.log" || true)" "gh closed no edit"
+assert_eq 'false|done' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "gh closed"
+is_reset_logs
+is_run set_state 42 'done' >/dev/null
+assert_contains "$(cat "$IS_STUB/gh.log")" "--add-label harness:done" "gh done label"
+assert_eq 0 "$(grep -c '^issue close' "$IS_STUB/gh.log" || true)" "gh done does not close"
+is_local '{"source":"github","repo":"acme/svc","state_label_prefix":"bot/"}'
+is_reset_logs
+is_run set_state 42 needs-info >/dev/null
+assert_contains "$(cat "$IS_STUB/gh.log")" "--add-label bot/needs-info" "gh custom prefix"
+is_local_rm
+for bad in in_progress blocked pr_open needs_human; do
+  is_reset_logs
+  rc=0; is_run set_state 42 "$bad" >/dev/null 2>&1 || rc=$?
+  assert_eq 2 "$rc" "gh unknown state $bad"
+  assert_eq "" "$(cat "$IS_STUB/gh.log")" "gh unknown state $bad makes no call"
+done
+pass "issue-source github set_state"
+
+# 11g. GitHub set_state — 저장소에 상태 라벨이 없으면 edit 전에 만들고, 있으면 만들지 않는다
+rm -f "$IS_STUB/gh-labels"
+is_reset_logs
+out="$(is_run set_state 42 working)"
+assert_eq true "$(jq -r .changed <<<"$out")" "gh missing label changed"
+assert_eq 1 "$(grep -c '^label create harness:working ' "$IS_STUB/gh.log" || true)" "gh missing label created"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--repo acme/svc" "gh label create repo"
+assert_eq "label create" "$(grep -E '^(label create|issue edit)' "$IS_STUB/gh.log" | head -1 | cut -d' ' -f1-2)" "gh label created before edit"
+is_reset_logs
+is_run set_state 42 working >/dev/null
+assert_eq 0 "$(grep -c '^label create' "$IS_STUB/gh.log" || true)" "gh existing label not recreated"
+assert_eq 1 "$(grep -c '^issue edit' "$IS_STUB/gh.log")" "gh existing label edit"
+pass "issue-source github set_state creates missing label"
+
+# 12. Jira set_state — statusCategory 기준 전환(비표준 이름), harness- 라벨 하나만, 완료 이슈 보호, 어휘 밖 exit 2
+is_local "$JIRA_CFG"
+jira_issue() { # $1=category $2=labels json → IS_JIRA_ISSUE 파일
+  jq --arg c "$1" --argjson l "$2" '.fields.status.statusCategory.key=$c | .fields.labels=$l' "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-state.json"
+}
+export IS_JIRA_ISSUE="$TEST_TMP/jira-state.json"
+jira_issue new '["backend","harness-queued"]'
+is_reset_logs
+out="$(is_run set_state ABC-123 working)"
+assert_contains "$(cat "$IS_STUB/http-args.log")" '/rest/api/3/issue/ABC-123/transitions {"transition":{"id":"21"}}' "jira indeterminate transition"
+assert_eq 1 "$(grep -c '^PUT ' "$IS_STUB/http.log")" "jira label put"
+put="$(grep '^PUT ' "$IS_STUB/http-args.log")"
+assert_contains "$put" '{"add":"harness-working"}' "jira working label"
+assert_contains "$put" '{"remove":"harness-queued"}' "jira queued removed"
+assert_eq true "$(jq -r .changed <<<"$out")" "jira working changed"
+jira_issue indeterminate '["backend","harness-working"]'
+is_reset_logs
+out="$(is_run set_state ABC-123 working)"
+assert_eq 0 "$(grep -c -E '^(POST|PUT) ' "$IS_STUB/http.log" || true)" "jira already no write"
+assert_eq 'false|already' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "jira already"
+jira_issue 'done' '["harness-working"]'
+is_reset_logs
+out="$(is_run set_state ABC-123 failed)"
+assert_eq 0 "$(grep -c -E '^(POST|PUT) ' "$IS_STUB/http.log" || true)" "jira done no write"
+assert_eq 'false|done' "$(jq -r '[.changed,.reason]|join("|")' <<<"$out")" "jira done category"
+jira_issue indeterminate '["backend","harness-working"]'
+is_reset_logs
+is_run set_state ABC-123 pr-open >/dev/null
+assert_eq 0 "$(grep -c '^POST ' "$IS_STUB/http.log" || true)" "jira pr-open no transition"
+assert_eq 1 "$(grep -c '^PUT ' "$IS_STUB/http.log")" "jira pr-open one put"
+put="$(grep '^PUT ' "$IS_STUB/http-args.log")"
+assert_contains "$put" '{"add":"harness-pr-open"}' "jira pr-open label"
+assert_contains "$put" '{"remove":"harness-working"}' "jira pr-open removes working"
+[[ "$put" != *backend* ]] || fail "jira non-state label touched"
+is_reset_logs
+is_run set_state ABC-123 'done' >/dev/null
+assert_eq 0 "$(grep -c '^POST ' "$IS_STUB/http.log" || true)" "jira done no transition"
+assert_contains "$(grep '^PUT ' "$IS_STUB/http-args.log")" '{"add":"harness-done"}' "jira done label"
+is_reset_logs
+is_run set_state ABC-123 queued >/dev/null
+assert_eq 0 "$(grep -c '^POST ' "$IS_STUB/http.log" || true)" "jira queued no transition"
+assert_contains "$(grep '^PUT ' "$IS_STUB/http-args.log")" '{"add":"harness-queued"}' "jira queued label"
+is_reset_logs
+rc=0; is_run set_state ABC-123 in_progress >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "jira unknown state"
+assert_eq "" "$(cat "$IS_STUB/http.log")" "jira unknown state no call"
+unset IS_JIRA_ISSUE
+pass "issue-source jira set_state"
+
+# 13. comment — GitHub body-file, Jira ADF doc
+printf '첫 줄\n둘째 줄\n' >"$TEST_TMP/comment.md"
+is_local_rm
+is_reset_logs
+is_run comment 42 "$TEST_TMP/comment.md" >/dev/null
+assert_contains "$(cat "$IS_STUB/gh.log")" "issue comment 42 --body-file $TEST_TMP/comment.md" "gh comment"
+is_local "$JIRA_CFG"
+is_reset_logs
+is_run comment ABC-123 "$TEST_TMP/comment.md" >/dev/null
+body="$(grep '^POST .*/comment ' "$IS_STUB/http-args.log" | sed 's/^POST [^ ]* //')"
+assert_eq doc "$(jq -r .body.type <<<"$body")" "jira comment adf"
+assert_eq '첫 줄|둘째 줄' "$(jq -r '[.body.content[].content[]?.text]|join("|")' <<<"$body")" "jira comment text"
+pass "issue-source comment"
+
+# 14. comments --since — since 이전 제외, {id,author,body,created}
+out="$(is_run comments ABC-123 --since 2026-11-01T00:00:00Z)"
+assert_eq '[{"id":"2","author":"Bob","body":"new","created":"2026-11-02T09:00:00.000+0900"}]' "$out" "jira comments since"
+is_local_rm
+out="$(is_run comments 42 --since 2026-11-01T00:00:00Z)"
+assert_eq '[{"id":"IC_2","author":"bob","body":"new","created":"2026-11-02T00:00:00Z"}]' "$out" "gh comments since"
+out="$(is_run comments 42)"
+assert_eq 2 "$(jq length <<<"$out")" "gh comments all"
+pass "issue-source comments"
+
+# 15. link_pr — GitHub는 Closes 줄만(쓰기 없음), Jira는 remotelink POST + 키
+is_reset_logs
+out="$(is_run link_pr 42 https://github.com/acme/svc/pull/5)"
+assert_contains "$out" "Closes #42" "gh closes line"
+assert_eq "" "$(cat "$IS_STUB/gh.log")" "gh link_pr makes no call"
+is_local "$JIRA_CFG"
+is_reset_logs
+out="$(is_run link_pr ABC-123 https://github.com/acme/svc/pull/5)"
+assert_contains "$(grep '^POST .*/rest/api/3/issue/ABC-123/remotelink ' "$IS_STUB/http-args.log")" "https://github.com/acme/svc/pull/5" "jira remotelink"
+assert_eq ABC-123 "$(jq -r .key <<<"$out")" "jira link key"
+is_local_rm
+pass "issue-source link_pr"
+
+# 16. 인자 오류 — usage와 exit 2
+rc=0; err="$(is_run fetch 2>&1 >/dev/null)" || rc=$?
+assert_eq 2 "$rc" "fetch without ref"
+assert_contains "$err" "usage" "fetch usage"
+rc=0; err="$(is_run nope 2>&1 >/dev/null)" || rc=$?
+assert_eq 2 "$rc" "unknown subcommand"
+assert_contains "$err" "usage" "unknown subcommand usage"
+pass "issue-source usage errors"
+
+finish_tests

@@ -1,0 +1,20 @@
+{
+  "comments": [
+    {
+      "id": "IC_1",
+      "author": {
+        "login": "alice"
+      },
+      "body": "old",
+      "createdAt": "2026-10-01T00:00:00Z"
+    },
+    {
+      "id": "IC_2",
+      "author": {
+        "login": "bob"
+      },
+      "body": "new",
+      "createdAt": "2026-11-02T00:00:00Z"
+    }
+  ]
+}

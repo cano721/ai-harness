@@ -68,12 +68,20 @@ for pair in skills:skill-catalog skills:design-skills \
   workflows:bug-fix workflows:investigate workflows:design-polish workflows:review \
   automation:self-learning automation:auto-apply automation:llm-digest automation:auto-harvest automation:auto-sync \
   automation:auto-merge automation:autofix board:board \
-  guards-and-data:db-scan-guard guards-and-data:stale-reset-guard guards-and-data:data-retention configuration:configuration; do
+  guards-and-data:db-scan-guard guards-and-data:stale-reset-guard guards-and-data:pr-delivery-guard guards-and-data:data-retention configuration:configuration; do
   doc="${pair%%:*}"
   a="${pair#*:}"
   assert_eq "1" "$(grep -cF "<a id=\"$a\"></a>" "$ROOT/docs/$doc.md")" "docs/$doc.md has the $a anchor once"
   assert_eq "0" "$(grep -cF "<a id=\"$a\"></a>" "$ROOT/README.md")" "README no longer has the $a anchor"
 done
 pass "moved README anchors live in their docs files"
+
+# PR delivery guard(#701): 가드 절이 판정·끄기·fail-open과 Codex 한계를 적고, review 전달 절 앵커가 workflows.md에 있다.
+DL_GUARDS="$(<"$ROOT/docs/guards-and-data.md")"
+for want in "scripts/pr-delivery-guard.sh" "HM_PR_DELIVERY_GUARD=0" "fail-open" "Codex 세션에는 적용되지 않습니다" "[PR delivery guard]"; do
+  assert_contains "$DL_GUARDS" "$want" "the PR delivery guard section says: $want"
+done
+assert_eq "1" "$(grep -cF '<a id="review-delivery"></a>' "$ROOT/docs/workflows.md")" "docs/workflows.md has the review-delivery anchor once"
+pass "the PR delivery guard and review delivery are documented"
 
 finish_tests

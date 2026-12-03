@@ -106,7 +106,7 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 |---|---|
 | `feature` | discover → brief → approval → deliver → review(러너가 검증 명령 실행) ⇄ repair → ui_review → publish → remote_ci |
 | `bug-fix` | triage → reproduce → brief → approval → regression → fix → verify(러너가 검증 명령 실행) → review ⇄ repair → ui_review → publish → remote_ci. reproduce는 명령을 실행할 수 있지만 작업 트리를 바꾸면 멈추고, 메모·로그는 실행 디렉터리의 `reproduce/`에 남깁니다. 재현도 안전한 관측 계획도 없으면(근거 없는 "재현됨" 포함) 승인 전에 사람에게 넘깁니다 |
-| `review` | scope(검토 기준 커밋·검증 명령) → inspect → classify → done. blocking finding이 있으면 수리 범위(finding·검증 명령)를 보여 주고 멈춥니다(exit 10). 사용자가 대화에 `승인`을 입력하면(또는 `HM_APPROVAL=auto`) repair → verify → re_review ⇄ repair로 이어 가고, 수리는 커밋하지 않고 작업 트리에 남깁니다. 동의는 보여 준 finding에 묶여, 재검토·화면 검증에서 범위 밖 finding이 나오면 그 finding을 보여 주고 다시 묻습니다. 제품 판단이 필요한 finding은 바로 `user_decision` |
+| `review` | scope(검토 기준 커밋·검증 명령) → inspect → classify → done. blocking finding이 있으면 수리 범위(finding·검증 명령)를 보여 주고 멈춥니다(exit 10). 사용자가 대화에 `승인`을 입력하면(또는 `HM_APPROVAL=auto`) repair → verify → re_review ⇄ repair로 이어 가고, 수리는 커밋하지 않고 작업 트리에 남깁니다. 동의는 보여 준 finding에 묶여, 재검토·화면 검증에서 범위 밖 finding이 나오면 그 finding을 보여 주고 다시 묻습니다. 제품 판단이 필요한 finding은 바로 `user_decision`. 개인 단계가 `merge`·`deploy`이고 검토 대상이 현재 작업 브랜치면 통과 뒤 publish → remote_ci → merge → post_merge_verify로 이어 갑니다([review 전달](#review-delivery)) |
 
 | 그래프 개념 | 러너가 하는 일 |
 |---|---|
@@ -121,6 +121,8 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 | 종료 | review의 blocking finding이 0개이고 publish가 확인되고, push했으면 원격 CI가 통과(또는 원격 CI 없음)일 때만 done. 수정은 `limits.max_repair_attempts`회까지, 제품 판단이 필요하면 바로 `user_decision`. 러너의 체크포인트와 publish 밖에서 HEAD가 움직이면 멈춥니다. 그래서 노드는 HEAD를 옮기는 git 작업을 하지 않고, feature·bug-fix·polish 런은 시작 때 작업 트리가 깨끗하고 자기 커밋이 없는 작업 브랜치가 로컬 `origin/<base>`보다 뒤처졌으면 fast-forward로 따라잡습니다(progress.log에 한 줄) |
 
 종료 코드: `0` done · `10` 승인 대기 · `20` 사람 판단 · `30` 미완료(원인을 고친 뒤 `resume`) · `40` 불변식 위반. `status`로 현재 노드와 이력을 봅니다.
+
+러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>] [--timeout <초>]`로 기다립니다(도구의 백그라운드 실행으로 돌려 완료 알림을 받습니다). 상태에 기록된 러너 프로세스(`.process.pid`·시작 시각)가 살아 있는 동안 기다리고(`HM_WAIT_POLL_SECONDS` 간격, 기본 2초), 끝나면 `run <id> · <status> · <message>` 한 줄을 내고 러너와 같은 코드로 끝납니다. 이미 끝난 실행은 바로 그 코드로, `stopped`와 러너 없이 `running`인 실행(`stale`)은 기다리지 않고 `30`으로, 실행이 없으면 `2`로 끝납니다. `--timeout`이 지나도 러너가 살아 있으면 `still running`과 함께 `124`로 끝나고 러너는 그대로 둡니다. 상태 → 종료 코드 표는 러너 안의 하나(`status_exit_code`)를 러너 종료와 `wait`이 같이 씁니다. `pgrep -f`·명령줄 패턴으로 기다리지 않습니다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸립니다.
 
 <a id="merge-policy"></a>
 #### 병합 (개인 단계 `merge`·`deploy`)
@@ -326,9 +328,31 @@ stateDiagram-v2
     verify --> re_review
     re_review --> done: blocking finding 없음
     re_review --> repair: blocking finding 남음
+    classify --> publish: 통과 + 전달 조건
+    re_review --> publish: 통과 + 전달 조건
+    publish --> remote_ci
+    remote_ci --> repair: 원격 CI 실패(수리 동의 뒤)
+    remote_ci --> merge: 통과 + 개인 단계 merge·deploy
+    remote_ci --> sync_base: 바깥 base 병합
+    merge --> sync_base: base 충돌
+    sync_base --> remote_ci
+    merge --> post_merge_verify
+    post_merge_verify --> done
 ```
 
-초기 검토는 read-only입니다. 데이터 조회가 있는 변경이면 러너의 검토 노드(feature·bug-fix의 review, review 그래프의 inspect·re_review)가 배치·일괄 경로의 상한 없는 다건 조회, 판정·집계용인데 대형 컬럼(LONGTEXT·MEDIUMTEXT·TEXT·LOB 등)까지 읽는 조회, 컬렉션 fetch join + 페이징, 호출측·수신측 상한 불일치를 "건수 상한 × 행 크기" 추정과 함께 보고(이번 변경이 호출 경로·건수를 바꾼 기존 조회도 포함, 딸려 오는 엔티티 컬럼까지 확인), 가용성 위험이면 blocking으로 냅니다. `/harness-init`은 데이터 접근 계층이 있는 프로젝트에 같은 규칙을 `code-conventions.md` "대량 조회 메모리" 절과 reviewer 체크 항목으로 씁니다(실측 원칙의 예외인 검증된 기본 규칙). blocking finding은 대상 workflow에서 수리한 뒤 targeted/필수 검증과 재검토를 모두 통과해야 완료됩니다. 그래프의 수리 한도(`limits.max_repair_attempts`)에 이르거나 제품 판단이 필요하면 사용자에게 넘깁니다. 수리의 커밋·push는 `git_policy`를 따르며, 검토에서 새 PR을 열지는 않습니다. [review 그래프 계약](../templates/review/references/review-graph.json)은 프로젝트 생성 시 `.ai-harness/workflows/review-graph.json`으로 복사됩니다. 러너가 있으면 `workflow-driver.sh --workflow review`로 실행하고(수리는 사용자 승인 뒤, 커밋하지 않고 남김), 없으면 같은 흐름을 현재 세션에서 수행합니다.
+초기 검토는 read-only입니다. 데이터 조회가 있는 변경이면 러너의 검토 노드(feature·bug-fix의 review, review 그래프의 inspect·re_review)가 배치·일괄 경로의 상한 없는 다건 조회, 판정·집계용인데 대형 컬럼(LONGTEXT·MEDIUMTEXT·TEXT·LOB 등)까지 읽는 조회, 컬렉션 fetch join + 페이징, 호출측·수신측 상한 불일치를 "건수 상한 × 행 크기" 추정과 함께 보고(이번 변경이 호출 경로·건수를 바꾼 기존 조회도 포함, 딸려 오는 엔티티 컬럼까지 확인), 가용성 위험이면 blocking으로 냅니다. `/harness-init`은 데이터 접근 계층이 있는 프로젝트에 같은 규칙을 `code-conventions.md` "대량 조회 메모리" 절과 reviewer 체크 항목으로 씁니다(실측 원칙의 예외인 검증된 기본 규칙). blocking finding은 대상 workflow에서 수리한 뒤 targeted/필수 검증과 재검토를 모두 통과해야 완료됩니다. 그래프의 수리 한도(`limits.max_repair_attempts`)에 이르거나 제품 판단이 필요하면 사용자에게 넘깁니다. 수리의 커밋·push는 `git_policy`를 따르며, 아래 전달 조건이 아니면 검토에서 새 PR을 열지 않습니다. [review 그래프 계약](../templates/review/references/review-graph.json)은 프로젝트 생성 시 `.ai-harness/workflows/review-graph.json`으로 복사됩니다. 러너가 있으면 `workflow-driver.sh --workflow review`로 실행하고(수리는 사용자 승인 뒤, 전달하지 않으면 커밋하지 않고 남김), 없으면 같은 흐름을 현재 세션에서 수행합니다.
+
+<a id="review-delivery"></a>
+
+**review 전달 (#701)** — 개인 자동화 단계가 `merge`·`deploy`인 저장소에서 러너 밖 `gh pr create`로 연 PR은 병합 없이 끝납니다. 병합 경로를 러너 merge 노드 하나로 두려고, review가 현재 작업 브랜치를 검토한 뒤 feature와 같은 전달 단계(publish → remote_ci → sync_base → merge → post_merge_verify)로 이어 갑니다. 러너는 시작 때 아래를 모두 만족할 때만 전달하고, 결과와 이유를 상태 `.review_delivery`에 남깁니다.
+
+- 개인 단계(`HM_DELIVERY_LEVEL_REPOS` → `HM_DELIVERY_LEVEL`)가 `merge`·`deploy`
+- 저장소 `git_policy`가 `pr-only`(옛 `merge` 포함)
+- 그래프에 전달 엣지(`no_blocking_findings_and_delivery`)가 있음 — 동기화 전 옛 그래프는 지금처럼 done
+- HEAD가 detached가 아닌 브랜치이고 기준 브랜치(`merge_policy.base` 또는 origin/HEAD)가 아님
+- 요청에 PR URL(`/pull/<n>`·`/pull-requests/<n>`·`/merge_requests/<n>`)이 없음, 그리고 scope 노드가 검토 대상을 `target: local`(이 저장소에 체크아웃한 작업)로 판정
+
+조건이 맞으면 classify·re_review(`no_blocking_findings_and_delivery`)와 ui_review(`ui_verified_and_delivery`) 통과가 publish로 갑니다. review 런에는 승인 Brief가 없으므로 러너가 `brief.md`를 검토 범위·수리한 finding·전달 단계로 다시 쓰고, 개인 단계 설정을 근거로 승인(`approval.source: "delivery-level"`)을 남깁니다 — publish·sync_base의 승인 불변식은 그대로입니다. 체크포인트 커밋은 없고, publish가 검토한 트리 그대로(수리·검토한 미커밋 변경 포함) 커밋·push·PR합니다. 원격 CI 실패는 blocking finding과 같은 수리 동의(`HM_APPROVAL=auto`면 즉시)를 거쳐 repair → verify → re_review → publish로 돌아갑니다. 무인 실행(`HM_INTERNAL_SESSION=1`)은 feature와 같이 병합하지 않습니다. 전달하지 않은 런은 "left uncommitted" 결과를 그대로 내고, 단계가 `merge`·`deploy`인데 전달하지 않았으면 그 이유를 덧붙입니다. 직접 `gh pr create`는 [PR delivery guard](guards-and-data.md#pr-delivery-guard)가 막습니다.
 
 ### 역할별 기본 모델
 
