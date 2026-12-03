@@ -1295,6 +1295,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   const AF_OUTCOME = { left_for_user: '사람 판단', not_code_bug: '코드 버그 아님', not_reproducible: '재현 불가', no_result: '결과 없음', deploy_unobserved: '배포 확인 못 함' };
   function afStatus(i) {
     const st = i.status, stg = i.stage;
+    if (st === 'awaiting_approval') return ['attention', '사람 판단', 'soft'];
     if (st === 'pr_open' || stg === 'pr') return ['info', 'PR 검토'];
     if (st === 'gave_up') return ['attention', '사람 판단', 'soft'];
     if (st === 'skipped' && i.outcome === 'left_for_user') return ['attention', '사람 판단', 'soft'];
@@ -1375,6 +1376,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     pr: '수정 PR이 열렸습니다. 병합 전에 검토하세요.', fixing: '원인을 찾아 고치는 중입니다.', deploy_wait: 'PR이 병합됐습니다. 배포를 기다립니다.',
     regressed: '고친 뒤 다시 나왔습니다. 다음 정기 실행이 다시 고칩니다.', gave_up: '정해진 횟수만큼 고쳐도 다시 나와 사람에게 넘겼습니다.',
     resolved: '고친 뒤 관찰 기간 동안 다시 나오지 않았습니다.', declined: '수정 PR이 병합되지 않고 닫혔습니다.',
+    approval: '러너가 수정 계획 승인을 기다립니다. 러너 실행을 열어 승인하거나 고치세요.',
   };
   function bodyOf(i) {
     if (i.kind === 'autofix') {
@@ -1479,7 +1481,20 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     } else if (lane === 'unread' && SERVER) {
       box.append(btn('읽음', 'ds-btn--sm ds-btn--ghost', () => markSeen([it.id])));
     }
+    // 러너 경로로 고친 에러(이슈 710)는 어느 칸에서든 그 러너 실행으로 갈 수 있다.
+    if (it.kind === 'autofix' && it.runner_run_id) box.append(runnerBtn(it, 'ds-btn--sm'));
     return box.childNodes.length ? box : null;
+  }
+  // 자동 수정 카드 → 같은 run_id의 워크플로 러너 카드. 러너 카드가 목록에서 빠졌으면 자동 수정 상세에서 run id와 status 명령을 안내한다.
+  const runnerOf = (i) => (i.runner_run_id ? itemsAll().find((x) => x.kind === 'runner' && x.run_id === i.runner_run_id) : null);
+  const runnerCmd = (id) => `workflow-driver.sh status --run ${id}`;
+  function runnerBtn(it, cls) {
+    return btn('러너 실행 보기', cls, () => {
+      const r = runnerOf(it);
+      if (r) return openItem(r);
+      openItem(it);
+      toast(`러너 실행 ${it.runner_run_id}이 목록에 없습니다. ${runnerCmd(it.runner_run_id)}로 확인하세요.`, false);
+    });
   }
   // 하위 에이전트는 이 세션 안에서 도는 도구 호출, 작업자는 묶음에 딸린 별도 세션이다 — 같은 카드에 함께 보여도 구분되게 부른다.
   const subsLabel = (s) => `세션 안 하위 에이전트 ${s.total}개` + (s.active ? ` · ${s.active}개 작업 중` : '');
@@ -3076,7 +3091,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     foot.replaceChildren();
     if (mode === 'autofix') {
       const ses = it.session_id && itemsAll().find((x) => x.id === it.session_id);
-      const steps = ['후보', '수정 PR', '병합', '배포', '확인'], at = { fixing: 1, pr: 1, deploy_wait: 2, observing: 3, resolved: 4, regressed: 4, gave_up: 4 }[it.stage];
+      const steps = ['후보', '수정 PR', '병합', '배포', '확인'], at = { fixing: 1, approval: 1, pr: 1, deploy_wait: 2, observing: 3, resolved: 4, regressed: 4, gave_up: 4 }[it.stage];
       const parts = [kvList([
         ['상태', badge(afStatus(it))], ['저장소', it.project],
         ['단계', at == null ? `${afStatus(it)[1]} (수정 흐름 밖)` : steps.map((s, i) => (i === at ? `[${s}]` : s)).join(' → ')],
@@ -3107,10 +3122,20 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       if (it.log_name && SERVER) links.append(textLink('실행 로그 열기', '/autofix/log?t=' + encodeURIComponent(TOKEN) + '&name=' + encodeURIComponent(it.log_name)));
       if (it.link) links.append(textLink(prLabel(it.link), it.link));
       if (links.childNodes.length) parts.push(block('링크', links));
+      if (it.runner_run_id) {
+        const c = el('div', 'ds-stack');
+        const id = el('div', 'ds-cluster'); id.append(el('code', null, it.runner_run_id)); c.append(id);
+        if (!runnerOf(it)) {
+          c.append(el('p', 'ds-caption', '러너 카드가 목록에 없습니다(오래돼 빠졌을 수 있습니다). 그 저장소에서 아래 명령으로 실행 상태와 다음 행동을 확인하세요.'));
+          const cmd = el('div', 'ds-cluster'); cmd.append(el('code', null, runnerCmd(it.runner_run_id)), copyBtn('명령 복사', runnerCmd(it.runner_run_id))); c.append(cmd);
+        }
+        parts.push(block('러너 실행', c));
+      }
       body.replaceChildren(...parts);
       if (it.stage === 'pr' && it.link) foot.append(linkBtn('PR 검토하기', it.link, 'ds-btn--primary'));
       else if (ses && SERVER) foot.append(btn('세션 열기', 'ds-btn--primary', () => openItem(ses)));
       else if (SERVER && (it.actions || []).includes('open_agent')) { const b = btn(ACTION_LABEL.open_agent, 'ds-btn--primary'); b.onclick = () => act(it, 'open_agent', b); foot.append(b); }
+      if (runnerOf(it)) foot.append(runnerBtn(it, foot.childNodes.length ? '' : 'ds-btn--primary'));
     } else {
       const parts = [kvList([['상태', badge(statusOf(it))], ['저장소', it.project], ['종류', KIND[it.kind] || it.kind], ['시각', stamp(it.at)],
         ['비용', it.cost != null ? `${usd(it.cost)} · ${dur(it.duration_s)}` : '']])];

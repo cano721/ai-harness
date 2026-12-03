@@ -81,7 +81,7 @@ def _last_line(*texts):
 
 STAGE_KO = {"fixing": "수정 중", "pr": "PR 검토 대기", "deploy_wait": "병합됨 · 배포 대기", "observing": "배포됨 · 재발 관찰 중",
             "resolved": "해결", "regressed": "재발 · 다음 sweep이 다시 고침", "gave_up": "포기 · 사람에게 넘김",
-            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패"}
+            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패", "approval": "승인 대기 · 사람 판단"}
 OUTCOME_KO = {"left_for_user": "사람 판단 필요", "not_code_bug": "코드 버그 아님", "not_reproducible": "재현 불가",
               "no_result": "결과 없음", "deploy_unobserved": "배포 확인 못 함"}
 
@@ -107,10 +107,10 @@ def datadog_query(rows):
 
 
 def board_state(sig):
-    """통합 목록의 열: 사람이 할 일(넘김·포기·실패·PR 검토) → needs_human, 자동으로 진행 중 → running,
+    """통합 목록의 열: 사람이 할 일(넘김·포기·실패·PR 검토·러너 승인 대기) → needs_human, 자동으로 진행 중 → running,
     다음 sweep이 다시 고칠 것 → queued, 끝난 것(해결·PR 닫힘·코드 버그 아님 등으로 건너뜀) → done."""
     st = sig.get("status")
-    if st in ("gave_up", "failed", "pr_open") or (st == "skipped" and sig.get("outcome") == "left_for_user"):
+    if st in ("gave_up", "failed", "pr_open", "awaiting_approval") or (st == "skipped" and sig.get("outcome") == "left_for_user"):
         return "needs_human"
     if st in ("attempting", "verifying"):
         return "running"
@@ -126,6 +126,8 @@ def stage(sig):
         return "fixing"
     if st == "pr_open":
         return "pr"
+    if st == "awaiting_approval":  # 러너가 수정 계획 승인을 기다린다(#710)
+        return "approval"
     if st == "verifying":
         return "observing" if sig.get("deployed_at") else "deploy_wait"
     return st or "unknown"
@@ -284,6 +286,7 @@ class Store:
                     "detail": s.get("summary"), "link": pr, "signature": sig, "stage": stg, "stage_label": word,
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
+                    "runner_run_id": s.get("runner_run_id"),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}

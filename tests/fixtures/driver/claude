@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 # workflow-driver 테스트용 가짜 claude. 노드 동작은 가짜 codex에 맡기고 stream-json 이벤트로 감싼다.
 # 도구 입출력에 비밀 표식을 넣어, 러너가 원본 스트림을 디스크에 남기지 않는지 확인하게 한다.
+# FAKE_CLAUDE_ARGS_LOG가 있으면 호출마다 노드·인자·세션 환경(HM_INTERNAL_SESSION·SENTRY_AUTH_TOKEN)을 JSON 한 줄로 남긴다(#710 권한 경계 검사).
 set -euo pipefail
-sandbox=read-only schema="" stream=""
+sandbox=read-only schema="" stream="" prompt_file=""
+if [[ -n "${FAKE_CLAUDE_ARGS_LOG:-}" ]]; then
+  prompt_file="$(mktemp)"
+  cat >"$prompt_file"
+  # 인자는 -로 시작하므로 jq --args 대신 NUL로 끊어 넘긴다.
+  printf '%s\0' "$@" | jq -Rsc --arg node "$(sed -n 's/.*You are the \([a-z_]*\) node.*/\1/p' "$prompt_file" | head -n 1)" \
+    --arg internal "${HM_INTERNAL_SESSION-<unset>}" --arg sentry "${SENTRY_AUTH_TOKEN-<unset>}" \
+    '{node:$node, args:(split("\u0000")[:-1]), internal:$internal, sentry:$sentry}' >>"$FAKE_CLAUDE_ARGS_LOG"
+fi
 while (($#)); do
   case "$1" in
     --permission-mode) [[ "$2" == acceptEdits ]] && sandbox=workspace-write; shift 2 ;;
+    # 권한 경계 실행(#710)의 쓰기 노드는 dontAsk라 도구 목록(Edit)으로 쓰기 세션을 가린다.
+    --tools) [[ "$2" == *Edit* ]] && sandbox=workspace-write; shift 2 ;;
     --json-schema) schema="$(mktemp)"; printf '%s\n' "$2" >"$schema"; shift 2 ;;
     --output-format) [[ "$2" == stream-json ]] && stream=yes; shift 2 ;;
-    --tools|--allowedTools) shift 2 ;;
+    --allowedTools) shift 2 ;;
     --add-dir) [[ -n "${adddir:-}" ]] || adddir="$2"; printf '%s\n' "$2" >>"${FAKE_LOG}.adddirs"; shift 2 ;;
     *) shift ;;
   esac
@@ -25,7 +36,11 @@ jq -nc --arg f "$PWD/src/app.ts" '{type:"system", subtype:"init"}, {type:"assist
   {type:"tool_use", name:"Grep", input:{pattern:"useAuth", path:($f | sub("/app.ts$"; ""))}}]}},
   {type:"user", message:{content:[{type:"tool_result", content:"FILE-CONTENT-SECRET"}]}}'
 [[ "${FAKE_CLAUDE_FAIL:-}" == 1 ]] && exit 1
-codex exec -C "$PWD" -s "$sandbox" -o "$out" ${schema:+--output-schema "$schema"} ${adddir:+--add-dir "$adddir"}
+if [[ -n "$prompt_file" ]]; then
+  codex exec -C "$PWD" -s "$sandbox" -o "$out" ${schema:+--output-schema "$schema"} ${adddir:+--add-dir "$adddir"} <"$prompt_file"
+else
+  codex exec -C "$PWD" -s "$sandbox" -o "$out" ${schema:+--output-schema "$schema"} ${adddir:+--add-dir "$adddir"}
+fi
 # polish_denied: 쓰기 세션의 Edit이 보호 경로라 권한에 막혔다(실측 #411 — 저장소가 ~/.claude 아래).
 denials='[]'
 [[ "${FAKE_SCENARIO:-}" == polish_denied && "$sandbox" == workspace-write ]] \

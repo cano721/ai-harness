@@ -186,7 +186,8 @@ HM_AUTOFIX_REPOS="other" af_auto track --project af-svc --candidate "$AF_LIST" -
 assert_eq "3:" "$AF_RC:$(af_sig '.status')" "a PR of a project that verify never visits is not tracked"
 af_auto track --project af-svc --candidate "$AF_LIST" --pr https://github.com/acme/svc/pull/42
 assert_eq "pr_open|https://github.com/acme/svc/pull/42|50" "$(af_sig '"\(.status)|\(.pr)"')|$(jq -r '.signatures["sentry:101"].baseline.count' "$AF_DATA/autofix/p-af-svc/state.json")" "manual PR joins verification"
-AF_ARGS="$(sed -n '/AGENT_CMD=(claude/,/--output-format json)/p' "$ROOT/scripts/autofix-auto.sh")"
+# 허용 목록은 guard_lists 한 곳에서 만든다(#710) — headless 인자는 그 함수부터 AGENT_CMD 끝까지다.
+AF_ARGS="$(sed -n '/^guard_lists() {/,/--output-format json)/p' "$ROOT/scripts/autofix-auto.sh")"
 assert_contains "$AF_ARGS" '--permission-mode dontAsk' "unlisted commands are denied without asking"
 # shellcheck disable=SC2016
 assert_contains "$AF_ARGS" '--plugin-dir "$plugin_root"' "autofix loads the installed copy it may run (#366)"
