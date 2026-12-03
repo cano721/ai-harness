@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# 이슈 감시 큐 영역(tests/issue-auto*.sh)이 source하는 공용 준비: 상태를 가진 가짜 gh, 가짜 러너, 가짜 저장소(로컬 bare origin)와
+# ia·ia_conf·ia_reset 같은 헬퍼. tests/lib.sh 다음에 source한다. 단독 실행하지 않는다.
+# shellcheck disable=SC2034  # 여기서 정한 값은 영역 파일이 쓴다
+
+IA_STUB="$TEST_TMP/ia-stub"
+IA_DATA="$TEST_TMP/ia-data"
+IA_HOME="$TEST_TMP/ia-home"
+IA_ORIGIN="$TEST_TMP/ia-origin.git"
+IA_REPO="$TEST_TMP/ia-repo"
+mkdir -p "$IA_STUB/bin" "$IA_DATA" "$IA_HOME"
+export IA_STUB
+
+# ── 가짜 gh: issues.json(이슈 목록)·gh-labels(저장소 라벨)·prs.json(PR 상태)을 읽고 쓴다 ──
+cat >"$IA_STUB/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IA_STUB/gh.log"
+DB="$IA_STUB/issues.json"
+EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
+  | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
+      | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);'
+arg() { local want="$1" prev="" a=""; shift; for a in "$@"; do [[ "$prev" == "$want" ]] && { printf '%s' "$a"; return; }; prev="$a"; done; }
+case "$1 $2" in
+  "issue list")
+    q="$(arg --search "$@")"; lim="$(arg --limit "$@")"
+    printf '%s\n' "$q" >>"$IA_STUB/gh-search.log"
+    since="$(sed -n 's/.*updated:>=\([^ ]*\).*/\1/p' <<<"$q")"
+    jq --arg s "$since" --argjson lim "${lim:-30}" "$EP"'[.[] | select(.state == "OPEN") | select($s == "" or ((.updatedAt | ep) >= ($s | ep)))]
+      | sort_by(.updatedAt | ep) | .[0:$lim]' "$DB" ;;
+  "issue view") jq --arg n "$3" '.[] | select((.number | tostring) == $n)' "$DB" ;;
+  "issue edit")
+    add=""; rm=""; prev=""
+    for a in "$@"; do
+      if [[ "$prev" == --add-label ]]; then
+        grep -qxF -- "$a" "$IA_STUB/gh-labels" 2>/dev/null || { echo "'$a' not found" >&2; exit 1; }
+        add="$add$a"$'\n'
+      fi
+      [[ "$prev" != --remove-label ]] || rm="$rm$a"$'\n'
+      prev="$a"
+    done
+    jq --arg n "$3" --arg add "$add" --arg rm "$rm" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+      ($add | split("\n") | map(select(. != ""))) as $a | ($rm | split("\n") | map(select(. != ""))) as $r
+      | map(if (.number | tostring) == $n then
+          .labels = ([.labels[] | select(.name as $x | $r | index($x) | not)] + [$a[] | {name: .}] | unique_by(.name)) | .updatedAt = $now
+        else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+  "issue comment")
+    f="$(arg --body-file "$@")"
+    printf '%s\t%s\n' "$3" "$(head -n 1 "$f")" >>"$IA_STUB/comments.log"
+    { printf '=== %s\n' "$3"; cat "$f"; } >>"$IA_STUB/comments-full.log"
+    echo "https://github.com/acme/svc/issues/$3#issuecomment-1" ;;
+  "label list") jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$IA_STUB/gh-labels" 2>/dev/null || echo '[]' ;;
+  "label create") printf '%s\n' "$3" >>"$IA_STUB/gh-labels" ;;
+  "pr view")
+    if [[ "$*" == *mergeCommit* ]]; then jq -cn --arg o "$(cat "$IA_STUB/pr-merge-commit" 2>/dev/null)" '{mergeCommit: (if $o == "" then null else {oid: $o} end)}'
+    else jq -cn --arg s "$(jq -r --arg u "$3" '.[$u] // "OPEN"' "$IA_STUB/prs.json" 2>/dev/null || echo OPEN)" '{state: $s}'; fi ;;
+  "run list") cat "$IA_STUB/ci-runs.json" 2>/dev/null || echo '[]' ;;
+  *) echo "unexpected gh $*" >&2; exit 9 ;;
+esac
+EOF
+
+# ── 가짜 러너: 인자·env를 기록하고 runner-mode.json대로 진행 줄·state.json·비용 로그·종료 코드를 낸다 ──
+IA_RUNNER="$IA_STUB/workflow-driver.sh"
+cat >"$IA_RUNNER" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IA_STUB/runner.log"
+cmd="$1"; shift
+if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
+printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
+mode() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$IA_STUB/runner-mode.json" 2>/dev/null; }
+ref=""; req=""; rid=""
+while (( $# > 0 )); do
+  case "$1" in
+    --issue) ref="$2"; shift 2 ;;
+    --request-file) req="$2"; shift 2 ;;
+    --run) rid="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -z "$req" ]] || cp "$req" "$IA_STUB/last-request.md"
+issue() { [[ -z "$ref" ]] || bash "$HM_PLUGIN_ROOT/scripts/issue-source.sh" "$@" >/dev/null 2>&1 || true; }
+trace() { [[ -z "$ref" ]] || jq -c --arg n "$ref" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json" >>"$IA_STUB/label-trace.log"; }
+if [[ "$(mode skipped)" == true ]]; then echo "skipped: issue $ref has no acceptance criteria (unattended run)" >&2; exit 0; fi
+id="${rid:-r$$}"; run="$IA_STUB/runs/$id"; mkdir -p "$run"
+printf '[00:00:00] run %s · progress: %s/progress.log · follow with: bash x\n' "$id" "$run"
+trace
+issue set_state "$ref" working
+trace
+c="$(mode cost)"
+printf '{"type":"result","total_cost_usd":%s}\n' "${c:-0}" >"$run/deliver.json"
+status="$(mode status)"; code="$(mode exit)"; pr="$(mode pr)"
+if [[ "$(mode hang)" == true ]]; then
+  for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
+  status=stopped code=30
+fi
+if [[ -n "$pr" ]]; then issue set_state "$ref" pr-open; trace; fi
+[[ "$(mode write)" != true ]] || echo x >dirty.txt
+if [[ "$(mode commit)" == true ]]; then echo y >c.txt; git add c.txt && git commit -qm c; fi
+comment=""
+if [[ -n "$(mode comment)" ]]; then comment="$run/report.comment.md"; mode comment >"$comment"; fi
+jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" \
+  '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
+    + (if $acc == null then {} else {issue:{acceptance:$acc}} end)' >"$run/state.json"
+[[ -z "$(mode map)" ]] || jq -n --argjson m "$(mode map)" '{acceptance_map:$m}' >"$run/brief.json"
+exit "${code:-0}"
+EOF
+chmod +x "$IA_STUB/bin/gh" "$IA_RUNNER"
+
+# ── 가짜 저장소: origin 주소는 github.com/acme/svc(어댑터 기본 출처), 실제 fetch는 로컬 bare로 ──
+git init -q --bare "$IA_ORIGIN"
+make_repo "$IA_REPO" git@github.com:acme/svc.git
+git -C "$IA_REPO" config url."$IA_ORIGIN".insteadOf git@github.com:acme/svc.git
+# insteadOf는 remote get-url에도 적용돼 어댑터가 origin을 GitHub로 못 본다 — 출처는 개인 로컬 설정 파일로 준다.
+mkdir -p "$IA_DATA/issues"
+printf '{"source":"github","repo":"acme/svc"}\n' >"$IA_DATA/issues/acme.json"
+mkdir -p "$IA_REPO/.ai-harness/workflows"
+printf '{"project_id":"acme"}\n' >"$IA_REPO/.ai-harness/harness.json"
+cp "$IA_RUNNER" "$IA_REPO/.ai-harness/workflows/workflow-driver.sh"
+git -C "$IA_REPO" add -A && git -C "$IA_REPO" commit -q -m harness
+git -C "$IA_REPO" push -q origin HEAD:develop 2>/dev/null
+git -C "$IA_REPO" fetch -q origin
+cat >"$IA_STUB/repos" <<EOF
+#!/usr/bin/env bash
+jq -cn --arg r "$IA_REPO" '{repo:\$r, project:"acme", base:"origin/develop", manifest:{project_id:"acme"}}'
+EOF
+chmod +x "$IA_STUB/repos"
+
+ACC=$'## 수용 기준\n- 동작한다'
+CUR0="2026-11-01T00:00:00Z"
+ia() {
+  env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
+    -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/bin:$PATH" \
+    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND=1 HM_ISSUE_AUTO_POLL_SECONDS=0.05 \
+    "$ROOT/scripts/issue-auto.sh" "$@"
+}
+# shellcheck disable=SC2120  # 추가 줄은 영역 파일이 넘긴다
+ia_conf() { # 기본 설정 + 추가 줄
+  { printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme\nHM_ISSUE_AUTO_AUTHORS=alice\n'; printf '%s\n' "$@"; } >"$IA_DATA/config"
+}
+ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
+ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
+  rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
+  rm -f "$IA_STUB"/{gh.log,gh-search.log,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count}
+  rm -rf "$IA_DATA/auto-merge"
+  touch "$IA_STUB/gh.log" "$IA_STUB/runner.log" "$IA_STUB/comments.log" "$IA_STUB/gh-labels"
+  printf '[]\n' >"$IA_STUB/issues.json"
+  printf '{}\n' >"$IA_STUB/prs.json"
+  mkdir -p "$IA_DATA/issue-auto"
+  jq -n --arg c "$CUR0" '{cursors:{acme:$c}, issues:{}}' >"$IA_DATA/issue-auto/state.json"
+  ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+  # shellcheck disable=SC2119  # 기본 설정만 쓴다
+  ia_conf
+}
+ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
+  jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
+    '. + [{number:$n, url:"https://github.com/acme/svc/issues/\($n)", title:"issue \($n)", body:$b,
+      labels:([$l | splits(",") | select(. != "")] | map({name:.})), author:{login:$a}, state:"OPEN", createdAt:$u, updatedAt:$u}]' \
+    "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+}
+ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
+ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
+ia_starts() { grep -c '^start ' "$IA_STUB/runner.log" || true; }

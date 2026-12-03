@@ -6,12 +6,17 @@
 # 진행은 이슈의 상태 라벨 하나로 보인다(어댑터 set_state):
 #   queued → working(러너) → pr-open(러너) → needs-review(사람 리뷰·병합 대기) → done(PR 병합) | failed(PR 닫힘)
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
+# 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
+#   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
+#   병합은 auto-merge sweep(호스트 조건)이 한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
+#   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
+#   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈가 다시 큐에 들어가고, `<prefix>skip`은 늘 제외한다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
 # 실행은 한 번에 하나(autofix·harvest와 같은 running.lock)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
-# HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다(조치 단계 merge도 #717 관문 전까지 PR까지).
+# HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -173,15 +178,18 @@ DECIDE='
     + if $r != null and ($c.updated // "") != "" and ($r.seen // "") == $c.updated then {decision: "seen", reason: "seen"}
       elif ((($c.author_id // "") as $aid | $aid != "" and any($authors[]; . == $aid)) or any($l[]; . == ($p + "auto"))) | not then {decision: "ignore", reason: "not_allowed"}
       elif any($l[]; . == ($p + "skip")) then {decision: "ignore", reason: "skip"}
-      elif ($label_state | IN("working", "pr-open", "needs-review", "needs-decision", "queued")) or ($rs | IN("working", "queued", "needs-review", "needs-decision"))
+      elif ($label_state | IN("working", "pr-open", "needs-review", "needs-decision", "queued")) or ($rs | IN($active[]))
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
       elif (($label_state | IN("failed", "needs-info", "done")) or ($rs | IN("failed", "needs-info", "done"))) and ($retry | not)
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
       elif (($c.acceptance // []) | length) == 0 then {decision: "needs-info", reason: "no_acceptance"}
       else {decision: "queue", reason: (if $retry then "retry" else "new" end)} end)'
 STATES="queued working pr-open done needs-info needs-decision needs-review failed"
+# 진행 중 기록 상태: 다시 큐에 넣지 않고 상태를 덮지 않는다. merge-queued·verifying은 자동 병합 관문 뒤 단계(#717)다.
+ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
+
 decide() { # $1=project $2=candidates json → decisions json
-  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_get | jq -c '.issues // {}')" \
+  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_get | jq -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
     --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" "$DECIDE" <<<"$2"
 }
 
@@ -220,9 +228,9 @@ scan_repo() { # $1=repo row
     | reduce ($d[] | select(.decision == "keep" or .decision == "ignore")) as $x (.;
         .issues[$x.key] as $cur
         | .issues[$x.key] = (($cur // {}) + {project: $p, id: $x.id, seen: $x.updated, reason: $x.reason, at: $now}
-            + (if $x.decision == "ignore" and (($cur.status // "") | IN("working", "queued", "needs-review", "needs-decision") | not)
+            + (if $x.decision == "ignore" and (($cur.status // "") | IN($active[]) | not)
                then {status: "ignored"} else {} end)))' \
-    --arg p "$project" --argjson n "$next" --argjson d "$decisions" || return 0
+    --arg p "$project" --argjson n "$next" --argjson d "$decisions" --argjson active "$ACTIVE_JSON" || return 0
   if [[ "$(jq -r .stalled <<<"$next")" == true ]]; then
     log_event "$project" cursor_stalled "" "$(jq -cn --arg c "$cursor" '{cursor:$c}')"
   fi
@@ -286,6 +294,8 @@ sync_records() { # $1=허용 저장소 rows
             ;;
         esac
         ;;
+      merge-queued) [[ "$pr" == https://* ]] && gate_poll "$key" "$project" "$id" "$repo" "$pr" ;;
+      verifying) [[ "$pr" == https://* ]] && verify_merged "$key" "$project" "$id" "$repo" "$pr" ;;
       working)
         # worker가 결과를 남기지 못하고 사라졌다(재부팅·강제 종료). 자동 재시도하지 않고 실패로 알린다.
         if [[ -n "$pid" ]] && ! alive "$pid"; then
@@ -296,8 +306,217 @@ sync_records() { # $1=허용 저장소 rows
         fi
         ;;
     esac
-  done <<<"$(state_get | jq -r '.issues // {} | to_entries[] | select(.value.status == "needs-review" or .value.status == "working")
+  done <<<"$(state_get | jq -r '.issues // {} | to_entries[] | select(.value.status | IN("needs-review", "working", "merge-queued", "verifying"))
     | [.key, (.value.project // ""), (.value.id // ""), .value.status, (.value.pr // ""), ((.value.worker_pid // "") | tostring)] | @tsv')"
+}
+
+# ── 자동 병합 관문·병합 뒤 검증(#717) ────────────────────────────────────────
+AM_RUNS_FILE="$HM_DATA_DIR/harvest-auto/runs.jsonl"
+AM_PENDING_DIR="$HM_DATA_DIR/auto-merge/pending"
+VERIFY_CI_GRACE_MIN="$(int_env HM_ISSUE_VERIFY_CI_GRACE_MINUTES 10)"
+VERIFY_WAIT_MIN="$(int_env HM_ISSUE_VERIFY_WAIT_MINUTES 60)"
+SMOKE_TIMEOUT_MIN=15
+
+# 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
+# 결정적 규칙(공백 정규화 일치, covered_by가 비어 있지 않을 때만 충족, done이 아니면 모두 미충족)으로 계산한다.
+issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, met}]}
+  local bf="$2"
+  [[ -n "$bf" && -f "$bf" ]] || bf=/dev/null
+  jq -c --slurpfile b "$bf" '
+    def norm: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+    (($b[0] // {}).acceptance_map // []) as $map | (.status // "" | tostring) as $st
+    | {status: $st, criteria: [(.issue.acceptance // [])[] | . as $c | norm as $n
+        | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
+        | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
+}
+# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_skipped <reason> | auto_merge_off).
+merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
+  local head="" base="" result="improved" acc=""
+  local -a cmd=("$DIR/auto-merge.sh")
+  [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a cmd <<<"$HM_AUTO_MERGE_CMD"
+  head="$(git -C "$3" rev-parse HEAD 2>/dev/null)"
+  base="$(git -C "$3" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || base="$7"
+  [[ "$5" == 0 ]] || result="runner_exit_$5"
+  acc="$(issue_acceptance "$8" "$9")"
+  "${cmd[@]}" enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
+    --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
+}
+merge_gate_text() { # $1=reason
+  printf '%s\n' "ai-harness 이슈 감시 큐: 자동 병합 조건 미충족: $1" "" \
+    "PR은 열려 있습니다. 사람이 리뷰한 뒤 병합하세요(자동 병합 대기열에 넣지 않았습니다)."
+}
+# auto-merge runs 기록 중 이 PR·issue scope의 가장 최근 판정·병합 기록: event·reason·merge_commit(\037 구분 — 빈 칸을 지킨다)
+gate_event() { # $1=pr
+  [[ -f "$AM_RUNS_FILE" ]] || return 0
+  jq -Rrn --arg pr "$1" '[inputs | fromjson? | objects | select(.artifact == $pr and .scope == "issue"
+      and ((.event // "") | IN("auto_merge_queued", "auto_merged", "auto_merge_skipped")))] | last // empty
+    | [.event, (.reason // "" | tostring), (.merge_commit // "")] | join("\u001f")' "$AM_RUNS_FILE" 2>/dev/null
+}
+gate_pending() { # $1=pr → 대기열 파일이 있으면 0(auto-merge.sh와 같은 이름 규칙)
+  [[ -f "$AM_PENDING_DIR/$(printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json" ]]
+}
+pr_merge_commit() { # $1=PR URL
+  gh pr view "$1" --json mergeCommit 2>/dev/null | jq -r '.mergeCommit.oid // empty' 2>/dev/null
+}
+gate_to_review() { # $1=key $2=project $3=id $4=repo $5=pr $6=reason
+  set_label "$2" "$4" "$1" "$3" needs-review
+  post_comment "$2" "$4" "$1" "$3" "$(merge_gate_text "$6")"
+  rec_set "$1" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r}' --arg r "$6" || true
+  log_event "$2" merge_gate_skipped "$1" "$(jq -cn --arg u "$5" --arg r "$6" '{pr:$u, reason:$r}')"
+}
+# merge-queued: sweep 결과를 기다린다. 병합(또는 다른 곳에서 병합)되면 verifying으로 바꾸고 바로 검증을 시작한다.
+gate_poll() { # $1=key $2=project $3=id $4=repo $5=pr
+  local event="" reason="" mc=""
+  IFS=$'\037' read -r event reason mc <<<"$(gate_event "$5")"
+  if [[ "$event" != auto_merged && "$event" != auto_merge_skipped ]]; then
+    gate_pending "$5" && return 0
+    # sweep이 기록을 남긴 뒤 대기열 파일을 지운다 — 사이에 끼었을 수 있어 한 번 더 읽는다.
+    IFS=$'\037' read -r event reason mc <<<"$(gate_event "$5")"
+  fi
+  case "$event" in
+    auto_merged) ;;
+    auto_merge_skipped) [[ "$reason" == merged_elsewhere ]] || { gate_to_review "$1" "$2" "$3" "$4" "$5" "${reason:-unknown}"; return 0; } ;;
+    *) gate_to_review "$1" "$2" "$3" "$4" "$5" gate_lost; return 0 ;;
+  esac
+  [[ -n "$mc" ]] || mc="$(pr_merge_commit "$5")"
+  rec_set "$1" '{status:"verifying", merge_commit:(if $mc == "" then null else $mc end), merged_at:$now, merged_epoch:$e, post_merge:{}}' \
+    --arg mc "$mc" --argjson e "$(date +%s)" || return 0
+  log_event "$2" auto_merged "$1" "$(jq -cn --arg u "$5" --arg mc "$mc" --arg r "$reason" '{pr:$u, merge_commit:$mc} + (if $r == "" then {} else {reason:$r} end)')"
+  verify_merged "$1" "$2" "$3" "$4" "$5"
+}
+
+# 개인 자동화 단계(driver와 같은 규칙): HM_DELIVERY_LEVEL_REPOS의 <project>=<단계> > HM_DELIVERY_LEVEL.
+delivery_level_for() { # $1=project
+  local entry="" value="" entries=()
+  IFS=$', \t' read -r -a entries <<<"${HM_DELIVERY_LEVEL_REPOS:-}"
+  for entry in "${entries[@]+"${entries[@]}"}"; do
+    [[ "$entry" == *=* && "${entry%%=*}" == "$1" ]] && value="${entry#*=}"
+  done
+  printf '%s\n' "${value:-${HM_DELIVERY_LEVEL:-}}"
+}
+# 병합 커밋 임시 clone(WORK_TREES_DIR/issue-verify-*). 사용자 저장소에는 fetch하지 않는다.
+verify_clone() { # $1=repo $2=merge commit $3=base branch $4=dir
+  local url="" key="" value=""
+  git clone -q --no-checkout "$1" "$4" >/dev/null 2>&1 || return 1
+  if url="$(git -C "$1" config --get remote.origin.url 2>/dev/null)"; then git -C "$4" remote set-url origin "$url"; fi
+  while read -r key value; do
+    [[ -z "$key" ]] || git -C "$4" config "$key" "$value"
+  done <<<"$(git -C "$1" config --local --get-regexp '^url\.' 2>/dev/null)"
+  if ! git -C "$4" cat-file -e "$2^{commit}" 2>/dev/null; then
+    hm_run_with_timeout "${HM_FETCH_TIMEOUT_SEC:-60}" git -C "$4" fetch -q origin "+refs/heads/$3:refs/remotes/origin/$3" >/dev/null 2>&1 || true
+  fi
+  git -C "$4" cat-file -e "$2^{commit}" 2>/dev/null \
+    || hm_run_with_timeout "${HM_FETCH_TIMEOUT_SEC:-60}" git -C "$4" fetch -q origin "$2" >/dev/null 2>&1 || true
+  git -C "$4" checkout -q --detach "$2" >/dev/null 2>&1
+}
+# target_ci: 병합 커밋의 GitHub Actions 실행(LLM 없음). passed | failed | pending | none
+target_ci_status() { # $1=repo $2=merge commit
+  local runs=""
+  runs="$(cd "$1" && gh run list --commit "$2" --json status,conclusion 2>/dev/null)" || { echo pending; return; }
+  # 완료된 실행의 실패 결론만 실패로 본다(skipped·neutral은 실패가 아니다).
+  jq -r 'if type != "array" then "pending" elif length == 0 then "none"
+    elif any(.[]; (.status // "") != "completed") then "pending"
+    elif any(.[]; (.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")) then "failed"
+    else "passed" end' <<<"$runs" 2>/dev/null || echo pending
+}
+verify_text() { # $1=통과|실패 $2=pr $3=mc $4=본문 줄들
+  printf '%s\n' "ai-harness 이슈 감시 큐: 병합 뒤 검증 $1" "" "- PR: $2" "- 병합 커밋: $3"
+  printf '%s\n' "$4"
+}
+verify_fail() { # $1=key $2=project $3=id $4=repo $5=pr $6=mc $7=step $8=reason $9=tail
+  local body=""
+  body="$(printf '%s\n' "- 실패 단계: $7" "- 사유: $8")"
+  [[ -z "$9" ]] || body="$(printf '%s\n\n%s\n%s\n%s' "$body" '```' "$9" '```')"
+  body="$(printf '%s\n\n%s' "$body" "자동으로 되돌리지 않습니다. 되돌리려면 \`git revert ${6:-<병합 커밋>}\`으로 되돌리는 PR을 여세요. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요.")"
+  set_label "$2" "$4" "$1" "$3" failed
+  post_comment "$2" "$4" "$1" "$3" "$(verify_text 실패 "$5" "${6:-(없음)}" "$body")"
+  rec_set "$1" '{status:"failed", result:"failed", reason:$r, verify_failed_step:$s, finished_at:$now}' --arg r "$8" --arg s "$7" || true
+  log_event "$2" post_merge_failed "$1" "$(jq -cn --arg u "$5" --arg mc "$6" --arg s "$7" --arg r "$8" '{pr:$u, merge_commit:$mc, step:$s, reason:$r}')"
+}
+run_verify_cmd() { # $1=dir $2=secs $3=cmd $4=mc $5=base $6=pr $7=log → 종료 코드
+  local rc=0
+  (cd "$1" && hm_run_with_timeout "$2" env HM_MERGE_COMMIT="$4" HM_BASE_BRANCH="$5" HM_PR_URL="$6" bash -c "$3") >"$7" 2>&1 </dev/null || rc=$?
+  return "$rc"
+}
+# verifying: target_ci → (개인 단계 deploy면) deploy → smoke. 끝난 단계는 다음 tick에 다시 하지 않는다.
+verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
+  local key="$1" project="$2" id="$3" repo="$4" pr="$5" rec="" mc="" merged_epoch=0 elapsed=0 ci="" ci_done="" base="" branch=""
+  local level="" policy="" steps="" step="" vcmd="" tmo=0 dir="" log="" rc=0 lines="" st=""
+  rec="$(rec_get "$key")"
+  IFS=$'\037' read -r mc merged_epoch ci_done base <<<"$(jq -r '[(.merge_commit // ""), (.merged_epoch // 0 | tostring),
+    (.post_merge.target_ci.status // ""), (.merge_base // "")] | join("\u001f")' <<<"$rec")"
+  [[ "$merged_epoch" =~ ^[0-9]+$ ]] || merged_epoch=0
+  if [[ -z "$mc" ]]; then
+    mc="$(pr_merge_commit "$pr")"
+    [[ -z "$mc" ]] || rec_set "$key" '{merge_commit:$mc}' --arg mc "$mc" || true
+  fi
+  [[ "$mc" =~ ^[0-9a-f]{7,40}$ ]] || { verify_fail "$key" "$project" "$id" "$repo" "$pr" "" merge no_merge_commit ""; return 0; }
+  elapsed=$(( ($(date +%s) - merged_epoch) / 60 ))
+  if [[ "$ci_done" != passed ]]; then
+    ci="$(target_ci_status "$repo" "$mc")"
+    case "$ci" in
+      passed) ;;
+      failed) verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed ""; return 0 ;;
+      none) (( elapsed >= VERIFY_CI_GRACE_MIN )) || return 0 ;;
+      *)
+        (( elapsed >= VERIFY_WAIT_MIN )) || return 0
+        verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_timeout ""
+        return 0 ;;
+    esac
+    rec_set "$key" '{post_merge:(($cur.post_merge // {}) + {target_ci:{status:"passed", reported:$r, at:$now}})}' --arg r "$ci" || true
+    lines="- target_ci: 통과($ci)"
+  else
+    lines="- target_ci: 통과($(jq -r '.post_merge.target_ci.reported // "passed"' <<<"$rec"))"
+  fi
+  level="$(delivery_level_for "$project")"
+  if [[ "$level" == deploy ]]; then
+    [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"
+    branch="${base#origin/}"
+    dir="$WORK_TREES_DIR/issue-verify-$(hm_short_key "$project")-$(date +%s)-$$"
+    mkdir -p "$WORK_TREES_DIR" "$LOG_DIR"
+    if ! verify_clone "$repo" "$mc" "$branch" "$dir"; then
+      remove_clone "$dir"
+      verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" checkout merge_commit_unavailable ""
+      return 0
+    fi
+    # 명령은 병합 커밋 첫 부모의 manifest에서 읽는다 — PR이 자기 검증을 바꾸지 못한다. 목록은 driver의 verify 규칙과 같다.
+    policy="$(git -C "$dir" show "$mc^1:.ai-harness/harness.json" 2>/dev/null | jq -c '(.merge_policy // {}) as $r
+      | ($r.deploy_check_cmd // "") as $deploy | ($r.smoke_cmd // "") as $smoke
+      | (if ($r.verify | type) == "array" then $r.verify
+         else [(if $deploy != "" then "deploy" else empty end), (if $smoke != "" then "smoke" else empty end)] end) as $avail
+      | {steps: [$avail[] | select(IN("deploy", "smoke")) | select((. != "deploy" or $deploy != "") and (. != "smoke" or $smoke != ""))],
+         deploy: $deploy, smoke: $smoke,
+         deploy_timeout: (($r.deploy_timeout_minutes // 60) | if type == "number" and . > 0 then floor else 60 end)}' 2>/dev/null)"
+    [[ -n "$policy" ]] || policy='{"steps":[]}'
+    steps="$(jq -r '.steps | join(" ")' <<<"$policy")"
+    for step in $steps; do
+      st="$(jq -r --arg s "$step" '.post_merge[$s].status // ""' <<<"$(rec_get "$key")")"
+      if [[ "$st" == passed ]]; then lines+=$'\n'"- $step: 통과"; continue; fi
+      vcmd="$(jq -r --arg s "$step" '.[$s]' <<<"$policy")"
+      if [[ "$step" == deploy ]]; then tmo=$(( $(jq -r '.deploy_timeout' <<<"$policy") * 60 )); else tmo=$(( SMOKE_TIMEOUT_MIN * 60 )); fi
+      log="$LOG_DIR/verify-$(hm_short_key "$project")-$step-$$.log"
+      rc=0
+      run_verify_cmd "$dir" "$tmo" "$vcmd" "$mc" "$branch" "$pr" "$log" || rc=$?
+      if (( rc != 0 )) && [[ "$step" == smoke ]]; then
+        # 배포 직후의 일시 실패와 실제 실패를 가르려 한 번만 다시 본다(driver와 같다).
+        sleep "${HM_SMOKE_RETRY_SECONDS:-30}"
+        rc=0
+        run_verify_cmd "$dir" "$tmo" "$vcmd" "$mc" "$branch" "$pr" "$log" || rc=$?
+      fi
+      if (( rc != 0 )); then
+        verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" "$step" "${step}_failed (exit $rc)" "$(tail -n 20 "$log" 2>/dev/null | head -c 1500)"
+        remove_clone "$dir"
+        return 0
+      fi
+      rec_set "$key" '{post_merge:(($cur.post_merge // {}) + {($s):{status:"passed", at:$now}})}' --arg s "$step" || true
+      lines+=$'\n'"- $step: 통과"
+    done
+    remove_clone "$dir"
+  fi
+  set_label "$project" "$repo" "$key" "$id" 'done'
+  post_comment "$project" "$repo" "$key" "$id" "$(verify_text 통과 "$pr" "$mc" "$lines")"
+  rec_set "$key" '{status:"done", result:"merged", finished_at:$now}' || true
+  log_event "$project" post_merge_verified "$key" "$(jq -cn --arg u "$pr" --arg mc "$mc" --arg l "${level:-}" '{pr:$u, merge_commit:$mc, level:$l}')"
 }
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────
@@ -519,7 +738,7 @@ decision_text() { # $1=exit $2=run id
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" fail="" outcome="" reason="" next="" keep=""
-  local merge_gate=false body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
+  local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local -a args=()
   rec="$(rec_get "$key")"
   [[ "$(jq -r '.status // ""' <<<"$rec")" == working ]] || return 0
@@ -551,7 +770,10 @@ command_worker() {
   source_info "$repo" || PREFIX="harness:"
   action="$(action_for "$project")"
   [[ "$action" != merge ]] || merge_gate=true
+  # 관문이 켜져 있으면 merge_gate_pending 대신 finished에 실제 enqueue 결과를 남긴다.
+  if [[ "$merge_gate" == true && "${HM_ISSUE_AUTO_MERGE:-0}" == "1" ]]; then gate_on=true merge_gate=false; fi
   start_epoch="$(date +%s)"
+  start_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
   if [[ -n "$resume_file" ]]; then
     # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다.
@@ -695,8 +917,23 @@ command_worker() {
       outcome=needs_decision
       ;;
     needs-review)
-      set_label "$project" "$repo" "$key" "$id" needs-review
       outcome=pr_opened
+      if [[ "$gate_on" == true && "$reason" == pr_opened ]]; then
+        # clone을 지우기 전에 판정한다 — 내용 조건과 리뷰는 clone의 객체로, pending 저장소는 원본(repo)으로.
+        gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file")"
+        case "$gate_res" in
+          auto_merge_queued) gate=queued ;;
+          "auto_merge_skipped "*) gate=skipped gate_reason="${gate_res#auto_merge_skipped }" ;;
+          *) gate=error gate_reason="${gate_res:-no_result}" ;;
+        esac
+      fi
+      if [[ "$gate" == queued ]]; then
+        next=merge-queued
+        set_label "$project" "$repo" "$key" "$id" pr-open
+      else
+        set_label "$project" "$repo" "$key" "$id" needs-review
+        [[ -z "$gate" ]] || post_comment "$project" "$repo" "$key" "$id" "$(merge_gate_text "$gate_reason")"
+      fi
       ;;
     done)
       body="$(jq -r '.investigation_report.comment // ""' "$st_file" 2>/dev/null)"
@@ -713,14 +950,17 @@ command_worker() {
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end),
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
-      + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)' \
-    --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg c "$work_dir" --argjson cost "${cost:-0}" || true
+      + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
+      + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
+    --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg c "$work_dir" --argjson cost "${cost:-0}" \
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" || true
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
-    --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" \
+    --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log}
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
-      + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)')"
+      + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
+      + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)')"
   if [[ "$outcome" == failed ]]; then
     "$DIR/health.sh" failure issue_auto "$reason" >/dev/null 2>&1 || true
   else
@@ -858,6 +1098,7 @@ command_status() {
        queue: ($all | map(select(.status == "queued")) | sort_by(.queued_at // "") | map({key, queued_at, reason})),
        running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone})),
        waiting: ($all | map(select(.status | IN("needs-review", "needs-decision", "needs-info"))) | map({key, status, pr, run_id, clone})),
+       merging: ($all | map(select(.status | IN("merge-queued", "verifying"))) | map({key, status, pr, merge_commit})),
        counts: ($all | group_by(.status // "") | map({(.[0].status // "unknown"): length}) | add // {}),
        cursors: ($st.cursors // {})}'
 }

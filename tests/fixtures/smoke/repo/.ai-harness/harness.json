@@ -1,0 +1,7 @@
+{
+  "project_id": "smoke-fixture",
+  "level": "standard",
+  "integrations": ["claude", "codex"],
+  "git_policy": "pr-only",
+  "base": "main"
+}

@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# 이슈 감시 큐의 자동 병합 관문(scripts/issue-auto.sh, #717): 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1이면 clone을 지우기 전에
+# auto-merge.sh enqueue --scope issue를 부르고(가짜 HM_AUTO_MERGE_CMD), 결과로 pr-open(merge-queued)·needs-review를 고른다.
+# 이어서 auto-merge 기록을 보고 verifying → 병합 뒤 검증(target_ci: 가짜 gh run list, deploy 단계면 첫 부모 manifest smoke_cmd)으로
+# done·failed를 붙인다. 공용 준비는 tests/lib-issue-auto.sh. 실제 GitHub·러너·LLM은 부르지 않는다.
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-issue-auto.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-issue-auto.sh"
+
+# 가짜 auto-merge: 받은 인자와 그때 --objects clone의 HEAD를 남기고 am-reply 한 줄을 낸다.
+cat >"$IA_STUB/auto-merge" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IA_STUB/am.log"
+prev=""; for a in "$@"; do [[ "$prev" != --objects ]] || git -C "$a" rev-parse HEAD >>"$IA_STUB/am-head.log" 2>/dev/null; prev="$a"; done
+cat "$IA_STUB/am-reply" 2>/dev/null || echo auto_merge_queued
+EOF
+# 가짜 smoke: 받은 HM_MERGE_COMMIT·작업 디렉토리를 남기고 smoke-fail 횟수만큼 실패한다.
+cat >"$IA_STUB/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+n="$(cat "$IA_STUB/smoke-count" 2>/dev/null || echo 0)"; n=$((n + 1)); printf '%s\n' "$n" >"$IA_STUB/smoke-count"
+printf '%s %s %s\n' "$HM_MERGE_COMMIT" "$HM_BASE_BRANCH" "$PWD" >>"$IA_STUB/smoke.log"
+(( n > $(cat "$IA_STUB/smoke-fail" 2>/dev/null || echo 0) )) || { echo "smoke broke on run $n"; exit 1; }
+EOF
+chmod +x "$IA_STUB/auto-merge" "$IA_STUB/smoke.sh"
+IA_PR="https://github.com/acme/svc/pull/7"
+ia_gate_conf() { ia_conf 'HM_ISSUE_ACTION_REPOS=acme=merge' "HM_AUTO_MERGE_CMD=\"$IA_STUB/auto-merge\"" "$@"; }
+ia_am_record() { # $1=event [$2=reason] [$3=merge_commit] — auto-merge runs 기록(issue scope)
+  mkdir -p "$IA_DATA/harvest-auto"
+  jq -cn --arg e "$1" --arg r "${2:-}" --arg mc "${3:-}" --arg pr "$IA_PR" \
+    '{at:"2026-12-01T00:00:00Z", event:$e, project:"acme", scope:"issue", artifact:$pr}
+      + (if $r == "" then {} else {reason:$r} end) + (if $mc == "" then {} else {merge_commit:$mc} end)' >>"$IA_DATA/harvest-auto/runs.jsonl"
+}
+ia_queued() { # $1=번호 — 관문 통과(merge-queued)까지
+  ia_reset; ia_gate_conf "${@:2}"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  [[ "$(ia_rec "$1" .status)" == merge-queued ]] || fail "issue $1 should be merge-queued (got $(ia_rec "$1" .status))"
+}
+IA_MAP_OK='[{"criterion":"동작한다","covered_by":"AM-I1"},{"criterion":"문서","covered_by":"docs"}]'
+IA_MODE_OK="{\"exit\":0,\"status\":\"done\",\"pr\":\"$IA_PR\",\"acceptance\":[\"동작한다\",\"문서\"],\"map\":$IA_MAP_OK}"
+
+# IA-2. 관문 켜짐 + auto_merge_queued → enqueue --scope issue 인자, 라벨 pr-open, 기록 merge-queued, finished.merge_gate=queued, clone 삭제.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+rm -f "$IA_STUB/am-head.log"
+ia_issue 121 alice "" "$ACC"
+ia run >/dev/null 2>&1
+am="$(cat "$IA_STUB/am.log")"
+for want in "enqueue " "--scope issue" "--base origin/develop" "--pr $IA_PR" "--repo $IA_REPO" "--objects $HM_AUTO_WORKTREE_DIR/issue-" "--result improved" "--project acme"; do
+  assert_contains "$am" "$want" "enqueue gets $want"
+done
+[[ "$am" =~ --since\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z ]] || fail "enqueue gets --since in UTC: $am"
+assert_eq "$(sed -n 's/.*--head \([0-9a-f]*\).*/\1/p' <<<"$am")" "$(cat "$IA_STUB/am-head.log")" "--head is the clone HEAD"
+acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' <<<"$am")"
+assert_eq 'done|true,true' "$(jq -r '"\(.status)|\([.criteria[].met] | map(tostring) | join(","))"' <<<"$acc")" "--acceptance carries met criteria from the runner state and brief"
+assert_eq '["harness:pr-open"]' "$(ia_labels 121)" "queued PR keeps pr-open"
+assert_eq "merge-queued|null" "$(ia_rec 121 '| "\(.status)|\(.clone)"')" "record merge-queued, clone removed"
+objects="$(sed -n 's/.*--objects \([^ ]*\).*/\1/p' <<<"$am")"
+[[ ! -d "$objects" ]] || fail "the clone is removed after the gate"
+fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq queued "$(jq -r .merge_gate <<<"$fin")" "finished records merge_gate queued"
+if grep -q merge_gate_pending "$IA_DATA/issue-auto/runs.jsonl"; then fail "gate on: no merge_gate_pending"; fi
+assert_eq 0 "$(grep -c . "$IA_STUB/comments.log" || true)" "no comment when queued"
+# 다음 회차: 대기열 파일이 있으면 기다린다(재큐·상태 덮기 없음).
+mkdir -p "$IA_DATA/auto-merge/pending"
+touch "$IA_DATA/auto-merge/pending/$(printf '%s' "$IA_PR" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
+ia run >/dev/null 2>&1
+assert_eq "merge-queued|1" "$(ia_rec 121 .status)|$(ia_starts)" "merge-queued waits for the sweep and is not requeued"
+assert_contains "$(ia status)" '"merging"' "status shows merging records"
+pass "issue-auto merge action enqueues the PR when the gate is on"
+
+# IA-1(꺼짐)은 A14 그대로: HM_ISSUE_AUTO_MERGE 없이는 스텁을 부르지 않는다.
+ia_reset
+ia_gate_conf
+ia_mode "$IA_MODE_OK"
+ia_issue 122 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "" "$(cat "$IA_STUB/am.log" 2>/dev/null)" "gate off: auto-merge is not called"
+assert_eq 2 "$(grep -c '"merge_gate_pending":true' "$IA_DATA/issue-auto/runs.jsonl")" "gate off keeps merge_gate_pending"
+assert_eq '["harness:needs-review"]' "$(ia_labels 122)" "gate off: needs-review"
+pass "issue-auto merge gate stays off without HM_ISSUE_AUTO_MERGE"
+
+# IA-3. auto_merge_skipped → needs-review + 사유 코멘트, merge_gate=skipped·merge_gate_reason.
+# IA-4. Brief에서 범위 밖인 기준은 --acceptance에서 met:false.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "{\"exit\":0,\"status\":\"done\",\"pr\":\"$IA_PR\",\"acceptance\":[\"동작한다\",\"문서\"],\"map\":[{\"criterion\":\"동작한다\",\"covered_by\":\"AM-I1\"},{\"criterion\":\"문서\",\"covered_by\":\"\",\"out_of_scope_reason\":\"다음 이슈\"}]}"
+echo 'auto_merge_skipped too_many_files:12' >"$IA_STUB/am-reply"
+ia_issue 123 alice "" "$ACC"
+ia run >/dev/null 2>&1
+acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+assert_eq 'true,false' "$(jq -r '[.criteria[].met] | map(tostring) | join(",")' <<<"$acc")" "out-of-scope criterion is met:false"
+assert_eq '["harness:needs-review"]' "$(ia_labels 123)" "skipped gate: needs-review"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "자동 병합 조건 미충족: too_many_files:12" "skip reason comment"
+fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq "skipped|too_many_files:12" "$(jq -r '"\(.merge_gate)|\(.merge_gate_reason)"' <<<"$fin")" "finished records the skip"
+assert_eq needs-review "$(ia_rec 123 .status)" "record needs-review"
+pass "issue-auto merge gate skip falls back to human review"
+
+# IA-5. merge 단계: auto_merged 기록 + CI success → 다음 tick에 done, target_ci 통과 코멘트, post_merge_verified.
+ia_queued 124 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"success"},{"status":"completed","conclusion":"skipped"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 124)" "verified merge is done"
+assert_eq "done|abcdef1234567890abcdef1234567890abcdef12" "$(ia_rec 124 '| "\(.status)|\(.merge_commit)"')" "record done with the merge commit"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "target_ci: 통과" "comment shows target_ci passed"
+assert_contains "$(cat "$IA_STUB/gh.log")" "run list --commit abcdef1234567890abcdef1234567890abcdef12" "target_ci reads gh run list"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"post_merge_verified"' "post_merge_verified logged"
+if [[ -s "$IA_STUB/smoke.log" ]]; then fail "merge level does not run smoke"; fi
+pass "issue-auto verifies target_ci after an auto merge"
+
+# IA-6. deploy 단계: 병합 커밋 첫 부모 manifest의 smoke_cmd를 병합 커밋 임시 clone에서 돌린다.
+# 첫 부모는 smoke_cmd가 있는 manifest, 병합 커밋 자신은 smoke_cmd를 지운다 — 첫 부모 것을 써야 한다.
+IA_VER="$TEST_TMP/ia-ver"
+git clone -q "$IA_ORIGIN" "$IA_VER" 2>/dev/null
+git -C "$IA_VER" checkout -q develop
+git -C "$IA_VER" config user.email t@example.com; git -C "$IA_VER" config user.name t
+# shellcheck disable=SC2016  # smoke_cmd는 저장소 manifest의 셸 문자열 그대로다
+jq -n '{project_id:"acme", merge_policy:{base:"develop", smoke_cmd:"\"$IA_STUB/smoke.sh\""}}' >"$IA_VER/.ai-harness/harness.json"
+git -C "$IA_VER" commit -qam "policy"
+jq -n '{project_id:"acme"}' >"$IA_VER/.ai-harness/harness.json"
+echo feature >"$IA_VER/feature.txt"; git -C "$IA_VER" add -A; git -C "$IA_VER" commit -qm "merge"
+IA_MC="$(git -C "$IA_VER" rev-parse HEAD)"
+git -C "$IA_VER" push -q origin HEAD:refs/heads/develop 2>/dev/null
+git -C "$IA_REPO" fetch -q origin
+ia_deploy() { # $1=번호 $2=CI runs json $3=smoke 실패 횟수 [추가 설정...]
+  ia_queued "$1" 'HM_ISSUE_AUTO_MERGE=1' 'HM_DELIVERY_LEVEL=deploy' 'HM_SMOKE_RETRY_SECONDS=0' "${@:4}"
+  ia_am_record auto_merged "" "$IA_MC"
+  printf '%s\n' "$2" >"$IA_STUB/ci-runs.json"
+  printf '%s\n' "$3" >"$IA_STUB/smoke-fail"
+  ia run >/dev/null 2>&1
+}
+IA_CI_OK='[{"status":"completed","conclusion":"success"}]'
+ia_deploy 125 "$IA_CI_OK" 0
+assert_eq '["harness:done"]' "$(ia_labels 125)" "deploy level: smoke passes → done"
+read -r smc sbase sdir <<<"$(cat "$IA_STUB/smoke.log")"
+assert_eq "$IA_MC|develop" "$smc|$sbase" "smoke gets HM_MERGE_COMMIT and HM_BASE_BRANCH"
+# PWD는 TMPDIR의 겹 슬래시를 접으므로 디렉토리 이름으로 맞춘다.
+case "$sdir" in */"${HM_AUTO_WORKTREE_DIR##*/}"/issue-verify-*) ;; *) fail "smoke runs in a temporary merge-commit clone: $sdir" ;; esac
+[[ ! -d "$sdir" ]] || fail "the verify clone is removed"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "smoke: 통과" "comment shows smoke passed"
+ia_deploy 126 "$IA_CI_OK" 1
+assert_eq '["harness:done"]|2' "$(ia_labels 126)|$(cat "$IA_STUB/smoke-count")" "smoke retries once and passes"
+ia_deploy 127 "$IA_CI_OK" 2
+assert_eq '["harness:failed"]|2' "$(ia_labels 127)|$(cat "$IA_STUB/smoke-count")" "smoke failing twice is failed"
+full="$(cat "$IA_STUB/comments-full.log")"
+for want in "실패 단계: smoke" "smoke_failed" "smoke broke on run 2" "git revert $IA_MC"; do assert_contains "$full" "$want" "smoke failure comment has $want"; done
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"post_merge_failed"' "post_merge_failed logged"
+ia_deploy 128 '[{"status":"completed","conclusion":"failure"}]' 0
+assert_eq '["harness:failed"]' "$(ia_labels 128)" "target_ci failure is failed"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "실패 단계: target_ci" "target_ci failure comment"
+if [[ -s "$IA_STUB/smoke.log" ]]; then fail "smoke does not run after target_ci failed"; fi
+ia_deploy 129 '[{"status":"in_progress","conclusion":""}]' 0
+assert_eq "verifying|[\"harness:pr-open\"]" "$(ia_rec 129 .status)|$(ia_labels 129)" "target_ci in progress keeps verifying"
+ia_conf 'HM_ISSUE_ACTION_REPOS=acme=merge' "HM_AUTO_MERGE_CMD=\"$IA_STUB/auto-merge\"" 'HM_ISSUE_AUTO_MERGE=1' 'HM_DELIVERY_LEVEL=deploy' 'HM_ISSUE_VERIFY_WAIT_MINUTES=0'
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 129)" "target_ci past the wait is failed"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "target_ci_timeout" "timeout reason comment"
+pass "issue-auto post-merge verification follows the delivery level"
+
+# IA-7. auto_merge_skipped human_activity → needs-review + 코멘트. merged_elsewhere → 검증 경로(merge commit은 gh에서).
+ia_queued 130 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merge_skipped human_activity
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]|needs-review' "$(ia_labels 130)|$(ia_rec 130 .status)" "host skip goes to human review"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "자동 병합 조건 미충족: human_activity" "host skip reason comment"
+ia_queued 131 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merge_skipped merged_elsewhere
+echo "1234567890abcdef1234567890abcdef12345678" >"$IA_STUB/pr-merge-commit"
+echo "$IA_CI_OK" >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]|1234567890abcdef1234567890abcdef12345678' "$(ia_labels 131)|$(ia_rec 131 .merge_commit)" "merged elsewhere is verified with the PR merge commit"
+ia_queued 132 'HM_ISSUE_AUTO_MERGE=1'
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]' "$(ia_labels 132)" "no record and no pending file is gate_lost"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "gate_lost" "gate_lost comment"
+pass "issue-auto follows the auto-merge sweep result"
+
+# IA-8. 사람 리뷰 경로(needs-review → MERGED)는 검증 없이 done(회귀).
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_skipped too_many_files:12' >"$IA_STUB/am-reply"
+ia_issue 133 alice "" "$ACC"
+ia run >/dev/null 2>&1
+printf '{"%s":"MERGED"}\n' "$IA_PR" >"$IA_STUB/prs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]|done' "$(ia_labels 133)|$(ia_rec 133 .status)" "human-merged PR is done"
+if grep -q 'run list' "$IA_STUB/gh.log"; then fail "human review path does not verify"; fi
+pass "issue-auto human review path stays done on merge"
+
+finish_tests
