@@ -54,10 +54,23 @@ printf '{"version":"1.3.0"}\n' >"$REL_VERIFY_REPO/release.json"
 git -C "$REL_VERIFY_REPO" add release.json && git -C "$REL_VERIFY_REPO" commit -qm init
 git -C "$REL_VERIFY_REPO" remote add origin "$DRIVER_TMP/verify-remote.git"
 git -C "$REL_VERIFY_REPO" push -q origin HEAD:refs/heads/main
-rv() { (cd "$REL_VERIFY_REPO" && FAKE_LOG="$DRIVER_TMP/verify.log" PATH="$ROOT/tests/fixtures/driver:$PATH" bash "$ROOT/scripts/release-verify.sh" "$@" >/dev/null 2>&1); }
+git -C "$REL_VERIFY_REPO" push -q origin HEAD:refs/tags/v1.3.0
+# 설치 스모크는 스텁으로 바꾼다(실제 스모크는 smoke-install 영역이 본다). 스텁은 받은 인자를 남기고 REL_SMOKE_RC로 끝난다.
+cat >"$DRIVER_TMP/smoke-stub" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$REL_SMOKE_LOG"
+exit "${REL_SMOKE_RC:-0}"
+STUB
+chmod +x "$DRIVER_TMP/smoke-stub"
+rv() { (cd "$REL_VERIFY_REPO" && REL_SMOKE_LOG="$DRIVER_TMP/smoke.log" FAKE_LOG="$DRIVER_TMP/verify.log" HM_RELEASE_SMOKE_CMD="$DRIVER_TMP/smoke-stub" PATH="$ROOT/tests/fixtures/driver:$PATH" bash "$ROOT/scripts/release-verify.sh" "$@" >/dev/null 2>&1); }
 FAKE_RUN_STATUS=completed:success rv 1.3.0 || fail "release-verify passes when the release workflow succeeded and main has the version"
+assert_eq "--ref v1.3.0 --repo ." "$(<"$DRIVER_TMP/smoke.log")" "release-verify runs the install smoke on the released tag"
+git -C "$REL_VERIFY_REPO" rev-parse -q --verify refs/tags/v1.3.0 >/dev/null || fail "release-verify fetches the tag for the smoke"
+if REL_SMOKE_RC=1 FAKE_RUN_STATUS=completed:success rv 1.3.0; then fail "release-verify fails when the install smoke fails"; fi
+: >"$DRIVER_TMP/smoke.log"
 if FAKE_RUN_STATUS=in_progress: rv 1.3.0; then fail "release-verify fails while the release workflow runs"; fi
 if FAKE_RUN_STATUS=completed:success rv 1.4.0; then fail "release-verify fails when main has another version"; fi
+assert_eq "" "$(<"$DRIVER_TMP/smoke.log")" "the smoke does not run before the release is confirmed"
 assert_contains "$(<"$DRIVER_TMP/verify.log")" "--workflow release" "release-verify reads the release workflow runs"
 pass "release-verify checks the release workflow and main"
 

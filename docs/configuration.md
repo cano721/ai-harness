@@ -35,6 +35,7 @@ HM_SYNC_AUTO=0                   # 1이면 하네스가 플러그인보다 뒤�
 HM_SYNC_AUTO_DAILY_MAX=6         # 하루 자동 sync 상한
 HM_SYNC_AUTO_MERGE=0             # 1이면 검증되는 자동 sync PR을 병합(저장소 설정 불필요)
 HM_HARVEST_AUTO_MERGE=0          # 1이면 검증되는 자동 harvest PR을 병합(저장소 설정 불필요)
+HM_ISSUE_AUTO_MERGE=0            # 1이면 이슈 감시 큐 merge 단계 PR 중 검증되는 것을 병합(수용 기준·크기·금지 경로·독립 리뷰). 다른 scope와 따로 켬
 HM_AUTO_MERGE_HINT=1             # 0이면 자동 sync 병합 켜기 안내(조건을 만족한 sync PR이 30일 3건 이상일 때)를 끔
 HM_AUTO_MERGE_METHOD=            # squash|merge|default. 비면 저장소 auto_merge.method, 그것도 없으면 호스트 기본
 HM_AUTO_MERGE_SYNC_PARTIAL=      # 1이면 일부 적용 sync PR도 병합(저장소 sync_partial:false면 끔)
@@ -42,6 +43,8 @@ HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장�
 HM_AUTO_MERGE_WAIT_HOURS=        # CI·상태 확인 대기(기본 72, 최대 336)
 HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 3, 최대 5, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(기본 40, 최대 100, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 10, 최대 30, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_ISSUE_MAX_LINES=   # issue PR 줄 상한(추가+삭제, 기본 300, 최대 1000, 저장소 값이 있으면 작은 쪽)
 HM_HARVEST_GLOBAL_DAYS=7         # 전역 지침 분석 주기(일). 0이면 끔
 HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 실행 1회 비용 상한 (Claude)
 HM_APPROVAL=human               # 승인 게이트: human|auto (기본 human). auto는 모든 저장소에 적용 — 신뢰하는 저장소만 아래 줄로 켜기를 권장
@@ -65,11 +68,13 @@ HM_AUTOFIX_BUDGET_USD=10         # 자동 수정 1회 비용 상한. unlimited =
 HM_AUTOFIX_TIMEOUT_MIN=60
 HM_ISSUE_AUTO=0                  # 1이면 이슈 감시 큐: tick마다 허용 저장소의 새 이슈 중 허용 작성자·harness:auto 이슈를 무인 처리
 HM_ISSUE_AUTO_REPOS=             # 이슈 감시 큐 대상 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
-HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 무인 병합 관문 전까지 pr과 같음
+HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 HM_ISSUE_AUTO_MERGE=1일 때만 자동 병합 관문에 넣고, 꺼져 있으면 pr과 같음
 HM_ISSUE_AUTO_DAILY_MAX=5        # 하루 시작 상한. 0 = 하루 0회, 1000 이상(unlimited) = 제한 없음
 HM_ISSUE_AUTO_BUDGET_USD=10      # 실행당 예산(노드 로그 total_cost_usd 합계, codex는 비용 정보 없음). unlimited = 감시 안 함
 HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login·Jira accountId). 비면 harness:auto 라벨 이슈만 처리
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
+HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
+HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365

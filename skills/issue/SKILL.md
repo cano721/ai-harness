@@ -52,7 +52,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
    |---|---|---|
    | 이슈 감시 큐를 켤까요? | `--on` / `--off` | 켜기 |
    | 감시할 저장소(project_id, 쉼표 구분)? | `--repos <id,...>` | 지금 저장소 |
-   | 저장소별 조치 단계? `triage`(조사 코멘트만, 코드 변경 없음)·`pr`(PR까지)·`merge`(무인 병합 관문이 생기기 전까지 `pr`과 같고 기록만 남김) | `--action <id>=triage\|pr\|merge` | `pr` |
+   | 저장소별 조치 단계? `triage`(조사 코멘트만, 코드 변경 없음)·`pr`(PR까지)·`merge`(PR까지 간 뒤 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 자동 병합 관문에 넣음 — 꺼져 있으면 `pr`과 같고 기록만 남김) | `--action <id>=triage\|pr\|merge` | `pr` |
    | 하루 시작 상한? (`unlimited`면 제한 없음) | `--daily-max N` / `unlimited` | 5 |
    | 실행당 예산(USD)? (Claude 런타임 노드 비용 합계로 감시, codex는 비용 정보가 없어 시간 상한만) | `--budget X` / `unlimited` | 10 |
    | 허용 작성자(쉼표 구분, GitHub login·Jira accountId — 표시 이름 아님, 비우면 `harness:auto` 라벨만 처리)? | `--authors <id,...>` | 비움 |
@@ -80,4 +80,4 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 ### runs
 
-`$ROOT/scripts/issue-auto.sh runs --limit 20`의 실행 기록(started·finished·queued·skipped 등)을 시각·이슈·결과·사유로 요약한다. `merge_gate_pending:true`는 조치 단계가 merge였지만 무인 병합 관문이 아직 없어 PR까지만 했다는 뜻이다.
+`$ROOT/scripts/issue-auto.sh runs --limit 20`의 실행 기록(started·finished·queued·skipped 등)을 시각·이슈·결과·사유로 요약한다. `merge_gate_pending:true`는 조치 단계가 merge였지만 `HM_ISSUE_AUTO_MERGE`가 꺼져 있어 PR까지만 했다는 뜻이다. 켜져 있으면 `finished`의 `merge_gate`(`queued`·`skipped`·`error`)와 `merge_gate_reason`이 관문 결과이고, 병합 뒤 검증은 `post_merge_verified`·`post_merge_failed`로 남는다. 관문 조건(수용 기준·크기·금지 경로·독립 리뷰)과 병합 뒤 검증 규칙은 `docs/automation.md` 자동 병합 절(`#auto-merge`)에 있다.

@@ -3,6 +3,7 @@
 #   release-verify.sh <version>
 #   - GitHub `release` 워크플로가 태그 v<version>에서 모두 성공으로 끝났는가(진행 중·미등록이면 실패 — 러너가 resume으로 다시 본다)
 #   - origin/main의 release.json version이 <version>인가(사용자가 /harness-update로 받는 버전)
+#   - 태그 v<version>을 임시 HOME에 설치해 생성물·짧은 러너 실행이 되는가(smoke-install.sh, 테스트는 HM_RELEASE_SMOKE_CMD로 바꾼다)
 set -euo pipefail
 
 usage() { printf 'usage: %s <version>\n' "${0##*/}" >&2; exit 2; }
@@ -33,4 +34,11 @@ if [[ "$shipped" != "$version" ]]; then
   printf 'origin/main release.json is %s, not %s\n' "${shipped:-(none)}" "$version" >&2
   exit 1
 fi
-printf '%s is released: the release workflow passed and origin/main ships %s\n' "$tag" "$version"
+
+# 받은 사람이 설치할 태그 그대로를 임시 HOME에 설치해 본다(smoke-install.sh). 태그는 원격에서 받아 온다.
+GIT_TERMINAL_PROMPT=0 git fetch -q origin tag "$tag" </dev/null || { printf 'git fetch origin tag %s failed\n' "$tag" >&2; exit 1; }
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+smoke=("$DIR/smoke-install.sh")
+[[ -z "${HM_RELEASE_SMOKE_CMD:-}" ]] || read -r -a smoke <<<"$HM_RELEASE_SMOKE_CMD"
+"${smoke[@]}" --ref "$tag" --repo . || { printf 'the install smoke failed for %s\n' "$tag" >&2; exit 1; }
+printf '%s is released: the release workflow passed, origin/main ships %s and the install smoke passed\n' "$tag" "$version"
