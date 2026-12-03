@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""/web-qa 증거 계층: 요청·응답을 curl 문자열과 가린 응답으로 바꿔 기록하고, 이슈 초안 보드를 만든다.
+
+브라우저와 무관하다(#726). 입력은 요청(메서드·URL·헤더·본문) JSON, 상태, 응답 본문, 캡처 파일 경로뿐이라
+어떤 브라우저 스킬·CDP 어댑터·curl 직접 호출로 모은 증거든 같은 규칙으로 가리고 기록한다. 가림 규칙은
+이 파일 한 곳에만 둔다(scripts/web-qa-cdp.js도 record로 넘긴다).
+
+  curl         --request REQ [--token-var NAME] [--config CFG]       요청 → curl 문자열
+  redact       [--input FILE] [--config CFG]                         응답 본문 가림(없으면 stdin)
+  record       --dir DIR --name NAME --request REQ --status N --response FILE [--title T] [--note T] [--media PATH]...
+  rv           --dir DIR --id ID --status 재현|수정됨|변경|"확인 불가" --note T [--basis code] [--date YYYY-MM-DD]
+               [--media PATH]... [--request REQ --http-status N --response FILE]
+  board        --dir DIR --issues FILE [--out DIR] [--media-dir DIR] [--template FILE] [--config CFG]
+  next-bundles ORIGIN BUILD_ID OUTDIR                                Next.js 경로 목록·JS 청크 내려받기
+
+가림: 휴대폰 번호, 이메일, 설정 redact.names의 실명, 민감 키(authorization·token·password·secret·api key·cookie
+계열과 설정 redact.keys)의 값, Bearer 값. 설정은 --config, 없으면 <dir>/qa.config.json.
+next-bundles만 사용자가 준 주소를 읽는다(원본 next-bundles.js와 같은 동작). 나머지는 외부 프로세스·네트워크를 쓰지 않는다.
+종료 코드: 0 정상, 2 잘못된 인자·입력.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_TEMPLATE = os.path.join(HERE, "..", "skills", "web-qa", "references", "issue-board.html")
+MASK = "(가림)"
+RV_STATUSES = ("재현", "수정됨", "변경", "확인 불가")
+RESP_MAX = 2500
+SENSITIVE_KEYS = ("authorization", "token", "password", "passwd", "secret", "apikey", "cookie")
+PHONE = re.compile(r"(?<!\d)01[016789]-?\d{3,4}-?(\d{4})(?!\d)")
+EMAIL = re.compile(r"([A-Za-z0-9._%+-]{0,2})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+BEARER = re.compile(r"(?i)\b(Bearer\s+)(?!\$)[A-Za-z0-9\-._~+/]+=*")
+
+
+class UsageError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
+
+
+def load_json(path, what):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise UsageError(f"{what}를 읽지 못했습니다: {path} ({e})")
+
+
+def load_config(path, work_dir=None):
+    if path:
+        return load_json(path, "설정")
+    if work_dir:
+        default = os.path.join(work_dir, "qa.config.json")
+        if os.path.isfile(default):
+            return load_json(default, "설정")
+    return {}
+
+
+class Redactor:
+    def __init__(self, cfg):
+        red = cfg.get("redact") or {}
+        self.names = [n for n in (red.get("names") or []) if n]
+        self.extra_keys = [norm_key(k) for k in (red.get("keys") or []) if k]
+
+    def key_is_sensitive(self, key):
+        k = norm_key(key)
+        return any(s in k for s in SENSITIVE_KEYS) or any(e and e in k for e in self.extra_keys)
+
+    def text(self, s):
+        s = PHONE.sub(lambda m: "010-****-" + m.group(1), str(s))
+        s = EMAIL.sub(lambda m: m.group(1) + "***@" + m.group(2), s)
+        s = BEARER.sub(lambda m: m.group(1) + MASK, s)
+        for name in self.names:
+            s = s.replace(name, name[0] + "*" * (len(name) - 1))
+        return s
+
+    def value(self, v):
+        if isinstance(v, dict):
+            return {k: (MASK if self.key_is_sensitive(k) else self.value(x)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self.value(x) for x in v]
+        if isinstance(v, str):
+            return self.text(v)
+        return v
+
+    def key_pairs(self, s):
+        # JSON이 아닌 글(쿼리 문자열·로그)에서 key=value, "key": "value" 꼴의 민감 키 값을 가린다.
+        def sub(m):
+            return m.group(1) + MASK if self.key_is_sensitive(m.group(2)) else m.group(0)
+        return re.sub(r"""(["']?([A-Za-z_][\w-]*)["']?\s*[:=]\s*["']?)(?!\(가림\))[^"'\s,&}]+""", sub, s)
+
+    def body(self, raw):
+        """응답 본문 문자열 → 가린 문자열(JSON이면 들여쓴 JSON)."""
+        try:
+            return json.dumps(self.value(json.loads(raw)), ensure_ascii=False, indent=1)
+        except ValueError:
+            return self.text(self.key_pairs(raw))
+
+
+def norm_key(k):
+    return re.sub(r"[-_\s]", "", str(k)).lower()
+
+
+def shell_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def env_var_name(header):
+    return re.sub(r"[^A-Za-z0-9]", "_", header).upper()
+
+
+def curl_of(req, redactor, token_var="TOKEN"):
+    method = str(req.get("method") or "GET").upper()
+    url = req.get("url")
+    if not url:
+        raise UsageError("요청에 url이 없습니다")
+    lines = [f"curl -s -X {method} {shell_quote(redactor.text(url))}"]
+    has_ct = False
+    for name, val in (req.get("headers") or {}).items():
+        low = name.lower()
+        if low == "authorization":
+            lines.append(f'-H "{name}: Bearer ${token_var}"')
+        elif redactor.key_is_sensitive(name) or "key" in norm_key(name):
+            lines.append(f'-H "{name}: ${env_var_name(name)}"')
+        else:
+            has_ct = has_ct or low == "content-type"
+            lines.append("-H " + shell_quote(f"{name}: {redactor.text(val)}"))
+    body = req.get("body")
+    if body is not None and body != "":
+        if isinstance(body, (dict, list)):
+            data = json.dumps(redactor.value(body), ensure_ascii=False, separators=(",", ":"))
+        else:
+            data = redactor.body(str(body))
+        if not has_ct:
+            lines.append("-H 'Content-Type: application/json'")
+        lines.append("--data " + shell_quote(data))
+    return " \\\n  ".join(lines)
+
+
+def read_response(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as e:
+        raise UsageError(f"응답을 읽지 못했습니다: {path} ({e})")
+
+
+def shown_response(status, raw, redactor):
+    text = redactor.body(raw)
+    if len(text) > RESP_MAX:
+        text = text[:RESP_MAX] + "\n… (생략)"
+    return f"HTTP {status}\n{text}"
+
+
+def append_json(path, entry):
+    items = []
+    if os.path.isfile(path):
+        items = load_json(path, "기록")
+        if not isinstance(items, list):
+            raise UsageError(f"기록 파일이 배열이 아닙니다: {path}")
+    items.append(entry)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)
+    return len(items)
+
+
+def evidence(args, redactor, status):
+    req = load_json(args.request, "요청")
+    return {
+        "cmd": curl_of(req, redactor, args.token_var),
+        "resp": shown_response(status, read_response(args.response), redactor),
+    }
+
+
+def cmd_curl(args):
+    redactor = Redactor(load_config(args.config))
+    print(curl_of(load_json(args.request, "요청"), redactor, args.token_var))
+
+
+def cmd_redact(args):
+    redactor = Redactor(load_config(args.config))
+    raw = read_response(args.input) if args.input else sys.stdin.read()
+    print(redactor.body(raw))
+
+
+def cmd_record(args):
+    redactor = Redactor(load_config(args.config, args.dir))
+    entry = {"name": args.name, "title": args.title or args.name, "status": args.status}
+    entry.update(evidence(args, redactor, args.status))
+    entry.update({"note": redactor.text(args.note or ""), "media": args.media or []})
+    n = append_json(os.path.join(args.dir, "curls.json"), entry)
+    print(f"recorded {args.name} -> {os.path.join(args.dir, 'curls.json')} ({n} entries)")
+
+
+def cmd_rv(args):
+    if args.status not in RV_STATUSES:
+        raise UsageError("status는 " + " | ".join(RV_STATUSES) + " 중 하나입니다")
+    if args.request and (args.http_status is None or not args.response):
+        raise UsageError("--request에는 --http-status와 --response가 함께 필요합니다")
+    redactor = Redactor(load_config(args.config, args.dir))
+    at = args.date or os.environ.get("RV_DATE") or datetime.date.today().isoformat()
+    entry = {"id": args.id, "status": args.status, "note": redactor.text(args.note), "at": at,
+             "basis": args.basis or "", "media": args.media or []}
+    if args.request:
+        entry.update({"http_status": args.http_status, "title": args.title or "RV_" + args.id})
+        entry.update(evidence(args, redactor, args.http_status))
+    n = append_json(os.path.join(args.dir, "rv.json"), entry)
+    print(f"RV {args.id} {args.status} | {entry['note']} ({n} entries)")
+
+
+def read_list(path):
+    if not os.path.isfile(path):
+        return []
+    data = load_json(path, "기록")
+    if not isinstance(data, list):
+        raise UsageError(f"기록 파일이 배열이 아닙니다: {path}")
+    return data
+
+
+def curl_view(x):
+    return {"title": x.get("title") or x.get("name") or "", "cmd": x.get("cmd", ""), "resp": x.get("resp", ""),
+            "note": x.get("note", "")}
+
+
+def cmd_board(args):
+    cfg = load_config(args.config, args.dir)
+    redactor = Redactor(cfg)
+    src = load_json(args.issues, "이슈 초안")
+    if not isinstance(src, dict) or not isinstance(src.get("issues"), list):
+        raise UsageError("이슈 초안에 issues 배열이 없습니다")
+    by_name = {}
+    for x in read_list(os.path.join(args.dir, "curls.json")):
+        by_name.setdefault(x.get("name", ""), []).append(curl_view(x))
+    rv_last, rv_curls = {}, {}
+    for r in read_list(os.path.join(args.dir, "rv.json")):
+        rv_last[r.get("id")] = r
+        if r.get("cmd"):
+            rv_curls.setdefault(r.get("id"), []).append(curl_view(r))
+
+    curls, empty_refs = {}, []
+
+    def ref(spec):
+        key, _, ix = str(spec).partition(":")
+        items = by_name.get(key, [])
+        if ix:
+            picked = []
+            for i in ix.split(","):
+                if i.strip().isdigit() and int(i) < len(items):
+                    picked.append(items[int(i)])
+            items = picked
+        if not items:
+            empty_refs.append(spec)
+        name = "c%d" % len(curls)
+        curls[name] = items
+        return name
+
+    meta = src.get("meta") or {}
+    prefix = meta.get("idPrefix") or "QA"
+    tabs = meta.get("tabs") or []
+    first_tab = tabs[0]["key"] if tabs and tabs[0].get("key") else "main"
+    issues = []
+    for n, o in enumerate(src["issues"]):
+        x = {"type": "bug", "proto": False, "media": [], "curl": [], "steps": [], "tab": first_tab}
+        x.update(o)
+        x["id"] = "%s%02d" % (prefix, n + 1)
+        x["media"] = list(x.get("media") or [])
+        x["curl"] = [ref(s) for s in (o.get("curl") or [])]
+        r = rv_last.get(x["id"])
+        if r:
+            x["rv"] = {"status": r.get("status"), "note": r.get("note", ""), "at": r.get("at", ""),
+                       "media": list(r.get("media") or []), "code": r.get("basis") == "code"}
+            pat = re.compile("^RV_" + re.escape(x["id"]) + "[a-z]?$")
+            arr = rv_curls.get(x["id"], []) + [c for k, v in by_name.items() if pat.match(k) for c in v]
+            if arr:
+                curls["rv_" + x["id"]] = arr
+                x["rv"]["curl"] = ["rv_" + x["id"]]
+        issues.append(x)
+
+    out = args.out or os.path.join(args.dir, "out")
+    media_out = os.path.join(out, "media")
+    os.makedirs(media_out, exist_ok=True)
+    search = [args.dir, os.path.join(args.dir, "media"), os.path.join(args.dir, "vid")] + (args.media_dir or [])
+    files, missing = {}, []
+    for x in issues:
+        for key, holder in (("media", x), ("media", x.get("rv") or {})):
+            names = []
+            for m in holder.get(key) or []:
+                cands = [m] if os.path.isabs(m) else [os.path.join(d, m) for d in search]
+                found = next((c for c in cands if os.path.isfile(c)), None)
+                base = os.path.basename(m)
+                if found:
+                    shutil.copyfile(found, os.path.join(media_out, base))
+                    files["media/" + base] = os.path.abspath(os.path.join(media_out, base))
+                elif m not in missing:
+                    missing.append(m)
+                names.append(base)
+            if holder:
+                holder[key] = names
+
+    rv_dates = sorted(r.get("at") for r in rv_last.values() if r.get("at"))
+    data = {
+        "title": meta.get("title", ""), "eyebrow": meta.get("eyebrow", ""), "footer": meta.get("footer") or meta.get("title", ""),
+        "specLabel": meta.get("specLabel"), "tabs": tabs, "ledes": meta.get("ledes") or {},
+        "accountDefault": meta.get("accountDefault", ""), "defaultLabels": meta.get("defaultLabels", ""),
+        "fieldHints": meta.get("fieldHints") or {}, "tokenLegend": meta.get("tokenLegend") or [],
+        "passedTitle": meta.get("passedTitle"), "rvDate": meta.get("rvDate") or (rv_dates[-1] if rv_dates else ""),
+        "issues": issues, "curls": curls,
+        "passed": [{"ref": p[0], "text": p[1], "tab": p[2] if len(p) > 2 else None} if isinstance(p, list) else p
+                   for p in (src.get("passed") or [])],
+        "untested": [{"text": u} if isinstance(u, str) else u for u in (src.get("untested") or [])],
+    }
+    # 이슈 문장에 직접 쓴 실명·번호도 게시 전에 한 번 더 가린다.
+    payload = redactor.text(json.dumps(data, ensure_ascii=False, separators=(",", ":"))).replace("<", "\\u003c")
+    title = redactor.text(meta.get("title", "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    tpl_path = args.template or DEFAULT_TEMPLATE
+    try:
+        with open(tpl_path, encoding="utf-8") as f:
+            tpl = f.read()
+    except OSError as e:
+        raise UsageError(f"보드 템플릿을 읽지 못했습니다: {tpl_path} ({e})")
+    html = tpl.replace("__TITLE__", title, 1).replace("__DATA__", payload, 1)
+    index = os.path.join(out, "index.html")
+    with open(index, "w", encoding="utf-8") as f:
+        f.write(html)
+    with open(os.path.join(out, "files.json"), "w", encoding="utf-8") as f:
+        json.dump(files, f, ensure_ascii=False, indent=1)
+
+    def count(pred):
+        return sum(1 for x in issues if pred(x))
+    print("issues %d · bug %d · imp %d · P1 %d · P2 %d · P3 %d" % (
+        len(issues), count(lambda x: x.get("type") == "bug"), count(lambda x: x.get("type") == "imp"),
+        count(lambda x: x.get("sev") == "P1"), count(lambda x: x.get("sev") == "P2"), count(lambda x: x.get("sev") == "P3")))
+    if rv_last:
+        print("rv " + " · ".join("%s %d" % (s, count(lambda x, s=s: (x.get("rv") or {}).get("status") == s)) for s in RV_STATUSES))
+    print("missing media: " + (", ".join(missing) if missing else "none"))
+    print("empty curl refs: " + (", ".join(map(str, empty_refs)) if empty_refs else "none"))
+    print("→ " + index + " | files map: " + os.path.join(out, "files.json"))
+
+
+def fetch_text(url):
+    with urllib.request.urlopen(url, timeout=30) as r:  # noqa: S310 - 사용자가 준 주소만 읽는다
+        return r.read().decode("utf-8", errors="replace")
+
+
+def cmd_next_bundles(args):
+    origin = args.origin.rstrip("/")
+    os.makedirs(args.outdir, exist_ok=True)
+    manifest = fetch_text(f"{origin}/_next/static/{args.build_id}/_buildManifest.js")
+    # 매니페스트는 JS라 실행하지 않고 문자열만 뽑는다: "/경로": [...] 키가 경로, "static/....js"가 청크.
+    pages = list(dict.fromkeys(re.findall(r'"(/[^"]*)"\s*:', manifest)))
+    chunks = list(dict.fromkeys(re.findall(r'"(static/[^"]+\.js)"', manifest)))
+    with open(os.path.join(args.outdir, "routes.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(pages))
+    for c in chunks:
+        with open(os.path.join(args.outdir, c.replace("/", "_")), "w", encoding="utf-8") as f:
+            f.write(fetch_text(f"{origin}/_next/{c}"))
+    print(f"routes {len(pages)} files {len(chunks)} → {args.outdir}")
+
+
+def build_parser():
+    p = Parser(prog="web-qa.py", description="web-qa 증거 계층")
+    sub = p.add_subparsers(dest="cmd", parser_class=Parser)
+
+    s = sub.add_parser("curl")
+    s.add_argument("--request", required=True)
+    s.add_argument("--token-var", default="TOKEN")
+    s.add_argument("--config")
+    s.set_defaults(fn=cmd_curl)
+
+    s = sub.add_parser("redact")
+    s.add_argument("--input")
+    s.add_argument("--config")
+    s.set_defaults(fn=cmd_redact)
+
+    s = sub.add_parser("record")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--name", required=True)
+    s.add_argument("--request", required=True)
+    s.add_argument("--status", required=True, type=int)
+    s.add_argument("--response", required=True)
+    s.add_argument("--title")
+    s.add_argument("--note")
+    s.add_argument("--media", action="append")
+    s.add_argument("--token-var", default="TOKEN")
+    s.add_argument("--config")
+    s.set_defaults(fn=cmd_record)
+
+    s = sub.add_parser("rv")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--id", required=True)
+    s.add_argument("--status", required=True)
+    s.add_argument("--note", required=True)
+    s.add_argument("--basis", choices=("code", "screen"))
+    s.add_argument("--date")
+    s.add_argument("--media", action="append")
+    s.add_argument("--request")
+    s.add_argument("--http-status", type=int)
+    s.add_argument("--response")
+    s.add_argument("--title")
+    s.add_argument("--token-var", default="TOKEN")
+    s.add_argument("--config")
+    s.set_defaults(fn=cmd_rv)
+
+    s = sub.add_parser("board")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--issues", required=True)
+    s.add_argument("--out")
+    s.add_argument("--media-dir", action="append")
+    s.add_argument("--template")
+    s.add_argument("--config")
+    s.set_defaults(fn=cmd_board)
+
+    s = sub.add_parser("next-bundles")
+    s.add_argument("origin")
+    s.add_argument("build_id")
+    s.add_argument("outdir")
+    s.set_defaults(fn=cmd_next_bundles)
+    return p
+
+
+def main(argv):
+    try:
+        args = build_parser().parse_args(argv)
+        if not getattr(args, "fn", None):
+            raise UsageError("하위 명령이 필요합니다: curl | redact | record | rv | board | next-bundles")
+        args.fn(args)
+    except UsageError as e:
+        sys.stderr.write(f"web-qa.py: {e}\n{__doc__.split(chr(10) + chr(10))[2]}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
