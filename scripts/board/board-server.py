@@ -211,6 +211,19 @@ def mark_active():
     _active["at"] = time.time()
 
 
+def terminal_actions(items):
+    """Orca 터미널에 떠 있는 대화형 세션: 그 터미널로 갈 수 있고(focus), 질문·권한 창이 없으면 입력도 보낼 수 있다(send)."""
+    for i in items:
+        if not (i.get("section") == "work" and i.get("kind") == "agent" and i.get("orca_handle")):
+            continue
+        acts = i.get("actions", [])
+        if i.get("live") and "focus" not in acts:
+            acts = acts + ["focus"]
+        if i.get("status") != "waiting" and "send" not in acts:
+            acts = acts + ["send"]
+        i["actions"] = acts
+
+
 def _build(cached=False):
     """status.sh 결과에 서버 쪽 판정(묶음·분류·자동 수정·숨김·PR 상태)을 붙인 새 상태. 캐시는 건드리지 않는다.
     cached=True(백그라운드 갱신)면 status.sh·work.sh가 바뀌지 않은 입력(하네스 기록·claude agents)의 지난 결과를 FULL_REFRESH초 동안 다시 쓴다.
@@ -225,10 +238,7 @@ def _build(cached=False):
         groups.annotate(data["items"], os.path.join(DATA, "board", "links.json"))
     except Exception as e:  # 묶음은 덤 — 실패해도 보드는 그대로 보인다
         print("groups:", e, file=sys.stderr, flush=True)
-    for i in data["items"]:  # Orca 터미널에 떠 있는 대화형 세션은 그 터미널로 입력을 보낼 수 있다
-        if (i.get("section") == "work" and i.get("kind") == "agent" and i.get("orca_handle")
-                and i.get("status") != "waiting" and "send" not in i.get("actions", [])):
-            i["actions"] = i.get("actions", []) + ["send"]
+    terminal_actions(data["items"])
     data["items"] = classify_work(data["items"])
     # 자동 수정의 에러 시그니처도 같은 목록에 넣는다(사람 필요·진행 중·대기·완료). 실패해도 나머지는 그대로 보인다.
     # 결과는 Store가 파일 변경 기준으로 캐시한다.
@@ -453,6 +463,9 @@ def live_agents(item, config_dir=None, timeout=15):
 def action_item(item_id, action):
     """작업 대상 항목 → (item, 오류 메시지). 정리는 캐시 항목을 쓰되 세션의 프로세스 상태만 바로 다시 확인한다
     (그 사이 상태가 화면이 확인한 수준보다 무거워졌으면 cleanup이 close_level·confirm 비교로 거절한다). 다른 작업은 예전처럼 새로 모은 목록에서 찾는다."""
+    if action == "focus":  # 탭 전환은 세션 상태를 바꾸지 않는다 — 다시 모으지 않고 캐시 항목의 터미널로 간다
+        item = find_item(item_id)
+        return (item, None) if item else (None, "항목이 이미 바뀌었음 — 다시 시도")
     if action != "cleanup":
         item = find_item(item_id, fresh=True)
         return (item, None) if item else (None, "항목이 이미 바뀌었음 — 다시 시도")
@@ -2070,6 +2083,35 @@ def send_to_terminal(item, text):
     return {"ok": False, "message": "Orca로 보내지 못함: " + json.dumps(res.get("error") or res, ensure_ascii=False)[:240]}
 
 
+def _bring_orca_front():
+    """orca terminal switch는 Orca 창 안의 탭만 바꾼다 — 보드 창 뒤에 있는 Orca를 앞으로 가져온다(macOS만)."""
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-b", "com.stablyai.orca"], capture_output=True, text=True, timeout=10)
+
+
+def focus_terminal(item):
+    """대화형 세션이 떠 있는 Orca 터미널 탭을 보이고 Orca 창을 앞으로 가져온다. 입력은 보내지 않는다."""
+    handle = item.get("orca_handle") or ""
+    if not re.fullmatch(r"term_[0-9a-f-]{36}", handle):
+        return {"ok": False, "message": "이 세션의 터미널을 찾지 못함"}
+    try:
+        executable = _orca_executable()
+        if not executable:
+            return {"ok": False, "message": "Orca CLI를 찾을 수 없습니다"}
+        out = subprocess.run([executable, "terminal", "switch", "--terminal", handle, "--json"],
+                             capture_output=True, text=True, timeout=20)
+        res = json.loads(out.stdout or "{}")
+    except Exception as e:
+        return {"ok": False, "message": f"터미널로 가지 못함: {e}"}
+    if not res.get("ok"):
+        return {"ok": False, "message": "터미널로 가지 못함: " + json.dumps(res.get("error") or res, ensure_ascii=False)[:240]}
+    try:
+        _bring_orca_front()
+    except Exception:
+        pass  # 탭은 이미 바뀌었다 — Orca 창을 열면 그 터미널이 보인다
+    return {"ok": True, "message": "Orca 터미널로 이동함"}
+
+
 ATTACH_READY = 20.0  # claude attach가 화면을 그릴 때까지 기다리는 최대 초
 ATTACH_SETTLE = 3.0  # 첫 화면 뒤 이만큼이면 준비된 것으로 본다(화면이 계속 바뀌어 조용해지지 않을 때)
 ATTACH_CONFIRM = _positive_env("BOARD_ATTACH_CONFIRM", 8.0)  # 보낸 글이 대화 기록에 나타날 때까지 기다리는 최대 초
@@ -2504,6 +2546,8 @@ def run_action(item, action, req):
         return {"ok": False, "message": "이 항목에서 허용하지 않는 작업"}
     if action == "send":
         return send_to_bg(item, req.get("text"))
+    if action == "focus":
+        return focus_terminal(item)
     if action == "cleanup":
         return cleanup(item, bool(req.get("worktree")), background=True, confirm=req.get("confirm"))
     if action == "open_agent":

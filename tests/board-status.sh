@@ -589,6 +589,52 @@ assert_contains "$CA_CLOSE" "confirm:" "the cleanup request carries the confirma
 assert_contains "$CA_CLOSE" "res.confirm" "a refused cleanup asks again with the new level"
 pass "board cleanup dialog warns by state and asks again when the state got heavier"
 
+# 터미널로 이동: Orca 터미널에 떠 있는 대화형 세션은 상태와 관계없이(답 대기 포함) 'focus' 작업을 받는다.
+# 서버는 orca terminal switch로 그 탭을 띄우고 Orca 창을 앞으로 가져온다. 화면은 세션 상세에 '터미널로 이동' 버튼을 둔다.
+FT_T="$TEST_TMP/board-focus-terminal"
+mkdir -p "$FT_T/data"
+cat >"$FT_T/orca" <<'ORCA'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${0%/*}/orca.log"
+case "$*" in *term_11111111-1111-1111-1111-111111111111*) echo '{"ok":false,"error":{"code":"terminal_not_found"}}' ;; *) echo '{"ok":true,"result":{"focus":{"navigated":true}}}' ;; esac
+ORCA
+chmod +x "$FT_T/orca"
+ORCA_CLI_COMMAND="$FT_T/orca" HARNESS_METRICS_DIR="$FT_T/data" python3 -I -B -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
+log = sys.argv[2]
+term = "term_00000000-0000-0000-0000-000000000000"
+base = {"section": "work", "kind": "agent", "live": True, "status": "idle", "cwd": "/nope", "actions": ["view"]}
+items = [dict(base, id="a", orca_handle=term), dict(base, id="w", orca_handle=term, status="waiting"),
+         dict(base, id="n"), dict(base, id="bg", kind="bg", orca_handle=term), dict(base, id="d", orca_handle=term, live=False)]
+bs.terminal_actions(items)
+got = {i["id"]: i["actions"] for i in items}
+assert "focus" in got["a"] and "send" in got["a"], got
+assert "focus" in got["w"] and "send" not in got["w"], got  # 권한·질문 창은 보드가 입력하지 않지만 터미널로는 갈 수 있다
+assert "focus" not in got["n"] and "focus" not in got["bg"] and "focus" not in got["d"], got
+bs.terminal_actions(items)
+assert got["a"].count("focus") == 1 and got["a"].count("send") == 1, got
+fronted = []
+bs._bring_orca_front = lambda: fronted.append(True)
+res = bs.run_action(items[1], "focus", {})
+assert res["ok"] is True and fronted == [True], res
+assert open(log).read().split() == ["terminal", "switch", "--terminal", term, "--json"], open(log).read()
+res = bs.run_action(dict(items[0], orca_handle="term_11111111-1111-1111-1111-111111111111"), "focus", {})
+assert res["ok"] is False and "terminal_not_found" in res["message"] and fronted == [True], res
+res = bs.focus_terminal(dict(items[0], orca_handle="term_x; rm -rf /"))
+assert res["ok"] is False and len(open(log).read().splitlines()) == 2, res
+assert bs.run_action(items[2], "focus", {})["ok"] is False
+# 탭 전환은 상태를 바꾸지 않으므로 다시 모으지 않고 캐시 항목을 쓴다
+bs._cache["data"] = {"items": [items[0]]}
+bs.status = lambda *a, **k: (_ for _ in ()).throw(AssertionError("focus recollected status"))
+item, err = bs.action_item("a", "focus")
+assert item is items[0] and err is None, (item, err)
+' "$ROOT/scripts/board/board-server.py" "$FT_T/orca.log" || fail "a session in an Orca terminal offers focus and the server switches to that terminal"
+FT_DRAWER="$(sed -n "/const tools = [$](.dtools.); tools.replaceChildren();/,/tools.hidden = /p" "$ROOT/scripts/board/template.html")"
+assert_contains "$FT_DRAWER" "includes('focus')" "the session drawer checks the focus action"
+assert_contains "$FT_DRAWER" "터미널로 이동" "the session drawer offers a button to go to the terminal"
+pass "board moves to a session's Orca terminal from the session drawer"
+
 # 남은 이유 안내(#296): '끝난 일 정리' 미리보기·결과가 정리 대상이 아닌 항목을 이유별 개수와 한 줄 안내(label)로 알린다. 0건인 이유는 없다.
 BL_DATA="$TEST_TMP/board-cleanup-left"
 mkdir -p "$BL_DATA"

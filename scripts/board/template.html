@@ -3157,6 +3157,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const r = it.refs;
     for (const u of (r && r.prs) || []) tools.append(textLink(prLabel(u), u));
     for (const k of (r && r.issues) || []) tools.append(data.jira_base ? textLink(k, `${data.jira_base}/browse/${encodeURIComponent(k)}`) : el('span', 'ds-chip', k));
+    if ((it.actions || []).includes('focus')) { const b = btn('터미널로 이동', 'ds-btn--sm'); b.onclick = () => act(it, 'focus', b); tools.append(b); }
     if (it.cmd && !it.resident) tools.append(copyBtn('attach 명령 복사', it.cmd));
     if (!canSend && it.kind !== 'bg' && it.pid) tools.append(copyBtn('PID 복사', String(it.pid)));
     if (it.state === 'review' && SERVER) tools.append(btn('읽음', 'ds-btn--sm', () => markSeen([it.id])));
