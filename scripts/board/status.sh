@@ -272,9 +272,14 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
       fi
       ;;
   esac
+  # 결정 대기(waiting_decision, #716)는 런 폴더의 decisions.json에서 아직 답하지 않은 결정을 읽어 카드에 싣는다(보드의 결정 버튼).
+  decisions='[]'
+  if [ "$st_status" = waiting_decision ] && [ -f "${s%/*}/decisions.json" ]; then
+    decisions="$(jq -c 'if type == "array" then . else [] end' "${s%/*}/decisions.json" 2>/dev/null || echo '[]')"
+  fi
   jq -c --arg since "$since" --arg path "$s" --argjson quiet "$quiet" --arg stale_min "$RUNNER_STALE_MIN" \
     --argjson now "$now_e" --argjson decision_days "$DECISION_STALE_DAYS" --arg repo_branch "$repo_branch" --argjson gone "$gone" \
-    --argjson superseded "$superseded" '
+    --argjson superseded "$superseded" --argjson decisions "$decisions" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
     . as $st
     | (.branch // .publish.branch? // (if $repo_branch == "" then null else $repo_branch end)) as $branch
@@ -308,11 +313,14 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         {kind: "runner", project: $proj, cwd: .repo, state: "needs_human", at: (.finished_at // .started_at), title: $title,
          detail: "불변식 위반: \(.message // .node)", link: (.publish.pr_url? // null), log: $path, cmd: null}
       elif (.needs_user_decision // false) or (.node | tostring | test("^await"))
-           or .status == "user_decision" or .status == "waiting_approval" then
+           or .status == "user_decision" or .status == "waiting_approval" or .status == "waiting_decision" then
         (.presented_at // .finished_at // .started_at) as $at
         | (try (($now - ($at | epoch)) / 86400 | floor) catch null) as $age
-        | (if .status == "user_decision" then null else "workflow-driver.sh approve --run \(.run_id)" end) as $cmd
+        | (if .status == "user_decision" then null
+           elif .status == "waiting_decision" then "workflow-driver.sh resume --run \(.run_id) --decide <ID>=<KEY>"
+           else "workflow-driver.sh approve --run \(.run_id)" end) as $cmd
         | (if .status == "user_decision" then "결정 필요: \(.message // "노드 \(.node)")"
+           elif .status == "waiting_decision" then "결정 필요: 답할 결정 \([$decisions[] | select(.status == "open")] | length)건"
            else "노드 \(.node)에서 사람 결정을 기다림" end) as $why
         | if $age != null and $age >= $decision_days then
             {kind: "runner", project: $proj, cwd: .repo, state: "blocked", stall: "decision_stale", at: $at, title: $title,
@@ -338,7 +346,15 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         {kind: "runner", project: $proj, cwd: .repo, state: "blocked", at: (.finished_at // .started_at), title: $title,
          detail: "알 수 없는 상태: \(.status) (노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
       end
-    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null), run_id: ($st.run_id // null)}' "$s" >> "$tmp/runner.jsonl" 2>/dev/null || true
+    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null), run_id: ($st.run_id // null)}
+    | if ($st.issue | type) == "object" then .issue = ($st.issue | {id: (.id // null), url: (.url // null), title: (.title // null)}) else . end
+    | if $st.status == "waiting_decision" and .state != "done" then
+        ([$decisions[] | select(.status == "answered") | .id]) as $done | ([$decisions[] | .id]) as $ids
+        | .decisions = [$decisions[] | select(.status == "open" or .status == "deferred")
+            | {id, question, options: [(.options // [])[] | {key: (.key | tostring), text: (.text // "" | tostring)}],
+               recommended: (.recommended // ""), depends_on: (.depends_on // []),
+               ready: (.status == "open" and all((.depends_on // [])[]; . as $p | any($done[]; . == $p) or all($ids[]; . != $p)))}]
+      else . end' "$s" >> "$tmp/runner.jsonl" 2>/dev/null || true
 done
 jq -s . "$tmp/runner.jsonl" > "$tmp/runner.json"
 

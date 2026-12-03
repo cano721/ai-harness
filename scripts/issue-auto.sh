@@ -67,6 +67,9 @@ usage:
   issue-auto.sh run                  # tick 한 회차(HM_ISSUE_AUTO=1일 때): 동기화 → 후보 판정 → 큐에서 하나 실행
   issue-auto.sh status               # 설정·큐·진행 중·오늘 시작 수·커서
   issue-auto.sh runs [--limit N]     # 실행 기록(runs.jsonl)
+  issue-auto.sh answer --run <run_id> --decide <ID>=<KEY|답|all=recommended>... [--decided-by <출처>]
+                                     # 결정 대기 런에 답한다(보드). 검증 뒤 이슈 코멘트 답과 같은 경로로 resume, 틀리면 exit 2
+  issue-auto.sh notify               # SessionStart 요약: 마지막 알림 뒤의 결정 필요·실패({systemMessage}, 없으면 출력 없음)
   issue-auto.sh worker <key>         # run이 띄우는 detached worker(직접 부르지 않는다)
 EOF
   exit 2
@@ -79,6 +82,11 @@ log_event() { # $1=project $2=event $3=key(빈 값 가능) [$4=extra json]
   [[ -n "$extra" ]] || extra='{}'
   append_run "$(jq -cn --arg at "$(now_iso)" --arg p "$1" --arg e "$2" --arg k "$3" --argjson x "$extra" \
     '{at:$at,event:$e,project:$p} + (if $k == "" then {} else {issue:$k} end) + $x')"
+}
+
+# 이벤트에 싣는 이슈 제목·url(값이 없으면 생략).
+issue_ref_json() { # $1=title $2=url
+  jq -cn --arg t "$1" --arg u "$2" '(if $t == "" then {} else {title:$t} end) + (if $u == "" then {} else {url:$u} end)'
 }
 
 EMPTY_STATE='{"cursors":{},"issues":{}}'
@@ -163,7 +171,7 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 }
 
 # ── 대상 판정(메타데이터만) ─────────────────────────────────────────────────────
-# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url}]
+# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title}]
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
 # 순서가 보안 경계다: 작성자·auto 라벨 → skip → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문을 쓰지 않는다.
 DECIDE='
@@ -174,7 +182,8 @@ DECIDE='
     | ([$st[] | . as $s | select(any($l[]; . == ($p + $s))) ] | first // "") as $label_state
     | (any($l[]; . == ($p + "retry"))) as $retry
     | ($r.status // "") as $rs
-    | {key: $key, id: ($c.id | tostring), updated: ($c.updated // ""), type: ($c.type // "feature"), url: ($c.url // "")}
+    | {key: $key, id: ($c.id | tostring), updated: ($c.updated // ""), type: ($c.type // "feature"), url: ($c.url // ""),
+       title: ($c.title // "" | tostring | gsub("[\\r\\n\\t]+"; " ") | .[0:300])}
     + if $r != null and ($c.updated // "") != "" and ($r.seen // "") == $c.updated then {decision: "seen", reason: "seen"}
       elif ((($c.author_id // "") as $aid | $aid != "" and any($authors[]; . == $aid)) or any($l[]; . == ($p + "auto"))) | not then {decision: "ignore", reason: "not_allowed"}
       elif any($l[]; . == ($p + "skip")) then {decision: "ignore", reason: "skip"}
@@ -205,7 +214,7 @@ NEXT_CURSOR='
 
 scan_repo() { # $1=repo row
   local row="$1" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf=""
+  local decision="" reason="" type="" url="" errf="" title=""
   project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
   source_info "$repo" || { log_event "$project" source_error "" '{"reason":"no_issue_source"}'; return 0; }
   cursor="$(state_get | jq -r --arg p "$project" '.cursors[$p] // ""')"
@@ -236,23 +245,26 @@ scan_repo() { # $1=repo row
   fi
   while IFS=$'\t' read -r key id upd decision reason type url; do
     [[ -n "$key" ]] || continue
+    # 제목은 탭·역슬래시가 섞일 수 있어 @tsv 줄이 아니라 판정 결과에서 따로 읽는다(보드가 gh를 다시 부르지 않게 기록에 남긴다).
+    title="$(jq -r --arg k "$key" 'first(.[] | select(.key == $k)) | .title // ""' <<<"$decisions")"
     case "$decision" in
       needs-info)
         set_label "$project" "$repo" "$key" "$id" needs-info
         if [[ "$(rec_get "$key" | jq -r '.info_commented // ""')" != "$upd" || -z "$upd" ]]; then
           post_comment "$project" "$repo" "$key" "$id" "$(needs_info_text)"
         fi
-        rec_set "$key" '{project:$p, id:$id, status:"needs-info", seen:$u, reason:"no_acceptance", info_commented:$u}' \
-          --arg p "$project" --arg id "$id" --arg u "$upd" || true
-        log_event "$project" needs_info "$key"
+        rec_set "$key" '{project:$p, id:$id, status:"needs-info", seen:$u, reason:"no_acceptance", info_commented:$u}
+            + (if $t == "" then {} else {title:$t} end) + (if $url == "" then {} else {url:$url} end)' \
+          --arg p "$project" --arg id "$id" --arg u "$upd" --arg t "$title" --arg url "$url" || true
+        log_event "$project" needs_info "$key" "$(issue_ref_json "$title" "$url")"
         ;;
       queue)
         set_label "$project" "$repo" "$key" "$id" queued
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
-            run_id:null, pr:null, result:null, clone:null}' \
-          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" || true
-        log_event "$project" queued "$key" "$(jq -cn --arg r "$reason" '{reason:$r}')"
+            run_id:null, pr:null, result:null, clone:null} + (if $title == "" then {} else {title:$title} end)' \
+          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" || true
+        log_event "$project" queued "$key" "$(jq -c --arg r "$reason" '{reason:$r} + .' <<<"$(issue_ref_json "$title" "$url")")"
         ;;
     esac
   done <<<"$(jq -r '.[] | select(.decision == "needs-info" or .decision == "queue") | [.key, .id, .updated, .decision, .reason, .type, .url] | @tsv' <<<"$decisions")"
@@ -527,6 +539,12 @@ started_today() {
     | ([$e[] | select(.event == "started")] | length) - ([$e[] | select(.event == "finished" and .requeued == true)] | length)
     | if . < 0 then 0 else . end' "$RUNS_FILE" 2>/dev/null || printf '999999\n'
 }
+# 오늘(UTC) 끝난 실행의 비용 합계(USD). 예산은 실행당이라 보드가 하루 사용량 옆에 함께 보인다.
+cost_today() {
+  [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
+  jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
+    | .cost_usd? | numbers] | add // 0' "$RUNS_FILE" 2>/dev/null || printf '0\n'
+}
 lock_busy() { [[ -d "$RUN_LOCK" ]] && alive "$(sed -n '1p' "$RUN_LOCK/pid" 2>/dev/null)"; }
 
 launch_next() { # $1=허용 저장소 rows
@@ -565,6 +583,8 @@ command_tick() {
   hm_acquire_lock "$TICK_LOCK" 1 || return 0
   trap 'hm_release_lock "$TICK_LOCK"' EXIT
   TICK_STARTED="$(now_iso)"
+  # 마지막 확인 시각: 이벤트가 없는 회차도 남긴다(보드의 '마지막 확인').
+  state_update '.last_tick = $now' || true
   sync_records "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
   # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다 — 같은 lock을 쓰므로 한 회차에 하나만 돈다.
@@ -957,7 +977,8 @@ command_worker() {
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
-    '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log}
+    --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
+    '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
       + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)')"
@@ -1092,12 +1113,16 @@ command_status() {
   local st="" busy=false
   st="$(state_get)"
   if lock_busy; then busy=true; fi
-  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" '
+  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson cost "$(cost_today)" '
+    def ref: {title, url} | with_entries(select((.value // "") != ""));
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
     | {config: $cfg, started_today: $today, runner_lock_busy: $lock,
-       queue: ($all | map(select(.status == "queued")) | sort_by(.queued_at // "") | map({key, queued_at, reason})),
-       running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone})),
-       waiting: ($all | map(select(.status | IN("needs-review", "needs-decision", "needs-info"))) | map({key, status, pr, run_id, clone})),
+       last_tick: ($st.last_tick // null), cost_today_usd: $cost,
+       queue: ($all | map(select(.status == "queued")) | sort_by(.queued_at // "") | map({key, queued_at, reason} + ref)),
+       running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone} + ref)),
+       waiting: ($all | map(select(.status | IN("needs-review", "needs-decision", "needs-info")))
+         | map({key, status, pr, run_id, clone} + ref + (if (.runner_dir // "") == "" then {} else {runner_dir} end)
+           + (if (.resume_args // "") == "" then {} else {answer_pending: true} end))),
        merging: ($all | map(select(.status | IN("merge-queued", "verifying"))) | map({key, status, pr, merge_commit})),
        counts: ($all | group_by(.status // "") | map({(.[0].status // "unknown"): length}) | add // {}),
        cursors: ($st.cursors // {})}'
@@ -1110,6 +1135,102 @@ command_runs() {
   return 0
 }
 
+# ── 보드 결정 답(answer) ─────────────────────────────────────────────────────
+# 보드가 needs-decision 기록의 런에 답한다. 런 디렉토리 decisions.json으로 먼저 검증한다: ID는 열린 결정, 답은 옵션 key(대소문자 무시)·
+# 자유 서술(1~500자, 줄바꿈 금지)·all=recommended. 옵션 key처럼 생긴 짧은 낱말(영문·숫자 8자 이하)이 옵션이 아니면 오타로 보고 거절한다.
+# 넘기는 길은 이슈 코멘트 답(collect_decisions)과 같다: 답 인자 파일 → resume_args → lock이 비면 launch_resume, 차 있으면 다음 tick.
+# 틀리면 exit 2와 사람 말 오류를 내고 아무것도 쓰지 않는다. 출력: {ok, launched|queued}
+ANSWER_CHECK='
+  . as $d
+  | def find($k): first($d[] | select((.id | tostring | ascii_upcase) == ($k | ascii_upcase))) // null;
+  def opt($x; $v): first($x.options[]? | select((.key | tostring | ascii_downcase) == ($v | ascii_downcase)) | .key | tostring) // null;
+  ($ARGS.positional | map(if test("=") then index("=") as $i | {k: (.[:$i] | gsub("^\\s+|\\s+$"; "")), v: (.[$i + 1:] | gsub("^\\s+|\\s+$"; ""))}
+    else {k: ., v: null} end)) as $in
+  | first(
+      ($in[] | select(.v == null or .k == "") | "E\u001f답은 <ID>=<답> 꼴로 적습니다: \(.k)"),
+      ($in[] | select(.v | test("[\r\n]")) | "E\u001f답에 줄바꿈을 쓸 수 없습니다: \(.k)"),
+      ($in[] | select((.v | length) == 0 or (.v | length) > 500) | "E\u001f답은 1~500자로 적습니다: \(.k)"),
+      ($in[] | select((.k | ascii_downcase) == "all" and (.v | ascii_downcase) != "recommended") | "E\u001fall은 all=recommended만 받습니다"),
+      ($in[] | select((.k | ascii_downcase) != "all") | . as $e | find($e.k) as $x
+        | if $x == null then "E\u001f없는 결정입니다: \($e.k) (열린 결정: \([$d[] | select(.status == "open") | .id] | join(", ")))"
+          elif $x.status == "answered" then "E\u001f이미 답한 결정입니다: \($x.id)"
+          elif $x.status != "open" then "E\u001f\($x.id)은(는) 앞 결정(\(($x.depends_on // []) | join(", ")))에 답한 뒤 열립니다"
+          elif opt($x; $e.v) != null then empty
+          elif ($e.v | test("^[A-Za-z0-9_-]{1,8}$")) then "E\u001f\($x.id)의 옵션이 아닙니다: \($e.v) (옵션: \([$x.options[]?.key | tostring] | join(", "))). 자유 서술은 문장으로 적습니다"
+          else empty end)
+    ) // ("O\u001f" + ([$in[] | if (.k | ascii_downcase) == "all" then "all=recommended"
+          else . as $e | find($e.k) as $x | "\($x.id)=\(opt($x; $e.v) // $e.v)" end] | tojson))'
+command_answer() {
+  local run="" by="board" key="" project="" rdir="" pending="" norm="" file=""
+  local -a decides=()
+  while (( $# > 0 )); do
+    [[ $# -ge 2 ]] || usage
+    case "$1" in
+      --run) run="$2" ;;
+      --decide) decides+=("$2") ;;
+      --decided-by) by="$2" ;;
+      *) usage ;;
+    esac
+    shift 2
+  done
+  [[ "$run" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "런 ID가 올바르지 않습니다: $run" >&2; exit 2; }
+  [[ "$by" =~ ^[A-Za-z0-9._:@,-]{1,100}$ ]] || { echo "--decided-by는 영문·숫자·._:@,- 100자 이하입니다" >&2; exit 2; }
+  (( ${#decides[@]} > 0 )) || { echo "--decide <ID>=<답>이 하나 이상 필요합니다" >&2; exit 2; }
+  IFS=$'\037' read -r key project rdir pending <<<"$(state_get | jq -r --arg r "$run" '[.issues // {} | to_entries[]
+    | select(.value.status == "needs-decision" and (.value.run_id // "") == $r)] | first // empty
+    | [.key, (.value.project // ""), (.value.runner_dir // ""), (.value.resume_args // "")] | join("\u001f")')"
+  [[ -n "$key" ]] || { echo "결정을 기다리는 이슈 감시 런이 아닙니다: $run" >&2; exit 2; }
+  [[ -z "$pending" || ! -f "$pending" ]] || { echo "이 런에 받은 답을 아직 넘기는 중입니다. 다음 확인 뒤 다시 답하세요." >&2; exit 2; }
+  [[ -n "$rdir" && -f "$rdir/decisions.json" ]] || { echo "이 런의 결정 목록을 찾지 못했습니다: $run" >&2; exit 2; }
+  norm="$(jq -r "$ANSWER_CHECK" "$rdir/decisions.json" --args "${decides[@]}" 2>/dev/null)" || { echo "이 런의 결정 목록을 읽지 못했습니다: $run" >&2; exit 2; }
+  if [[ "$norm" != O$'\037'* ]]; then printf '%s\n' "${norm#E$'\037'}" >&2; exit 2; fi
+  norm="${norm#O$'\037'}"
+  mkdir -p "$PENDING_DIR"
+  file="$PENDING_DIR/decide-$(hm_short_key "$key")-$(date +%s)-$$.args"
+  { jq -r '.[] | "--decide", .' <<<"$norm"; printf '%s\n' --decided-by "$by"; } >"$file"
+  rec_set "$key" '{resume_args:$f}' --arg f "$file" || { find "$file" -delete 2>/dev/null; exit 1; }
+  log_event "$project" decision_received "$key" "$(jq -cn --argjson d "$norm" --arg b "$by" '{decides:$d, authors:[$b]}')"
+  if lock_busy; then
+    log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'
+    jq -cn '{ok:true, queued:true}'
+    return 0
+  fi
+  jq -cn '{ok:true, launched:true}'
+  launch_resume "$key"
+}
+
+# ── SessionStart 요약(notify) ────────────────────────────────────────────────
+# auto-merge notify처럼 이미 본 줄 수를 기억한다. 그 뒤 기록에 결정 필요·실패가 있을 때만 한 줄을 낸다(이슈 키·제목 최대 5개).
+# 처리 완료 건수와 아직 답을 기다리는 결정 수를 덧붙인다.
+command_notify() {
+  local marker="$IA_DIR/notified_lines" seen=0 total=0 msg="" st=""
+  [[ -f "$RUNS_FILE" ]] || return 0
+  seen="$(cat "$marker" 2>/dev/null || echo 0)"; [[ "$seen" =~ ^[0-9]+$ ]] || seen=0
+  total="$(wc -l <"$RUNS_FILE" | tr -d ' ')"
+  (( seen <= total )) || seen=0
+  (( total > seen )) || return 0
+  st="$(state_get | jq -c '.issues // {}')"
+  msg="$(sed -n "$((seen + 1)),${total}p" "$RUNS_FILE" | jq -Rrn --argjson iss "$st" '
+    def name: (.issue // "?") as $k | ((.title // $iss[$k].title // "") | tostring | gsub("[\r\n]+"; " ")) as $t
+      | if $t == "" then $k else "\($k) \($t)" end;
+    def few: unique | (if length > 5 then .[:5] + ["외 \(length - 5)건"] else . end) | join(", ");
+    [inputs | fromjson? | objects] as $e
+    | [$e[] | select(.event == "finished" and .outcome == "needs_decision") | name] as $dec
+    | [$e[] | select((.event == "finished" and .outcome == "failed") or .event == "pr_closed" or .event == "post_merge_failed") | name] as $fail
+    | [$e[] | select((.event == "finished" and ((.outcome // "") | IN("pr_opened", "triaged"))) or .event == "merged" or .event == "post_merge_verified")] as $done
+    | ([$iss[] | select(.status == "needs-decision")] | length) as $wait
+    | if ($dec | length) + ($fail | length) == 0 then empty else
+        "ai-harness 이슈 감시: " + ([
+          (if ($dec | length) > 0 then "결정 필요 \($dec | length)건(\($dec | few))" else empty end),
+          (if ($fail | length) > 0 then "실패 \($fail | length)건(\($fail | few))" else empty end),
+          (if ($done | length) > 0 then "처리 완료 \($done | length)건" else empty end)] | join(", "))
+        + (if $wait > 0 then ". 답을 기다리는 결정 \($wait)건 — 보드 작업 현황의 결정 버튼이나 이슈 코멘트(/harness <ID> <답>)로 답하세요" else "" end)
+      end' 2>/dev/null)" || return 0
+  mkdir -p "$IA_DIR" && printf '%s\n' "$total" >"$marker"
+  [[ -z "$msg" ]] || jq -cn --arg m "$msg" '{systemMessage:$m}'
+  return 0
+}
+
 TICK_STARTED=""
 command="${1:-}"
 shift || true
@@ -1119,6 +1240,8 @@ case "$command" in
   run) [[ $# -eq 0 ]] || usage; command_tick ;;
   status) [[ $# -eq 0 ]] || usage; command_status ;;
   runs) command_runs "$@" ;;
+  answer) command_answer "$@" ;;
+  notify) [[ $# -eq 0 ]] || usage; command_notify ;;
   worker) [[ $# -eq 1 ]] || usage; command_worker "$1" ;;
   *) usage ;;
 esac
