@@ -24,6 +24,8 @@ bash .ai-harness/workflows/workflow-driver.sh start --workflow release --version
 
 `--version` is optional: without it the plan node proposes the next version from the project's versioning rule (or MINOR when the Unreleased changes include a new feature or a behavior change, otherwise PATCH). `--request` is optional for a release. The runner checks the version itself: `x.y.z`, no tag `<tag_prefix><x.y.z>` on origin yet, and above the latest version tag. Start from a clean work branch or worktree, not from `base` or `source`.
 
+To stop a running release run, use only `bash .ai-harness/workflows/workflow-driver.sh stop [--run <id>] [--reason "<why>"]`: it ends just the processes that run recorded. Never kill the runner or agent sessions by pattern (`pkill`, `killall`, `pgrep -f`); the same pattern matches other runs and sessions on the machine. When you start the runner detached from the session (nohup and the like), wait for its end with `bash .ai-harness/workflows/workflow-driver.sh wait [--run <id>]` (run it with the tool's background run to get the completion notice): it prints one line `run <id> · <status> · <message>` and exits with the run's code (124 when `--timeout <seconds>` passes first). Do not wait with `pgrep -f` or a command-line pattern — the watching command itself and other runs match the same pattern. `status` shows a stopped run and a run cut off outside the runner (`stale`); continue either with `resume`.
+
 Steps, as the graph defines them:
 
 1. **plan** (read-only) — the version and why, what ships, and the `checks` and `final_checks` to run on the release branch. It waits for approval like a brief (`승인` then `resume`, or `approve` in a terminal; `HM_APPROVAL=auto` approves a plan that records its choices as decisions).

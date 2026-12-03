@@ -110,12 +110,16 @@ driver stop
 assert_eq "2" "$DRIVER_RC" "stop without a run exits 2"
 pass "stop rejects --reason elsewhere and a missing run"
 
-# 5. 실행 지침이 stop을 쓰고 패턴 kill을 금지한다.
-for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-polish}/SKILL.md "$ROOT/skills/harness-init/SKILL.md"; do
+# 5. 실행 지침이 stop을 쓰고 패턴 kill을 금지한다. 분리해 띄운 러너는 wait으로 기다리고 pgrep -f로 기다리지 않는다(#704).
+for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-polish,release}/SKILL.md "$ROOT/skills/harness-init/SKILL.md"; do
   assert_contains "$(<"$f")" "workflow-driver.sh stop" "$f tells agents to stop a run with stop"
   assert_contains "$(<"$f")" "pkill" "$f forbids pattern kill"
+  assert_contains "$(<"$f")" "workflow-driver.sh wait" "$f tells agents to wait for a detached run with wait"
+  assert_contains "$(<"$f")" "pgrep -f" "$f forbids waiting by pattern"
 done
+assert_contains "$(<"$ROOT/docs/workflows.md")" "workflow-driver.sh wait" "docs/workflows.md lists the wait command"
+assert_contains "$(<"$ROOT/docs/workflows.md")" "124" "docs/workflows.md lists the wait timeout code"
 cmp -s "$ROOT/templates/workflow-driver/workflow-driver.sh" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the installed runner copy matches the template"
-pass "adapters and delegation guide tell agents to use stop, not pattern kill"
+pass "adapters and delegation guide tell agents to use stop, not pattern kill, and to wait with wait"
 
 finish_tests
