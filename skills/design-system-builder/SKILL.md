@@ -39,6 +39,7 @@ Look, do not guess. Record what you find; it decides the mode and the output for
 | **Extract** | The codebase already has repeated values and components | `references/extract.md` |
 | **Design** | Little or nothing to extract, or the user asks for a new system | Question rounds below, then `references/tokens.md` |
 | **From mockup** | The user gives a design file, mockup, or screenshot as the source — including an existing Figma design kit | `references/extract.md` — "From a mockup", and "A Figma design kit as the source" |
+| **From live site** | The user gives the URL of a running site or product as the source ("이 서비스의 디자인 시스템") | `references/extract.md` — "From a live site" |
 
 Modes combine: extract what exists, then design only the gaps. State the chosen mode in one line before working.
 
@@ -66,6 +67,9 @@ Ask only what inspection cannot answer. At most **three questions per round**, e
    - **Local single HTML** — one self-contained file opened in a browser.
 
    Recommended default: one place that works in this session right now, plus the canonical code reference screen — the user sees the result now, and the code stays the one source.
+7. Login scope (From live site only): include screens behind login or not, and if so which areas (for example account, settings, the signed-in dashboard). In From live site mode always ask it in the first round, inside its three-question limit; questions 1 and 2 can be partly measured on the site, so they move to a later round to make room.
+   - Authentication uses only the user's saved browser session; never ask for, accept, or store a password, one-time code, or token — not in the conversation, a file, or memory.
+   - When the session has expired, or a login page, MFA, or CAPTCHA appears, hand off to the user and wait; continue after they sign in. Screens that stay out of reach are reported as `못 뜸 — <reason>`.
 
 Never ask for something the code already answers. Values the user does not confirm stay marked as proposals and keep the document in `draft`.
 
@@ -118,7 +122,25 @@ If the project has a rule document and a reference screen but the harness does n
 
 ## Report
 
-End with:
+Start the report with this table. It is required, and the report is not finished while a row or check below is blank. Keep all five rows even when only Figma was requested: an output not built is `생략` with its reason and the user's agreement, never a missing row.
+
+| Output | Status | Evidence |
+|---|---|---|
+| 1. Rule document | | |
+| 2. Token file | | |
+| 3. Shared components | | |
+| 4. Reference screen | | |
+| 5. Figma library | | |
+
+- Status is one of `완료` (done — evidence is the path or link), `생략 — <reason>, 사용자 동의` (skipped, with the user's agreement), or `인계 — <to whom, what>` (handed off — for example, code changes that must go through another repository's workflow).
+- Checks under the table:
+  - Existing rule document: the user's `refresh` / `merge` / `leave` answer, or `없음` when none existed.
+  - `libraryKey`: recorded in `## 메타`, or why not (no Figma library).
+  - Harness diff for `frontend.md` / `ui.md`: awaiting approval, applied, or none (no harness).
+  - Figma read-back: passed or which check failed, and whether the screenshot was taken and looked at.
+  - Account details (From live site with login): the full text of every output file and the Figma library was searched again before reporting; result `없음` or what was replaced. Not applicable when no signed-in screens were captured.
+
+Then:
 
 - Where it can be viewed (required): every chosen place with its link or command, and whether it was opened, is a `정적 재현`, or could not be built and why.
 - Mode used, and the rule document status (`seed` / `draft` / `confirmed`).
