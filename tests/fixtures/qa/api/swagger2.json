@@ -1,0 +1,10 @@
+{
+  "swagger": "2.0",
+  "info": { "title": "Acme Orgs API", "version": "1.0.0" },
+  "basePath": "/",
+  "paths": {
+    "/v1/orgs": {
+      "get": { "summary": "기관 목록", "responses": { "200": { "description": "ok" } } }
+    }
+  }
+}

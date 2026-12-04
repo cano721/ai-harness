@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""/web-qa 증거 계층: 요청·응답을 curl 문자열과 가린 응답으로 바꿔 기록하고, 이슈 초안 보드를 만든다.
+"""/qa 증거 계층: 요청·응답을 curl 문자열과 가린 응답으로 바꿔 기록하고, 이슈 초안 보드를 만든다.
 
 브라우저와 무관하다(#726). 입력은 요청(메서드·URL·헤더·본문) JSON, 상태, 응답 본문, 캡처 파일 경로뿐이라
 어떤 브라우저 스킬·CDP 어댑터·curl 직접 호출로 모은 증거든 같은 규칙으로 가리고 기록한다. 가림 규칙은
-이 파일 한 곳에만 둔다(scripts/web-qa-cdp.js도 record로 넘긴다).
+이 파일 한 곳에만 둔다(scripts/qa-web-cdp.js도 record로 넘긴다). 대상(web·mobile-native·api·desktop)과
+무관하게 같은 증거·보드를 쓴다(#744): 글자를 바꿀 수 없는 앱 캡처는 mask-image로 좌표를 가리고,
+api 대상의 구조 익히기는 api-map으로 로컬 스펙에서 엔드포인트 표를 낸다.
 
   curl         --request REQ [--token-var NAME] [--config CFG]       요청 → curl 문자열
   redact       [--input FILE] [--config CFG]                         응답 본문 가림(없으면 stdin)
@@ -12,10 +14,14 @@
                [--media PATH]... [--request REQ --http-status N --response FILE]
   board        --dir DIR --issues FILE [--out DIR] [--media-dir DIR] [--template FILE] [--config CFG]
   next-bundles ORIGIN BUILD_ID OUTDIR                                Next.js 경로 목록·JS 청크 내려받기
+  mask-image   --input PNG --output PNG --box x,y,w,h [--box ...] [--color RRGGBB]   PNG 캡처의 상자 칠하기(기본 검정)
+  api-map      --spec FILE                                           OpenAPI 3·Swagger 2 JSON → 엔드포인트 표
 
 가림: 휴대폰 번호, 이메일, 설정 redact.names의 실명, 민감 키(authorization·token·password·secret·api key·cookie
 계열과 설정 redact.keys)의 값, Bearer 값. 설정은 --config, 없으면 <dir>/qa.config.json.
 next-bundles만 사용자가 준 주소를 읽는다(원본 next-bundles.js와 같은 동작). 나머지는 외부 프로세스·네트워크를 쓰지 않는다.
+mask-image는 8비트 RGB·RGBA, 인터레이스 없는 PNG만 다룬다(zlib·struct만 쓴다). 이미지 밖으로 나가는 상자는 덜 가린 채
+넘어가지 않게 잘라 주지 않고 거부한다.
 종료 코드: 0 정상, 2 잘못된 인자·입력.
 """
 import argparse
@@ -24,11 +30,13 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TEMPLATE = os.path.join(HERE, "..", "skills", "web-qa", "references", "issue-board.html")
+DEFAULT_TEMPLATE = os.path.join(HERE, "..", "skills", "qa", "references", "issue-board.html")
 MASK = "(가림)"
 RV_STATUSES = ("재현", "수정됨", "변경", "확인 불가")
 RESP_MAX = 2500
@@ -370,8 +378,149 @@ def cmd_next_bundles(args):
     print(f"routes {len(pages)} files {len(chunks)} → {args.outdir}")
 
 
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+PNG_BPP = {2: 3, 6: 4}
+HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+
+
+def png_chunks(data):
+    pos = len(PNG_SIG)
+    while pos + 8 <= len(data):
+        n, = struct.unpack(">I", data[pos:pos + 4])
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        if len(body) != n:
+            break
+        yield kind, body
+        pos += 12 + n
+        if kind == b"IEND":
+            return
+    raise UsageError("PNG가 중간에 끊겼습니다")
+
+
+def png_chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
+
+
+def paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def png_unfilter(raw, width, height, bpp):
+    stride = width * bpp
+    if len(raw) < height * (stride + 1):
+        raise UsageError("PNG 픽셀 데이터가 모자랍니다")
+    rows, prev = [], bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        ftype, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            if ftype == 0:
+                continue
+            if ftype == 1:
+                pred = a
+            elif ftype == 2:
+                pred = b
+            elif ftype == 3:
+                pred = (a + b) // 2
+            elif ftype == 4:
+                pred = paeth(a, b, prev[i - bpp] if i >= bpp else 0)
+            else:
+                raise UsageError(f"알 수 없는 PNG 필터입니다: {ftype}")
+            row[i] = (row[i] + pred) & 0xff
+        rows.append(row)
+        prev = row
+    return rows
+
+
+def parse_box(spec):
+    parts = spec.split(",")
+    if len(parts) != 4 or not all(re.fullmatch(r"\d+", p.strip()) for p in parts):
+        raise UsageError(f"--box는 x,y,w,h 정수입니다: {spec}")
+    x, y, w, h = (int(p) for p in parts)
+    if w <= 0 or h <= 0:
+        raise UsageError(f"--box의 너비·높이는 1 이상입니다: {spec}")
+    return x, y, w, h
+
+
+def cmd_mask_image(args):
+    if not args.box:
+        raise UsageError("--box가 하나 이상 필요합니다")
+    boxes = [parse_box(b) for b in args.box]
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", args.color):
+        raise UsageError(f"--color는 RRGGBB 16진수입니다: {args.color}")
+    color = bytes.fromhex(args.color)
+    try:
+        with open(args.input, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise UsageError(f"이미지를 읽지 못했습니다: {args.input} ({e})")
+    if not data.startswith(PNG_SIG):
+        raise UsageError(f"PNG가 아닙니다: {args.input} (다른 형식은 PNG로 변환한 뒤 가린다)")
+    ihdr, idat, keep = None, b"", []
+    for kind, body in png_chunks(data):
+        if kind == b"IHDR":
+            ihdr = body
+        elif kind == b"IDAT":
+            idat += body
+        elif kind[0] & 0x20:  # 보조 청크(소문자로 시작)만 그대로 옮긴다
+            keep.append((kind, body))
+    if not ihdr or len(ihdr) != 13:
+        raise UsageError("PNG에 IHDR가 없습니다")
+    width, height, depth, ctype, _comp, _filt, interlace = struct.unpack(">IIBBBBB", ihdr)
+    if depth != 8 or ctype not in PNG_BPP or interlace != 0:
+        raise UsageError(f"지원하지 않는 PNG입니다(비트 {depth}, 색 유형 {ctype}, 인터레이스 {interlace}): 8비트 RGB·RGBA, 인터레이스 없음만")
+    for x, y, w, h in boxes:
+        if x + w > width or y + h > height:
+            raise UsageError(f"상자가 이미지({width}x{height}) 밖으로 나갑니다: {x},{y},{w},{h}")
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error as e:
+        raise UsageError(f"PNG 픽셀 데이터를 풀지 못했습니다 ({e})")
+    bpp = PNG_BPP[ctype]
+    rows = png_unfilter(raw, width, height, bpp)
+    fill = color + (b"\xff" if ctype == 6 else b"")
+    for x, y, w, h in boxes:
+        for yy in range(y, y + h):
+            rows[yy][x * bpp:(x + w) * bpp] = fill * w
+    out = b"".join(b"\x00" + bytes(r) for r in rows)
+    png = PNG_SIG + png_chunk(b"IHDR", ihdr) + b"".join(png_chunk(k, b) for k, b in keep)
+    png += png_chunk(b"IDAT", zlib.compress(out, 9)) + png_chunk(b"IEND", b"")
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    with open(args.output, "wb") as f:
+        f.write(png)
+    print(f"masked {len(boxes)} box(es): {args.output}")
+
+
+def md_cell(s):
+    return " ".join(str(s or "").split()).replace("|", "\\|")
+
+
+def cmd_api_map(args):
+    spec = load_json(args.spec, "API 스펙")
+    paths = spec.get("paths") if isinstance(spec, dict) else None
+    if not isinstance(paths, dict) or not paths:
+        raise UsageError(f"API 스펙에 paths가 없습니다: {args.spec}")
+    lines = ["| METHOD | path | summary | 응답 코드 |", "|---|---|---|---|"]
+    for path, ops in paths.items():
+        if not isinstance(ops, dict):
+            continue
+        for method in HTTP_METHODS:
+            op = ops.get(method)
+            if not isinstance(op, dict):
+                continue
+            codes = ", ".join(str(c) for c in (op.get("responses") or {}))
+            lines.append("| %s | %s | %s | %s |" % (method.upper(), md_cell(path), md_cell(op.get("summary") or op.get("operationId")), codes))
+    print("\n".join(lines))
+
+
 def build_parser():
-    p = Parser(prog="web-qa.py", description="web-qa 증거 계층")
+    p = Parser(prog="qa.py", description="qa 증거 계층")
     sub = p.add_subparsers(dest="cmd", parser_class=Parser)
 
     s = sub.add_parser("curl")
@@ -428,6 +577,17 @@ def build_parser():
     s.add_argument("build_id")
     s.add_argument("outdir")
     s.set_defaults(fn=cmd_next_bundles)
+
+    s = sub.add_parser("mask-image")
+    s.add_argument("--input", required=True)
+    s.add_argument("--output", required=True)
+    s.add_argument("--box", action="append")
+    s.add_argument("--color", default="000000")
+    s.set_defaults(fn=cmd_mask_image)
+
+    s = sub.add_parser("api-map")
+    s.add_argument("--spec", required=True)
+    s.set_defaults(fn=cmd_api_map)
     return p
 
 
@@ -435,10 +595,10 @@ def main(argv):
     try:
         args = build_parser().parse_args(argv)
         if not getattr(args, "fn", None):
-            raise UsageError("하위 명령이 필요합니다: curl | redact | record | rv | board | next-bundles")
+            raise UsageError("하위 명령이 필요합니다: curl | redact | record | rv | board | next-bundles | mask-image | api-map")
         args.fn(args)
     except UsageError as e:
-        sys.stderr.write(f"web-qa.py: {e}\n{__doc__.split(chr(10) + chr(10))[2]}\n")
+        sys.stderr.write(f"qa.py: {e}\n{__doc__.split(chr(10) + chr(10))[2]}\n")
         return 2
     return 0
 

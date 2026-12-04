@@ -1,4 +1,4 @@
 interface:
-  display_name: "Web QA"
-  short_description: "QA a multi-system web feature hands-on and draft evidence-backed issues on a board."
-  default_prompt: "Use $web-qa to verify this web feature and draft issues with captures, curl and redacted responses: $ARGUMENTS"
+  display_name: "Web QA (old name)"
+  short_description: "Renamed to $qa. Use $qa with the web target; this alias is removed in v0.115.0."
+  default_prompt: "Use $qa with the web target to verify this web feature and draft issues with captures, curl and redacted responses: $ARGUMENTS"

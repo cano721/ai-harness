@@ -1,0 +1,4 @@
+interface:
+  display_name: "QA"
+  short_description: "QA a feature across web, native app, API or desktop targets hands-on and draft evidence-backed issues on a board."
+  default_prompt: "Use $qa to verify this feature and draft issues with captures, curl and redacted responses: $ARGUMENTS"
