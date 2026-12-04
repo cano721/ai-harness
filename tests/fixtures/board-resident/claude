@@ -5,7 +5,7 @@
 호스트가 stdin에 control_response로 답할 때까지 그 턴이 멈춘다. stdin이 닫히면 남은 요청은 실패로 끝내고 종료한다.
 모든 실행 인자·stdin 줄·내보낸 요청을 BOARD_STUB_LOG(jsonl)에 남겨 테스트가 확인한다.
 첫 지시나 이어서 보낸 글에 PERM이 있으면 Bash 권한을, ASK가 있으면 AskUserQuestion을 묻는다(SLOW가 함께 있으면 1.5초 뒤).
-그 밖에는 바로 답한다.
+그 밖에는 바로 답한다. BOARD_STUB_HOLD가 가리키는 파일이 있으면 그 파일이 지워질 때까지 답을 미룬다.
 """
 import json, os, sys, time, uuid
 
@@ -64,6 +64,9 @@ for line in sys.stdin:
     content = (msg.get("message") or {}).get("content")
     text = content if isinstance(content, str) else json.dumps(content)
     out({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd()})
+    hold = os.environ.get("BOARD_STUB_HOLD")  # 그 파일이 있는 동안 턴을 끝내지 않는다(진행 중 상태를 보는 테스트가 지운다)
+    while hold and os.path.exists(hold):
+        time.sleep(0.1)
     if "PERM" in text or "ASK" in text:
         if "SLOW" in text:  # 보드가 꺼진 동안 묻게 — 테스트가 그 사이 보드를 끈다(#364)
             time.sleep(1.5)
