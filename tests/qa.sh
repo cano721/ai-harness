@@ -135,7 +135,9 @@ jq -e '.browser | has("cdp_url")' "$ROOT/skills/qa/references/qa.config.example.
 pass "qa is exposed to Claude and Codex"
 
 # A11: 스킬·스크립트·픽스처·테스트에 회사·개인 식별자가 없다(금지어 목록이 없으면 스크립트가 건너뛴다).
-if ! bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/skills/qa" "$ROOT/skills/web-qa" "$WQ" "$WQ_CDP" "$WQ_FIX" "$ROOT/tests/qa.sh" "$ROOT/changelog.d/744-qa-skill.md" >/dev/null; then
+WQ_SCAN=("$ROOT/skills/qa" "$ROOT/skills/web-qa" "$WQ" "$WQ_CDP" "$WQ_FIX" "$ROOT/tests/qa.sh")
+for WQ_F in "$ROOT"/changelog.d/744-*.md; do [ -e "$WQ_F" ] && WQ_SCAN+=("$WQ_F"); done
+if ! bash "$ROOT/scripts/identifier-scan.sh" "${WQ_SCAN[@]}" >/dev/null; then
   fail "qa files carry organization-specific values"
 fi
 pass "qa carries no organization identifiers"
@@ -366,10 +368,10 @@ assert_contains "$(<"$ROOT/skills/web-qa/agents/openai.yaml")" "\$qa" "Codex ali
 for WQ_OLD in scripts/web-qa.py scripts/web-qa-cdp.js tests/web-qa.sh tests/fixtures/web-qa; do
   [ ! -e "$ROOT/$WQ_OLD" ] || fail "old path is gone: $WQ_OLD"
 done
-WQ_CL="$ROOT/changelog.d/744-qa-skill.md"
-assert_file "$WQ_CL"
+# 릴리스 준비가 조각을 CHANGELOG.md로 합치고 지우므로 조각 또는 CHANGELOG.md에서 찾는다(#697).
+WQ_CL_TEXT="$(cat "$ROOT"/changelog.d/744-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)"
 for WQ_T in "### 새 기능" "### 동작 변경" "### 업데이트 후 해야 할 일" "/web-qa" "/qa" "v0.115.0" "#744" "WEB_QA_CDP_URL" "mask-image" "api-map"; do
-  assert_contains "$(<"$WQ_CL")" "$WQ_T" "changelog fragment mentions $WQ_T"
+  assert_contains "$WQ_CL_TEXT" "$WQ_T" "changelog entry mentions $WQ_T"
 done
 pass "qa keeps a thin /web-qa alias with a removal plan"
 
