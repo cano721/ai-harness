@@ -10,7 +10,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 # codex가 PATH에 있다는 것만으로 codex를 고르지 않는다(#476).
 runtime_run() { # env... → DRIVER_RC, DRIVER_OUT (DRIVER_REPO는 new_driver_repo가 준비)
   DRIVER_RC=0
-  DRIVER_OUT="$(env -u CLAUDECODE -u CODEX_THREAD_ID -u HM_RUNTIME -u HM_RUNTIME_REPOS "$@" HM_APPROVAL='' HM_APPROVAL_REPOS='' HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs" \
+  DRIVER_OUT="$(env -u CLAUDECODE -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u HM_INTERNAL_SESSION -u HM_RUNTIME -u HM_RUNTIME_REPOS "$@" HM_APPROVAL='' HM_APPROVAL_REPOS='' HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs" \
     CLAUDE_CONFIG_DIR="${RUNTIME_CFG:-$DRIVER_TMP/claude}" CODEX_HOME="$DRIVER_TMP/codex" FAKE_LOG="$FAKE_LOG" FAKE_SCENARIO="$FAKE_SCENARIO" FAKE_CHECK=true \
     PATH="${RUNTIME_PATH:-$ROOT/tests/fixtures/driver:$PATH}" bash "$DRIVER" start ${RUNTIME_FLAG:+--runtime "$RUNTIME_FLAG"} --request "add feature" --repo "$DRIVER_REPO" 2>&1 </dev/null)" || DRIVER_RC=$?
 }
@@ -121,5 +121,47 @@ assert_eq "2" "$DRIVER_RC" "a repository runtime that is not installed stops the
 assert_contains "$DRIVER_OUT" "HM_RUNTIME_REPOS:rt in $DRIVER_TMP/data/config chose claude" "the stop names the repository entry"
 : >"$DRIVER_TMP/data/config"
 pass "personal runtime settings pick the node runtime after --runtime and stop when the CLI is missing"
+
+# 띄운 쪽 기록(#674): start는 Claude 세션 ID → Codex 스레드 ID → 터미널(사람) 순으로 launched_by를 남기고, 무인 실행·그 밖은 비운다.
+# resume과 노드 세션은 값을 바꾸지 않는다 — 보드가 이 값으로 러너를 띄운 세션 묶음에 넣는다.
+LB_SID="aaaaaaaa-0000-4000-8000-000000000674"
+new_driver_repo lb-claude
+runtime_run CLAUDECODE=1 CLAUDE_CODE_SESSION_ID="$LB_SID"
+assert_eq "{\"runtime\":\"claude\",\"session_id\":\"$LB_SID\"}" "$(run_state '.launched_by | tojson')" "a runner started in a Claude session records that session as launched_by"
+LB_STATE="$(find "$DRIVER_TMP/runs" -path "*/repo-lb-claude-*/*" -name state.json | head -n 1)"
+assert_eq "waiting_approval" "$(jq -r .status "$LB_STATE")" "the claude-launched run stops at the approval gate"
+CLAUDE_CODE_SESSION_ID="bbbbbbbb-0000-4000-8000-000000000674" driver resume
+assert_eq "$LB_SID" "$(jq -r .launched_by.session_id "$LB_STATE")" "resume from another session keeps launched_by from start"
+new_driver_repo lb-codex
+with_integrations '["codex"]'
+runtime_run CODEX_THREAD_ID=thread-674
+assert_eq '{"runtime":"codex","session_id":"thread-674"}' "$(run_state '.launched_by | tojson')" "a runner started in a Codex thread records the thread as launched_by"
+new_driver_repo lb-none
+with_integrations '["claude"]'
+runtime_run
+assert_eq "false" "$(run_state 'has("launched_by")')" "a runner started outside any session and without a terminal records no launched_by"
+new_driver_repo lb-internal
+runtime_run CLAUDECODE=1 CLAUDE_CODE_SESSION_ID="$LB_SID" HM_INTERNAL_SESSION=1
+assert_eq "false" "$(run_state 'has("launched_by")')" "an unattended run records no launched_by even with a session variable"
+new_driver_repo lb-human
+with_integrations '["claude"]'
+env -u CLAUDECODE -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u HM_INTERNAL_SESSION -u HM_RUNTIME -u HM_RUNTIME_REPOS HM_APPROVAL='' HM_APPROVAL_REPOS='' \
+  HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs" CLAUDE_CONFIG_DIR="$DRIVER_TMP/claude" CODEX_HOME="$DRIVER_TMP/codex" \
+  FAKE_LOG="$FAKE_LOG" FAKE_SCENARIO="$FAKE_SCENARIO" FAKE_CHECK=true PATH="$ROOT/tests/fixtures/driver:$PATH" \
+  python3 -I -B -c '
+import os, sys
+pid, fd = os.forkpty()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+while True:
+    try:
+        if not os.read(fd, 4096):
+            break
+    except OSError:
+        break
+os.waitpid(pid, 0)
+' bash "$DRIVER" start --request "add feature" --repo "$DRIVER_REPO" >/dev/null 2>&1 || true
+assert_eq '{"human":true}' "$(run_state '.launched_by | tojson')" "a runner started from a terminal without a session variable records a human launch"
+pass "runner start records which session or person launched it and resume keeps it"
 
 finish_tests

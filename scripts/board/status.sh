@@ -227,6 +227,7 @@ fi
 # 결정 대기(needs_user_decision·await 노드·user_decision·waiting_approval)는 사람 필요지만, presented_at부터
 # DECISION_STALE_DAYS일이 지나면 막힘(decision_stale)으로 내린다. 모르는 status는 '작업 중'이 아니라 막힘으로 둔다(#564).
 # 같은 러너 폴더(runs/<러너>/)에 더 나중 실행(폴더명 사전순)이 있으면 앞선 미완료 실행은 대체된 것이라 끝남으로 내린다(#703).
+# 러너 항목은 띄운 쪽(launched_by·parent_sid)과 러너 폴더(run_dir)를 싣는다 — 묶음·재실행 접기·하네스 쪽 배치는 groups.annotate가 정한다(#674).
 RUNNER_STALE_MIN="${BOARD_RUNNER_STALE_MIN:-60}"
 case "$RUNNER_STALE_MIN" in ''|*[!0-9]*) RUNNER_STALE_MIN=60 ;; esac
 DECISION_STALE_DAYS="${BOARD_DECISION_STALE_DAYS:-7}"
@@ -277,10 +278,23 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
   if [ "$st_status" = waiting_decision ] && [ -f "${s%/*}/decisions.json" ]; then
     decisions="$(jq -c 'if type == "array" then . else [] end' "${s%/*}/decisions.json" 2>/dev/null || echo '[]')"
   fi
+  # 사람 결정으로 멈춘 런(user_decision, #674)은 남은 사유(unresolved.json findings)의 첫 항목을 본문으로 쓴다. 없거나 깨지면 null.
+  unresolved='null'
+  if [ "$st_status" = user_decision ] && [ -f "${s%/*}/unresolved.json" ]; then
+    unresolved="$(jq -c 'if type == "array" then . else null end' "${s%/*}/unresolved.json" 2>/dev/null || true)"
+    [ -n "$unresolved" ] || unresolved='null'
+  fi
   jq -c --arg since "$since" --arg path "$s" --argjson quiet "$quiet" --arg stale_min "$RUNNER_STALE_MIN" \
     --argjson now "$now_e" --argjson decision_days "$DECISION_STALE_DAYS" --arg repo_branch "$repo_branch" --argjson gone "$gone" \
-    --argjson superseded "$superseded" --argjson decisions "$decisions" '
+    --argjson superseded "$superseded" --argjson decisions "$decisions" --argjson unresolved "$unresolved" --arg run_dir "${s%/*/*}" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    def first_reason: ($unresolved // [])[0]
+      | if . == null then ""
+        elif type == "string" then .
+        elif type == "object" then (.title // .summary // .message // .finding // .description // tojson)
+        else tojson end
+      | tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
+      | if length > 120 then .[0:120] + "…" else . end;
     . as $st
     | (.branch // .publish.branch? // (if $repo_branch == "" then null else $repo_branch end)) as $branch
     | (.repo | split("/") | map(select(. != "")) | .[-1]) as $proj
@@ -319,7 +333,9 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         | (if .status == "user_decision" then null
            elif .status == "waiting_decision" then "workflow-driver.sh resume --run \(.run_id) --decide <ID>=<KEY>"
            else "workflow-driver.sh approve --run \(.run_id)" end) as $cmd
-        | (if .status == "user_decision" then "결정 필요: \(.message // "노드 \(.node)")"
+        | first_reason as $reason
+        | (if .status == "user_decision" and $reason != "" then "결정 필요: \($reason)"
+           elif .status == "user_decision" then "결정 필요: \(.message // "노드 \(.node)")"
            elif .status == "waiting_decision" then "결정 필요: 답할 결정 \([$decisions[] | select(.status == "open")] | length)건"
            else "노드 \(.node)에서 사람 결정을 기다림" end) as $why
         | if $age != null and $age >= $decision_days then
@@ -327,7 +343,7 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
              detail: "\($why) — \($age)일째 응답 없음", link: (.publish.pr_url? // null), log: $path, cmd: $cmd}
           else
             {kind: "runner", project: $proj, cwd: .repo, state: "needs_human", at: $at, title: $title,
-             detail: $why, link: (.publish.pr_url? // null), log: $path, cmd: $cmd}
+             detail: $why, link: (.publish.pr_url? // null), log: $path, cmd: $cmd, decision_wait: (.status != "waiting_decision")}
           end
       elif .status == "failed" then
         {kind: "runner", project: $proj, cwd: .repo, state: "needs_human", at: (.finished_at // .started_at), title: $title,
@@ -346,7 +362,9 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         {kind: "runner", project: $proj, cwd: .repo, state: "blocked", at: (.finished_at // .started_at), title: $title,
          detail: "알 수 없는 상태: \(.status) (노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
       end
-    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null), run_id: ($st.run_id // null)}
+    | . + {branch: $branch, workflow: $wf, release_tag: ($st.release.tag? // null), run_id: ($st.run_id // null),
+           started_at: ($st.started_at // null), run_dir: $run_dir, launched_by: ($st.launched_by // null),
+           parent_sid: (($st.launched_by | objects | .session_id) // null)}
     | if ($st.issue | type) == "object" then .issue = ($st.issue | {id: (.id // null), url: (.url // null), title: (.title // null)}) else . end
     | if $st.status == "waiting_decision" and .state != "done" then
         ([$decisions[] | select(.status == "answered") | .id]) as $done | ([$decisions[] | .id]) as $ids

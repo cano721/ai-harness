@@ -1124,4 +1124,39 @@ assert_eq "true|false" "$(jq -r '[.decisions[].ready] | map(tostring) | join("|"
 assert_eq "형식?|CSV" "$(jq -r '.decisions[0] | "\(.question)|\(.options[0].text)"' <<<"$wd_item")" "a decision carries its question and option text"
 pass "board status shows waiting_decision runs with the issue and open decisions"
 
+# 러너 결정 대기 사유(#674): user_decision 런은 unresolved.json 첫 항목(문자열·객체)을 한 줄로 줄여 본문에 쓰고 decision_wait를 단다.
+# 파일이 없거나 깨졌으면 지금 문구(message)를 쓴다. 승인 대기도 사람 결정이라 decision_wait다. waiting_decision(#716)은 아니다.
+UR_DATA="$TEST_TMP/board-runner-unresolved"
+ur_state() { # <러너폴더> <status> <unresolved 내용 또는 빈 값>
+  local d="$UR_DATA/runs/$1/20261101T000000Z-1"
+  mkdir -p "$d" "$UR_DATA/repos/$1"
+  jq -cn --arg status "$2" --arg repo "$UR_DATA/repos/$1" --arg at "$(st_ago 5)" \
+    '{run_id: "20261101T000000Z-1", workflow: "feature", status: $status, node: "review", repo: $repo, request: "사유 \($repo | split("/") | .[-1])",
+      started_at: $at, presented_at: $at, finished_at: $at, message: "리뷰 한도 초과"}' >"$d/state.json"
+  [ -z "$3" ] || printf '%s' "$3" >"$d/unresolved.json"
+}
+UR_LONG="$(printf '가%.0s' $(seq 1 130))"
+ur_state ur-str user_decision "$(jq -cn --arg l "  $UR_LONG
+ 둘째 줄" '[$l, "다음"]')"
+ur_state ur-obj user_decision '[{"severity":"blocking","title":"  권한   검사가\n빠짐 ","file":"a.sh"}]'
+ur_state ur-raw user_decision '[{"severity":"blocking","file":"a.sh"}]'
+ur_state ur-none user_decision ""
+ur_state ur-bad user_decision '[{"broken"'
+ur_state ur-empty user_decision '[]'
+ur_state ur-appr waiting_approval ""
+UR_OUT="$(env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$UR_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+  BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
+ur_get() { jq -r --arg l "$UR_DATA/runs/$1/20261101T000000Z-1/state.json" "[.items[] | select(.log == \$l)][0] | $2" <<<"$UR_OUT"; }
+assert_eq "결정 필요: $(jq -rn --arg l "$UR_LONG" '$l[0:120]')…" "$(ur_get ur-str .detail)" "a long first unresolved string is cut at 120 characters with an ellipsis"
+assert_eq "true" "$(ur_get ur-str .decision_wait)" "a user_decision runner waits for a decision"
+assert_eq "결정 필요: 권한 검사가 빠짐" "$(ur_get ur-obj .detail)" "an object finding uses its title with whitespace squeezed"
+assert_contains "$(ur_get ur-raw .detail)" '결정 필요: {"severity":"blocking"' "an object without a summary field falls back to its JSON"
+assert_eq "결정 필요: 리뷰 한도 초과" "$(ur_get ur-none .detail)" "without unresolved.json the message stays"
+assert_eq "결정 필요: 리뷰 한도 초과" "$(ur_get ur-bad .detail)" "a broken unresolved.json keeps the message"
+assert_eq "결정 필요: 리뷰 한도 초과" "$(ur_get ur-empty .detail)" "an empty unresolved list keeps the message"
+assert_eq "true" "$(ur_get ur-appr .decision_wait)" "a runner waiting for approval also waits for a decision"
+assert_eq "false" "$(jq -r '[.items[] | select(.decisions)][0].decision_wait | tostring' <<<"$WD_OUT")" "a waiting_decision runner with decision buttons is not a plain decision wait"
+assert_eq "$UR_DATA/runs/ur-str" "$(ur_get ur-str .run_dir)" "a runner item carries its runner folder"
+pass "board status shows the first unresolved reason of a runner waiting for a decision"
+
 finish_tests
