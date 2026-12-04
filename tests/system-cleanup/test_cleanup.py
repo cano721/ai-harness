@@ -273,6 +273,124 @@ class CleanByIds(unittest.TestCase):
         self.assertFalse(os.path.exists(wt))
 
 
+H = 3600
+JAVA = "/usr/lib/jvm/bin/java -Xmx512m -cp gradle.jar "
+
+
+def proc(pid, cmd, age=2 * H, ppid=1, cpu=0.0, orphan=None):
+    return {"pid": pid, "ppid": ppid, "age": age, "cpu_avg": cpu, "mem": 100 << 20, "cmd": cmd,
+            "orphan": ppid in (0, 1) if orphan is None else orphan}
+
+
+class Stub(object):
+    """모듈 함수를 잠시 바꿨다가 되돌린다 — 실제 프로세스·포트를 보지 않게."""
+
+    def __init__(self, **fns):
+        self.fns = fns
+
+    def __enter__(self):
+        self.saved = {k: getattr(C, k) for k in self.fns}
+        for k, v in self.fns.items():
+            setattr(C, k, v)
+
+    def __exit__(self, *a):
+        for k, v in self.saved.items():
+            setattr(C, k, v)
+
+
+class ProcessSelection(unittest.TestCase):
+    """끄는 대상은 부모가 끝났고(데몬은 연결 없음) 쉬는 개발 도구뿐이다. 조회가 실패하면 아무것도 고르지 않는다."""
+
+    def pick(self, procs, tcp=frozenset(), established=frozenset(), busy_cpu=(), **over):
+        def tcp_pids(established_only=False):
+            return established if established_only else tcp
+        with Stub(tcp_pids=tcp_pids, recent_cpu=lambda pid, s=2: 5.0 if pid in busy_cpu else 0.0, warn=lambda m: None):
+            cfg = C.load_config()
+            cfg.update(over)
+            return {c["pid"]: c for c in C.process_candidates(cfg, procs)}
+
+    def test_orphan_idle_dev_server_is_auto(self):
+        got = self.pick([proc(10, "node /app/node_modules/.bin/next-server --port 3000")])
+        self.assertEqual(got[10]["level"], "auto")
+        self.assertEqual(got[10]["kind"], "orphan")
+
+    def test_live_parent_young_busy_or_unmatched_are_not_picked(self):
+        got = self.pick([
+            proc(11, "next-server", ppid=500),                    # 부모 살아 있음
+            proc(12, "next-server", age=10 * 60),                 # 1시간 안 됨
+            proc(13, "next-server", cpu=3.0),                     # 누적 CPU 일함
+            proc(14, "next-server"),                              # 최근 2초 일함
+            proc(15, "/Applications/Security.app/agent --watch-files"),  # 패턴 밖
+            proc(16, "python3 tool.py a b c --note next-server"),  # 앞 네 토큰 뒤 인자에만 이름
+        ], busy_cpu={14})
+        self.assertEqual(got, {})
+
+    def test_port_held_by_child_keeps_the_parent(self):
+        got = self.pick([proc(20, "nodemon next dev"), proc(21, "node server.js", ppid=20)], tcp={21})
+        self.assertNotIn(20, got)
+
+    def test_watch_tools_are_manual_only_after_watch_idle_hours(self):
+        got = self.pick([proc(30, "node /x/tsc --watch", age=13 * H), proc(31, "node /x/tsc --watch", age=2 * H)])
+        self.assertEqual(got[30]["level"], "manual")
+        self.assertNotIn(31, got)
+
+    def test_failed_port_lookup_picks_nothing(self):
+        got = self.pick([proc(40, "next-server"), proc(41, JAVA + "org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5")],
+                        tcp=None, established=None)
+        self.assertEqual(got, {})
+
+    def test_idle_unconnected_build_daemon_is_auto(self):
+        daemon = JAVA + "org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5"
+        got = self.pick([proc(50, daemon, ppid=400), proc(51, daemon, ppid=400), proc(52, daemon, ppid=400, age=10 * 60),
+                         proc(53, 'claude -p "why is GradleDaemon slow"', ppid=400)], established={51})
+        self.assertEqual(got[50]["kind"], "daemon")
+        self.assertEqual(sorted(got), [50])  # 연결 있음·막 뜸·인자에만 이름이 있는 것은 빼고
+
+    def test_empty_patterns_pick_nothing(self):
+        got = self.pick([proc(60, "next-server")], dev_process_patterns=[], watch_patterns=[], daemon_patterns=[])
+        self.assertEqual(got, {})
+
+    def test_recheck_before_kill(self):
+        c = {"kind": "orphan", "pid": 70, "cmd": "next-server", "level": "auto"}
+        with Stub(proc_cmd=lambda pid: ""):
+            self.assertEqual(C.recheck(c, {}), "이미 끝남")
+        with Stub(proc_cmd=lambda pid: "vim notes.txt"):
+            self.assertIn("다른 프로세스", C.recheck(c, {}))
+        with Stub(proc_cmd=lambda pid: "next-server", processes=lambda: [], tcp_pids=lambda established_only=False: None):
+            self.assertIn("포트 조회 실패", C.recheck(c, {}))
+        with Stub(proc_cmd=lambda pid: "next-server", processes=lambda: [], tcp_pids=lambda established_only=False: {70}):
+            self.assertEqual(C.recheck(c, {}), "다시 쓰는 중")
+
+
+class CacheCleaning(unittest.TestCase):
+    def setUp(self):
+        self.cache = os.path.join(TMP, "cache-%d" % id(self))
+        self.outside = os.path.join(TMP, "outside-%d" % id(self))
+        os.makedirs(os.path.join(self.cache, "deep", "er"))
+        os.makedirs(self.outside)
+        Repo.write(self.cache, "deep/er/blob.bin", "x" * 100)
+        Repo.write(self.outside, "keep.txt", "mine\n")
+        os.symlink(self.outside, os.path.join(self.cache, "link"))
+
+    def test_empty_dir_keeps_folder_and_does_not_follow_links(self):
+        C.empty_dir(self.cache)
+        self.assertTrue(os.path.isdir(self.cache))
+        self.assertEqual(os.listdir(self.cache), [])
+        self.assertTrue(os.path.exists(os.path.join(self.outside, "keep.txt")))
+
+    def test_cache_in_use_is_skipped(self):
+        c = {"id": "cache:" + self.cache, "kind": "cache", "level": "manual", "label": "g", "bytes": 1,
+             "path": self.cache, "busy": ["gradle"]}
+        with Stub(processes=lambda: [proc(80, JAVA + "org.gradle.launcher.GradleMain build")], log=lambda e: None):
+            done = C.clean([c], config(), dry_run=False)
+        self.assertIn("쓰는 프로그램이 떠 있음", done[0]["result"])
+        self.assertTrue(os.listdir(self.cache))
+        with Stub(processes=lambda: [proc(81, "vim a.txt")], log=lambda e: None):
+            done = C.clean([c], config(), dry_run=False)
+        self.assertEqual(done[0]["result"], "ok")
+        self.assertEqual(os.listdir(self.cache), [])
+
+
 class Config(unittest.TestCase):
     def test_user_keys_override_and_bad_shapes_fall_back(self):
         os.makedirs(C.STATE_DIR, exist_ok=True)

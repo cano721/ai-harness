@@ -807,7 +807,8 @@ def process_candidates(cfg, procs):
     for p in procs:
         if p["pid"] == me:
             continue
-        dm = daemon.search(p["cmd"]) if daemon is not None else None
+        # java 는 실행 클래스(명령줄 전체), 그 밖은 실행 파일 이름에만 맞춘다 — 인자에 데몬 이름이 든 다른 프로그램은 빼려고
+        dm = daemon.search(daemon_target(p["cmd"])) if daemon is not None else None
         if dm:
             # 빌드 클라이언트는 데몬과 로컬 TCP 로 연결돼 있다. 연결이 맺어진 데몬만 빌드 중으로 본다
             if connected is None:
@@ -845,6 +846,14 @@ def process_candidates(cfg, procs):
                                 "부모 끝남, 자식 포함 포트 0개, 쉬는 중, %.1f일째" % (p["age"] / 86400.0),
                       "bytes": p["mem"], "pid": p["pid"], "cmd": p["cmd"]})
     return cands
+
+
+def daemon_target(cmd):
+    toks = cmd.split()
+    if not toks:
+        return ""
+    exe = re.split(r"[\\/]", toks[0])[-1]
+    return cmd if exe.lower().startswith("java") else exe
 
 
 def head(cmd):
