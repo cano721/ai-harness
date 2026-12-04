@@ -4,7 +4,8 @@
   "test_policy": "tdd",
   "git_policy": "pr-only",
   "merge_policy": {
-    "base": "develop"
+    "base": "develop",
+    "smoke_cmd": "scripts/smoke-install.sh --fetch-missing --ref \"$HM_MERGE_COMMIT\""
   },
   "integrations": [
     "claude",
@@ -23,7 +24,7 @@
       "template_version": "0.108.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "9bd6202421b9c06a09fe5e3f88f6ef5a4eac5a0eecadf899a6cbc0bb1edcca41",
+      "content_sha256": "07e6f416c94e7d233e6148b13c936e3fb36f78659d33c5d507bec22b2dcf53ef",
       "template_version": "0.108.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {

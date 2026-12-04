@@ -23,6 +23,9 @@ POST /autofix/configure {t, ...} autofix-auto.sh configure로만 개인 설정�
 POST /autofix/setup {t, repo}    그 저장소에서 /ai-harness:autofix setup 세션을 띄움
 POST /autofix/discover {t, provider, site?, org?, hours}  monitor-fetch.sh discover(외부 API) — 버튼으로만, 결과 캐시
 POST /autofix/monitor {t, repo, provider, site?, org?, picks, options?}  캐시한 discover 줄로 만든 monitor를 monitor-fetch.sh save로 씀
+GET  /api/issue-auto?t=...       이슈 감시: issue-auto.sh status·runs(상태·큐·처리 이력·하루 상한). gh를 부르지 않음
+POST /api/issue-auto/decide {t, run, decides:[{id, answer|text}], all_recommended?}  결정 답 검증 → issue-auto.sh answer 또는 driver resume(detached)
+POST /api/issue-auto/configure {t, on?, actions?, daily_max?, budget?, authors?, merge?}  issue-auto.sh configure·개인 설정(무인 병합)
 GET  /guide/changes?t=...        버전 바뀜 안내(#439): 확인한 버전 이후 CHANGELOG 절을 묶어서. 확인 상태가 없으면 현재 버전으로 기록
 POST /guide/changes/seen {t, to} 확인한 버전을 to(화면이 보여 준 버전)로 기록
 GET  /references?t=...           레퍼런스 보드 실행 기록 목록(주제·상태·만든 시각·탭별 개수·폴더 없음·고르기 가능)
@@ -70,6 +73,7 @@ import agenda as hagenda  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
 import impact as himpact  # noqa: E402
+import issue_auto as hissue  # noqa: E402
 import prstate  # noqa: E402
 import references as hrefs  # noqa: E402
 import settings as hsettings  # noqa: E402
@@ -1437,6 +1441,7 @@ def impact_refresh(repo):
 
 
 AUTOFIX = hautofix.Store(DATA)
+ISSUE_AUTO = hissue.Store(DATA, hsettings.user_config, hsettings.write_user_config)
 REFS = hrefs.Store(DATA)
 AGENDA = hagenda.Store(DATA)
 SKILLS = hskills.Store(DATA)
@@ -2656,6 +2661,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, impact_state())
         if u.path == "/autofix":
             return self._send(200, autofix_state())
+        if u.path == "/api/issue-auto":
+            return self._send(200, ISSUE_AUTO.view())
         if u.path == "/guide":
             return self._send(200, hguide.state(launch=launch_state()))
         if u.path == "/guide/changes":
@@ -2871,6 +2878,16 @@ class Handler(BaseHTTPRequestHandler):
             res = autofix_setup(req.get("repo"))
             log({"action": "autofix_setup", "repo": req.get("repo"), **res})
             return self._send(200, res)
+        if path == "/api/issue-auto/decide":
+            code, res = ISSUE_AUTO.decide(req)
+            if res.get("ok"):  # 답한 런은 지금 할 일에서 바뀐다 — 다음 읽기가 새로 모으게
+                _cache["data"] = None
+            log({"action": "issue_auto_decide", "run": req.get("run") if isinstance(req.get("run"), str) else None, "ok": res["ok"], "message": res["message"]})
+            return self._send(code, res)
+        if path == "/api/issue-auto/configure":
+            code, res = ISSUE_AUTO.configure({k: v for k, v in req.items() if k != "t"})
+            log({"action": "issue_auto_configure", "keys": sorted(k for k in req if k != "t"), "ok": res["ok"], "message": res["message"]})
+            return self._send(code, res)
         if path == "/guide/changes/seen":
             res = hchanges.confirm(req.get("to"), data=DATA)
             log({"action": "version_seen", "to": req.get("to"), "ok": res["ok"]})

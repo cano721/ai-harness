@@ -399,3 +399,25 @@ done
 pass "contributor instructions point at changelog fragments"
 
 finish_tests
+
+# 릴리스 기록: 마일스톤이 한 페이지(100개)를 넘어도 지난 마일스톤을 닫고 다음 것을 중복으로 열지 않는다 (#723)
+MS_DIR="$TEST_TMP/milestone"
+mkdir -p "$MS_DIR/bin"
+git init -q "$MS_DIR/repo"
+git -C "$MS_DIR/repo" remote add origin https://github.com/example/repo.git
+jq -cn '[range(1;101) | {number:., title:("v0.\(.).0"), state:"closed"}]' >"$MS_DIR/page1.json"
+jq -cn '[{number:101,title:"v0.101.0",state:"open"},{number:102,title:"v0.102.0",state:"open"}]' >"$MS_DIR/page2.json"
+cat >"$MS_DIR/bin/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$MS_DIR/calls"
+case "\$*" in
+  *--paginate*milestones*) cat "$MS_DIR/page1.json" "$MS_DIR/page2.json" ;;
+  *"-X PATCH"*|*"-X POST"*) : ;;
+  *milestones*) cat "$MS_DIR/page1.json" ;;
+esac
+STUB
+chmod +x "$MS_DIR/bin/gh"
+(cd "$MS_DIR/repo" && PATH="$MS_DIR/bin:$PATH" bash "$ROOT/scripts/release-milestone.sh" 0.101.0 >/dev/null)
+assert_contains "$(cat "$MS_DIR/calls")" "-X PATCH repos/example/repo/milestones/101" "milestone on a later page is closed"
+assert_eq "0" "$(grep -c -- '-X POST' "$MS_DIR/calls")" "existing next milestone on a later page is not opened again"
+pass "release-milestone reads every page of milestones"

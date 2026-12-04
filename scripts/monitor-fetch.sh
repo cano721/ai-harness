@@ -183,10 +183,29 @@ sentry_count() {
 }
 
 # ── Datadog: 로그를 직접 묶는다. 같은 버그가 수정 커밋 뒤 줄 번호만 바뀌어도 같은 묶음이 되게 줄 번호를 지운다 ──
+# 프레임워크 디스패치 래퍼(jq 정규식 접두어). 스택 맨 앞에 연달아 나오면 건너뛰고 그 다음 프레임으로 묶는다 — 래퍼로 묶으면
+# 원인이 다른 에러가 한 시그니처로 합쳐진다. Java "at" 프레임에만 적용한다.
+DD_WRAPPER_FRAMES='[
+  "org\\.springframework\\.kafka\\.listener\\.",
+  "org\\.springframework\\.web\\.servlet\\.DispatcherServlet",
+  "org\\.springframework\\.web\\.method\\.support\\.InvocableHandlerMethod",
+  "org\\.springframework\\.web\\.servlet\\.mvc\\.method\\.annotation\\.ServletInvocableHandlerMethod",
+  "jdk\\.internal\\.reflect\\.",
+  "java\\.lang\\.reflect\\."
+]'
+# 키 규칙: key(rule 2)는 마지막 "Caused by:"의 예외 클래스와 그 구간의 첫 비래퍼 프레임으로 묶고, 원인 체인이 없으면
+# service|kind|frame-or-headline(래퍼 건너뜀)이다. legacy_key(rule 1)는 이전 규칙 그대로다 — 이미 추적 중인 시그니처의
+# 해시를 이 키로 다시 찾는다. root는 근본 예외 "단순 클래스명: 메시지 첫 줄"(제목에만 쓴다).
 # shellcheck disable=SC2016  # jq 변수($l·$h)를 문자 그대로 쓴다
 DD_GROUP='
-  def frame: (.stack // "") | split("\n") | map(select(test("^\\s*(at |File \")")))
-    | (first // "") | gsub("^\\s+"; "") | gsub(":[0-9]+(:[0-9]+)?\\)"; ")") | gsub(", line [0-9]+"; "");
+  def wrappers: '"$DD_WRAPPER_FRAMES"';
+  def isframe: test("^\\s*(at |File \")");
+  def wrapper: test("^\\s*at (" + (wrappers | join("|")) + ")");
+  def clean: gsub("^\\s+"; "") | gsub(":[0-9]+(:[0-9]+)?\\)"; ")") | gsub(", line [0-9]+"; "");
+  def frames: split("\n") | map(select(isframe));
+  def pick: if length == 0 then "" else ((map(select(wrapper | not)) | first) // .[0]) end;
+  def frame: (.stack // "") | frames | (first // "") | clean;
+  def frame2: (.stack // "") | frames | pick | clean;
   def norm: gsub("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"; "<uuid>")
     | gsub("0x[0-9a-fA-F]+"; "<hex>") | gsub("\\b[0-9a-fA-F]{16,}\\b"; "<id>") | gsub("[0-9]+"; "<n>") | .[0:200];
   # 로그 패턴을 message에 통째로 싣는 앱(#460): 첫 줄에서 시각·레벨·"key:value ... - " 꼴 추적 값 앞머리를 걷어 낸다.
@@ -196,12 +215,25 @@ DD_GROUP='
         | sub("^\\[?(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL|SEVERE)\\]?\\s+"; "")
         | sub("^([A-Za-z_][A-Za-z0-9_.]*:\\S*\\s+)+-\\s+"; "")) as $h
     | if ($h | test("\\S")) then $h else $l end;
+  # 마지막 "Caused by:" 구간 → {class, message, frame}. 없으면 null. error.stack이 비면 message 안의 스택을 본다.
+  def cause: (if (.stack // "") != "" then .stack else (.message // "") end) | split("\n") as $ls
+    | ([range($ls | length)] | map(select($ls[.] | test("^\\s*Caused by:"))) | last) as $i
+    | if $i == null then null else
+        ($ls[$i] | sub("^\\s*Caused by:\\s*"; "") | capture("^(?<class>[^:\\s]+)(:\\s*(?<message>.*))?$") // {class: ., message: null}) as $c
+        | {class: $c.class, message: ($c.message // ""),
+           frame: ($ls[($i + 1):] | map(select(isframe)) | pick | clean | norm)}
+      end;
   [.data[]?.attributes | {
       service: (.service // ""), ts: (.timestamp // ""),
       kind: (.attributes.error.kind // ""), message: (.attributes.error.message // .message // ""),
       stack: (.attributes.error.stack // "")
     }
-    | . + {key: ([.service, .kind, (if (.|frame) != "" then (.|frame) else (.message|headline|norm) end)] | join("|"))}]'
+    | cause as $c
+    | (if (.|frame2) != "" then (.|frame2) else (.message|headline|norm) end) as $f2
+    | . + {legacy_key: ([.service, .kind, (if (.|frame) != "" then (.|frame) else (.message|headline|norm) end)] | join("|")),
+           key: (if $c == null then [.service, .kind, $f2] else [.service, .kind, "cause:" + $c.class, $c.frame] end | join("|")),
+           root: (if $c == null then null
+                  else ($c.class | split(".") | last) + (if $c.message == "" then "" else ": " + $c.message end) end)}]'
 
 datadog_setup() {
   query="$(cfg query)"
@@ -235,24 +267,39 @@ hash16() { { shasum 2>/dev/null || sha1sum; } | cut -c1-16; }
 datadog_list() {
   datadog_search "$query" "now-${HOURS}h" | jq -c --argjson min "$MIN_EVENTS" "$DD_GROUP"'
     | group_by(.key)[] | select(length >= $min)
-    | {provider: "datadog", key: .[0].key, title: ((.[0].kind | if . == "" then "" else . + ": " end) + (.[0].message | headline) | .[0:200]),
+    | {provider: "datadog", key: .[0].key, legacy_key: .[0].legacy_key,
+       title: (((.[0].kind | if . == "" then "" else . + ": " end) + (.[0].message | headline)) as $head
+         | (if .[0].root == null then "" else " → " + (.[0].root | split("\n") | first | .[0:150]) end) as $tail
+         | ($head | .[0:(200 - ($tail | length))]) + $tail),
        culprit: .[0].service, count: length, first_seen: (map(.ts) | min), last_seen: (map(.ts) | max), link: null,
-       meta: {kind: .[0].kind, service: .[0].service}}' \
+       meta: {kind: .[0].kind, service: .[0].service, rule: 2}}' \
     | while IFS= read -r row; do
-        local h=""
+        local h="" lh=""
         h="$(jq -r '.key' <<<"$row" | hash16)"
-        jq -c --arg h "$h" '{signature: ("datadog:" + $h)} + (del(.key) | .meta.hash = $h)' <<<"$row"
+        lh="$(jq -r '.legacy_key' <<<"$row" | hash16)"
+        jq -c --arg h "$h" --arg lh "$lh" '{signature: ("datadog:" + $h)}
+          + (del(.key, .legacy_key) | .meta.hash = $h | if $lh == $h then . else .meta.legacy_hash = $lh end)' <<<"$row"
       done
 }
 
-# 검색 결과에서 meta.hash에 맞는 묶음 키를 찾는다(없으면 빈 출력).
+# meta.rule에 맞는 키 필드: rule 2는 key, 없거나 1(규칙을 바꾸기 전에 상태에 들어간 시그니처)은 legacy_key.
+# 옛 시그니처는 옛 묶음 전체로 재발을 본다 — 새 규칙으로 갈라진 묶음 중 하나라도 다시 나오면 재발이다.
+datadog_key_field() {
+  case "$(jq -r '.rule // 1' <<<"$META")" in
+    1) printf 'legacy_key' ;;
+    2) printf 'key' ;;
+    *) die "지원하지 않는 meta.rule" 2 ;;
+  esac
+}
+
+# 검색 결과에서 meta.hash에 맞는 묶음 키를 찾는다(없으면 빈 출력). $1=키 필드(datadog_key_field)
 datadog_key_for_hash() { # stdin=검색 응답
-  local want="" key=""
+  local field="$1" want="" key=""
   want="$(jq -r '.hash // empty' <<<"$META")"
   [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "meta.hash가 필요합니다" 2
   while IFS= read -r key; do
     [[ "$(printf '%s\n' "$key" | hash16)" == "$want" ]] && { printf '%s' "$key"; return; }
-  done < <(jq -r "$DD_GROUP"' | map(.key) | unique[]')
+  done < <(jq -r --arg f "$field" "$DD_GROUP"' | map(.[$f]) | unique[]')
 }
 
 datadog_scoped_query() { # meta의 kind·service로 검색을 좁힌다(1000건 한도 안에 같은 에러가 들게)
@@ -264,19 +311,21 @@ datadog_scoped_query() { # meta의 kind·service로 검색을 좁힌다(1000건 
 }
 
 datadog_detail() {
-  local resp="" key=""
+  local resp="" key="" field=""
+  field="$(datadog_key_field)"
   resp="$(datadog_search "$(datadog_scoped_query)" "now-${HOURS}h")" || return
-  key="$(datadog_key_for_hash <<<"$resp")"
-  jq -c --arg key "$key" "$DD_GROUP"'
-    | map(select(.key == $key)) | first // {} | {message, kind, service, stack: (.stack // "" | .[0:6000]), date: .ts}' <<<"$resp"
+  key="$(datadog_key_for_hash "$field" <<<"$resp")"
+  jq -c --arg key "$key" --arg f "$field" "$DD_GROUP"'
+    | map(select(.[$f] == $key)) | first // {} | {message, kind, service, stack: (.stack // "" | .[0:6000]), date: .ts}' <<<"$resp"
 }
 
 datadog_count() {
-  local resp="" key=""
+  local resp="" key="" field=""
+  field="$(datadog_key_field)"
   resp="$(datadog_search "$(datadog_scoped_query)" "$SINCE")" || return
-  key="$(datadog_key_for_hash <<<"$resp")"
-  jq -c --arg key "$key" --arg since "$SINCE" "$DD_GROUP"'
-    | map(select($key != "" and .key == $key and .ts >= $since)) | {seen: (length > 0), count: length, last_seen: (map(.ts) | max)}' <<<"$resp"
+  key="$(datadog_key_for_hash "$field" <<<"$resp")"
+  jq -c --arg key "$key" --arg f "$field" --arg since "$SINCE" "$DD_GROUP"'
+    | map(select($key != "" and .[$f] == $key and .ts >= $since)) | {seen: (length > 0), count: length, last_seen: (map(.ts) | max)}' <<<"$resp"
 }
 
 # ── command: 저장소 안의 어댑터 스크립트가 같은 형식을 낸다 ──────────────────────────

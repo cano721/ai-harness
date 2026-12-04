@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — 그래프 러너 — 권한 경계(start --guard, #710): 무인 autofix가 넘긴 허용 목록이 쓰기·명령 노드 세션에
+# 그대로 들어가고, resume 뒤에도 유지되며, guard 실행은 무인 실행이 아니라 개인 자동화 단계대로 병합한다.
+# 실행: bash tests/run.sh workflow-autofix-guard
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-driver.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
+# shellcheck source=tests/lib-merge.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-merge.sh"
+
+# autofix-auto.sh guard_json과 같은 모양의 권한 경계. ./scripts/ci.sh*·true는 HM_AUTOFIX_BASH_ALLOW로 더한 프로젝트 명령이다
+# (true는 가짜 Brief의 기본 검사 명령 FAKE_CHECK).
+GUARD_FILE="$DRIVER_TMP/guard.json"
+jq -n '{allow: ["Read", "Grep", "Glob", "Edit", "Write", "Agent", "Bash(./gradlew *)", "Bash(npm test*)", "Bash(./scripts/ci.sh*)", "Bash(true)",
+    "Bash(git status*)", "Bash(git commit *)", "Bash(git push origin fix/*)", "Bash(jq *)", "Bash(gh pr checks *)"],
+  disallow: ["Edit(//data/**)", "Write(//data/**)", "Read(~/.ssh/**)", "Write(//runs/**)", "Bash(gh * --repo*)", "Bash(gh * -R*)"],
+  unset_env: ["SENTRY_AUTH_TOKEN", "DD_API_KEY"], settings: {env: {SENTRY_AUTH_TOKEN: "", DD_API_KEY: ""}}, branch_prefix: "fix/", pr_tool: "/plugin/scripts/open-pr.sh"}' >"$GUARD_FILE"
+export FAKE_CLAUDE_ARGS_LOG="$DRIVER_TMP/claude-args.jsonl" SENTRY_AUTH_TOKEN=monitor-secret
+calls() { jq -c --arg n "$1" 'select(.node == $n)' "$FAKE_CLAUDE_ARGS_LOG"; }
+has_arg() { jq -e --arg a "$2" '.args | index($a) != null' <<<"$1" >/dev/null; }
+after_flag() { jq -r --arg f "$2" '.args as $a | ($a | index($f)) as $i | if $i == null then "" else $a[$i + 1] end' <<<"$1"; }
+guarded() { # node-call-json 설명
+  local c="$1"
+  [[ -n "$c" ]] || fail "$2: the node session ran"
+  has_arg "$c" "Bash(./gradlew *)" || fail "$2: build tools are allowed"
+  has_arg "$c" "Bash(git push origin fix/*)" || fail "$2: push is limited to fix branches"
+  has_arg "$c" "Bash(./scripts/ci.sh*)" || fail "$2: HM_AUTOFIX_BASH_ALLOW entries are allowed"
+  has_arg "$c" "--disallowedTools" || fail "$2: credential and data paths are denied"
+  has_arg "$c" "Write(//runs/**)" || fail "$2: the run directory cannot be written"
+  # PR은 origin에 고정된 pr_tool로만 연다. gh pr create(--repo로 남의 저장소)와 다른 저장소를 겨눈 gh는 막힌다.
+  jq -e '.args | any(.[]; startswith("Bash(gh pr create")) | not' <<<"$c" >/dev/null || fail "$2: gh pr create is not allowed"
+  has_arg "$c" "Bash(gh * --repo*)" || fail "$2: gh against another repository (--repo) is denied"
+  has_arg "$c" "Bash(gh * -R*)" || fail "$2: gh against another repository (-R) is denied"
+  assert_eq "dontAsk" "$(after_flag "$c" --permission-mode)" "$2: unlisted commands are denied without asking"
+  assert_eq '{"env":{"SENTRY_AUTH_TOKEN":"","DD_API_KEY":""}}' "$(after_flag "$c" --settings)" "$2: settings blank the monitor credentials"
+  [[ "$(after_flag "$c" --allowedTools)" != Bash ]] || fail "$2: unlimited Bash is not allowed"
+  assert_eq "<unset>|1" "$(jq -r '"\(.sentry)|\(.internal)"' <<<"$c")" "$2: the session has no monitor secret and is internal"
+}
+
+# A7: 쓰기·명령 노드는 guard 허용 목록만 받는다. 승인 대기 뒤 resume해도 state의 guard를 그대로 쓴다.
+new_driver_repo guard_bugfix
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+assert_eq "10" "$DRIVER_RC" "the guarded bug-fix run waits for approval"
+assert_eq "fix/|false" "$(run_state '"\(.policy.guard.branch_prefix)|\(.policy.unattended)"')" "the guard is stored and the run is not unattended"
+guarded "$(calls reproduce | head -n 1)" "reproduce (command node)"
+AG_TRIAGE="$(calls triage | head -n 1)"
+has_arg "$AG_TRIAGE" "--allowedTools" && fail "a read-only node keeps its read-only tools"
+has_arg "$AG_TRIAGE" "--disallowedTools" || fail "a read-only node of a guarded run denies credential and data paths"
+has_arg "$AG_TRIAGE" "Read(~/.ssh/**)" || fail "a read-only node of a guarded run cannot read credential files"
+assert_eq "<unset>|1" "$(jq -r '"\(.sentry)|\(.internal)"' <<<"$AG_TRIAGE")" "every node session of a guarded run drops the secret"
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the guarded run finishes after approval"
+guarded "$(calls fix | head -n 1)" "fix after resume (write node)"
+guarded "$(calls regression | head -n 1)" "regression after resume (write node)"
+pass "A7: a guarded run limits Bash on write and command nodes, also after resume"
+
+# A7: guard는 명령 단위 허용 목록이 있는 claude만 받는다. 틀린 guard와 이어 가는 명령의 --guard는 거부한다.
+new_driver_repo guard_codex
+driver start --workflow bug-fix --runtime codex --request "total ignores tax" --guard "$GUARD_FILE"
+assert_eq "2" "$DRIVER_RC" "a guard with the codex runtime does not start"
+assert_contains "$DRIVER_OUT" "--guard needs the claude runtime" "the refusal says why"
+printf '{"allow":[]}\n' >"$DRIVER_TMP/bad-guard.json"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$DRIVER_TMP/bad-guard.json"
+assert_eq "2" "$DRIVER_RC" "a malformed guard does not start"
+driver resume --guard "$GUARD_FILE"
+assert_eq "2" "$DRIVER_RC" "resume cannot replace the stored guard"
+pass "A7: the guard needs claude and cannot be swapped later"
+
+# A7: --guard 없이 시작한 실행의 노드 인자는 그대로다(무제한 Bash, 세션 환경 그대로).
+new_driver_repo guard_none
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+AG_REPRO="$(calls reproduce | head -n 1)"
+assert_eq "Bash" "$(after_flag "$AG_REPRO" --allowedTools)" "an unguarded command node keeps --allowedTools Bash"
+has_arg "$AG_REPRO" "--settings" && fail "an unguarded run adds no settings"
+assert_eq "monitor-secret|<unset>" "$(jq -r '"\(.sentry)|\(.internal)"' <<<"$AG_REPRO")" "an unguarded session keeps its environment"
+assert_eq "null" "$(run_state '.policy.guard // null')" "no guard is stored"
+pass "A7: runs without a guard are unchanged"
+
+# A7: guard 실행에서 Brief의 검사 명령(러너가 bash -c로 돌린다)이 허용 목록 밖이면 정책 승인을 하지 않는다.
+# Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 거기 심은 명령이 러너 권한으로 돌면 안 된다.
+# 목록 밖 명령, 허용 패턴 뒤에 셸 제어 문자로 붙인 명령 모두 사람을 기다리고 아무것도 실행하지 않는다.
+gb=0
+for bad in "touch $DRIVER_TMP/pwned" "./gradlew test; touch $DRIVER_TMP/pwned" "./gradlew test \$(touch $DRIVER_TMP/pwned)" "true && touch $DRIVER_TMP/pwned"; do
+  gb=$((gb + 1))
+  new_driver_repo "guard_bad_check$gb"
+  with_policy pr-only auto
+  FAKE_CHECK="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+  assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a check outside the guard allow list is not auto-approved: $bad"
+  assert_contains "$DRIVER_OUT" "outside the guard allow list" "the wait says why: $bad"
+  assert_eq "null" "$(run_state '.approval // null')" "nothing approved the brief: $bad"
+  assert_not_file "$DRIVER_TMP/pwned"
+done
+# 승인 기록이 사람의 것이 아니면(정책 승인이 어떻게든 남았다고 가정) 러너는 목록 밖 검사를 돌리지 않고 사람에게 넘긴다.
+GB_STATE="$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"
+jq '.approval = {source: "auto-policy", at: "2999-01-01T00:00:00Z", brief_hash: .brief_hash}' "$GB_STATE" >"$GB_STATE.tmp" && mv "$GB_STATE.tmp" "$GB_STATE"
+FAKE_CHECK="true && touch $DRIVER_TMP/pwned" driver resume
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "the driver refuses to run a check outside the guard allow list without a person's approval"
+assert_contains "$(run_state .message)" "outside the guard allow list" "the stop says why"
+assert_not_file "$DRIVER_TMP/pwned"
+# 허용 목록 안 검사(true)는 그대로 정책 승인된다 — 아래 A8이 같은 guard로 병합까지 간다.
+pass "A7: a guarded run never runs brief checks outside the guard allow list without a person"
+
+# A8: guard 실행은 무인 실행이 아니다 — 개인 단계 merge면 merge 노드가 병합한다.
+export FAKE_PROTECTION=classic
+new_driver_repo merge_ok
+with_policy pr-only auto
+as_host_repo github.com/acme/app
+jq --argjson m "$MP_BASIC" '.merge_policy = $m' "$DRIVER_REPO/.ai-harness/harness.json" >"$DRIVER_REPO/m.json" \
+  && mv "$DRIVER_REPO/m.json" "$DRIVER_REPO/.ai-harness/harness.json"
+git -C "$DRIVER_REPO" commit -qam "repository facts"
+merge_config "$MP_BASIC"
+cp "$MR_DATA/config" "$DRIVER_TMP/data/config"
+DRIVER_DATA_OVERRIDE="$MR_DATA" HARNESS_METRICS_DIR="$MR_DATA" driver start --runtime claude --request "add feature" --guard "$GUARD_FILE"
+assert_eq "0:done:false" "$DRIVER_RC:$(run_state .status):$(run_state .policy.unattended)" "a guarded run at delivery level merge finishes"
+assert_contains "$(<"$FAKE_LOG")" "gh merge https://github.com/acme/app/pull/7" "the merge node merges the guarded run's PR"
+assert_eq "1111111111111111111111111111111111111111" "$(run_state .merge.commit)" "the merge commit is recorded"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "The work branch name must start with fix/" "the publish node is told the fix/ branch prefix"
+# guard는 curl 같은 명령을 막으므로 /bitbucket 같은 PR 도구가 돌지 않는다. publish는 guard의 pr_tool로 PR을 연다.
+# 러너 merge 노드는 draft PR을 병합하지 않는다(not_draft). open-pr.sh는 기본이 draft라 --ready로 열게 한다.
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Open the pull request with /plugin/scripts/open-pr.sh --ready --base" "the publish node is told to open a ready (not draft) PR with the guard's PR tool"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Never call /plugin/scripts/open-pr.sh --merge" "the publish node is told not to merge with the PR tool"
+pass "A8: a guarded run is not unattended and merges at delivery level merge"
+
+# A8: autofix 작업 디렉토리(make_work_dir clone)에서 실제 러너를 시작한다. 원본 저장소가 기준이 아닌 브랜치에 있어도
+# clone의 origin/HEAD는 autofix 기준 브랜치(develop)를 가리키고, 러너의 병합 기준도 develop이다(merge_policy.base 없음).
+new_driver_repo guard_clone
+with_policy pr-only auto
+jq '.merge_policy = {"verify":["target_ci"]}' "$DRIVER_REPO/.ai-harness/harness.json" >"$DRIVER_REPO/m.json" \
+  && mv "$DRIVER_REPO/m.json" "$DRIVER_REPO/.ai-harness/harness.json"
+git -C "$DRIVER_REPO" commit -qam "repository facts"
+git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/develop
+git -C "$DRIVER_REPO" fetch -q origin
+git -C "$DRIVER_REPO" remote set-head origin develop
+git -C "$DRIVER_REPO" checkout -q -b feature/elsewhere
+GC_SRC="$DRIVER_REPO"
+eval "$(sed -n '/^make_work_dir() {/,/^}/p' "$ROOT/scripts/autofix-auto.sh")"
+make_work_dir "$GC_SRC" origin/develop "$DRIVER_TMP/autofix-guard_clone" || fail "make_work_dir builds the clone"
+DRIVER_REPO="$(cd "$DRIVER_TMP/autofix-guard_clone" && pwd -P)"
+assert_eq "origin/develop" "$(git -C "$DRIVER_REPO" symbolic-ref --short refs/remotes/origin/HEAD)" "the clone's origin/HEAD points at the autofix base"
+git -C "$DRIVER_REPO" rev-parse -q --verify refs/remotes/origin/develop >/dev/null || fail "the clone keeps the base branch ref"
+git -C "$GC_SRC" rev-parse -q --verify refs/heads/feature/elsewhere >/dev/null || fail "the source branch is untouched"
+as_host_repo github.com/acme/app
+merge_config '{"verify":["target_ci"]}'
+cp "$MR_DATA/config" "$DRIVER_TMP/data/config"
+DRIVER_DATA_OVERRIDE="$MR_DATA" HARNESS_METRICS_DIR="$MR_DATA" driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+assert_eq "develop" "$(run_state '.policy.merge.base')" "the runner merges into the autofix base, not the source checkout's branch"
+[[ -n "$(run_state '.publish.pr_url // empty')" ]] || fail "the guarded bug-fix run from the autofix clone reaches publish"
+pass "A8: a guarded run started in the autofix clone uses the autofix base branch"
+
+# #729 AC1: bug-fix Brief의 impact가 비면 러너가 거부하고 다시 요청한다. 다시 낸 Brief가 채우면 승인을 기다린다.
+# feature Brief는 impact 없이 지금처럼 통과하고 brief.md에 새 절이 없다.
+run_file() { printf '%s/%s' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")" "$1"; }
+new_driver_repo rc_impact_once
+FAKE_BUG_BRIEF='{"impact":"  "}' FAKE_BUG_BRIEF_ONCE=1 driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a rewritten brief with impact waits for approval"
+assert_eq "2" "$(grep -c '^brief ' "$FAKE_LOG")" "the rejected brief was asked for again"
+assert_contains "$(<"$FAKE_LOG.revise")" "impact is empty" "the request again says why"
+new_driver_repo rc_feature
+driver start --runtime claude --request "add feature"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a feature brief needs no impact"
+assert_eq "1" "$(grep -c '^brief ' "$FAKE_LOG")" "the feature brief was asked for once"
+case "$(<"$(run_file brief.md)")" in *"## 영향"*) fail "a feature brief has no impact section" ;; esac
+jq -e '.properties.impact' "$(run_file brief-schema.json)" >/dev/null && fail "the feature brief schema has no impact"
+pass "#729 AC1: a bug-fix brief without impact is rejected and asked for again; a feature brief is unchanged"
+
+# #729 AC2: 출처 없는 방어 수정·근거 없는 '저장소 밖'·저장소 안 출처의 none·빈 followup은 한도까지 다시 요청한 뒤 끝난다.
+rc_n=0
+for bad in '{"impact":""}' '{"defensive_fix":true,"data_origin":" "}' '{"defensive_fix":true,"data_origin":"저장소 밖:  ","origin_action":"none"}' \
+  '{"defensive_fix":true,"data_origin":"src/orders.ts:12 — 생성 경로가 할인 0을 빼먹는다","origin_action":"none"}' \
+  '{"defensive_fix":true,"data_origin":"src/orders.ts:12 — x","origin_action":"followup","followups":[]}'; do
+  rc_n=$((rc_n + 1))
+  new_driver_repo "rc_bad$rc_n"
+  FAKE_BUG_BRIEF="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+  assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that stays invalid is not approved: $bad"
+  assert_eq "3" "$(grep -c '^brief ' "$FAKE_LOG")" "the brief was asked for again up to the limit: $bad"
+  assert_contains "$(run_state .message)" "brief was rejected" "the stop says why: $bad"
+  assert_eq "null" "$(run_state '.approval // null')" "nothing approved the brief: $bad"
+done
+new_driver_repo rc_valid
+FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"src/orders.ts:12 — 생성 경로가 채널을 채우지 않는다","origin_action":"followup","followups":[{"title":"생성 경로에서 채널 채우기","location":"src/orders.ts:12","reason":"다른 팀 승인이 필요하다"}]}' \
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a valid defensive brief waits for approval"
+RC_MD="$(<"$(run_file brief.md)")"
+assert_contains "$RC_MD" "## 데이터 출처" "brief.md has the data origin section"
+assert_contains "$RC_MD" "src/orders.ts:12 — 생성 경로가 채널을 채우지 않는다" "the data origin is shown"
+assert_contains "$RC_MD" "## 영향" "brief.md has the impact section"
+assert_contains "$RC_MD" "하루 22건" "the impact is shown"
+assert_contains "$RC_MD" "## 후속 조치" "brief.md has the followups section"
+assert_contains "$RC_MD" "- 생성 경로에서 채널 채우기 — src/orders.ts:12: 다른 팀 승인이 필요하다" "each followup is listed"
+new_driver_repo rc_outside
+FAKE_BUG_BRIEF='{"defensive_fix":true,"data_origin":"저장소 밖: rg channel_id 결과 생성 코드 없음","origin_action":"none"}' \
+  driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "an outside origin with evidence needs no origin action"
+pass "#729 AC2: invalid root-cause briefs are rejected; a valid one renders data origin, impact, and followups"
+
+# #729 AC3: bug-fix review는 출처 처리 없는 방어 수정을 blocking으로 본다.
+new_driver_repo rc_review
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the bug-fix run finishes"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "A defensive fix alone" "the review prompt names the defensive-fix rule"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "origin_action fix_origin and the diff does not change the origin" "the review prompt blocks a fix_origin brief without an origin change"
+pass "#729 AC3: the bug-fix review blocks a defensive fix without origin handling"
+
+finish_tests

@@ -1,0 +1,1 @@
+self.__BUILD_MANIFEST=function(a){return {"/":[a,"static/chunks/pages/index-abc.js"],"/admin/hidden":[a,"static/chunks/pages/admin/hidden-def.js"],sortedPages:["/","/admin/hidden"]}}("static/chunks/common-123.js");self.__BUILD_MANIFEST_CB&&self.__BUILD_MANIFEST_CB();

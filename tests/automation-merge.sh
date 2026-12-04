@@ -376,4 +376,136 @@ assert_eq "1" "$(am_pending)" "a repo that requires CI keeps waiting despite the
 assert_eq "auto_merge_skipped|ci_failed" "$(am_runs '[.[] | select(.artifact == "https://github.com/acme/am/pull/76")] | last | "\(.event)|\(.reason)"')" "failed CI blocks with the user setting too"
 pass "opt-in auto merge of verified unattended PRs"
 
+# issue scope(#717): 이슈 감시 큐 merge 단계 PR. 내용 조건은 러너 결과의 수용 기준 대조·크기 상한·고정 금지 경로·추가/수정·일반 모드,
+# 켜기는 HM_ISSUE_AUTO_MERGE=1만, 대기열에 넣기 전 코드 변경 검토자용 독립 리뷰, 호스트 조건은 기존 sweep 코드 그대로.
+AM_DATA="$TEST_TMP/am-issue"
+: >"$AM_PR_LOG"
+AM_ACC='{"status":"done","criteria":[{"c":"동작한다","met":true}]}'
+am_icheck() { am_check --scope issue --head "$1" --acceptance "${2-$AM_ACC}" --result "${3:-improved}"; }
+am_branch i-ok && mkdir -p "$AM_REPO/src" && printf 'export const a = 1;\n' >"$AM_REPO/src/a.js" && printf 'y\n' >>"$AM_REPO/app.js"
+AM_ISSUE_OK="$(am_commit issue-ok)"
+# AM-I1
+assert_eq "ok" "$(am_icheck "$AM_ISSUE_OK")" "a small src change with every criterion met passes"
+# AM-I2: 수용 기준·결과
+assert_eq "acceptance_missing" "$(am_icheck "$AM_ISSUE_OK" '')" "no acceptance JSON"
+assert_eq "acceptance_missing" "$(am_icheck "$AM_ISSUE_OK" '{')" "broken acceptance JSON"
+assert_eq "acceptance_missing" "$(am_icheck "$AM_ISSUE_OK" '{"status":"done","criteria":[]}')" "empty criteria"
+assert_eq "acceptance_run_failed" "$(am_icheck "$AM_ISSUE_OK" '{"status":"failed","criteria":[{"c":"x","met":true}]}')" "a run that did not finish"
+assert_eq "acceptance_unmet:1" "$(am_icheck "$AM_ISSUE_OK" '{"status":"done","criteria":[{"c":"x","met":true},{"c":"y","met":false}]}')" "an unmet criterion"
+assert_eq "result_runner_exit_1" "$(am_icheck "$AM_ISSUE_OK" "$AM_ACC" runner_exit_1)" "a runner that did not exit 0"
+# 크기: 기본 10파일·300줄, 사용자 값이 작으면 그 값, 큰 값은 상한 30·1000, 저장소 값과 함께면 작은 값.
+am_branch i-files && mkdir -p "$AM_REPO/src" && for n in 1 2 3 4 5 6 7 8 9 10 11; do printf 'x\n' >"$AM_REPO/src/f$n.js"; done
+AM_I_FILES="$(am_commit ifiles)"
+assert_eq "too_many_files:11" "$(am_icheck "$AM_I_FILES")" "default file cap is 10"
+assert_eq "too_many_files:11" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=5 am_icheck "$AM_I_FILES")" "a lower user file cap wins"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=11 am_icheck "$AM_I_FILES")" "the user can raise the file cap"
+am_branch i-files31 && mkdir -p "$AM_REPO/src" && for n in $(seq 1 31); do printf 'x\n' >"$AM_REPO/src/g$n.js"; done
+assert_eq "too_many_files:31" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=99 am_icheck "$(am_commit ifiles31)")" "the file cap is clamped to 30"
+am_branch i-lines && mkdir -p "$AM_REPO/src" && seq 1 301 >"$AM_REPO/src/long.js"
+AM_I_LINES="$(am_commit ilines)"
+assert_eq "too_many_lines:301" "$(am_icheck "$AM_I_LINES")" "default line cap is 300"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=400 am_icheck "$AM_I_LINES")" "the user can raise the line cap"
+assert_eq "too_many_lines:301" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=100 am_icheck "$AM_I_LINES")" "a lower user line cap wins"
+am_branch i-lines1001 && mkdir -p "$AM_REPO/src" && seq 1 1001 >"$AM_REPO/src/long.js"
+assert_eq "too_many_lines:1001" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=5000 am_icheck "$(am_commit ilines1001)")" "the line cap is clamped to 1000"
+am_base_with issue-cap '.auto_merge.issue_max_files = 5'
+am_on issue-cap i-cap && mkdir -p "$AM_REPO/src" && for n in 1 2 3 4 5 6; do printf 'x\n' >"$AM_REPO/src/c$n.js"; done
+assert_eq "too_many_files:6" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=8 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-cap --scope issue --head "$(am_commit icap)" --acceptance "$AM_ACC")" "with a repo value the smaller cap wins"
+# 금지 경로: 버전·릴리스·CI·훅·하네스 정책·보안 이름
+for AM_P in .claude-plugin/plugin.json release.json CHANGELOG.md .github/workflows/x.yml hooks/x.sh scripts/foo-guard.sh CODEOWNERS .env docs/CODEOWNERS; do
+  am_branch "i-prot-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
+  mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
+  assert_eq "protected_path:$AM_P" "$(am_icheck "$(am_commit "prot $AM_P")")" "a change to $AM_P needs a person"
+done
+am_branch i-prot-manifest && am_manifest '.git_policy = "merge"'
+assert_eq "protected_path:.ai-harness/harness.json" "$(am_icheck "$(am_commit prot-manifest)")" "a change to the harness manifest needs a person"
+# 변경 종류·모드: 삭제·symlink·모드 변경
+am_branch i-del && git -C "$AM_REPO" rm -q app.js
+assert_eq "unsupported_change:D:app.js" "$(am_icheck "$(am_commit idel)")" "a deletion is refused"
+am_branch i-link && mkdir -p "$AM_REPO/src" && ln -s ../app.js "$AM_REPO/src/link.js"
+assert_eq "bad_mode:120000:src/link.js" "$(am_icheck "$(am_commit ilink)")" "a symlink is refused"
+am_branch i-chmod && printf 'z\n' >>"$AM_REPO/app.js" && chmod 755 "$AM_REPO/app.js"
+assert_eq "bad_mode:100755:app.js" "$(am_icheck "$(am_commit ichmod)")" "a mode change is refused"
+am_branch i-exec && mkdir -p "$AM_REPO/src" && printf '#!/bin/sh\n' >"$AM_REPO/src/run.sh" && chmod 755 "$AM_REPO/src/run.sh"
+assert_eq "ok" "$(am_icheck "$(am_commit iexec)")" "a new executable file is a normal mode"
+pass "issue scope content conditions"
+
+# AM-I3: HM_ISSUE_AUTO_MERGE가 없으면 꺼져 있다. 다른 scope 설정으로 켜지지 않고, 그 반대도 같다.
+AM_OBJ="$TEST_TMP/am-objects"
+git clone -q "$AM_REPO" "$AM_OBJ" 2>/dev/null
+git -C "$AM_OBJ" config user.email test@example.com && git -C "$AM_OBJ" config user.name test
+git -C "$AM_OBJ" checkout -q -B work origin/develop
+mkdir -p "$AM_OBJ/src" && printf 'export const b = 2;\n' >"$AM_OBJ/src/b.js"
+git -C "$AM_OBJ" add -A && git -C "$AM_OBJ" commit -q -m obj
+AM_OBJ_HEAD="$(git -C "$AM_OBJ" rev-parse HEAD)"
+git -C "$AM_REPO" cat-file -e "$AM_OBJ_HEAD" 2>/dev/null && fail "the head must exist only in the objects clone"
+am_issue_enqueue() { # pr → stdout
+  am enqueue --project am-svc --scope issue --repo "$AM_REPO" --objects "$AM_OBJ" --base origin/develop --head "$AM_OBJ_HEAD" \
+    --pr "$1" --since "$AM_SINCE" --result improved --acceptance "$AM_ACC"
+}
+assert_eq "auto_merge_off" "$(am_issue_enqueue https://github.com/acme/am/pull/101)" "issue scope is off by default"
+assert_eq "auto_merge_off" "$(HM_HARVEST_AUTO_MERGE=1 HM_SYNC_AUTO_MERGE=1 am_issue_enqueue https://github.com/acme/am/pull/101)" "the harvest and sync settings do not turn on the issue scope"
+assert_eq "0" "$(am_pending)" "nothing is queued while the issue scope is off"
+assert_eq "0" "$(cat "$AM_DATA/harvest-auto/runs.jsonl" 2>/dev/null | jq -s '[.[] | select(.event == "auto_merge_queued")] | length')" "no queued record while off"
+assert_eq "auto_merge_off" "$(HM_ISSUE_AUTO_MERGE=1 am enqueue --project am-svc --scope project --repo "$AM_REPO" --base origin/develop --head "$AM_HARVEST_OK" --pr https://github.com/acme/am/pull/102 --since "$AM_SINCE" --review "$AM_REVIEW")" "the issue setting does not turn on the harvest scope"
+pass "issue scope stays off without HM_ISSUE_AUTO_MERGE"
+
+# AM-I4: 켜짐. 내용 ok + 독립 리뷰 pass면 대기열. 리뷰 입력은 이번 토큰·수용 기준·issue 프롬프트. head는 --objects clone에만 있다.
+cat >"$TEST_TMP/am-review-issue" <<'STUB'
+#!/usr/bin/env bash
+cat >"$AM_REVIEW_INPUT"
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' "$AM_REVIEW_INPUT" | head -n 1 | cut -d' ' -f2)"
+case "${AM_REVIEW_MODE:-pass}" in
+  pass) printf 'AUTO_MERGE_REVIEW %s pass\n' "$token" ;;
+  *) printf 'AUTO_MERGE_REVIEW %s fail unrelated change\n' "$token" ;;
+esac
+STUB
+chmod +x "$TEST_TMP/am-review-issue"
+export AM_REVIEW_INPUT="$TEST_TMP/am-review-input"
+am_ion() { HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_REVIEW_CMD="$TEST_TMP/am-review-issue" HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$TEST_TMP/am-pr" \
+  "$ROOT/scripts/auto-merge.sh" enqueue --project am-svc --scope issue --repo "$AM_REPO" --objects "$AM_OBJ" --base origin/develop \
+  --head "${AM_I_HEAD:-$AM_OBJ_HEAD}" --pr "$1" --since "$AM_SINCE" --result improved --acceptance "$AM_ACC"; }
+assert_eq "auto_merge_skipped independent_review_failed" "$(AM_REVIEW_MODE=fail am_ion https://github.com/acme/am/pull/103)" "a failed review is not queued"
+assert_eq "auto_merge_skipped|independent_review_failed|issue" "$(am_runs 'last | "\(.event)|\(.reason)|\(.scope)"')" "the failed review is recorded"
+assert_eq "0" "$(am_pending)" "no pending entry after a failed review"
+AM_RIN="$(cat "$AM_REVIEW_INPUT")"
+assert_contains "$AM_RIN" "코드 변경의 독립 검토자" "the review uses the issue prompt"
+[[ "$AM_RIN" != *"하네스 문서 변경의 독립 검토자"* ]] || fail "the issue review must not use the docs prompt"
+assert_contains "$AM_RIN" "- 동작한다" "the review input lists the criteria"
+assert_contains "$AM_RIN" "export const b = 2;" "the review reads the diff from the objects clone"
+[[ "$AM_RIN" =~ AUTO_MERGE_REVIEW\ [a-z0-9]{16}\ pass ]] || fail "the review input carries this run's token"
+assert_eq "auto_merge_queued" "$(am_ion https://github.com/acme/am/pull/104)" "a passing issue PR is queued"
+assert_eq "issue|$AM_REPO|$AM_OBJ_HEAD" "$(jq -r '"\(.scope)|\(.repo)|\(.head)"' "$AM_DATA"/auto-merge/pending/*.json)" "the pending entry keeps the original repo"
+assert_eq "auto_merge_queued|issue" "$(am_runs 'last | "\(.event)|\(.scope)"')" "the queue is recorded"
+# 꺼진 상태로 sweep하면 대기 중인 issue PR도 opted_out, 병합하지 않는다.
+am_state 104 "$AM_OBJ_HEAD"
+HM_HARVEST_AUTO_MERGE=1 HM_SYNC_AUTO_MERGE=1 am sweep
+assert_eq "auto_merge_skipped|opted_out" "$(am_runs 'last | "\(.event)|\(.reason)"')" "an issue PR waiting while off is dropped"
+assert_eq "" "$(cat "$AM_PR_LOG")" "no merge while the issue scope is off"
+pass "issue scope queues only after the independent review"
+
+# AM-I5: 호스트 조건은 같은 코드다. 같은 가짜 호스트 상태에 project·issue 결과가 같다.
+AM_N=200
+for AM_CASE in 'head_moved|.head = "0000000000000000"' 'ci_failed|.ci = "failure"' 'human_activity|.activity = 1' 'conflict|.mergeable = "conflicting"' \
+  'pr_base_mismatch|.base = "main"' 'auto_merged|.merge_commit = "1111111111111111111111111111111111111111"'; do
+  IFS='|' read -r AM_R AM_F <<<"$AM_CASE"
+  AM_N=$((AM_N + 2))
+  rm -f "$AM_DATA"/auto-merge/pending/*.json
+  HM_HARVEST_AUTO_MERGE=1 am enqueue --project am-svc --scope project --repo "$AM_REPO" --base origin/develop --head "$AM_HARVEST_OK" \
+    --pr "https://github.com/acme/am/pull/$AM_N" --since "$AM_SINCE" --review "$AM_REVIEW" >/dev/null
+  am_ion "https://github.com/acme/am/pull/$((AM_N + 1))" >/dev/null
+  am_state "$AM_N" "$AM_HARVEST_OK" "$AM_F"
+  am_state "$((AM_N + 1))" "$AM_OBJ_HEAD" "$AM_F"
+  HM_HARVEST_AUTO_MERGE=1 HM_ISSUE_AUTO_MERGE=1 am sweep
+  AM_P="$(am_runs "[.[] | select(.artifact == \"https://github.com/acme/am/pull/$AM_N\")] | last | \"\(.event)|\(.reason // \"\")|\(.merge_commit // \"\")\"")"
+  AM_I="$(am_runs "[.[] | select(.artifact == \"https://github.com/acme/am/pull/$((AM_N + 1))\")] | last | \"\(.event)|\(.reason // \"\")|\(.merge_commit // \"\")\"")"
+  assert_eq "$AM_P" "$AM_I" "project and issue get the same host verdict for $AM_R"
+  case "$AM_R" in
+    auto_merged) assert_eq "auto_merged||1111111111111111111111111111111111111111" "$AM_I" "the issue PR is merged with its merge commit" ;;
+    *) assert_eq "auto_merge_skipped|$AM_R|" "$AM_I" "the issue PR is handed to a person for $AM_R" ;;
+  esac
+done
+assert_contains "$(cat "$AM_PR_LOG")" "https://github.com/acme/am/pull/$((AM_N + 1))|$AM_OBJ_HEAD|" "the issue PR is merged with the pinned head"
+pass "issue scope uses the same host conditions as the other scopes"
+
 finish_tests

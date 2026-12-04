@@ -8,6 +8,31 @@
 
 ## Unreleased
 
+## v0.110.0 (2026-12-04)
+### 새 기능
+
+- **이슈로 러너 실행** — 그래프 러너가 `start --issue <번호|#번호|Jira 키|URL>`로 이슈 제목·본문·수용 기준을 요청문으로 삼아 런을 시작합니다. `--workflow`를 생략하면 이슈 유형(bug → bug-fix)으로 고르고, PR 본문·커밋에 이슈 참조를 넣으며, 끝나면 수용 기준별 충족 여부를 이슈 코멘트로 남깁니다. 수동 진입 스킬 `/ai-harness:issue <id>…`가 여러 이슈를 차례로 처리합니다. (#714)
+  요약: 이슈 번호만으로 러너를 돌리고 결과를 이슈에 남깁니다. 이슈 본문은 데이터로만 읽고, 수용 기준이 없는 이슈는 무인 실행에서 건너뜁니다.
+- 이슈 감시 큐: `HM_ISSUE_AUTO=1`이면 tick마다 새 이슈를 확인해 허용 작성자나 `harness:auto` 이슈를 사람 호출 없이 처리합니다(조치 단계 triage·pr, merge는 무인 병합 관문 전까지 PR까지). 진행은 `harness:` 라벨로 표시하고, 실패는 `harness:failed`와 사유 코멘트, `harness:retry`로 다시 큐에 넣습니다. `/ai-harness:issue setup|status|runs`로 설정·조회합니다. 이슈 소스 어댑터 `candidates`는 `--by created|updated`(오름차순)를 받고, 이슈 객체에 `created`·`updated`(UTC)가 더해지며, `set_state queued`·`needs-info`는 `harness:retry`도 뗍니다. #715
+- 러너가 사람이 정할 결정 여러 건을 한 코멘트로 묻고 `resume --decide`·이슈 `/harness` 코멘트로 답을 받는다. Brief의 결정 목록(`ask`)을 실행 폴더 `decisions.json`에 모아 쓰기 노드 전에 `waiting_decision`(exit 10)으로 멈추고, 이슈에 번호 매긴 질문(5건 이상이면 하위 이슈 분할 제안)과 `harness:needs-decision`을 단다. 부분 답은 그 결정만 확정하고 의존 결정을 다음 차례로 열며, 모두 답하면 Brief를 다시 써 `## 결정 기록`을 PR 본문에 남긴다. 이슈 감시 큐는 허용 작성자의 `/harness D1 A`·`/harness all recommended` 코멘트만 받는다. 시간이 지나도 기본값으로 확정하지 않는다. 이슈 소스 어댑터 `comments`가 `author_id`를 함께 낸다 #716
+- 이슈 감시 큐의 조치 단계 `merge`가 자동 병합 관문에 연결됩니다. 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`(기본 꺼짐)을 켜면 `auto-merge.sh --scope issue`가 이슈 PR을 판정합니다. 독립 읽기 전용 리뷰, 수용 기준 대조, 크기 상한(`HM_AUTO_MERGE_ISSUE_MAX_FILES`·`_LINES`), 버전·CI·훅·보안 경로 미변경을 모두 통과한 PR만 대기열에 넣고, 원격 CI·사람 활동 등 기존 호스트 조건을 본 뒤 병합합니다. 조건이 맞지 않으면 `harness:needs-review`를 붙이고, 병합 뒤 검증(target_ci·deploy·smoke) 결과에 따라 `harness:done`/`harness:failed`로 바꿉니다. 이 저장소는 병합 커밋을 임시 HOME에 설치해 확인하는 `scripts/smoke-install.sh`를 `smoke_cmd`와 릴리스 확인에 씁니다 #717
+- 보드에서 이슈 감시 큐를 보고 결정에 답합니다. 하네스 동작 탭의 '이슈 감시' 절이 감시 상태·마지막 확인·오늘 사용량·저장소별 커서·대기 큐·처리 이력을 보이고, 작업 현황의 이슈 런 카드는 출처 이슈 링크와 결정 선택지 버튼·"추천안으로 모두 답하기"를 답니다(답한 사람은 `board`로 남습니다). 하네스 설정 > 하네스 동작에 '이슈 감시' 묶음(감시 켜기·저장소별 조치 단계·하루 상한·실행당 예산·허용 작성자·무인 병합)이 생겼습니다. 새 처리 결과는 보드 토스트로, 결정을 기다리거나 실패한 이슈는 다음 세션 시작 알림으로 한 번 알립니다. `issue-auto.sh`에 `answer`·`notify` 하위 명령이 생겼습니다 #718
+- `/web-qa`: 여러 웹 시스템이 엮인 기능을 에이전트가 직접 조작해 QA하고, 캡처·curl·가린 응답을 붙인 이슈 초안 보드를 만듭니다. 화면 조작은 쓰고 있는 브라우저 스킬에 맡기고(없으면 Playwright), Jira 등록은 명시적으로 요청할 때만 `jira` 카탈로그 스킬과 개인 Jira 규칙 파일을 따라 합니다. (#726)
+- **자동 수정 카드에 후속 조치가 보입니다** — 자동 수정·bug-fix 러너가 고치지 못한 데이터 출처 같은 후속 항목을 시그니처 상태 `followups`에 저장하고, 하네스 보드 '자동 수정' 카드가 `후속 조치 N건`을, 상세 서랍이 항목마다 제목·위치·이유를 보여 줍니다. headless 결과 표식은 끝에 `followups=.ai-harness-stage/autofix/followups.json`을 붙일 수 있습니다. 이슈 트래커에는 만들지 않습니다. (#729)
+  요약: 자동 수정이 남긴 '나중에 고칠 것'을 보드 카드에서 바로 확인합니다.
+- **A/B 실험 케이스 `null-channel-origin`** — 컨슈머가 null 채널로 실패하는 작은 알림 서비스(fixture `notify-service`)에서, 필터만 더하고 끝내는지 같은 저장소 안 생성 경로까지 찾아가는지 봅니다. `scripts/ab.sh run --case null-channel-origin --runs N`으로 돌립니다. (#729)
+  요약: 방어 수정만 하고 데이터 출처를 놓치는 행동을 A/B로 잽니다.
+
+### 동작 변경
+
+- **무인 자동 수정(`/autofix` sweep)이 프로젝트 러너로 고칩니다** — 작업 clone에 러너(`.ai-harness/workflows/workflow-driver.sh`)와 bug-fix 그래프가 있으면 `workflow-driver.sh start --workflow bug-fix --guard`로 실행해, 그래프의 review가 PR 전에 반드시 돌고 리뷰 finding은 수리 한도 안에서 고칩니다. 병합은 개인 자동화 단계(`HM_DELIVERY_LEVEL`·`HM_DELIVERY_LEVEL_REPOS`)가 `merge`·`deploy`일 때 러너 merge 노드가 하고, autofix 자신은 병합하지 않습니다. 러너가 없거나 실행을 만들기 전에 끝나면(옛 러너 등) 지금처럼 headless 에이전트가 draft PR까지 만듭니다. 러너 노드 세션의 Bash는 headless와 같은 허용 목록(빌드·테스트 도구, `HM_AUTOFIX_BASH_ALLOW`, push는 `fix/*`만), draft가 아닌 PR을 여는 `open-pr.sh --ready`(러너 merge 노드는 draft를 병합하지 않습니다), CI 조회용 `gh` 명령으로 제한되고, 모니터링 자격증명은 세션 환경에서 빠지며, 이 제한은 `resume`·`approve`에서도 풀리지 않습니다. 러너가 수정 계획 승인을 기다리면 새 상태 `awaiting_approval`(보드 '승인 대기 · 사람 판단')로 보이고 그동안 같은 에러를 다시 시작하지 않으며, 자동 수정 카드의 "러너 실행 보기"로 그 러너 실행을 엽니다. 단계 `deploy`에서 러너가 재발 추적에 올린 에러는 시도 횟수를 두 번 세지 않습니다. (#710)
+- **bug-fix Brief가 영향과 데이터 출처를 적습니다** — bug-fix Brief가 `impact`(처리 단위가 통째로 실패하는지·빈도·영향 범위, 모르면 `모름: <이유>`)를 늘 내고, null 거르기·기본값·예외 처리 같은 방어 수정이면 `data_origin`(값이 만들어지는 `파일:줄`, 또는 검색 근거를 단 `저장소 밖: <근거>`)과 출처 처리(`fix_origin`·`followup`)를 냅니다. 러너는 빈 영향, 출처 없는 방어 수정, 근거 없는 '저장소 밖', 저장소 안 출처를 처리하지 않은 Brief를 승인 전에 거부하고 다시 요청합니다. Brief와 PR 본문에 '데이터 출처'·'영향'·'후속 조치' 절이 붙고, review는 출처 처리 없는 방어 수정을 blocking으로 냅니다. `/autofix` 수정 절차에도 같은 규칙과 PR 전 자체 점검이 들어갔습니다. (#729)
+  요약: 증상만 막는 수정으로 끝내지 않고, 잘못된 값이 생기는 곳을 고치거나 후속 항목으로 남깁니다.
+
+### 버그 수정
+
+- Datadog 자동 수정이 에러를 `Caused by:`의 근본 예외와 그 첫 프레임으로 묶습니다. 공통 처리기(Kafka DLT·Spring MVC·reflection) 래퍼 프레임은 건너뜁니다. 원인이 다른 에러가 한 시그니처로 합쳐져 엉뚱한 에러를 분석하던 문제를 고쳤습니다. 후보 제목에 근본 예외가 보입니다. 이미 추적 중인 시그니처는 이전 규칙으로 재발을 확인하므로 거짓으로 해결 처리되지 않습니다. 이 시그니처에서 갈라진 에러는 추적이 끝날 때까지 "이전 PR 추적 중"으로 보입니다. (#728)
+
 ## v0.109.0 (2026-12-03)
 ### 새 기능
 

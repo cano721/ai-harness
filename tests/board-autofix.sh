@@ -711,4 +711,61 @@ assert_contains "$BOARD_AFSET" "afRepoRow" "the autofix settings tab shows per-r
 assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "자동 수정" "board skill documents the autofix view"
 pass "harness board autofix view: readiness, progress, runs, cached checks, configure-only writes"
 
+# A9(#710): 러너 승인 대기(awaiting_approval)는 사람 판단 카드이고, 러너 경로 카드는 러너 실행 ID를, 러너 항목은 run_id를 싣는다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+st = af.Store(sys.argv[2])
+sig = {"project": "shop", "signature": "sentry:9", "status": "awaiting_approval", "title": "Crash in pay", "attempts": 1,
+       "runner_run_id": "20261203T000000Z-42", "updated_at": "2026-12-03T00:00:00Z"}
+st._cached = lambda args: json.dumps(sig) + "\n"
+st._load = lambda name: {}
+item = st.items(lambda: [], lambda r: r, ttl=0)[0]
+got = (item["state"], item["stage"], item["stage_label"], item["runner_run_id"])
+assert got == ("needs_human", "approval", "승인 대기 · 사람 판단", "20261203T000000Z-42"), got
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-a9" || fail "an awaiting_approval card needs a person and carries the runner run id"
+BAF9="$TEST_TMP/baf-a9"
+mkdir -p "$BAF9/runs/repo-x/20261203T000000Z-42" "$BAF9/home" "$BAF9/repo"
+jq -n --arg r "$BAF9/repo" '{run_id:"20261203T000000Z-42", workflow:"bug-fix", repo:$r, request:"fix crash", status:"waiting_approval", node:"approval",
+  started_at:"2026-12-03T00:00:00Z", presented_at:"2026-12-03T00:00:00Z"}' >"$BAF9/runs/repo-x/20261203T000000Z-42/state.json"
+BAF9_OUT="$(env -u CLAUDE_CONFIG_DIR HARNESS_METRICS_DIR="$BAF9" HARNESS_CLAUDE_PROJECTS_DIR="$BAF9/projects" HOME="$BAF9/home" \
+  BOARD_CLAUDE_PROFILE_GLOBS="$BAF9/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
+assert_eq "20261203T000000Z-42|needs_human" "$(jq -r '.items[] | select(.kind == "runner") | "\(.run_id)|\(.state)"' <<<"$BAF9_OUT")" "a workflow runner item carries its run id"
+BAF9_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BAF9_TPL" "if (st === 'awaiting_approval') return ['attention', '사람 판단', 'soft'];" "the approval wait shows as a person's decision"
+assert_contains "$BAF9_TPL" "러너가 수정 계획 승인을 기다립니다. 러너 실행을 열어 승인하거나 고치세요." "the approval wait tells what to do"
+assert_contains "$BAF9_TPL" "x.kind === 'runner' && x.run_id === i.runner_run_id" "the runner button opens the runner card with the same run id"
+assert_contains "$BAF9_TPL" "workflow-driver.sh status --run" "a missing runner card falls back to the run id and the status command"
+pass "A9: the board shows the runner approval wait and links autofix cards to their runner run"
+
+# #729 AC6: 후속 항목이 있는 시그니처의 카드는 '후속 조치 N건'을, 상세 서랍은 같은 제목의 블록에 제목·위치·이유를 보인다.
+# 후속 항목이 없으면 빈 배열이라 카드 표시·블록이 없다. 상태 파일 값은 문자열 필드만 최대 10개로 싣는다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+sigs = [{"project": "shop", "signature": "sentry:1", "status": "pr_open", "title": "TypeError in consumer", "updated_at": "2026-12-03T00:00:00Z",
+         "followups": [{"title": "채널 생성 경로 고치기", "location": "notify/companies.py:12", "reason": "외부 등록이 채널을 만들지 않는다"},
+                       {"title": "확보 경로 고치기", "location": "notify/companies.py:20", "reason": "x" * 400, "extra": 1}]},
+        {"project": "shop", "signature": "sentry:2", "status": "pr_open", "title": "plain", "updated_at": "2026-12-03T00:00:00Z"},
+        {"project": "shop", "signature": "sentry:3", "status": "pr_open", "title": "bad", "updated_at": "2026-12-03T00:00:00Z", "followups": "x"}]
+st = af.Store(sys.argv[2])
+st._cached = lambda args: "".join(json.dumps(s) + "\n" for s in sigs)
+st._load = lambda name: {}
+items = {i["signature"]: i for i in st.items(lambda: [], lambda r: r, ttl=0)}
+f = items["sentry:1"]["followups"]
+assert len(f) == 2 and f[0] == {"title": "채널 생성 경로 고치기", "location": "notify/companies.py:12", "reason": "외부 등록이 채널을 만들지 않는다"}, f
+assert len(f[1]["reason"]) == 300 and "extra" not in f[1], f[1]
+assert items["sentry:2"]["followups"] == [] and items["sentry:3"]["followups"] == [], (items["sentry:2"], items["sentry:3"])
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-729" || fail "autofix items carry cleaned followups, or an empty list"
+BAF729_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BAF729_TPL" "if (it.kind === 'autofix' && (it.followups || []).length) facts.push(\`후속 조치 \${it.followups.length}건\`);" "the card shows the followup count only when there are followups"
+BAF729_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+assert_contains "$BAF729_DRAWER" "if (fus.length) {" "the drawer adds the followup block only when there are followups"
+assert_contains "$BAF729_DRAWER" "parts.push(block(\`후속 조치 \${fus.length}건\`, rows));" "the drawer block is titled with the followup count"
+assert_contains "$BAF729_DRAWER" "b.append(el('b', null, f.title || '(제목 없음)'));" "each followup shows its title as text"
+assert_contains "$BAF729_DRAWER" "b.append(el('code', null, f.location));" "each followup shows its location as text"
+assert_contains "$BAF729_DRAWER" "b.append(el('p', 'ds-caption', f.reason))" "each followup shows its reason as text"
+case "$BAF729_DRAWER" in *"innerHTML"*) fail "followups are not inserted as HTML" ;; esac
+pass "#729 AC6: the autofix card and drawer show followups"
+
 finish_tests

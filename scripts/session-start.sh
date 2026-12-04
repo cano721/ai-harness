@@ -52,6 +52,11 @@ merge_result="$("$ROOT/scripts/auto-merge.sh" notify 2>/dev/null || true)"
 merge_message="$(jq -r '.systemMessage // empty' <<<"$merge_result" 2>/dev/null || true)"
 [[ -n "$merge_message" ]] && messages+=("$merge_message")
 
+# 이슈 감시 큐가 결정을 기다리거나 실패한 이슈가 있으면 다음 세션에서 알 수 있게 한 줄 알린다.
+issue_result="$("$ROOT/scripts/issue-auto.sh" notify 2>/dev/null || true)"
+issue_message="$(jq -r '.systemMessage // empty' <<<"$issue_result" 2>/dev/null || true)"
+[[ -n "$issue_message" ]] && messages+=("$issue_message")
+
 queue_result="$(printf '%s' "$input" | "$ROOT/scripts/harvest-queue.sh" notify 2>/dev/null || true)"
 queue_message="$(jq -r '.systemMessage // empty' <<<"$queue_result" 2>/dev/null || true)"
 [[ -n "$queue_message" ]] && messages+=("$queue_message")

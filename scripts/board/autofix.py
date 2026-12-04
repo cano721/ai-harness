@@ -24,7 +24,7 @@ RECENT_RUNS = 20
 RUNS_WINDOW = 100000  # 비용 합계·마지막 실행을 볼 이벤트 수. runs.jsonl은 이벤트 몇 줄씩만 늘어 사실상 전체다
 READY_TTL = 30
 CHECK_LABEL = {0: "접근됨", 3: "요청 실패", 4: "자격증명·설정 오류", 5: "설정 없음"}
-CANDIDATE_KEYS = ("signature", "title", "culprit", "count", "first_seen", "last_seen", "reason", "link", "provider", "meta")
+CANDIDATE_KEYS = ("signature", "title", "culprit", "count", "first_seen", "last_seen", "reason", "link", "provider", "meta", "linked_to")
 DETAIL_MAX = 8000  # 펼친 줄에 보일 원문(스택·샘플) 길이 상한
 RUN_KEYS = ("at", "event", "project", "signature", "reason", "outcome", "artifact", "duration_s", "cost_usd", "exit_code", "next")
 DISCOVER_HOURS = (24, 168)
@@ -81,7 +81,7 @@ def _last_line(*texts):
 
 STAGE_KO = {"fixing": "수정 중", "pr": "PR 검토 대기", "deploy_wait": "병합됨 · 배포 대기", "observing": "배포됨 · 재발 관찰 중",
             "resolved": "해결", "regressed": "재발 · 다음 sweep이 다시 고침", "gave_up": "포기 · 사람에게 넘김",
-            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패"}
+            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패", "approval": "승인 대기 · 사람 판단"}
 OUTCOME_KO = {"left_for_user": "사람 판단 필요", "not_code_bug": "코드 버그 아님", "not_reproducible": "재현 불가",
               "no_result": "결과 없음", "deploy_unobserved": "배포 확인 못 함"}
 
@@ -107,10 +107,10 @@ def datadog_query(rows):
 
 
 def board_state(sig):
-    """통합 목록의 열: 사람이 할 일(넘김·포기·실패·PR 검토) → needs_human, 자동으로 진행 중 → running,
+    """통합 목록의 열: 사람이 할 일(넘김·포기·실패·PR 검토·러너 승인 대기) → needs_human, 자동으로 진행 중 → running,
     다음 sweep이 다시 고칠 것 → queued, 끝난 것(해결·PR 닫힘·코드 버그 아님 등으로 건너뜀) → done."""
     st = sig.get("status")
-    if st in ("gave_up", "failed", "pr_open") or (st == "skipped" and sig.get("outcome") == "left_for_user"):
+    if st in ("gave_up", "failed", "pr_open", "awaiting_approval") or (st == "skipped" and sig.get("outcome") == "left_for_user"):
         return "needs_human"
     if st in ("attempting", "verifying"):
         return "running"
@@ -126,9 +126,23 @@ def stage(sig):
         return "fixing"
     if st == "pr_open":
         return "pr"
+    if st == "awaiting_approval":  # 러너가 수정 계획 승인을 기다린다(#710)
+        return "approval"
     if st == "verifying":
         return "observing" if sig.get("deployed_at") else "deploy_wait"
     return st or "unknown"
+
+
+def followups_of(sig):
+    """자동 수정이 남긴 후속 항목(#729). 상태 파일 값을 믿지 않고 {title, location, reason} 문자열만 최대 10개 싣는다."""
+    rows = sig.get("followups")
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows[:10]:
+        if isinstance(r, dict):
+            out.append({k: str(r.get(k) or "")[:300] for k in ("title", "location", "reason")})
+    return out
 
 
 class Store:
@@ -284,6 +298,8 @@ class Store:
                     "detail": s.get("summary"), "link": pr, "signature": sig, "stage": stg, "stage_label": word,
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
+                    "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
+                    "followups": followups_of(s),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}

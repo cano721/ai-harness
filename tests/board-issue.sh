@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — Harness Board 이슈 감시: GET /api/issue-auto(상태·큐·처리 이력·하루 상한), POST /api/issue-auto/decide(결정 답 검증 →
+# issue-auto.sh answer 또는 일반 이슈 런의 driver resume), POST /api/issue-auto/configure(감시 설정·무인 병합, 다른 줄·권한 보존).
+# 실제 GitHub·러너는 부르지 않는다: 격리 HARNESS_METRICS_DIR에 issue-auto 상태·기록을 두고, answer와 driver는 인자만 남기는 가짜다.
+# 실행: bash tests/run.sh board-issue
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-board.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-board.sh"
+
+BI_T="$BOARD_T/issue"
+BI_DATA="$BI_T/data"
+BI_TODAY="$(date -u +%Y-%m-%d)"
+BI_IA_RUN="20261101T000000Z-9"
+BI_GEN_RUN="20261101T000000Z-3"
+BI_IA_DIR="$BI_DATA/runs/acme-11111111/$BI_IA_RUN"
+BI_GEN_DIR="$BI_DATA/runs/svc-22222222/$BI_GEN_RUN"
+BI_CLONE="$BI_T/clone-svc"
+mkdir -p "$BI_T/bin" "$BI_DATA/issue-auto" "$BI_IA_DIR" "$BI_GEN_DIR" "$BI_CLONE/.ai-harness/workflows" "$BI_T/ia-clone"
+printf '# keep this comment\nHM_ISSUE_AUTO="1"\nHM_ISSUE_AUTO_REPOS="acme"\nHM_ISSUE_AUTO_DAILY_MAX="4"\nOTHER_TOOL_SETTING=x\n' >"$BI_DATA/config"
+chmod 600 "$BI_DATA/config"
+jq -n --arg d "$BI_TODAY" --arg rd "$BI_IA_DIR" --arg c "$BI_T/ia-clone" '{last_tick:($d + "T01:02:03Z"), cursors:{acme:"2026-11-01T00:00:00Z"}, issues:{
+  "acme#7":{project:"acme", id:"7", status:"queued", reason:"new", title:"로그인 버튼 고치기", url:"https://github.com/acme/svc/issues/7", queued_at:($d + "T01:00:00Z")},
+  "acme#8":{project:"acme", id:"8", status:"queued", reason:"retry", url:"javascript:alert(1)", queued_at:($d + "T01:01:00Z")},
+  "acme#9":{project:"acme", id:"9", status:"needs-decision", title:"내보내기", url:"https://github.com/acme/svc/issues/9", run_id:"20261101T000000Z-9", runner_dir:$rd, clone:$c}}}' \
+  >"$BI_DATA/issue-auto/state.json"
+{
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:00:00Z"), event:"started", project:"acme", issue:"acme#5", action:"pr"}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:20:00Z"), event:"finished", project:"acme", issue:"acme#5", title:"검색 개선", url:"https://github.com/acme/svc/issues/5",
+    outcome:"pr_opened", pr:"https://github.com/acme/svc/pull/50", duration_s:1200, cost_usd:1.5}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:30:00Z"), event:"needs_info", project:"acme", issue:"acme#6"}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:40:00Z"), event:"started", project:"acme", issue:"acme#9", action:"pr"}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:50:00Z"), event:"finished", project:"acme", issue:"acme#9", outcome:"needs_decision", duration_s:600, cost_usd:0.5}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:55:00Z"), event:"finished", project:"acme", issue:"acme#4", title:"나쁜 링크", url:"javascript:alert(2)", outcome:"failed", reason:"runner_exit_1", duration_s:30}'
+  jq -cn --arg d "$BI_TODAY" '{at:($d + "T00:56:00Z"), event:"cursor_stalled", project:"acme", cursor:"2026-11-01T00:00:00Z"}'
+} >"$BI_DATA/issue-auto/runs.jsonl"
+BI_DEC='[{"id":"D1","question":"형식?","options":[{"key":"A","text":"CSV"},{"key":"B","text":"XLSX"}],"recommended":"A","rationale":"단순","depends_on":[],"round":1,"status":"open"},
+  {"id":"D2","question":"이름?","options":[{"key":"A","text":"날짜"}],"recommended":"","rationale":"","depends_on":[],"round":1,"status":"answered","answer":"A"},
+  {"id":"D3","question":"범위?","options":[{"key":"A","text":"전체"}],"recommended":"A","rationale":"","depends_on":["D1"],"round":null,"status":"deferred"}]'
+printf '%s\n' "$BI_DEC" >"$BI_IA_DIR/decisions.json"
+printf '%s\n' "$BI_DEC" >"$BI_GEN_DIR/decisions.json"
+jq -cn --arg repo "$BI_T/ia-clone" --arg id "$BI_IA_RUN" '{run_id:$id, status:"waiting_decision", node:"approval", repo:$repo, request:"이슈", started_at:"2026-11-01T00:00:00Z"}' >"$BI_IA_DIR/state.json"
+jq -cn --arg repo "$BI_CLONE" --arg id "$BI_GEN_RUN" '{run_id:$id, status:"waiting_decision", node:"approval", repo:$repo, request:"이슈", started_at:"2026-11-01T00:00:00Z",
+  issue:{ref:"42", source:"github", id:"42", url:"https://github.com/acme/svc/issues/42", title:"CSV 내보내기"}}' >"$BI_GEN_DIR/state.json"
+# 가짜 issue-auto: answer만 인자를 남기고 나머지는 진짜 스크립트로 넘긴다. 가짜 driver: 받은 인자를 한 줄에 하나씩 남긴다.
+cat >"$BI_T/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == answer ]]; then
+  shift
+  printf '%s\n' "\$@" >"$BI_T/answer.args"
+  echo '{"ok":true,"launched":true}'
+  exit 0
+fi
+exec "$ROOT/scripts/issue-auto.sh" "\$@"
+EOF
+cat >"$BI_CLONE/.ai-harness/workflows/workflow-driver.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$BI_T/driver.args.tmp" && mv "$BI_T/driver.args.tmp" "$BI_T/driver.args"
+EOF
+chmod +x "$BI_T/issue-auto.sh" "$BI_CLONE/.ai-harness/workflows/workflow-driver.sh"
+BI_PORT="$(free_port)"
+bi_sh() {
+  env PATH="$BOARD_T/bin:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BI_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$BOARD_T/projects" \
+    HARNESS_CLAUDE_SETTINGS="$BI_T/no-settings.json" BOARD_PORT="$BI_PORT" BOARD_NO_BROWSER=1 BOARD_ISSUE_AUTO_SH="$BI_T/issue-auto.sh" \
+    BOARD_JIRA_URL= JIRA_BASE_URL= bash "$ROOT/scripts/board/board.sh" "$@"
+}
+BI_URL="$(bi_sh open | jq -r '.url')"
+BI_TOKEN="${BI_URL#*t=}"
+BI_BASE="http://127.0.0.1:$BI_PORT"
+bi_get() { curl -s "$BI_BASE/api/issue-auto?t=$BI_TOKEN"; }
+bi_post() { # $1=경로 $2=본문 → "코드 본문"
+  curl -s -o "$BI_T/resp" -w '%{http_code}' -X POST -H "Origin: $BI_BASE" -d "$(jq -c --arg t "$BI_TOKEN" '. + {t: $t}' <<<"$2")" "$BI_BASE/api/issue-auto/$1"
+}
+
+# C1. GET /api/issue-auto: 켜짐·마지막 확인·커서(멈춤 표시)·큐(제목·url)·처리 이력(이슈·결과·PR·소요·seq)·하루 상한 사용량.
+# http(s)가 아닌 url은 링크로 쓰이지 않게 비운다.
+assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' "$BI_BASE/api/issue-auto?t=wrong")" "issue-auto endpoint checks the token"
+BI_GET="$(bi_get)"
+assert_eq "true|true|${BI_TODAY}T01:02:03Z" "$(jq -r '"\(.ok)|\(.on)|\(.last_tick)"' <<<"$BI_GET")" "the board shows on and the last check ($BI_GET)"
+assert_eq "2026-11-01T00:00:00Z|true" "$(jq -r '.cursors.acme | "\(.cursor)|\(.stalled)"' <<<"$BI_GET")" "cursors carry the stalled warning"
+assert_eq "로그인 버튼 고치기|https://github.com/acme/svc/issues/7" "$(jq -r '.queue[0] | "\(.title)|\(.url)"' <<<"$BI_GET")" "the queue carries the issue title and url"
+assert_eq "acme#8|" "$(jq -r '.queue[1] | "\(.key)|\(.url // "")"' <<<"$BI_GET")" "a non-http url is not handed to the screen"
+h5="$(jq -c '[.history[] | select(.key == "acme#5")][0]' <<<"$BI_GET")"
+assert_eq "검색 개선|https://github.com/acme/svc/issues/5|pr_opened|https://github.com/acme/svc/pull/50|1200" \
+  "$(jq -r '"\(.title)|\(.url)|\(.result)|\(.pr)|\(.duration_s)"' <<<"$h5")" "a history row has the issue, result, PR and duration"
+[[ "$(jq -r '.seq' <<<"$h5")" =~ ^[0-9]+$ ]] || fail "a history row carries its line number ($h5)"
+assert_eq "내보내기|https://github.com/acme/svc/issues/9|needs_decision" "$(jq -r '[.history[] | select(.key == "acme#9")][0] | "\(.title)|\(.url)|\(.result)"' <<<"$BI_GET")" "a history row falls back to the record title and url"
+assert_eq "needs_info" "$(jq -r '[.history[] | select(.key == "acme#6")][0].result' <<<"$BI_GET")" "needs_info events are history rows"
+assert_eq "" "$(jq -r '[.history[] | select(.key == "acme#4")][0].url // ""' <<<"$BI_GET")" "a javascript url in the history is dropped"
+assert_eq "2|4|false|2" "$(jq -r '"\(.started_today)|\(.daily_max)|\(.daily_unlimited)|\(.cost_today_usd)"' <<<"$BI_GET")" "today's runs against the daily cap and today's cost"
+pass "board issue-auto view reads status and runs"
+
+# C2. POST /api/issue-auto/decide: 서버가 먼저 런·열린 결정·옵션 key·자유 서술 제약을 검사하고, issue-auto 런은 answer에,
+# 일반 이슈 런은 driver resume에 인자 배열로만 넘긴다. 셸 문자열을 만들지 않는다.
+bi_decide() { bi_post decide "$1"; }
+code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "$(jq -cn --arg t "$BI_TOKEN" --arg r "$BI_IA_RUN" '{t:$t, run:$r, decides:[{id:"D1", answer:"A"}]}')" "$BI_BASE/api/issue-auto/decide")"
+assert_eq 403 "$code" "decide checks the Origin"
+code="$(bi_decide "$(jq -cn --arg r "$BI_IA_RUN" '{run:$r, decides:[{id:"D1", answer:"A"}]}')")"
+assert_eq 200 "$code" "a valid answer is accepted ($(cat "$BI_T/resp"))"
+assert_eq "true" "$(jq -r .ok "$BI_T/resp")" "the answer says ok"
+assert_eq "$(printf '%s\n' --run "$BI_IA_RUN" --decide D1=A --decided-by board)" "$(cat "$BI_T/answer.args")" "issue-auto answer gets exactly the argument array"
+code="$(bi_decide "$(jq -cn --arg r "$BI_IA_RUN" '{run:$r, all_recommended:true}')")"
+assert_eq 200 "$code" "all recommended is accepted"
+assert_eq "$(printf '%s\n' --run "$BI_IA_RUN" --decide all=recommended --decided-by board)" "$(cat "$BI_T/answer.args")" "all recommended becomes all=recommended"
+code="$(bi_decide "$(jq -cn --arg r "$BI_IA_RUN" '{run:$r, decides:[{id:"D1", text:"자유 서술 답"}]}')")"
+assert_eq 200 "$code" "a free-form answer is accepted"
+assert_eq "$(printf '%s\n' --run "$BI_IA_RUN" --decide 'D1=자유 서술 답' --decided-by board)" "$(cat "$BI_T/answer.args")" "a free-form answer stays one argument"
+rm -f "$BI_T/answer.args"
+assert_eq 404 "$(bi_decide '{"run":"20990101T000000Z-1","decides":[{"id":"D1","answer":"A"}]}')" "an unknown run is 404"
+assert_eq 400 "$(bi_decide '{"run":"../x","decides":[{"id":"D1","answer":"A"}]}')" "a run id outside the pattern is 400"
+for bad in '{"id":"D9","answer":"A"}' '{"id":"D1","answer":"Z"}' "{\"id\":\"D1\",\"answer\":\"\$(touch $TEST_TMP/pwned)\"}" '{"id":"D1","answer":";rm -rf /"}' \
+  '{"id":"D1","text":"a\nb"}' '{"id":"D3","answer":"A"}' '{"id":"D1"}'; do
+  code="$(bi_decide "$(jq -cn --arg r "$BI_IA_RUN" --argjson d "$bad" '{run:$r, decides:[$d]}')")"
+  assert_eq 400 "$code" "a bad answer is 400: $bad"
+  [[ -n "$(jq -r '.message // empty' "$BI_T/resp")" ]] || fail "a bad answer says why: $bad"
+done
+assert_eq 409 "$(bi_decide "$(jq -cn --arg r "$BI_IA_RUN" '{run:$r, decides:[{id:"D2", answer:"A"}]}')")" "an answered decision is 409"
+assert_not_file "$BI_T/answer.args"
+assert_not_file "$TEST_TMP/pwned"
+# 일반 이슈 런(issue-auto 기록 없음): driver resume을 런의 저장소(--repo)와 함께 detached로 띄운다.
+code="$(bi_decide "$(jq -cn --arg r "$BI_GEN_RUN" '{run:$r, decides:[{id:"D1", answer:"b"}]}')")"
+assert_eq 200 "$code" "a plain issue run is answered through the driver ($(cat "$BI_T/resp"))"
+assert_eq "true" "$(jq -r .launched "$BI_T/resp")" "the driver resume is launched"
+for _ in $(seq 1 50); do [[ -s "$BI_T/driver.args" ]] && break; sleep 0.1; done
+assert_eq "$(printf '%s\n' resume --run "$BI_GEN_RUN" --repo "$BI_CLONE" --decide D1=B --decided-by board)" "$(cat "$BI_T/driver.args" 2>/dev/null)" "driver resume gets the repo and the answer"
+jq '.status = "running"' "$BI_GEN_DIR/state.json" >"$BI_T/st" && mv "$BI_T/st" "$BI_GEN_DIR/state.json"
+assert_eq 409 "$(bi_decide "$(jq -cn --arg r "$BI_GEN_RUN" '{run:$r, decides:[{id:"D1", answer:"A"}]}')")" "a run that no longer waits for decisions is 409"
+assert_not_file "$TEST_TMP/pwned"
+pass "board decide validates answers and hands them over as argument arrays"
+
+# C3. POST /api/issue-auto/configure: 감시 설정은 issue-auto.sh configure, 무인 병합은 개인 설정 쓰기로. 다른 줄·주석·권한은 그대로,
+# 잘못된 값은 400이고 파일이 바뀌지 않는다.
+cp "$BI_DATA/config" "$BI_T/config.before"
+assert_eq 400 "$(bi_post configure '{"daily_max":-1}')" "a negative daily cap is 400"
+[[ -n "$(jq -r '.message // empty' "$BI_T/resp")" ]] || fail "a bad value says why"
+assert_eq 400 "$(bi_post configure '{"daily_max":3,"merge":"yes"}')" "a non-boolean merge switch is 400"
+assert_eq 400 "$(bi_post configure '{"actions":{"acme":"deploy"}}')" "an unknown action level is 400"
+cmp -s "$BI_T/config.before" "$BI_DATA/config" || fail "rejected values leave the config as it was"
+code="$(bi_post configure '{"on":true,"actions":{"acme-app":"merge"},"daily_max":3,"budget":"unlimited","authors":["alice","bob"],"merge":true}')"
+assert_eq 200 "$code" "configure accepts valid values ($(cat "$BI_T/resp"))"
+cfg="$(cat "$BI_DATA/config")"
+for kv in 'HM_ISSUE_AUTO="1"' 'HM_ISSUE_ACTION_REPOS="acme-app=merge"' 'HM_ISSUE_AUTO_DAILY_MAX="3"' 'HM_ISSUE_AUTO_BUDGET_USD="unlimited"' \
+  'HM_ISSUE_AUTO_AUTHORS="alice,bob"' 'HM_ISSUE_AUTO_MERGE="1"'; do
+  assert_contains "$cfg" "$kv" "configure writes $kv"
+done
+assert_eq "# keep this comment" "$(sed -n '1p' "$BI_DATA/config")" "the comment line is kept byte for byte"
+assert_contains "$cfg" $'\nOTHER_TOOL_SETTING=x\n' "another tool's line is kept byte for byte"
+assert_eq 600 "$(filemode "$BI_DATA/config")" "the config keeps mode 600"
+BI_GET="$(bi_get)"
+assert_eq "true|3|unlimited|merge|alice,bob" "$(jq -r '"\(.merge)|\(.daily_max)|\(.budget_usd)|\(.actions["acme-app"])|\(.authors | join(","))"' <<<"$BI_GET")" "the next read shows the new values"
+assert_eq 200 "$(bi_post configure '{"on":false,"merge":false}')" "turning off goes through the same path"
+assert_eq "false|false" "$(jq -r '"\(.on)|\(.merge)"' <<<"$(bi_get)")" "off and merge off show on the next read"
+[[ "$(cat "$BI_DATA/config")" != *HM_ISSUE_AUTO_MERGE* ]] || fail "merge off removes the line"
+pass "board configure writes issue-auto settings and keeps other lines and the mode"
+
+assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
+finish_tests

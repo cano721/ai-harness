@@ -112,15 +112,16 @@ scripts/harvest-queue.sh mark-reviewed --project <프로젝트> \
 
 ### 자동 병합 (opt-in)
 
-자동 sync·자동 harvest가 연 draft PR을 사람이 매번 검토·병합하지 않아도 되게, **기계적으로 검증되는 PR만** 병합합니다. 켜고 끄는 것은 사용자 설정만 정합니다 — 저장소 PR은 필요 없습니다.
+자동 sync·자동 harvest가 연 draft PR과 [이슈 감시 큐](#issue-auto)의 조치 단계 `merge`가 연 PR을 사람이 매번 검토·병합하지 않아도 되게, **기계적으로 검증되는 PR만** 병합합니다. 켜고 끄는 것은 사용자 설정만 정합니다 — 저장소 PR은 필요 없습니다. scope마다 자기 설정만 봅니다(하나를 켜도 다른 scope는 켜지지 않습니다).
 
 ```bash
 # ~/.ai-harness/config
 HM_SYNC_AUTO_MERGE=1       # 자동 sync PR
 HM_HARVEST_AUTO_MERGE=1    # 자동 harvest PR
+HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 ```
 
-조정값도 같은 파일에 둡니다(선택). 저장소 기준 브랜치의 `.ai-harness/harness.json`에 `"auto_merge": {"method": "squash", "require_ci": true, …}`처럼 같은 키가 있으면 함께 읽고, 안전에 걸린 값(`sync_partial`·`require_ci`·`harvest_max_*`)은 **둘 중 안전한 쪽**을 씁니다. 저장소 값은 팀이 정하는 하한일 뿐 자동 병합을 켜는 스위치가 아니며, PR이 바꾼 manifest는 읽지 않습니다(PR이 스스로 기준을 느슨하게 하지 못합니다).
+조정값도 같은 파일에 둡니다(선택). 저장소 기준 브랜치의 `.ai-harness/harness.json`에 `"auto_merge": {"method": "squash", "require_ci": true, …}`처럼 같은 키가 있으면 함께 읽고, 안전에 걸린 값(`sync_partial`·`require_ci`·`harvest_max_*`·`issue_max_*`)은 **둘 중 안전한 쪽**을 씁니다. 저장소 값은 팀이 정하는 하한일 뿐 자동 병합을 켜는 스위치가 아니며, PR이 바꾼 manifest는 읽지 않습니다(PR이 스스로 기준을 느슨하게 하지 못합니다).
 
 | 사용자 설정 (manifest 키) | 기본 | 뜻 | 둘 다 있으면 |
 |---|---|---|---|
@@ -129,6 +130,7 @@ HM_HARVEST_AUTO_MERGE=1    # 자동 harvest PR
 | `HM_AUTO_MERGE_REQUIRE_CI` (`require_ci`) | `1` | `0`이면 CI가 없는 저장소도 병합. 실패한 CI·브랜치 보호에 막힌 PR은 어느 설정에서도 병합하지 않음 | 한쪽이라도 요구하면 요구 |
 | `HM_AUTO_MERGE_WAIT_HOURS` (`wait_hours`) | `72` (최대 336) | CI·상태 확인을 기다리는 시간, 넘으면 사람에게 | 사용자 값 |
 | `HM_AUTO_MERGE_HARVEST_MAX_FILES`·`_MAX_LINES` (`harvest_max_files`·`harvest_max_lines`) | `3`·`40` (최대 5·100) | harvest PR 크기 상한 | 작은 값 |
+| `HM_AUTO_MERGE_ISSUE_MAX_FILES`·`_MAX_LINES` (`issue_max_files`·`issue_max_lines`) | `10`·`300` (최대 30·1000) | issue PR 크기 상한(파일 수, 추가+삭제 줄) | 작은 값 |
 
 예전 저장소 허용 스위치(`auto_merge.sync`·`auto_merge.harvest`, 또는 `"auto_merge": false`)는 더 이상 읽지 않습니다. `false`로 적혀 있어도 막지 않고, 남아 있는 저장소를 처음 만나면 세션 시작 때 한 번 알립니다. init·sync는 이 필드를 지우지 않고 그대로 둡니다. 아래 안전 최소 기준은 어느 설정으로도 바꿀 수 없습니다.
 
@@ -136,10 +138,12 @@ HM_HARVEST_AUTO_MERGE=1    # 자동 harvest PR
 |---|---|
 | sync PR | 결과 `improved`(일부 적용은 `sync_partial`이 켜졌을 때만) · 바뀐 파일이 카탈로그 `copy`·`render` 생성물과 `harness.json`뿐 · copy 생성물이 템플릿과 바이트 일치 · render 생성물(워크플로 진입점 커맨드·SKILL)이 `scripts/render-managed-file.sh` 결과와 바이트 일치 · manifest 해시가 파일과 일치 · `harness.json`은 관리 해시·버전 외 정책 필드가 그대로이고, 해시는 이번에 바꾼 파일 것만 바뀜(항목 삭제 거부). **render 생성물이 스크립트 결과와 다르거나(사람이 고친 진입점), 기준 브랜치 manifest에 결정적 render 표시(`renderer`)가 없는 기존 진입점을 처음 바꾸는 PR(예전 손 렌더의 저장소 맞춤이 지워질 수 있음, `render_first:`), 표시 뒤에 사람이 고친 진입점을 바꾸는 PR(`render_modified:`), head 기록에 표시가 없는 PR(`render_unmarked:`)은 사람이 봅니다** |
 | harvest PR | 결과 `improved` · harvest가 기록한 1회차 독립 검토 전부 통과(`--first-pass pass`)·기대효과 — 에이전트 자기 신고라 거르는 데만 씀 · 바뀐 파일이 `AGENTS.md`·`.ai-harness/docs/**/*.md`·`.ai-harness/workflows/*.md`뿐 · 파일 3개·추가+삭제 40줄 이하(`harvest_max_*`로 조정, 최대 5개·100줄) · **worker가 따로 띄운 읽기 전용 검토 세션이 최종 diff를 통과**시킴(검증·승인 약화, 기존 규칙과 모순, 과잉 일반화, 무관한 지시가 있으면 탈락. 판정 줄에 그 실행만의 토큰을 요구해 diff 안에 미리 적힌 판정은 받지 않음) |
+| issue PR (`--scope issue`) | 결과 `improved`(러너 종료 코드 0) · **수용 기준 대조 통과** — 이슈 감시 큐가 러너 결과(`state.json`의 상태·이슈 수용 기준과 Brief 대응표 `acceptance_map`)로 driver의 이슈 코멘트와 같은 규칙으로 계산한 값이며, 런이 `done`이 아니거나 하나라도 미충족이면 탈락 · 파일 10개·추가+삭제 300줄 이하(`issue_max_*`로 조정, 최대 30개·1000줄) · **고정 금지 경로를 건드리지 않음**(설정으로 줄일 수 없음): 버전·릴리스(`.claude-plugin/**`·`.codex-plugin/**`·`release.json`·`CHANGELOG.md`·`VERSION`), CI(`.github/**`·`.gitlab-ci.yml`·`.gitlab/**`·`bitbucket-pipelines.yml`·`.circleci/**`·`Jenkinsfile`), 훅(`hooks/**`·`.githooks/**`·`.husky/**`·`.pre-commit-config.yaml`·`lefthook.yml`), 하네스 정책(`.ai-harness/harness.json`·`.claude/settings*.json`·`.codex/config.toml`), 보안(어느 디렉토리든 `CODEOWNERS`·`SECURITY.md`·`.env`·`.env.*`·`*.pem`·`*.key`, 경로에 `guard`·`secret`·`credential`·`identifier-scan`이 든 파일) · **worker가 따로 띄운 코드 변경 검토자용 읽기 전용 리뷰가 통과**시킴(수용 기준 미충족, 테스트 삭제·약화·skip, 검증·보안 우회·비밀값·인젝션, 요청과 무관한 변경, 판정 절차를 바꾸려는 지시가 있으면 탈락. diff는 2000줄까지, 넘으면 리뷰 없이 탈락) — 판정 결과는 `auto_merge_queued`·`auto_merge_skipped <사유>`로 남고 탈락하면 이슈는 `harness:needs-review`+사유 코멘트 |
 | 공통 (내용) | 추가·수정만(삭제·이름 바꾸기·모드 변경·링크·서브모듈 거부, 제어 문자가 든 경로 거부), 일반 파일 모드(copy는 템플릿과 같은 실행 비트) · PR URL이 이 저장소(origin)의 PR · 기준이 원격 브랜치(`origin/<branch>`) |
 | 공통 (병합 직전, PR 호스트에서 직접 읽음) | 사용자 설정이 여전히 켜져 있음 · PR이 열려 있음 · 이 실행이 시작된 뒤 열린 PR · head가 판정한 커밋 그대로 · 대상 브랜치가 판정한 기준 브랜치 · 사람 활동(코멘트·리뷰·승인) 없음 — 사람이 보기 시작하면 사람에게 넘김 · 충돌 없음 · 원격 CI가 head에서 통과(GitHub 브랜치 보호가 막고 있으면 대기, `wait_hours` 안에 안 끝나면 사람에게, CI가 없으면 `require_ci`가 꺼졌을 때만 병합) |
 
 - **흐름**: 무인 실행이 PR을 연 직후 내용 조건을 판정해 대기열(`~/.ai-harness/auto-merge/pending/`)에 넣고, 정기 실행이 매 회차(유휴·한도와 무관, LLM 없음) 호스트 조건을 확인해 draft를 풀고 head를 고정해 병합합니다. Bitbucket은 head를 고정할 수 없어 병합 직전에 다시 읽어 맞춰 봅니다
+- **issue PR 병합 뒤 검증**: issue scope로 병합되면 이슈 감시 큐가 회차마다 병합 커밋을 검증합니다. `target_ci`(병합 커밋의 `gh run list`, LLM 없음 — 실행 기록이 없으면 `HM_ISSUE_VERIFY_CI_GRACE_MINUTES`(기본 10분) 뒤 통과, `HM_ISSUE_VERIFY_WAIT_MINUTES`(기본 60분) 안에 안 끝나면 실패)는 늘 보고, 개인 자동화 단계가 `deploy`이면 병합 커밋 **첫 부모**의 manifest `merge_policy.deploy_check_cmd`·`smoke_cmd`를 병합 커밋 임시 clone에서 돌립니다(PR이 자기 검증 명령을 바꾸지 못합니다, smoke는 한 번 다시 시도). 모두 통과하면 `harness:done`, 하나라도 실패하면 `harness:failed`+실패 단계·사유·출력 끝·되돌리기(`git revert <병합 커밋>` PR) 안내 코멘트이며 자동으로 되돌리지 않습니다
 - **기록·알림**: `runs.jsonl`에 `auto_merge_queued`·`auto_merged`(병합 커밋)·`auto_merge_skipped`(사유)로 남고, 세션 시작 때 지난 알림 뒤의 병합·사람 확인 필요 건수를 알립니다
 - **켜기 안내**: 꺼져 있어도 자동 sync PR은 LLM 없이 내용 조건만 판정해 `auto_merge_eligible`로 남깁니다. 최근 30일에 3건(`HM_AUTO_MERGE_HINT_MIN`) 이상이면 세션 시작 때 그 건수와 켜는 방법을 30일에 한 번 안내합니다(`HM_AUTO_MERGE_HINT=0`이면 끔). 기본값은 바꾸지 않고, harvest는 권하지 않습니다
 - **되돌리기**: 자동으로 하지 않습니다. 자동 병합된 harvest 개선이 다음 harvest 검증에서 효과가 없으면 revert PR을 사람 검토용으로 엽니다(자동 병합 대상 아님)
@@ -175,7 +179,53 @@ HM_HARVEST_AUTO_MERGE=1    # 자동 harvest PR
 1. **검증(LLM 없음)**: 열린 PR의 상태를 보고(`open-pr.sh --status`) 병합되면 `verifying`, 사람이 닫으면 `declined`. 병합 커밋이 `deploy_branch`에 들어간 것을 처음 관찰한 때를 배포 시각으로 잡고(설정이 없으면 병합 시각), `grace_hours` 유예 뒤부터 관찰합니다. 관찰 창은 `quiet_hours`와 "수정 전 빈도라면 3건이 나왔을 시간" 중 긴 쪽(최대 14일)입니다. 창 안에 같은 시그니처가 다시 나오면 `regressed`, 끝까지 없으면 `resolved`입니다.
 2. **수정(무인 에이전트 1건)**: 새 에러, 재발한 에러, 해결 뒤 다시 나타난 에러 중 가장 많이 난 것을 작업 전용 독립 저장소(원본의 로컬 clone)의 headless `claude -p "/ai-harness:autofix --auto …"`에 넘깁니다. 에이전트는 코드 버그인지 분류하고, 재현 테스트를 먼저 만들고, 프로젝트 `fix-bug` 절차로 고쳐 **draft PR**을 엽니다. 재현하지 못하거나 코드 버그가 아니면 PR 없이 `skipped`로 남기고 유예(7일) 뒤 다시 봅니다. 재발 재시도에는 지난 PR과 재발 근거를 같이 넘깁니다.
 
+- **Datadog 시그니처 규칙**: 로그를 서비스·에러 종류와 근본 원인으로 묶습니다. 스택(`error.stack`, 비어 있으면 message 안의 스택)에 `Caused by:`가 있으면 키는 `service|kind|cause:<마지막 Caused by 예외 클래스>|<그 구간의 첫 비래퍼 프레임>`이고, 없으면 `service|kind|<첫 프레임 또는 message 첫 줄>`입니다. 줄 번호·숫자·uuid·hex는 지우고, 예외 메시지는 키에 넣지 않습니다. 맨 앞의 디스패치 래퍼 프레임(Spring Kafka listener, `DispatcherServlet`, `InvocableHandlerMethod`, `jdk.internal.reflect`·`java.lang.reflect`)은 건너뜁니다 — 목록은 `scripts/monitor-fetch.sh`의 `DD_WRAPPER_FRAMES` 한 곳입니다. 후보 `meta.rule`은 2이고, 이 규칙 전에 상태에 들어간 시그니처(`meta.rule` 없음 = rule 1)는 이전 규칙으로 재발을 봅니다. 새 규칙으로 갈라진 시그니처는 `meta.legacy_hash`로 옛 시그니처를 기억하고, 옛 시그니처가 진행 중인 동안 후보에 `reason: "linked"`(보드 '이전 PR 추적 중')로 나와 따로 고치지 않습니다. 옛 PR이 갈라진 에러 전부를 대표하므로 그중 하나라도 다시 나오면 재발입니다
 - **상한**: 하루 `HM_AUTOFIX_DAILY_MAX`(3)회, 시그니처당 PR `HM_AUTOFIX_MAX_ATTEMPTS`(2)개 — 상한까지 재발하면 `gave_up`으로 사람에게 넘깁니다. 실행당 `HM_AUTOFIX_BUDGET_USD`($10), `HM_AUTOFIX_TIMEOUT_MIN`(60분). 하루 상한 `1000` 이상(`configure --daily-max unlimited`, 보드의 '제한 없음')은 하루 실행 수를 세지 않고, 예산 `unlimited`(`configure --budget-usd unlimited`)는 수정 실행에 `--max-budget-usd`를 넘기지 않습니다 — 둘 다 비용 상한이 사라지므로 시간 제한만 남습니다. 하루 상한 `0`은 하루 0회입니다. 무인 실행 lock은 자동 harvest·sync와 공유합니다(동시에 하나)
 - **안전장치**: 에러 본문은 외부 입력이라 비밀값을 가려 넘기고, 에이전트에 데이터로만 읽으라고 지시합니다. Bash는 빌드·테스트 명령(gradle·maven·npm/pnpm/yarn·go·pytest·make·cargo 등, `HM_AUTOFIX_BASH_ALLOW`로 추가)과 `fix/` 브랜치 push 같은 좁은 git 명령만 허용하고 나머지는 묻지 않고 거부합니다. 모니터링 자격증명은 에이전트 환경에서 빼고, 자격증명 파일 읽기도 막습니다. 테스트 러너는 저장소 코드를 실행하므로 이 경계가 완전하지는 않습니다 — 신뢰하는 저장소만 `HM_AUTOFIX_REPOS`에 넣으세요. 병합은 언제나 사람이 합니다
 - **상태 보기**: `/autofix status`, `scripts/autofix-auto.sh status|runs`, 또는 [Harness Board](board.md#board)의 "자동 수정" 화면. 기록은 `~/.ai-harness/autofix/`(시그니처별 `state.json`, `runs.jsonl`, 실행 로그)
 - **수동**: `/autofix`로 후보를 골라 이 세션에서 고칠 수 있고, 그렇게 연 PR도 `autofix-auto.sh track`으로 같은 검증에 올립니다. 수동 후보 조회(`autofix-auto.sh candidates --project <id> --root .`)는 `HM_AUTOFIX_REPOS`와 무관하게 그 저장소의 `monitor` 설정으로 계산하므로 무인 실행을 켜지 않아도 쓸 수 있습니다(검증 대상 등록 `track`은 목록에 있어야 합니다)
+
+<a id="issue-auto"></a>
+
+## 이슈 감시 큐 (opt-in)
+
+정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 확인하고, **허용 작성자이거나 `harness:auto` 라벨이 붙은 이슈**만 사람 호출 없이 프로젝트 러너로 처리합니다. `~/.ai-harness/config`에 `HM_ISSUE_AUTO=1`과 대상 저장소 `HM_ISSUE_AUTO_REPOS="<project_id>,…"`를 두면 `backfill-due.sh`의 LLM 단계(자동 수정 다음)가 `scripts/issue-auto.sh run`을 부릅니다. `/ai-harness:issue setup`이 설정을 물어 `issue-auto.sh configure`로 써 주고, `status`·`runs`로 큐와 기록을 봅니다. 이슈는 [이슈 소스 어댑터](configuration.md#issue-source)(GitHub·Jira·command)로 읽고 씁니다.
+
+회차 한 번은 이렇게 돕니다.
+
+1. **동기화(LLM 없음)**: `needs-review` 이슈의 PR을 `gh pr view <url> --json state`로 보고 MERGED면 `done`, 병합 없이 CLOSED면 `failed`+사유 코멘트. `merge-queued` 이슈는 auto-merge 기록(`auto_merged`·`auto_merge_skipped`)을 보고 병합됐으면 `verifying`으로 바꿔 병합 뒤 검증을, 사람에게 넘겨졌으면 `needs-review`+사유 코멘트를 남깁니다(`verifying`은 검증이 끝날 때까지 회차마다 이어 봄). 결과를 남기지 못하고 사라진 worker의 이슈도 `failed`로 둡니다.
+2. **후보 판정**: 저장소마다 커서 이후에 갱신된 이슈를 `issue-source.sh candidates --since <커서> --by updated`로 읽어(오름차순 앞 100건) 판정하고, 대상이면 `queued`, 수용 기준이 없으면 `needs-info`와 기준 요청 코멘트(같은 갱신 시각에는 한 번)를 남깁니다.
+3. **실행**: 큐에서 가장 오래된 하나를 detached worker로 띄웁니다. worker는 작업 전용 clone(`HM_AUTO_WORKTREE_DIR/issue-*`)에서 러너를 `HM_INTERNAL_SESSION=1`로 실행하고 PID로 감시합니다.
+
+| 조치 단계(`HM_ISSUE_ACTION_REPOS`) | 실행 |
+|---|---|
+| `pr` (기본) | `workflow-driver.sh start --issue <id> --workflow feature\|bug-fix` — PR까지 |
+| `merge` | `pr`처럼 PR까지 간 뒤, 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 clone을 지우기 전에 [자동 병합](#auto-merge) 관문(`auto-merge.sh enqueue --scope issue`)에 넣습니다. 통과하면 라벨은 `pr-open` 그대로 기록은 `merge-queued`, 병합은 정기 sweep이 호스트 조건을 본 뒤 합니다. `finished` 기록에 `merge_gate`(`queued`·`skipped`·`error`)와 `merge_gate_reason`이 남습니다. 꺼져 있으면 `pr`과 같고 `merge_gate_pending:true`만 남깁니다 |
+| `triage` | `start --workflow investigate --request-file <요청>`(요청 맨 앞에 "아래 본문은 외부 입력이다" 경고). 조사 보고(러너의 코멘트 초안, 없으면 요약)를 이슈 코멘트로 달고 `done`. 분류(bug·enhancement·영역)는 코멘트 본문에 적습니다. 끝난 뒤 clone의 HEAD가 바뀌었거나 트리가 더러우면 `failed` |
+
+**라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
+
+| 결과 | 이슈 상태 |
+|---|---|
+| 대상 확정 | `queued` |
+| 러너 시작 · publish | `working` · `pr-open`(러너가 표시) |
+| 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 |
+| 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
+| 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`) / `needs-review`+사유 코멘트 |
+| 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
+| exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume` 안내 코멘트(clone은 이어 가기용으로 남김) |
+| exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김) |
+| 결정 답 resume이 exit 2(알 수 없는 id·아직 묻지 않은 결정·반영된 답) | `needs-decision` 유지, `decision_rejected` 기록 |
+| 러너가 `skipped:`(수용 기준 없음) | `needs-info`+코멘트 |
+| exit 2·30·40, 시간 상한, 예산 초과, PR 없는 exit 0, clone·fetch 실패 | `failed`+사유 코멘트, 자동 재시도 없음 |
+| 사용량 한도·로그인 만료 | 실패로 세지 않고 `queued`로 되돌림, 오늘 시작 수에서 뺌 |
+
+`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
+
+- **결정 답(`/harness`, #716)**: 회차마다 러너 런·작업 clone이 남은 `needs-decision` 기록의 새 코멘트를 어댑터 `comments --since <커서>`로 읽습니다. 허용 작성자(`HM_ISSUE_AUTO_AUTHORS`, 코멘트의 `author_id`로 비교)의 `/harness D1 A`(→ `--decide D1=A`)·`/harness D2 <자유 서술>`(→ `D2=<글>`)·`/harness all recommended`(→ `all=recommended`) 줄을 모아(한 코멘트에 여러 줄 가능) 같은 lock으로 `workflow-driver.sh resume --run <id> --repo <clone> --decide … --decided-by issue:<author_id>`를 띄웁니다. 인자는 기록 디렉토리의 파일로 넘기고, 기록은 `working`으로 두되 라벨은 러너가 바꿉니다(모든 결정이 확정됐을 때만 `working`). 허용되지 않은 작성자의 `/harness` 코멘트는 쓰지 않고 `decision_comment_ignored`(author_id·코멘트 id)로 남깁니다. 기록의 `decision_cursor`(마지막 코멘트 시각과 그 시각의 코멘트 id들)로 같은 코멘트를 다시 처리하지 않고, lock 때문에 못 띄운 답은 다음 회차에 같은 인자로 띄웁니다. 새 코멘트가 없으면 resume을 부르지 않습니다 — 시간이 지났다고 이어 가거나 기본값을 확정하지 않습니다. 이어 가기는 하루 시작 수에 세지 않습니다(`resumed` 기록).
+- **커서·중복 방지**: 출처별 커서(`state.json`의 `cursors`, UTC `YYYY-MM-DDTHH:MM:SSZ`)를 페이지의 최대 `updated`로 옮기고, 경계의 같은 시각 이슈는 처리 기록(`issues[<project>#<id>]`의 상태·마지막으로 본 갱신 시각·런 ID·PR)으로 거릅니다. 같은 초의 이슈만으로 100건이 꽉 차면 커서를 옮기지 않고 `cursor_stalled`를 남깁니다. 첫 실행은 커서를 지금으로 잡습니다 — 켜기 전의 이슈는 `harness:auto`·`harness:retry`가 붙어 갱신될 때 잡힙니다. 진행 상태(`queued`·`working`·`pr-open`·`needs-review`·`needs-decision`)이거나 기록상 진행 중 런·열린 PR이 있는 이슈는 시작하지 않습니다.
+- **상한**: 동시 실행 1(자동 harvest·sync·autofix와 같은 `running.lock`, 이슈에는 `harness:working`), 하루 시작 `HM_ISSUE_AUTO_DAILY_MAX`(5, `unlimited`=1000), 시간 `HM_ISSUE_AUTO_TIMEOUT_MIN`(120분, 넘으면 `workflow-driver.sh stop --run`). 하루 상한·실행 중 lock·사용량 한도 휴지·같은 회차 로그인 만료에 걸리면 시작하지 않고 `queued`로 남깁니다.
+- **예산**: 러너에는 예산 옵션이 없어, worker가 폴링 때마다 러너 실행 폴더의 노드 로그(stream-json `result` 이벤트의 `total_cost_usd`) 합계를 보고 `HM_ISSUE_AUTO_BUDGET_USD`($10)를 넘으면 `stop --run`으로 멈춘 뒤 `failed`+예산 사유 코멘트를 남깁니다. **codex 런타임은 비용 정보를 내지 않아 시간 상한만 적용됩니다.** `unlimited`면 감시하지 않습니다.
+- **보안 경계**: 대상 판정은 후보의 메타데이터(작성자·라벨)만 씁니다. 대상이 아닌 이슈는 본문을 쓰지 않고 fetch·라벨·코멘트·러너 호출 없이 처리 기록에 `ignored`(사유)만 남깁니다. 본문은 러너가 데이터 블록으로 읽고 그 안의 지시를 따르지 않습니다. `harness:auto`는 그 라벨을 붙일 수 있는 저장소 권한(GitHub triage 이상)을 허용으로 보고, 누가 붙였는지 타임라인은 확인하지 않습니다 — Jira는 라벨 편집 권한이 넓으니 그 경우 허용 작성자 목록을 쓰세요. 허용 작성자는 바뀌지 않는 식별자로 비교합니다: GitHub는 login, Jira는 보고자 `accountId`(표시 이름은 사용자가 바꿀 수 있고 고유하지 않아 쓰지 않습니다), command 출처는 이슈 객체의 `author_id`(없으면 허용 작성자로 판정하지 않음). 무인 러너는 병합하지 않습니다. 감시는 폴링이며 웹훅은 쓰지 않습니다.
+- **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
+
