@@ -1024,4 +1024,64 @@ if command -v node >/dev/null 2>&1; then
 fi
 pass "board screen names runner decision waits and an ended coordinator in the group head"
 
+# 세션 밖에서 띄운 보드 서버의 Bitbucket 키(#756): 서버 프로세스 env에 ATLASSIAN_USER·BITBUCKET_API_TOKEN이 없어도 모듈 로드 때
+# HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json)의 env에서 빈 키만 채워, prstate._fetch가 Bitbucket 브랜치 상태를 읽는다. 토큰은 출력·curl 인자에 새지 않는다.
+B7_W="$(mkdir -p "$TEST_TMP/bb-settings-env/bin" "$TEST_TMP/bb-settings-env/home" "$TEST_TMP/bb-settings-env/data" && cd "$TEST_TMP/bb-settings-env" && pwd -P)"
+cat >"$B7_W/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_CURL_ARGV"
+cat >>"$FAKE_CURL_STDIN"
+echo '{"values":[{"state":"MERGED","source":{"branch":{"name":"fix/592-x"}}}]}'
+FAKE
+chmod +x "$B7_W/bin/curl"
+git init -q -b main "$B7_W/bb-repo"
+git -C "$B7_W/bb-repo" remote add origin https://bitbucket.org/acme/shop.git
+B7_SETTINGS_OK='{"env":{"ATLASSIAN_USER":"u-756","BITBUCKET_API_TOKEN":"tok-756-secret"}}'
+B7_SEEN=""
+# b7_run <이름> <settings 내용|MISSING> [VAR=값...] — 케이스마다 새 python 프로세스. 출력 "env|<user>|<token>" "fetch|<상태>", 로그는 $B7_W/<이름>.{argv,stdin}
+b7_run() {
+  local name="$1" content="$2" out
+  shift 2
+  if [[ "$content" == MISSING ]]; then rm -f "$B7_W/$name.settings"; else printf '%s' "$content" >"$B7_W/$name.settings"; fi
+  : >"$B7_W/$name.argv"
+  : >"$B7_W/$name.stdin"
+  out="$(env -u ATLASSIAN_USER -u BITBUCKET_API_TOKEN "$@" HOME="$B7_W/home" HARNESS_METRICS_DIR="$B7_W/data" HARNESS_CLAUDE_SETTINGS="$B7_W/$name.settings" \
+    BOARD_CLAUDE_CONFIG_DIRS="$B7_W/none" BOARD_CLAUDE_PROFILE_GLOBS="$B7_W/none/*" PATH="$B7_W/bin:$PATH" GIT_TERMINAL_PROMPT=0 \
+    FAKE_CURL_ARGV="$B7_W/$name.argv" FAKE_CURL_STDIN="$B7_W/$name.stdin" python3 -I -B -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
+import prstate
+print("env|%s|%s" % (os.environ.get("ATLASSIAN_USER", ""), os.environ.get("BITBUCKET_API_TOKEN", "")))
+print("fetch|%s" % prstate._fetch("\t".join(["branch", sys.argv[2], "fix/592-x"])))
+' "$ROOT/scripts/board/board-server.py" "$B7_W/bb-repo" 2>&1)" || fail "board-server loads without error for the $name settings case: $out"
+  case "$(grep -v '^env|' <<<"$out")$(<"$B7_W/$name.argv")" in
+    *tok-756-secret*) fail "the Bitbucket token must not appear in the output or curl arguments ($name)" ;;
+  esac
+  B7_SEEN="$out"
+}
+b7_run settings-only "$B7_SETTINGS_OK"
+assert_eq "env|u-756|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "a board server without the Bitbucket env takes both keys from the Claude settings env"
+assert_eq "fetch|MERGED" "$(grep '^fetch|' <<<"$B7_SEEN")" "the Bitbucket branch key reads MERGED with credentials taken from the settings"
+assert_contains "$(<"$B7_W/settings-only.stdin")" 'user = "u-756:tok-756-secret"' "the settings credentials go to curl on stdin"
+b7_run env-wins "$B7_SETTINGS_OK" ATLASSIAN_USER=env-u BITBUCKET_API_TOKEN=env-t
+assert_eq "env|env-u|env-t" "$(grep '^env|' <<<"$B7_SEEN")" "keys already in the process env are kept over the settings"
+assert_contains "$(<"$B7_W/env-wins.stdin")" 'user = "env-u:env-t"' "curl gets the process env credentials when both exist"
+b7_run env-partial "$B7_SETTINGS_OK" ATLASSIAN_USER=env-u
+assert_eq "env|env-u|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "only the missing key is filled from the settings"
+b7_run env-empty "$B7_SETTINGS_OK" ATLASSIAN_USER= BITBUCKET_API_TOKEN=
+assert_eq "env|u-756|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "empty env values count as missing and are filled from the settings"
+b7_none() {
+  b7_run "$1" "$2"
+  assert_eq "env||" "$(grep '^env|' <<<"$B7_SEEN")" "no credentials are taken from settings: $1"
+  assert_eq "fetch|None" "$(grep '^fetch|' <<<"$B7_SEEN")" "no Bitbucket state without credentials: $1"
+}
+b7_none missing MISSING
+b7_none broken-json '{not json'
+b7_none top-array '[1]'
+b7_none no-env '{}'
+b7_none env-string '{"env":"x"}'
+b7_none env-number '{"env":{"ATLASSIAN_USER":1,"BITBUCKET_API_TOKEN":2}}'
+b7_none env-blank '{"env":{"ATLASSIAN_USER":"","BITBUCKET_API_TOKEN":""}}'
+pass "board server fills missing Bitbucket credentials from the Claude settings env at load, keeps existing env, ignores malformed settings, and never leaks the token"
+
 finish_tests
