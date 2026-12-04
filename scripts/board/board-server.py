@@ -46,6 +46,9 @@ POST /agenda/done {t, source, id}  항목 완료(어댑터 done 또는 보드 �
 POST /agenda/delete {t, source, id}  항목 삭제(#637): 직접 적은 할 일(열린 것·끝낸 것)은 todos.json에서, delete를 선언한
                                    어댑터의 todo·reply는 그 argv에 항목 id를 붙여 원본에서 지우고 캐시·완료함에서 뺌.
                                    event 400 · delete 미선언 409 · 없는 소스·항목 404 · 어댑터 실패는 200 ok:false
+POST /agenda/personal {t, source, id, personal}  할 일·답할 것 업무/개인 구분(#734): personal.json에 사용자 값을 두고
+                                   어댑터 값(없으면 false)과 같아지면 지움. personal이 bool이 아니거나 event면 400 · 없는 소스·항목 404.
+                                   {ok, personal(최종값), message}. 기록에는 소스와 결과만
 GET  /agenda/settings?t&source    소스 설정 폼(#632): settings를 선언하고 연결된 소스의 필드·선택지(options)·현재값(get)
 POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검사(목록·범위·타입)하고 get 현재값에 합쳐 set 표준 입력으로.
                                  danger 필드를 켜거나 항목을 더하는데 confirm:true가 없으면 409 needs_confirm. 기록에 설정값은 남기지 않음
@@ -228,6 +231,13 @@ def terminal_actions(items):
         i["actions"] = acts
 
 
+def _done_hours():
+    try:
+        return max(0.0, float(os.environ.get("BOARD_DONE_HOURS") or 48))
+    except ValueError:
+        return 48.0
+
+
 def _build(cached=False):
     """status.sh 결과에 서버 쪽 판정(묶음·분류·자동 수정·숨김·PR 상태)을 붙인 새 상태. 캐시는 건드리지 않는다.
     cached=True(백그라운드 갱신)면 status.sh·work.sh가 바뀌지 않은 입력(하네스 기록·claude agents)의 지난 결과를 FULL_REFRESH초 동안 다시 쓴다.
@@ -240,6 +250,8 @@ def _build(cached=False):
     data = json.loads(out.stdout)
     try:
         groups.annotate(data["items"], os.path.join(DATA, "board", "links.json"))
+        # 묶음 단위 정리(#674): 모두 끝나고 BOARD_DONE_HOURS(work.sh와 같은 기본 48)보다 오래된 묶음만 통째로 뺀다
+        data["items"] = groups.prune_groups(data["items"], _done_hours())
     except Exception as e:  # 묶음은 덤 — 실패해도 보드는 그대로 보인다
         print("groups:", e, file=sys.stderr, flush=True)
     terminal_actions(data["items"])
@@ -560,7 +572,7 @@ def classify_work(items):
         out, unhide = [], False
         for i in items:
             if i.get("section") != "work" or not i.get("sid"):
-                if i.get("section") == "work" and i.get("cwd"):
+                if (i.get("section") == "work" or i.get("kind") == "runner") and i.get("cwd"):
                     apply_repo(i)  # 워크플로 러너: 작업 경로(worktree)로 원래 저장소를 찾는다
                 if i.get("section") == "work" and i.get("state") == "done":
                     i["state"] = "idle"  # 워크플로 실행기 등 세션이 아닌 작업: 끝난 것은 쉬는 중
@@ -2796,6 +2808,8 @@ class Handler(BaseHTTPRequestHandler):
             code, res = AGENDA.delete(source, req.get("id"))
         elif kind == "settings":
             code, res = AGENDA.settings_save(source, req.get("values"), req.get("confirm") is True)
+        elif kind == "personal":
+            code, res = AGENDA.set_personal(source, req.get("id"), req.get("personal"))
         else:
             code, res = AGENDA.done(source, req.get("id"))
         log({"action": "agenda_" + kind, "source": source or None, "ok": res["ok"]})
@@ -2899,7 +2913,7 @@ class Handler(BaseHTTPRequestHandler):
             log({"action": "references_pick", "run": req.get("run"), "ok": res["ok"], "message": res["message"]})
             return self._send(code, res)
         if path in ("/agenda/connect", "/agenda/disconnect", "/agenda/refresh", "/agenda/refresh-all", "/agenda/done", "/agenda/todo", "/agenda/reopen",
-                    "/agenda/settings", "/agenda/delete"):
+                    "/agenda/settings", "/agenda/delete", "/agenda/personal"):
             return self._agenda_post(path.rsplit("/", 1)[1], req)
         if path == "/impact/refresh":
             res = impact_refresh(req.get("repo"))

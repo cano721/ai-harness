@@ -4746,6 +4746,14 @@ case "$CMD" in
     # 첫 기준점(save_baseline)과 러너 프로세스 기록도 상태를 처음 쓰는 jq에서 함께 쓴다(#640). 따로 쓰던 때와 키 순서·값이 같다.
     read_head
     fp_now "$REPO_HEAD_OUT"
+    # 띄운 쪽(launched_by, #674): 보드가 이 런을 띄운 세션 묶음에 넣는다. start 때 한 번만 쓰고 resume·노드 세션은 바꾸지 않는다.
+    # 무인 실행은 비운다. Claude 세션 → Codex 세션 → 터미널에서 사람이 직접 → 그 밖(비움) 순이다.
+    lb_rt="" lb_sid="" lb_human=""
+    if [[ "${HM_INTERNAL_SESSION:-}" == 1 ]]; then :
+    elif [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then lb_rt=claude lb_sid="$CLAUDE_CODE_SESSION_ID"
+    elif [[ -n "${CODEX_THREAD_ID:-}" ]]; then lb_rt=codex lb_sid="$CODEX_THREAD_ID"
+    elif [[ -t 0 && -t 1 ]]; then lb_human=1
+    fi
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
       --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" --argjson guard "$GUARD_JSON" \
@@ -4755,6 +4763,7 @@ case "$CMD" in
       --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release") | not)),
@@ -4764,7 +4773,8 @@ case "$CMD" in
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
-        | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}' >"$STATE"
+        | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}
+        | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE"
     if [[ -n "$ISSUE_REF" ]]; then
       [[ -z "$ISSUE_WARNING" ]] || log "$ISSUE_WARNING"
       issue_write set_state "$ISSUE_REF" working || true

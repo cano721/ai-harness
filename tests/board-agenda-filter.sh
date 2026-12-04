@@ -22,7 +22,7 @@ fi
 assert_contains "$AF_RENDER" "'agrefreshall'" "the header has the fetch-now button"
 assert_contains "$AF_RENDER" "if (linked)" "the fetch-now button hides without a connected source"
 assert_contains "$AF_RENDER" "if (agRefreshingAll) busy(rb" "a redraw keeps the fetch-now button busy"
-assert_contains "$(<"$AF_TPLF")" "toast(agSourceAfterAdd(), true);" "adding a to-do clears a filter that would hide it"
+assert_contains "$(<"$AF_TPLF")" "toast(agPersonalAfterAdd(agSourceAfterAdd()), true);" "adding a to-do clears a filter that would hide it"
 pass "agenda places the source filter above the to-do sections"
 
 # 안내 문서: 보드 스킬이 출처 필터 저장 키와 [지금 가져오기] API를 적는다.
@@ -149,7 +149,7 @@ $AF_TROW" node -e 'eval(process.env.AF_JS + `
     const badge = () => el("span", "ds-badge"); const chip = (x) => el("span", "ds-chip", x);
     const agTitle = (c, k, f, title) => [el("button", c, title), null];
     const dueInfo = () => null; const agOpenLink = () => null; const agAge = () => ""; const agKey = (it) => it.source + ":" + it.id;
-    const agDeleteBtn = () => null; const agFresh = new Set(); const SERVER = true;
+    const agDeleteBtn = () => null; const agPersonalBtn = () => null; const agFresh = new Set(); const SERVER = true;
     const show = (it) => {
       const r = taskRow(it, 0, {});
       const st = all(r, (x) => / b-agtask__status$/.test(x.className));

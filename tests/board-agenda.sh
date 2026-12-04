@@ -1338,7 +1338,7 @@ if command -v node >/dev/null 2>&1; then
   const icon = () => el("svg"); const badge = () => el("span"); const chip = (x) => el("span", "ds-chip", x);
   const agTitle = (c, k, f, title) => [el("button", c, title), null];
   const dueInfo = () => null; const agOpenLink = () => null; const agAge = () => ""; const agKey = (it) => it.source + ":" + it.id;
-  const agFresh = new Set(); let SERVER = true;
+  const agFresh = new Set(); let SERVER = true; const agPersonalBtn = () => null;
   let agData = { sources: [{ id: "inbox", name: "Example 요청함", can_delete: true }, { id: "localdone", name: "Local 알림", can_delete: false }] };
   const dlg = { listeners: {}, open: false, shows: 0, returnValue: "x", addEventListener(k, f) { this.listeners[k] = f; },
     showModal() { this.open = true; this.shows++; }, close() { this.open = false; return this.listeners.close && this.listeners.close(); } };

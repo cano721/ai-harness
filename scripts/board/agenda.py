@@ -13,8 +13,11 @@
 - 발견 순서: 플러그인 scripts/board/agenda/*/ → HM_CLAUDE_SKILLS_DIR/*/ → HM_CODEX_SKILLS_DIR/*/. 같은 id는 먼저 찾은
   쪽이 쓴다(기본 어댑터를 사용자 파일이 가로채지 못한다). 잘못된 선언은 그 소스만 '선언 오류'로 보인다.
 - fetch는 `--since ISO --until ISO`를 덧붙여 부르고, stdout JSONL 한 줄이 항목 하나다
-  {id, kind: event|reply|todo, title, start?, end?, due?, created?, from?, shared?, url?, detail?, images?, done?, status?, status_category?}.
+  {id, kind: event|reply|todo, title, start?, end?, due?, created?, from?, shared?, url?, detail?, images?, done?, status?, status_category?, personal?}.
   잘못된 줄은 건너뛰고 센다. 소스당 500개까지.
+  personal(#734)은 reply·todo가 개인 일이면 true(bool만 받고 그 밖의 값과 event의 personal은 필드만 버린다). 없으면 업무다.
+  사람이 보드에서 바꾼 값은 personal.json {source: {id: bool}}에 두고 어댑터 값보다 앞선다(같아지면 지운다).
+  GET /agenda·agenda summary의 할 일·답할 것에는 최종값 personal(bool)이 실리고 완료함에는 남지 않는다.
   status(#668)는 원본의 상태 이름(40자까지), status_category는 그 분류 new|indeterminate|done(그 밖의 값은 필드만 버린다).
   화면은 status가 있으면 제목 옆 칩으로 보이고(분류가 indeterminate면 진행 색), [Jira] 출처 필터에서 진행 중/할 일로 묶는다.
   url(link도 받는다)은 http(s) 또는 허용한 앱 딥링크(#592. APP_LINK_SCHEMES — 지금은 `msteams:`)만 남긴다. 그 밖의 스킴
@@ -43,7 +46,7 @@
   자유 입력은 없다: multi-select 값은 options 목록 안에서만, number는 min~max 정수만 받고 나머지는 거부한다.
   danger 필드는 현재값과 비교해 켜기(toggle false→true)·항목 추가(multi-select)·값 바꾸기(number)일 때 요청에
   confirm:true가 없으면 set을 부르지 않고 거부한다(화면이 확인 대화를 띄운다). 끄기·빼기만 있는 변경은 바로 저장한다.
-데이터는 <data>/board/agenda/ 아래(sources.json·cache/<id>.json·done.json·todos.json·brief.json·completed.json, 모두 600)에 둔다.
+데이터는 <data>/board/agenda/ 아래(sources.json·cache/<id>.json·done.json·todos.json·brief.json·completed.json·personal.json, 모두 600)에 둔다.
 완료함(#567) completed.json은 최근 7일 완료(직접 적은 할 일·보드에만 숨긴 항목·어댑터 done)의 출처·id·제목·url·시각만
 남기고 본문(detail)과 이미지(images)는 남기지 않는다. 7일이 지난 줄은 읽고 쓸 때 지우고, 다시 열면 그 줄을 지운다.
 아침 요약(#539): 스킬의 정기 작업이 `board.sh brief set`으로 요약 글을 남기면 화면 맨 위에 보이고, `board.sh agenda summary`는
@@ -402,6 +405,8 @@ def _normalize(raw, source_id):
         item["images"] = images
     if raw.get("done") is True:
         item["done"] = True
+    if kind != "event" and isinstance(raw.get("personal"), bool):
+        item["personal"] = raw["personal"]
     return item
 
 
@@ -439,6 +444,7 @@ class Store:
         self.todos_path = os.path.join(self.dir, "todos.json")
         self.brief_path = os.path.join(self.dir, "brief.json")
         self.completed_path = os.path.join(self.dir, "completed.json")
+        self.personal_path = os.path.join(self.dir, "personal.json")
         self.warn = warn or (lambda m: print(m, file=sys.stderr, flush=True))
         self._warned = set()
         self.lock = threading.Lock()
@@ -709,6 +715,7 @@ class Store:
     def state(self, wait=WAIT_ON_READ):
         self.refresh_due(wait)
         local_done = self._done_local()
+        chosen = self._personal()
         connected = self._connected()
         sources, items = [], {k: [] for k in KINDS}
         declared = self.sources()
@@ -742,12 +749,16 @@ class Store:
             for it in c.get("items") or []:
                 if it.get("done") or it["id"] in hidden:
                     continue
-                items[it["kind"]].append(dict(it, source_name=src["name"]))
+                row = dict(it, source_name=src["name"])
+                if it["kind"] != "event":
+                    row["personal"] = self._personal_final(chosen, sid, it["id"], it.get("personal") is True)
+                items[it["kind"]].append(row)
         todos = self._todos()
         for t in todos:
             if not t.get("done_at"):
                 row = {"source": TODO_ID, "source_name": "할 일", "id": t["id"], "kind": "todo",
-                       "title": t["title"], "start": t.get("created_at"), "local": True}
+                       "title": t["title"], "start": t.get("created_at"), "local": True,
+                       "personal": self._personal_final(chosen, TODO_ID, t["id"], False)}
                 if t.get("created_at"):
                     row["created"] = t["created_at"]
                 if parse_due(t.get("due"))[0]:
@@ -768,7 +779,7 @@ class Store:
         """아침 요약 재료: 오늘 일정, 답할 것, 기한순 할 일(지난 것 표시). 본문은 요약에만 쓰고 기록에 남기지 않는다."""
         st = self.state(wait=wait)
         now, today = time.time(), datetime.now().astimezone().strftime("%Y-%m-%d")
-        pick = ("source", "source_name", "id", "title", "start", "end", "due", "detail", "url")
+        pick = ("source", "source_name", "id", "title", "start", "end", "due", "detail", "url", "personal")
 
         def row(it):
             r = {k: it[k] for k in pick if k in it}
@@ -1044,9 +1055,67 @@ class Store:
             c["items"] = [i for i in c.get("items") or [] if i.get("id") != item_id]
             _write_private(self.cache_path(source_id), c)
         self._completed_remove(source_id, item_id)
+        self._personal_forget(source_id, item_id)
         if self.is_connected(source_id) and not self.missing(src):
             self._start_fetch(src, again=True)
         return 200, {"ok": True, "message": f"{src['name']}에서 지웠습니다."}
+
+    # ---- 업무/개인 구분(#734) ----
+    def _personal(self):
+        d = _read_json(self.personal_path, {})
+        return d if isinstance(d, dict) else {}
+
+    @staticmethod
+    def _personal_final(chosen, source_id, item_id, adapter):
+        """사용자 값 > 어댑터 값 > false."""
+        mine = chosen.get(source_id) if isinstance(chosen.get(source_id), dict) else {}
+        return mine[item_id] if isinstance(mine.get(item_id), bool) else adapter
+
+    def _personal_update(self, source_id, item_id, value=None):
+        """잠근 채 personal.json의 한 항목을 value로 두거나(None이면) 지운다. 빈 source 키는 남기지 않는다."""
+        with _FileLock(self.personal_path):
+            d = self._personal()
+            mine = d.get(source_id) if isinstance(d.get(source_id), dict) else {}
+            before = dict(mine)
+            if value is None:
+                mine.pop(item_id, None)
+            else:
+                mine[item_id] = value
+            if mine == before:
+                return
+            if mine:
+                d[source_id] = mine
+            else:
+                d.pop(source_id, None)
+            _write_private(self.personal_path, d)
+
+    def _personal_forget(self, source_id, item_id):
+        """지운 항목의 사용자 값을 치운다. 파일이 없으면 만들지 않는다."""
+        if item_id in (self._personal().get(source_id) or {}):
+            self._personal_update(source_id, item_id)
+
+    def set_personal(self, source_id, item_id, personal):
+        """할 일·답할 것을 업무/개인으로 바꾼다. 어댑터 값(없으면 false)과 같아지면 사용자 값을 지운다."""
+        if not isinstance(personal, bool):
+            return 400, {"ok": False, "message": "personal은 true 또는 false여야 합니다."}
+        if not isinstance(item_id, str) or not item_id:
+            return 400, {"ok": False, "message": "바꿀 항목이 없습니다."}
+        if source_id == TODO_ID:
+            if not any(t["id"] == item_id for t in self._todos()):
+                return 404, {"ok": False, "message": "그 할 일을 찾지 못했습니다."}
+            adapter = False
+        else:
+            src = self.find(source_id) if isinstance(source_id, str) else None
+            if not src:
+                return 404, {"ok": False, "message": "등록된 일정 소스가 아닙니다."}
+            item = next((i for i in self.cache(source_id).get("items") or [] if i.get("id") == item_id), None)
+            if not item:
+                return 404, {"ok": False, "message": "그 항목을 찾지 못했습니다. 화면을 새로 고친 뒤 다시 시도하세요."}
+            if item["kind"] == "event":
+                return 400, {"ok": False, "message": "일정은 업무/개인을 나누지 않습니다."}
+            adapter = item.get("personal") is True
+        self._personal_update(source_id, item_id, None if personal == adapter else personal)
+        return 200, {"ok": True, "personal": personal, "message": "개인으로 바꿨습니다." if personal else "업무로 바꿨습니다."}
 
     # ---- 소스 설정(#632) ----
     def _settings_source(self, source_id):
@@ -1236,6 +1305,7 @@ class Store:
                 return False
             _write_private(self.todos_path, {"items": left})
         self._completed_remove(TODO_ID, tid)
+        self._personal_forget(TODO_ID, tid)
         return True
 
     def todo_list(self, include_done=False):
