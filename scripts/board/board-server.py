@@ -84,7 +84,29 @@ import skills as hskills  # noqa: E402
 import resident as hresident  # noqa: E402
 import resident_host as hhost  # noqa: E402
 
-DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _fill_env_from_claude_settings(keys=("ATLASSIAN_USER", "BITBUCKET_API_TOKEN")):
+    """창 앱·launchd로 띄운 보드는 세션 환경을 물려받지 않는다(#756). 프로세스 환경에 없거나 빈 키만
+    HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json)의 env 값으로 채운다. 이미 있는 환경변수가 우선한다.
+    파일이 없거나 형식이 맞지 않으면 설정이 없는 것으로 보고 넘어간다. 값은 출력하지 않는다."""
+    path = os.environ.get("HARNESS_CLAUDE_SETTINGS") or os.path.expanduser("~/.claude/settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    env = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(env, dict):
+        return
+    for key in keys:
+        value = env.get(key)
+        if not os.environ.get(key) and isinstance(value, str) and value:
+            os.environ[key] = value
+
+
+_fill_env_from_claude_settings()
+
+DIR =os.path.dirname(os.path.abspath(__file__))
 TOKEN = secrets.token_urlsafe(24)
 HOST, PORT = "127.0.0.1", int(os.environ.get("BOARD_PORT", "8765"))
 PORT_LAST = int(os.environ.get("BOARD_PORT_LAST", str(PORT)))  # board.sh가 정한 탐색 끝. 직접 띄우면 PORT 하나만
