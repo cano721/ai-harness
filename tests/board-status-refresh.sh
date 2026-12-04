@@ -429,7 +429,7 @@ pass "board moves day-old results of ended background sessions out of unread"
 
 # 화면(#299): 숫자는 칸 제목과 같은 단위로, 내부 식별자 제목은 사람 말로, 같은 이유 건너뜀·대기열은 묶은 뒤 자른다. 함수만 잘라 node로 실행.
 BOARD_TPL3="$(<"$ROOT/scripts/board/template.html")"
-for BOARD_PART3 in "queue_hidden" "i.stall" "sync_pr_no_credentials" "작업 묶음 안 작업자 질문" "세션 안 하위 에이전트" "작업자 세션"; do
+for BOARD_PART3 in "queue_hidden" "i.stall" "sync_pr_no_credentials" "작업 묶음 안 작업자 질문" "세션 안 하위 에이전트" "조율자 종료됨"; do
   assert_contains "$BOARD_TPL3" "$BOARD_PART3" "the board screen uses $BOARD_PART3"
 done
 if command -v node >/dev/null 2>&1; then
@@ -901,5 +901,127 @@ assert_eq "done|false|member|Fix the example issue" \
   "the child the parent spawned comes back after its tab closed"
 assert_eq "" "$(jq -r --arg s "$WK_OTHER" '.[] | select(.sid == $s) | .sid' <<<"$WK_OUT")" "an unrelated session that reused the terminal is not revived"
 pass "work.sh revives the spawned child, not whoever reused its terminal later"
+
+# 러너 묶음(#674): 러너는 launched_by.session_id(parent_sid)로 띄운 세션 묶음의 구성원이 되고, 부모가 목록에 없어도 같은 부모끼리 묶인다.
+# 옛 run은 부모 대화 기록의 러너 start 호출(같은 저장소, started_at -2분~+10분, 가장 가까운 하나)로 찾는다. 사람이 띄운 러너는 맨 위 항목,
+# 부모를 모르는 무인 러너는 하네스 동작이다. 같은 묶음의 같은 러너 폴더 재실행은 나중 run 하나로 접고, 모두 끝나 오래된 묶음만 뺀다.
+RG_T="$TEST_TMP/runner-groups"
+mkdir -p "$RG_T/repo" "$RG_T/other"
+RG_OUT="$(python3 -I -B -c '
+import importlib.util, json, sys
+from datetime import datetime, timedelta, timezone
+spec = importlib.util.spec_from_file_location("groups", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+root = sys.argv[2]
+REPO, OTHER = root + "/repo", root + "/other"
+g._handles_of = lambda pids: {}
+g._orca_state = lambda: {"at": 0, "runs": {}, "workers": []}
+S, Q, R = ["cccccccc-0000-4000-8000-00000000000%d" % n for n in (1, 2, 3)]
+T0 = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc)
+iso = lambda d, m=0: (d + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+def write(path, recs):
+    with open(path, "w") as f:
+        for r in recs:
+            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    return path
+def call(ts, cwd, cmd="bash .ai-harness/workflows/workflow-driver.sh start --workflow feature --request x"):
+    return {"type": "assistant", "timestamp": ts, "cwd": cwd, "message": {"content": [{"type": "tool_use", "id": "d" + ts, "name": "Bash", "input": {"command": cmd}}]}}
+def sess(sid, path, title, **kw):
+    return dict({"section": "work", "kind": "agent", "sid": sid, "pid": None, "transcript": path, "short_id": sid[:8], "title": title, "state": "done", "live": False}, **kw)
+def runner(name, run, state="running", at=None, **kw):
+    log = "%s/runs/%s/%s/state.json" % (root, name, run)
+    return dict({"section": "work", "kind": "runner", "cwd": REPO, "title": "러너 " + name, "state": state, "at": at or iso(T0),
+                 "started_at": iso(T0), "run_dir": "%s/runs/%s" % (root, name), "log": log, "run_id": run, "detail": "d-" + run,
+                 "launched_by": None, "parent_sid": None}, **kw)
+def show(items):
+    out = []
+    for i in items:
+        gr = i.get("group")
+        out.append("%s=%s:%s:%s:%s" % (i.get("run_id") or i["sid"][-1], i["section"], gr["id"].split("|")[-1][-1] if gr else "-", gr["role"] if gr else "-",
+                                     len(i.get("history") or [])))
+    return " ".join(out)
+LB = lambda sid: {"launched_by": {"runtime": "claude", "session_id": sid}, "parent_sid": sid}
+# B1·B2·B5·B6
+items = [sess(S, None, "조율 S", live=True, state="running"), runner("r1", "20261101T100000Z-1", **LB(S)),
+         runner("r2", "20261101T100000Z-2", **LB(Q)), runner("r3", "20261101T100000Z-3", **LB(Q)),
+         runner("r4", "20261101T100000Z-4", launched_by={"human": True}), runner("r5", "20261101T100000Z-5")]
+g.annotate(items, root + "/b.json")
+print("B " + show(items))
+print("BT " + "|".join(sorted({i["group"]["title"] for i in items if i.get("group")})))
+# B3·B4: 옛 run(launched_by 없음)의 대화 기록 폴백
+pa = write(root + "/a.jsonl", [call(iso(T0, 3), REPO)])
+pb = write(root + "/b.jsonl", [call(iso(T0, 1), OTHER)])
+pc = write(root + "/c.jsonl", [call(iso(T0, 11), REPO)])
+pd = write(root + "/d.jsonl", [call(iso(T0, -1), OTHER, "cd " + REPO + " && bash .ai-harness/workflows/workflow-driver.sh start --workflow bug-fix")])
+A, B, C, D = ["dddddddd-0000-4000-8000-00000000000%d" % n for n in (1, 2, 3, 4)]
+items = [sess(A, pa, "a"), sess(B, pb, "b"), sess(C, pc, "c"), runner("old", "20261101T100000Z-6")]
+g.annotate(items, root + "/f.json")
+print("F1 " + show(items))
+items = [sess(A, pa, "a"), sess(D, pd, "d"), runner("old", "20261101T100000Z-7")]
+g.annotate(items, root + "/f2.json")
+print("F2 " + show(items))
+items = [sess(B, pb, "b"), sess(C, pc, "c"), runner("old", "20261101T100000Z-8")]
+g.annotate(items, root + "/f3.json")
+print("F3 " + show(items))
+# C1: 같은 묶음·같은 러너 폴더의 재실행 접기. 다른 묶음 밖(human)은 접지 않는다
+items = [runner("rr", "20261101T090000Z-1", state="done", detail="다음 실행으로 대체됨", **LB(S)), runner("rr", "20261101T100000Z-2", **LB(S)),
+         runner("rr", "20261101T080000Z-0", state="done", **LB(S)),
+         runner("hh", "20261101T090000Z-1", launched_by={"human": True}), runner("hh", "20261101T100000Z-2", launched_by={"human": True})]
+g.annotate(items, root + "/c.json")
+print("C " + show(items))
+keep = [i for i in items if i.get("history")][0]
+print("CH " + json.dumps([[h["run_id"], h["state"], h["detail"]] for h in keep["history"]], ensure_ascii=False, separators=(",", ":")))
+# D1: 묶음 정리
+now = datetime.now(timezone.utc)
+def grp(gid, *states_ages):
+    return [{"section": "work", "kind": "runner", "state": st, "at": iso(now, -60 * h), "group": {"id": gid}, "run_id": "%s%d" % (gid, n)}
+            for n, (st, h) in enumerate(states_ages)]
+items = grp("old", ("done", 5), ("idle", 6)) + grp("busy", ("done", 9), ("running", 9)) + grp("new", ("done", 1), ("idle", 0.5)) + \
+        [{"section": "work", "kind": "agent", "state": "idle", "live": True, "at": iso(now, -600), "group": {"id": "live"}, "run_id": "live0"}] + \
+        [{"section": "harness", "kind": "runner", "state": "done", "at": iso(now, -600), "run_id": "solo"}]
+print("D " + " ".join(i["run_id"] for i in g.prune_groups(items, 2)))
+' "$ROOT/scripts/board/groups.py" "$RG_T" 2>&1)"
+rg_line() { sed -n "s/^$1 //p" <<<"$RG_OUT"; }
+assert_eq "1=work:1:coord:0 20261101T100000Z-1=work:1:member:0 20261101T100000Z-2=work:2:member:0 20261101T100000Z-3=work:2:member:0 20261101T100000Z-4=work:-:-:0 20261101T100000Z-5=harness:-:-:0" \
+  "$(rg_line B)" "a runner joins its launching session as a member, runners of a missing parent share one group, a human runner stays alone and an orphan goes to harness"
+assert_eq "러너 r2|조율 S" "$(rg_line BT)" "a group takes the parent session title, or the first runner title when the parent is gone"
+assert_eq "1=work:1:coord:0 2=work:-:-:0 3=work:-:-:0 20261101T100000Z-6=work:1:member:0" "$(rg_line F1)" \
+  "an old run joins the session that called the runner start in the same repository within the window"
+assert_eq "1=work:-:-:0 4=work:4:coord:0 20261101T100000Z-7=work:4:member:0" "$(rg_line F2)" \
+  "with two candidates the call closest to started_at wins, and a cd path in the command counts as the call folder"
+assert_eq "2=work:-:-:0 3=work:-:-:0 20261101T100000Z-8=harness:-:-:0" "$(rg_line F3)" \
+  "a call from another folder or outside -2..+10 minutes does not adopt the run and it goes to harness"
+assert_eq "20261101T100000Z-2=work:1:member:2 20261101T090000Z-1=work:-:-:0 20261101T100000Z-2=work:-:-:0" "$(rg_line C)" \
+  "reruns in the same runner folder of a group fold into the latest run, runners outside a group are not folded"
+assert_eq '[["20261101T090000Z-1","done","다음 실행으로 대체됨"],["20261101T080000Z-0","done","d-20261101T080000Z-0"]]' "$(rg_line CH)" \
+  "the folded runs move into history newest first with run id, state and detail"
+assert_eq "busy0 busy1 new0 new1 live0 solo" "$(rg_line D)" \
+  "a group leaves only when every member ended and the latest is older than the done hours; a running member keeps old ones"
+pass "groups.py puts runners into their launching session group, folds reruns and prunes ended groups"
+
+# 러너 묶음 화면(#674): 러너의 사람 결정 대기는 '결정 대기', 세션 질문은 '답 대기', 결정 버튼 카드(#716)는 '결정 필요'다.
+# 묶음 요약은 조율자가 없거나 끝났으면 '조율자 종료됨'을 앞에 두고 러너를 포함한 '작업 N개'와 진행 중·확인 필요 수를 붙인다. 지난 실행은 서랍의 여닫이 목록이다.
+RGV_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$RGV_TPL" "지난 실행 \${it.history.length}회" "the runner drawer lists earlier runs"
+assert_contains "$RGV_TPL" "if ((it.history || []).length) parts.push(runHistory(it));" "the drawer shows the history only when there is one"
+if command -v node >/dev/null 2>&1; then
+  { grep -m1 '^  const srcOf = ' "$ROOT/scripts/board/template.html"
+    grep -m1 '^  const STALL = ' "$ROOT/scripts/board/template.html"
+    sed -n '/^  function statusOf(i) {/,/^  }$/p' "$ROOT/scripts/board/template.html"
+    sed -n '/^  function groupSummary(head, workers) {/,/^  }$/p' "$ROOT/scripts/board/template.html"
+    printf '%s\n' 'const afStatus = () => ["info", "af"];
+      const w = (state, kind) => ({section: "work", kind: kind || "runner", state});
+      console.log(JSON.stringify([
+        statusOf({section: "work", kind: "runner", state: "needs_human", decision_wait: true})[1],
+        statusOf({section: "harness", kind: "runner", state: "needs_human", decision_wait: true}),
+        statusOf({section: "work", kind: "agent", state: "needs_human", sid: "s"})[1],
+        statusOf({section: "work", kind: "runner", state: "needs_human", decision_wait: false, decisions: [{id: "D1"}]})[1],
+        groupSummary(null, [w("running"), w("idle")]).join(" · "),
+        groupSummary({live: false, state: "idle"}, [w("running"), w("needs_human")]).join(" · "),
+        groupSummary({live: true, state: "running"}, [w("running", "agent")]).join(" · ")]))'
+  } >"$TEST_TMP/board-674.js"
+  assert_eq '["결정 대기",["attention","결정 대기"],"답 대기","결정 필요","조율자 종료됨 · 작업 2개 · 진행 중 1","조율자 종료됨 · 작업 2개 · 확인 필요 1 · 진행 중 1","작업 1개 · 진행 중 1"]' \
+    "$(node "$TEST_TMP/board-674.js")" "runner decision waits read 결정 대기 apart from session asks and decision buttons; the group head says when the coordinator ended"
+fi
+pass "board screen names runner decision waits and an ended coordinator in the group head"
 
 finish_tests

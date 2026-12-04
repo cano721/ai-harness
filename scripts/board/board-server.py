@@ -231,6 +231,13 @@ def terminal_actions(items):
         i["actions"] = acts
 
 
+def _done_hours():
+    try:
+        return max(0.0, float(os.environ.get("BOARD_DONE_HOURS") or 48))
+    except ValueError:
+        return 48.0
+
+
 def _build(cached=False):
     """status.sh 결과에 서버 쪽 판정(묶음·분류·자동 수정·숨김·PR 상태)을 붙인 새 상태. 캐시는 건드리지 않는다.
     cached=True(백그라운드 갱신)면 status.sh·work.sh가 바뀌지 않은 입력(하네스 기록·claude agents)의 지난 결과를 FULL_REFRESH초 동안 다시 쓴다.
@@ -243,6 +250,8 @@ def _build(cached=False):
     data = json.loads(out.stdout)
     try:
         groups.annotate(data["items"], os.path.join(DATA, "board", "links.json"))
+        # 묶음 단위 정리(#674): 모두 끝나고 BOARD_DONE_HOURS(work.sh와 같은 기본 48)보다 오래된 묶음만 통째로 뺀다
+        data["items"] = groups.prune_groups(data["items"], _done_hours())
     except Exception as e:  # 묶음은 덤 — 실패해도 보드는 그대로 보인다
         print("groups:", e, file=sys.stderr, flush=True)
     terminal_actions(data["items"])
@@ -563,7 +572,7 @@ def classify_work(items):
         out, unhide = [], False
         for i in items:
             if i.get("section") != "work" or not i.get("sid"):
-                if i.get("section") == "work" and i.get("cwd"):
+                if (i.get("section") == "work" or i.get("kind") == "runner") and i.get("cwd"):
                     apply_repo(i)  # 워크플로 러너: 작업 경로(worktree)로 원래 저장소를 찾는다
                 if i.get("section") == "work" and i.get("state") == "done":
                     i["state"] = "idle"  # 워크플로 실행기 등 세션이 아닌 작업: 끝난 것은 쉬는 중
