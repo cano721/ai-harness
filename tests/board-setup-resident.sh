@@ -141,8 +141,16 @@ assert_eq "false" "$(jq -r '.state == "gone"' <<<"$BSR_CHANGE")" "the change sta
 pass "a repository facts change starts a resident session in that repository and settings follow it"
 
 # 세션을 모두 끝내 호스트가 스스로 끝나게 한다(가짜 claude가 남지 않게).
-for BSR_ID in $(bsr_get /status.json | jq -r '.items[] | select(.resident == true) | .id'); do
-  bsr_post /action "$(jq -cn --arg id "$BSR_ID" '{id: $id, action: "end"}')" >/dev/null
+bsr_end() { [[ "$(bsr_post /action "$(jq -cn --arg id "$1" '{id: $id, action: "end"}')" | jq -r '.ok' 2>/dev/null)" == true ]]; }
+# 띄운 세션 id로 직접 끝낸다 — /status.json 목록은 부하 중 수집이 늦거나 비면 상주 세션을 빠뜨릴 수 있다.
+# 끝내기 요청이 호스트에 닿지 못하면(ok 아님) 다시 보내고, 각 가짜 claude가 실제로 끝날 때까지 기다린다.
+for BSR_ID in "res|$BSR_SID" "res|$BSR_SID2" "$BSR_AG_RID" "res|$BSR_F_SID" \
+  $(bsr_get /status.json | jq -r '(.items // [])[] | select(.resident == true) | .id' 2>/dev/null || true); do
+  br_wait "bsr_end '$BSR_ID'" 20 || fail "the board ends resident session $BSR_ID"
+done
+for BSR_ID in "$BSR_SID" "$BSR_SID2" "$BSR_AG_SID" "$BSR_F_SID"; do
+  BSR_CPID="$(br_launch_pid "$BSR_ID")"
+  [[ -z "$BSR_CPID" ]] || br_wait "! br_alive $BSR_CPID" 100 || fail "the fake claude of session $BSR_ID exits once ended"
 done
 BSR_HOST_PID="$(jq -r '.pid // empty' "$BR_HOST_JSON" 2>/dev/null || true)"
 br_stop
