@@ -117,7 +117,7 @@ ai_board stop >/dev/null
 
 # 화면: agTitle·썸네일·크게 보기를 가짜 DOM으로 돌린다.
 AI_TROW="$(sed -n '/function taskRow(/,/^  }$/p' "$AI_TPLF")"
-assert_contains "$AI_TROW" "it.title, it.detail, it.images)" "task rows (replies and to-dos) pass images to the title"
+assert_contains "$AI_TROW" "it.title, it.detail, it.images, agPersonalBtn(it))" "task rows (replies and to-dos) pass images to the title"
 AI_DONEF="$(sed -n '/function completedFold(/,/^  }$/p' "$AI_TPLF")"
 case "$AI_DONEF" in *images*) fail "completed rows pass no images" ;; esac
 AI_TPL="$(cat "$AI_TPLF")"
