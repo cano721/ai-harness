@@ -7,6 +7,10 @@
 터미널 ID ↔ 세션은 살아 있는 claude 프로세스의 ORCA_TERMINAL_HANDLE로 짝짓고, 끝난 뒤에도 쓰도록 저장한다.
 같은 터미널을 나중에 다른 세션이 재사용하므로 짝은 덮어쓰지 않고 붙은 순서대로 쌓는다. 띄운 세션의 자식은
 띄운 때 가까이 시작해 그 터미널에 붙은 세션 하나로 정하고 고정한다(#634).
+3. 워크플로 러너(#674): 러너가 start 때 남긴 launched_by.session_id(parent_sid). 없는 옛 run은 부모 대화 기록의
+   `workflow-driver.sh start` Bash 호출(cwd 또는 명령 안 cd 경로가 run repo와 같고, 시각이 started_at -2분~+10분)로 찾는다.
+   부모를 못 찾은 무인 러너는 하네스 동작(section harness)으로 보낸다. 같은 묶음 안 같은 러너 폴더의 재실행은
+   가장 나중 run 하나로 접고 앞선 run은 history로 옮긴다.
 """
 import glob, json, os, re, shutil, subprocess, threading, time
 from datetime import datetime, timedelta, timezone
@@ -16,11 +20,15 @@ BG = re.compile(r"backgrounded · ([0-9a-f]{8})")
 SPAWN = re.compile(r"orca\s+(terminal\s+create|agent\s+launch|worktree\s+create)|claude\b[^\n|;&]*--bg")
 PR = re.compile(r"https://(?:bitbucket\.org/[\w.-]+/[\w.-]+/pull-requests|github\.com/[\w.-]+/[\w.-]+/pull)/\d+")
 ISSUE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b")
-SCAN_VERSION = 3
+DRIVER_START = re.compile(r"workflow-driver\.sh\b[^\n|;&]*\sstart\b")
+CD = re.compile(r"(?:^|[;&|(]|&&)\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|)]+)")
+SCAN_VERSION = 4
 HANDLE_HISTORY = 10  # 터미널마다 남기는 붙은 세션 수
 SPAWN_LEAD = timedelta(minutes=2)  # 띄운 기록보다 이만큼 먼저 시작한 세션까지 자식 후보(기록 시각 오차)
 SPAWN_WINDOW = timedelta(minutes=10)  # 띄운 뒤 이 안에 시작한 세션만 자식 후보
 START_LINES = 50  # 세션 시작 시각을 찾을 때 읽는 transcript 앞 줄 수
+DRIVER_CALLS = 50  # 대화 기록마다 남기는 러너 start 호출 수
+TITLES = 200  # 부모 세션 제목 캐시 크기
 _lock = threading.Lock()
 _orca = {"at": 0.0, "runs": {}, "workers": []}
 
@@ -40,7 +48,9 @@ class Store:
         self.data.setdefault("kids", {})  # handle -> 그 터미널을 띄운 부모의 자식 sid(한번 정하면 고정)
         self.data.setdefault("starts", {})  # sid -> 세션 시작 시각(ISO)
         self.data.setdefault("verified", {})  # "sid|id" -> True | 확인한 파일 크기
-        self.data.setdefault("scan", {})  # transcript -> {offset, pending, handles, created, bg}
+        self.data.setdefault("scan", {})  # transcript -> {offset, pending, handles, created, bg, drv}
+        if not isinstance(self.data.get("titles"), dict):
+            self.data["titles"] = {}  # sid -> 세션 제목(부모 세션이 목록에서 빠진 뒤 러너 묶음 제목으로)
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -119,6 +129,7 @@ def _scan_transcript(path, st):
     handles, bgs = set(st.get("handles", [])), set(st.get("bg", []))
     created = st.get("created", {})  # handle -> 띄우기 결과를 받은 레코드의 timestamp(처음 값)
     prs, keys, seq = st.get("prs", {}), st.get("keys", {}), st.get("seq", 0)
+    drv = st.get("drv", [])  # [{at, cwd}] 러너 start를 부른 Bash 호출
     for line in chunk.decode("utf-8", "replace").splitlines():
         if '"type":"user"' not in line and '"type":"assistant"' not in line:
             continue
@@ -163,7 +174,15 @@ def _scan_transcript(path, st):
         for c in content:
             if not isinstance(c, dict):
                 continue
-            if c.get("type") == "tool_use" and c.get("name") == "Bash" and SPAWN.search(str((c.get("input") or {}).get("command", ""))):
+            cmd = str((c.get("input") or {}).get("command", "")) if c.get("type") == "tool_use" and c.get("name") == "Bash" else ""
+            if cmd and DRIVER_START.search(cmd) and isinstance(r.get("timestamp"), str):
+                cds = CD.findall(cmd[: DRIVER_START.search(cmd).start()])
+                cwd = cds[-1].strip("\"'") if cds else r.get("cwd")
+                if cwd and not os.path.isabs(cwd) and isinstance(r.get("cwd"), str):
+                    cwd = os.path.join(r["cwd"], cwd)
+                if cwd:
+                    drv.append({"at": r["timestamp"], "cwd": cwd})
+            if cmd and SPAWN.search(cmd):
                 pending.add(c.get("id"))
             elif c.get("type") == "tool_result" and c.get("tool_use_id") in pending:
                 pending.discard(c.get("tool_use_id"))
@@ -180,7 +199,7 @@ def _scan_transcript(path, st):
     if len(keys) > 60:
         keys = dict(sorted(keys.items(), key=lambda x: x[1]["seq"])[-60:])
     st.update(offset=st.get("offset", 0) + len(chunk), pending=sorted(pending)[-50:], handles=sorted(handles), bg=sorted(bgs),
-              created=created, prs=prs, keys=keys, seq=seq)
+              created=created, prs=prs, keys=keys, seq=seq, drv=drv[-DRIVER_CALLS:])
 
 
 def _mentions(store, item, token):
@@ -221,10 +240,70 @@ def _orca_state():
     return _orca
 
 
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or os.path.realpath(a) == os.path.realpath(b)
+
+
+def _fallback_parent(runner, work, store):
+    """launched_by가 없는 옛 run: 같은 저장소에서 started_at -SPAWN_LEAD~+SPAWN_WINDOW 안에 러너 start를 부른 세션 중 가장 가까운 것."""
+    at = _when(runner.get("started_at") or "")
+    if not at:
+        return None
+    best = None
+    for w in work:
+        for call in store.data["scan"].get(w.get("transcript") or "", {}).get("drv", []):
+            t = _when(call.get("at") or "")
+            if t and at - SPAWN_LEAD <= t <= at + SPAWN_WINDOW and _same_path(call.get("cwd"), runner.get("cwd")):
+                gap = abs((t - at).total_seconds())
+                if best is None or gap < best[0]:
+                    best = (gap, w["sid"])
+    return best[1] if best else None
+
+
+def _fold_reruns(runners, items):
+    """같은 묶음·같은 러너 폴더의 run은 가장 나중 것(폴더명 사전순 마지막, #703과 같은 기준) 하나만 남기고 앞선 run은 history로."""
+    by = {}
+    for r in runners:
+        if r.get("group") and r.get("run_dir"):
+            by.setdefault((r["group"]["id"], r["run_dir"]), []).append(r)
+    drop = set()
+    for runs in by.values():
+        if len(runs) < 2:
+            continue
+        runs.sort(key=lambda r: os.path.basename(os.path.dirname(r.get("log") or "")), reverse=True)
+        runs[0]["history"] = [{"run_id": r.get("run_id"), "at": r.get("at"), "state": r.get("state"), "detail": r.get("detail")}
+                              for r in runs[1:]]
+        drop.update(id(r) for r in runs[1:])
+    if drop:
+        items[:] = [i for i in items if id(i) not in drop]
+
+
+def prune_groups(items, hours):
+    """묶음의 모든 항목이 끝났고(done, 또는 idle이면서 살아 있지 않음) 가장 최근 at이 hours보다 오래됐으면 묶음째 뺀다.
+    끝나지 않은 항목이 하나라도 있으면 묶음을 그대로 둔다 — 조율자가 끝나도 자식이 돌면 남는다."""
+    by = {}
+    for i in items:
+        if i.get("section") == "work" and i.get("group"):
+            by.setdefault(i["group"]["id"], []).append(i)
+    cut = datetime.now(timezone.utc) - timedelta(hours=hours)
+    gone = set()
+    for gid, l in by.items():
+        ended = all(i.get("state") in ("done", "idle") and not i.get("live") for i in l)
+        last = max((_when(i.get("at") or "") for i in l if _when(i.get("at") or "")), default=None)
+        if ended and last and last < cut:
+            gone.add(gid)
+    return [i for i in items if not (i.get("section") == "work" and i.get("group") and i["group"]["id"] in gone)]
+
+
 def annotate(items, store_path):
-    """work 항목에 group={id,title,role,source}와 subagents={total,active}를 붙인다. items를 제자리에서 바꾼다."""
+    """work 항목에 group={id,title,role,source}와 subagents={total,active}를 붙인다. items를 제자리에서 바꾼다.
+    워크플로 러너는 띄운 세션 묶음에 넣거나(member), 사람이 띄웠으면 그대로, 부모를 못 찾으면 하네스 동작으로 보낸다."""
     work = [i for i in items if i.get("section") == "work" and i.get("sid")]
-    if not work:
+    runners = [i for i in items if i.get("section") == "work" and i.get("kind") == "runner"]
+    if not work and not runners:
         return
     with _lock:
         store = Store(store_path)
@@ -300,11 +379,39 @@ def annotate(items, store_path):
                     if k.split("-")[0] in prefixes][:3]
             if prs or keys:
                 i["refs"] = {"prs": prs, "issues": keys}
+        titles = store.data["titles"]
+        for i in work:
+            if i.get("title"):
+                titles.pop(i["sid"], None)
+                titles[i["sid"]] = i["title"]
+        store.data["titles"] = dict(list(titles.items())[-TITLES:])
+        parents = {}  # id(runner) -> 부모 sid
+        for r in runners:
+            lb = r.get("launched_by") if isinstance(r.get("launched_by"), dict) else None
+            if r.get("parent_sid"):
+                parents[id(r)] = r["parent_sid"]
+            elif lb is None:
+                sid = _fallback_parent(r, work, store)
+                if sid:
+                    parents[id(r)] = sid
         live_paths = {i.get("transcript") for i in work}
         store.data["scan"] = {p: s for p, s in store.data["scan"].items() if p in live_paths}
         store.data["verified"] = {k: v for k, v in store.data["verified"].items() if k.split("|")[0] in by_sid}
         store.save()
 
+    runner_groups = {}
+    for r in runners:
+        parent = parents.get(id(r))
+        if not parent:
+            if not (isinstance(r.get("launched_by"), dict) and r["launched_by"].get("human") is True):
+                r["section"] = "harness"  # 부모를 모르는 무인 실행: 작업이 아니라 하네스 동작
+            continue
+        gid = "spawn|" + parent
+        if gid not in groups:
+            p = by_sid.get(parent)
+            groups[gid] = {"title": (p or {}).get("title") or titles.get(parent) or r.get("title"),
+                           "coord": parent if p else None, "source": "spawn"}
+        runner_groups.setdefault(gid, []).append(r)
     for gid, g in groups.items():
         coord = g["coord"]
         if coord in by_sid and coord not in member:
@@ -313,6 +420,11 @@ def annotate(items, store_path):
         g = groups[gid]
         by_sid[sid]["group"] = {"id": gid, "title": g["title"], "source": g["source"],
                                 "role": "coord" if sid == g["coord"] else "member"}
+    for gid, rs in runner_groups.items():
+        g = groups[gid]
+        for r in rs:
+            r["group"] = {"id": gid, "title": g["title"], "source": g["source"], "role": "member"}
+    _fold_reruns(runners, items)
     now = time.time()
     for i in work:
         path = i.get("transcript")
