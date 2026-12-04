@@ -1557,7 +1557,7 @@ def settings_state():
         if ch:
             it = by_sid.get(ch["sid"])
             row["change"] = {**ch, "item_id": it.get("id") if it else None, "state": it.get("state") if it else "gone",
-                             "prs": (it.get("refs") or {}).get("prs", []) if it else []}
+                             "prs": _change_prs(it)}
         rows.append(row)
     return {"ok": True, "repos": rows, "config": hsettings.CONFIG,
             "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS}}
@@ -1631,8 +1631,31 @@ def _resident_sid(res):
 def _items_by_sid(items):
     """작업 목록 항목과 보드 상주 세션을 sid로 묶는다. 같은 sid는 상주 쪽이 이긴다(with_residents와 같은 규칙)."""
     by_sid = {i.get("sid"): i for i in items if i.get("sid")}
-    by_sid.update({i["sid"]: i for i in RESIDENTS.items() if i.get("sid")})
+    for r in RESIDENTS.items():
+        if r.get("sid"):
+            refs = (by_sid.get(r["sid"]) or {}).get("refs")
+            by_sid[r["sid"]] = {**r, "refs": refs} if refs and not r.get("refs") else r  # 수집 항목의 PR·이슈 바로가기는 남긴다
     return by_sid
+
+
+_change_scan = {}  # transcript 경로 -> groups._scan_transcript 상태(새로 붙은 부분만 읽는다)
+
+
+def _change_prs(it):
+    """저장소 사실 변경 세션이 만든 PR. 작업 목록 refs가 없으면(상주 세션) 그 세션 대화 기록에서 직접 찾는다."""
+    if not it:
+        return []
+    prs = (it.get("refs") or {}).get("prs") or []
+    path = it.get("transcript")
+    if prs or not path or not os.path.isfile(path):
+        return prs
+    st = _change_scan.setdefault(path, {})
+    try:
+        groups._scan_transcript(path, st)
+    except Exception as e:
+        print("facts prs:", e, file=sys.stderr, flush=True)
+        return []
+    return [u for u, _ in sorted(st.get("prs", {}).items(), key=lambda x: -x[1])][:3]
 
 
 def live_skill_sessions():

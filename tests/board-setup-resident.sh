@@ -140,6 +140,17 @@ assert_eq "res|$BSR_F_SID" "$(jq -r '.item_id' <<<"$BSR_CHANGE")" "the change po
 assert_eq "false" "$(jq -r '.state == "gone"' <<<"$BSR_CHANGE")" "the change state follows the resident session, not gone ($(jq -r '.state' <<<"$BSR_CHANGE"))"
 pass "a repository facts change starts a resident session in that repository and settings follow it"
 
+# 사실 변경 세션이 만든 draft PR 링크가 설정 화면에 남아야 한다. 상주 항목에는 작업 목록의 refs가 없으므로
+# 보드가 상주 세션 대화 기록에서 PR을 찾는다(상주 쪽이 이기며 PR 링크가 사라지던 회귀).
+BSR_PR="https://github.com/acme/acme/pull/42"
+mkdir -p "$BR_T/projects/acme"
+jq -cn --arg pr "$BSR_PR" '{type: "user", message: {role: "user", content: [{type: "tool_result", content: ("draft PR: " + $pr)}]}}' \
+  >"$BR_T/projects/acme/$BSR_F_SID.jsonl"
+bsr_change_prs() { bsr_get /settings | jq -c --arg r "$BSR_REPO" '[.repos[] | select(.repo == $r)] | first | .change.prs'; }
+br_wait "[[ \"\$(bsr_change_prs)\" == *pull/42* ]]" 100 || fail "the settings change lists the draft PR of the resident facts session ($(bsr_change_prs))"
+assert_eq "[\"$BSR_PR\"]" "$(bsr_change_prs)" "the change carries exactly the session's draft PR"
+pass "a resident facts change session keeps its draft PR link on the settings view"
+
 # 세션을 모두 끝내 호스트가 스스로 끝나게 한다(가짜 claude가 남지 않게).
 bsr_end() { [[ "$(bsr_post /action "$(jq -cn --arg id "$1" '{id: $id, action: "end"}')" | jq -r '.ok' 2>/dev/null)" == true ]]; }
 # 띄운 세션 id로 직접 끝낸다 — /status.json 목록은 부하 중 수집이 늦거나 비면 상주 세션을 빠뜨릴 수 있다.
