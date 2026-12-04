@@ -1,6 +1,6 @@
 # Jira 초안 보드 — issues.json 형식, 기록, 빌드, 게시, 등록
 
-`$ROOT`는 플러그인 루트다(`SKILL.md` 참고). 모든 명령은 `python3 "$ROOT/scripts/web-qa.py" <하위 명령>`이다.
+`$ROOT`는 플러그인 루트다(`SKILL.md` 참고). 모든 명령은 `python3 "$ROOT/scripts/qa.py" <하위 명령>`이다.
 
 ## 목차
 1. 작업 폴더 구조
@@ -16,24 +16,24 @@
 ```
 <work>/
   qa.config.json        # references/qa.config.example.json 복사 후 수정
-  curls.json            # web-qa.py record가 덧붙이는 증거 기록(배열)
-  rv.json               # web-qa.py rv가 덧붙이는 재검증 기록(배열)
+  curls.json            # qa.py record가 덧붙이는 증거 기록(배열)
+  rv.json               # qa.py rv가 덧붙이는 재검증 기록(배열)
   media/                # 캡처(.png)
   vid/                  # 동영상(.webm)
   issues.json           # 이슈 원본
-  out/                  # web-qa.py board 결과 (index.html, media/, files.json)
+  out/                  # qa.py board 결과 (index.html, media/, files.json)
 ```
 
 ## 2. 증거 기록
 브라우저 스킬·CDP 어댑터·curl 직접 호출 중 무엇으로 얻었든 요청과 응답을 파일로 받아 같은 명령으로 기록한다.
 ```bash
 # 요청 JSON: {"method": "POST", "url": "...", "headers": {"Authorization": "Bearer ..."}, "body": {...}}
-python3 "$ROOT/scripts/web-qa.py" record --dir <work> --name B13 --title "회원 목록 조회" \
+python3 "$ROOT/scripts/qa.py" record --dir <work> --name B13 --title "회원 목록 조회" \
   --request req.json --status 200 --response resp.json --token-var ADMIN_TOKEN --media <work>/media/B13_목록.png
 ```
 - curl의 인증 헤더는 `$ADMIN_TOKEN` 같은 변수 참조로, 다른 키 헤더는 헤더 이름 변수로 바뀐다. 응답의 휴대폰·이메일·`redact.names` 실명·민감 키 값은 가려서 남는다.
 - 같은 이름으로 여러 번 기록하면 보드에서 `B13:0,2`처럼 순서로 골라 붙일 수 있다.
-- 따로 가림만 확인하려면 `web-qa.py redact --input resp.json`, curl 문자열만 보려면 `web-qa.py curl --request req.json`.
+- 따로 가림만 확인하려면 `qa.py redact --input resp.json`, curl 문자열만 보려면 `qa.py curl --request req.json`.
 - 요청·응답 파일은 임시 파일이다. 원문이 남지 않게 기록 뒤 지운다.
 
 ## 3. issues.json 형식
@@ -82,12 +82,12 @@ python3 "$ROOT/scripts/web-qa.py" record --dir <work> --name B13 --title "회원
 - 재현 방법은 번호 단계, 한 단계에 한 행동. 테스트 데이터(기관명, 값)를 구체적으로.
 - 현재 상황에는 본 것만: 응답 코드, 오류 코드, 화면 문구를 따옴표로, 숫자(전체 47 → 44). 추측은 "~로 보인다"로 구분.
 - 기대결과는 한 문장. 기준 문서 근거가 있으면 protoNote에 원문.
-- 쉬운 해요체·평서문, 내부 용어 대신 화면 용어. 개인정보는 캡처·응답 모두 가린다(`web-qa.py`가 휴대폰·이메일·`redact.names`·민감 키를 처리, 이름은 설정 `redact.names`에 추가).
+- 쉬운 해요체·평서문, 내부 용어 대신 화면 용어. 개인정보는 캡처·응답 모두 가린다(`qa.py`가 휴대폰·이메일·`redact.names`·민감 키를 처리, 이름은 설정 `redact.names`에 추가).
 - 비밀번호·API 키 원문은 어디에도 쓰지 않는다. 계정은 "비밀번호는 별도 공유".
 
 ## 5. 빌드와 게시
 ```bash
-python3 "$ROOT/scripts/web-qa.py" board --dir <work> --issues <work>/issues.json
+python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json
 ```
 출력에서 `missing media: none`, `empty curl refs: none`인지 확인한다. 이슈 문장에 남은 실명·번호도 빌드 때 한 번 더 가린다. 저장소 템플릿 대신 다른 템플릿을 쓰려면 `--template`.
 
@@ -101,7 +101,7 @@ python3 "$ROOT/scripts/web-qa.py" board --dir <work> --issues <work>/issues.json
 
 ## 6. 재검증 결과 반영
 ```bash
-python3 "$ROOT/scripts/web-qa.py" rv --dir <work> --id QA12 --status 재현 --note "무엇을 해서 무엇을 봤는지 한두 문장" \
+python3 "$ROOT/scripts/qa.py" rv --dir <work> --id QA12 --status 재현 --note "무엇을 해서 무엇을 봤는지 한두 문장" \
   --media <work>/media/RV_QA12.png [--basis code] [--request req.json --http-status 200 --response resp.json]
 ```
 - status: `재현` | `수정됨` | `변경`(동작은 바뀌었지만 문제가 남음) | `확인 불가`(이유를 note에).
