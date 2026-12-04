@@ -15,7 +15,7 @@ description: 개발 PC(macOS·Linux·Windows)의 메모리·스왑·디스크를
      - 구분별 합계: 개발 도구·에이전트 / 앱 / 시스템. OS 폴더(/System·/usr/libexec 등)에서 뜬 건 시스템, node·python 으로 뜬 건 개발 도구.
      - 앱별 합계 12개: 헬퍼·렌더러는 바깥 앱(.app)으로, node·python 은 실행한 스크립트·패키지 이름으로 묶는다. 24시간 전(20~28시간 전 기록)보다 늘고 준 양, 새로 뜬 앱, 24시간 전엔 컸는데 지금 없는 앱.
      - macOS 앱별 값은 압축·스왑까지 센 실제 점유량이라 합계가 전체보다 클 수 있다. 보고할 때 이 문장을 빼지 않는다.
-2. 후보: `python3 <스크립트> scan` — 40초 안팎. 저장소·워크트리·캐시를 매번 새로 훑고 잰다(지난 결과를 다시 쓰지 않음). 워크트리 크기·git 조회는 6개씩 같이 돌린다.
+2. 후보: `python3 <스크립트> scan` — 30초 안팎(워크트리 크기·git 조회를 6개씩 같이 돌림). 저장소 목록·캐시 크기는 하루 동안 잰 값을 다시 쓴다. 방금 새 저장소를 받았거나 캐시 크기를 새로 보려면 `--fresh`.
 3. 보고: 사용자에게는 아래 순서로 빠짐없이 쓴다. 수치를 고르거나 줄여 쓰지 않는다.
    - 판정 한 줄: 정상/부족과 이유, 되찾을 수 있는 양.
    - 지금 상태 표: report 의 "지금 상태" 표 그대로(지금·기준·24시간 범위). 점검 중 값이 바뀌었으면 바뀐 이유(어떤 프로세스가 끝났는지)를 적는다.
@@ -71,5 +71,5 @@ description: 개발 PC(macOS·Linux·Windows)의 메모리·스왑·디스크를
 - 마지막 정리(`state.json` 의 `last_cleanup_at`)로부터 24시간(`cleanup_every_hours`)이 지났을 때만 후보를 찾고 자동 대상을 정리한다 → 정리했으면 알림("N건 정리, X 확보").
 - 처음 설치하면 워크트리는 7일 동안 지우지 않고 "지웠을 것"만 기록한다(`worktree_dry_run_until`). 프로세스는 바로 정리한다.
 - 긴급 정리: 디스크 여유가 10GB(`emergency_disk_free_gb`, 0 이면 끔) 아래면 하루를 기다리지 않고, install 이 정한 시험 기간이어도 자동 대상 워크트리를 지운다(2시간에 한 번). 기한 없이 `worktree_mode: dry-run` 으로 둔 것은 사용자가 끈 것으로 보고 넘지 않는다. 확인 후 정리 항목은 여전히 건드리지 않는다. log 에 `emergency` 로 남는다.
-- 설정 `~/.ai-harness/system-cleanup/config.json`: `process_mode`·`worktree_mode`(`auto`|`dry-run`), `worktree_dry_run_until`(epoch), `thresholds`, `interval_min`(기본 60), `cleanup_every_hours`(기본 24), `roots`·`extra_roots`, `emergency_disk_free_gb`(기본 10), `regen_extra`(다시 만들 수 있는 무시 파일 정규식), `landed_branch_patterns`·`landed_branch_days`(squash 판정에 볼 원격 브랜치), `scan_workers`(기본 6), `dev_process_patterns`·`watch_patterns`·`daemon_patterns`, `caches`([이름, 경로, 지우면 어떻게 되나, 쓰는 도구 패턴들]). 적은 키만 기본값을 덮는다. `interval_min` 을 바꾸면 `install` 을 다시 부른다.
+- 설정 `~/.ai-harness/system-cleanup/config.json`: `process_mode`·`worktree_mode`(`auto`|`dry-run`), `worktree_dry_run_until`(epoch), `thresholds`, `interval_min`(기본 60), `cleanup_every_hours`(기본 24), `roots`·`extra_roots`, `emergency_disk_free_gb`(기본 10), `regen_extra`(다시 만들 수 있는 무시 파일 정규식), `landed_branch_patterns`·`landed_branch_days`(squash 판정에 볼 원격 브랜치), `scan_cache_hours`(기본 24), `scan_workers`(기본 6), `dev_process_patterns`·`watch_patterns`·`daemon_patterns`, `caches`([이름, 경로, 지우면 어떻게 되나, 쓰는 도구 패턴들]). 적은 키만 기본값을 덮는다. `interval_min` 을 바꾸면 `install` 을 다시 부른다.
 - 기록 `~/.ai-harness/system-cleanup/log.jsonl`(clean·would-clean·skip·notify·warn·error, 5MB 넘으면 `.1` 로 넘김), 마지막 점검과 7일치 매시간 수치(`history`, 앱별 메모리 상위 15개 포함)는 `state.json`. "자동 정리 뭐 했어?"에는 `report` 를 돌려 답한다 — log.jsonl 을 직접 훑지 않는다.

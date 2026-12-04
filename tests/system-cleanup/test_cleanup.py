@@ -48,7 +48,7 @@ def git_version():
 
 def config(**over):
     cfg = C.load_config()
-    cfg.update({"roots": [WORK], "worktree_idle_hours": 0, "scan_workers": 2})
+    cfg.update({"roots": [WORK], "worktree_idle_hours": 0, "scan_workers": 2, "_fresh": True})
     cfg.update(over)
     return cfg
 
