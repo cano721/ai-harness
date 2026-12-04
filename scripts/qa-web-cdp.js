@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// /web-qa 선택 CDP 어댑터(#726). Chromium 계열 브라우저가 CDP를 열어 두었고 사용자 브라우저 스킬이
+// /qa(web 대상) 선택 CDP 어댑터(#726). Chromium 계열 브라우저가 CDP를 열어 두었고 사용자 브라우저 스킬이
 // 페이지 안 스크립트 실행·네트워크 기록을 내주지 않을 때만 쓴다. 접속 주소는 설정으로만 받는다:
 //   --cdp-url <주소> > 환경 변수 WEB_QA_CDP_URL > 설정(--config, 없으면 ./qa.config.json)의 browser.cdp_url
 // 기본 주소·포트는 없다. 없으면 안내하고 exit 2.
-// 수집한 요청·응답은 scripts/web-qa.py record로 넘긴다 — 가림·기록 규칙은 그 한 곳에만 있다.
+// 수집한 요청·응답은 scripts/qa.py record로 넘긴다 — 가림·기록 규칙은 그 한 곳에만 있다.
 //
 //   tabs                                            열린 탭 목록
 //   text  --tab <키|번호>                            화면 글자
@@ -20,8 +20,8 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const WEB_QA = path.join(__dirname, 'web-qa.py');
-const USAGE = 'usage: web-qa-cdp.js <tabs|text|goto|click|act|api|shot> [--cdp-url URL] [--work DIR] [--config FILE] [--tab KEY] ...';
+const QA_PY = path.join(__dirname, 'qa.py');
+const USAGE = 'usage: qa-web-cdp.js <tabs|text|goto|click|act|api|shot> [--cdp-url URL] [--work DIR] [--config FILE] [--tab KEY] ...';
 
 function usage(msg) {
   process.stderr.write((msg ? msg + '\n' : '') + USAGE + '\n');
@@ -58,17 +58,17 @@ function cdpUrl(args, cfg) {
 const COMMANDS = ['tabs', 'text', 'goto', 'click', 'act', 'api', 'shot'];
 
 function record(args, cfg, name, title, req, status, bodyText) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'web-qa-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-'));
   try {
     const reqFile = path.join(tmp, 'req.json');
     const respFile = path.join(tmp, 'resp.txt');
     fs.writeFileSync(reqFile, JSON.stringify(req));
     fs.writeFileSync(respFile, bodyText || '');
-    const argv = [WEB_QA, 'record', '--dir', args.work || '.', '--name', name, '--title', title || name,
+    const argv = [QA_PY, 'record', '--dir', args.work || '.', '--name', name, '--title', title || name,
       '--request', reqFile, '--status', String(status), '--response', respFile, '--token-var', req.tokenVar || 'TOKEN'];
     if (args.config) argv.push('--config', args.config);
     const r = spawnSync('python3', argv, { encoding: 'utf8' });
-    if (r.status !== 0) process.stderr.write(r.stderr || 'web-qa.py record failed\n');
+    if (r.status !== 0) process.stderr.write(r.stderr || 'qa.py record failed\n');
     else process.stdout.write(r.stdout);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -151,7 +151,7 @@ async function main() {
         let parsed = body; try { parsed = body == null ? undefined : JSON.parse(body); } catch (e) { /* 문자열 본문 */ }
         const headers = args.noauth ? { 'Content-Type': 'application/json' } : { Authorization: 'Bearer x', 'Content-Type': 'application/json' };
         record(args, cfg, args.name, args.title, { method: args.method, url: args.url, headers, body: parsed, tokenVar }, r.s, r.t);
-        console.log(`[${args.name}] ${args.method} ${args.url} -> ${r.s} (기록: web-qa.py record)`);
+        console.log(`[${args.name}] ${args.method} ${args.url} -> ${r.s} (기록: qa.py record)`);
         break;
       }
       case 'shot': {

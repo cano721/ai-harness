@@ -43,7 +43,8 @@
       "desc": "운영 중에 생긴 에러를 다룹니다.",
       "items": [
         { "id": "skills/autofix", "since": "0.50.0", "run": "repo", "title": "자동 수정", "summary": "모니터링 도구에 쌓인 운영 에러를 고쳐 PR을 만들고, 배포 뒤 다시 나오지 않는지 확인합니다.", "ask": "운영 에러 보고 고쳐줘", "view": "list:autofix" },
-        { "id": "skills/web-qa", "since": "0.110.0", "run": "global", "title": "웹 QA", "summary": "여러 웹 시스템이 엮인 기능을 직접 조작해 검증하고, 캡처·curl·가린 응답을 붙인 이슈 초안 보드를 만듭니다.", "ask": "이 기능 QA 해줘" }
+        { "id": "skills/qa", "since": "0.112.0", "run": "global", "title": "QA", "summary": "웹·앱·API·데스크톱 대상의 기능을 직접 조작해 검증하고, 캡처·curl·가린 응답을 붙인 이슈 초안 보드를 만듭니다.", "ask": "이 기능 QA 해줘" },
+        { "id": "skills/web-qa", "since": "0.110.0", "run": "global", "title": "웹 QA (옛 이름)", "summary": "/qa의 web 대상 별칭입니다. /qa로 안내하며 v0.115.0에서 제거됩니다.", "ask": "이 웹 기능 QA 해줘" }
       ]
     },
     {

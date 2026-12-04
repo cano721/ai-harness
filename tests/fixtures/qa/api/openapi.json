@@ -1,0 +1,14 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Acme Members API", "version": "1.0.0" },
+  "paths": {
+    "/v1/members": {
+      "get": { "summary": "회원 목록", "responses": { "200": { "description": "ok" }, "401": { "description": "no token" } } },
+      "post": { "summary": "회원 생성", "responses": { "201": { "description": "created" }, "400": { "description": "invalid" } } }
+    },
+    "/v1/members/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "delete": { "summary": "회원 삭제", "responses": { "204": { "description": "deleted" }, "404": { "description": "not found" } } }
+    }
+  }
+}
