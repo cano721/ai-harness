@@ -15,8 +15,9 @@
   상태가 바뀔 때마다 {"ev": "changed"} 한 줄을 받는다 — 보드는 그때 SSE 비교를 깨운다).
 보드 쪽은 HostClient가 Residents와 같은 메서드로 감싼다.
 - 버전: host.json에 proto(대화 형식 정수)·version(플러그인)·script(이 파일 절대 경로)를 남긴다. 플러그인이 업데이트돼 보드의
-  script와 다르면, 살아 있는 세션이 없을 때 보드가 옛 호스트를 끄고 새로 띄운다. 세션이 있으면 proto가 같을 때만 계속 쓰고
-  화면에 "이전 버전 호스트가 세션을 쥐고 있음"을 보인다(proto가 다르면 부르지 않고 안내만). 사람이 끄려면 `board.sh host-stop`.
+  script와 다르면, 쥔 세션이 없거나 모두 쉬고 있을 때(residents.json state=="idle") 보드가 옛 호스트를 끄고 새로 띄우며 새 호스트가
+  같은 id로 --resume해 이어 쥔다(proto와 무관). 진행 중·대기 중이거나 state가 없는 세션이 있으면 미루고 "업데이트 적용 대기"를
+  보이며(proto가 같을 때만 그동안 계속 쓴다) 5초마다 다시 본다. 사람이 끄려면 `board.sh host-stop`.
 """
 import fcntl, hashlib, json, os, secrets, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
@@ -299,8 +300,10 @@ class HostClient:
         self._sub = None
         self._local = (None, None)
         self._verified = None
-        self._stale = None  # 이전 버전 호스트가 세션을 쥐고 있을 때의 안내
-        self._vet_lock = threading.RLock()
+        self._stale = None  # 옛 호스트 교체를 미룰 때의 안내
+        # 교체 판단·SIGTERM·종료 대기와 _call·ensure를 직렬화한다 — idle 판정 뒤 끼어든 입력이 옛 호스트로 가거나 사라지지 않게.
+        # 잠금 순서: _swap_lock → _spawn_lock
+        self._swap_lock = threading.RLock()
         self.wanted = False
 
     def start_watch(self):
@@ -364,8 +367,8 @@ class HostClient:
     # ---- 버전(플러그인이 업데이트돼 호스트가 옛 경로에서 돌 때) ----
     def _host(self):
         """_info에 버전 확인을 더한다. 이 보드가 부를 수 있는 호스트면 info, 아니면 None.
-        proto·script가 같으면 그대로. 다르면: 살아 있는 세션이 없을 때 옛 호스트를 끄고 None(새로 띄우게),
-        세션이 있으면 proto가 같을 때만 계속 쓰고 안내를 남긴다. proto가 다르면 부르지 않고 안내만(None)."""
+        proto·script가 같으면 그대로. 다르면: 살아 있는 세션이 없거나 모두 idle이면 옛 호스트를 끄고 None(새로 띄우게 —
+        새 호스트가 같은 id로 이어 쥔다). 아니면 교체를 미루고 대기 안내를 남기며, proto가 같을 때만 계속 쓴다(다르면 None)."""
         info = self._info()
         if not info:
             self._stale = None
@@ -373,36 +376,35 @@ class HostClient:
         if info.get("proto") == PROTO and os.path.realpath(str(info.get("script") or "")) == SCRIPT:
             self._stale = None
             return info
-        with self._vet_lock:
+        with self._swap_lock:
             key = (info["pid"], info.get("started"))
             if self._stale and self._stale["key"] == key and time.time() - self._stale["at"] < 5:
                 return info if self._stale["keep"] else None
-            if not self._registry_live():
+            if self._registry_idle():
                 self._retire(info)
                 self._stale = None
                 return None
             keep = info.get("proto") == PROTO
-            ver = info.get("version") or "알 수 없음"
-            msg = (f"이전 버전 호스트({ver})가 상주 세션을 쥐고 있음 — 세션을 끝내면 새 버전으로 바뀜" if keep else
-                   f"이전 버전 호스트({ver})가 상주 세션을 쥐고 있어 보드에서 다룰 수 없음 — "
-                   "board.sh host-stop으로 끄면 새 버전 호스트가 같은 세션을 이어 쥠")
-            self._stale = {"key": key, "at": time.time(), "keep": keep, "version": info.get("version"), "message": msg}
+            self._stale = {"key": key, "at": time.time(), "keep": keep, "version": info.get("version"),
+                           "message": "업데이트 적용 대기 — 진행 중인 작업이 끝나면 자동으로 바뀜"}
             return info if keep else None
 
-    def _registry_live(self):
-        """기록(residents.json)에서 아직 살아 있는 세션 프로세스 수 — 옛 호스트를 부르지 않고 센다."""
+    def _registry_idle(self):
+        """기록(residents.json)에서 아직 살아 있는 세션이 없거나 모두 state=="idle"인지 — 옛 호스트를 부르지 않고 본다.
+        state가 없으면 쉬는지 알 수 없으므로 idle로 보지 않는다."""
         try:
             with open(os.path.join(self.data, "board", "residents.json"), encoding="utf-8") as f:
                 reg = json.load(f)
         except (OSError, ValueError):
-            return 0
+            return True
         if not isinstance(reg, dict):
-            return 0
-        return sum(1 for sid, r in reg.items() if isinstance(r, dict) and isinstance(r.get("pid"), int)
-                   and hresident._alive_with(r["pid"], sid))
+            return True
+        return all(r.get("state") == "idle" for sid, r in reg.items() if isinstance(r, dict)
+                   and isinstance(r.get("pid"), int) and hresident._alive_with(r["pid"], sid))
 
     def _retire(self, info, wait=8.0):
-        """세션이 없는 옛 호스트를 끈다(SIGTERM → 호스트가 소켓·기록을 지우고 끝남)."""
+        """세션이 없거나 모두 쉬는 옛 호스트를 끈다(SIGTERM → 호스트가 세션 stdin을 닫고 소켓·기록을 지우고 끝남,
+        사람이 끝낸 것으로 기록하지 않아 새 호스트가 같은 id로 이어 쥔다)."""
         try:
             os.kill(info["pid"], signal.SIGTERM)
         except OSError:
@@ -416,32 +418,34 @@ class HostClient:
             time.sleep(0.05)
 
     def notice(self):
-        """보드 화면에 보일 안내(이전 버전 호스트) 또는 None."""
+        """보드 화면에 보일 안내(옛 호스트 교체 대기) 또는 None."""
         s = self._stale
         return {"message": s["message"], "version": s["version"], "readonly": not s["keep"]} if s else None
 
     def _call(self, req, spawn):
         """연결부터 못 한 경우에만 호스트를 띄워 다시 보낸다. 보낸 뒤 답을 못 받았으면 다시 보내지 않는다 —
-        호스트가 이미 처리했을 수 있어(같은 글이 두 번, 새 세션이 둘) 오류로 돌려준다."""
-        info = self._host()
-        if info:
-            try:
-                return self._rpc(info, req)
-            except _Unreachable:
-                pass
-        if not spawn:
-            raise OSError("no host")
-        if self._stale and not self._stale["keep"]:
-            raise OSError(self._stale["message"])
-        info = self.ensure()
-        if not info:
-            raise OSError("host did not start")
-        return self._rpc(info, req)
+        호스트가 이미 처리했을 수 있어(같은 글이 두 번, 새 세션이 둘) 오류로 돌려준다.
+        옛 호스트 교체와 같은 잠금 안에서 돌아, 교체 도중 들어온 요청은 교체가 끝난 뒤 새 호스트로 간다."""
+        with self._swap_lock:
+            info = self._host()
+            if info:
+                try:
+                    return self._rpc(info, req)
+                except _Unreachable:
+                    pass
+            if not spawn:
+                raise OSError("no host")
+            if self._stale and not self._stale["keep"]:
+                raise OSError(self._stale["message"])
+            info = self.ensure()
+            if not info:
+                raise OSError("host did not start")
+            return self._rpc(info, req)
 
     def ensure(self):
         """호스트가 없으면 분리해서 띄우고 받을 준비가 될 때까지(5초) 기다린다. 부를 수 없는 옛 호스트가
         세션을 쥐고 있으면 띄우지 않는다(잠금에 막혀 어차피 뜨지 못한다)."""
-        with self._spawn_lock:
+        with self._swap_lock, self._spawn_lock:
             self.wanted = True
             info = self._host()
             if info and self._ping(info):
@@ -475,7 +479,7 @@ class HostClient:
     def _subscribe_loop(self):
         """호스트의 변경 알림을 보드 SSE로 잇는다. 호스트가 죽으면(보드가 열려 있는 동안) 다시 띄운다.
         띄우거나 붙지 못하면 1초부터 60초까지 늘려 가며 다시 시도한다(뜨자마자 죽는 호스트를 계속 띄우지 않게).
-        옛 버전 호스트에 붙어 있으면 5초마다 다시 확인해, 세션이 다 끝나면 끄고 새 버전으로 바꾼다."""
+        옛 버전 호스트에 붙어 있으면 5초마다 다시 확인해, 쥔 세션이 모두 쉬면 끄고 새 버전으로 바꾼다."""
         delay = 1.0
         while not self._stopped:
             stale_before = self._stale
@@ -501,7 +505,7 @@ class HostClient:
                                 line, buf = _read_line(s, buf)
                             except socket.timeout:
                                 buf = b""
-                                if self._stale and self._host() is None:  # 옛 호스트의 세션이 끝나 껐다
+                                if self._stale and self._host() is None:  # 옛 호스트의 세션이 모두 쉬어 껐다
                                     break
                                 continue
                             if line is None:
