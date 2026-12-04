@@ -104,6 +104,7 @@ workflow-publish-ui
 workflow-polish-layout
 workflow-polish-review
 board-guide
+board-setup-resident
 workflow-runs
 workflow-publish-ui-backstop
 workflow-polish-measure

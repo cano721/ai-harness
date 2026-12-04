@@ -4096,9 +4096,11 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   const LVL = Object.fromEntries(LEVELS);
   const LEVEL_DESC = { pr: 'PR까지 만들고 병합·배포는 내가 합니다.', merge: '조건이 맞으면 러너가 병합하고 병합 커밋의 CI까지 봅니다.', deploy: '병합 뒤 저장소의 배포 확인·스모크 명령까지 돌립니다.' };
   let sdata = null, sfetchedAt = 0, serr = null, sver = 0; // sver: 화면에서 먼저 바꾼 횟수 — 그 전에 떠난 응답은 버린다
+  // 저장소 사실 변경 세션이 도는 동안(작업 중·답해야 함)은 상태 변화 이벤트가 없어도 짧게 다시 읽는다.
+  const sLive = () => !!sdata && (sdata.repos || []).some((r) => r.change && ['running', 'needs_human', 'starting'].includes(r.change.state));
   async function loadSettings(force) {
     if (!SERVER) return;
-    if (!force && sdata && Date.now() - sfetchedAt < 15000) return;
+    if (!force && sdata && Date.now() - sfetchedAt < (sLive() ? 4000 : 15000)) return;
     const ver = sver;
     try { const r = await fetch('/settings?t=' + encodeURIComponent(TOKEN)); if (!r.ok) throw new Error(`HTTP ${r.status}`); const d = await r.json(); if (ver !== sver) return; sdata = d; sfetchedAt = Date.now(); serr = null; } catch (e) { if (ver !== sver) return; serr = e.message; }
     if (view === 'settings') renderAll();
@@ -5563,6 +5565,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     renderAll();
     setInterval(() => { if (((view === 'list' && tab === 'autofix') || (view === 'settings' && stab === 'autofix')) && !document.hidden) loadAutofix(false); }, 15000);
     setInterval(() => { if (view === 'settings' && stab === 'skills' && !document.hidden) loadSkills(false); }, 4000);
+    setInterval(() => { if (view === 'settings' && stab !== 'skills' && !document.hidden && sLive()) loadSettings(false); }, 4000);
     setInterval(() => { if (!document.hidden) loadIssueAuto(false); }, 15000);  // 이슈 감시 탭·설정에선 15초, 다른 화면에선 60초마다(새 처리 결과 토스트)
     refresh().then(() => { loadSettings(true); loadAutofix(true); loadRefs(true); loadIssueAuto(true); }).catch(fail);
     loadChanges();

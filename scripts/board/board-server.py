@@ -1538,7 +1538,7 @@ def autofix_setup(repo):
 
 def settings_state():
     changes = _load(CHANGES) or {}
-    by_sid = {i.get("sid"): i for i in (_cache["data"] or {}).get("items", []) if i.get("sid")}
+    by_sid = _items_by_sid((_cache["data"] or {}).get("items", []))
     cfg = hsettings.user_config()
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:  # 저장소마다 git을 여러 번 부른다 — 저장소가 많으면 차례로 읽는 데 수 초 걸린다
@@ -1611,21 +1611,28 @@ def request_facts_change(req):
         return {"ok": False, "message": err}
     row = hsettings.read_repo(change["repo"])
     name = f"하네스 설정: {os.path.basename(change['repo'])} 저장소 사실"
-    res = new_bg(change["repo"], hsettings.prompt_for_facts(change, row), name=name)
-    if not res["ok"]:
+    res = RESIDENTS.start(change["repo"], hsettings.prompt_for_facts(change, row), name=name)  # 상주 세션 — 질문이 보드 질문 카드로 온다(#750)
+    if not res.get("ok"):
         return res
-    sid = None
-    try:  # 방금 띄운 세션 찾기(이름으로)
-        agents = json.loads(claude(["agents", "--json", "--all"], change["repo"], timeout=15).stdout)
-        sid = next((a["sessionId"] for a in sorted(agents, key=lambda a: -(a.get("startedAt") or 0)) if a.get("name") == name), None)
-    except Exception:
-        pass
+    sid = _resident_sid(res)
     with _marks_lock:
         changes = _load(CHANGES) or {}
         changes[change["repo"]] = {"sid": sid, "facts": change["facts"], "at": utc()}
         _save(CHANGES, changes)
     _cache["data"] = None
-    return {"ok": True, "message": "저장소 사실 변경 세션을 띄움 — draft PR을 병합해야 반영됨"}
+    return {**res, "message": "저장소 사실 변경 세션을 띄움 — 질문은 보드 질문 카드로 답하고, draft PR을 병합해야 반영됨"}
+
+
+def _resident_sid(res):
+    rid = res.get("id") or ""
+    return rid[len("res|"):] if rid.startswith("res|") else None
+
+
+def _items_by_sid(items):
+    """작업 목록 항목과 보드 상주 세션을 sid로 묶는다. 같은 sid는 상주 쪽이 이긴다(with_residents와 같은 규칙)."""
+    by_sid = {i.get("sid"): i for i in items if i.get("sid")}
+    by_sid.update({i["sid"]: i for i in RESIDENTS.items() if i.get("sid")})
+    return by_sid
 
 
 def live_skill_sessions():
@@ -1634,12 +1641,12 @@ def live_skill_sessions():
     recs = SKILLS.sessions()
     live, ended = {}, []
     if recs:
-        by_sid = {i.get("sid"): i for i in (status() or {}).get("items", []) if i.get("sid")}
+        by_sid = _items_by_sid((status() or {}).get("items", []))
         for key, rec in recs.items():
             it = by_sid.get(rec.get("sid"))
             state = it.get("state") if it else "gone"
             if not it and not rec.get("sid") and time.time() - (rec.get("at") or 0) < SKILL_SESSION_GRACE:
-                state = "starting"  # 이름으로 sid를 아직 못 찾음 — 잠깐 기다린다
+                state = "starting"  # sid 없이 남은 예전(--bg) 기록 — 잠깐 기다린다
             if state in ("running", "needs_human", "starting"):
                 live[key] = {"state": state, "action": rec.get("action"), "item_id": it.get("id") if it else None}
             else:
@@ -1693,18 +1700,12 @@ def skill_session(req):
     if err:
         return {"ok": False, "message": err}
     home = os.path.expanduser("~")
-    res = new_bg(home, prompt, name=label)
-    if not res["ok"]:
+    res = RESIDENTS.start(home, prompt, name=label)  # 상주 세션 — 지시문이 묻는 도구 선택을 보드 질문 카드로 답한다(#750)
+    if not res.get("ok"):
         return res
-    sid = None
-    try:  # 방금 띄운 세션 찾기(이름으로)
-        agents = json.loads(claude(["agents", "--json", "--all"], home, timeout=15).stdout)
-        sid = next((a["sessionId"] for a in sorted(agents, key=lambda a: -(a.get("startedAt") or 0)) if a.get("name") == label), None)
-    except Exception:
-        pass
-    SKILLS.record_session(kind, name, action, sid, label)
+    SKILLS.record_session(kind, name, action, _resident_sid(res), label)
     _cache["data"] = None
-    return {"ok": True, "message": "설정 세션을 띄움 — 작업 화면에서 답하세요"}
+    return {**res, "message": "설정 세션을 띄움 — 질문은 보드 작업 현황의 질문 카드로 답하세요"}
 
 
 # ---- 대화(transcript) ----
