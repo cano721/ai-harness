@@ -31,6 +31,16 @@
 
 처음 `managed_files`를 지원하는 버전으로 동기화하는 기존 프로젝트는, 기존 파일을 `untracked`로 안전하게 취급합니다. 따라서 기존 프로젝트 지식이나 사용자 수정이 자동으로 사라지지 않습니다. 설정 자체를 바꾸려면 `/harness-init --reconfigure`를 사용하고, 인자 없이 실행하면 동기화·설정 변경·둘 다 중 선택할 수 있습니다.
 
+<a id="repo-kind"></a>
+기획 저장소와 그 저장소를 따르는 코드 저장소는 manifest의 선택 필드로 표시합니다. init·sync는 이 필드를 묻거나 쓰지 않고 그대로 두며, sync는 `scripts/harness-manifest.sh validate`로 형식 위반만 보고합니다. 형식·판정 규칙은 [설정 › 저장소 종류](configuration.md#repo-kind)에 있습니다.
+
+| 무엇 | 어디 | 누가 |
+|---|---|---|
+| 저장소 종류: `kind` | `harness.json` `kind`: `code`(생략 시) \| `product` | 팀(PR) |
+| 기획 저장소 안에서 코드 규칙을 적용할 경로 | `harness.json` `code_paths`(글롭 배열, `kind:"product"` 전용) | 팀(PR) |
+| 기획 저장소와 연결된 코드 저장소 | `harness.json` `code_repos`: `"workspace"` \| 경로 배열(`kind:"product"` 전용) | 팀(PR) |
+| 코드 저장소가 따르는 기획 저장소 | `harness.json` `product_repo`: `{path, policy_glob, branch:"same-as-code"}`(코드 저장소 전용) | 팀(PR) |
+
 <a id="feature-delivery"></a>
 
 ## 기능 개발 흐름: `/implement-feature`
