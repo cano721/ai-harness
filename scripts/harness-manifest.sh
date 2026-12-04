@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# manifest(.ai-harness/harness.json)의 저장소 종류 필드를 검증하고 판정한다(#763).
+#   기획 저장소: kind:"product", code_paths(그 아래는 코드 규칙), code_repos("workspace" 또는 경로 목록)
+#   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
+# 형식만 본다 — code_repos·product_repo.path가 실제로 있는지는 소비처(#764)가 판단한다. manifest는 고치지 않는다.
+# init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
+
+usage() {
+  printf 'usage: %s <validate|kind|classify> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  exit 2
+}
+
+# 위반 목록·종류·code_paths를 jq 한 번으로 만든다. 첫 줄이 invalid면 나머지 줄은 위반, valid면 kind와 code_paths다.
+# shellcheck disable=SC2016  # jq 프로그램이라 $변수는 jq 쪽 변수다
+FACTS_JQ='
+def nonempty: type == "string" and length > 0;
+def violations:
+  if type != "object" then ["(root): must be a JSON object"] else
+  (if has("kind") then .kind else "code" end) as $kind
+  | [
+      (if has("kind") and (.kind != "code" and .kind != "product")
+        then "kind: must be \"code\" or \"product\" (got \(.kind | tojson))" else empty end),
+      (if has("code_paths") then
+        (if $kind != "product" then "code_paths: allowed only with kind \"product\"" else empty end),
+        (if (.code_paths | type) != "array" then "code_paths: must be an array of relative glob strings"
+         else .code_paths[]
+           | select((nonempty | not) or startswith("/") or (split("/") | any(. == "..")))
+           | "code_paths: invalid entry \(tojson) (non-empty relative path, no leading / or .. segment)"
+         end)
+       else empty end),
+      (if has("code_repos") then
+        (if $kind != "product" then "code_repos: allowed only with kind \"product\"" else empty end),
+        (if .code_repos == "workspace" then empty
+         elif (.code_repos | type) == "array" then
+           (.code_repos[] | select(nonempty | not) | "code_repos: invalid entry \(tojson) (non-empty path string required)")
+         else "code_repos: must be \"workspace\" or an array of paths (got \(.code_repos | tojson))" end)
+       else empty end),
+      (if has("product_repo") then
+        (if $kind == "product" then "product_repo: not allowed with kind \"product\" (code repositories only)" else empty end),
+        (if (.product_repo | type) != "object" then "product_repo: must be an object {path, policy_glob, branch}"
+         else
+           (if (.product_repo.path | nonempty) then empty else "product_repo.path: required non-empty string" end),
+           (if (.product_repo.policy_glob | nonempty) then empty else "product_repo.policy_glob: required non-empty string" end),
+           (if (.product_repo | has("branch")) and .product_repo.branch != "same-as-code"
+             then "product_repo.branch: must be \"same-as-code\" or omitted (got \(.product_repo.branch | tojson))" else empty end)
+         end)
+       else empty end)
+    ]
+  end;
+violations as $v
+| if ($v | length) > 0 then "invalid", ($v[] | "harness.json: \(.)")
+  else "valid", (.kind // "code"), ((.code_paths // [])[])
+  end
+'
+
+# 앞의 ./를 뗀다(여러 번 붙어 있어도).
+strip_dot() {
+  local p="$1"
+  while [[ "$p" == ./* ]]; do p="${p#./}"; done
+  printf '%s' "$p"
+}
+
+# code_paths 패턴 하나와 경로를 맞춘다. bash 셸 글롭이라 *가 /도 넘고(** 는 * 와 같다), 패턴이 디렉터리(pat 또는 pat/)면
+# 그 아래 전부가 맞는다.
+path_matches() { # path pattern
+  local path="$1" pat base
+  pat="$(strip_dot "$2")"
+  base="${pat%/}"
+  # shellcheck disable=SC2053  # 오른쪽은 code_paths 글롭이라 따옴표 없이 패턴으로 맞춘다
+  [[ $path == $pat || $path == $base || $path == $base/* ]]
+}
+
+command_name="${1:-}"
+[[ -n "$command_name" ]] || usage
+shift
+case "$command_name" in validate|kind|classify) ;; *) usage ;; esac
+
+root=""
+path=""
+has_path=false
+while (($#)); do
+  case "$1" in
+    --root) (($# >= 2)) || usage; root="$2"; shift 2 ;;
+    --path) (($# >= 2)) || usage; path="$2"; has_path=true; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ -n "$root" ]] || usage
+if [[ "$command_name" == classify ]]; then
+  [[ "$has_path" == true && -n "$path" ]] || usage
+else
+  [[ "$has_path" == false ]] || usage
+fi
+
+manifest="$root/.ai-harness/harness.json"
+[[ -f "$manifest" ]] || {
+  printf 'harness manifest not found: %s\n' "$manifest" >&2
+  usage
+}
+
+facts="$(jq -r "$FACTS_JQ" "$manifest" 2>/dev/null)" || {
+  printf 'harness.json: (root): not valid JSON\n' >&2
+  exit 1
+}
+status="${facts%%$'\n'*}"
+rest=""
+[[ "$facts" != *$'\n'* ]] || rest="${facts#*$'\n'}"
+
+if [[ "$status" == invalid ]]; then
+  printf '%s\n' "$rest" >&2
+  exit 1
+fi
+
+kind="${rest%%$'\n'*}"
+case "$command_name" in
+  validate) ;;
+  kind) printf '%s\n' "$kind" ;;
+  classify)
+    if [[ "$kind" != product ]]; then
+      printf 'code\n'
+      exit 0
+    fi
+    path="$(strip_dot "$path")"
+    patterns=""
+    [[ "$rest" != *$'\n'* ]] || patterns="${rest#*$'\n'}"
+    if [[ -n "$patterns" ]]; then
+      while IFS= read -r pattern; do
+        if path_matches "$path" "$pattern"; then
+          printf 'code\n'
+          exit 0
+        fi
+      done <<<"$patterns"
+    fi
+    printf 'policy\n'
+    ;;
+esac

@@ -107,6 +107,33 @@ HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안�
 HM_IMPACT_HINT_DAYS=30
 ```
 
+<a id="repo-kind"></a>
+
+## 저장소 종류 (`harness.json`)
+
+정책 문서를 담는 기획 저장소와, 그 정책을 따르는 코드 저장소를 `.ai-harness/harness.json`의 선택 필드로 표시합니다. 필드가 없으면 코드 저장소이고 지금과 똑같이 동작합니다.
+
+```json
+// 기획 저장소
+"kind": "product",
+"code_paths": ["prototype/**", "tools/"],
+"code_repos": "workspace"
+
+// 코드 저장소
+"product_repo": { "path": "../acme-product", "policy_glob": "policies/**/*.md", "branch": "same-as-code" }
+```
+
+| 필드 | 어느 저장소 | 값 |
+|---|---|---|
+| `kind` | 모두 | `"code"`(생략 시 기본) \| `"product"` |
+| `code_paths` | `kind:"product"`만 | 코드 규칙을 적용할 경로의 글롭 배열. 빈 문자열·절대 경로·`..` 세그먼트는 쓸 수 없습니다. 맞지 않는 경로는 기획 규칙 대상입니다 |
+| `code_repos` | `kind:"product"`만 | `"workspace"`(workspace 멤버 목록) 또는 경로 배열 |
+| `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
+
+- **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
+- **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
+- `/harness-init`과 sync는 이 필드를 묻거나 쓰지 않고 그대로 보존합니다. sync는 `validate` 위반을 보고만 하고 manifest를 고치지 않습니다. 이 필드가 생성물에 주는 효과는 #764에서 다룹니다.
+
 <a id="issue-source"></a>
 
 ## 이슈 소스 (`scripts/issue-source.sh`)
