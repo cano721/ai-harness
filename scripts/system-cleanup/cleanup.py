@@ -5,8 +5,7 @@
   report [--days N]        사람용 보고: 판정·기준 대비 수치·24시간 추이·자동 실행 상태·N일(기본 7) 동안 한 일·남은 후보·메모리 사용 현황
   memory                   메모리 사용 현황만: 구성(앱·고정·압축·캐시·여유)·구분별 합계·앱별 합계와 24시간 증감
   status [--json]          메모리·스왑·디스크 현황과 메모리 큰 프로세스
-  scan [--json] [--fresh]  정리 후보 (auto=자동 정리 대상, manual=확인 후, keep=건드리지 않음, info=알림만)
-                           --fresh: 하루 동안 다시 쓰는 저장소 목록·캐시 크기를 새로 잰다
+  scan [--json]            정리 후보 (auto=자동 정리 대상, manual=확인 후, keep=건드리지 않음, info=알림만)
   clean --auto [--dry-run] auto 후보만 정리
   clean --ids a,b          고른 후보만 다시 판정해 정리 (전체를 다시 훑지 않는다. info·keep 은 정리 안 함)
   watch                    예약 실행용. auto 정리 + 기준 넘으면 알림
@@ -99,7 +98,6 @@ DEFAULT_CONFIG = {
     # 브랜치 커밋이 원격에 없어도 squash 머지로 내용이 이미 들어간 원격 브랜치를 찾을 때 볼 이름
     "landed_branch_patterns": [r"^(main|master|develop)$", r"^(release|hotfix)/"],
     "landed_branch_days": 90,
-    "scan_cache_hours": 24,     # 저장소 목록·캐시 크기를 다시 쓰는 시간
     "scan_workers": 6,
     "process_idle_hours": 1,
     "cache_min_gb": 1,
@@ -905,45 +903,9 @@ def search_roots(cfg):
 SKIP_DIRS = {"node_modules", "build", ".gradle", "dist", ".next", "target", ".venv", "venv", "__pycache__", ".git"}
 
 
-SCAN_CACHE = os.path.join(STATE_DIR, "scan-cache.json")  # state.json 과 나눠 예약 실행 기록을 덮지 않게
-
-
-def _scan_cache():
-    try:
-        with open(SCAN_CACHE, encoding="utf-8") as f:
-            return json.load(f) or {}
-    except Exception:
-        return {}
-
-
-def _save_scan_cache(key, value):
-    sc = _scan_cache()
-    sc[key] = {"t": time.time(), "v": value}
-    try:
-        save_json(SCAN_CACHE, sc)
-    except Exception:
-        pass
-
-
-def _cached(cfg, key):
-    if cfg.get("_fresh"):
-        return None
-    e = _scan_cache().get(key)
-    if e and time.time() - e.get("t", 0) < cfg["scan_cache_hours"] * 3600:
-        return e.get("v")
-    return None
-
-
 def repos(cfg):
-    """워크트리를 가진 저장소. 폴더를 4단계까지 훑어 6초쯤 걸려 하루 동안 다시 쓴다.
-    새 워크트리는 저장소의 git worktree list 로 매번 보이므로 놓치지 않는다(새로 받은 저장소만 하루 늦게 보인다)."""
-    roots = search_roots(cfg)
-    hit = _cached(cfg, "repos")
-    if hit and hit.get("roots") == roots:
-        return [r for r in hit["repos"] if os.path.isdir(os.path.join(r, ".git"))]
-    found = _walk_repos(roots)
-    _save_scan_cache("repos", {"roots": roots, "repos": found})
-    return found
+    """워크트리를 가진 저장소. 매번 폴더를 새로 훑는다 — 지난 결과를 다시 쓰면 새로 받은 저장소의 워크트리를 놓친다."""
+    return _walk_repos(search_roots(cfg))
 
 
 def _walk_repos(roots):
@@ -1190,7 +1152,7 @@ def worktree_candidates(cfg, only=None):
 # ---------- 후보: 캐시·앱 ----------
 
 def cache_candidates(cfg, only=None):
-    """캐시 크기는 천천히 바뀌어 하루 동안 잰 값을 다시 쓴다(정리한 캐시는 다음에 새로 잰다)."""
+    """캐시 크기는 매번 새로 잰다. 여러 개를 같이 재서 시간을 줄인다."""
     items, seen = [], set()
     for label, p, reason, busy in cfg["caches"]:
         path = os.path.realpath(os.path.expanduser(p))
@@ -1198,12 +1160,9 @@ def cache_candidates(cfg, only=None):
             continue
         seen.add(path)
         items.append((label, p, reason, busy, path))
-    sizes = dict((_cached(cfg, "cache_sizes") or {}) if only is None else {})
-    todo = [it[4] for it in items if it[4] not in sizes]
+    todo = [it[4] for it in items]
     with ThreadPoolExecutor(max_workers=max(1, int(cfg["scan_workers"]))) as ex:
-        sizes.update(zip(todo, ex.map(dir_size, todo)))
-    if todo and only is None:
-        _save_scan_cache("cache_sizes", sizes)
+        sizes = dict(zip(todo, ex.map(dir_size, todo)))
     cands = []
     for label, p, reason, busy, path in items:
         size = sizes.get(path, 0)
@@ -1379,9 +1338,6 @@ def clean(cands, cfg, dry_run, scheduled=False, emergency=False):
                 ok = True
             except Exception as e:
                 err = str(e)[:200]
-            sizes = dict((_scan_cache().get("cache_sizes") or {}).get("v") or {})
-            if sizes.pop(c["path"], None) is not None:
-                _save_scan_cache("cache_sizes", sizes)
         entry = {"action": "clean", "id": c["id"], "label": c["label"], "bytes": c["bytes"], "ok": ok, "err": err}
         if c["kind"] == "worktree":  # 되살릴 때 쓰도록
             entry.update({"repo": c["repo"], "branch": c.get("branch"), "head": c.get("head"),
@@ -1820,7 +1776,6 @@ def main():
         else:
             print_status(st, cfg)
     elif cmd == "scan":
-        cfg["_fresh"] = "--fresh" in args
         st = status()
         cands = scan(cfg, st)
         if "--json" in args:
