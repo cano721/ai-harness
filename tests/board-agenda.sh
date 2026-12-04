@@ -12,21 +12,16 @@ AG_GOOGLE="$ROOT/scripts/board/agenda/google/google_calendar.py"
 mkdir -p "$AG_T/bin" "$AG_DATA" "$HM_CLAUDE_SKILLS_DIR" "$HM_CODEX_SKILLS_DIR"
 cp -R "$AG_FIX/skills/." "$HM_CLAUDE_SKILLS_DIR/"
 # 보드 상태 수집이 실제 claude·orca를 부르지 않게 가짜를 둔다.
-# 가짜 claude: agents는 agents.json을 그대로, --bg는 인자(호출마다 한 줄)·cwd를 남기고 busy 세션 하나를 agents.json에 더한다(#525).
+# 가짜 claude: agents는 agents.json을 그대로, 그 밖(상주 세션 stream-json)은 tests/fixtures/board-resident/claude로 넘긴다(#525·#750).
+# 그 가짜는 실행 인자·stdin을 AG_STUB에 남기고, AG_HOLD 파일이 있는 동안 턴을 끝내지 않는다(설정 세션이 도는 동안을 보려고).
 printf '[]\n' >"$AG_T/agents.json"
+AG_STUB="$AG_T/stub.jsonl"; AG_HOLD="$AG_T/hold"
 cat >"$AG_T/bin/claude" <<EOF
 #!/usr/bin/env bash
 if [[ "\$1" == agents ]]; then cat "$AG_T/agents.json"; exit 0; fi
-if [[ "\$1" == --bg ]]; then
-  { printf '%s' "\$*" | tr '\n' ' '; echo; } >>"$AG_T/claude.log"; printf '%s\n' "\$PWD" >>"$AG_T/claude-cwd.log"
-  n="\$(wc -l <"$AG_T/claude.log" | tr -d ' ')"
-  jq --arg n "\$3" --arg sid "\$(printf 'cccccccc-0000-0000-0000-%012d' "\$n")" --argjson at "\$(date +%s)000" --arg cwd "\$PWD" \
-    '. + [{sessionId:\$sid, id:\$sid[0:8], kind:"background", status:"busy", state:"running", pid:4242, cwd:\$cwd, name:\$n, startedAt:\$at}]' \
-    "$AG_T/agents.json" >"$AG_T/agents.tmp" && mv "$AG_T/agents.tmp" "$AG_T/agents.json"
-  echo "backgrounded"; exit 0
-fi
-exit 1
+exec "$ROOT/tests/fixtures/board-resident/claude" "\$@"
 EOF
+chmod +x "$ROOT/tests/fixtures/board-resident/claude"
 cat >"$AG_T/bin/orca" <<'EOF'
 #!/usr/bin/env bash
 echo '{"ok":true,"result":{"runs":[],"workers":[]}}'
@@ -51,7 +46,7 @@ ag_board() {
   google_env env -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN JIRA_BASE_URL= \
     PATH="$AG_T/bin:$PATH" HARNESS_METRICS_DIR="$AG_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$AG_T/projects" \
     HARNESS_CLAUDE_SETTINGS="$AG_T/settings.json" BOARD_PORT="$AG_PORT" BOARD_NO_BROWSER=1 BOARD_IDLE_EXIT=0 \
-    BOARD_AGENDA_FETCH_TIMEOUT=3 BOARD_FULL_REFRESH_SECONDS=2 bash "$ROOT/scripts/board/board.sh" "$@"
+    BOARD_AGENDA_FETCH_TIMEOUT=3 BOARD_FULL_REFRESH_SECONDS=2 BOARD_STUB_LOG="$AG_STUB" BOARD_STUB_HOLD="$AG_HOLD" BOARD_HOST_IDLE=1 bash "$ROOT/scripts/board/board.sh" "$@"
 }
 AG_OPEN="$(ag_board open)"
 AG_URL="$(jq -r '.url' <<<"$AG_OPEN")"
@@ -471,7 +466,8 @@ pass "agenda guides and privacy notes are in place"
 ag_sess() { # 세션 요청 본문(JSON) → 응답 본문
   curl -s -X POST -H "Origin: $AG_BASE" -d "$(jq -cn --arg t "$AG_TOKEN" --argjson b "$1" '$b + {t: $t}')" "$AG_BASE/settings/skills/session"
 }
-ag_log_lines() { if [[ -f "$AG_T/claude.log" ]]; then wc -l <"$AG_T/claude.log" | tr -d ' '; else echo 0; fi; }
+ag_log_lines() { if [[ -f "$AG_STUB" ]]; then jq -s '[.[] | select(.argv)] | length' "$AG_STUB"; else echo 0; fi; }
+ag_stdin() { jq -rs '([.[] | select(.argv)] | first | .pid) as $p | [.[] | select(.pid == $p and .stdin) | .stdin | tostring] | join("\n")' "$AG_STUB"; }
 AG_SESS_JSON="$AG_DATA/board/skill-sessions.json"
 AG_RESPONSES="$AG_T/session-responses.txt"; : >"$AG_RESPONSES"
 mkdir -p "$HM_CLAUDE_SKILLS_DIR/needsetup" "$HM_CLAUDE_SKILLS_DIR/hintonly" "$HM_CLAUDE_SKILLS_DIR/badprompt" "$HM_CLAUDE_SKILLS_DIR/badprompt2"
@@ -488,20 +484,25 @@ assert_eq "true|null" "$(ag_src "$AG_OUT" needsetup setup_session)|$(ag_src "$AG
 assert_eq "false" "$(ag_src "$AG_OUT" google setup_session)" "the built-in google source offers no setup session"
 case "$AG_OUT" in *MARKER-525*) fail "the agenda response never carries the setup_prompt text" ;; esac
 
-# A1·A4·A7 스킬 소스: setup_prompt를 고정 머리말·꼬리말로 감싸고 1000자로 자른다. 브라우저 문자열은 넣지 않는다. 홈에서 claude --bg.
+# A1·A4·A7 스킬 소스: setup_prompt를 고정 머리말·꼬리말로 감싸고 1000자로 자른다. 브라우저 문자열은 넣지 않는다. 홈에서 상주 세션(--bg 아님, #750).
+: >"$AG_HOLD" # 설정 세션이 도는 동안(A2)을 보려고 턴을 붙잡아 둔다
 AG_RES="$(ag_sess '{"kind":"agenda","name":"needsetup","action":"setup","prompt":"INJECTED-525","hint":"INJECTED-525"}')"; echo "$AG_RES" >>"$AG_RESPONSES"
 assert_eq "true" "$(jq -r '.ok' <<<"$AG_RES")" "a skill source setup session starts"
-AG_LOG="$(sed -n 1p "$AG_T/claude.log")"
-assert_contains "$AG_LOG" "--bg --name 내 일정: 소스 설정 needsetup" "the session is named for the source id"
+AG_SID="$(jq -r '.id // empty' <<<"$AG_RES")"; AG_SID="${AG_SID#res|}"
+[[ -n "$AG_SID" ]] || fail "the response carries the resident id res|<sid> ($AG_RES)"
+for _ in $(seq 1 100); do [[ -n "$(ag_stdin 2>/dev/null)" ]] && break; sleep 0.1; done # 가짜 claude가 비동기로 떠서 첫 지시를 받을 때까지
+[[ -n "$(ag_stdin 2>/dev/null)" ]] || fail "the fake claude receives the setup prompt"
+assert_eq "false|내 일정: 소스 설정 needsetup" "$(jq -sr '[.[] | select(.argv)] | first | .argv | "\(index("--bg") != null)|\(.[index("--name") + 1])"' "$AG_STUB")" "the session is a resident session named for the source id"
+AG_LOG="$(ag_stdin)"
 assert_contains "$AG_LOG" "MARKER-525-PROMPT 준비 순서를 안내합니다." "the declared setup_prompt reaches the session (whitespace collapsed)"
 assert_contains "$AG_LOG" "일정 소스 needsetup의 [설정하기]로 띄운 세션입니다" "the server adds a fixed header"
 assert_contains "$AG_LOG" "대화로 받지 않" "the server adds the secret rule footer"
 case "$AG_LOG" in *TAIL-525*) fail "a setup_prompt over 1000 characters is cut" ;; esac
-case "$(<"$AG_T/claude.log")" in *INJECTED-525*) fail "browser text never reaches the agenda session prompt" ;; esac
-assert_eq "$HOME" "$(sed -n 1p "$AG_T/claude-cwd.log")" "the agenda setup session runs in the home folder"
+case "$(<"$AG_STUB")" in *INJECTED-525*) fail "browser text never reaches the agenda session prompt" ;; esac
+assert_eq "$HOME" "$(curl -s "$AG_BASE/status.json?t=$AG_TOKEN" | jq -r --arg id "res|$AG_SID" '[.items[] | select(.id == $id)] | first | .cwd')" "the agenda setup session runs in the home folder"
 
 # A2 기록과 상태: skill-sessions.json의 agenda:<id>, /agenda 소스의 session
-assert_eq "cccccccc-0000-0000-0000-000000000001 setup" "$(jq -r '.["agenda:needsetup"] | "\(.sid) \(.action)"' "$AG_SESS_JSON")" "the session is recorded under agenda:needsetup"
+assert_eq "$AG_SID setup" "$(jq -r '.["agenda:needsetup"] | "\(.sid) \(.action)"' "$AG_SESS_JSON")" "the resident session is recorded under agenda:needsetup"
 AG_OUT="$(ag_wait '(.sources[] | select(.id == "needsetup") | .session.state) == "running"')" || fail "a running setup session shows on the source: $AG_OUT"
 echo "$AG_OUT" >>"$AG_RESPONSES"
 assert_eq "setup|true" "$(ag_src "$AG_OUT" needsetup session.action)|$(ag_src "$AG_OUT" needsetup setup_session)" "the source carries the session action"
@@ -539,9 +540,8 @@ pass "agenda rejects a non-string setup_prompt"
 
 # A3 종료와 재조회: 세션이 끝나면 기록을 지우고, requires 파일이 생겼으면 연결할 수 있는 상태로 보인다.
 : >"$AG_DATA/needsetup-missing"
-printf '[]\n' >"$AG_T/agents.json"
+rm -f "$AG_HOLD" # 설정 세션의 턴이 끝난다
 # 작업 목록은 보는 화면이 있을 때만 뒤에서 다시 모은다(/status.json이 표시) — 화면처럼 작업 현황도 함께 읽는다.
-# 지문에 없는 가짜 agents.json 변화는 전체 수집 주기(위 ag_board의 BOARD_FULL_REFRESH_SECONDS=2)마다 보인다.
 AG_OUT=""
 for _ in $(seq 1 75); do
   curl -s -o /dev/null "$AG_BASE/status.json?t=$AG_TOKEN"
@@ -555,7 +555,7 @@ assert_eq "null" "$(jq -c '.["agenda:needsetup"]' "$AG_SESS_JSON")" "a finished 
 pass "agenda refreshes a source after its setup session ends"
 
 # A8 비밀 미노출: client secret이 지시문·기록·응답 어디에도 없다.
-for AG_F in "$AG_T/claude.log" "$AG_SESS_JSON" "$AG_DATA/board/actions.jsonl" "$AG_RESPONSES"; do
+for AG_F in "$AG_STUB" "$AG_SESS_JSON" "$AG_DATA/board/actions.jsonl" "$AG_RESPONSES"; do
   if grep -qs "fake-client-SECRET-xyz" "$AG_F"; then fail "the client secret never reaches $AG_F"; fi
 done
 pass "agenda setup sessions keep the client secret out of prompts, records and responses"
@@ -570,6 +570,8 @@ assert_contains "$AG_TPL" "x.fetching || x.session" "the agenda polls faster whi
 pass "agenda screen launches setup sessions through the shared launcher"
 
 rm -rf "$HM_CLAUDE_SKILLS_DIR/needsetup" "$HM_CLAUDE_SKILLS_DIR/hintonly" "$HM_CLAUDE_SKILLS_DIR/badprompt" "$HM_CLAUDE_SKILLS_DIR/badprompt2"
+# 끝난 상주 세션을 닫아 호스트(와 가짜 claude)가 남지 않게 한다.
+curl -s -X POST -H "Origin: $AG_BASE" -d "$(jq -cn --arg t "$AG_TOKEN" --arg id "res|$AG_SID" '{t: $t, id: $id, action: "end"}')" "$AG_BASE/action" >/dev/null
 
 ag_board stop >/dev/null
 

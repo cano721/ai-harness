@@ -200,7 +200,7 @@ command_stop() {
 }
 
 # 상주 세션 호스트(#364)를 끈다: 호스트가 세션 stdin을 닫고 끝낸다(대화 기록 유지, 사람이 끝낸 것으로 기록하지 않음).
-# 다음 호스트가 뜰 때(보드가 열려 있으면 곧바로) 같은 id로 --resume해 이어 쥔다. 이전 버전 호스트를 새 버전으로 바꿀 때 쓴다.
+# 다음 호스트가 뜰 때(보드가 열려 있으면 곧바로) 같은 id로 --resume해 이어 쥔다.
 command_host_stop() {
   local info="$BOARD_DIR/host/host.json" pid i
   pid="$(jq -r '.pid // empty | tostring' "$info" 2>/dev/null || true)"
