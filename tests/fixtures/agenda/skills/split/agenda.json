@@ -1,0 +1,6 @@
+{
+  "id": "split",
+  "name": "Split 요청함",
+  "fetch": ["bash", "fetch.sh"],
+  "delete": ["bash", "act.sh", "delete"]
+}
