@@ -1,0 +1,4 @@
+interface:
+  display_name: "Decision Needed"
+  short_description: "Collect open questions and undecided markers into a decision list with options, recommendation, owner, and due date."
+  default_prompt: "Use $decision-needed to collect the open decisions from: $ARGUMENTS"

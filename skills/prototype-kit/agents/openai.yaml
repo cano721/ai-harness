@@ -1,0 +1,4 @@
+interface:
+  display_name: "Prototype Kit"
+  short_description: "Create an HTML prototype starter folder under code_paths with design system tokens linked and a frame and menu per surface."
+  default_prompt: "Use $prototype-kit to create the prototype starter folder for: $ARGUMENTS"

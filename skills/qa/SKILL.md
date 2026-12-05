@@ -129,6 +129,8 @@ node "$ROOT/scripts/qa-web-cdp.js" shot --work <work> --tab a --file B13_목록.
 3. `python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json` → `missing media: none`·`empty curl refs: none`인지 확인한다.
 4. **Artifact로 게시**한다: `<work>/out/index.html`, files = `out/files.json`, capabilities `{db, downloads}`. 링크를 메모리(reference)에 남긴다. Artifact 도구가 없으면 `out/index.html` 경로를 준다.
 5. 사용자에게: 링크, 건수 요약(버그/개선, P1/P2/P3), P1 목록 한 줄씩, 확인 못 한 것, 테스트로 만든 데이터.
+6. 보드를 보인 뒤 한 번 묻는다: **페르소나로도 볼까요?(기본 아니오)**. 예라고 하면 같은 대상·환경·`<work>` 폴더를 `/persona-ux-check`로 넘긴다(페르소나가 과제대로 화면을 지나가며 막히는 곳을 보는 읽기 전용 점검으로, 버그 증거를 모으는 이 스킬과 다른 일이다). 아니오이거나 답이 없으면 건너뛴다.
+7. 이슈 초안을 트래커 티켓으로 올리거나 릴리즈·스프린트 단위로 등록된 티켓의 수정·재검증을 관리하려면 `<work>/issues.json`과 보드를 `/qa-board`로 넘긴다. 아래 6장의 Jira 등록은 `/qa-board` 없이 바로 올릴 때의 경로다.
 
 심각도: P1 개인정보 노출·동의 범위 위반·데이터 정합성 붕괴·핵심 흐름 차단·중복 생성, P2 서버 검증 누락·잘못된 오류로 막힘·상태 정리 누락·결과 안내 없음·주요 레이아웃 깨짐, P3 문구·용어 불일치·사소한 UI·접근성·문서 불일치·개선 제안. 문장은 제목 `[영역] 무엇이 어떻게 잘못됨`, 한 단계에 한 행동, 현재 상황에는 본 것만, 기대결과는 한 문장, 쉬운 해요체.
 

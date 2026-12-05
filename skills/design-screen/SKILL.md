@@ -29,6 +29,7 @@ Answer in the language of the request.
 | Code tokens and shared components | code, a route, a component, or nothing about the target | **Code** — [Code target](references/code-target.md) |
 | Both | names one of them | that one |
 | Both | nothing | Ask once, recommending code when the request comes from a developer's repository session and Figma when the spec and request are Figma-only. When the user said not to ask, take the recommendation and list it as an assumption. |
+| Code tokens or a design system package, in a planning repository (`$ROOT/scripts/harness-manifest.sh kind --root .` prints `product`) | an HTML prototype, or a planning request with no code route | **HTML prototype** — the [Code target](references/code-target.md) inside the starter folder `/prototype-kit` made under a `code_paths` folder: each screen is a page in its surface's frame, linked from that surface's menu. With no starter folder, stop and offer `/prototype-kit`; do not build a shell of your own. |
 | Only the other one | names a target the design system lacks | Stop. Offer `design-system-builder` to create the missing side (Figma output from code tokens, or a token file from the Figma library). Do not draw the target from the other side's raw values. |
 
 A Figma spec does not make the target Figma: a Figma frame given as the requirement while the request asks for code is a spec for the code target.

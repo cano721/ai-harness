@@ -85,8 +85,8 @@ foreign_entry() { [[ -L "$1" || (-e "$1" && ! -d "$1") ]]; }
 catalog_names() { jq -r '.skills[].name' "$CATALOG"; }
 in_catalog() { jq -e --arg n "$1" 'any(.skills[]; .name == $n)' "$CATALOG" >/dev/null; }
 catalog_version() { jq -r '.version' "$CATALOG"; }
-# 팀 규칙 대상: 카탈로그 스킬 + 카탈로그 밖이지만 ~/.ai-harness/skills/<name>.md를 읽는 플러그인 스킬(기획 스킬, #765).
-team_plugin_names() { printf '%s\n' policy-lookup policy-code-check dev-request; }
+# 팀 규칙 대상: 카탈로그 스킬 + 카탈로그 밖이지만 ~/.ai-harness/skills/<name>.md를 읽는 플러그인 스킬(기획 스킬, #765·#767).
+team_plugin_names() { printf '%s\n' policy-lookup policy-code-check dev-request plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit persona-ux-check qa-board; }
 team_names() { catalog_names; team_plugin_names; }
 is_team_target() { in_catalog "$1" || [[ $'\n'"$(team_plugin_names)"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
