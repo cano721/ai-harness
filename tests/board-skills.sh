@@ -52,10 +52,10 @@ assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' "$BSK_BASE/settings/sk
 assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "$(jq -cn --arg t "$BSK_TOKEN" '{t: $t, kind: "catalog", name: "jira", action: "install"}')" "$BSK_BASE/settings/skills/session")" "skill session checks the Origin"
 assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BSK_BASE" -d '{"t":"wrong","name":"jira"}' "$BSK_BASE/settings/skills/check")" "skill check checks the token"
 
-# A1 빈 스킬 폴더: 카탈로그 6종 모두 미설치, 디자인은 내장·설치 불가를 빼고 미설치
+# A1 빈 스킬 폴더: 카탈로그 7종 모두 미설치, 디자인은 내장·설치 불가를 빼고 미설치
 BSK="$(bsk_get)"
 assert_eq "true" "$(jq -r '.ok' <<<"$BSK")" "skills view answers"
-assert_eq "datadog=missing sentry=missing jira=missing confluence=missing langfuse=missing ga=missing" "$(bsk_states "$BSK" catalog)" "an empty skill folder shows every catalog skill as missing"
+assert_eq "datadog=missing sentry=missing jira=missing confluence=missing langfuse=missing ga=missing discord-hub=missing" "$(bsk_states "$BSK" catalog)" "an empty skill folder shows every catalog skill as missing"
 assert_eq "impeccable=missing dataviz=builtin design-taste-frontend=missing ui-ux-pro-max=missing design-system-patterns=builtin emil-design-eng=builtin web-design-guidelines=builtin awesome-design=unavailable motion=unavailable" \
   "$(bsk_states "$BSK" design)" "design skills: builtin and not installable are not missing"
 
@@ -73,7 +73,7 @@ assert_not_file "$BSK_STUB" "refused skill sessions never start claude"
 # A2 setup.sh로 claude 폴더에 jira를 깔고 키가 없으면 '토큰 없음', 나머지는 그대로 미설치
 bsk_setup install --tool claude jira
 BSK="$(bsk_get)"
-assert_eq "datadog=missing sentry=missing jira=no_token confluence=missing langfuse=missing ga=missing" "$(bsk_states "$BSK" catalog)" "an installed skill without keys is no_token"
+assert_eq "datadog=missing sentry=missing jira=no_token confluence=missing langfuse=missing ga=missing discord-hub=missing" "$(bsk_states "$BSK" catalog)" "an installed skill without keys is no_token"
 assert_eq "current absent" "$(jq -r '.catalog[] | select(.name == "jira") | "\(.status.claude) \(.status.codex)"' <<<"$BSK")" "tool statuses come from setup.sh list"
 assert_contains "$(jq -r '.catalog[] | select(.name == "jira") | .missing | join(",")' <<<"$BSK")" "ATLASSIAN_API_TOKEN" "the row names the missing keys"
 

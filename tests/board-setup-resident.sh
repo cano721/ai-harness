@@ -80,10 +80,8 @@ BSR_AG_SID="${BSR_AG_RID#res|}"
 [[ -n "$BSR_AG_SID" ]] || fail "the agenda session returns a resident id ($BSR_AG)"
 assert_contains "$BSR_AG" "질문 카드" "the agenda message points to the question card"
 assert_eq "$BSR_AG_SID" "$(jq -r '.["agenda:needsetup"].sid' "$BSR_SESS")" "skill-sessions.json records the agenda session by resident id"
-bsr_wait_stdin "$BSR_AG_SID"
-assert_eq "false|$HOME" "$(bsr_argv "$BSR_AG_SID" 'index("--bg") != null' | tr -d '\n')|$(bsr_item "$BSR_AG_SID" | jq -r '.cwd')" "the agenda session is resident, not --bg, and runs in the home folder"
-assert_eq "내 일정: 소스 설정 needsetup" "$(bsr_argv "$BSR_AG_SID" '.[index("--name") + 1]' | jq -r '.')" "the agenda session is named for the source id"
-# 진행 중: 질문을 하기 전(SLOW 1.5초)엔 running, 묻고 나면 needs_human
+# 진행 중: 질문을 하기 전(SLOW 1.5초)엔 running, 묻고 나면 needs_human.
+# running은 세션을 띄운 직후에 본다 — 아래 인자 단언들을 먼저 돌리면 부하가 큰 병렬 실행에서 1.5초가 지나 needs_human만 보인다.
 BSR_STATE=""
 for _ in $(seq 1 30); do
   BSR_STATE="$(bsr_src | jq -r '.session.state // empty')"
@@ -91,6 +89,10 @@ for _ in $(seq 1 30); do
   sleep 0.05
 done
 assert_eq "running" "$BSR_STATE" "a running agenda setup session shows on the source row"
+bsr_wait_stdin "$BSR_AG_SID"
+assert_eq "false|$HOME" "$(bsr_argv "$BSR_AG_SID" 'index("--bg") != null' | tr -d '\n')|$(bsr_item "$BSR_AG_SID" | jq -r '.cwd')" "the agenda session is resident, not --bg, and runs in the home folder"
+assert_eq "내 일정: 소스 설정 needsetup" "$(bsr_argv "$BSR_AG_SID" '.[index("--name") + 1]' | jq -r '.')" "the agenda session is named for the source id"
+# 묻고 나면 needs_human
 br_wait "[[ \"\$(bsr_src | jq -r '.session.state // empty')\" == needs_human ]]" 100 || fail "a waiting question shows needs_human on the source row ($(bsr_src))"
 BSR_Q="$(bsr_item "$BSR_AG_SID")"
 BSR_PID="$(jq -r '.question.pid // empty' <<<"$BSR_Q")"

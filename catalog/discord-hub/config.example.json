@@ -1,0 +1,12 @@
+{
+  "owner_id": "내 Discord 사용자 ID",
+  "guild_ids": ["서버 ID"],
+  "host": "dana-mac",
+  "agents": {
+    "dana-workbot": {"bot": "Orca 봇 이름", "webhook": "", "allow": "owner"}
+  },
+  "channels": {
+    "업무 채널 ID": {"name": "work", "agent": "dana-workbot", "shared": false}
+  },
+  "status_channel_id": "상태 채널 ID"
+}
