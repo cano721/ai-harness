@@ -156,6 +156,7 @@ want = {
   "skills/setup": "global", "skills/harness-update": "global", "skills/metrics": "global", "skills/board": None,
   "skills/handsfree": "global", "skills/handsfree-ui": "global", "skills/web-qa": "global", "skills/qa": "global",
   "skills/harvest": "harness", "skills/harness-impact": "harness", "skills/issue": "harness",
+  "skills/policy-lookup": "harness", "skills/policy-code-check": "harness", "skills/dev-request": "harness",
   "skills/diagram": "optional", "skills/design-references": "optional", "skills/landing-page": "optional", "skills/explain-for": "optional",
   "skills/harness-init": "repo", "skills/autofix": "repo", "skills/understand-change": "repo", "skills/design-system-builder": "repo",
   "skills/design-screen": "repo", "skills/design-polish": "repo", "skills/ux-writing-builder": "repo", "skills/ux-writing-audit": "repo",

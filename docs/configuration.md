@@ -139,6 +139,7 @@ HM_IMPACT_HINT_DAYS=30
   - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.
   - docs-updater: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 정책 쪽 변경을 제안합니다. 정책 저장소에는 쓰지 않습니다.
   - `product-repo` 경고가 나면 init은 생성 보고에 경고만 싣고 진행합니다. sync는 그 경고와, 기존 AGENTS.md·`domain.md`·docs-updater에 위 문구가 없을 때의 개선 diff를 "보호 파일 후속 조치" 표에 제안만 하고 자동으로 고치지 않습니다(`--apply` 포함).
+- **기획 스킬**: 플러그인 스킬 [`/policy-lookup`](skills.md#플러그인에-기본-제공)(정책 질문에 원문 위치와 운영·다음 릴리즈 브랜치 차이로 답함)·[`/policy-code-check`](skills.md#플러그인에-기본-제공)(정책 절마다 연결된 코드 저장소와 대조해 판정 표로 보고, 정책·코드 무수정)·[`/dev-request`](skills.md#플러그인에-기본-제공)(정책 절·PRD·화면·이슈를 코드 저장소 `/implement-feature` 인계문으로 만듦)는 이 절의 필드를 읽습니다. 기획 저장소는 `kind`·`code_repos`(`"workspace"`면 `workspace.json`의 `members[]`), 코드 저장소는 `product-repo` 출력(`path`·`policy_glob`)으로 서로를 찾고, 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식처럼 팀마다 다른 값은 `/setup` 팀 규칙에서 읽습니다. 둘 다 정책 경로를 주지 않으면 `classify`가 `policy`로 판정하는 `*.md`를 정책 문서로 봅니다.
 
 <a id="issue-source"></a>
 
