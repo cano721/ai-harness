@@ -1,0 +1,4 @@
+interface:
+  display_name: "Policy Code Check"
+  short_description: "Compare a policy file or a release's changed policies with linked code and report a verdict per section."
+  default_prompt: "Use $policy-code-check to compare this policy (or this release's changed policies) with the linked code and report per section: $ARGUMENTS"
