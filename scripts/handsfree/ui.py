@@ -85,6 +85,8 @@ SETTINGS = [
          "help": "답변과 안내를 읽는 소리입니다. 0이면 읽지 않고 알림만 띄웁니다."},
         {"key": "beep_volume", "label": "효과음 크기", "unit": "%", "min": 0, "max": 100, "step": 5, "percent": True,
          "help": "알아들었을 때(뽁), 보냈을 때(팅), 하지 않았을 때(낮은 소리) 나는 짧은 소리입니다."},
+        {"key": "near_wake_beep", "label": "빗나간 호출 알림", "type": "bool",
+         "help": "호출어와 비슷하게 들렸지만 받지 않은 말에 짧은 소리(가르릉)를 냅니다. 못 들은 게 아니라 호출어로 받아쓰지 못했다는 뜻입니다."},
         {"key": "quiet_hours", "label": "조용한 시간", "type": "bool",
          "help": "정한 시간대에는 소리를 작게 냅니다. 아예 끄지 않는 건, 하지 않은 일은 소리로 알려야 해서입니다."},
         {"key": "quiet_from", "label": "조용한 시간 시작", "unit": "시", "min": 0, "max": 23, "step": 1,
@@ -153,13 +155,14 @@ def recent_events(count=80):
             if name == "ignore":
                 # 잡음이 받아써진 것들이 이어지면 한 줄로 접는다.
                 last = groups[-1] if groups else None
+                # 앞머리는 부르려다 빗나간 말에만 남는다. 나머지는 길이뿐이라 건수로만 센다.
+                heads = [text] if "… (" in text else []
                 if last and last["kind"] == "ignored":
                     last["count"] += 1
                     last["time"] = stamp
-                    if text not in last["texts"]:
-                        last["texts"].append(text)
+                    last["texts"] += [t for t in heads if t not in last["texts"]]
                 else:
-                    groups.append({"time": stamp, "since": stamp, "kind": "ignored", "count": 1, "texts": [text]})
+                    groups.append({"time": stamp, "since": stamp, "kind": "ignored", "count": 1, "texts": heads})
                 current = None
                 continue
             current = {"time": stamp, "kind": "heard", "action": name, "armed": "(대기 중)" in action,
@@ -304,10 +307,9 @@ def validate_macros(value, cfg):
 
 def wake_suggestions(cfg, count=400):
     """호출어 없이 무시된 말 중 호출어와 비슷하게 받아써진 앞머리. 변형으로 넣으면 다음부터 알아듣는다."""
-    from difflib import SequenceMatcher
-    from router import squash
+    from router import squash, wake_head, wake_likeness
     main = cfg["wake_words"][0]
-    target, words = squash(main), len(main.split())
+    target = squash(main)
     known = {squash(w) for w in cfg["wake_words"]}
     try:
         with open(common.LOG_PATH, encoding="utf-8") as f:
@@ -319,12 +321,12 @@ def wake_suggestions(cfg, count=400):
         m = re.search(r" ignore ← (.*?)… \(\d+자\)$", line.rstrip("\n"))
         if not m:
             continue
-        head = " ".join(re.sub(r"[\.,!\?~\"'“”]", " ", m.group(1)).split()[:words]).strip("- ")
+        head = wake_head(m.group(1), main)
         key = squash(head)
         # 호출어의 일부만 들린 것("클로드")은 넣으면 일상 대화에서 불리므로 추천하지 않는다.
         if not key or key in known or len(key) < max(3, len(target) - 1):
             continue
-        if SequenceMatcher(None, key, target).ratio() >= 0.6:
+        if wake_likeness(head, main) >= 0.6:
             seen[head] = seen.get(head, 0) + 1
     return [{"text": text, "count": n} for text, n in sorted(seen.items(), key=lambda x: -x[1])[:6]]
 
@@ -358,6 +360,7 @@ def snapshot(mem):
     latency = mem.get("latency", [])
     return {
         "phase": "paused" if paused else mem.get("phase", "idle"),
+        "mic_dead_for": round(time.time() - mem["mic_dead_since"]) if mem.get("mic_dead_since") else 0,
         "paused_until": 0 if paused >= common.FOREVER else paused,
         "armed_left": round(armed_left, 1),
         "pending": (pending.get("text") or "창에 답하기") if pending else "",

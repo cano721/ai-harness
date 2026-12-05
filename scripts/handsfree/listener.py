@@ -24,7 +24,7 @@ import common  # noqa: E402
 import orca  # noqa: E402
 import reading  # noqa: E402
 import ui  # noqa: E402
-from router import has_wake, route, said, squash, strip_wake  # noqa: E402
+from router import has_wake, near_wake, route, said, squash, strip_wake  # noqa: E402
 
 WAV = os.path.join(common.HOME_DIR, "utterance.wav")
 # 호출어를 같은 말 안에서 부르지 않았으면(대기 중에 들어온 말) 받지 않는 동작.
@@ -32,7 +32,7 @@ NEEDS_WAKE = ("approve", "approve_force", "choose", "enter")
 YES_OPTION = re.compile(r"^1\.\s*(yes|예|네)\b", re.I)
 children = []
 mem = {"armed_until": 0, "pending": None, "config_warned": False, "screens": {}, "phase": "idle", "level": 0.0,
-       "dictation": None, "latency": [], "acted": False}
+       "dictation": None, "latency": [], "acted": False, "heard_at": 0, "mic_dead_since": 0}
 lock = threading.RLock()  # 듣기 흐름과 긴 말 모드 시간 감시가 같은 상태를 만진다
 
 
@@ -62,12 +62,17 @@ def start_whisper(cfg):
     raise SystemExit("whisper-server 준비 시간 초과")
 
 
+class MicStalled(RuntimeError):
+    """녹음 프로세스는 살아 있는데 소리가 들어오지 않는다. 녹음만 새로 띄우면 된다."""
+
+
 class Mic:
     """마이크를 계속 읽어 둔다. 처리하느라 바쁜 동안 한 말도 놓치지 않는다."""
     FRAME = 960  # 16kHz 16비트 30ms
 
     def __init__(self):
         self.frames = queue.Queue()
+        self.zero_since = None
         self.proc = subprocess.Popen(
             ["rec", "-q", "-c", "1", "-r", "16000", "-b", "16", "-e", "signed-integer", "-t", "raw", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -83,12 +88,75 @@ class Mic:
                 return
             self.frames.put((time.time(), data))
 
-    def next_frame(self):
-        frame = self.frames.get()
+    def next_frame(self, stall_sec=0):
+        """다음 프레임. stall_sec 동안 프레임이 오지 않거나 완전한 무음(0)만 이어지면 MicStalled.
+
+        입력 장치가 바뀌거나 잠자기에서 깨면 rec 는 살아 있는데 소리가 멈추는 일이 있다. 그대로 두면
+        켜져 있다고 나오면서 말을 못 듣는다(#807). 살아 있는 마이크는 조용한 방에서도 0만 내지 않는다.
+        """
+        try:
+            frame = self.frames.get(timeout=stall_sec or None)
+        except queue.Empty:
+            raise MicStalled("마이크에서 소리가 오지 않습니다")
         if frame is None:
             self.frames.put(None)  # 끊겼다는 신호를 남겨 둬야 다음 호출도 기다리지 않고 바로 실패한다
             raise RuntimeError("마이크 입력이 끊겼습니다")
+        stamp, data = frame
+        if data.count(0) < len(data):
+            self.zero_since = None
+        else:
+            self.zero_since = self.zero_since or stamp
+            if stall_sec and stamp - self.zero_since >= stall_sec:
+                raise MicStalled("마이크에서 완전한 무음만 들어옵니다")
         return frame
+
+    def close(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=3)
+        except Exception:
+            # 소리가 멈춘 녹음은 종료 신호도 받지 않을 수 있다. 남겨 두면 마이크를 쥔 채 쌓인다.
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+            except Exception:
+                pass
+        if self.proc in children:
+            children.remove(self.proc)
+
+
+def live_frame(mic, cfg):
+    """프레임을 받으면서 마이크가 살아 있는지 적어 둔다. 상태 화면과 `handsfree status` 가 이걸 읽는다."""
+    frame = mic.next_frame(float(cfg.get("mic_stall_sec", 30)))
+    if mic.zero_since is None and mem["mic_dead_since"]:
+        mem["mic_dead_since"] = 0
+        common.log("→ 마이크 입력이 돌아왔습니다")
+    return frame
+
+
+def recover_mic(mic, reason, cfg):
+    """소리가 오지 않는 녹음을 새로 띄운다. 받아쓰기 서버는 그대로 둔다.
+
+    마이크가 꺼져 있거나 권한이 없으면 다시 띄워도 그대로다. 그때는 처음 한 번만 알리고 조용히 다시 해 본다.
+    """
+    if not mem["mic_dead_since"]:
+        mem["mic_dead_since"] = time.time()
+        common.log("✕ %s. 녹음을 다시 띄웁니다" % reason)
+        common.notify("handsfree", "%s. 마이크 연결과 권한을 확인해 주세요" % reason)
+        common.say("%s. 마이크를 확인해 주세요" % reason, cfg)
+    mic.close()
+    return Mic()
+
+
+def heartbeat():
+    """듣기가 실제로 소리를 받고 있는지 다른 프로세스가 알 수 있게 몇 초마다 적는다."""
+    while True:
+        try:
+            common.write_json(common.HEARTBEAT_PATH, {
+                "at": time.time(), "heard_at": mem["heard_at"], "mic_dead_since": mem["mic_dead_since"]})
+        except OSError:
+            pass
+        time.sleep(5)
 
 
 def loudness(data):
@@ -114,6 +182,7 @@ def cut_utterance(next_frame, cfg):
         if sum(recent) >= 3:
             break
     mem["phase"] = "hearing"
+    mem["heard_at"] = time.time()
     started_at = before[0][0]
     chunks = [data for _, data in before]
     quiet, quiet_limit = 0, int(float(cfg["silence_sec"]) / 0.03)
@@ -740,9 +809,15 @@ def handle_text(text, cfg, started_at=None, truncated=False):
     armed = started_at < mem["armed_until"] and not common.spoke_since(started_at)
     action = route(text, cfg, armed=armed)
     if action["type"] == "ignore":
-        # 호출어 없는 말은 집 안 대화다. 내용은 남기지 않고 호출어 오인식을 찾을 앞머리만 적는다.
-        head = max(8, len(cfg["wake_words"][0]) + 3)
+        # 호출어 없는 말은 주변 대화다. 글자는 남기지 않고 길이만 적는다. 부르려다 빗나간 말만
+        # 호출어 오인식을 찾을 앞머리를 남기고, 못 들은 게 아니라 받지 않았다는 걸 소리로 알린다.
+        if not near_wake(text, wake_words):
+            common.log("ignore ← (%d자)" % len(text))
+            return
+        head = max(8, len(wake_words[0]) + 3)
         common.log("ignore ← %s… (%d자)" % (text[:head], len(text)))
+        if cfg.get("near_wake_beep", True) and not speaking:
+            common.beep("Purr")
         return
     common.log("%s%s ← %s" % (action["type"], " (대기 중)" if action.get("armed") else "", text))
     mem["acted"] = True
@@ -784,10 +859,11 @@ def shutdown(*_):
         except OSError:
             pass
     common.set_paused(0)
-    try:
-        os.remove(common.PID_PATH)
-    except OSError:
-        pass
+    for path in (common.PID_PATH, common.HEARTBEAT_PATH):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     sys.exit(0)
 
 
@@ -825,11 +901,12 @@ def main():
     mic = Mic()
     ui.serve(cfg, mem)
     threading.Thread(target=watch_dictation, daemon=True).start()
+    threading.Thread(target=heartbeat, daemon=True).start()
     while True:
         try:
             mem["phase"] = "idle"
             cfg = common.load_config()
-            sound, seconds, started_at, truncated = cut_utterance(mic.next_frame, cfg)
+            sound, seconds, started_at, truncated = cut_utterance(lambda: live_frame(mic, cfg), cfg)
             # 말소리 없이 탁 하는 소리만 잡힌 짧은 구간은 받아쓰면 엉뚱한 문장이 나온다.
             if seconds < float(cfg.get("pre_roll_sec", 0.5)) + float(cfg["silence_sec"]) + 0.25:
                 continue
@@ -854,6 +931,8 @@ def main():
                     "act": round(time.time() - written_at, 2), "at": time.time()}])[-10:]
         except SystemExit:
             raise
+        except MicStalled as exc:
+            mic = recover_mic(mic, str(exc), cfg)
         except Exception as exc:  # 한 번의 실패로 듣기가 죽지 않게
             failures += 1
             common.log("오류: %r" % exc)
