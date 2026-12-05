@@ -1159,4 +1159,30 @@ assert_eq "false" "$(jq -r '[.items[] | select(.decisions)][0].decision_wait | t
 assert_eq "$UR_DATA/runs/ur-str" "$(ur_get ur-str .run_dir)" "a runner item carries its runner folder"
 pass "board status shows the first unresolved reason of a runner waiting for a decision"
 
+# 사용량 한도 대기(#781): running인 러너에 .limit_wait가 있으면 카드는 running 그대로 detail만 "사용량 한도 · HH:MM에 이어 감 (노드 X)"다.
+# HH:MM은 resume_at의 로컬 시각이다. .limit_wait가 없으면 "현재 노드: X", 기록이 60분 넘게 없으면 지금처럼 no_activity 막힘이다.
+LW_DATA="$TEST_TMP/board-runner-limit"
+LW_RESUME="$(($(date +%s) + 7200))"
+lw_state() { # <러너폴더> <limit_wait 있음 1/0> <progress.log 나이(분)>
+  local d="$LW_DATA/runs/$1/20261101T000000Z-1"
+  mkdir -p "$d" "$LW_DATA/repos/$1"
+  jq -cn --arg repo "$LW_DATA/repos/$1" --arg at "$(st_ago 5)" --argjson ra "$LW_RESUME" --arg lw "$2" \
+    '{run_id: "20261101T000000Z-1", workflow: "feature", status: "running", node: "deliver", repo: $repo, request: "한도 \($repo | split("/") | .[-1])",
+      started_at: $at, message: "usage limit (weekly); resuming deliver"}
+     + (if $lw == "1" then {limit_wait: {node: "deliver", label: "deliver", reason: "usage_limit", limit_type: "weekly", resets_at: ($ra - 120), resume_at: $ra, attempt: 1}} else {} end)' >"$d/state.json"
+  printf '12:00:00 deliver · waiting: usage limit\n' >"$d/progress.log"
+  touch -t "$(date -r $(($(date +%s) - $3 * 60)) +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$(($(date +%s) - $3 * 60))" +%Y%m%d%H%M.%S)" "$d/progress.log" "$d/state.json"
+}
+lw_state lw-wait 1 1
+lw_state lw-plain 0 1
+lw_state lw-quiet 1 90
+LW_OUT="$(env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$LW_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+  BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
+lw_get() { jq -r --arg l "$LW_DATA/runs/$1/20261101T000000Z-1/state.json" "[.items[] | select(.log == \$l)][0] | $2" <<<"$LW_OUT"; }
+LW_HM="$(date -r "$LW_RESUME" +%H:%M 2>/dev/null || date -d "@$LW_RESUME" +%H:%M)"
+assert_eq "running|사용량 한도 · $LW_HM에 이어 감 (노드 deliver)" "$(lw_get lw-wait '"\(.state)|\(.detail)"')" "a run waiting for the usage limit is running with the resume time"
+assert_eq "running|현재 노드: deliver" "$(lw_get lw-plain '"\(.state)|\(.detail)"')" "without .limit_wait the card keeps the current node"
+assert_eq "blocked|no_activity" "$(lw_get lw-quiet '"\(.state)|\(.stall)"')" "a waiting run with no progress line for over an hour is still no_activity"
+pass "board status shows a usage limit wait as running with the resume time"
+
 finish_tests

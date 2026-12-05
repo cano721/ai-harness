@@ -477,6 +477,27 @@ assert_eq "" "$(sed -n '/^def account_switch_save/,/^def /p' "$ROOT/scripts/boar
 assert_contains "$(<"$ROOT/scripts/board/account_host_orca.py")" '"account", "list"' "the Orca implementation owns the account calls"
 pass "G1 Orca calls stay behind the host interface"
 
+# H1(#781): homes는 primary·secondaries 순서로 {name, home, needs_sign_in, usage}만 내고 select를 부르지 않는다.
+# 설정이 없거나 호스트가 없으면 []와 exit 0. 러너의 한도 계정 재시도가 읽는다.
+as_reset
+as_accounts a rl 40 10/20
+as_model '.accounts[1].needsSignIn = true'
+as_settings true 0
+AS_H1="$(as_run homes)" || fail "homes exits 0"
+assert_eq "a@example.com|$AS_PRI_HOME|false|null;b@example.com|$AS_B_HOME|true|40;c@example.com|$AS_C_HOME|false|20" \
+  "$(jq -r 'map("\(.name)|\(.home)|\(.needs_sign_in)|\(.usage)") | join(";")' <<<"$AS_H1")" "homes lists primary then secondaries with home, sign-in, and usage"
+assert_eq "0" "$(as_selects)" "homes never selects an account"
+assert_not_file "$AS_STATE" "homes writes no state"
+rm -f "$AS_CFG"
+assert_eq "[]" "$(as_run homes)" "homes without settings prints []"
+as_settings true 0
+assert_eq "[]" "$(AS_ORCA=/nonexistent/orca as_run homes)" "homes without a host prints []"
+AS_RC=0
+as_run nope >/dev/null 2>&1 || AS_RC=$?
+assert_eq "2" "$AS_RC" "an unknown subcommand is a usage error"
+assert_contains "$(as_run nope 2>&1 || true)" "detect|homes" "usage lists homes"
+pass "H1 homes lists the configured account folders read-only"
+
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \

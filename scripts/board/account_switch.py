@@ -5,6 +5,7 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 돌아야 하므로 보드에 묻지 않는다 — 보드는 설정과 표시만 하고 전환은 이 실행기만 한다.
 순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
 → (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
+`python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca 하나(account_host_orca.py). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
@@ -534,12 +535,40 @@ def view(d=None, host=_UNSET):
     return out
 
 
+def homes(d=None, host=_UNSET):
+    """러너의 다음 계정 재시도(#781)가 읽는 계정 폴더 목록: account-switch.json의 primary → secondaries 순서로
+    [{name, home, needs_sign_in, usage}]. 읽기만 한다 — 계정을 선택(select)하지 않고 상태·이력도 쓰지 않는다.
+    설정이 없거나 호스트·계정 목록을 읽지 못하면 []."""
+    cfg = load_settings(d)
+    if not cfg:
+        return []
+    names = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])] if isinstance(n, str) and n.strip()]
+    if not names:
+        return []
+    if host is _UNSET:
+        host = account_host.detect()
+    if not host or not host.provider or not host.can("usage"):
+        return []
+    listing = host.provider.list()
+    if listing is None:
+        return []
+    out = []
+    for n in names:
+        a = find_account(listing["accounts"], n)
+        if a:
+            out.append({"name": a["name"], "home": a.get("home"), "needs_sign_in": a["needs_sign_in"], "usage": a["usage"]})
+    return out
+
+
 def main(argv):
     if argv[:1] == ["detect"]:
         print(json.dumps(account_host.describe(), ensure_ascii=False))
         return 0
+    if argv == ["homes"]:
+        print(json.dumps(homes(), ensure_ascii=False))
+        return 0
     if argv:
-        print("사용법: account_switch.py [detect]", file=sys.stderr)
+        print("사용법: account_switch.py [detect|homes]", file=sys.stderr)
         return 2
     return run()
 

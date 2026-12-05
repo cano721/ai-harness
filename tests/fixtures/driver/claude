@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # workflow-driver 테스트용 가짜 claude. 노드 동작은 가짜 codex에 맡기고 stream-json 이벤트로 감싼다.
 # 도구 입출력에 비밀 표식을 넣어, 러너가 원본 스트림을 디스크에 남기지 않는지 확인하게 한다.
-# FAKE_CLAUDE_ARGS_LOG가 있으면 호출마다 노드·인자·세션 환경(HM_INTERNAL_SESSION·SENTRY_AUTH_TOKEN)을 JSON 한 줄로 남긴다(#710 권한 경계 검사).
+# FAKE_CLAUDE_ARGS_LOG가 있으면 호출마다 노드·인자·세션 환경(HM_INTERNAL_SESSION·SENTRY_AUTH_TOKEN·CLAUDE_CONFIG_DIR)을 JSON 한 줄로 남긴다(#710 권한 경계 검사, #781).
+# 사용량 한도(#781): FAKE_CLAUDE_LIMIT=event|text|text_epoch|overloaded|5xx|api 이면 한도·API 오류로 끝난다.
+#   event      거절된 rate_limit_event(resetsAt = now + FAKE_CLAUDE_RESET_IN초, 기본 2) + result is_error "hit your weekly limit", 종료 1
+#   text       rate_limit_event 없이 result is_error "You've hit your session limit · resets 3pm", 종료 0
+#   text_epoch 옛 형식 result is_error "Claude AI usage limit reached|<now + FAKE_CLAUDE_RESET_IN>", 종료 0
+#   overloaded·5xx·api  한도가 아닌 API 오류 result(is_error), 종료 1
+#   FAKE_CLAUDE_COUNTER(파일)이 있으면 호출마다 1씩 세고, 그 수가 FAKE_CLAUDE_LIMIT_CALLS(기본 1) 이하일 때만 위 오류를 낸다(0이면 늘).
+#   FAKE_CLAUDE_LIMIT_HOMES(콜론 구분)가 있으면 그에 더해 세션의 CLAUDE_CONFIG_DIR이 그 목록에 있을 때만 오류를 낸다.
 set -euo pipefail
 sandbox=read-only schema="" stream="" prompt_file=""
 if [[ -n "${FAKE_CLAUDE_ARGS_LOG:-}" ]]; then
@@ -9,8 +16,8 @@ if [[ -n "${FAKE_CLAUDE_ARGS_LOG:-}" ]]; then
   cat >"$prompt_file"
   # 인자는 -로 시작하므로 jq --args 대신 NUL로 끊어 넘긴다.
   printf '%s\0' "$@" | jq -Rsc --arg node "$(sed -n 's/.*You are the \([a-z_]*\) node.*/\1/p' "$prompt_file" | head -n 1)" \
-    --arg internal "${HM_INTERNAL_SESSION-<unset>}" --arg sentry "${SENTRY_AUTH_TOKEN-<unset>}" \
-    '{node:$node, args:(split("\u0000")[:-1]), internal:$internal, sentry:$sentry}' >>"$FAKE_CLAUDE_ARGS_LOG"
+    --arg internal "${HM_INTERNAL_SESSION-<unset>}" --arg sentry "${SENTRY_AUTH_TOKEN-<unset>}" --arg cfg "${CLAUDE_CONFIG_DIR-<unset>}" \
+    '{node:$node, args:(split("\u0000")[:-1]), internal:$internal, sentry:$sentry, config_dir:$cfg}' >>"$FAKE_CLAUDE_ARGS_LOG"
 fi
 while (($#)); do
   case "$1" in
@@ -36,6 +43,32 @@ jq -nc --arg f "$PWD/src/app.ts" '{type:"system", subtype:"init"}, {type:"assist
   {type:"tool_use", name:"Grep", input:{pattern:"useAuth", path:($f | sub("/app.ts$"; ""))}}]}},
   {type:"user", message:{content:[{type:"tool_result", content:"FILE-CONTENT-SECRET"}]}}'
 [[ "${FAKE_CLAUDE_FAIL:-}" == 1 ]] && exit 1
+if [[ -n "${FAKE_CLAUDE_LIMIT:-}" ]]; then
+  limited="" n=1
+  if [[ -n "${FAKE_CLAUDE_COUNTER:-}" ]]; then
+    n=$(($(cat "$FAKE_CLAUDE_COUNTER" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$FAKE_CLAUDE_COUNTER"
+  fi
+  calls="${FAKE_CLAUDE_LIMIT_CALLS:-1}"
+  [[ "$calls" != 0 && "$n" -gt "$calls" ]] || limited=1
+  if [[ -n "$limited" && -n "${FAKE_CLAUDE_LIMIT_HOMES:-}" ]]; then
+    case ":$FAKE_CLAUDE_LIMIT_HOMES:" in *":${CLAUDE_CONFIG_DIR:-}:"*) ;; *) limited="" ;; esac
+  fi
+  if [[ -n "$limited" ]]; then
+    reset=$(($(date +%s) + ${FAKE_CLAUDE_RESET_IN:-2}))
+    case "$FAKE_CLAUDE_LIMIT" in
+      event)
+        jq -nc --argjson r "$reset" '{type:"rate_limit_event", rate_limit_info:{status:"rejected", resetsAt:$r, rateLimitType:"seven_day"}}'
+        jq -nc '{type:"result", subtype:"success", is_error:true, result:"You'"'"'ve hit your weekly limit · resets Dec 9, 3pm"}'
+        exit 1 ;;
+      text) jq -nc '{type:"result", subtype:"success", is_error:true, result:"You'"'"'ve hit your session limit · resets 3pm"}'; exit 0 ;;
+      text_epoch) jq -nc --arg r "$reset" '{type:"result", subtype:"success", is_error:true, result:("Claude AI usage limit reached|" + $r)}'; exit 0 ;;
+      overloaded) jq -nc '{type:"result", subtype:"error_during_execution", is_error:true, result:"API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"}'; exit 1 ;;
+      5xx) jq -nc '{type:"result", subtype:"error_during_execution", is_error:true, result:"API Error: 500 Internal server error"}'; exit 1 ;;
+      *) jq -nc '{type:"result", subtype:"error_during_execution", is_error:true, result:"API Error: 400 invalid_request_error"}'; exit 1 ;;
+    esac
+  fi
+fi
 if [[ -n "$prompt_file" ]]; then
   codex exec -C "$PWD" -s "$sandbox" -o "$out" ${schema:+--output-schema "$schema"} ${adddir:+--add-dir "$adddir"} <"$prompt_file"
 else
