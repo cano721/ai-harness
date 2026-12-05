@@ -18,6 +18,7 @@ Claude Code와 Codex CLI에서 프로젝트별 AI 작업 규칙을 만들고, �
 - [작업 흐름](docs/workflows.md) — 하네스 업데이트, 기능 개발·버그 수정·원인 조사·화면 품질 개선·변경 검토 흐름, 그래프 러너, 병합과 개인 자동화 단계
 - [자가학습과 자동화](docs/automation.md) — 기록 → 분석 → 개선, 자동 harvest·sync·병합, 모니터링 기반 자동 수정
 - [Harness Board](docs/board.md) — 로컬 보드 화면
+- [Discord 허브](docs/discord-hub.md) — Discord 서버의 글로 내 컴퓨터의 에이전트를 부르는 선택 설치 스킬
 - [가드와 수집 데이터](docs/guards-and-data.md) — DB 스캔 가드, stale reset 가드, PR delivery guard, 수집 데이터와 보관
 - [설정](docs/configuration.md) — `~/.ai-harness/config` 값 전부
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 브랜치·버전·릴리스 규칙
@@ -198,7 +199,7 @@ tests/            회귀 테스트: 영역 파일 <영역>.sh, 공용 lib.sh, fi
 CONTRIBUTING.md   브랜치·버전·릴리스 규칙
 ```
 
-macOS/Linux에서 bash와 `jq`가 필요합니다. `curl`은 릴리스 확인에만 사용합니다. `/board`·`langfuse`·`ga`는 Python 3(표준 라이브러리)을, `ga`는 키 서명에 `openssl`을 씁니다. `/diagram`만 Node.js 18+를 쓰고, 브라우저 검증 단계에 Chrome/Chromium이 필요합니다.
+macOS/Linux에서 bash와 `jq`가 필요합니다. `curl`은 릴리스 확인에만 사용합니다. `/board`·`langfuse`·`ga`·`discord-hub`는 Python 3(표준 라이브러리)을, `ga`는 키 서명에 `openssl`을 씁니다. `/diagram`만 Node.js 18+를 쓰고, 브라우저 검증 단계에 Chrome/Chromium이 필요합니다.
 
 개발 시 회귀 테스트는 아래와 같습니다. 작업 중에는 `bash tests/run.sh --changed`로 바뀐 영역만 돌리고, PR 전에 전체를 돌립니다. `shellcheck`이 설치되어 있으면 shell 검사도 권장합니다.
 

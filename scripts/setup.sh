@@ -837,6 +837,15 @@ ga_check_one() { # alias → {alias, ok, as} | {alias, ok, error, hint}
   jq -cn --arg a "$alias" --argjson ok "$ok" --arg who "$who" --arg err "$err" --arg hint "$( [[ $ok == true ]] || check_hint ga "$err" "$alias")" \
     '{alias:$a, ok:$ok} + (if $ok then {as:$who} else {error:$err, hint:$hint} end)'
 }
+# Discord 허브(#782): 봇 토큰이 키체인에 있어 env 목록으로는 준비 여부를 알 수 없다 — 카탈로그의 hub.py check가 설정·토큰·서버·채널·에이전트를 본다.
+dh_check() { # → hub.py check --json 한 줄
+  local cmd="${HM_SETUP_DISCORD_HUB:-}"
+  if [[ -z "$cmd" ]]; then
+    HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I -B "$CATALOG_DIR/discord-hub/scripts/hub.py" check --json
+  else
+    HARNESS_METRICS_DIR="$HM_DATA_DIR" "$cmd" check --json
+  fi
+}
 mask_email() { sed -E 's/^(.).*@/\1***@/'; }
 
 check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
@@ -866,6 +875,8 @@ check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
     ga:"key temp file failed"*) printf '서명용 임시 키 파일을 쓰지 못함 — 하네스 데이터 폴더(~/.ai-harness)의 cache/ga-sign 폴더 권한과 디스크 공간을 확인한다' ;;
     ga:"bad key file") printf '서비스 계정 JSON 키가 아님 — GCP 서비스 계정 → 키 → JSON으로 새로 받는다' ;;
     ga:"ga.py failed"*) printf 'ga.py를 실행하지 못함 — python3·openssl이 있는지 확인한다' ;;
+    discord-hub:"hub.py failed"*) printf 'hub.py를 실행하지 못함 — python3가 있는지 확인한다' ;;
+    discord-hub:*) printf '스킬 본문의 설정 단계를 따른다 — 설치한 스킬의 scripts/hub.py check가 항목별 상태를 보여 준다' ;;
     langfuse:"HTTP 401") printf '키가 틀렸거나 리전(host)이 다름 — 키를 만든 주소가 us.·jp.cloud.langfuse.com이면 LANGFUSE_HOST를 그 주소로 set한다' ;;
     *:"HTTP 401") printf '자격 증명이 틀렸거나 만료됨 — 토큰을 다시 발급해 set으로 넣는다' ;;
     datadog:"HTTP 403") printf 'Application key scope 부족 — user_access_read 등 읽기 scope를 더한다' ;;
@@ -928,6 +939,15 @@ command_check() {
           err="$(jq -r '[.[] | select(.ok | not) | "\(.alias): \(.error)"] | join(", ")' <<<"$projects")"
           hint="$(jq -r 'first(.[] | select(.ok | not) | .hint) // ""' <<<"$projects")"
         fi
+      fi
+      ;;
+    discord-hub) # env 키가 없다 — 허브의 점검 결과(봇 계정·첫 문제)를 그대로 전한다(#782).
+      body="$(dh_check 2>/dev/null || true)"
+      if [[ "$(jq -r '.ok' <<<"$body" 2>/dev/null)" == true ]]; then who="$(jq -r '.as // ""' <<<"$body")"
+      else
+        ok=false
+        err="$(jq -r '.error // ""' <<<"$body" 2>/dev/null || true)"
+        [[ -n "$err" ]] || err="hub.py failed"
       fi
       ;;
     langfuse) # 기본 키와 별칭마다 확인한다(#621). 기본 키 하나뿐이면 as·error·hint는 예전 형식 그대로.
