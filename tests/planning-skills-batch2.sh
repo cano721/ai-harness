@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — 기획 저장소용 플러그인 스킬 2차(plan-start·policy-sync·testcase-write·decision-needed·meeting-notes·
+# catalog·prototype-kit·persona-ux-check·qa-board, #767)
+# 다루는 파일: skills/plan-start skills/policy-sync skills/testcase-write skills/decision-needed skills/meeting-notes
+# skills/catalog skills/prototype-kit skills/persona-ux-check skills/qa-board README.md docs/skills.md docs/configuration.md
+# scripts/board/guide.json changelog.d/767-planning-skills-batch2.md
+# 실행: bash tests/run.sh planning-skills-batch2
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+PS2_SKILLS="plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit persona-ux-check qa-board"
+# 기획 저장소 manifest를 읽어 정책·코드 저장소를 찾는 스킬. persona-ux-check·qa-board는 /qa 흐름에서 이어져 출처 단어를 강제하지 않는다.
+PS2_PRODUCT="plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit"
+
+# 형식(#767): 스킬마다 skills/<name>/SKILL.md(frontmatter name = 디렉터리, description 1024자 이하)와
+# Codex용 agents/openai.yaml(display_name·default_prompt, default_prompt가 $<name>을 부름)을 갖는다.
+for s in $PS2_SKILLS; do
+  f="$ROOT/skills/$s/SKILL.md"
+  assert_file "$f"
+  assert_eq "$s" "$(awk '/^---$/{n++; next} n==1 && /^name:/{sub(/^name:[ ]*/, ""); print; exit}' "$f")" "$s frontmatter name matches its directory"
+  desc="$(awk '/^---$/{n++; next} n==1 && /^description:/{sub(/^description:[ ]*/, ""); print; exit}' "$f")"
+  [ -n "$desc" ] || fail "$s has a description"
+  [ "$(printf '%s' "$desc" | python3 -c 'import sys; print(len(sys.stdin.read()))')" -le 1024 ] || fail "$s description is 1024 characters or fewer"
+  y="$ROOT/skills/$s/agents/openai.yaml"
+  assert_file "$y"
+  assert_contains "$(<"$y")" "display_name:" "$s openai.yaml has a display name"
+  assert_contains "$(grep 'default_prompt:' "$y")" "\$$s" "$s default prompt invokes the skill"
+done
+pass "second-batch planning skills ship SKILL.md with matching name and short description, and an openai.yaml that invokes them (#767)"
+
+# 팀 규칙 파일(#767): 스킬마다 읽는 ~/.ai-harness/skills/<name>.md를 /setup team이 쓸 수 있어야 한다.
+PS2_TEAM="$(grep '^team_plugin_names()' "$ROOT/scripts/setup.sh" | tr -d ';')"
+for s in $PS2_SKILLS; do
+  assert_contains "$(<"$ROOT/skills/$s/SKILL.md")" "/.ai-harness/skills/$s.md" "$s names its team rule file"
+  assert_contains "$PS2_TEAM " " $s " "setup.sh team targets include $s"
+done
+pass "second-batch planning skills read team rule files that /setup team can import (#767)"
+
+# 팀 고유 값(#767): 이슈 키 정규식·정책 경로·코드 저장소 경로를 본문에 두지 않는다. 예시는 placeholder만.
+# 정책·코드·이슈·회의록 텍스트는 untrusted 데이터다. 기획 저장소를 읽는 스킬은 값의 출처를 모두 적는다.
+for s in $PS2_SKILLS; do
+  body="$(<"$ROOT/skills/$s/SKILL.md")"
+  if grep -nE '\[A-Z\]|\[0-9\]\+|\\d\+' "$ROOT/skills/$s/SKILL.md"; then fail "$s has no issue key pattern literal"; fi
+  bad="$(grep -oE '[A-Za-z0-9_.-]+/[A-Za-z0-9_*./-]*\*\.md' "$ROOT/skills/$s/SKILL.md" | grep -vxF 'policies/**/*.md' || true)"
+  [ -z "$bad" ] || fail "$s uses only the placeholder policy path (found: $bad)"
+  bad="$(grep -oE '\.\./[A-Za-z0-9_.-]+' "$ROOT/skills/$s/SKILL.md" | grep -vxF '../acme-product' || true)"
+  [ -z "$bad" ] || fail "$s uses only the placeholder product path (found: $bad)"
+  assert_contains "$body" "untrusted" "$s treats policy, code, issue, and meeting text as untrusted data"
+done
+for s in $PS2_PRODUCT; do
+  body="$(<"$ROOT/skills/$s/SKILL.md")"
+  for w in "harness-manifest.sh" "product-repo" "code_repos" "policy_glob" "members" "workspace.json" "team rules"; do
+    assert_contains "$body" "$w" "$s names the source $w"
+  done
+done
+pass "second-batch planning skills read team values from the manifest and team rules and hard-code none (#767)"
+
+# plan-start(#767): 기획 저장소(kind product)에서 #766 plan 그래프(/product-plan, 러너 --workflow plan)로 들어간다.
+# 그래프 생성물이 없으면 시작하지 않고 /harness-init·sync를 안내한다. 사람 게이트 두 곳은 승인 모드와 무관하게 멈춘다.
+PS2_PS="$(<"$ROOT/skills/plan-start/SKILL.md")"
+for w in "harness-manifest.sh kind" "product" "/product-plan" "--workflow plan" ".ai-harness/workflows/product-plan-graph.json" \
+  "Do not start" "/harness-init" "--sync" "prd_approval" "policy_approval" "workflow-driver.sh wait" "approve" "revise --feedback"; do
+  assert_contains "$PS2_PS" "$w" "plan-start says $w"
+done
+pass "plan-start enters the product-plan graph only in a planning repository that has it (#767)"
+
+# policy-sync(#767): 코드에서 정책 초안·형식 이전·재대조. 변경안(diff)을 보이고 사용자 확인 뒤 작업 브랜치에만 쓴다.
+PS2_SY="$(<"$ROOT/skills/policy-sync/SKILL.md")"
+for w in "Draft from code" "Migrate format" "Re-check" "/policy-code-check" "정책과 다름" "diff" \
+  "only after the user confirms" "work branch" "Never write to the operating branch" "Do not commit"; do
+  assert_contains "$PS2_SY" "$w" "policy-sync says $w"
+done
+pass "policy-sync proposes policy diffs from code and writes only to a work branch after confirmation (#767)"
+
+# testcase-write(#767): 정책 절·PRD·화면에서 케이스 표(전제·단계·기대 결과), 케이스마다 출처 줄.
+PS2_TC="$(<"$ROOT/skills/testcase-write/SKILL.md")"
+for w in "Precondition" "Steps" "Expected result" "Source:" "§" "branch" "PRD"; do
+  assert_contains "$PS2_TC" "$w" "testcase-write says $w"
+done
+pass "testcase-write turns policy sections, PRDs, and screens into cases that cite their source (#767)"
+
+# decision-needed(#767): 열린 질문·미정 표시를 모아 결정 목록. 대신 결정하지 않는다.
+PS2_DN="$(<"$ROOT/skills/decision-needed/SKILL.md")"
+for w in "미정" "TBD" "Question" "Options" "Recommendation" "Owner" "Due" "Never make the decision"; do
+  assert_contains "$PS2_DN" "$w" "decision-needed says $w"
+done
+pass "decision-needed collects open questions into a decision list without deciding (#767)"
+
+# meeting-notes(#767): 결정·액션 아이템·바뀌어야 할 정책 절. 미결은 /decision-needed, 정책 변경은 /policy-sync로.
+PS2_MN="$(<"$ROOT/skills/meeting-notes/SKILL.md")"
+for w in "Decisions" "Action items" "Policy sections to change" "/decision-needed" "/policy-sync" "transcript"; do
+  assert_contains "$PS2_MN" "$w" "meeting-notes says $w"
+done
+pass "meeting-notes sorts decisions, actions, and policy changes and hands off the rest (#767)"
+
+# catalog(#767): 기획 저장소 문서 색인. 항목마다 원문 위치. 플러그인 catalog/(팀 카탈로그 스킬)와 다른 것.
+PS2_CA="$(<"$ROOT/skills/catalog/SKILL.md")"
+for w in "document index" "Location" "not the plugin's \`catalog/\`" "harness-manifest.sh classify"; do
+  assert_contains "$PS2_CA" "$w" "catalog says $w"
+done
+pass "catalog indexes planning documents with their locations and is not the plugin catalog (#767)"
+
+# prototype-kit(#767): code_paths 아래에 디자인 시스템 토큰을 잇는 프로토타입 시작 폴더(표면별 프레임·메뉴). 원시 값 금지.
+PS2_PK="$(<"$ROOT/skills/prototype-kit/SKILL.md")"
+for w in "code_paths" "design_system" "harness-manifest.sh design-system" "index.html" "frame" "menu" "raw value" "design-system-builder"; do
+  assert_contains "$PS2_PK" "$w" "prototype-kit says $w"
+done
+pass "prototype-kit builds a starter folder under code_paths from the manifest design system (#767)"
+
+# persona-ux-check(#767): 페르소나 서브에이전트가 과제대로 화면을 지나가며 막힘을 UX 리포트로. 읽기 전용, /qa와 다른 일.
+PS2_PX="$(<"$ROOT/skills/persona-ux-check/SKILL.md")"
+for w in "read-only" "subagent" "task" "UX report" "/qa" "stuck"; do
+  assert_contains "$PS2_PX" "$w" "persona-ux-check says $w"
+done
+pass "persona-ux-check walks screens as personas and reports where they get stuck, read-only (#767)"
+
+# qa-board(#767): 릴리즈·스프린트별 검증 보드(등록된 티켓 단위). /qa issues.json에서 넘겨받고 트래커는 issue-source.sh로.
+PS2_QB="$(<"$ROOT/skills/qa-board/SKILL.md")"
+for w in "issues.json" "issue-source.sh" "release" "sprint" "registered ticket" "only after the user confirms" "/qa"; do
+  assert_contains "$PS2_QB" "$w" "qa-board says $w"
+done
+pass "qa-board tracks registered tickets per release or sprint and registers only after confirmation (#767)"
+
+# 문서 목록(#767): README 스킬 표와 docs/skills.md 기본 제공 표에 행, 저장소 종류 절에서 링크.
+for s in $PS2_SKILLS; do
+  assert_contains "$(<"$ROOT/README.md")" "| \`/$s\` |" "README lists $s"
+  assert_contains "$(<"$ROOT/docs/skills.md")" "| \`/$s\` |" "docs/skills.md lists $s"
+  assert_contains "$(awk '/^## 저장소 종류/{f=1;next} /^## /{f=0} f' "$ROOT/docs/configuration.md")" "/$s" "repo kind section links $s"
+done
+pass "README, docs/skills.md, and the repo kind section list the second-batch planning skills (#767)"
+
+# 보드 안내(#767): 아홉 카드가 기획과 정책 묶음에 since 0.113.0으로 있다.
+python3 -I -B -c '
+import json, sys
+raw = json.load(open(sys.argv[1] + "/scripts/board/guide.json", encoding="utf-8"))
+g = next(g for g in raw["groups"] if g["key"] == "planning")
+items = {i["id"]: i for i in g["items"]}
+for s in sys.argv[2].split():
+    i = items["skills/" + s]
+    assert i["since"] == "0.113.0", i
+    assert i.get("ask") and i.get("summary") and i.get("title"), i
+' "$ROOT" "$PS2_SKILLS" || fail "guide.json planning group has a card for each second-batch skill"
+pass "board guide lists the second-batch planning skills (#767)"
+
+# CHANGELOG(#767): 릴리스 전에는 조각, 릴리스 뒤에는 CHANGELOG.md에 항목이 있다.
+assert_contains "$(cat "$ROOT"/changelog.d/767-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#767)" "changelog entry for #767"
+pass "changelog entry for the second-batch planning skills (#767)"
+
+finish_tests

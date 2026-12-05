@@ -159,7 +159,7 @@ $ROOT/scripts/setup.sh check <name>
 $ROOT/scripts/setup.sh team list
 ```
 
-`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계 템플릿)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
+`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request`·`plan-start`·`policy-sync`·`testcase-write`·`decision-needed`·`meeting-notes`·`catalog`·`prototype-kit`·`persona-ux-check`·`qa-board` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계·케이스·회의록 템플릿·프로토타입 표면·페르소나·트래커 필드)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
 
 | state | 뜻 |
 |---|---|

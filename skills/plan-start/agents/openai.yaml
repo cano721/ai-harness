@@ -1,0 +1,4 @@
+interface:
+  display_name: "Plan Start"
+  short_description: "Turn a request into a planning request and start the product-plan graph in a planning repository."
+  default_prompt: "Use $plan-start to start planning this in the planning repository: $ARGUMENTS"

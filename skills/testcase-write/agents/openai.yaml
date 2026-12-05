@@ -1,0 +1,4 @@
+interface:
+  display_name: "Testcase Write"
+  short_description: "Write test cases with precondition, steps, and expected result from policy, PRD, or screens, each citing its source."
+  default_prompt: "Use $testcase-write to write test cases from this material: $ARGUMENTS"

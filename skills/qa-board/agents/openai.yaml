@@ -1,0 +1,4 @@
+interface:
+  display_name: "QA Board"
+  short_description: "Take over /qa issue drafts, register them after confirmation, and track registered tickets per release or sprint."
+  default_prompt: "Use $qa-board to run the verification board for: $ARGUMENTS"
