@@ -160,7 +160,7 @@ pass "harness-init describes kind detection, the product interview, AGENTS secti
 
 # AC9 /product-plan 진입점: 렌더 결과가 워크플로 본문·그래프·러너를 가리키고, #767 plan-start 스킬이 이 진입점과 함께 있다.
 RENDERED="$("$ROOT/scripts/render-managed-file.sh" --path .claude/commands/product-plan.md)"
-for token in '@.ai-harness/workflows/product-plan.md' '@.ai-harness/workflows/product-plan-graph.json' '--workflow plan' 'policy-code-check' 'dev-request' "\$ARGUMENTS"; do
+for token in '@.ai-harness/workflows/product-plan.md' '@.ai-harness/workflows/product-plan-graph.json' '--workflow plan' 'policy-sync' 'node_skills' 'dev-request' "\$ARGUMENTS"; do
   assert_contains "$RENDERED" "$token" "claude /product-plan names $token"
 done
 CODEX_ENTRY="$("$ROOT/scripts/render-managed-file.sh" --path .agents/skills/product-plan/SKILL.md)"
