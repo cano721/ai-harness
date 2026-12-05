@@ -16,6 +16,8 @@ for BSR_K in DATADOG_API_KEY DD_API_KEY DATADOG_APP_KEY DD_APP_KEY SENTRY_AUTH_T
 done
 printf '{}\n' >"$HARNESS_CLAUDE_SETTINGS"
 printf '[]\n' >"$BR_T/agents.json"
+# 가짜 claude는 이 파일이 있는 동안 턴을 붙잡는다 — 진행 중(running) 상태를 부하와 무관하게 보려고 쓴다.
+export BOARD_STUB_HOLD="$BR_T/stub-hold"
 br_start
 BSR_TOKEN="${BR_URL#*t=}"
 BSR_BASE="http://127.0.0.1:$BR_PORT"
@@ -71,8 +73,9 @@ pass "skill setup and install sessions start as resident sessions in the home fo
 # 질문 카드: 내 일정 소스 [설정하기]의 지시문에 ASK를 넣어(가짜 claude가 AskUserQuestion을 묻는다) 질문이 보드 질문 카드로 오고 /answer가 받는다.
 # 진행 중(running·needs_human)엔 소스 줄에 세션이 붙고, 턴이 끝나면 기록을 지우고 줄을 다시 읽는다.
 mkdir -p "$HM_CLAUDE_SKILLS_DIR/needsetup"
-jq -n '{id: "needsetup", name: "설정 세션 소스", fetch: ["true"], requires: ["$HM_DATA_DIR/needsetup-missing"], setup_prompt: "ASK SLOW 색을 고르세요"}' >"$HM_CLAUDE_SKILLS_DIR/needsetup/agenda.json"
+jq -n '{id: "needsetup", name: "설정 세션 소스", fetch: ["true"], requires: ["$HM_DATA_DIR/needsetup-missing"], setup_prompt: "ASK 색을 고르세요"}' >"$HM_CLAUDE_SKILLS_DIR/needsetup/agenda.json"
 bsr_src() { bsr_get /agenda | jq -c '[.sources[] | select(.id == "needsetup")] | first'; }
+: >"$BOARD_STUB_HOLD"
 BSR_AG="$(bsr_post /settings/skills/session '{"kind":"agenda","name":"needsetup","action":"setup"}')"
 assert_eq "true" "$(jq -r '.ok' <<<"$BSR_AG")" "an agenda source setup session starts ($BSR_AG)"
 BSR_AG_RID="$(jq -r '.id // empty' <<<"$BSR_AG")"
@@ -83,14 +86,15 @@ assert_eq "$BSR_AG_SID" "$(jq -r '.["agenda:needsetup"].sid' "$BSR_SESS")" "skil
 bsr_wait_stdin "$BSR_AG_SID"
 assert_eq "false|$HOME" "$(bsr_argv "$BSR_AG_SID" 'index("--bg") != null' | tr -d '\n')|$(bsr_item "$BSR_AG_SID" | jq -r '.cwd')" "the agenda session is resident, not --bg, and runs in the home folder"
 assert_eq "내 일정: 소스 설정 needsetup" "$(bsr_argv "$BSR_AG_SID" '.[index("--name") + 1]' | jq -r '.')" "the agenda session is named for the source id"
-# 진행 중: 질문을 하기 전(SLOW 1.5초)엔 running, 묻고 나면 needs_human
+# 진행 중: 질문을 하기 전(붙잡기 파일이 있는 동안)엔 running, 파일을 지워 묻고 나면 needs_human
 BSR_STATE=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 100); do
   BSR_STATE="$(bsr_src | jq -r '.session.state // empty')"
   [[ "$BSR_STATE" == running ]] && break
-  sleep 0.05
+  sleep 0.1
 done
 assert_eq "running" "$BSR_STATE" "a running agenda setup session shows on the source row"
+rm -f "$BOARD_STUB_HOLD"
 br_wait "[[ \"\$(bsr_src | jq -r '.session.state // empty')\" == needs_human ]]" 100 || fail "a waiting question shows needs_human on the source row ($(bsr_src))"
 BSR_Q="$(bsr_item "$BSR_AG_SID")"
 BSR_PID="$(jq -r '.question.pid // empty' <<<"$BSR_Q")"
