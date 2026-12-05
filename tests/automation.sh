@@ -120,9 +120,12 @@ assert_not_file "$AUTO_DATA/harvest-auto/runs.jsonl"
 HM_HARVEST_AUTO=1 auto_trigger "$(auto_status plain b1)" "$AUTO_PLAIN"
 HM_HARVEST_AUTO=1 auto_trigger "$(auto_status plain b1)" "$AUTO_PLAIN"
 assert_eq 'no_harness_repo' "$(auto_runs '[.[] | select(.project=="plain") | .reason] | join(",")')" "no-harness batch skipped once"
+# 건너뜀 기록의 cwd(#775): 보드가 사라진 폴더의 기록을 거를 수 있게 no_harness_repo는 그 경로를 싣는다.
+assert_eq "$AUTO_PLAIN" "$(auto_runs '[.[] | select(.reason == "no_harness_repo")] | last | .cwd')" "a no_harness_repo skip records the cwd it looked at"
 
 HM_HARVEST_AUTO=1 auto_trigger "$(auto_status auto-svc b0 sessions)" "$AUTO_REPO"
 assert_eq "sessions_only" "$(auto_runs 'last | .reason')" "sessions-only batch is left to the notice"
+assert_eq "$AUTO_REPO" "$(auto_runs 'last | .cwd')" "a sessions_only skip records the cwd it looked at"
 assert_not_file "$TEST_TMP/auto-stub.out"
 
 HM_HARVEST_AUTO=1 auto_trigger "$(auto_status auto-svc b1 sessions,errors)" "$AUTO_REPO"

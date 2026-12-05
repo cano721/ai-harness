@@ -416,6 +416,41 @@ res = bs.bulk_cleanup({"older_days": 1, "worktree": True}, items)
 assert res["counts"]["worktrees"] == 0 and res["counts"]["skipped"] == 2, res
 assert [r for r in res["results"] if r["id"] == "claude|idle"][0]["worktree_kept"] == "커밋 안 한 변경 1개", res
 assert bs.restore_hidden("all")["restored"] >= 4 and not bs._load(bs.HIDDEN)
+# 막힘 카드 숨김(#775): 숨긴 blocked 카드는 같은 시각이면 빠지고, 시각이 바뀌면 다시 나온다. 옛 문자열 값은 blocked에 적용하지 않는다(done은 기존대로).
+BK = lambda cid, **k: {"section": "harness", "id": cid, "kind": "schedule", "state": "blocked", "at": old, "title": "막힘", "project": "shop", **k}
+bk1, bk2, bk3, bk4 = BK("sched|hidden"), BK("sched|legacy"), BK("sched|done", state="done"), BK("sched|asking", state="needs_human")
+bs.hide_items([bk1, bk3, bk4])
+assert bs.drop_hidden([bk1]) == [], "a hidden blocked card leaves the list"
+bk1_new = dict(bk1, at="2026-02-01T00:00:00Z")
+assert bs.drop_hidden([bk1_new]) == [bk1_new], "the same blocked card with a new at shows again"
+hid = bs._load(bs.HIDDEN)
+hid["item:" + bk2["id"]] = old
+bs._save(bs.HIDDEN, hid)
+assert bs.drop_hidden([bk2]) == [bk2], "a legacy string hide value does not apply to a blocked card"
+assert bs.drop_hidden([bk3]) == [], "a hidden done card still leaves the list"
+hid = bs._load(bs.HIDDEN)
+hid["item:" + bk3["id"]] = old
+bs._save(bs.HIDDEN, hid)
+assert bs.drop_hidden([bk3]) == [], "a legacy string hide value still applies to a done card"
+assert bs.drop_hidden([bk4]) == [bk4], "a hidden needs_human card stays in the list"
+bs.restore_hidden("all")
+# 막힘 카드에는 숨기기 동작(hide)을 붙이고 실행하면 그 시각까지만 숨긴다. 다른 상태·구역에는 붙이지 않고, 허용 안 된 카드는 거부한다(#775).
+ha_blocked, ha_done = BK("sched|act"), BK("sched|actdone", state="done")
+ha_work, ha_fix = BK("sched|actwork", section="work"), BK("sched|actfix", section="autofix")
+ha_all = [ha_blocked, ha_done, ha_work, ha_fix]
+bs.hide_actions(ha_all)
+assert "hide" in ha_blocked["actions"], "a harness blocked card gets hide"
+assert all("hide" not in i.get("actions", []) for i in (ha_done, ha_work, ha_fix)), "done, work and autofix cards do not get hide"
+bs.hide_actions(ha_all)
+assert ha_blocked["actions"].count("hide") == 1, "hide is not duplicated"
+res = bs.run_action(ha_blocked, "hide", {})
+assert res["ok"] is True, res
+assert bs.drop_hidden([ha_blocked]) == [], "a card hidden through the action leaves the list"
+assert bs._load(bs.HIDDEN)["item:" + ha_blocked["id"]]["item_at"] == ha_blocked["at"], bs._load(bs.HIDDEN)
+ha_new = dict(ha_blocked, at="2026-02-01T00:00:00Z")
+assert bs.drop_hidden([ha_new]) == [ha_new], "a new event on the hidden blocked card shows again"
+assert bs.run_action(ha_done, "hide", {})["ok"] is False, "a card without hide in actions is refused"
+bs.restore_hidden("all")
 bs._bulk_lock.acquire()
 assert bs.bulk_cleanup({}, items)["ok"] is False, "a second cleanup while one runs is refused"
 bs._bulk_lock.release()

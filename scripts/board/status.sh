@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Harness Board 상태: ~/.ai-harness 데이터와 작업 세션(work.sh)을 칸반 항목 JSON으로 바꾼다.
-# 출력: {generated_at, window_days, quiet_runs:[{kind, count, last_at}], items:[{section, kind, project, state, at, title, detail, link, log, cmd, id, actions}]}
+# 출력: {generated_at, window_days, quiet_runs:[{kind, count, last_at, reason?}], items:[{section, kind, project, state, at, title, detail, link, log, cmd, id, actions}]}
 # state: queued | running | needs_human | blocked | done
 # 러너 칸은 state.json status마다 따로 나누고(#564), 모르는 status를 '작업 중'으로 두지 않는다. 오래된 결정 대기는 막힘으로 내린다.
 set -euo pipefail
@@ -151,21 +151,32 @@ if [ -f "$runs" ]; then
     fi
   done | jq -s . > "$tmp/runs2.json"
 
-  # 최근 24시간 변경 없이 끝난 실행은 카드 대신 종류별 횟수로만 센다.
-  jq -c 'fromjson? // empty' -R "$runs" | jq -cs --argjson now "$now_e" '
+  # 세션 cwd로 건너뛴 기록(no_harness_repo·sessions_only) 중 그 폴더가 사라진 것은 카드도 횟수도 내지 않는다(#775).
+  gone_cwds=$(jq -c 'fromjson? // empty' -R "$runs" | jq -rs --argjson now "$now_e" '
+    def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    [ .[] | select(.event == "skipped" and (.reason == "no_harness_repo" or .reason == "sessions_only")
+        and (.cwd | type) == "string" and .cwd != "" and ($now - (.at | epoch)) < 172800) | .cwd ] | unique | .[]' \
+    | while IFS= read -r d; do [ -d "$d" ] || printf '%s\n' "$d"; done | jq -Rsc 'split("\n") | map(select(. != ""))')
+
+  # 최근 24시간 변경 없이 끝난 실행은 카드 대신 종류별 횟수로만 센다. 신호 없어 건너뛴 harvest(sessions_only)도 reason을 달아 센다(#775).
+  jq -c 'fromjson? // empty' -R "$runs" | jq -cs --argjson now "$now_e" --argjson gone "$gone_cwds" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
     def kind: if .scope == "sync" then "sync" elif .scope == "global" then "harvest-global" else "harvest" end;
-    [ .[] | select(.event == "finished" and .result == "no-change" and ($now - (.at | epoch)) < 86400) ]
-    | group_by(kind) | map({kind: (.[0] | kind), count: length, last_at: (map(.at) | max)})' > "$tmp/quiet.json"
+    ([ .[] | select(.event == "finished" and .result == "no-change" and ($now - (.at | epoch)) < 86400) ]
+     | group_by(kind) | map({kind: (.[0] | kind), count: length, last_at: (map(.at) | max)}))
+    + ([ .[] | select(.event == "skipped" and .reason == "sessions_only" and ($now - (.at | epoch)) < 86400)
+         | select(.cwd as $c | any($gone[]; . == $c) | not) ]
+       | if length == 0 then [] else [{kind: "harvest", reason: "sessions_only", count: length, last_at: (map(.at) | max)}] end)' > "$tmp/quiet.json"
 
-  # 최근 2일 skip 이유를 프로젝트별 1건으로 묶는다.
-  jq -c 'fromjson? // empty' -R "$runs" | jq -cs --argjson now "$now_e" '
+  # 최근 2일 skip 이유를 프로젝트별 1건으로 묶는다. sessions_only는 위 횟수로만 센다(#775).
+  jq -c 'fromjson? // empty' -R "$runs" | jq -cs --argjson now "$now_e" --argjson gone "$gone_cwds" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
     ({"daily_max": "하루 실행 상한 도달", "no_harness_repo": "하네스 저장소를 찾지 못함", "sessions_only": "세션 기록만 있고 저장소 없음",
       "sync_pr_status_unknown": "지난 동기화 PR 상태를 확인할 수 없어 멈춤", "sync_pr_no_credentials": "PR 호스트 자격증명이 없어 동기화를 멈춤","sync_pr_in_review": "지난 동기화 PR을 사람이 검토 중이라 기다림",
       "busy": "다른 무인 실행이 돌고 있어 미룸", "needs_claude": "claude CLI를 찾지 못함", "marker_unwritable": "진행 표시 파일을 쓸 수 없음",
       "gave_up": "같은 근거로 여러 번 실패해 멈춤", "runs_unreadable": "실행 기록을 읽지 못해 멈춤"}) as $why
-    | [ .[] | select(.event == "skipped" and ($now - (.at | epoch)) < 172800) ]
+    | [ .[] | select(.event == "skipped" and .reason != "sessions_only" and ($now - (.at | epoch)) < 172800)
+        | select(.reason != "no_harness_repo" or (.cwd as $c | any($gone[]; . == $c) | not)) ]
     | group_by([.project, .reason])
     | map(max_by(.at) as $last | {kind: "schedule", project: $last.project, state: "blocked", at: $last.at,
         title: ($why[$last.reason] // "무인 실행을 건너뜀"), detail: "최근 2일 \(length)회 건너뜀", reason: $last.reason, link: null, log: null, cmd: null})' > "$tmp/skips.json"
@@ -224,6 +235,7 @@ fi
 # 3) 워크플로 러너: state.json 상태로 판정. state.json에는 프로세스 기록(pid)이 없어, 실행 폴더에 최근
 # RUNNER_STALE_MIN분 안에 바뀐 파일이 있는지로 살아 있는지 본다(노드 로그·progress.log가 도구 호출마다 쌓인다).
 # running인데 그 사이 기록이 없거나, 러너가 중간에 끝낸 incomplete·stop으로 멈춘 stopped는 '중단됨'(stall)이고 resume으로 이어 간다.
+# 중단됨인데 작업 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없어 끝남으로, BOARD_DAYS보다 오래됐으면 접는다(#775).
 # 결정 대기(needs_user_decision·await 노드·user_decision·waiting_approval)는 사람 필요지만, presented_at부터
 # DECISION_STALE_DAYS일이 지나면 막힘(decision_stale)으로 내린다. 모르는 status는 '작업 중'이 아니라 막힘으로 둔다(#564).
 # 같은 러너 폴더(runs/<러너>/)에 더 나중 실행(폴더명 사전순)이 있으면 앞선 미완료 실행은 대체된 것이라 끝남으로 내린다(#703).
@@ -350,11 +362,17 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
          detail: "실패: \(.message // .node)", link: (.publish.pr_url? // null), log: $path, cmd: null}
       elif .status == "incomplete" or .status == "stopped" or (.status == "running" and $quiet) then
         (if .status == "running" then "no_activity" else .status end) as $why
-        | {kind: "runner", project: $proj, cwd: .repo, state: "blocked", stall: $why, at: (.finished_at // .started_at), title: $title,
-           detail: (if $why == "incomplete" then "노드 \(.node)에서 중단됨: \(.message // "이유 기록 없음")"
-                    elif $why == "stopped" then "노드 \(.node)에서 stop으로 멈춤"
-                    else "노드 \(.node)에서 \($stale_min)분 넘게 기록이 없음 — 러너 프로세스가 끝난 것으로 보임" end),
-           link: (.publish.pr_url? // null), log: $path, cmd: "workflow-driver.sh resume --workflow \($wf)"}
+        | if (.finished_at // .started_at) < $since then empty
+          elif $gone then
+            {kind: "runner", project: $proj, cwd: .repo, state: "done", at: (.finished_at // .started_at), title: $title,
+             detail: "작업 폴더가 지워져 이어 갈 수 없음(\(.status) · 노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
+          else
+            {kind: "runner", project: $proj, cwd: .repo, state: "blocked", stall: $why, at: (.finished_at // .started_at), title: $title,
+             detail: (if $why == "incomplete" then "노드 \(.node)에서 중단됨: \(.message // "이유 기록 없음")"
+                      elif $why == "stopped" then "노드 \(.node)에서 stop으로 멈춤"
+                      else "노드 \(.node)에서 \($stale_min)분 넘게 기록이 없음 — 러너 프로세스가 끝난 것으로 보임" end),
+             link: (.publish.pr_url? // null), log: $path, cmd: "workflow-driver.sh resume --workflow \($wf)"}
+          end
       elif .status == "running" then
         {kind: "runner", project: $proj, cwd: .repo, state: "running", at: .started_at, title: $title,
          detail: "현재 노드: \(.node)", link: (.publish.pr_url? // null), log: $path, cmd: null}

@@ -1693,11 +1693,15 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   }
   // 변경 없이 끝난 무인 실행은 카드가 아니라 종류별 횟수 한 줄(서버가 최근 24시간 분량을 센다)
   function quietSummary() {
-    const q = (data && data.quiet_runs || []).filter((x) => x.count > 0);
-    if (!q.length) return null;
+    const all = (data && data.quiet_runs || []).filter((x) => x.count > 0);
+    const q = all.filter((x) => !x.reason);
+    const skipped = all.filter((x) => x.reason === 'sessions_only').reduce((n, x) => n + x.count, 0);
+    if (!q.length && !skipped) return null;
     const order = ['sync', 'harvest', 'harvest-global'];
     q.sort((a, b) => (order.indexOf(a.kind) + 1 || 9) - (order.indexOf(b.kind) + 1 || 9));
-    return el('p', 'ds-caption b-line', `최근 하루 ${q.map((x) => `${KIND[x.kind] || x.kind} ${x.count}회`).join(' · ')} · 모두 변경 없음`);
+    const parts = q.length ? [...q.map((x) => `${KIND[x.kind] || x.kind} ${x.count}회`), '모두 변경 없음'] : [];
+    if (skipped) parts.push(`신호 없어 건너뜀 ${skipped}회`);
+    return el('p', 'ds-caption b-line', `최근 하루 ${parts.join(' · ')}`);
   }
   // 다음 무인 실행에서 돌지 않을 harvest 대기열: 카드 대신 이유별 수 한 줄(서버의 queue_hidden). batch는 지우지 않는다.
   const QUEUE_HIDDEN = { no_harness: '아직 하네스 없음', sessions_only: '세션 수만 넘음', gave_up: '반복 실패로 포기', launched: '이미 실행됨' };
@@ -3241,6 +3245,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       body.replaceChildren(...parts);
       if (it.link) foot.append(linkBtn(it.state === 'needs_human' ? 'PR 검토하기' : prLabel(it.link) + ' 열기', it.link, it.state === 'needs_human' ? 'ds-btn--primary' : ''));
       if (SERVER) (it.actions || []).filter((x) => ACTION_LABEL[x]).forEach((a, n) => { const b = btn(ACTION_LABEL[a], it.link || n ? '' : 'ds-btn--primary'); b.onclick = () => act(it, a, b); foot.append(b); });
+      if (SERVER && (it.actions || []).includes('hide')) { const b = btn('숨기기'); b.onclick = async () => { await act(it, 'hide', b); if (!itemsAll().some((x) => x.id === it.id)) closeDrawer(); }; foot.append(b); }
     }
     foot.hidden = !foot.childNodes.length;
   }
