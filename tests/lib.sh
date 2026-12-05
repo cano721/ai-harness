@@ -161,6 +161,11 @@ export HM_SETUP_HINT=0
 export HM_IMPACT_HINT=0
 export HM_CLAUDE_SKILLS_DIR="$TEST_TMP/global-skills/claude" HM_CODEX_SKILLS_DIR="$TEST_TMP/global-skills/codex"
 export HARNESS_CLAUDE_JSON="$TEST_TMP/claude.json"  # 보드 새 세션 저장소 후보가 실제 ~/.claude.json을 읽지 않게
+# 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)가 export하는 재귀·무인 표시를 비운다(#805).
+# HM_HARVEST_RUNNING은 harvest/autofix sweep을, HM_INTERNAL_SESSION은 driver merge와 collect를 끊는다.
+# AI_HARNESS_HEADLESS는 같은 러너 표시 묶음이고 pr-delivery-guard·permission-hook이 읽는다.
+# 러너 안에서 돌려도 사람 실행과 결과가 같게 한다. 이 값이 필요한 블록은 직접 넣는다.
+unset HM_HARVEST_RUNNING HM_INTERNAL_SESSION AI_HARNESS_HEADLESS
 # shellcheck source=scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 
