@@ -261,4 +261,18 @@ assert_eq "# 선택: design-references init-native-design" "$(tail -n 1 <<<"$rea
 [[ "$(<"$TEST_TMP/real.err")" != *"영역이 없음"* ]] || fail "meta files must not warn about unmapped files: $(<"$TEST_TMP/real.err")"
 pass "a design Skill + CHANGELOG change stays within design and init"
 
+# 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)가 export한 재귀·무인 표시가 영역에 새면
+# 운영 가드가 테스트 픽스처 안에서 켜져 automation·autofix·workflow-merge 등이 늘 실패한다.
+# 하네스는 시작할 때 이 변수를 비우고, 블록이 직접 준 값은 자식에게 그대로 전달돼야 한다. (#805)
+# shellcheck disable=SC2016  # 안쪽 셸이 lib.sh를 source한 뒤의 값을 봐야 한다
+host_env_out="$(env HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 bash -c '
+  source "$1/tests/lib.sh"
+  printf "%s %s %s\n" "${HM_HARVEST_RUNNING-unset}" "${HM_INTERNAL_SESSION-unset}" "${AI_HARNESS_HEADLESS-unset}"
+  HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 bash -c "printf \"%s %s %s\\n\" \"\$HM_HARVEST_RUNNING\" \"\$HM_INTERNAL_SESSION\" \"\$AI_HARNESS_HEADLESS\""
+  finish_tests >/dev/null
+' _ "$ROOT" 2>&1)" || fail "sourcing tests/lib.sh under runner env failed: $host_env_out"
+assert_eq "unset unset unset" "$(sed -n 1p <<<"$host_env_out")" "tests/lib.sh clears the runner's HM_HARVEST_RUNNING, HM_INTERNAL_SESSION and AI_HARNESS_HEADLESS"
+assert_eq "1 1 1" "$(sed -n 2p <<<"$host_env_out")" "a block that sets the markers explicitly still passes them to child processes"
+pass "the test harness drops inherited runner markers but keeps values a block sets"
+
 finish_tests
