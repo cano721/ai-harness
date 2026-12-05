@@ -147,5 +147,10 @@ assert_contains "$HARNESS_INIT_CONTENT" "플러그인 전역 Skill**(\`skills/ex
 assert_contains "$(<"$ROOT/THIRD-PARTY-LICENSES.md")" "skills/explain-for" "explain-for credits its upstream license"
 pass "explain-for plugin skill"
 
+# #799 진입점 위치: 플러그인으로 내보내는 .claude/commands를 감지하면 묻고, "none"이면 러너 직접 시작 명령을 렌더한다.
+for token in plugin_exports_claude_commands entrypoints '"none"' 'workflow-driver.sh start --workflow' entrypoints_disabled; do
+  assert_contains "$(<"$ROOT/skills/harness-init/SKILL.md")" "$token" "harness init documents $token"
+done
+pass "harness init documents the entry point location"
 
 finish_tests

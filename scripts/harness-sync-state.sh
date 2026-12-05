@@ -122,6 +122,9 @@ case "$command_name" in
     repo_kind="$(jq -r 'if .kind == "product" then "product" else "code" end' "$manifest")"
     code_gate=true
     [[ "$repo_kind" != product ]] || jq -e '(.code_paths // []) | length > 0' "$manifest" >/dev/null || code_gate=false
+    # 진입점 위치(#799): entrypoints.claude "none"이면 .claude/commands/ 카탈로그 항목(모두 Claude 진입점)을 만들지도,
+    # drift로 잡지도 않는다. 이전에 관리하던 것은 orphaned(entrypoints_disabled)로 올린다.
+    claude_entrypoints="$(jq -r '.entrypoints.claude? // ".claude/commands"' "$manifest")"
     plan_items="$(
       while IFS= read -r artifact; do
         path="$(jq -r '.path' <<<"$artifact")"
@@ -130,6 +133,7 @@ case "$command_name" in
         # stack은 문자열 또는 배열이다. 배열이면 전부 manifest stacks에 있어야 한다(예: fe-designer = frontend-team + design-system).
         required_stacks="$(jq -c '[.stack // empty] | flatten | map(select(. != ""))' <<<"$artifact")"
         [[ "$artifact_level" == "$level" ]] || continue
+        [[ "$claude_entrypoints" != none || "$path" != .claude/commands/* ]] || continue
         case "$(jq -r '.kind // ""' <<<"$artifact")" in
           (product) [[ "$repo_kind" == product ]] || continue ;;
           (code) [[ "$code_gate" == true ]] || continue ;;
@@ -182,7 +186,9 @@ case "$command_name" in
               jq -cn --arg workflow "$workflow_name" --arg target "$body_path" \
                 '{type:"workflow_body_missing",workflow:$workflow,target:$target,detail:"new entry point references a workflow body that does not exist yet; generate it from project policy (not tracked as managed)"}'
             fi
-            if [[ -f "$root/AGENTS.md" ]] && ! grep -qF -- "/$workflow_name" "$root/AGENTS.md"; then
+            # 진입점이 없으면 AGENTS.md 표는 러너 시작 명령이라 /<workflow>가 없다 — 본문 경로도 등재로 본다.
+            if [[ -f "$root/AGENTS.md" ]] && ! grep -qF -- "/$workflow_name" "$root/AGENTS.md" \
+              && { [[ "$claude_entrypoints" != none ]] || ! grep -qF -- ".ai-harness/workflows/$workflow_name.md" "$root/AGENTS.md"; }; then
               jq -cn --arg workflow "$workflow_name" \
                 '{type:"agents_md_reference",workflow:$workflow,target:"AGENTS.md",detail:"AGENTS.md does not reference the new entry point; propose a command-table row and edit only after user approval"}'
             fi
@@ -209,7 +215,7 @@ case "$command_name" in
                   + (if $tracked then "" else " — not recorded as a managed file, so it may be user-owned with the same name; review its content before proposing removal" end))}'
           done | jq -s '.'
     )"
-    # 설정이 바뀌어(level·integration·stack 제거, 저장소 종류 변경(kind_changed), 역할을 기존 에이전트나 스택 역할 세트에 넘김) 더는 생성 대상이 아닌
+    # 설정이 바뀌어(level·integration·stack 제거, 저장소 종류 변경(kind_changed), 진입점 끔(entrypoints_disabled), 역할을 기존 에이전트나 스택 역할 세트에 넘김) 더는 생성 대상이 아닌
     # 관리 생성물. 카탈로그나 역할 agent 경로로 출처를 확인할 수 있는 것만 올린다 — retired와 같은 이유로
     # "카탈로그에 없음"만으로는 추론하지 않는다.
     orphaned="$(
@@ -221,12 +227,13 @@ case "$command_name" in
             artifact="$(jq -c --arg path "$path" 'first(.artifacts[] | select(.path == $path)) // empty' "$catalog")"
             if [[ -n "$artifact" ]]; then
               orphan_reason="$(jq -r --arg level "$level" --argjson integrations "$integrations" --argjson stacks "$stacks" \
-                --arg repo_kind "$repo_kind" --argjson code_gate "$code_gate" '
+                --arg repo_kind "$repo_kind" --argjson code_gate "$code_gate" --arg entrypoints "$claude_entrypoints" '
                 (.integration // "") as $integration | ([.stack // empty] | flatten | map(select(. != ""))) as $required
                 | if (.level // "") != $level then "level_changed"
                   elif $integration != "" and ($integrations | index($integration) | not) then "integration_removed"
                   elif ($required | any(. as $s | $stacks | index($s) | not)) then "stack_removed"
                   elif (.kind == "product" and $repo_kind != "product") or (.kind == "code" and ($code_gate | not)) then "kind_changed"
+                  elif $entrypoints == "none" and (.path | startswith(".claude/commands/")) then "entrypoints_disabled"
                   else "" end' <<<"$artifact")"
             else
               role_integration=""
