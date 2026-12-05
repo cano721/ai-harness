@@ -155,4 +155,89 @@ for token in '"kind": "product"' code_paths code_repos product_repo same-as-code
 done
 pass "docs describe the repo-kind manifest fields"
 
+# product-repo를 돌려 exit·stdout·stderr를 남긴다.
+hmf_product_repo() { # root
+  hmf_code=0
+  "$HMF" product-repo --root "$1" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+
+# AC17-a product_repo.path가 git 저장소면 세 줄을 내고 경고가 없다.
+PRODUCT_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md","branch":"same-as-code"}}'
+PR_LINK_ROOT="$(hmf_project linked/acme "$PRODUCT_JSON")"
+mkdir -p "$TEST_TMP/linked/acme-product"
+git -C "$TEST_TMP/linked/acme-product" init -q
+hmf_product_repo "$PR_LINK_ROOT"
+assert_eq 0 "$hmf_code" "product-repo exit with existing repo"
+assert_eq "../acme-product
+policies/**/*.md
+same-as-code" "$(cat "$TEST_TMP/hmf.out")" "product-repo prints path, policy_glob, branch"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "existing product repo prints no warning"
+ABS_ROOT="$(hmf_project linked-abs "{\"product_repo\":{\"path\":\"$TEST_TMP/linked/acme-product\",\"policy_glob\":\"policies/**/*.md\"}}")"
+hmf_product_repo "$ABS_ROOT"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "absolute product path is checked as-is"
+pass "product-repo prints the link for an existing product repo"
+
+# AC17-b 경로가 없거나 git 저장소가 아니면 stderr 경고, exit 0, stdout은 같다.
+PR_MISSING_ROOT="$(hmf_project missing/acme "$PRODUCT_JSON")"
+hmf_product_repo "$PR_MISSING_ROOT"
+assert_eq 0 "$hmf_code" "product-repo exit with missing path"
+assert_eq "../acme-product
+policies/**/*.md
+same-as-code" "$(cat "$TEST_TMP/hmf.out")" "missing path still prints the link"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path" "missing path warns"
+PR_PLAIN_ROOT="$(hmf_project plain/acme "$PRODUCT_JSON")"
+mkdir -p "$TEST_TMP/plain/acme-product"
+hmf_product_repo "$PR_PLAIN_ROOT"
+assert_eq 0 "$hmf_code" "product-repo exit with non-git directory"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path" "non-git directory warns"
+pass "product-repo warns and continues when the product repo is absent"
+
+# AC17-c branch를 생략하면 same-as-code로 읽는다.
+hmf_product_repo "$NOBRANCH_ROOT"
+assert_eq same-as-code "$(sed -n 3p "$TEST_TMP/hmf.out")" "omitted branch reads as same-as-code"
+pass "product-repo defaults branch to same-as-code"
+
+# AC17-d product_repo가 없거나 기획 저장소면 아무것도 내지 않는다.
+for root in "$LEGACY_ROOT" "$PRODUCT_ROOT"; do
+  hmf_product_repo "$root"
+  assert_eq 0 "$hmf_code" "product-repo exit without product_repo ($root)"
+  assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "no product_repo prints nothing ($root)"
+  assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "no product_repo warns nothing ($root)"
+done
+pass "product-repo is silent without product_repo"
+
+# AC17-e 잘못된 manifest는 exit 1, 인자 오류는 exit 2와 usage.
+BAD_PR_ROOT="$(hmf_project bad-product-repo '{"product_repo":{"path":"../acme-product","policy_glob":""}}')"
+hmf_product_repo "$BAD_PR_ROOT"
+assert_eq 1 "$hmf_code" "product-repo on invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.policy_glob" "invalid manifest names the field"
+code=0; "$HMF" product-repo --root "$PR_LINK_ROOT" --path a >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "product-repo with --path"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "product-repo --path prints usage"
+code=0; "$HMF" product-repo >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "product-repo without --root"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "product-repo" "usage lists product-repo"
+pass "product-repo exits 1 on invalid manifest and 2 on usage errors"
+
+# AC18 harness-init 생성 규칙: product_repo가 있을 때만 Preflight·domain.md·docs-updater가 달라진다.
+for token in 'harness-manifest.sh product-repo' 'git -C <product> show <branch>:<path>' '정책 절' '정책 쪽 변경' "\`product_repo\`가 없으면 지금 생성물과 같다"; do
+  assert_contains "$SKILL_DOC" "$token" "harness-init SKILL.md documents $token"
+done
+[[ "$SKILL_DOC" != *'#764에서 다룬다'* ]] || fail "SKILL.md still defers to #764"
+pass "harness-init describes the product_repo generation rules"
+
+# AC19 사용자 문서: product-repo 명령과 Preflight 효과.
+for token in 'product-repo --root' 'Preflight' 'git -C <product> show <branch>:<path>'; do
+  assert_contains "$CONFIG_DOC" "$token" "configuration.md documents $token"
+done
+[[ "$CONFIG_DOC" != *'#764에서 다룹니다'* ]] || fail "configuration.md still defers to #764"
+pass "configuration.md describes the product_repo effect"
+
+# AC20 sync: product-repo 경고와 보호 파일 개선 diff 행.
+SYNC_SECTION="$(sed -n '/저장소 종류 필드 검증/,/후속 제안(.suggestions.)/p' "$ROOT/skills/harness-init/SKILL.md")"
+for token in 'product-repo --root .' '보호 파일 후속 조치' '개선 diff' '--apply'; do
+  assert_contains "$SYNC_SECTION" "$token" "sync section documents $token"
+done
+pass "sync reports product_repo warnings and protected-file diffs"
+
 finish_tests
