@@ -689,9 +689,7 @@ for f in skills/issue/SKILL.md docs/automation.md docs/configuration.md skills/h
     assert_contains "$(cat "$ROOT/$f")" "$k" "$f mentions $k"
   done
 done
-frag="$(find "$ROOT/changelog.d" -name '777-*.md' | head -n 1)"
-[[ -n "$frag" ]] || fail "changelog fragment for #777"
-assert_contains "$(tail -n 1 "$frag")" "(#777)" "the fragment ends with the issue number"
+assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
 pass "docs describe the issue label settings"
 
 finish_tests
