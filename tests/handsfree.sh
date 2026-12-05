@@ -47,6 +47,19 @@ assert_eq "0" "$(jq --arg c "$SHIM" '[.hooks[]?[]?.hooks[]? | select(.command ==
 assert_eq "other-tool" "$(jq -r '.hooks.Stop[0].hooks[0].command' "$HF_SETTINGS")" "unhook keeps other hooks"
 pass "handsfree statusline wraps the original and unhook restores settings"
 
+# CLAUDE_CONFIG_DIR 로 설정 폴더를 바꿔 쓰는 세션은 그 폴더의 settings.json 을 읽는다. 훅도 거기에 넣어야 붙는다.
+HF_PROFILE="$TEST_TMP/claude-profile"
+mkdir -p "$HF_PROFILE"
+printf '{}\n' >"$HF_PROFILE/settings.json"
+hf_profile() { env -u HANDSFREE_CLAUDE_SETTINGS HOME="$TEST_TMP/home" HM_DATA_DIR="$HF_DATA" CLAUDE_CONFIG_DIR="$HF_PROFILE" python3 "$HF/handsfree" "$@"; }
+out="$(hf_profile hooks)"
+assert_eq "1" "$(jq --arg c "$SHIM" '[.hooks.Stop[]?.hooks[]? | select(.command == $c)] | length' "$HF_PROFILE/settings.json")" "hooks follow CLAUDE_CONFIG_DIR"
+assert_contains "$out" "$HF_PROFILE/settings.json" "hooks names the settings file it changed"
+assert_not_file "$TEST_TMP/home/.claude/settings.json"
+hf_profile unhook >/dev/null
+assert_eq "0" "$(jq --arg c "$SHIM" '[.hooks[]?[]?.hooks[]? | select(.command == $c)] | length' "$HF_PROFILE/settings.json")" "unhook follows CLAUDE_CONFIG_DIR"
+pass "handsfree hooks edit the settings file the session actually reads"
+
 # 스킬 두 개가 Claude·Codex 양쪽에 노출되고, 안내 화면·README에 실린다.
 for skill in handsfree handsfree-ui; do
   assert_file "$ROOT/skills/$skill/SKILL.md"

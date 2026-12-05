@@ -110,6 +110,42 @@ class MoreSettingsTest(unittest.TestCase):
             common.LOG_PATH = original
         self.assertEqual(found, [{"text": "에이 클로트", "count": 2}])
 
+    def test_events_count_wordless_ignores(self):
+        # 주변 대화는 길이만 적힌다. 건수로만 세고, 앞머리는 빗나간 호출에만 있다.
+        import tempfile
+        log = tempfile.mktemp()
+        with open(log, "w", encoding="utf-8") as f:
+            for rest in ["ignore ← (12자)", "ignore ← 에이 클로트, 듣고… (14자)", "ignore ← (5자)"]:
+                f.write("11-21 22:00:00 %s\n" % rest)
+        original = common.LOG_PATH
+        common.LOG_PATH = log
+        try:
+            events = ui.recent_events()
+        finally:
+            common.LOG_PATH = original
+        self.assertEqual([(e["kind"], e["count"], e["texts"]) for e in events],
+                         [("ignored", 3, ["에이 클로트, 듣고… (14자)"])])
+
+
+class HealthTest(unittest.TestCase):
+    def test_mic_status(self):
+        now = 1000000.0
+        self.assertEqual(common.mic_status({}, now), "")
+        self.assertEqual(common.mic_status({"at": now - 2, "heard_at": 0, "mic_dead_since": 0}, now),
+                         "마이크: 정상 · 아직 들은 소리 없음")
+        self.assertEqual(common.mic_status({"at": now - 2, "heard_at": now - 125, "mic_dead_since": 0}, now),
+                         "마이크: 정상 · 마지막으로 들은 소리 2분 전")
+        self.assertIn("소리가 오지 않음 (1시간 5분째)",
+                      common.mic_status({"at": now - 2, "heard_at": now - 9000, "mic_dead_since": now - 3900}, now))
+        # 듣기 프로그램이 멈춰 상태를 적지 못하면 정상이라고 하지 않는다.
+        self.assertIn("알 수 없음", common.mic_status({"at": now - 90, "heard_at": now - 100}, now))
+
+    def test_listener_from_another_install_is_stale(self):
+        here = os.path.join(CODE, "listener.py")
+        self.assertFalse(common.listener_is_stale("/usr/bin/python3 %s" % here))
+        self.assertTrue(common.listener_is_stale("/usr/bin/python3 /plugins/cache/ai-harness/0.97.0/scripts/handsfree/listener.py"))
+        self.assertFalse(common.listener_is_stale(""))
+
 
 class LockTest(unittest.TestCase):
     def test_user_data_permissions_ignore_umask(self):

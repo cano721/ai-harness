@@ -16,6 +16,7 @@ STATE_PATH = os.path.join(HOME_DIR, "state.json")
 PID_PATH = os.path.join(HOME_DIR, "listener.pid")
 LOG_PATH = os.path.join(HOME_DIR, "handsfree.log")
 PAUSED_PATH = os.path.join(HOME_DIR, "paused")
+HEARTBEAT_PATH = os.path.join(HOME_DIR, "heartbeat.json")
 SAY_LOCK = os.path.join(HOME_DIR, "say.lock")
 SPOKEN_PATH = os.path.join(HOME_DIR, "spoken")
 SESSION_DIR = os.path.join(HOME_DIR, "sessions")
@@ -193,16 +194,52 @@ def beep(name="Tink"):
     )
 
 
-def listener_pid():
+def listener_command():
+    """듣기 프로세스의 (pid, 실행 명령). 없으면 (None, "")."""
     try:
         with open(PID_PATH) as f:
             pid = int(f.read().strip())
         os.kill(pid, 0)
     except (OSError, ValueError):
-        return None
+        return None, ""
     # pid 파일이 남은 채 번호가 다른 프로세스에 재사용됐을 수 있다.
     command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
-    return pid if "listener.py" in command else None
+    return (pid, command.strip()) if "listener.py" in command else (None, "")
+
+
+def listener_pid():
+    return listener_command()[0]
+
+
+def listener_is_stale(command=None):
+    """듣기 프로세스가 지금 설치본이 아닌 경로(플러그인 업데이트 전 버전)로 떠 있는지."""
+    if command is None:
+        command = listener_command()[1]
+    here = os.path.join(CODE_DIR, "listener.py")
+    return bool(command) and here not in command and os.path.realpath(here) not in command
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%d초" % seconds
+    if seconds < 3600:
+        return "%d분" % (seconds // 60)
+    return "%d시간 %d분" % (seconds // 3600, seconds % 3600 // 60)
+
+
+def mic_status(beat, now=None):
+    """마이크 상태 한 줄. 듣기 프로그램이 적어 둔 heartbeat 로 판단한다. 판단할 수 없으면 빈 문자열."""
+    now = now or time.time()
+    if not beat or not beat.get("at"):
+        return ""
+    if now - beat["at"] > 30:
+        return "마이크: 알 수 없음 — 듣기 프로그램이 %s째 상태를 적지 않습니다" % ago(now - beat["at"])
+    if beat.get("mic_dead_since"):
+        return "마이크: 소리가 오지 않음 (%s째) — 마이크 연결과 권한을 확인하세요" % ago(now - beat["mic_dead_since"])
+    if not beat.get("heard_at"):
+        return "마이크: 정상 · 아직 들은 소리 없음"
+    return "마이크: 정상 · 마지막으로 들은 소리 %s 전" % ago(now - beat["heard_at"])
 
 
 def paused_until():
