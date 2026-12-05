@@ -12,6 +12,7 @@ import argparse
 import os
 import sys
 
+sys.dont_write_bytecode = True  # 설치 사본에 __pycache__ 가 생기면 setup.sh 가 "고친 사본"으로 보고 업데이트를 건너뛴다
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I 는 스크립트 폴더를 경로에 넣지 않는다
 
 import hublib  # noqa: E402

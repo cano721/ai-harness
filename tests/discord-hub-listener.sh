@@ -343,4 +343,18 @@ assert_eq "true hubbot" "$(setup_cmd check discord-hub | jq -r '"\(.ok) \(.as)"'
 [[ ! -e "$ROOT/catalog/discord-hub/scripts/__pycache__" ]] || fail "tests leave no bytecode in the catalog"
 pass "discord-hub setup: installs with its scripts and checks through hub.py check --json (C9)"
 
+# 설치 사본을 -B 없이 돌려도(SKILL.md·plist가 부르는 방식) 바이트코드가 남지 않아야 한다 — __pycache__가 생기면
+# setup.sh가 사본을 "사용자가 고침"으로 보고 다음 플러그인 업데이트를 반영하지 않는다.
+DH_INST="$SETUP_T/claude/discord-hub/scripts"
+assert_eq "current" "$(setup_status discord-hub claude)" "a fresh install is current"
+for cmd in "hub.py check --json" "install.py show" "say.py" "set_webhook.py"; do
+  # shellcheck disable=SC2086  # 명령과 인자를 낱말로 나눈다
+  dh_run python3 -I "$DH_INST"/$cmd </dev/null
+done
+assert_eq "" "$(find "$SETUP_T/claude/discord-hub" -name __pycache__ -print)" "running the installed copy without -B leaves no bytecode"
+assert_eq "current" "$(setup_status discord-hub claude)" "the installed copy stays current after its scripts run"
+assert_eq "updated" "$(SETUP_CATALOG="$SETUP_T/catalog-next" && cp -R "$ROOT/catalog" "$SETUP_CATALOG" && printf '\n' >>"$SETUP_CATALOG/discord-hub/SKILL.md" && setup_cmd install --tool claude discord-hub | jq -r '.action')" \
+  "a used copy still takes the next plugin update"
+pass "discord-hub setup: a used copy stays current and updatable (no bytecode without -B)"
+
 finish_tests
