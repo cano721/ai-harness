@@ -38,7 +38,7 @@ pass "discord-hub commands refuse a config file others can read (C1)"
 rm -rf "$DH_T/data/discord-hub"
 dh_run dh_py install.py init
 assert_eq "0" "$DH_RUN_RC" "init succeeds"
-filemode() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"; }
+filemode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 assert_eq "700 600" "$(filemode "$DH_T/data/discord-hub") $(filemode "$DH_CONFIG")" "init makes the folder 700 and the config 600"
 cmp -s "$DH_SRC/config.example.json" "$DH_CONFIG" || fail "init copies the example config"
 dh_config
