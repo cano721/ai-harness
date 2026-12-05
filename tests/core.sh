@@ -403,6 +403,21 @@ assert_eq "2" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_PR"
 assert_eq "10" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_OK" | jq -r '.graph_repair_limit')" "the repair limit comes from the graph limits"
 pass "workflow contract scan"
 
+# git 기본 core.quotepath=true는 ASCII 밖 경로를 "\353..."로 내보낸다 — 비ASCII 폴더 쓰기 범위가 실제 파일과 맞아야 한다(#797).
+CONTRACT_NONASCII="$TEST_TMP/contract-nonascii"
+make_repo "$CONTRACT_NONASCII"
+mkdir -p "$CONTRACT_NONASCII/도구" "$CONTRACT_NONASCII/.ai-harness/agents"
+echo 'echo ok' >"$CONTRACT_NONASCII/도구/a.sh"
+git -C "$CONTRACT_NONASCII" add 도구/a.sh
+git -C "$CONTRACT_NONASCII" commit -qm tool
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+printf '# developer\n\nWrite scope: `도구/**`\n' >"$CONTRACT_NONASCII/.ai-harness/agents/developer.md"
+assert_eq "" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_NONASCII" | jq -r '[.findings[] | select(.check=="write_scope_unmatched") | .token] | join(",")')" "a non-ASCII folder write scope matches its tracked files"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+printf '# developer\n\nWrite scope: `없는폴더/**`\n' >"$CONTRACT_NONASCII/.ai-harness/agents/developer.md"
+assert_eq "없는폴더/**" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_NONASCII" | jq -r '[.findings[] | select(.check=="write_scope_unmatched") | .token] | join(",")')" "a non-ASCII write scope with no files is still reported"
+pass "workflow contract scan matches non-ASCII paths (#797)"
+
 rm -rf "$WS_ROOT/web"
 mkdir -p "$WS_ROOT/group/batch/.ai-harness"
 jq -n '{project_id:"acme-batch", level:"minimal", test_policy:"none", git_policy:"direct"}' > "$WS_ROOT/group/batch/.ai-harness/harness.json"

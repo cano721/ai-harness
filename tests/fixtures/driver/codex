@@ -239,6 +239,7 @@ case "$node:$scenario" in
     fi
     printf 'delivered\n' >"$out" ;;
   deliver:commit) echo v1 >feature.txt; git add feature.txt; git commit -qm sneaky; printf 'done\n' >"$out" ;;
+  deliver:screen_backstop_nonascii) mkdir -p 화면; echo '<p>목록</p>' >화면/목록.html; printf 'delivered\n' >"$out" ;;
   deliver:screen_backstop) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; printf 'delivered\n' >"$out" ;;
   # 되돌림 검사(#601): deliver가 런 도중 develop을 merge하고(커밋은 러너 체크포인트가 한다) 그 develop이 추가한 남의 조각을 지운다.
   deliver:stale_deliver_fragment*)
