@@ -116,7 +116,7 @@ assert_contains "$(<"$ROOT/.github/workflows/test.yml")" "secrets.HM_IDENTIFIER_
 for scan_area in setup board-agenda board-autofix design init-frontend-ui; do
   assert_contains "$(<"$ROOT/tests/$scan_area.sh")" "identifier-scan.sh" "tests/$scan_area.sh calls the identifier scan"
 done
-assert_eq "3" "$(grep -c 'identifier-scan.sh' "$ROOT/tests/design.sh")" "tests/design.sh calls the identifier scan in all three blocks"
+assert_eq "4" "$(grep -c 'identifier-scan.sh' "$ROOT/tests/design.sh")" "tests/design.sh calls the identifier scan in all four blocks"
 assert_contains "$(<"$ROOT/CONTRIBUTING.md")" "HM_IDENTIFIER_DENYLIST" "CONTRIBUTING documents the denylist variable"
 pass "CI, tests and CONTRIBUTING wire up the identifier scan"
 
