@@ -460,7 +460,7 @@ pass "G1 Orca calls stay behind the host interface"
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
-  "$ROOT/skills/setup/SKILL.md" "$ROOT/changelog.d/738-account-switch.md" \
+  "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" \
   "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
