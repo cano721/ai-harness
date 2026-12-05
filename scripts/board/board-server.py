@@ -55,6 +55,10 @@ POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검
 GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 지원 여부(account_switch: {supported, host,
                                  capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
                                  (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다
+GET  /settings/account-local?t=...  하네스 설정 > 개인(#780): 자체 계정 제공자 설치 상태(shim·기록기)·설치 명령·등록 계정
+                                 (로그인 여부·로그인 안내 명령·폴더). 설치 자체는 하지 않는다(account_local.state)
+POST /settings/account-local/register {t, name, share_history}  계정 폴더를 만들고 목록에 넣는다. 이름 오류 400·중복 409
+POST /settings/account-local/unregister {t, name}  목록에서만 뺀다(폴더는 지우지 않음). 없는 계정 404
 POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
                                  검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
                                  맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
@@ -81,6 +85,7 @@ import autofix as hautofix  # noqa: E402
 import agenda as hagenda  # noqa: E402
 import account_switch as haccount  # noqa: E402
 import account_host as hacchost  # noqa: E402
+import account_local as haccountlocal  # noqa: E402
 import session_state as hsession  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
@@ -1596,7 +1601,8 @@ def account_switch_save(req):
     (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
     host = hacchost.detect()
     if not host or not host.can("select"):
-        return 409, {"ok": False, "message": "지원하는 세션 호스트를 찾지 못해 계정 자동 전환 설정을 저장하지 않았습니다."}
+        why = getattr(host.provider, "select_unavailable", None) if host and host.provider else None
+        return 409, {"ok": False, "message": why or "지원하는 세션 호스트를 찾지 못해 계정 자동 전환 설정을 저장하지 않았습니다."}
     cfg, err = haccount.validate(req.get("settings"))
     if err:
         return 400, {"ok": False, **err}
@@ -1614,6 +1620,28 @@ def account_switch_save(req):
         res["schedule"] = {"install_rc": None, "install": str(e)[-600:]}
         res["message"] = "설정을 저장했습니다. 정기 실행을 등록하지 못했습니다."
     return 200, res
+
+
+def account_local_action(path, req):
+    """자체 계정 제공자(#780) 등록·해제. (상태 코드, 응답). 계정 폴더는 데이터 폴더 아래에만 만들고 지우지 않는다."""
+    name = req.get("name")
+    try:
+        if path.endswith("/register"):
+            share = req.get("share_history", False)
+            if not isinstance(share, bool):
+                return 400, {"ok": False, "field": "share_history", "message": "대화 기록 공유 값이 올바르지 않습니다."}
+            res = haccountlocal.register(name, share_history=share, d=DATA)
+            msg = f"{res['account']['label']} 계정을 등록했습니다."
+            if res["skipped"]:
+                msg += f" 이미 있던 {len(res['skipped'])}개 경로는 덮지 않고 건너뛰었습니다."
+            return 200, {"ok": True, "message": msg, "home": res["home"], "skipped": res["skipped"]}
+        res = haccountlocal.unregister(name if isinstance(name, str) else "", d=DATA)
+        return 200, {"ok": True, "home": res["home"],
+                     "message": f"{res['account']['label']} 계정을 목록에서 뺐습니다. 계정 폴더는 지우지 않았습니다: {res['home']}"}
+    except haccountlocal.LocalError as e:
+        return e.code, {"ok": False, "field": e.field, "message": e.message}
+    except OSError as e:
+        return 500, {"ok": False, "message": f"계정 폴더를 만들지 못했습니다: {e.strerror or e}"}
 
 
 def check_protection(repo):
@@ -2788,6 +2816,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, skills_state())
         if u.path == "/settings/account-switch":
             return self._send(200, haccount.view(DATA))
+        if u.path == "/settings/account-local":
+            return self._send(200, haccountlocal.state(DATA))
         if u.path == "/repos":
             return self._send(200, known_repos())
         if u.path == "/impact":
@@ -2983,6 +3013,10 @@ class Handler(BaseHTTPRequestHandler):
             code, res = account_switch_save(req)
             log({"action": "account_switch", "ok": res["ok"], "enabled": (res.get("settings") or {}).get("enabled"),
                  "field": res.get("field"), "schedule_rc": (res.get("schedule") or {}).get("install_rc")})
+            return self._send(code, res)
+        if path in ("/settings/account-local/register", "/settings/account-local/unregister"):
+            code, res = account_local_action(path, req)
+            log({"action": "account_local_" + path.rsplit("/", 1)[1], "ok": res["ok"], "field": res.get("field")})
             return self._send(code, res)
         if path == "/settings/skills/check":
             res = SKILLS.check(req.get("name"))

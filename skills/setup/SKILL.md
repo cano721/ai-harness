@@ -379,7 +379,7 @@ bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status
 
 - `on`은 지금 `statusLine.command`를 `~/.ai-harness/runner-statusline/statusline.orig`에 보관하고 고정 경로 shim으로 바꾼다. 다른 키는 그대로 두고, `refreshInterval`이 없으면 30초를 넣는다(`off`는 자기가 넣은 값만 지운다). 플러그인을 업데이트해도 SessionStart가 shim을 지금 설치 경로로 다시 쓴다.
 - `off`는 원래 명령으로 되돌린다. 원래 상태 표시줄이 없었으면 `statusLine`을 지운다.
-- handsfree 상태 표시줄(`handsfree statusline`)과 같이 쓸 수 있다. 어느 순서로 켜고 꺼도 서로의 원본을 덮지 않는다 — handsfree 아래에 끼어 있을 때 `off`하면 handsfree 원본에서만 빠진다. 정체를 모르는 다른 래퍼가 위에 있으면 `off`는 settings를 건드리지 않고 요약만 끈다(통과 모드). 그 래퍼를 먼저 해제한 뒤 다시 `off`한다.
+- handsfree 상태 표시줄(`handsfree statusline`)·계정 사용량 기록기(`account-local.sh install`, 8-6)와 같이 쓸 수 있다. 어느 순서로 켜고 꺼도 서로의 원본을 덮지 않는다 — 그 래퍼 아래에 끼어 있을 때 `off`하면 그 래퍼의 원본에서만 빠진다. 정체를 모르는 다른 래퍼가 위에 있으면 `off`는 settings를 건드리지 않고 요약만 끈다(통과 모드). 그 래퍼를 먼저 해제한 뒤 다시 `off`한다.
 
 ### 8-6. Claude 계정 자동 전환 안내
 
@@ -389,7 +389,9 @@ bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status
 python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|false, "host": ..., "capabilities": [...]}
 ```
 
-`supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지금 지원 호스트는 Orca 하나다.
+`supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지원 호스트는 Orca와 자체 계정 제공자(계정을 하나 이상 등록했을 때)다.
+
+Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 경우에만 자체 계정 제공자를 안내한다: `bash $ROOT/scripts/account-local.sh install`(셸 rc에 PATH 블록을 더하고 `statusLine`을 사용량 기록기로 감싸므로 **사용자가 직접 실행하게 하고 대신 실행하지 않는다**), 그다음 보드 하네스 설정 → 개인에서 계정 등록, 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더> claude` 뒤 `/login`. 제거는 `account-local.sh uninstall`. 상세는 `docs/configuration.md#account-local`.
 
 ## 디자인 스킬 (`design`)
 

@@ -36,6 +36,19 @@ STATUS_SHIM = os.path.join(common.HOME_DIR, "bin", "statusline")
 HOOK_COMMAND = SPEAK_SHIM
 MARKS = ("handsfree/bin/speak", "handsfree/scripts/speak.py")
 STATUS_MARKS = ("handsfree/bin/statusline", "handsfree/scripts/statusline")
+# 계정 사용량 기록기(account-local.sh, #780)도 statusLine을 감싼다. 그 아래에 끼어 있으면 그 원본에서만 빠진다.
+ACCOUNT_LOCAL_MARK = "account-local/bin/statusline"
+ACCOUNT_LOCAL_ORIG = os.path.join(os.path.dirname(common.HOME_DIR), "account-local", "statusline.orig")
+
+
+def _under_account_local(command):
+    if ACCOUNT_LOCAL_MARK not in str(command or ""):
+        return False
+    try:
+        with open(ACCOUNT_LOCAL_ORIG, encoding="utf-8") as f:
+            return f.read() == STATUS_SHIM
+    except OSError:
+        return False
 
 
 def write_shims():
@@ -207,7 +220,7 @@ def statusline():
     with open(SETTINGS, encoding="utf-8") as f:
         settings = json.load(f)
     current = settings.get("statusLine") or {}
-    if any(m in str(current.get("command", "")) for m in STATUS_MARKS):
+    if any(m in str(current.get("command", "")) for m in STATUS_MARKS) or _under_account_local(current.get("command")):
         print("상태 표시줄 이미 설정됨 (%s)" % SETTINGS)
         return
     os.makedirs(common.HOME_DIR, exist_ok=True)
@@ -252,6 +265,12 @@ def unhook():
             settings["statusLine"] = dict(line, command=original)
         else:
             del settings["statusLine"]
+    elif _under_account_local(line.get("command")):
+        orig_path = os.path.join(common.HOME_DIR, "statusline.orig")
+        original = open(orig_path, encoding="utf-8").read().strip() if os.path.exists(orig_path) else ""
+        with open(ACCOUNT_LOCAL_ORIG + ".handsfree.tmp", "w", encoding="utf-8") as f:
+            f.write(original)
+        os.replace(ACCOUNT_LOCAL_ORIG + ".handsfree.tmp", ACCOUNT_LOCAL_ORIG)
     common.write_json(SETTINGS, settings)
     print("훅과 상태 표시줄을 원래대로 돌렸습니다 (%s)" % SETTINGS)
 
