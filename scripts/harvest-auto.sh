@@ -50,9 +50,10 @@ append_run() { # $1=json
 # batch_id는 세션 마커를 이어 붙인 값이라 길다. 실행 기록에는 짧은 키만 남긴다.
 batch_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-12; }
 
-log_skip() { # $1=project $2=batch_id $3=reason [$4=cwd — 보드가 사라진 폴더의 기록을 거른다(#775)]
-  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" --arg cwd "${4:-}" \
-    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason} + (if $cwd == "" then {} else {cwd:$cwd} end)')"
+log_skip() { # $1=project $2=batch_id $3=reason [$4=cwd — 보드가 사라진 폴더의 기록을 거른다(#775)] [$5=detail — 실패 요약(#776)]
+  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" --arg cwd "${4:-}" --arg detail "${5:-}" \
+    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason} + (if $cwd == "" then {} else {cwd:$cwd} end)
+      + (if $detail == "" then {} else {detail:$detail} end)')"
 }
 
 started_today() { # [$1=sync] — 자동 harvest와 자동 sync는 하루 상한을 따로 센다
@@ -361,21 +362,42 @@ sync_pr_candidates() { # $1=project $2=저장소 URL 또는 로컬 저장소 경
 # 진행 중이고, 같은 파일을 고치는 두 PR은 함께 병합할 수 없다. 상태를 못 읽으면 PR이 다시 쌓이지 않게 기다린다.
 # open-pr.sh는 셸에 없는 Bitbucket 자격증명을 Claude settings.json env에서 찾는다. 그래도 없으면(종료 코드 4) 로그인
 # 풀림·권한과 원인이 달라 이유를 가른다 — 보드가 고칠 곳(자격증명 설정)을 보인다.
-sync_blocked_reason() { # $1=project $2=로컬 저장소 경로
-  local url="" st="" rc=0
+# PR 상태 조회 실패의 요약(#776). 종료 코드에 HTTP 코드나 curl 오류 한 줄만 붙인다 — stderr 원문은 토큰을 담을 수 있어 남기지 않는다.
+pr_status_failure() { # $1=종료 코드 $2=stderr 파일
+  local out="exit $1" line=""
+  line="$(grep -Eo 'HTTP[ /]?[0-9]{3}' "$2" 2>/dev/null | head -n 1 | grep -Eo '[0-9]{3}$' || true)"
+  if [[ -n "$line" ]]; then
+    out="$out · HTTP $line"
+  else
+    line="$(grep -E '^curl: \([0-9]+\)' "$2" 2>/dev/null | head -n 1 \
+      | sed -E 's#://[^/@[:space:]]*@#://#g; s#[A-Za-z0-9_./+=-]{20,}#***#g' | cut -c1-160 || true)"
+    if [[ -n "$line" ]]; then
+      out="$out · $line"
+    elif [[ "$1" == "0" ]]; then
+      out="$out · 상태 응답 형식 오류"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+sync_blocked_reason() { # $1=project $2=로컬 저장소 경로 — 출력: 이유 키[<TAB>실패 요약]
+  local url="" st="" rc=0 err=""
+  err="$(mktemp "${TMPDIR:-/tmp}/hm-pr-status.XXXXXX")" || err=/dev/null
   while IFS= read -r url; do
     [[ -n "$url" ]] || continue
     rc=0
-    st="$(pr_cmd --status "$url" 2>/dev/null)" || rc=$?
+    st="$(pr_cmd --status "$url" 2>"$err")" || rc=$?
     # 2·3: 형식이 아니거나 지원하지 않는 호스트 — 이 경로로는 끝내 읽을 수 없으니 관리 대상에서 뺀다.
-    case "$rc" in 2|3) continue ;; 4) printf 'sync_pr_no_credentials\n'; return 0 ;; esac
+    case "$rc" in 2|3) continue ;; 4) printf 'sync_pr_no_credentials\n'; break ;; esac
     if (( rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
-      printf 'sync_pr_status_unknown\n'; return 0
+      printf 'sync_pr_status_unknown\t%s\n' "$(pr_status_failure "$rc" "$err")"; break
     fi
     if jq -e '.state == "open" and (.activity // 0) > 0' <<<"$st" >/dev/null 2>&1; then
-      printf 'sync_pr_in_review\n'; return 0
+      printf 'sync_pr_in_review\n'; break
     fi
   done <<<"$(sync_pr_candidates "$1" "${2:-}")"
+  [[ "$err" == /dev/null ]] || rm -f "$err"
+  return 0
 }
 
 # 새 sync PR이 실제로 열려 있으면, 같은 저장소의 옛 sync PR 중 아무도 손대지 않은 열린 PR을 닫는다.
@@ -418,10 +440,10 @@ maybe_sync_run() {
       [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
       (( fails < MAX_FAILS )) || continue
     fi
-    local blocked=""
-    blocked="$(sync_blocked_reason "$project" "$repo")"
+    local blocked="" detail=""
+    IFS=$'\t' read -r blocked detail <<<"$(sync_blocked_reason "$project" "$repo")"
     if [[ -n "$blocked" ]]; then
-      log_skip "$project" "sync-$plugin" "$blocked"
+      log_skip "$project" "sync-$plugin" "$blocked" "" "$detail"
       continue
     fi
     local used=""

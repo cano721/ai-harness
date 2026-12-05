@@ -542,4 +542,14 @@ assert_contains "$DSL_BEFORE" 'design_system.rules' "design-screen reads design_
 assert_contains "$(grep '^| \*\*Design system sources\*\*' "$ROOT/skills/design-screen/SKILL.md")" 'design_system' "design-screen sources row reads tokens and package"
 pass "design-audit and design-screen read the manifest design_system location first (#768)"
 
+# 기획 저장소 프로토타입(#767): design-screen 대상 표에 HTML 프로토타입 행이 있고 /prototype-kit 시작 폴더를 쓴다.
+# ux-writing-audit은 기획 저장소 프로토타입 문구도 대상이다. 규칙 문서 탐색 순서는 위 블록(#516)이 한 파일로 고정한다.
+PK_ROW="$(grep -F '**HTML prototype**' "$ROOT/skills/design-screen/SKILL.md" || true)"
+assert_contains "$PK_ROW" "/prototype-kit" "design-screen HTML prototype target uses the prototype-kit starter folder"
+assert_contains "$PK_ROW" "code_paths" "design-screen HTML prototype lives under code_paths"
+PK_UX="$(awk '/^## 1\./{f=1;next} /^## /{f=0} f' "$ROOT/skills/ux-writing-audit/SKILL.md")"
+assert_contains "$PK_UX" "planning repository prototype" "ux-writing-audit targets planning repository prototypes"
+assert_contains "$PK_UX" "/prototype-kit" "ux-writing-audit finds the prototype folder"
+pass "design-screen and ux-writing-audit cover planning repository HTML prototypes (#767)"
+
 finish_tests

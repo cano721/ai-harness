@@ -1587,7 +1587,8 @@ def settings_state():
         rows.append(row)
     return {"ok": True, "repos": rows, "config": hsettings.CONFIG,
             "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS},
-            "account_switch": hacchost.describe()}
+            "account_switch": hacchost.describe(),
+            "idle_exit": idle_exit_state(cfg)}
 
 
 def account_switch_save(req):
@@ -1626,6 +1627,19 @@ def check_protection(repo):
         res = {"error": str(e)[:200]}
     _protect[repo] = {"at": time.time(), "base": base, "result": res}
     return {"ok": True, "protection": {**res, "base": base}}
+
+
+def set_idle_exit(req):
+    minutes = req.get("minutes")
+    try:
+        minutes = float(minutes)
+    except (TypeError, ValueError):
+        return {"ok": False, "message": "숫자가 아닙니다"}
+    if minutes < 0:
+        return {"ok": False, "message": "음수는 쓸 수 없습니다"}
+    val = str(int(minutes)) if minutes == int(minutes) else str(minutes)
+    hsettings.write_user_config({"HM_BOARD_IDLE_EXIT": val if minutes != 30 else ""})
+    return {"ok": True, "message": "내 설정에 저장함 — 다음 서버 시작부터 적용"}
 
 
 def set_harness_stage(req):
@@ -2069,15 +2083,40 @@ RESIDENTS = hhost.HostClient(DATA, FEED.poke)  # 세션은 호스트가 쥔다 �
 
 # 자동 종료(#355): 런처로 켜고 잊어도 서버가 남지 않게, 보는 사람이 IDLE_EXIT 동안 없으면 스스로 꺼진다.
 # 보는 사람 = 화면의 /status.json·이벤트 연결(_viewer). 꺼지면 atexit가 server.json을 지우고 쥔 세션을 닫는다(대화 기록은 남는다).
-def _idle_exit_seconds():
-    """BOARD_IDLE_EXIT(분, 소수 가능). 0이면 끄지 않는다. 숫자가 아니거나 음수면 기본 30분."""
+def _idle_minutes(raw):
+    """분 값(소수 가능). 0이면 끄지 않음. 비었거나 숫자가 아니거나 음수면 기본 30분."""
     try:
-        minutes = float(os.environ.get("BOARD_IDLE_EXIT", "30"))
-    except ValueError:
-        minutes = 30.0
-    if minutes == 0:
-        return 0.0
-    return (minutes if minutes > 0 else 30.0) * 60
+        minutes = float(raw)
+    except (TypeError, ValueError):
+        return 30.0
+    return minutes if minutes >= 0 else 30.0
+
+
+def _idle_exit_seconds():
+    """우선순위: 환경변수 BOARD_IDLE_EXIT > 개인 설정 HM_BOARD_IDLE_EXIT > 기본 30분."""
+    env = os.environ.get("BOARD_IDLE_EXIT")
+    raw = env if env else hsettings.user_config().get("HM_BOARD_IDLE_EXIT")
+    return _idle_minutes(raw) * 60
+
+
+def idle_exit_state(cfg):
+    """minutes: 개인 설정에 저장한 값(없으면 기본 30) · active: 지금 서버가 쓰는 값(시작 때 정함) · env: 덮고 있는 환경변수 값."""
+    def num(m):
+        return int(m) if m == int(m) else round(m, 2)
+    env = os.environ.get("BOARD_IDLE_EXIT") or None
+    return {"minutes": num(_idle_minutes(cfg.get("HM_BOARD_IDLE_EXIT"))), "active": num(IDLE_EXIT / 60),
+            "source": _idle_exit_source(), "env": env}
+
+
+def _idle_exit_source():
+    """현재 idle exit 값의 출처: env | config | default."""
+    env = os.environ.get("BOARD_IDLE_EXIT")
+    if env is not None and env != "":
+        return "env"
+    cfg = hsettings.user_config()
+    if cfg.get("HM_BOARD_IDLE_EXIT"):
+        return "config"
+    return "default"
 
 
 IDLE_EXIT = _idle_exit_seconds()
@@ -2918,6 +2957,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "json"})
         if not self._token_ok(req.get("t")):
             return self._send(403, {"error": "token"})
+        if path == "/settings/idle-exit":
+            res = set_idle_exit(req)
+            log({"action": "idle_exit_setting", "minutes": req.get("minutes"), **res})
+            return self._send(200, res)
         if path == "/settings/harness":
             res = set_harness_stage(req)
             log({"action": "harness_stage", "kind": req.get("kind"), "stage": req.get("stage"), **res})

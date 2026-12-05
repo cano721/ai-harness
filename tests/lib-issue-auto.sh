@@ -150,6 +150,7 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   printf '{}\n' >"$IA_STUB/prs.json"
   mkdir -p "$IA_DATA/issue-auto"
   jq -n --arg c "$CUR0" '{cursors:{acme:$c}, issues:{}}' >"$IA_DATA/issue-auto/state.json"
+  ia_source '{}'
   ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
   # shellcheck disable=SC2119  # 기본 설정만 쓴다
   ia_conf
@@ -163,3 +164,10 @@ ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
 ia_starts() { grep -c '^start ' "$IA_STUB/runner.log" || true; }
+ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $1(JSON 객체, 예: 라벨 설정)
+  jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
+}
+ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
+  jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
+    && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+}

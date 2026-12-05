@@ -18,6 +18,7 @@ Claude Code와 Codex CLI에서 프로젝트별 AI 작업 규칙을 만들고, �
 - [작업 흐름](docs/workflows.md) — 하네스 업데이트, 기능 개발·버그 수정·원인 조사·화면 품질 개선·변경 검토 흐름, 그래프 러너, 병합과 개인 자동화 단계
 - [자가학습과 자동화](docs/automation.md) — 기록 → 분석 → 개선, 자동 harvest·sync·병합, 모니터링 기반 자동 수정
 - [Harness Board](docs/board.md) — 로컬 보드 화면
+- [Discord 허브](docs/discord-hub.md) — Discord 서버의 글로 내 컴퓨터의 에이전트를 부르는 선택 설치 스킬
 - [가드와 수집 데이터](docs/guards-and-data.md) — DB 스캔 가드, stale reset 가드, PR delivery guard, 수집 데이터와 보관
 - [설정](docs/configuration.md) — `~/.ai-harness/config` 값 전부
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 브랜치·버전·릴리스 규칙
@@ -68,6 +69,15 @@ flowchart LR
 | `/policy-lookup` | 기획 저장소 정책 질문에 원문 위치와 함께 답하고, 운영·다음 릴리즈 브랜치 차이를 보입니다(읽기 전용). |
 | `/policy-code-check` | 정책 하나나 한 릴리즈의 바뀐 정책을 절마다 연결된 코드와 대조해 판정 표로 보고합니다(정책·코드 무수정). |
 | `/dev-request` | 정책 절·PRD·화면·이슈를 모아 코드 저장소 `/implement-feature` 인계문을 만듭니다. |
+| `/plan-start` | 기획 저장소에서 요청을 기획 요청문으로 정리해 plan 그래프(`/product-plan`, 러너 `--workflow plan`)를 시작합니다. 그래프가 없으면 `/harness-init`을 안내합니다. |
+| `/policy-sync` | 코드에서 정책 초안 쓰기·정책 양식 이전·재대조로 정책 변경안(diff)을 만들고, 확인 뒤 작업 브랜치에만 씁니다. |
+| `/testcase-write` | 정책 절·PRD·화면에서 전제·단계·기대 결과 테스트 케이스 표를 만들고 케이스마다 출처를 붙입니다. |
+| `/decision-needed` | PRD·정책·회의록의 열린 질문·미정 표시를 모아 결정 목록(질문·선택지·추천·담당·기한)을 만듭니다. 대신 결정하지 않습니다. |
+| `/meeting-notes` | 회의 메모·녹취록을 결정·액션 아이템·바꿀 정책 절·미결 항목으로 정리합니다. |
+| `/catalog` | 기획 저장소의 정책·PRD·화면·회의록 문서 색인을 원문 위치와 함께 만들거나 갱신합니다(플러그인 `catalog/`와 별개). |
+| `/prototype-kit` | 디자인 시스템 토큰을 잇고 표면별 프레임·메뉴를 갖춘 HTML 프로토타입 시작 폴더를 `code_paths` 아래에 만듭니다. |
+| `/persona-ux-check` | 페르소나 서브에이전트가 화면·프로토타입을 과제대로 지나가며 막히는 곳을 UX 리포트로 냅니다(읽기 전용). |
+| `/qa-board` | `/qa` 이슈 초안을 넘겨받아 확인 뒤 트래커에 등록하고, 릴리즈·스프린트별로 등록된 티켓의 검증 상태를 관리합니다. |
 | `/board` | 세션·자동 실행·개인 설정을 한 화면에서 보는 [Harness Board](docs/board.md#board)를 엽니다. |
 | `/handsfree` | "헤이 클로드"로 시작한 말로 Claude Code 세션을 조작합니다(macOS·Orca). |
 | `/handsfree-ui` | 핸즈프리 상태 화면을 열어 들은 말과 설정을 보고 바꿉니다. |
@@ -198,7 +208,7 @@ tests/            회귀 테스트: 영역 파일 <영역>.sh, 공용 lib.sh, fi
 CONTRIBUTING.md   브랜치·버전·릴리스 규칙
 ```
 
-macOS/Linux에서 bash와 `jq`가 필요합니다. `curl`은 릴리스 확인에만 사용합니다. `/board`·`langfuse`·`ga`는 Python 3(표준 라이브러리)을, `ga`는 키 서명에 `openssl`을 씁니다. `/diagram`만 Node.js 18+를 쓰고, 브라우저 검증 단계에 Chrome/Chromium이 필요합니다.
+macOS/Linux에서 bash와 `jq`가 필요합니다. `curl`은 릴리스 확인에만 사용합니다. `/board`·`langfuse`·`ga`·`discord-hub`는 Python 3(표준 라이브러리)을, `ga`는 키 서명에 `openssl`을 씁니다. `/diagram`만 Node.js 18+를 쓰고, 브라우저 검증 단계에 Chrome/Chromium이 필요합니다.
 
 개발 시 회귀 테스트는 아래와 같습니다. 작업 중에는 `bash tests/run.sh --changed`로 바뀐 영역만 돌리고, PR 전에 전체를 돌립니다. `shellcheck`이 설치되어 있으면 shell 검사도 권장합니다.
 

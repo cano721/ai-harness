@@ -533,4 +533,163 @@ assert_contains "$ss" "실패 1건" "session start carries the issue queue notic
 assert_contains "$ss" "세션 이슈" "session start names the issue"
 pass "issue-auto notify summarizes decisions and failures once for SessionStart"
 
+# T1(#777) 기본 제외 라벨: 설정 키가 없어도 in-progress·in-review·blocked·needs-human이 붙은 이슈는 auto 라벨·허용 작성자여도 큐에 넣지 않는다.
+ia_reset
+ia_issue 201 mallory "harness:auto,in-progress" "$ACC"
+ia_issue 202 alice "blocked" "$ACC"
+out="$(ia candidates)"
+assert_eq 'excluded_label:blocked|false' "$(jq -rs 'map(select(.id == "202"))[0] | "\(.reason)|\(.target)"' <<<"$out")" "candidates shows the excluded label"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "excluded issues do not start"
+assert_eq 'ignored|excluded_label:in-progress' "$(ia_rec 201 '| "\(.status)|\(.reason)"')" "the record says which label excluded it"
+assert_eq 'ignored|excluded_label:blocked' "$(ia_rec 202 '| "\(.status)|\(.reason)"')" "blocked is excluded by default"
+assert_eq '[]' "$(ia_labels 202)" "excluded issues get no state label"
+pass "issue-auto excludes default labels without settings"
+
+# T2 exclude_labels를 지정하면 그것만 제외하고, []이면 아무것도 제외하지 않는다.
+ia_reset
+ia_source '{"exclude_labels":["wip"]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 211 alice "wip" "$ACC"
+ia_issue 212 alice "in-progress" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq 'ignored|excluded_label:wip' "$(ia_rec 211 '| "\(.status)|\(.reason)"')" "a configured exclude label"
+assert_eq queued "$(ia_rec 212 .status)" "in-progress is queued when not in the configured list"
+ia_reset
+ia_source '{"exclude_labels":[]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 213 alice "blocked" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 213 .status)" "an empty list excludes nothing"
+pass "issue-auto exclude_labels setting replaces the default"
+
+# T3 매핑 충돌 방지: 처리 기록이 진행 상태(working)면 큐 자신의 상태 라벨(state_labels 매핑)은 제외 근거가 아니다.
+# 기록이 없는 이슈에 사람이 붙인 같은 라벨은 제외 근거다.
+ia_reset
+ia_source '{"state_labels":{"working":"in-progress"}}'
+ia_issue 221 alice "in-progress" "$ACC"
+ia_issue 222 alice "in-progress" "$ACC"
+jq --argjson pid "$$" '.issues["acme#221"] = {project:"acme", id:"221", status:"working", worker_pid:$pid}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 'working|state:working' "$(ia_rec 221 '| "\(.status)|\(.reason)"')" "the queue's own mapped label keeps a working record"
+assert_eq 'ignored|excluded_label:in-progress' "$(ia_rec 222 '| "\(.status)|\(.reason)"')" "the same label on an unknown issue excludes it"
+assert_eq 0 "$(ia_starts)" "nothing starts"
+pass "issue-auto ignores its own state labels on active records"
+
+# T4 queued 기록에 제외 라벨이 붙고 갱신되면 큐에서 빠지고 시작하지 않는다.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 231 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 231 .status)" "first queued"
+ia_edit_issue 231 '.labels += [{name:"blocked"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 'ignored|excluded_label:blocked' "$(ia_rec 231 '| "\(.status)|\(.reason)"')" "a queued record leaves the queue"
+assert_eq 0 "$(ia_starts)" "a dequeued issue does not start"
+pass "issue-auto drops queued records that get an exclude label"
+
+# T4b 제외 라벨을 떼면 남아 있는 큐 자신의 queued 라벨과 상관없이 다시 큐에 들어와 시작한다.
+assert_eq true "$(jq --arg n 231 '[.[] | select((.number | tostring) == $n) | .labels[].name] | index("harness:queued") != null' "$IA_STUB/issues.json")" "the stale queued label stays"
+ia_edit_issue 231 '.labels |= map(select(.name != "blocked")) | .updatedAt = "2099-01-02T00:00:00Z"'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "the issue re-enters the queue and starts"
+assert_eq "start --issue 231" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the re-queued issue is the one that starts"
+pass "issue-auto re-queues a dequeued issue once the exclude label is removed"
+
+# T5 우선순위: priority_labels(기본 priority:high) 앞 라벨이 먼저, 같은 순위는 queued_at 순(FIFO).
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 241 alice "" "$ACC" 2026-11-02T00:00:00Z
+ia_issue 242 alice "priority:high" "$ACC" 2026-11-02T00:00:05Z
+ia run >/dev/null 2>&1
+assert_eq 'priority:high|0' "$(ia_rec 242 '| "\(.priority_label)|\(.priority_rank)"')" "the default priority label is recorded"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq "start --issue 242" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the priority issue starts first"
+ia_reset
+ia_source '{"priority_labels":["p0","p1"]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 243 alice "" "$ACC" 2026-11-02T00:00:00Z
+ia_issue 244 alice "p1" "$ACC" 2026-11-02T00:00:01Z
+ia_issue 245 alice "p0" "$ACC" 2026-11-02T00:00:02Z
+ia_issue 246 alice "p1" "$ACC" 2026-11-02T00:00:03Z
+ia run >/dev/null 2>&1
+jq '.issues["acme#244"].queued_at = "2026-11-03T00:00:02Z" | .issues["acme#246"].queued_at = "2026-11-03T00:00:01Z"' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+st="$(ia status)"
+assert_eq 'acme#245,acme#246,acme#244,acme#243' "$(jq -r '[.queue[].key] | join(",")' <<<"$st")" "p0 > p1 > none, FIFO inside a rank"
+assert_eq 'p0' "$(jq -r '.queue[0].priority_label' <<<"$st")" "status shows the priority label"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq "start --issue 245" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "p0 starts first"
+pass "issue-auto takes priority labels first and keeps FIFO inside a rank"
+
+# T6 선행 대기: 본문 Depends on #N·Blocked by #N 중 열린 선행이 있으면 queued에 두고 대기 사유를 남기며, 뒤 이슈는 그대로 시작한다.
+# 선행이 닫히면 다음 tick에 시작하고 대기 필드는 지워진다.
+ia_reset
+ia_issue 5 mallory "" "x"
+ia_issue 6 mallory "" "x"
+ia_edit_issue 6 '.state = "CLOSED"'
+ia_issue 7 alice "" "$ACC"$'\nDepends on #5\nblocked BY #6' 2026-11-02T00:00:00Z
+ia_issue 8 alice "" "$ACC" 2026-11-02T00:00:01Z
+ia run >/dev/null 2>&1
+assert_eq 'queued|["#5"]|waiting_on:#5' "$(ia_rec 7 '| "\(.status)|\(.waiting_on | tojson)|\(.wait_reason)"')" "an open dependency waits"
+assert_eq "start --issue 8" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the next queued issue starts"
+assert_eq '["#5"]|waiting_on:#5' "$(ia status | jq -r '.queue[] | select(.key == "acme#7") | "\(.waiting_on | tojson)|\(.wait_reason)"')" "status shows the wait"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '"event":"waiting"' "$IA_DATA/issue-auto/runs.jsonl")" "the waiting event is not repeated while the reason stays"
+ia_edit_issue 5 '.state = "CLOSED"'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue 7' "$IA_STUB/runner.log")" "closing the dependency starts the issue on the next tick"
+assert_eq 'null|null' "$(ia_rec 7 '| "\(.waiting_on)|\(.wait_reason)"')" "wait fields are cleared"
+pass "issue-auto waits for open dependencies without blocking the queue"
+
+# T7 선행을 읽지 못하면(없는 번호) 시작하지 않고 사유를 남긴다.
+ia_reset
+ia_issue 71 alice "" "$ACC"$'\nDepends on #99'
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an unreadable dependency does not start"
+assert_eq 'queued|dependency_unreadable:#99' "$(ia_rec 71 '| "\(.status)|\(.wait_reason)"')" "the reason names the unreadable dependency"
+pass "issue-auto holds issues whose dependency cannot be read"
+
+# T8 형식 오류: 그 프로젝트는 판정하지 않고 source_error invalid_config를 남긴다. candidates도 오류를 낸다.
+ia_reset
+ia_source '{"exclude_labels":"blocked"}'
+ia_issue 81 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a malformed setting starts nothing"
+assert_eq null "$(ia_rec 81 .status)" "a malformed setting decides nothing"
+ev="$(grep '"event":"source_error"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq invalid_config "$(jq -r .reason <<<"$ev")" "source_error says invalid_config"
+assert_contains "$(jq -r .error <<<"$ev")" "exclude_labels" "source_error carries the adapter message"
+assert_eq invalid_config "$(ia candidates | jq -r 'select(.project == "acme") | .error')" "candidates says invalid_config"
+pass "issue-auto stops a project on malformed label settings"
+
+# T9 status·candidates가 적용 중인 값을 읽기 전용으로 보인다. 개인 설정(HM_ISSUE_AUTO_*)에는 세 설정이 없다.
+ia_reset
+st="$(ia status)"
+assert_eq 'acme|local|["in-progress","in-review","blocked","needs-human"]|["priority:high"]|harness:queued|harness:working' \
+  "$(jq -r '.sources[0] | "\(.project)|\(.from)|\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.queued)|\(.state_labels.working)"' <<<"$st")" "status shows the defaults"
+ia_source '{"exclude_labels":["wip"],"priority_labels":["p0"],"state_labels":{"working":"in-progress"}}'
+st="$(ia status)"
+assert_eq '["wip"]|["p0"]|in-progress|harness:queued' "$(jq -r '.sources[0] | "\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.working)|\(.state_labels.queued)"' <<<"$st")" "status shows configured values"
+assert_eq "$(jq -c '.sources[0] | {exclude_labels, priority_labels, state_labels}' <<<"$st")" "$(ia candidates | jq -c 'select(.settings) | .settings')" "candidates shows the same settings"
+assert_eq '["actions","authors","budget_usd","config","daily_max","daily_unlimited","default_action","on","repos","timeout_min"]' "$(ia configure | jq -c 'keys')" "personal config keys do not change"
+if grep -rEn 'HM_ISSUE_AUTO_(EXCLUDE|PRIORITY|STATE)' "$ROOT/scripts"; then fail "no personal label settings"; fi
+pass "issue-auto status and candidates show the label settings in use"
+
+# T14 문서: 세 키를 issue 스킬·automation·configuration·harness-init 매니페스트 절이 안내하고, CHANGELOG 조각이 있다.
+for f in skills/issue/SKILL.md docs/automation.md docs/configuration.md skills/harness-init/SKILL.md; do
+  for k in exclude_labels priority_labels state_labels; do
+    assert_contains "$(cat "$ROOT/$f")" "$k" "$f mentions $k"
+  done
+done
+assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
+pass "docs describe the issue label settings"
+
 finish_tests

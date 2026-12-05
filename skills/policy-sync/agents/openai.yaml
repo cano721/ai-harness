@@ -1,0 +1,4 @@
+interface:
+  display_name: "Policy Sync"
+  short_description: "Propose policy document changes from code, a format migration, or a re-check, and write them to a work branch after confirmation."
+  default_prompt: "Use $policy-sync to propose the policy change for this: $ARGUMENTS"

@@ -1,7 +1,8 @@
 """하네스 보드 '이슈 감시' 데이터와 동작. 판정·상태 전이·라벨은 scripts/issue-auto.sh가 하고, 여기서는 그 출력을 읽어 모으고
 검증한 인자만 넘긴다.
 
-- 보기: issue-auto.sh status와 runs --limit 50만 쓴다(gh를 다시 부르지 않는다). 처리 이력 행은 runs.jsonl 줄 번호(seq)를 달아
+- 보기: issue-auto.sh status와 runs --limit 50만 쓴다(gh를 다시 부르지 않는다). 저장소별 라벨 설정(sources: 제외·우선순위·상태 라벨
+  매핑)과 대기열 항목의 우선순위·선행 대기 사유는 status가 낸 값을 읽기 전용으로 싣는다. 처리 이력 행은 runs.jsonl 줄 번호(seq)를 달아
   보드가 새 결과만 토스트로 알리게 한다. http(s)가 아닌 주소는 화면에 넘기지 않는다.
 - 결정 답: 서버가 먼저 런 ID·알려진 런·열린 결정·옵션 key·자유 서술 제약을 검사한다. 이슈 감시 기록의 런은 issue-auto.sh answer
   (같은 lock·기록·라벨 경로)로, 사람이 start --issue로 띄운 이슈 런은 그 저장소의 driver resume --decide ... --decided-by board를
@@ -75,6 +76,25 @@ def _num(v):
     return int(v) if float(v).is_integer() else round(float(v), 2)
 
 
+def _labels(v, n=50):
+    """문자열 목록(라벨·선행 참조)만 남긴다. 목록이 아니면 None."""
+    if not isinstance(v, list):
+        return None
+    return [_text(x, 100) for x in v if isinstance(x, str) and x][:n]
+
+
+def _source(e):
+    """issue-auto.sh status의 sources 항목 — 저장소별 적용 중인 라벨 설정(읽기 전용) 또는 설정 오류."""
+    if not isinstance(e, dict) or not isinstance(e.get("project"), str):
+        return None
+    if e.get("error"):
+        return {"project": _text(e["project"]), "error": _text(e.get("error")), "message": _text(e.get("message"))}
+    sl = e.get("state_labels") if isinstance(e.get("state_labels"), dict) else {}
+    return {"project": _text(e["project"]), "from": _text(e.get("from")),
+            "exclude_labels": _labels(e.get("exclude_labels")) or [], "priority_labels": _labels(e.get("priority_labels")) or [],
+            "state_labels": {k: _text(v, 100) for k, v in sl.items() if isinstance(k, str) and isinstance(v, str)}}
+
+
 class Store:
     def __init__(self, data, read_config, write_config):
         self.data = data
@@ -99,9 +119,12 @@ class Store:
 
     def _entry(self, e):
         row = {"key": _text(e.get("key")), "title": _text(e.get("title")), "url": _http(e.get("url"))}
-        for k in ("status", "reason", "queued_at", "started_at", "run_id", "action"):
+        for k in ("status", "reason", "queued_at", "started_at", "run_id", "action", "priority_label", "wait_reason"):
             if e.get(k) is not None:
                 row[k] = _text(e.get(k))
+        waiting_on = _labels(e.get("waiting_on"))
+        if waiting_on:
+            row["waiting_on"] = waiting_on
         if e.get("pr") is not None:
             row["pr"] = _http(e.get("pr"))
         if e.get("answer_pending"):
@@ -160,6 +183,7 @@ class Store:
                 "budget_usd": cfg.get("budget_usd"), "authors": cfg.get("authors") or [], "merge": merge,
                 "started_today": st.get("started_today") or 0, "cost_today_usd": _num(st.get("cost_today_usd")) or 0,
                 "runner_lock_busy": bool(st.get("runner_lock_busy")), "cursors": cursors, **lists,
+                "sources": [x for x in (_source(e) for e in (st.get("sources") or [])) if x],
                 "history": history, "runs_error": None if rc == 0 else (_last_line(rerr) or "실행 기록을 읽지 못했습니다")}
 
     # ── 결정 답 ─────────────────────────────────────────────────────────────

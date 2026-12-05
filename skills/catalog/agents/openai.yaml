@@ -1,0 +1,4 @@
+interface:
+  display_name: "Catalog"
+  short_description: "Build or refresh the planning repository's document index with each document's location."
+  default_prompt: "Use $catalog to build or refresh the document index of this planning repository: $ARGUMENTS"

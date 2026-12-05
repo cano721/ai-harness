@@ -195,6 +195,12 @@ assert_eq "policy-lookup:new" "$(team_cmd list | jq -r '.skills[] | select(.name
 assert_contains "$(team_cmd diff policy-lookup)" "+- 정책 경로: docs/policy/**/*.md" "diff works for a plugin skill (#765)"
 assert_eq "applied" "$(team_cmd apply policy-lookup --sha "$(team_cmd list | jq -r '.skills[] | select(.name=="policy-lookup") | .sha256')" | jq -r '.action')" "apply works for a plugin skill (#765)"
 assert_contains "$(<"$SETUP_T/data/skills/policy-lookup.md")" "- 정책 경로: docs/policy/**/*.md" "plugin skill team block written (#765)"
+# 기획 스킬 2차(#767)도 팀 규칙 대상이다 — 대표로 testcase-write의 list·diff·apply.
+printf -- '- 케이스 표 템플릿: templates/testcase.md\n' >"$TEAM_SRC/skills/testcase-write.md"
+assert_eq "testcase-write:new" "$(team_cmd list | jq -r '.skills[] | select(.name=="testcase-write") | "\(.name):\(.state)"')" "list includes second-batch planning skills (#767)"
+assert_contains "$(team_cmd diff testcase-write)" "+- 케이스 표 템플릿: templates/testcase.md" "diff works for a second-batch planning skill (#767)"
+assert_eq "applied" "$(team_cmd apply testcase-write --sha "$(team_cmd list | jq -r '.skills[] | select(.name=="testcase-write") | .sha256')" | jq -r '.action')" "apply works for a second-batch planning skill (#767)"
+assert_contains "$(<"$SETUP_T/data/skills/testcase-write.md")" "- 케이스 표 템플릿: templates/testcase.md" "second-batch planning skill team block written (#767)"
 # 저장소 표식이 가리키지만 아직 가져오지 않은 원본은 원본마다 한 번 알린다.
 TEAM_REPO2="$SETUP_T/repo2"
 mkdir -p "$TEAM_REPO2/.ai-harness" "$SETUP_T/team2/skills"

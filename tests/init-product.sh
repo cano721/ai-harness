@@ -158,7 +158,7 @@ done
 [[ "$(<"$ROOT/scripts/harness-manifest.sh")" != *'init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존'* ]] || fail "harness-manifest.sh header still says init never writes the kind fields"
 pass "harness-init describes kind detection, the product interview, AGENTS sections, guards, and roles"
 
-# AC9 /product-plan 진입점: 렌더 결과가 워크플로 본문·그래프·러너를 가리키고, #767 기획 스킬 본문은 아직 없다.
+# AC9 /product-plan 진입점: 렌더 결과가 워크플로 본문·그래프·러너를 가리키고, #767 plan-start 스킬이 이 진입점과 함께 있다.
 RENDERED="$("$ROOT/scripts/render-managed-file.sh" --path .claude/commands/product-plan.md)"
 for token in '@.ai-harness/workflows/product-plan.md' '@.ai-harness/workflows/product-plan-graph.json' '--workflow plan' 'policy-code-check' 'dev-request' "\$ARGUMENTS"; do
   assert_contains "$RENDERED" "$token" "claude /product-plan names $token"
@@ -166,8 +166,8 @@ done
 CODEX_ENTRY="$("$ROOT/scripts/render-managed-file.sh" --path .agents/skills/product-plan/SKILL.md)"
 assert_eq "$(<"$ROOT/templates/product-plan/SKILL.md")" "$CODEX_ENTRY" "codex /product-plan is the template as is"
 assert_file "$ROOT/templates/product-plan/agents/openai.yaml"
-assert_not_file "$ROOT/skills/plan-start/SKILL.md"
-pass "product-plan entry points render and the #767 planning skills are not created"
+assert_file "$ROOT/skills/plan-start/SKILL.md"
+pass "product-plan entry points render and the #767 plan-start skill ships alongside"
 
 # AC10 공개 저장소: 새 예시는 acme·example.com·policies/**/*.md만 쓰고, 이슈 키 정규식 리터럴은 소스에 없다.
 for f in "$ROOT/templates/product-plan/SKILL.md" "$ROOT/skills/harness-init/references/product-guard.sh" "$ROOT/scripts/product-scan.sh"; do

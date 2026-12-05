@@ -152,7 +152,7 @@ fi
 # ── 페르소나 쓰기 범위가 실제 파일과 맞는가 ───────────────────────────────────
 if ((${#personas[@]})); then
   if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$root" ls-files >"$TMP/files.txt"
+    git -c core.quotepath=false -C "$root" ls-files >"$TMP/files.txt"
   else
     (cd "$root" && find . -type f -not -path './.git/*' | sed 's#^\./##') >"$TMP/files.txt"
   fi

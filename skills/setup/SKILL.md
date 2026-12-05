@@ -1,11 +1,11 @@
 ---
 name: setup
-description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
+description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga·discord-hub)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), macOS에서 Gradle 테스트 JVM을 headless로 돌리는 전역 init script를 물어서 설치·제거하고, 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
 ---
 
 # /setup — ai-harness 전역 셋업
 
-플러그인 설치만으로는 아무 스킬도 사용자 전역 폴더에 깔지 않는다. 이 Skill이 사용자가 고른 것만 설치한다. 인자: `$ARGUMENTS` (없으면 대화형 셋업, `update`면 4단계만, `status`면 1단계와 6단계(연결 확인), 디자인 스킬 상태 요약만, `design`이면 [디자인 스킬](#디자인-스킬-design)만, `team`이면 [팀 규칙 가져오기](#7-0-팀-규칙-가져오기)만, `<스킬 이름>`이면 그 스킬의 5~7단계만).
+플러그인 설치만으로는 아무 스킬도 사용자 전역 폴더에 깔지 않는다. 이 Skill이 사용자가 고른 것만 설치한다. 인자: `$ARGUMENTS` (없으면 대화형 셋업, `update`면 4단계만, `status`면 1단계와 6단계(연결 확인), 디자인 스킬 상태 요약, Gradle headless 상태 한 줄만, `design`이면 [디자인 스킬](#디자인-스킬-design)만, `team`이면 [팀 규칙 가져오기](#7-0-팀-규칙-가져오기)만, `<스킬 이름>`이면 그 스킬의 5~7단계만).
 
 경로 표기: 아래 `$ROOT` = 이 SKILL.md가 있는 디렉터리의 두 단계 상위(플러그인 루트).
 
@@ -36,6 +36,14 @@ $ROOT/scripts/setup.sh design list
 ```
 
 한 줄로 요약한다: 묶음별로 설치됨(`current`)·직접 둔 사본(`foreign`)·안 됨(`absent`)·갱신 필요(`outdated`)·고친 사본(`modified`), 내장(`builtin`)·수동(`manual`) 항목 이름, `superseded`·`conflict`가 있으면 그 안내. 도구마다 상태가 다르면 도구별로 나눠 쓴다. 상태값 뜻은 [디자인 스킬](#디자인-스킬-design) 1번.
+
+Gradle 테스트 JVM headless 상태도 함께 본다(대화형 셋업과 `status`):
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless status
+```
+
+한 줄로 요약한다: `status`(위 표와 뜻이 같다)와 `path`. `eligible`이 false면(macOS가 아니거나 Gradle 홈·JDK가 없음) "해당 없음"으로 쓴다. 자세한 안내는 [8-5](#8-5-gradle-테스트-jvm-headless-선택-macos).
 
 ## 2. 고르기
 
@@ -84,7 +92,7 @@ $ROOT/scripts/setup.sh update
 
 설치한 스킬마다 `list`의 `env[]`를 본다. `found:null`이고 `required:true`인 키를 하나씩 처리한다. 이미 있는 키도 6단계 연결 확인에서 실패하면 같은 절차로 다시 넣는다.
 
-1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키)를 따른다.
+1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
 2. **저장 대상** — 2단계에서 고른 도구: Claude Code는 `~/.claude/settings.json`의 `env`, Codex는 `~/.ai-harness/secrets.env`(권한 600).
 3. **비밀 아닌 값**(`secret:false` — base URL·이메일·조직 slug·사이트): 대화로 받아 바로 저장한다.
    ```bash
@@ -132,13 +140,22 @@ GA는 토큰이 아니라 서비스 계정 JSON **키 파일**을 쓴다. 경로
    결과에 `remove_original:true`와 `original` 경로가 나오면, 복사본이 생겼으니 **내려받은 원본은 사용자가 지우라고** 안내한다(`rm <original>` — 휴지통·다운로드 폴더에 키가 남지 않게). 이 세션이 대신 지우지 않는다.
 3. 속성 ID: GA 관리 → 속성 세부정보의 숫자 ID(`G-XXXX` 측정 ID 아님)를 받아 `set ... GA_PROPERTY_ID 123456789`. 속성이 여럿이면 `set ... GA_PROPERTY_<별칭> <ID>`(별칭은 대문자·숫자·`_`)로 더하고 7단계 `properties`에 별칭의 용도를 적는다.
 
+### Discord 허브 설정
+
+`discord-hub`는 `env` 키가 없다 — `set`으로 넣을 값이 없고, 봇 토큰은 스킬의 `install.py token`이 macOS 키체인(그 외 OS는 `secrets.env`)에 저장한다. 설치(3단계)가 끝나면 **설치한 사본의 `SKILL.md` "설정 (처음 한 번, 9단계)"를 Read하고 그 순서를 그대로 따른다**: Discord 봇 만들기(사람) → 초대 링크 → 토큰 저장 → 서버·채널 고르기 → 에이전트 고르기 → 깨우는 자동화 → webhook 주소 저장 → 점검 → 상주 실행 등록.
+
+- 토큰과 webhook 주소는 대화로 받지 않는다. 사용자가 복사만 한 채로 스킬의 `install.py token`·`set_webhook.py`가 클립보드에서 읽는다.
+- 허브의 `config.json`을 Read·`cat`으로 열지 않는다(webhook 주소가 들어 있다). `install.py show`·`apply`만 쓴다.
+- 시간이 걸리는 설정이다(서버 관리자의 초대 승인이 필요하다). 지금 하지 않겠다고 하면 설치만 해 두고, 나중에 "Discord 허브 설정해줘"로 이어 갈 수 있다고 알린다.
+- 7단계 사용자 규칙의 질문(주인 접두어·여는 에이전트와 동료 요청 범위·`shared` 채널 방침)은 허브 설정 5단계 전에 물어 이름 제안과 지시문에 쓴다.
+
 ## 6. 연결 확인
 
 ```bash
 $ROOT/scripts/setup.sh check <name>
 ```
 
-읽기 전용 호출 하나로 자격 증명을 확인한다(Datadog `/api/v1/validate`+현재 사용자, Jira `/myself`, Confluence 현재 사용자, Sentry 조직 조회, Langfuse 키가 가리키는 프로젝트 조회 — 401이면 키나 리전(`LANGFUSE_HOST`) 불일치, GA 기본 속성(`GA_PROPERTY_ID`)의 metadata 조회 — 키 파일이 없거나 권한이 600보다 넓으면 호출 전에 실패, 403은 서비스 계정이 속성 뷰어에 없음, `SERVICE_DISABLED`는 GCP 프로젝트에서 Google Analytics Data API 미사용 설정, `as`는 서비스 계정 이메일). Langfuse는 기본 키와 `register.py`로 더한 별칭마다(host는 `LANGFUSE_HOST_<별칭>` → `LANGFUSE_HOST` 순) 확인해 별칭별 결과를 `projects`로 내고, 하나라도 실패하면 `ok:false`다 — 별칭 401의 hint는 `LANGFUSE_HOST_<별칭>`이나 `register.py <별칭>` 재등록을 가리킨다. 방금 저장한 값은 이 세션 환경에 아직 없으므로 스크립트가 settings.json·secrets.env에서 직접 읽는다.
+읽기 전용 호출 하나로 자격 증명을 확인한다(Datadog `/api/v1/validate`+현재 사용자, Jira `/myself`, Confluence 현재 사용자, Sentry 조직 조회, Langfuse 키가 가리키는 프로젝트 조회 — 401이면 키나 리전(`LANGFUSE_HOST`) 불일치, GA 기본 속성(`GA_PROPERTY_ID`)의 metadata 조회 — 키 파일이 없거나 권한이 600보다 넓으면 호출 전에 실패, 403은 서비스 계정이 속성 뷰어에 없음, `SERVICE_DISABLED`는 GCP 프로젝트에서 Google Analytics Data API 미사용 설정, `as`는 서비스 계정 이메일, Discord 허브는 스킬의 `hub.py check --json`에 맡긴다 — 설정·토큰·서버·채널·에이전트별 webhook이 모두 준비됐을 때만 `ok:true`이고 `as`는 봇 계정 이름, `error`는 첫 문제다). Langfuse는 기본 키와 `register.py`로 더한 별칭마다(host는 `LANGFUSE_HOST_<별칭>` → `LANGFUSE_HOST` 순) 확인해 별칭별 결과를 `projects`로 내고, 하나라도 실패하면 `ok:false`다 — 별칭 401의 hint는 `LANGFUSE_HOST_<별칭>`이나 `register.py <별칭>` 재등록을 가리킨다. 방금 저장한 값은 이 세션 환경에 아직 없으므로 스크립트가 settings.json·secrets.env에서 직접 읽는다.
 
 - `ok:true` — `as`(누구로 접속했는지)를 보여 준다. 다른 계정이면 사용자에게 확인한다.
 - `ok:false` — `error`와 `hint`를 보여 주고 5단계로 돌아가 해당 키를 다시 넣는다. 두 번 실패하면 멈추고 사용자에게 넘긴다.
@@ -159,7 +176,7 @@ $ROOT/scripts/setup.sh check <name>
 $ROOT/scripts/setup.sh team list
 ```
 
-`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계 템플릿)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
+`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request`·`plan-start`·`policy-sync`·`testcase-write`·`decision-needed`·`meeting-notes`·`catalog`·`prototype-kit`·`persona-ux-check`·`qa-board` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계·케이스·회의록 템플릿·프로토타입 표면·페르소나·트래커 필드)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
 
 | state | 뜻 |
 |---|---|
@@ -326,7 +343,33 @@ $ROOT/scripts/board/board.sh launcher install    # 지우기: launcher remove
 
 같은 화면의 할 일은 보드 입력 칸이나 `$ROOT/scripts/board/board.sh todo add <내용>`으로 적는다.
 
-### 8-5. Claude 계정 자동 전환 안내
+### 8-5. Gradle 테스트 JVM headless (선택, macOS)
+
+Gradle 테스트·`JavaExec` JVM에 `java.awt.headless=true`를 주는 전역 init script다. 사용자 전역 Gradle 설정을 바꾸므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless status
+```
+
+`eligible`이 false면(macOS가 아니거나, Gradle 홈(`GRADLE_USER_HOME` 또는 `~/.gradle`)도 JDK도 없음) 이 항목을 건너뛴다. 상태별로:
+- `absent` — 설치할지 묻는다. `outdated` — 갱신할지 묻는다(손대지 않은 사본이라 안전하다).
+- `current` — 설치돼 있다고 알리고 지울지 묻는다.
+- `foreign`(표식 없는 같은 이름 파일·디렉터리·링크)·`modified`(설치한 사본을 고침) — 손대지 않는다고 알리고 묻지 않는다. `install`·`remove`도 이 파일을 건너뛴다.
+
+물을 때 함께 알린다.
+- 왜 필요한가: macOS에서 `java.awt`를 건드리는 테스트 JVM(흔히 Apache POI 엑셀 테스트의 폰트 측정)은 GUI 앱으로 등록돼 Dock에 Java 아이콘이 뜨고 포커스를 가져간다. 에이전트가 여러 worktree에서 `./gradlew test`를 동시에 돌리면 아이콘이 쌓이고, 다른 창에서 입력하던 중 포커스를 뺏긴다.
+- `~/.gradle/gradle.properties`의 `org.gradle.jvmargs`는 프로젝트 값(`-Xmx` 등)을 덮어써서, `JAVA_TOOL_OPTIONS`는 모든 JVM에 `Picked up ...` 줄을 찍어서 쓰지 않는다. init script는 테스트·`JavaExec` 태스크에만 시스템 속성을 더한다.
+- 새로 뜨는 Gradle 데몬부터 적용된다. 이미 떠 있는 데몬에서 그대로면 프로젝트에서 `./gradlew --stop` 뒤 다시 돌린다.
+
+고르면:
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless install    # 지우기: gradle-headless remove
+```
+
+`${GRADLE_USER_HOME:-~/.gradle}/init.d/ai-harness-headless.gradle`을 만든다. 첫 줄 `// ai-harness:managed gradle-headless sha256=<본문 해시>`가 ai-harness가 관리한다는 표식이다. 결과 `action`은 `installed`·`updated`·`unchanged`·`removed`·`absent`, 건너뛰면 `skipped`와 `detail`(`foreign`/`modified`). `remove`는 이 파일만 지우고 `init.d`는 둔다.
+
+### 8-6. Claude 계정 자동 전환 안내
 
 지원하는 세션 호스트가 있는지만 본다. **묻지 않고 켜지 않는다.**
 

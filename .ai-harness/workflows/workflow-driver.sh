@@ -290,7 +290,7 @@ stale_reverts() { # base-ref head since issues base-name → stdout: JSON 배열
   # 브랜치가 스스로 추가한 조각의 이슈도 브랜치가 다루는 이슈다.
   while IFS= read -r p; do
     if is_fragment "$p"; then issues+="${BASH_REMATCH[1]} "; fi
-  done <<<"$(git -C "$REPO" diff --no-renames --name-only --diff-filter=A "$mb" "$head" -- changelog.d)"
+  done <<<"$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only --diff-filter=A "$mb" "$head" -- changelog.d)"
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     head_blob="$(blob_at "$head" "$p")"
@@ -312,7 +312,7 @@ stale_reverts() { # base-ref head since issues base-name → stdout: JSON 배열
     [[ "$head_blob" == "$prev" && "$mb_blob" != "$prev" ]] || continue
     out="$(jq -c --arg p "$p" --arg b "$name" --arg c "${c:0:7}" '. + [{rule: "stale_blob", path: $p,
       message: "reverts origin/\($b) change: \($p) (back to its content before \($c))"}]' <<<"$out")"
-  done <<<"$(git -C "$REPO" diff --no-renames --name-only "$mb" "$head")"
+  done <<<"$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only "$mb" "$head")"
   printf '%s' "$out"
 }
 issues_of_branch() { # → 현재 브랜치 이름 <type>/<N>-…의 N
@@ -913,7 +913,7 @@ guard_head() { # node [read_head로 방금 읽은 REPO_HEAD [상태에서 미리
 # 화면을 그리는 파일(템플릿·스타일·컴포넌트)이 바뀌었는지. Brief가 화면 변경을 놓쳐도 화면 검증을 건너뛰지 않게 하는 결정적 백스톱이다.
 # review는 검토 대상의 기준(diff_base)부터, 나머지는 실행 시작 커밋부터 본다.
 ui_files_changed() { # [방금 상태에서 읽은 .diff_base // .start_head]
-  { git -C "$REPO" diff --name-only "$(if (($#)); then printf '%s' "$1"; else state '.diff_base // .start_head'; fi)"; git -C "$REPO" ls-files --others --exclude-standard; } \
+  { git -c core.quotepath=false -C "$REPO" diff --name-only "$(if (($#)); then printf '%s' "$1"; else state '.diff_base // .start_head'; fi)"; git -c core.quotepath=false -C "$REPO" ls-files --others --exclude-standard; } \
     | grep -E '\.(html?|jinja2?|j2|jsp|erb|haml|hbs|mustache|njk|twig|ftl|ejs|pug|cshtml|razor|blade\.php|vue|svelte|astro|tsx|jsx|svg|css|scss|sass|less)$' \
     | grep -vE '(^|/)(__tests__|tests?|spec)/|\.(test|spec)\.' | sort -u || true
 }
@@ -1009,7 +1009,7 @@ changed_since() { # state-key → 바뀐 경로를 ", "로 이어서
   local saved
   saved="$(state ".$1 // \"\"")"
   [[ -n "$saved" ]] || { printf 'no %s was recorded' "$1"; return; }
-  git -C "$REPO" diff --name-only "$saved" "$(worktree_tree)" | head -n 20 | paste -sd ',' - | sed 's/,/, /g'
+  git -c core.quotepath=false -C "$REPO" diff --name-only "$saved" "$(worktree_tree)" | head -n 20 | paste -sd ',' - | sed 's/,/, /g'
 }
 
 # git_policy가 커밋을 허용하면 쓰기 노드 뒤 로컬 커밋을 남긴다. worktree가 사라져도 사이클 단위로 남는다. push는 하지 않는다.
@@ -1071,7 +1071,7 @@ check_baseline() {
     printf 'changed files since the baseline:\n'
     tree="$(worktree_tree 2>/dev/null || true)"
     if [[ -n "$saved_tree" && -n "$tree" ]] && git -C "$REPO" cat-file -e "$saved_tree^{tree}" 2>/dev/null; then
-      git -C "$REPO" diff --name-status "$saved_tree" "$tree" | sed 's/^/  /'
+      git -c core.quotepath=false -C "$REPO" diff --name-status "$saved_tree" "$tree" | sed 's/^/  /'
     else
       git -C "$REPO" status --short --untracked-files=all | sed 's/^/  /'
     fi
@@ -1423,7 +1423,7 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
     # remote_ci 도중 깨끗한 작업 트리에 base 병합 커밋 하나만 더해진 것은 remote_ci가 sync_base로 넘긴다(#508).
     [[ "$FP" == "$before" ]] \
       || { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; } \
-      || finish invariant_violation "read-only node '$node' changed the working tree: $(git -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
+      || finish invariant_violation "read-only node '$node' changed the working tree: $(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
     guard_head "$node" "$REPO_HEAD" "$rn_head"
   fi
 }
@@ -1568,7 +1568,7 @@ dependency_failure_location() { # checks.json → 위치(쉼표 구분) 또는 �
     | capture("^[[:space:]]*(?<loc>[^[:space:]():]+)(:[0-9]+(:[0-9]+)?|[(][0-9]+,[0-9]+[)])[[:space:]:-]+(?i:(fatal[[:space:]]+)?error)\\b")?
     | .loc | sub("^[.]/"; "")] | unique | .[]' "$1")"
   [[ -n "$locations" ]] || return 0
-  changed="$(git -C "$REPO" diff --name-only "$(state '.diff_base // .start_head')" --; git -C "$REPO" ls-files --others --exclude-standard)"
+  changed="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$(state '.diff_base // .start_head')" --; git -c core.quotepath=false -C "$REPO" ls-files --others --exclude-standard)"
   while IFS= read -r location; do
     [[ "$location" =~ (^|/)(node_modules|\.venv|venv|site-packages|vendor)/ ]] || return 0
     if [[ -n "$changed" ]] && printf '%s\n' "$changed" | awk -v l="$location" 'length($0) > 0 && (l == $0 || substr(l, length(l) - length($0)) == "/" $0) { found = 1 } END { exit !found }'; then
@@ -1886,7 +1886,7 @@ final_gate() { # → 통과(또는 넓은 검사 없음)면 0, 실패면 finding
       state_set '.final_checked_tree = $t' --arg t "$after"
       return 0
     fi
-    changed="$(git -C "$REPO" diff --name-only "$before" "$after" | head -n 20 | paste -sd ',' - | sed 's/,/, /g')"
+    changed="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$before" "$after" | head -n 20 | paste -sd ',' - | sed 's/,/, /g')"
     log "final checks changed files that were not reviewed: $changed"
     state_set '.findings = [$m] | .needs_user_decision = false | .repair_checks = []' \
       --arg m "the final checks changed files that were not reviewed: $changed. Keep the change if it belongs to the work (it is reviewed next), otherwise make the checks leave the tree as it was or ignore their output"
@@ -2647,7 +2647,7 @@ sync_base() {
     fi
     GIT_EDITOR=true git -C "$REPO" merge --no-edit "origin/$base" >>"$log" 2>&1 || rc=$?
     if ((rc != 0)); then
-      files="$(git -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null || true)"
+      files="$(git -c core.quotepath=false -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null || true)"
       if [[ -z "$files" ]]; then
         git -C "$REPO" merge --abort >/dev/null 2>&1 || true
         base_sync_fail "git merge origin/$base failed: $(tail -c 300 "$log")"
@@ -2669,7 +2669,7 @@ Return only JSON matching the schema.
 
 $(brief_context)" "$SYNC_BASE_SCHEMA"
       status="$(jq -r '.status // ""' "$RUN/$label.out" 2>/dev/null || true)"
-      unresolved="$(git -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null || true)"
+      unresolved="$(git -c core.quotepath=false -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null || true)"
       while IFS= read -r f; do
         if [[ -n "$f" && -f "$REPO/$f" ]] && grep -qE '^(<<<<<<<|>>>>>>>)( |$)' "$REPO/$f"; then
           markers+="${markers:+, }$f"
@@ -3079,7 +3079,7 @@ decisions_prompt() {
 brief_changes_so_far() {
   local stat
   [[ "$bp_revised" -gt 0 ]] || return 0
-  stat="$(git -C "$REPO" diff --stat "$bp_start" "$(worktree_tree)" 2>/dev/null || true)"
+  stat="$(git -c core.quotepath=false -C "$REPO" diff --stat "$bp_start" "$(worktree_tree)" 2>/dev/null || true)"
   [[ -n "$stat" ]] || return 0
   printf '\nChanges already made in this run (git diff --stat %s, untracked files included). They stay; write the brief so delivery continues from them:\n%s\n' "$bp_start" "$stat"
 }
@@ -3373,7 +3373,7 @@ release_checks() { # label
     return 1
   fi
   if [[ "$(worktree_tree)" != "$before" ]]; then
-    printf 'the checks changed files on the release branch: %s' "$(git -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -)" >"$RUN/release-step.why"
+    printf 'the checks changed files on the release branch: %s' "$(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -)" >"$RUN/release-step.why"
     return 1
   fi
   state_set '.reviewed_tree = $t' --arg t "$before"
@@ -3488,7 +3488,7 @@ release_revalidate() {
     GIT_EDITOR=true git -C "$REPO" rebase "origin/$src" >"$RUN/revalidate.log" 2>&1 || rc=$?
   fi
   if ((rc != 0)); then
-    files="$(git -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null | head -n 20 | paste -sd ',' - | sed 's/,/, /g')"
+    files="$(git -c core.quotepath=false -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null | head -n 20 | paste -sd ',' - | sed 's/,/, /g')"
     git -C "$REPO" "$method" --abort >>"$RUN/revalidate.log" 2>&1 || true
     release_fail revalidate catch_up_failed "origin/$src moved and the release branch cannot catch up with a $method: conflict in ${files:-(see $RUN/revalidate.log)}; the $method was aborted. Resolve it on $src with a feature pull request, then start the release again"
     return
@@ -3657,7 +3657,7 @@ plan_changed_files() { # → 이번 실행이 시작한 뒤 바뀐 파일(한 �
   local start
   start="$(state '.plan.start_tree // ""')"
   [[ -n "$start" ]] || return 0
-  git -C "$REPO" diff --name-only "$start" "$(worktree_tree)" 2>/dev/null || true
+  git -c core.quotepath=false -C "$REPO" diff --name-only "$start" "$(worktree_tree)" 2>/dev/null || true
 }
 plan_prompt() { # node instructions
   local node="$1" role skill persona=""

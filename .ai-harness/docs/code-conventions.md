@@ -14,10 +14,12 @@
 - shellcheck 경고는 구조를 바꿔 없앤다. `# shellcheck disable=SCxxxx`는 같은 줄에 근거 주석을 남길 때만 쓴다(예: `# shellcheck disable=SC2016  # 정규식·백틱을 문자 그대로 쓴다`).
 - 가드 hook의 차단 메시지 첫 줄은 `[Direct edit guard] `처럼 대괄호 접두어로 시작한다 — `extract-claude.jq`·`extract-codex.sh`가 이 접두어로만 차단을 집계한다.
 
-## Python (`scripts/board/*.py`, `catalog/langfuse/scripts/*.py`, `catalog/ga/scripts/*.py`)
+## Python (`scripts/board/*.py`, `catalog/langfuse/scripts/*.py`, `catalog/ga/scripts/*.py`, `catalog/discord-hub/scripts/*.py`)
 
 - 표준 라이브러리만 쓴다. 모듈 머리에 한국어 docstring으로 책임과 근거를 적는다.
 - 외부 프로세스는 `subprocess.run([...], capture_output=True, text=True, timeout=...)` — 셸 문자열을 만들지 않는다.
+- 여러 파일로 나뉜 카탈로그 스킬(`catalog/discord-hub/scripts/`)은 `python3 -I`가 스크립트 폴더를 `sys.path`에 넣지 않으므로 진입 스크립트 머리에서 자기 폴더를 `sys.path` 앞에 넣는다. 그 앞에 `sys.dont_write_bytecode = True`를 둔다 — 설치 사본에 `__pycache__`가 생기면 `setup.sh`가 사용자가 고친 사본으로 보고 업데이트를 건너뛴다. CI의 shellcheck glob은 `catalog/`를 보지 않으므로 카탈로그 스킬의 스크립트는 셸이 아니라 Python으로 쓴다.
+- 비밀(토큰·webhook 주소)은 명령 인자(argv)·출력·로그에 싣지 않는다. 테스트에서 외부(네트워크·키체인·`launchctl`·클립보드)로 나가는 지점은 `HM_<기능>_*` 환경변수 이음매로 바꿀 수 있게 둔다.
 
 ## Skill·템플릿 (`skills/**`, `templates/**`)
 

@@ -42,7 +42,7 @@ finish() {
        | .id = "\(.kind)|\(.project)|\(.at)"
        | .actions = ([ (select(.state == "queued" and (.kind | startswith("harvest"))) | "harvest_now"),
                        (select(.state == "needs_human" and .repo != null) | "open_agent") ])
-       | .cause = (if .state == "needs_human" and ((.detail // "") | test("whitelist|화이트리스트|HTTP 403|원격에 접근할 수 없|PR 생성 사전 점검 실패|PR을 열 수 없")) then "remote_blocked" else null end)))
+       | .cause = (if .state == "needs_human" and ((.detail // "") | test("whitelist|화이트리스트|HTTP 403|원격에 접근할 수 없|PR 생성 사전 점검 실패|PR을 열 수 없")) then "remote_blocked" else (.cause // null) end)))
        + $work[0] | sort_by(.at // "") | reverse)}' \
     "$h/runs2.json" "$h/skips.json" "$h/sched.json" "$h/runner.json" "$h/applied.json" "$h/queue.json"
 }
@@ -169,17 +169,28 @@ if [ -f "$runs" ]; then
        | if length == 0 then [] else [{kind: "harvest", reason: "sessions_only", count: length, last_at: (map(.at) | max)}] end)' > "$tmp/quiet.json"
 
   # 최근 2일 skip 이유를 프로젝트별 1건으로 묶는다. sessions_only는 위 횟수로만 센다(#775).
+  # 같은 프로젝트가 마지막 skip 뒤에 다시 돌았으면(started·finished) 그 카드는 내린다. PR 상태 조회 실패는
+  # 마지막 실패 요약(detail)의 HTTP 코드·curl 오류로 원인(cause)을 가른다(#776).
   jq -c 'fromjson? // empty' -R "$runs" | jq -cs --argjson now "$now_e" --argjson gone "$gone_cwds" '
     def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
-    ({"daily_max": "하루 실행 상한 도달", "no_harness_repo": "하네스 저장소를 찾지 못함", "sessions_only": "세션 기록만 있고 저장소 없음",
+    def pr_cause: (.detail // "") as $d
+      | if ($d | test("HTTP 40[13]\\b")) then "sync_pr_auth"
+        elif ($d | test("HTTP (429|5[0-9][0-9]|000)\\b|curl:")) then "sync_pr_transient" else null end;
+    (reduce (.[] | select((.event == "started" or .event == "finished") and (.project | type) == "string") | [.project, (.at | epoch? // 0)]) as $r
+      ({}; .[$r[0]] = ([.[$r[0]] // 0, $r[1]] | max))) as $ran
+    | ({"daily_max": "하루 실행 상한 도달", "no_harness_repo": "하네스 저장소를 찾지 못함", "sessions_only": "세션 기록만 있고 저장소 없음",
       "sync_pr_status_unknown": "지난 동기화 PR 상태를 확인할 수 없어 멈춤", "sync_pr_no_credentials": "PR 호스트 자격증명이 없어 동기화를 멈춤","sync_pr_in_review": "지난 동기화 PR을 사람이 검토 중이라 기다림",
       "busy": "다른 무인 실행이 돌고 있어 미룸", "needs_claude": "claude CLI를 찾지 못함", "marker_unwritable": "진행 표시 파일을 쓸 수 없음",
       "gave_up": "같은 근거로 여러 번 실패해 멈춤", "runs_unreadable": "실행 기록을 읽지 못해 멈춤"}) as $why
     | [ .[] | select(.event == "skipped" and .reason != "sessions_only" and ($now - (.at | epoch)) < 172800)
         | select(.reason != "no_harness_repo" or (.cwd as $c | any($gone[]; . == $c) | not)) ]
     | group_by([.project, .reason])
-    | map(max_by(.at) as $last | {kind: "schedule", project: $last.project, state: "blocked", at: $last.at,
-        title: ($why[$last.reason] // "무인 실행을 건너뜀"), detail: "최근 2일 \(length)회 건너뜀", reason: $last.reason, link: null, log: null, cmd: null})' > "$tmp/skips.json"
+    | map(max_by(.at) as $last | select(($ran[$last.project] // 0) <= ($last.at | epoch))
+        | {kind: "schedule", project: $last.project, state: "blocked", at: $last.at,
+        title: ($why[$last.reason] // "무인 실행을 건너뜀"),
+        detail: ("최근 2일 \(length)회 건너뜀" + (if ($last.detail // "") != "" then " · 마지막 실패: \($last.detail)" else "" end)),
+        reason: $last.reason, link: null, log: null, cmd: null}
+        + (if $last.reason == "sync_pr_status_unknown" then {cause: ($last | pr_cause)} else {} end))' > "$tmp/skips.json"
 else
   echo '[]' > "$tmp/runs2.json"; echo '[]' > "$tmp/skips.json"; echo '[]' > "$tmp/quiet.json"
 fi

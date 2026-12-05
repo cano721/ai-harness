@@ -11,6 +11,10 @@ set -euo pipefail
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
 # kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system은 init·sync 모두 쓰지 않고 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
+# 이슈 소스 어댑터(issue-source.sh)와 같다.
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   printf 'usage: %s <validate|kind|classify|product-repo|design-system> --root <project-root> [--path <relative-path>]\n' "$0" >&2
@@ -107,7 +111,8 @@ def violations:
                 else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
               else empty end)
          end)
-       else empty end)
+       else empty end),
+      (if has("issue_source") then (.issue_source | il_violations[]) else empty end)
     ]
   end;
 violations as $v
@@ -172,7 +177,7 @@ manifest="$root/.ai-harness/harness.json"
   usage
 }
 
-facts="$(jq -r "$FACTS_JQ" "$manifest" 2>/dev/null)" || {
+facts="$(jq -r "$(cat "$DIR/issue-labels.jq")$FACTS_JQ" "$manifest" 2>/dev/null)" || {
   printf 'harness.json: (root): not valid JSON\n' >&2
   exit 1
 }

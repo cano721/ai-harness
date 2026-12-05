@@ -442,7 +442,7 @@ pass "D1 detect reports the supported host"
 
 # D2: setup은 detect의 supported가 true일 때만 한 줄 안내를 내고, 묻거나 켜지 않으며, false면 아무 말도 하지 않는다.
 AS_SETUP="$(<"$ROOT/skills/setup/SKILL.md")"
-assert_contains "$AS_SETUP" "### 8-5. Claude 계정 자동 전환 안내" "setup has the account switch step"
+assert_contains "$AS_SETUP" "### 8-6. Claude 계정 자동 전환 안내" "setup has the account switch step"
 assert_contains "$AS_SETUP" "account_switch.py detect" "setup runs detect"
 assert_contains "$AS_SETUP" "보드 하네스 설정에서 켤 수 있다" "setup has the one-line hint"
 assert_contains "$AS_SETUP" "묻지 않고 켜지 않는다" "setup does not ask or enable"
