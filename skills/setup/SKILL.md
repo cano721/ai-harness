@@ -1,6 +1,6 @@
 ---
 name: setup
-description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
+description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga·discord-hub)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
 ---
 
 # /setup — ai-harness 전역 셋업
@@ -84,7 +84,7 @@ $ROOT/scripts/setup.sh update
 
 설치한 스킬마다 `list`의 `env[]`를 본다. `found:null`이고 `required:true`인 키를 하나씩 처리한다. 이미 있는 키도 6단계 연결 확인에서 실패하면 같은 절차로 다시 넣는다.
 
-1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키)를 따른다.
+1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
 2. **저장 대상** — 2단계에서 고른 도구: Claude Code는 `~/.claude/settings.json`의 `env`, Codex는 `~/.ai-harness/secrets.env`(권한 600).
 3. **비밀 아닌 값**(`secret:false` — base URL·이메일·조직 slug·사이트): 대화로 받아 바로 저장한다.
    ```bash
@@ -132,13 +132,22 @@ GA는 토큰이 아니라 서비스 계정 JSON **키 파일**을 쓴다. 경로
    결과에 `remove_original:true`와 `original` 경로가 나오면, 복사본이 생겼으니 **내려받은 원본은 사용자가 지우라고** 안내한다(`rm <original>` — 휴지통·다운로드 폴더에 키가 남지 않게). 이 세션이 대신 지우지 않는다.
 3. 속성 ID: GA 관리 → 속성 세부정보의 숫자 ID(`G-XXXX` 측정 ID 아님)를 받아 `set ... GA_PROPERTY_ID 123456789`. 속성이 여럿이면 `set ... GA_PROPERTY_<별칭> <ID>`(별칭은 대문자·숫자·`_`)로 더하고 7단계 `properties`에 별칭의 용도를 적는다.
 
+### Discord 허브 설정
+
+`discord-hub`는 `env` 키가 없다 — `set`으로 넣을 값이 없고, 봇 토큰은 스킬의 `install.py token`이 macOS 키체인(그 외 OS는 `secrets.env`)에 저장한다. 설치(3단계)가 끝나면 **설치한 사본의 `SKILL.md` "설정 (처음 한 번, 9단계)"를 Read하고 그 순서를 그대로 따른다**: Discord 봇 만들기(사람) → 초대 링크 → 토큰 저장 → 서버·채널 고르기 → 에이전트 고르기 → 깨우는 자동화 → webhook 주소 저장 → 점검 → 상주 실행 등록.
+
+- 토큰과 webhook 주소는 대화로 받지 않는다. 사용자가 복사만 한 채로 스킬의 `install.py token`·`set_webhook.py`가 클립보드에서 읽는다.
+- 허브의 `config.json`을 Read·`cat`으로 열지 않는다(webhook 주소가 들어 있다). `install.py show`·`apply`만 쓴다.
+- 시간이 걸리는 설정이다(서버 관리자의 초대 승인이 필요하다). 지금 하지 않겠다고 하면 설치만 해 두고, 나중에 "Discord 허브 설정해줘"로 이어 갈 수 있다고 알린다.
+- 7단계 사용자 규칙의 질문(주인 접두어·여는 에이전트와 동료 요청 범위·`shared` 채널 방침)은 허브 설정 5단계 전에 물어 이름 제안과 지시문에 쓴다.
+
 ## 6. 연결 확인
 
 ```bash
 $ROOT/scripts/setup.sh check <name>
 ```
 
-읽기 전용 호출 하나로 자격 증명을 확인한다(Datadog `/api/v1/validate`+현재 사용자, Jira `/myself`, Confluence 현재 사용자, Sentry 조직 조회, Langfuse 키가 가리키는 프로젝트 조회 — 401이면 키나 리전(`LANGFUSE_HOST`) 불일치, GA 기본 속성(`GA_PROPERTY_ID`)의 metadata 조회 — 키 파일이 없거나 권한이 600보다 넓으면 호출 전에 실패, 403은 서비스 계정이 속성 뷰어에 없음, `SERVICE_DISABLED`는 GCP 프로젝트에서 Google Analytics Data API 미사용 설정, `as`는 서비스 계정 이메일). Langfuse는 기본 키와 `register.py`로 더한 별칭마다(host는 `LANGFUSE_HOST_<별칭>` → `LANGFUSE_HOST` 순) 확인해 별칭별 결과를 `projects`로 내고, 하나라도 실패하면 `ok:false`다 — 별칭 401의 hint는 `LANGFUSE_HOST_<별칭>`이나 `register.py <별칭>` 재등록을 가리킨다. 방금 저장한 값은 이 세션 환경에 아직 없으므로 스크립트가 settings.json·secrets.env에서 직접 읽는다.
+읽기 전용 호출 하나로 자격 증명을 확인한다(Datadog `/api/v1/validate`+현재 사용자, Jira `/myself`, Confluence 현재 사용자, Sentry 조직 조회, Langfuse 키가 가리키는 프로젝트 조회 — 401이면 키나 리전(`LANGFUSE_HOST`) 불일치, GA 기본 속성(`GA_PROPERTY_ID`)의 metadata 조회 — 키 파일이 없거나 권한이 600보다 넓으면 호출 전에 실패, 403은 서비스 계정이 속성 뷰어에 없음, `SERVICE_DISABLED`는 GCP 프로젝트에서 Google Analytics Data API 미사용 설정, `as`는 서비스 계정 이메일, Discord 허브는 스킬의 `hub.py check --json`에 맡긴다 — 설정·토큰·서버·채널·에이전트별 webhook이 모두 준비됐을 때만 `ok:true`이고 `as`는 봇 계정 이름, `error`는 첫 문제다). Langfuse는 기본 키와 `register.py`로 더한 별칭마다(host는 `LANGFUSE_HOST_<별칭>` → `LANGFUSE_HOST` 순) 확인해 별칭별 결과를 `projects`로 내고, 하나라도 실패하면 `ok:false`다 — 별칭 401의 hint는 `LANGFUSE_HOST_<별칭>`이나 `register.py <별칭>` 재등록을 가리킨다. 방금 저장한 값은 이 세션 환경에 아직 없으므로 스크립트가 settings.json·secrets.env에서 직접 읽는다.
 
 - `ok:true` — `as`(누구로 접속했는지)를 보여 준다. 다른 계정이면 사용자에게 확인한다.
 - `ok:false` — `error`와 `hint`를 보여 주고 5단계로 돌아가 해당 키를 다시 넣는다. 두 번 실패하면 멈추고 사용자에게 넘긴다.
@@ -159,7 +168,7 @@ $ROOT/scripts/setup.sh check <name>
 $ROOT/scripts/setup.sh team list
 ```
 
-`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 카탈로그 스킬마다 `name`·`sha256`·`state`가 나온다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
+`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request`·`plan-start`·`policy-sync`·`testcase-write`·`decision-needed`·`meeting-notes`·`catalog`·`prototype-kit`·`persona-ux-check`·`qa-board` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계·케이스·회의록 템플릿·프로토타입 표면·페르소나·트래커 필드)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
 
 | state | 뜻 |
 |---|---|

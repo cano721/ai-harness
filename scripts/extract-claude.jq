@@ -46,6 +46,12 @@ def error_samples($k): group_by(.) | map({kind:$k, target:.[0], n:length}) | sor
 # Codex 어댑터(scripts/extract-codex.sh)와 같은 판정을 쓴다.
 # 사람이 "ai-harness harvest --auto 고쳐줘"라고 쓴 세션까지 빼지 않도록 실제 호출 형태에만 맞춘다.
 def is_internal_prompt: test("<command-name>/ai-harness:harvest</command-name>") and test("<command-args>[^<]*--auto");
+# 그래프 러너(workflow-driver.sh)가 노드마다 띄우는 headless 세션. 첫 메시지가 러너 CONTEXT 고정 문장으로 시작하고,
+# 새 러너는 끝에 run 표지를 붙인다. 프로젝트 작업이므로 internal과 따로 표시해 비율에서 run 단위로 센다.
+# env·entrypoint(sdk-cli)는 transcript에 남지 않거나 다른 headless 세션에도 붙어 쓸 수 없다. Codex 어댑터와 같은 판정.
+def runner_prompt:
+  capture("^Read AGENTS\\.md, \\.ai-harness/workflows/(?<wf>[A-Za-z0-9_-]+)\\.md, \\.ai-harness/workflows/[A-Za-z0-9_.-]+\\.json and the project docs they select before anything else\\.( \\(workflow run (?<run>[0-9]{8}T[0-9]{6}Z-[0-9]+)\\))?")
+  | {workflow: .wf, run: .run};
 # 발췌는 /metrics가 마크다운 불릿으로 렌더하므로 한 줄로 접는다. 붙여넣기가 섞인 턴은
 # 개행이 그대로 들어와 리스트를 깨뜨린다 — 실측 후보 79건 중 23건(29%)이 개행 포함이었다.
 
@@ -93,7 +99,8 @@ def is_internal_prompt: test("<command-name>/ai-harness:harvest</command-name>")
       "jira_issue", "error", "guard_block", "guard_sample", "permission_deny", "compact",
       "error_sample", "agent_usage", "context", "ctx_tool", "doc_ctx"
     ]
-  }),
+  }
+  + ([($userMsgs | first | utext? // "") | runner_prompt] | if length > 0 then {runner: .[0]} else {} end)),
 
 # ── workflow: /커맨드 + Skill 호출 ──
 ( [ ($userMsgs[] | utext | capture("<command-name>/?(?<c>[a-z0-9:_-]+)</command-name>").c),

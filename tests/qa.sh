@@ -384,4 +384,12 @@ for WQ_T in "xcrun simctl" adb Maestro Appium; do
 done
 pass "qa has no fixed simulator, emulator or browser launch values"
 
+# 페르소나 점검·qa-board 인계(#767): 4절 보드 뒤 "페르소나로도 볼까요?(기본 아니오)"로 /persona-ux-check를 잇고,
+# 이슈 초안 보드는 /qa-board로 넘긴다.
+WQ_S4="$(awk '/^## 4\./{f=1;next} /^## /{f=0} f' "$ROOT/skills/qa/SKILL.md")"
+assert_contains "$WQ_S4" "페르소나로도 볼까요?(기본 아니오)" "qa asks about a persona pass after the board"
+assert_contains "$WQ_S4" "/persona-ux-check" "qa hands the persona pass to persona-ux-check"
+assert_contains "$WQ_S4" "/qa-board" "qa hands the issue draft board to qa-board"
+pass "qa offers persona-ux-check (default no) and hands the board to qa-board (#767)"
+
 finish_tests

@@ -21,6 +21,17 @@ description: >
 무시한다 — `## 레이아웃 (Layout)`은 `## 레이아웃`) → 디자인 규칙 문서의 목차에서 같은 역할의 절. 잡은 대응은 출력의 "참고한 파일"에 적는다. 디자인 규칙 문서 자체가 없으면 채점하지 않고 그 사실만
 보고한다.
 
+디자인 규칙 문서는 이 순서로 찾는다: 사용자가 준 경로 → manifest `design_system.rules` → 없으면
+`## 디자인 점검`의 규칙 문서 경로 → `docs/design-system.md`·`DESIGN.md`. manifest 위치는
+`$ROOT/scripts/harness-manifest.sh design-system --root .`이 탭 구분 줄로 낸다(`$ROOT`는 ai-harness 플러그인 루트):
+`rules<TAB>repo<TAB><경로>`는 이 저장소 안 파일, `rules<TAB>product_repo<TAB><경로>`는 기획 저장소 안 파일이다. `product_repo:` 규칙
+문서는 `harness-manifest.sh product-repo --root .`의 `path`·`branch` 규칙(같은 이름 브랜치, 없으면 기획 저장소 기본
+브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 한다. 기획 저장소가 없다는 경고(`harness.json:
+product_repo.path: ...`)가 나면 다음 단계로 내려가고 그 사실을 "참고한 파일"에 적는다. `package`·`tokens` 줄은 토큰
+파일과 공유 컴포넌트를 찾을 위치다 — `package`는 설치된 의존성(예: `node_modules/<package>`)이다. manifest와
+`## 디자인 점검`의 경로가 서로 다르면 manifest를 쓰고 그 차이를 "참고한 파일"에 적는다. manifest에
+`design_system`이 없으면 이 단계는 건너뛴다(지금과 같다).
+
 ## 점검 전에 읽는 것
 
 순서대로 전부 읽는다. 건너뛰면 그 축은 채점하지 않고 "미확인"으로 둔다.
@@ -48,7 +59,8 @@ description: >
    같은 분류로 묶은 페이지 중 대상이 아닌 것. 블록이면 셋을 본다 — 그 블록이 앉는 페이지, 같은 페이지의 다른 블록, 형제 페이지에서 같은 역할을 하는 줄.
    컴포넌트면 둘을 본다 — 같은 종류의 디자인 시스템 카탈로그(기준 화면) 예시와 그 컴포넌트를 실제로 쓰는
    블록 하나. 형제 정합(축 D)은 이 대조 없이는 채점할 수 없다
-5. 값의 근거가 필요할 때만 토큰 파일(`## 메타`가 적은 경로)·테마 정의, 디자인 시스템 타입 정의의 기본값
+5. 값의 근거가 필요할 때만 토큰 파일(manifest `design_system.tokens`, 없으면 `## 메타`가 적은 경로)·테마 정의,
+   디자인 시스템 타입 정의의 기본값(manifest `design_system.package`가 있으면 그 설치된 패키지)
 
 렌더는 기본으로 하지 않는다. 소스에서 값을 못 정하는 항목(hover 톤, 실제 겹침, 트렁케이트)은 감점 대신
 **"렌더 확인 필요"** 로 표기한다. 기준 화면(스토리북이나 서버 렌더링 예시 페이지)을 띄울 수 있으면 그 항목만

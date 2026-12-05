@@ -50,9 +50,9 @@ append_run() { # $1=json
 # batch_id는 세션 마커를 이어 붙인 값이라 길다. 실행 기록에는 짧은 키만 남긴다.
 batch_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-12; }
 
-log_skip() { # $1=project $2=batch_id $3=reason
-  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" \
-    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason}')"
+log_skip() { # $1=project $2=batch_id $3=reason [$4=cwd — 보드가 사라진 폴더의 기록을 거른다(#775)]
+  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" --arg cwd "${4:-}" \
+    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason} + (if $cwd == "" then {} else {cwd:$cwd} end)')"
 }
 
 started_today() { # [$1=sync] — 자동 harvest와 자동 sync는 하루 상한을 따로 센다
@@ -155,7 +155,7 @@ command_trigger() {
     && [[ "$(printf '%s' "$status" | jq -c '.reasons // []')" == '["sessions"]' ]]; then
     [[ "$prev_result" == "skipped" ]] && { mark_attempted sessions_only; return 0; }
     mark_attempted sessions_only
-    log_skip "$project" "$batch_id" sessions_only
+    log_skip "$project" "$batch_id" sessions_only "$cwd"
     return 0
   fi
 
@@ -174,7 +174,7 @@ command_trigger() {
   if [[ "$scope" == "project" ]] && [[ -z "$repo_root" || ! -f "$repo_root/.ai-harness/harness.json" ]]; then
     [[ "$prev_result" == "no_harness" ]] && return 0
     mark_attempted no_harness
-    log_skip "$project" "$batch_id" no_harness_repo
+    log_skip "$project" "$batch_id" no_harness_repo "$cwd"
     return 0
   fi
   # 상한·동시 실행 제한은 batch를 소모하지 않고 다음 sweep에서 다시 시도한다.

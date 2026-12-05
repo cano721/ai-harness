@@ -280,12 +280,14 @@ grep -E '쉼표.*raw|raw.*쉼표' "$GA_SKILL" | grep -v '^- 필터:' | grep -q .
 [[ ! -e "$ROOT/catalog/ga/scripts/__pycache__" ]] || fail "tests leave no bytecode in the catalog"
 pass "ga.py sign error codes, SKILL.md error table and comma filter note (#655)"
 
-# 기존 사용자 안내 회귀 고정(#655): 카탈로그 version 3·ga since 3이라 version 2까지 본 사용자에게 ga만 한 번 새 기본 스킬로 안내한다.
-assert_eq "3 3" "$(jq -r '"\(.version) \(.skills[] | select(.name == "ga") | .since)"' "$ROOT/catalog/catalog.json")" "the catalog version and ga since are 3"
+# 기존 사용자 안내 회귀 고정(#655): ga since 3이라 version 2까지 본 사용자에게 ga만 한 번 새 기본 스킬로 안내한다.
+# 카탈로그 version은 뒤에 더해진 스킬로 올라가므로(#782) ga의 since만 고정하고, version 3 시점의 카탈로그 사본으로 안내를 본다.
+assert_eq "3" "$(jq -r '.skills[] | select(.name == "ga") | .since' "$ROOT/catalog/catalog.json")" "ga is in the catalog since version 3"
 SETUP_T="$TEST_TMP/setup-ga-notify"
 SETUP_CATALOG="$SETUP_T/catalog"
 mkdir -p "$SETUP_T/data/setup"
 cp -R "$ROOT/catalog" "$SETUP_CATALOG"
+jq '.version = 3 | .skills |= map(select(.since <= 3))' "$ROOT/catalog/catalog.json" >"$SETUP_CATALOG/catalog.json"
 printf '{"catalog_version":2}\n' >"$SETUP_T/data/setup/state.json"
 GA_HINT="$(printf '{"transcript_path":"/x/a.jsonl"}' | setup_cmd notify | jq -r '.systemMessage')"
 assert_contains "$GA_HINT" "새 기본 스킬이 추가됐습니다: ga." "a user who saw catalog 2 is told about ga alone"

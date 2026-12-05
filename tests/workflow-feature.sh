@@ -104,4 +104,15 @@ driver resume
 assert_eq "0:done:claude-transcript" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source)" "the person's named approval in the workspace conversation approves the member run"
 pass "feature runner: human approval from typed transcripts"
 
+# 러너 노드 세션은 CONTEXT 첫 줄 끝의 run 표지로 식별한다(#771): 노드 프롬프트 첫 줄이 `... before anything else. (workflow run <RUN_ID>)`다.
+new_driver_repo ok
+driver start --runtime codex --request "add feature"
+# 같은 repo-ok에 앞선 run이 있어 run_state(find 첫 항목)는 그 run을 고를 수 있다 — 가장 최근 state.json을 쓴다.
+RUN_MARK_STATE="$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json -exec ls -t {} + | head -n 1)"
+RUN_MARK_ID="$(jq -r .run_id "$RUN_MARK_STATE")"
+[[ -n "$RUN_MARK_ID" && "$RUN_MARK_ID" != null ]] || fail "run state has a run id"
+assert_eq "10" "$DRIVER_RC" "run-marker scenario interrupts at approval"
+assert_contains "$(head -n 1 "$FAKE_LOG.brief.prompt")" "before anything else. (workflow run $RUN_MARK_ID)" "node prompt first line ends with the workflow run marker"
+pass "feature runner: node prompt carries the workflow run marker"
+
 finish_tests

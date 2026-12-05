@@ -107,6 +107,48 @@ HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안�
 HM_IMPACT_HINT_DAYS=30
 ```
 
+<a id="repo-kind"></a>
+
+## 저장소 종류 (`harness.json`)
+
+정책 문서를 담는 기획 저장소와, 그 정책을 따르는 코드 저장소를 `.ai-harness/harness.json`의 선택 필드로 표시합니다. 필드가 없으면 코드 저장소이고 지금과 똑같이 동작합니다.
+
+```json
+// 기획 저장소
+"kind": "product",
+"code_paths": ["prototype/**", "tools/"],
+"code_repos": "workspace"
+
+// 코드 저장소
+"product_repo": { "path": "../acme-product", "policy_glob": "policies/**/*.md", "branch": "same-as-code" }
+
+// 두 종류 공통(선택): 디자인 시스템 위치
+"design_system": { "rules": "product_repo:design-system/rules.md", "package": "@acme/ui", "tokens": ["src/tokens.css"] }
+```
+
+| 필드 | 어느 저장소 | 값 |
+|---|---|---|
+| `kind` | 모두 | `"code"`(생략 시 기본) \| `"product"` |
+| `code_paths` | `kind:"product"`만 | 코드 규칙을 적용할 경로의 글롭 배열. 빈 문자열·절대 경로·`..` 세그먼트는 쓸 수 없습니다. 맞지 않는 경로는 기획 규칙 대상입니다 |
+| `code_repos` | `kind:"product"`만 | `"workspace"`(workspace 멤버 목록) 또는 경로 배열 |
+| `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다 |
+| `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
+| `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
+
+- **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
+- **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
+- **기획 저장소 연결 읽기**: `scripts/harness-manifest.sh product-repo --root <저장소>`는 `product_repo`가 있으면 `path`(적힌 값 그대로)·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않습니다(exit 0). 상대 `path`는 저장소 루트 기준입니다. 그 경로가 이 PC에 없거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다.
+- **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소가 이 PC에 없으면 `product-repo`와 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
+- **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
+- `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
+- **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
+  - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
+  - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.
+  - docs-updater: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 정책 쪽 변경을 제안합니다. 정책 저장소에는 쓰지 않습니다.
+  - `product-repo` 경고가 나면 init은 생성 보고에 경고만 싣고 진행합니다. sync는 그 경고와, 기존 AGENTS.md·`domain.md`·docs-updater에 위 문구가 없을 때의 개선 diff를 "보호 파일 후속 조치" 표에 제안만 하고 자동으로 고치지 않습니다(`--apply` 포함).
+- **기획 스킬**: 플러그인 스킬 [`/policy-lookup`](skills.md#플러그인에-기본-제공)(정책 질문에 원문 위치와 운영·다음 릴리즈 브랜치 차이로 답함)·[`/policy-code-check`](skills.md#플러그인에-기본-제공)(정책 절마다 연결된 코드 저장소와 대조해 판정 표로 보고, 정책·코드 무수정)·[`/dev-request`](skills.md#플러그인에-기본-제공)(정책 절·PRD·화면·이슈를 코드 저장소 `/implement-feature` 인계문으로 만듦)는 이 절의 필드를 읽습니다. 기획 저장소는 `kind`·`code_repos`(`"workspace"`면 `workspace.json`의 `members[]`), 코드 저장소는 `product-repo` 출력(`path`·`policy_glob`)으로 서로를 찾고, 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식처럼 팀마다 다른 값은 `/setup` 팀 규칙에서 읽습니다. 둘 다 정책 경로를 주지 않으면 `classify`가 `policy`로 판정하는 `*.md`를 정책 문서로 봅니다.
+- **기획 스킬 2차**: [`/plan-start`](skills.md#플러그인에-기본-제공)(plan 그래프 시작)·[`/policy-sync`](skills.md#플러그인에-기본-제공)(정책 변경안, 확인 뒤 작업 브랜치에만 씀)·[`/testcase-write`](skills.md#플러그인에-기본-제공)(출처 붙은 테스트 케이스)·[`/decision-needed`](skills.md#플러그인에-기본-제공)(결정 목록)·[`/meeting-notes`](skills.md#플러그인에-기본-제공)(회의록 정리)·[`/catalog`](skills.md#플러그인에-기본-제공)(기획 문서 색인)·[`/prototype-kit`](skills.md#플러그인에-기본-제공)(`code_paths` 아래 프로토타입 시작 폴더, `design_system` 토큰 사용)도 위와 같은 순서로 이 절의 필드와 `/setup` 팀 규칙을 읽습니다. [`/persona-ux-check`](skills.md#플러그인에-기본-제공)(페르소나별 UX 리포트)·[`/qa-board`](skills.md#플러그인에-기본-제공)(`/qa` 이슈 초안 → 등록된 티켓 단위 검증 보드, 트래커는 [`issue-source.sh`](#issue-source))는 어느 저장소에서나 `/qa` 흐름에서 이어지고, 페르소나·트래커 필드를 `/setup` 팀 규칙에서 읽습니다. 기존 스킬도 이어집니다: `/issue`는 PRD 스토리 카드에서 이슈를 만들고 본문을 맞추며(story-sync), `/design-screen`은 HTML 프로토타입 대상을, `/ux-writing-audit`은 기획 저장소 프로토타입 문구를 다룹니다.
+
 <a id="issue-source"></a>
 
 ## 이슈 소스 (`scripts/issue-source.sh`)
