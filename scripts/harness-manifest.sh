@@ -3,15 +3,17 @@ set -euo pipefail
 # manifest(.ai-harness/harness.json)의 저장소 종류 필드를 검증하고 판정한다(#763).
 #   기획 저장소: kind:"product", code_paths(그 아래는 코드 규칙), code_repos("workspace" 또는 경로 목록)
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
-# 형식만 본다 — code_repos·product_repo.path가 실제로 있는지는 소비처(#764)가 판단한다. manifest는 고치지 않는다.
-# init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
+# validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
+# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
+# manifest는 고치지 않는다. init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
 
 usage() {
-  printf 'usage: %s <validate|kind|classify> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo> --root <project-root> [--path <relative-path>]\n' "$0" >&2
   exit 2
 }
 
-# 위반 목록·종류·code_paths를 jq 한 번으로 만든다. 첫 줄이 invalid면 나머지 줄은 위반, valid면 kind와 code_paths다.
+# 위반 목록·종류·code_paths·product_repo를 jq 한 번으로 만든다. 첫 줄이 invalid면 나머지 줄은 위반, valid면 kind 다음에
+# 기획 저장소는 code_paths, product_repo가 있는 코드 저장소는 path·policy_glob·branch 세 줄이다(두 필드는 함께 올 수 없다).
 # shellcheck disable=SC2016  # jq 프로그램이라 $변수는 jq 쪽 변수다
 FACTS_JQ='
 def nonempty: type == "string" and length > 0;
@@ -50,7 +52,8 @@ def violations:
   end;
 violations as $v
 | if ($v | length) > 0 then "invalid", ($v[] | "harness.json: \(.)")
-  else "valid", (.kind // "code"), ((.code_paths // [])[])
+  else "valid", (.kind // "code"), ((.code_paths // [])[]),
+    (.product_repo // empty | .path, .policy_glob, (.branch // "same-as-code"))
   end
 '
 
@@ -74,7 +77,7 @@ path_matches() { # path pattern
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -133,5 +136,17 @@ case "$command_name" in
       done <<<"$patterns"
     fi
     printf 'policy\n'
+    ;;
+  product-repo)
+    [[ "$kind" != product && "$rest" == *$'\n'* ]] || exit 0
+    link="${rest#*$'\n'}"
+    product_path="${link%%$'\n'*}"
+    printf '%s\n' "$link"
+    product_dir="$product_path"
+    [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
+    if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
+      printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
+        "$product_path" "$product_dir" >&2
+    fi
     ;;
 esac

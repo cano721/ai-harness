@@ -131,8 +131,14 @@ HM_IMPACT_HINT_DAYS=30
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
-- **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
-- `/harness-init`과 sync는 이 필드를 묻거나 쓰지 않고 그대로 보존합니다. sync는 `validate` 위반을 보고만 하고 manifest를 고치지 않습니다. 이 필드가 생성물에 주는 효과는 #764에서 다룹니다.
+- **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
+- **기획 저장소 연결 읽기**: `scripts/harness-manifest.sh product-repo --root <저장소>`는 `product_repo`가 있으면 `path`(적힌 값 그대로)·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않습니다(exit 0). 상대 `path`는 저장소 루트 기준입니다. 그 경로가 이 PC에 없거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다.
+- `/harness-init`과 sync는 이 필드를 묻거나 쓰지 않고 그대로 보존합니다. sync는 `validate` 위반을 보고만 하고 manifest를 고치지 않습니다.
+- **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
+  - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
+  - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.
+  - docs-updater: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 정책 쪽 변경을 제안합니다. 정책 저장소에는 쓰지 않습니다.
+  - `product-repo` 경고가 나면 init은 생성 보고에 경고만 싣고 진행합니다. sync는 그 경고와, 기존 AGENTS.md·`domain.md`·docs-updater에 위 문구가 없을 때의 개선 diff를 "보호 파일 후속 조치" 표에 제안만 하고 자동으로 고치지 않습니다(`--apply` 포함).
 
 <a id="issue-source"></a>
 

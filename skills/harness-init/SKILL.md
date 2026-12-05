@@ -88,7 +88,7 @@ AGENTS.md                    # 진입점 (아래 구성)
     code-conventions.md      # 실측된 네이밍·구조·스타일 규칙
     architecture.md          # 모듈 구조, 기술 스택, 빌드/배포 (실측)
     testing.md               # 테스트 실행법, 프레임워크, 작성 규칙 (테스트 정책 '없음'이면 생략)
-    domain.md                # 도메인 인덱스 (초기엔 표 틀만 — 도메인 문서는 필요해질 때 domain/{name}.md로 추가)
+    domain.md                # 도메인 인덱스 (초기엔 표 틀만 — 도메인 문서는 필요해질 때 domain/{name}.md로 추가). manifest에 `product_repo`가 있으면 사용자에게 보이는 규칙·값은 정책 절 포인터로만 적고 구현만 쓴다(§4 기획 저장소 연결)
     ux-writing.md            # 초기화는 만들지 않는다 — /ux-writing-builder가 만들고 사람이 소유한다. 있으면 AGENTS.md Docs 표에 'UI 문구 추가·변경 시 Read' 행을 넣는다
     frontend.md              # 프론트 판단 Skill을 생성할 때만. 디자인 시스템·테마 토큰명, 선언 사다리, FSD 여부 등 프로젝트 고유 사실 (실측). 프론트 Skill이 런타임에 읽는 프로젝트 컨텍스트. 프론트 팀 구성이면 `## 팀 역할` 절, design-system이면 `## 디자인 점검` 절 포함
     ui.md                    # UI 검토 계약을 생성할 때만. 앱 실행(검토용 운영 빌드 build·start 명령이 있으면 그것과 필요한 환경변수 — 검토가 dev 서버보다 우선한다)·접속·로그인·시드 방법(운영 시크릿 없는 로컬·테스트 설정), 앱이 쓰는 위치(DB·업로드·로그)를 저장소 밖으로 돌리는 방법, 화면별 렌더 대상(`chromium`·`webkit`·`firefox`·`simulator:<기기>`·`emulator:<기기>` 중 하나 — 사용자가 그 화면을 실제로 보는 엔진을 실측해 적는다: 일반 웹은 `chromium`, macOS WKWebView 창 앱은 `webkit`, Electron은 `chromium`, Tauri는 macOS에서 `webkit`. 비워 두면 chromium으로 검증한다. 엔진이 없으면 설치는 사용자 승인 뒤에만 하고 다른 엔진으로 대신하지 않는다), 지원 뷰포트·테마, 디자인 문서·의미 토큰·공통 컴포넌트·기준 화면 위치, 대표 시나리오 (실측). ui_review 노드가 런타임에 읽는다. `frontend.md`가 없는데 design-system이면 `## 디자인 점검` 절도 여기에 둔다
@@ -112,7 +112,7 @@ AGENTS.md                    # 진입점 (아래 구성)
     developer.md             # 구현 전담 (write scope: 소스+빌드 설정)
     test-engineer.md         # 테스트 전담 (write scope: 테스트 디렉토리만. 테스트 정책 '없음'이면 생략)
     reviewer.md              # 리뷰 전담 (read-only)
-    docs-updater.md          # docs 영향 분석·갱신 전담 (Mode A read-only / Mode B write scope: .ai-harness/docs/)
+    docs-updater.md          # docs 영향 분석·갱신 전담 (Mode A read-only / Mode B write scope: .ai-harness/docs/). `product_repo`가 있으면 사용자에게 보이는 규칙이 바뀔 때 정책 쪽 변경을 제안만 한다(§4 기획 저장소 연결)
   hooks/
     direct-edit-guard.sh     # 편집 가드를 켰을 때만
 .agents/
@@ -175,6 +175,11 @@ CLAUDE.md                    # Claude 또는 둘 다를 선택했을 때만; 내
 ## 4. 작성 원칙
 
 - **AGENTS.md 구성**: Preflight(작업 시작 절차) / Hard constraints / Direct edit guard 룰(선택 시) / 워크플로·페르소나 표 / docs 목록 / Quick Commands(감지된 명령 — 병렬 옵션은 아래 `HM_TEST_JOBS` 규칙대로) / Git 컨벤션(실측 + 인터뷰 답)
+- **기획 저장소 연결** (manifest에 `product_repo`가 있는 코드 저장소만 — `product_repo`가 없으면 지금 생성물과 같다): 생성 전에 `$ROOT/scripts/harness-manifest.sh product-repo --root .`로 `path`·`policy_glob`·`branch`(세 줄)를 읽는다. 아래 `<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일 중 작업 기능 이름에 해당하는 것, `<branch>`는 현재 코드 브랜치 이름(`same-as-code`)이다. 같은 규칙이 정책과 `domain.md` 두 곳에 있으면 어긋나므로 사용자에게 보이는 규칙의 원본은 정책 문서 하나로 둔다.
+  - AGENTS.md Preflight에 한 줄: "작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽는다 — `git -C <product> show <branch>:<path>`". 이어서 대체 한 줄: "기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치(`git -C <product> symbolic-ref --short refs/remotes/origin/HEAD`)에서 읽는다". 읽기(`git show`)만 안내하고 기획 저장소에 브랜치를 만들거나 checkout하지 않는다.
+  - `domain.md`(와 `domain/{name}.md`) 작성 규칙: 사용자에게 보이는 규칙·값(한도·금액·상태 이름·노출 조건 등)은 적지 않고 정책 절을 가리키는 포인터(`<path>`의 절 제목)로만 적는다. `domain.md`에는 구현(클래스·트랜잭션·처리 순서·키 형식)만 쓴다.
+  - docs-updater 범위: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 Mode A 보고에 정책 쪽 변경(정책 저장소 PR 또는 그 팀의 정책 업데이트 절차)을 **제안**한다. 정책 저장소에는 쓰지 않는다 — 쓰기 범위는 그대로 `.ai-harness/docs/`다.
+  - `product-repo`가 stderr에 `harness.json: product_repo.path: ...` 경고를 내면(경로가 이 PC에 없거나 git 저장소가 아님) 위 문구는 그대로 쓰고, 생성 보고(§5 2번)에 경고만 싣고 진행한다.
 - **Hard constraints는 틀만 만들고 비워둔다** — "실측으로 검증된 룰만 추가. 추측 금지" 주석 한 줄. 이 섹션은 `/harvest`가 시간을 들여 채우는 영역
 - docs는 실측 내용만. 확인 못 한 건 쓰지 말고 "코드를 source of truth로 확인" 문구로 대체
 - **예외 — 대량 조회 메모리 규칙**(측정으로 검증된 기본 규칙, #499): §1에서 데이터 접근 계층(ORM·쿼리 빌더·SQL 매퍼·repository/DAO)을 감지한 프로젝트면 실측 규칙이 없어도 아래를 쓴다. 판정만 하는 다건 조회가 대형 본문 컬럼까지 읽거나 상한이 없어 운영 OOM이 나는 결함은 규칙 없는 리뷰가 자주 놓치고, 이 문구를 넣은 리뷰는 대부분 잡았다(백엔드 저장소 2곳 측정: 검출 40% → 96%, 정상 코드 오탐 0/30 → 1/30. 놓친 원인 — diff 밖 조회 정의, 딸려 오는 엔티티 컬럼 미확인, 쓰기 경로 상한 오탐 — 을 아래 문구로 막은 소규모 재측정에서 실제 사고 케이스 5/5, 오탐 0/3). 문구의 예시(엔티티·컬럼 타입·ORM 이름)만 프로젝트 스택에 맞게 바꾸고 규칙 자체를 실측으로 약하게 고치지 않는다. 데이터 접근이 없는 프로젝트(프론트·CLI 등)에는 쓰지 않는다.
@@ -273,7 +278,8 @@ CLAUDE.md                    # Claude 또는 둘 다를 선택했을 때만; 내
   - `code_repos`: `"workspace"`(workspace 멤버 목록) 또는 빈 문자열이 아닌 경로 배열.
   - `product_repo`: `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `same-as-code`이고 다른 값은 아직 없다.
   - 검증·판정: `$ROOT/scripts/harness-manifest.sh validate --root .`(위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄, exit 1), `kind --root .`(`code`|`product`), `classify --root . --path <상대 경로>`(`code`|`policy`). 형식만 보고 경로가 실제로 있는지는 보지 않는다.
-  - init·sync는 이 필드를 묻거나 쓰지 않고, 있으면 그대로 보존한다. 이 필드가 생성물(Preflight·`domain.md` 규칙 등)에 주는 효과는 #764에서 다룬다.
+  - 연결 읽기: `product-repo --root .`는 `product_repo`가 있으면 `path`(적힌 값 그대로)·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않는다(exit 0). 상대 `path`는 저장소 루트 기준이고, 그 경로가 디렉터리가 아니거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄을 내고 exit 0으로 진행한다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1이다.
+  - init·sync는 이 필드를 묻거나 쓰지 않고, 있으면 그대로 보존한다. 코드 저장소에 `product_repo`가 있으면 생성물이 달라진다: AGENTS.md Preflight가 같은 이름 브랜치의 정책을 먼저 읽고, `domain.md`는 사용자에게 보이는 규칙을 정책 절 포인터로만 적고, docs-updater는 규칙이 바뀌면 정책 쪽 변경을 제안한다(위 "기획 저장소 연결"). `product_repo`가 없으면 지금 생성물과 같다.
 - `roles`에 없는 슬롯은 하네스 페르소나를 생성한 것으로 본다. `roles`·`excluded`는 손으로 쓰지 않는다 — `excluded`는 `harness-sync-state.sh exclude|include`로, `roles`는 인터뷰 확정 결과를 jq로 기록한다.
 - `excluded`에 있는 경로는 plan에서 `action:"excluded"`로만 보이고 add·refresh 대상이 되지 않는다. 되돌리기는 `include`.
 
@@ -289,7 +295,7 @@ for f in .codex/agents/*.toml; do grep -q '^model[[:space:]]*=' "$f" || echo "mo
 
    선택하지 않은 도구의 디렉터리는 애초에 없으므로 `nullglob`으로 루프를 건너뛴다(가드가 없으면 매치 없는 글롭이 리터럴로 바인딩돼 오탐이 난다). Codex 쪽은 `model_reasoning_effort`가 `^model`에 걸리므로 `=`까지 anchor한다.
 
-2. 생성 파일 목록 + 각 파일이 실측에서 가져온 근거 요약 보고 (1번 검증을 통과한 뒤에만)
+2. 생성 파일 목록 + 각 파일이 실측에서 가져온 근거 요약 보고 (1번 검증을 통과한 뒤에만). `product-repo --root .` 경고가 났으면 경고 줄을 함께 싣는다
 3. 커밋/PR은 사용자 확인 후 (프로젝트 git 컨벤션 따름)
 4. 생성 직후 하네스가 관리하는 생성물(프로젝트 로컬 Skill/command, graph, agent 설정, settings)을 아래 명령으로 기록한다. `AGENTS.md`, `.ai-harness/docs/`, 사람이 작성한 workflow 본문은 관리 목록에 넣지 않는다.
 
@@ -331,6 +337,7 @@ $ROOT/scripts/workflow-contract.sh scan --root .
 
      검사: `nonexistent_tool`(`/plan`·`/team`·`Task 도구` 등 없는 도구), `repair_limit`(본문의 `최대 N회`가 그래프 `limits.max_repair_attempts`와 다름 — 그 필드가 없는 이전 그래프는 전이 이름의 횟수), `discard_on_violation`(위반 시 변경 폐기), `codex_exec_unbounded`(`-C`·`-s` 없는 `codex exec`), `pr_step_forbidden_by_adapter`(본문이 PR 생성을 단계로 두는데 manifest `git_policy`가 `pr-only`·`direct`가 아니거나, 어댑터가 `git_policy`를 모르는 이전 버전이라 PR을 금지함), `regression_role`(fix-bug가 테스트 편집이 금지된 developer에 회귀 테스트를 맡김), `write_scope_unmatched`(어떤 파일과도 맞지 않는 페르소나 쓰기 범위), `guard_project_dir`(`CLAUDE_PROJECT_DIR` 기준 hook 경로), `guard_read_by_grep`(편집 가드가 `name == "Read"` 판정 없이 transcript 문자열로 읽음을 판정 — 예시 가드 방식으로 고치는 diff를 제안한다), `guard_no_nfc`(`Read` 판정은 있으나 경로를 NFC로 맞추지 않아 macOS NFD 폴더 이름 저장소에서 통과 — 예시 가드의 `nfc()`·`physical()`처럼 고치는 diff를 제안한다), `role_agent_missing`·`role_router_missing`(manifest `roles`가 가리키는 기존 에이전트·라우터 파일이 사라짐 — 위임이 조용히 끊긴다). 기준은 §4 작성 원칙이며, 토큰만 보고 서술의 옳고 그름은 판정하지 않는다.
    - **저장소 종류 필드 검증** (읽기 전용 리포트): `$ROOT/scripts/harness-manifest.sh validate --root .`을 돌려 `kind`·`code_paths`·`code_repos`·`product_repo` 위반이 있으면 "보호 파일 후속 조치" 표에 행으로 싣는다. manifest는 고치지 않는다(`--apply`·무인 sync 포함).
+   - **기획 저장소 연결 점검** (`product_repo`가 있는 코드 저장소만, 보호 파일에 대한 **읽기 전용 리포트**): `$ROOT/scripts/harness-manifest.sh product-repo --root .`의 stderr 경고(`harness.json: product_repo.path: ...`)를 "보호 파일 후속 조치" 표에 행으로 싣는다. 또 보호 파일에 §4 "기획 저장소 연결" 문구가 없으면 — AGENTS.md Preflight에 `git -C <product> show <branch>:<path>` 정책 읽기 줄, `domain.md`에 정책 절 포인터 규칙, docs-updater 페르소나에 정책 쪽 변경 제안 — 빠진 파일마다 같은 표에 개선 diff 제안 행을 싣는다. 자동 적용하지 않는다(`--apply`·무인 sync 포함) — 사용자 승인 뒤에만 반영한다. `product_repo`가 없으면 행을 만들지 않는다.
    - **후속 제안(`suggestions`)**: plan 출력의 `suggestions` 배열을 계획 표와 함께 **반드시 별도 "보호 파일 후속 조치" 표로 제시한다** — 건너뛰면 새 진입점이 미등재 반쪽 상태로 남는다. `workflow_body_missing`은 새 진입점이 `@`로 참조하는 `.ai-harness/workflows/<name>.md` 본문 부재, `agents_md_reference`는 AGENTS.md 커맨드 표 미등재를 뜻한다.
    - **기존 자산 재점검**: §1-1의 `existing-assets.sh scan`을 다시 돌려 init 이후 팀이 새로 넣은 에이전트·라우터·같은 이름 스킬을 찾는다. 새로 생긴 기존 에이전트가 하네스 페르소나와 역할이 겹치면 §1-1의 매핑 절차를 그대로 제안한다(사용자 확정 후 `roles` 갱신 → 대체된 페르소나는 다음 항목의 `orphaned`로 정리). 프론트엔드 프로젝트에서 기존 팀 에이전트가 프론트 팀 역할 세트와 같은 일을 하고 있으면 §1-1의 교체안(`frontend-team` stack 추가 → 역할 세트 생성 → 프로젝트 사실을 `frontend.md`로 이관 → 승인 후 기존 파일 삭제)도 함께 보인다.
    - **예전 병합 설정** (manifest 정책 필드 — **사람 확인 뒤에만** 바꾼다): manifest에 `git_policy:"merge"`나 `merge_policy`의 `require`·`min_approvals`·`method`가 있으면 러너는 더 이상 그 값으로 병합하지 않는다(개인 단계가 없으면 PR까지). "보호 파일 후속 조치" 표에 행으로 싣고 diff를 제안한다: `git_policy`는 `pr-only`로, `merge_policy`는 사실 필드(`base`·`deploy_check_cmd`·`deploy_timeout_minutes`·`smoke_cmd`·`verify`)만 남기고, `verify`에서는 `target_ci`를 뺀다(단계 `merge`·`deploy`에서 항상 본다). AGENTS.md Git 룰의 저장소 병합 문구("병합은 러너만 한다(… `merge_policy`)" 등)는 `pr-only` 문구로 바꾸는 diff를 함께 낸다. 병합까지 맡기던 팀원에게는 각자 `/ai-harness:setup`의 자동화 단계(`HM_DELIVERY_LEVEL`)를 고르라고 안내하고, 지운 `require`·`min_approvals` 같은 조건은 호스트 브랜치 보호로 거라고 안내한다. `--apply`에서도 승인 없이 바꾸지 않고, 무인 sync는 고치지 않고 "사람 확인 필요"로 넘긴다.
