@@ -322,7 +322,9 @@ class Residents:
                 s.state = "busy"
             changed = bool(gone)
         if t == "control_request":
-            req = ev.get("request") or {}
+            req = ev.get("request")
+            if not isinstance(req, dict):  # 모양이 틀린 요청도 아래 '지원하지 않음' 응답으로 보낸다
+                req = {}
             if req.get("subtype") == "can_use_tool":
                 pid = "res-" + secrets.token_hex(8)
                 s.pending[pid] = {"rid": ev.get("request_id"), "tool": req.get("tool_name") or "?",

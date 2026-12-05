@@ -1,0 +1,85 @@
+"""계정 자동 전환(#738)의 호스트 경계 — 인터페이스·등록부·감지(표준 라이브러리만).
+
+전환 규칙·설정·이력(account_switch.py)과 보드 화면·API는 이 모듈의 인터페이스만 본다. 실제 호스트 CLI를 부르는 코드는
+구현 모듈(`account_host_<이름>.py`) 안에만 둔다. 지금 구현은 Orca 하나(account_host_orca.py)다.
+다른 세션 호스트를 지원하려면 같은 모양의 `detect() -> Host | None`을 가진 모듈을 하나 더 두고 REGISTRY에 이름을 넣는다.
+
+- AccountProvider: 계정 목록·사용량 조회(`usage`)와 계정 선택(`select`).
+- SessionController: 끊긴 세션 재개(`resume`) — 세션 항목에 호스트 참조(`host_ref`)를 붙이고, 재개 지시를 보내고, 입력창 글을 읽는다.
+- 구현은 할 수 있는 일을 `capabilities`로 스스로 밝힌다. 화면·setup은 describe()의 결과로만 가른다.
+"""
+import importlib
+import os
+import sys
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+if DIR not in sys.path:
+    sys.path.insert(0, DIR)
+
+REGISTRY = ("account_host_orca",)
+
+
+class AccountProvider:
+    """계정 제공자. list()는 {accounts:[{id, email, label, name, usage, needs_sign_in, home}], active} 또는 None(조회 실패)."""
+    capabilities = ()
+
+    def list(self):
+        raise NotImplementedError
+
+    def select(self, account_id):
+        raise NotImplementedError
+
+
+class SessionController:
+    """세션 제어기. 호스트 참조(host_ref)는 구현만 아는 불투명한 문자열이다."""
+    capabilities = ()
+
+    def annotate(self, items):
+        """세션 항목(보드 status 모양)에 host_ref를 붙인다. 붙일 수 없는 항목은 그대로 둔다."""
+
+    def valid_ref(self, ref):
+        return False
+
+    def send_resume(self, ref, text):
+        return False
+
+    def draft(self, ref):
+        """입력창에 쓰던 글(없으면 ""), 읽지 못하면 None."""
+        return None
+
+
+class Host:
+    def __init__(self, name, provider=None, controller=None):
+        self.name = name
+        self.provider = provider
+        self.controller = controller
+        caps = set(getattr(provider, "capabilities", ()) or ()) | set(getattr(controller, "capabilities", ()) or ())
+        self.capabilities = sorted(caps)
+
+    def can(self, cap):
+        return cap in self.capabilities
+
+
+def detect():
+    """등록된 구현을 순서대로 시험해 처음 감지된 Host, 없으면 None."""
+    for name in REGISTRY:
+        try:
+            mod = importlib.import_module(name)
+            host = mod.detect()
+        except Exception:
+            continue
+        if host:
+            return host
+    return None
+
+
+_UNSET = object()
+
+
+def describe(host=_UNSET):
+    """JSON용 {supported, host, capabilities}. host를 넘기지 않으면 detect()로 찾는다(None을 넘기면 지원 호스트 없음)."""
+    if host is _UNSET:
+        host = detect()
+    if not host:
+        return {"supported": False, "host": None, "capabilities": []}
+    return {"supported": True, "host": host.name, "capabilities": list(host.capabilities)}
