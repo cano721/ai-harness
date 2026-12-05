@@ -2,6 +2,7 @@
 # macOS launchd로 backfill-due.sh를 매시간 확인 실행한다. 세션을 새로 열지 않아도(긴 세션 하나만 켜 둬도)
 # 수집·정리·자동 harvest가 HM_BACKFILL_INTERVAL_HOURS 주기로 돈다. SessionStart 경로와 주기·lock을 공유한다.
 # HM_AUTOFIX_INTERVAL_MINUTES가 있으면 /autofix sweep만 그 분 주기로 부르는 LaunchAgent를 따로 둔다(backfill 주기와 별개).
+# Claude 계정 자동 전환(#738)을 켜면 board/account_switch.py를 5분마다 부르는 LaunchAgent를 따로 둔다(보드 창과 무관하게 돈다).
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
@@ -18,16 +19,24 @@ AF_LABEL="com.ai-harness.autofix"
 AF_PLIST="$AGENTS_DIR/$AF_LABEL.plist"
 AF_SHIM="$BIN_DIR/run-autofix.sh"
 AF_LOG_FILE="$HM_DATA_DIR/logs/launchd-autofix.log"
+AS_LABEL="com.ai-harness.account-switch"
+AS_PLIST="$AGENTS_DIR/$AS_LABEL.plist"
+AS_SHIM="$BIN_DIR/run-account-switch.sh"
+AS_LOG_FILE="$HM_DATA_DIR/logs/launchd-account-switch.log"
+AS_SETTINGS="$HM_DATA_DIR/account-switch.json"
+AS_INTERVAL_SECONDS=300
 
 usage() {
   cat >&2 <<'EOF'
-usage: schedule.sh install | install-autofix | uninstall | status | run
+usage: schedule.sh install | install-autofix | install-account-switch | uninstall | status | run
   install    shim과 LaunchAgent를 만들고 등록한다 (매시간 확인, 실제 실행 주기는 HM_BACKFILL_INTERVAL_HOURS)
              HM_AUTOFIX_INTERVAL_MINUTES가 있으면 /autofix sweep 전용 LaunchAgent도 그 분 주기로 등록하고, 없으면 내린다
   install-autofix  autofix sweep 전용 LaunchAgent만 HM_AUTOFIX_INTERVAL_MINUTES에 맞춰 등록·해제한다
              (backfill은 그대로, 등록 즉시 실행하지 않음 — 보드 설정 변경용)
-  uninstall  등록을 해제하고 파일을 지운다 (autofix 전용 포함)
-  status     등록 상태와 마지막 backfill 시각, autofix 전용 주기
+  install-account-switch  Claude 계정 자동 전환이 켜져 있으면(account-switch.json의 enabled) 실행기를 5분마다
+             부르는 LaunchAgent를 등록하고, 꺼져 있거나 설정이 없으면 내린다 (보드 설정 변경용)
+  uninstall  등록을 해제하고 파일을 지운다 (autofix·계정 전환 전용 포함)
+  status     등록 상태와 마지막 backfill 시각, autofix 전용 주기, 계정 전환 등록 여부
   run        지금 한 번 실행한다 (주기 판정은 그대로 적용)
 EOF
   exit 2
@@ -197,15 +206,49 @@ command_install_autofix() {
   sync_autofix_agent "$af_minutes" false
 }
 
+remove_account_switch_agent() {
+  unload_agent "$AS_LABEL"
+  find "$AS_PLIST" "$AS_SHIM" -maxdepth 0 -type f -delete 2>/dev/null || true
+}
+
+account_switch_enabled() {
+  [[ -f "$AS_SETTINGS" ]] && [[ "$(jq -r '.enabled == true' "$AS_SETTINGS" 2>/dev/null)" == "true" ]]
+}
+
+# 보드가 계정 자동 전환을 켜고 끌 때: 전용 에이전트만 다룬다(backfill·autofix는 건드리지 않는다).
+command_install_account_switch() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    if account_switch_enabled; then
+      echo "launchd는 macOS 전용입니다. 다른 OS에서는 cron에 다음을 등록하세요:" >&2
+      echo "  */5 * * * * $DIR/board/account_switch.py" >&2
+    else
+      echo "launchd는 macOS 전용입니다. 다른 OS에서는 cron에 둔 account_switch.py 줄을 지우세요" >&2
+    fi
+    exit 3
+  fi
+  if account_switch_enabled; then
+    write_shim "$AS_SHIM" board/account_switch.py "${AS_LOG_FILE##*/}"
+    write_plist "$AS_PLIST" "$AS_LABEL" "$AS_SHIM" "$AS_INTERVAL_SECONDS" "$AS_LOG_FILE" "" false
+    load_agent "$AS_LABEL" "$AS_PLIST"
+    echo "설치: $AS_PLIST (계정 자동 전환 확인 5분마다, 로그 $AS_LOG_FILE)"
+  elif [[ -f "$AS_PLIST" || -f "$AS_SHIM" ]]; then
+    remove_account_switch_agent
+    echo "해제: $AS_LABEL (계정 자동 전환 꺼짐)"
+  else
+    echo "변경 없음: 계정 자동 전환 꺼짐"
+  fi
+}
+
 command_uninstall() {
   unload_agent "$LABEL"
   remove_autofix_agent
+  remove_account_switch_agent
   find "$PLIST" "$SHIM" "$BIN_DIR/plugin-root" -maxdepth 0 -type f -delete 2>/dev/null || true
   echo "해제: $LABEL"
 }
 
 command_status() {
-  local loaded="no" af="null" af_loaded="no" af_seconds=""
+  local loaded="no" af="null" af_loaded="no" af_seconds="" as="null" as_loaded="no"
   if use_launchctl && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then loaded="yes"; fi
   if [[ -f "$AF_PLIST" ]]; then
     if use_launchctl && launchctl print "gui/$(id -u)/$AF_LABEL" >/dev/null 2>&1; then af_loaded="yes"; fi
@@ -214,11 +257,17 @@ command_status() {
       --arg last_run "$(grep ' run ' "$AF_LOG_FILE" 2>/dev/null | tail -n 1 | cut -d' ' -f1)" \
       '{installed:true, loaded:($loaded=="yes"), plist:$plist, interval_minutes:(($s | tonumber? // 0) / 60 | floor), last_launchd_run:$last_run}')"
   fi
+  if [[ -f "$AS_PLIST" ]]; then
+    if use_launchctl && launchctl print "gui/$(id -u)/$AS_LABEL" >/dev/null 2>&1; then as_loaded="yes"; fi
+    as="$(jq -cn --arg plist "$AS_PLIST" --arg loaded "$as_loaded" \
+      --arg last_run "$(grep ' run ' "$AS_LOG_FILE" 2>/dev/null | tail -n 1 | cut -d' ' -f1)" \
+      '{installed:true, loaded:($loaded=="yes"), plist:$plist, interval_minutes:5, last_launchd_run:$last_run}')"
+  fi
   jq -cn --arg plist "$PLIST" --argjson installed "$([[ -f "$PLIST" ]] && echo true || echo false)" \
-    --arg loaded "$loaded" --argjson autofix "$af" \
+    --arg loaded "$loaded" --argjson autofix "$af" --argjson account_switch "$as" \
     --arg last_backfill "$(jq -r '.components.backfill.last_attempt_at // empty' "$HM_DATA_DIR/health.json" 2>/dev/null)" \
     --arg last_run "$(grep ' run ' "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d' ' -f1)" \
-    '{installed:$installed, loaded:($loaded=="yes"), plist:$plist, last_launchd_run:$last_run, last_backfill:$last_backfill, autofix:$autofix}'
+    '{installed:$installed, loaded:($loaded=="yes"), plist:$plist, last_launchd_run:$last_run, last_backfill:$last_backfill, autofix:$autofix, account_switch:$account_switch}'
 }
 
 command_run() {
@@ -232,6 +281,7 @@ command_run() {
 case "${1:-}" in
   install) command_install ;;
   install-autofix) command_install_autofix ;;
+  install-account-switch) command_install_account_switch ;;
   uninstall) command_uninstall ;;
   status) command_status ;;
   run) command_run ;;

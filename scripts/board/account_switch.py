@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Claude 계정 자동 전환 실행기(#738, 표준 라이브러리만).
+
+LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh install-account-switch)가 부른다. 보드 창이 닫혀 있어도
+돌아야 하므로 보드에 묻지 않는다 — 보드는 설정과 표시만 하고 전환은 이 실행기만 한다.
+순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
+→ (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
+
+- 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
+  Orca 하나(account_host_orca.py). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+- 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
+  실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
+- 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록)·history.jsonl.
+  이력에는 이메일 대신 라벨, 라벨이 없으면 local part를 가린 이메일만 남긴다. 이력의 terminal 키는 호스트 참조(host_ref)다.
+- 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
+- 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
+  모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
+- 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
+  원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
+  (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다).
+- 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
+"""
+import fcntl, json, os, re, subprocess, sys, tempfile, time, uuid
+from datetime import datetime, timezone
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, DIR)
+import asks  # noqa: E402
+import account_host  # noqa: E402
+import session_state  # noqa: E402
+
+DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
+RESUME_WINDOW = 60 * 60    # 전환 뒤 이 시간 안에만 재개를 보낸다 — 한참 뒤 쉬게 된 세션은 전환과 무관하다
+RESUME_TEXT = "이어서 진행해 주세요"
+HISTORY_KEEP = 200
+PCT_KEYS = ("switch_at", "secondary_max", "return_below")
+MAX_HOLD_MINUTES = 1440
+MAX_SECONDARIES = 10
+AGENTS_TIMEOUT = 15        # `claude agents --json` 한 번의 상한(초)
+_UNSET = object()
+
+
+def data_dir():
+    return os.environ.get("HARNESS_METRICS_DIR") or os.path.expanduser("~/.ai-harness")
+
+
+def settings_path(d=None):
+    return os.path.join(d or data_dir(), "account-switch.json")
+
+
+def state_dir(d=None):
+    return os.path.join(d or data_dir(), "account-switch")
+
+
+def utc(ts=None):
+    return datetime.fromtimestamp(ts if ts is not None else time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, data, mode=0o600):
+    """임시 파일 → rename으로 원자적으로 쓴다. 권한은 mode(기본 600)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---- 설정 ----
+def load_settings(d=None):
+    data = _read_json(settings_path(d))
+    return data if isinstance(data, dict) else None
+
+
+def _int_in(v, lo, hi):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, str) and re.fullmatch(r"\s*\d+\s*", v):
+        v = int(v)
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return v if isinstance(v, int) and lo <= v <= hi else None
+
+
+def _blank(v):
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def validate(raw):
+    """화면이 보낸 설정을 검사해 (저장할 값, None) 또는 (None, {field, message})를 돌려준다. 값을 바꾸지 않고 거절만 한다."""
+    if not isinstance(raw, dict):
+        return None, {"field": None, "message": "설정 형식이 올바르지 않습니다."}
+    out = {}
+    for key in ("enabled", "defer_when_busy", "resume"):
+        v = raw.get(key, False)
+        if not isinstance(v, bool):
+            return None, {"field": key, "message": "켜기·끄기 값이 올바르지 않습니다."}
+        out[key] = v
+    primary = raw.get("primary") or ""
+    if not isinstance(primary, str) or len(primary) > 200:
+        return None, {"field": "primary", "message": "기본 계정 값이 올바르지 않습니다."}
+    out["primary"] = primary.strip()
+    secs = raw.get("secondaries") or []
+    if not isinstance(secs, list) or len(secs) > MAX_SECONDARIES or \
+            any(not isinstance(s, str) or not s.strip() or len(s) > 200 for s in secs):
+        return None, {"field": "secondaries", "message": f"보조 계정은 계정 이름 목록이어야 하고 {MAX_SECONDARIES}개까지 고를 수 있습니다."}
+    secs = [s.strip() for s in secs]
+    low = [s.lower() for s in secs]
+    if len(set(low)) != len(low):
+        return None, {"field": "secondaries", "message": "같은 보조 계정을 두 번 고를 수 없습니다."}
+    if out["primary"] and out["primary"].lower() in low:
+        return None, {"field": "secondaries", "message": "기본 계정을 보조 계정으로 함께 고를 수 없습니다."}
+    out["secondaries"] = secs
+    names = {"switch_at": "전환 임계값", "secondary_max": "보조 계정 사용 임계값", "return_below": "기본 계정 복귀 임계값"}
+    for key in PCT_KEYS:
+        v = raw.get(key)
+        if _blank(v):
+            out[key] = None
+            continue
+        n = _int_in(v, 0, 100)
+        if n is None:
+            return None, {"field": key, "message": f"{names[key]}은 0부터 100 사이의 정수여야 합니다."}
+        out[key] = n
+    v = raw.get("min_hold_minutes")
+    if _blank(v):
+        out["min_hold_minutes"] = None
+    else:
+        n = _int_in(v, 0, MAX_HOLD_MINUTES)
+        if n is None:
+            return None, {"field": "min_hold_minutes", "message": f"최소 유지 시간은 0부터 {MAX_HOLD_MINUTES} 사이의 분 단위 정수여야 합니다."}
+        out["min_hold_minutes"] = n
+    if out["return_below"] is not None and out["switch_at"] is not None and out["return_below"] >= out["switch_at"]:
+        return None, {"field": "return_below", "message": "기본 계정 복귀 임계값은 전환 임계값보다 작아야 합니다."}
+    if out["enabled"]:
+        if not out["primary"]:
+            return None, {"field": "primary", "message": "자동 전환을 켜려면 기본 계정을 고르십시오."}
+        if not secs:
+            return None, {"field": "secondaries", "message": "자동 전환을 켜려면 보조 계정을 하나 이상 고르십시오."}
+        for key in (*PCT_KEYS, "min_hold_minutes"):
+            if out[key] is None:
+                label = names.get(key, "최소 유지 시간")
+                return None, {"field": key, "message": f"자동 전환을 켜려면 {label}을 입력하십시오."}
+    return out, None
+
+
+def save_settings(cfg, d=None):
+    _write_json(settings_path(d), cfg)
+
+
+# ---- 계정 찾기·표시 ----
+def find_account(accounts, name):
+    """저장한 이메일·라벨로 계정을 찾는다(대소문자 무시)."""
+    want = (name or "").strip().lower()
+    if not want:
+        return None
+    for a in accounts:
+        if want in (a["email"].lower(), a["label"].lower()):
+            return a
+    return None
+
+
+def display(name, acct=None):
+    """이력에 남길 이름: 라벨, 없으면 local part를 가린 이메일."""
+    if acct and acct.get("label"):
+        return acct["label"]
+    name = name or ""
+    if "@" in name:
+        local, _, domain = name.partition("@")
+        return (local[:1] + "***@" + domain) if local else "***@" + domain
+    return name
+
+
+# ---- 상태·이력 ----
+def load_state(d=None):
+    st = _read_json(os.path.join(state_dir(d), "state.json"))
+    return st if isinstance(st, dict) else {}
+
+
+def save_state(st, d=None):
+    _write_json(os.path.join(state_dir(d), "state.json"), st)
+
+
+def record(entry, d=None):
+    path = os.path.join(state_dir(d), "history.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    line = json.dumps({"at": utc(), **entry}, ensure_ascii=False)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    lines = (lines + [line])[-HISTORY_KEEP:]
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def history(n=10, d=None):
+    try:
+        with open(os.path.join(state_dir(d), "history.jsonl"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+        if len(out) >= n:
+            break
+    return out
+
+
+# ---- 규칙 ----
+def decide(cfg, accounts, active_id, st, now):
+    """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다."""
+    primary = find_account(accounts, cfg.get("primary"))
+    secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a]
+    if not primary:
+        return None, "기본 계정을 찾지 못함"
+    hold = (cfg.get("min_hold_minutes") or 0) * 60
+    last = st.get("last_switch_at")
+    if isinstance(last, (int, float)) and now - last < hold:
+        return None, "최소 유지 시간 안"
+
+    def usable(a):
+        return a["usage"] is not None and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
+
+    if active_id == primary["id"]:
+        if primary["usage"] is None or primary["usage"] < cfg["switch_at"]:
+            return None, "기본 계정 사용량이 전환 임계값 미만이거나 알 수 없음"
+        for a in secs:
+            if usable(a):
+                return a, "기본 계정 사용량이 전환 임계값 이상"
+        return None, "옮길 보조 계정이 없음"
+    idx = next((i for i, a in enumerate(secs) if a["id"] == active_id), None)
+    if idx is None:
+        return None, "현재 계정이 기본·보조 계정이 아님"
+    if primary["usage"] is not None and not primary["needs_sign_in"] and primary["usage"] < cfg["return_below"]:
+        return primary, "기본 계정 사용량이 복귀 임계값 미만"
+    cur = secs[idx]
+    if cur["usage"] is not None and cur["usage"] >= cfg["secondary_max"]:
+        for a in secs[idx + 1:] + secs[:idx]:
+            if usable(a):
+                return a, "보조 계정 사용량이 보조 사용 임계값 이상"
+        return None, "옮길 다음 보조 계정이 없음"
+    return None, "전환 조건 아님"
+
+
+# ---- 세션 ----
+def collect_sessions(controller=None):
+    """보드와 같은 출처(work.sh)의 세션 항목에 호스트 참조(host_ref)와 본문 질문(ask)을 붙인다."""
+    path = os.environ.get("HM_ACCOUNT_SWITCH_SESSIONS_FILE")
+    if path:
+        items = _read_json(path) or []
+    else:
+        try:
+            out = subprocess.run(["bash", os.path.join(DIR, "work.sh")], capture_output=True, text=True, timeout=90)
+            items = json.loads(out.stdout or "[]")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        if not isinstance(items, list):
+            return []
+        if controller:
+            controller.annotate(items)
+    items = [i for i in items if isinstance(i, dict)]
+    for i in items:
+        if i.get("state") == "done" and i.get("live") and "ask" not in i:
+            ask = asks.pending_ask(i.get("reply_tail"))
+            if ask:
+                i["state"], i["ask"] = "needs_human", ask
+    return items
+
+
+def _real(p):
+    try:
+        return os.path.realpath(p)
+    except (OSError, TypeError):
+        return None
+
+
+def _agents_once(env):
+    """`claude agents --json` 한 번 → 항목 배열 또는 None(명령 없음·exit≠0·JSON 아님·배열 아님)."""
+    try:
+        out = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=AGENTS_TIMEOUT, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        data = json.loads(out.stdout or "")
+    except ValueError:
+        return None
+    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+
+
+def busy_agents(homes):
+    """턴이 도는 Claude 세션(`claude agents --json`의 status=="busy") 목록. 세션 호스트와 무관하다.
+
+    기본 환경(상속한 CLAUDE_CONFIG_DIR)으로 한 번, 관리 대상 계정 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부른다.
+    모든 호출이 실패하면 None — 부른 쪽이 보드 세션 상태(close_level)로 되돌아간다."""
+    default = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    seen, ok, busy, keys = set(), False, [], set()
+    for home in [None, *homes]:
+        if home is not None and not os.path.isdir(home):
+            continue
+        key = _real(home or default)
+        if key in seen:
+            continue
+        seen.add(key)
+        env = dict(os.environ)
+        if home is not None:
+            env["CLAUDE_CONFIG_DIR"] = home
+        got = _agents_once(env)
+        if got is None:
+            continue
+        ok = True
+        for a in got:
+            if a.get("status") != "busy":
+                continue
+            k = (a.get("sessionId"), a.get("pid"))
+            if k not in keys or k == (None, None):
+                keys.add(k)
+                busy.append(a)
+    return busy if ok else None
+
+
+def resume_skip_reason(item, managed_homes, other_homes, controller):
+    """재개를 보내지 않을 이유, 보내도 되면 None."""
+    cfg_dir = _real(item.get("config_dir")) if item.get("config_dir") else None
+    if cfg_dir and (cfg_dir in other_homes or ("/claude-profiles/" in cfg_dir and cfg_dir not in managed_homes)):
+        return "다른 계정으로 고정된 세션"
+    level = session_state.close_level(item)
+    if level == "busy":
+        return "작업 중인 세션"
+    if level in ("waiting", "ask"):
+        return "선택 대화상자·답을 기다리는 세션"
+    draft = controller.draft(item["host_ref"])
+    if draft is None:
+        return "입력 줄을 읽지 못함"
+    if draft:
+        return "입력창에 쓰던 글이 있는 세션"
+    return None
+
+
+def _busy(sessions):
+    return [i for i in sessions if i.get("live") and session_state.close_level(i) == "busy"]
+
+
+def _resumable(item, controller):
+    return item.get("kind") == "agent" and item.get("live") and controller.valid_ref(item.get("host_ref"))
+
+
+def resume_targets(sessions, controller, agents=None):
+    """select 직전에 턴이 돌던 agent 세션의 호스트 참조 — 전환으로 끊길 세션이다.
+    보드 세션 상태가 busy인 세션과, `claude agents`의 busy 항목과 pid 또는 session id가 맞는 세션의 합집합."""
+    if not controller:
+        return []
+    pids = {a.get("pid") for a in agents or [] if a.get("pid")}
+    sids = {a.get("sessionId") for a in agents or [] if a.get("sessionId")}
+    out = set()
+    for i in sessions:
+        if not _resumable(i, controller):
+            continue
+        if session_state.close_level(i) == "busy" or (i.get("pid") and i.get("pid") in pids) or (i.get("sid") and i.get("sid") in sids):
+            out.add(i["host_ref"])
+    return sorted(out)
+
+
+def _managed(cfg, accounts):
+    return [a for a in (find_account(accounts, n) for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]) if a]
+
+
+def resume(cfg, st, controller, accounts, sessions, d, now):
+    sid = st.get("switch_id")
+    at = st.get("last_switch_at")
+    if not sid or not isinstance(at, (int, float)) or now - at > RESUME_WINDOW:
+        return
+    rs = st.get("resume")
+    if not isinstance(rs, dict) or rs.get("switch_id") != sid or not isinstance(rs.get("targets"), list):
+        return
+    rs.setdefault("sent", [])
+    rs.setdefault("skipped", {})
+    managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
+    other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
+    for item in sessions:
+        if not _resumable(item, controller):
+            continue
+        ref = item["host_ref"]
+        if ref not in rs["targets"] or ref in rs["sent"]:
+            continue
+        why = resume_skip_reason(item, managed_homes, other_homes, controller)
+        if why:
+            if rs["skipped"].get(ref) != why:
+                rs["skipped"][ref] = why
+                record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
+            continue
+        if controller.send_resume(ref, RESUME_TEXT):
+            rs["sent"].append(ref)
+            rs["skipped"].pop(ref, None)
+            record({"kind": "resume", "switch_id": sid, "terminal": ref}, d)
+        elif rs["skipped"].get(ref) != "보내지 못함":
+            rs["skipped"][ref] = "보내지 못함"
+            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "보내지 못함"}, d)
+    st["resume"] = rs
+
+
+def note_missing(cfg, accounts, st, d):
+    """찾지 못한 저장 계정을 이력에 남긴다 — 같은 목록이면 실행마다 되풀이하지 않는다."""
+    names = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])] if n and not find_account(accounts, n)]
+    shown = sorted(display(n) for n in names)
+    if shown != st.get("missing", []):
+        for n in shown:
+            if n not in st.get("missing", []):
+                record({"kind": "skip", "account": n, "reason": "계정을 찾지 못함"}, d)
+        st["missing"] = shown
+
+
+def run(now=None, host=None):
+    d = data_dir()
+    cfg = load_settings(d)
+    if not cfg or cfg.get("enabled") is not True or not cfg.get("primary"):
+        return 0
+    cfg, err = validate(cfg)
+    if err:
+        return 0
+    host = host or account_host.detect()
+    if not host or not host.provider or not host.can("usage") or not host.can("select"):
+        return 0
+    os.makedirs(state_dir(d), exist_ok=True)
+    lock = open(os.path.join(state_dir(d), "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    try:
+        return _run_locked(cfg, host, d, now if now is not None else time.time())
+    finally:
+        lock.close()
+
+
+def _run_locked(cfg, host, d, now):
+    st = load_state(d)
+    listing = host.provider.list()
+    if listing is None:
+        return 0
+    accounts, active = listing["accounts"], listing["active"]
+    controller = host.controller if host.can("resume") else None
+    note_missing(cfg, accounts, st, d)
+    target, why = decide(cfg, accounts, active, st, now)
+    switched = False
+    if target:
+        sessions, agents = [], None
+        if cfg["defer_when_busy"] or cfg["resume"]:
+            sessions = collect_sessions(controller)
+            agents = busy_agents([a["home"] for a in _managed(cfg, accounts) if a.get("home")])
+        n_busy = len(agents) if agents is not None else len(_busy(sessions))
+        if cfg["defer_when_busy"] and n_busy:
+            since = st.get("defer_since")
+            if not isinstance(since, (int, float)):
+                st["defer_since"] = since = now
+                record({"kind": "defer", "to": display(target["name"], target), "reason": f"작업 중인 세션 {n_busy}개"}, d)
+            if now - since < DEFER_LIMIT:
+                save_state(st, d)
+                return 0
+        cur = next((a for a in accounts if a["id"] == active), None)
+        if host.provider.select(target["id"]):
+            st.update({"last_switch_at": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None})
+            st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
+                            "sent": [], "skipped": {}}
+            switched = True
+            record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
+                    "to": display(target["name"], target), "reason": why}, d)
+        else:
+            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패"}, d)
+    else:
+        st["defer_since"] = None
+    if cfg["resume"] and controller and st.get("switch_id") and not switched:
+        resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
+    save_state(st, d)
+    return 0
+
+
+# ---- 보드가 쓰는 표시 ----
+def view(d=None, host=_UNSET):
+    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건."""
+    if host is _UNSET:
+        host = account_host.detect()
+    cfg = load_settings(d)
+    out = {"ok": True, "account_switch": account_host.describe(host), "settings": cfg, "accounts": [],
+           "accounts_error": None, "missing": [], "history": history(10, d)}
+    st = load_state(d)
+    out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
+                    "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
+    if not host or not host.provider or not host.can("usage"):
+        return out
+    listing = host.provider.list()
+    if listing is None:
+        out["accounts_error"] = "계정 목록을 읽지 못했습니다."
+        return out
+    out["accounts"] = [{"name": a["name"], "email": a["email"], "label": a["label"], "usage": a["usage"],
+                        "needs_sign_in": a["needs_sign_in"], "active": a["id"] == listing["active"]}
+                       for a in listing["accounts"]]
+    if cfg:
+        out["missing"] = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]
+                          if n and not find_account(listing["accounts"], n)]
+    return out
+
+
+def main(argv):
+    if argv[:1] == ["detect"]:
+        print(json.dumps(account_host.describe(), ensure_ascii=False))
+        return 0
+    if argv:
+        print("사용법: account_switch.py [detect]", file=sys.stderr)
+        return 2
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
