@@ -225,6 +225,26 @@ AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason
 assert_eq "11=다른 계정으로 고정된 세션 12=작업 중인 세션 13=선택 대화상자·답을 기다리는 세션 14=입력창에 쓰던 글이 있는 세션 " "$AS_SKIPS" "skipped sessions keep their reason"
 pass "A7 resume skips pinned, busy, dialog and typing sessions"
 
+# A7b(#818): 다시 뜨는 중이라 화면에 프롬프트 줄이 없는 세션에는 보내지 않고(입력 줄을 읽지 못함), 프롬프트가 보이면 그때 보낸다.
+# 대상인데 세션 목록에 없는 세션(핸들이 바뀌었거나 사라짐)은 '세션을 찾지 못함'을 전환마다 한 번만 남긴다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 false true
+{ as_session 31 "$AS_BUSY"; as_session 32 "$AS_BUSY"; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+jq -cn --arg h "$(as_handle 31)" '{ok:true,result:{terminal:{handle:$h,status:"running",tail:["Starting Claude Code..."]}}}' >"$AS_SCREENS/$(as_handle 31).json"
+as_session 31 | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+as_run || fail "runner run"
+assert_eq "0" "$(as_sends)" "no resume while the prompt line is not on screen"
+AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason)"' "$AS_HIST" | sort | tr '\n' ' ')"
+assert_eq "31=입력 줄을 읽지 못함 32=세션을 찾지 못함 " "$AS_SKIPS" "unreadable and missing targets are recorded once"
+rm -f "$AS_SCREENS/$(as_handle 31).json"
+as_run || fail "runner run"
+assert_eq "1" "$(as_sends)" "the resume goes once the prompt is back"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 31)" "the restarted session is resumed"
+pass "A7b resume waits for the prompt line and records missing targets"
+
 # A8: `claude agents --json`에 busy 세션이 있고 미루기가 켜져 있으면(보드 세션 파일은 비어 있어도) 30분 안에는 select 0번,
 # 미루기 시작을 30분 전으로 돌리면 1번.
 as_reset

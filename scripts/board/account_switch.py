@@ -17,7 +17,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
-  (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다).
+  (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
+  세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818).
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import fcntl, json, os, re, subprocess, sys, tempfile, time, uuid
@@ -402,10 +403,12 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
     rs.setdefault("skipped", {})
     managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
     other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
+    seen = set()
     for item in sessions:
         if not _resumable(item, controller):
             continue
         ref = item["host_ref"]
+        seen.add(ref)
         if ref not in rs["targets"] or ref in rs["sent"]:
             continue
         why = resume_skip_reason(item, managed_homes, other_homes, controller)
@@ -421,6 +424,11 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
         elif rs["skipped"].get(ref) != "보내지 못함":
             rs["skipped"][ref] = "보내지 못함"
             record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "보내지 못함"}, d)
+    # 호스트가 세션을 다시 띄우며 참조가 바뀌었거나 세션이 사라진 대상 — 조용히 넘기지 않고 전환마다 한 번 남긴다(#818).
+    for ref in rs["targets"]:
+        if ref not in seen and ref not in rs["sent"] and ref not in rs["skipped"]:
+            rs["skipped"][ref] = "세션을 찾지 못함"
+            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "세션을 찾지 못함"}, d)
     st["resume"] = rs
 
 
