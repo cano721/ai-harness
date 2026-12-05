@@ -38,6 +38,7 @@ usage: setup.sh list
        setup.sh team diff <skill> [--cwd DIR]
        setup.sh team apply <skill> --sha <sha256> [--cwd DIR]
        setup.sh team refresh
+       setup.sh gradle-headless status|install|remove
        setup.sh done
        setup.sh notify < SessionStart input
 EOF
@@ -1390,6 +1391,87 @@ command_notify() {
   fi
 }
 
+# Gradle 테스트·JavaExec JVM을 headless로 돌리는 전역 init script (#787).
+# macOS에서 AWT를 건드리는 테스트 JVM이 Dock 아이콘을 띄우고 포커스를 가져가는 것을 막는다.
+# 첫 줄 표식에 본문 sha256을 넣어 파일만 보고 상태를 정한다 — 표식이 없으면 foreign, 본문이 표식과 다르면 modified.
+GH_MARK="// ai-harness:managed gradle-headless"
+gh_body() {
+  cat <<'EOF'
+// macOS: Gradle 테스트·JavaExec JVM이 Dock 아이콘을 띄우거나 포커스를 가져가지 않게 headless로 돌린다.
+// 지우려면 setup.sh gradle-headless remove — 고친 사본은 ai-harness가 건드리지 않는다.
+allprojects {
+    tasks.withType(Test).configureEach { systemProperty 'java.awt.headless', 'true' }
+    tasks.withType(JavaExec).configureEach { systemProperty 'java.awt.headless', 'true' }
+}
+EOF
+}
+gh_home() { printf '%s\n' "${GRADLE_USER_HOME:-$HOME/.gradle}"; }
+gh_path() { printf '%s/init.d/ai-harness-headless.gradle\n' "$(gh_home)"; }
+
+gh_status() { # 대상 파일 → absent|foreign|modified|current|outdated
+  local f="$1" first sha
+  if [[ ! -e "$f" && ! -L "$f" ]]; then echo absent; return; fi
+  if [[ -L "$f" || ! -f "$f" ]]; then echo foreign; return; fi
+  first="$(head -n 1 "$f")"
+  if [[ "$first" != "$GH_MARK"* ]]; then echo foreign; return; fi
+  sha="${first#"$GH_MARK sha256="}"
+  if [[ ! "$sha" =~ ^[0-9a-f]{64}$ || "$sha" != "$(tail -n +2 "$f" | sha256_stdin)" ]]; then echo modified; return; fi
+  if [[ "$sha" == "$(gh_body | sha256_stdin)" ]]; then echo current; else echo outdated; fi
+}
+
+gh_java() { # platform → JDK가 있으면 0 (macOS의 /usr/bin/java 스텁은 JDK가 없어도 있으므로 세지 않는다)
+  local j
+  [[ -n "${JAVA_HOME:-}" && -d "$JAVA_HOME" ]] && return 0
+  j="$(command -v java 2>/dev/null || true)"
+  [[ -n "$j" && "$j" != /usr/bin/java ]] && return 0
+  [[ "$1" == Darwin && -x /usr/libexec/java_home ]] || return 1
+  /usr/libexec/java_home >/dev/null 2>&1
+}
+
+gh_write() { # 대상 파일 — 같은 디렉터리 임시 파일에 쓰고 mv로 바꾼다
+  local f="$1" tmp
+  mkdir -p "${f%/*}"
+  tmp="$(mktemp "${f%/*}/.ai-harness-headless.XXXXXX")"
+  { printf '%s sha256=%s\n' "$GH_MARK" "$(gh_body | sha256_stdin)"; gh_body; } >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$f"
+}
+
+command_gradle_headless() {
+  local sub="${1:-}" f st platform home=false java=false eligible=false
+  f="$(gh_path)"
+  case "$sub" in
+    status)
+      st="$(gh_status "$f")"
+      platform="${HM_SETUP_PLATFORM:-$(uname -s)}"
+      [[ -d "$(gh_home)" ]] && home=true
+      gh_java "$platform" && java=true
+      [[ "$platform" == Darwin ]] && [[ "$home" == true || "$java" == true ]] && eligible=true
+      jq -cn --arg status "$st" --arg path "$f" --arg platform "$platform" \
+        --argjson gradle_home "$home" --argjson java "$java" --argjson eligible "$eligible" \
+        '{name:"gradle-headless", status:$status, path:$path, platform:$platform, gradle_home:$gradle_home, java:$java, eligible:$eligible}'
+      ;;
+    install)
+      st="$(gh_status "$f")"
+      case "$st" in
+        absent) gh_write "$f"; result gradle gradle-headless installed ;;
+        outdated) gh_write "$f"; result gradle gradle-headless updated ;;
+        current) result gradle gradle-headless unchanged ;;
+        *) result gradle gradle-headless skipped "$st" ;;
+      esac
+      ;;
+    remove)
+      st="$(gh_status "$f")"
+      case "$st" in
+        current | outdated) rm -f "$f"; result gradle gradle-headless removed ;;
+        absent) result gradle gradle-headless absent ;;
+        *) result gradle gradle-headless skipped "$st" ;;
+      esac
+      ;;
+    *) usage ;;
+  esac
+}
+
 with_lock() {
   mkdir -p "$STATE_DIR"
   hm_acquire_lock "$LOCK" || { printf 'setup state busy: %s\n' "$LOCK" >&2; exit 1; }
@@ -1410,6 +1492,12 @@ case "$cmd" in
   detect) command_detect "$@" ;;
   team) command_team "$@" ;;
   design) command_design "$@" ;;
+  gradle-headless)
+    case "${1:-}" in
+      install | remove) with_lock command_gradle_headless "$@" ;;
+      *) command_gradle_headless "$@" ;;
+    esac
+    ;;
   done) with_lock command_done ;;
   notify) command_notify ;;
   *) usage ;;

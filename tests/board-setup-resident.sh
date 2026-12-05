@@ -11,6 +11,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-board-resident.sh"
 
 # 스킬 상태는 격리 폴더·빈 설정으로 읽고, 작업 목록·스킬 캐시는 바로 다시 읽게 한다(br_start가 이 환경을 물려받는다).
 export HARNESS_CLAUDE_SETTINGS="$BR_T/settings.json" BOARD_SKILLS_TTL=0 BOARD_STALE_SYNC_SECONDS=1
+# 가짜 claude는 이 파일이 있는 동안 턴을 미룬다 — 진행 중(running) 상태를 부하와 상관없이 보게 한다.
+export BOARD_STUB_HOLD="$BR_T/stub-hold"
 for BSR_K in DATADOG_API_KEY DD_API_KEY DATADOG_APP_KEY DD_APP_KEY SENTRY_AUTH_TOKEN ATLASSIAN_USER ATLASSIAN_API_TOKEN CONFLUENCE_BASE_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY GA_KEY_FILE; do
   unset "$BSR_K"
 done
@@ -73,6 +75,7 @@ pass "skill setup and install sessions start as resident sessions in the home fo
 mkdir -p "$HM_CLAUDE_SKILLS_DIR/needsetup"
 jq -n '{id: "needsetup", name: "설정 세션 소스", fetch: ["true"], requires: ["$HM_DATA_DIR/needsetup-missing"], setup_prompt: "ASK SLOW 색을 고르세요"}' >"$HM_CLAUDE_SKILLS_DIR/needsetup/agenda.json"
 bsr_src() { bsr_get /agenda | jq -c '[.sources[] | select(.id == "needsetup")] | first'; }
+: >"$BOARD_STUB_HOLD"
 BSR_AG="$(bsr_post /settings/skills/session '{"kind":"agenda","name":"needsetup","action":"setup"}')"
 assert_eq "true" "$(jq -r '.ok' <<<"$BSR_AG")" "an agenda source setup session starts ($BSR_AG)"
 BSR_AG_RID="$(jq -r '.id // empty' <<<"$BSR_AG")"
@@ -80,16 +83,11 @@ BSR_AG_SID="${BSR_AG_RID#res|}"
 [[ -n "$BSR_AG_SID" ]] || fail "the agenda session returns a resident id ($BSR_AG)"
 assert_contains "$BSR_AG" "질문 카드" "the agenda message points to the question card"
 assert_eq "$BSR_AG_SID" "$(jq -r '.["agenda:needsetup"].sid' "$BSR_SESS")" "skill-sessions.json records the agenda session by resident id"
-# 진행 중: 질문을 하기 전(SLOW 1.5초)엔 running, 묻고 나면 needs_human.
-# running은 세션을 띄운 직후에 본다 — 아래 인자 단언들을 먼저 돌리면 부하가 큰 병렬 실행에서 1.5초가 지나 needs_human만 보인다.
-BSR_STATE=""
-for _ in $(seq 1 30); do
-  BSR_STATE="$(bsr_src | jq -r '.session.state // empty')"
-  [[ "$BSR_STATE" == running ]] && break
-  sleep 0.05
-done
-assert_eq "running" "$BSR_STATE" "a running agenda setup session shows on the source row"
+# 진행 중: 질문을 하기 전엔 running, 묻고 나면 needs_human. 보류 파일이 있는 동안 가짜 claude가 묻지 않으므로
+# 부하가 큰 병렬 실행에서도 running을 놓치지 않는다. 확인한 뒤 보류를 풀어 질문하게 한다.
+br_wait "[[ \"\$(bsr_src | jq -r '.session.state // empty')\" == running ]]" 100 || fail "a running agenda setup session shows on the source row ($(bsr_src))"
 bsr_wait_stdin "$BSR_AG_SID"
+rm -f "$BOARD_STUB_HOLD"
 assert_eq "false|$HOME" "$(bsr_argv "$BSR_AG_SID" 'index("--bg") != null' | tr -d '\n')|$(bsr_item "$BSR_AG_SID" | jq -r '.cwd')" "the agenda session is resident, not --bg, and runs in the home folder"
 assert_eq "내 일정: 소스 설정 needsetup" "$(bsr_argv "$BSR_AG_SID" '.[index("--name") + 1]' | jq -r '.')" "the agenda session is named for the source id"
 # 묻고 나면 needs_human
