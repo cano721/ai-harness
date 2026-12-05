@@ -3,12 +3,14 @@ set -euo pipefail
 # manifest(.ai-harness/harness.json)의 저장소 종류 필드를 검증하고 판정한다(#763).
 #   기획 저장소: kind:"product", code_paths(그 아래는 코드 규칙), code_repos("workspace" 또는 경로 목록)
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
+#   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768)
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
+# design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
 # manifest는 고치지 않는다. init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system> --root <project-root> [--path <relative-path>]\n' "$0" >&2
   exit 2
 }
 
@@ -17,6 +19,7 @@ usage() {
 # shellcheck disable=SC2016  # jq 프로그램이라 $변수는 jq 쪽 변수다
 FACTS_JQ='
 def nonempty: type == "string" and length > 0;
+def relpath: nonempty and (startswith("/") | not) and (split("/") | any(. == "..") | not);
 def violations:
   if type != "object" then ["(root): must be a JSON object"] else
   (if has("kind") then .kind else "code" end) as $kind
@@ -47,6 +50,32 @@ def violations:
            (if (.product_repo | has("branch")) and .product_repo.branch != "same-as-code"
              then "product_repo.branch: must be \"same-as-code\" or omitted (got \(.product_repo.branch | tojson))" else empty end)
          end)
+       else empty end),
+      (if has("design_system") then
+        (if (.design_system | type) != "object" or (.design_system | (has("rules") or has("package") or has("tokens")) | not)
+          then "design_system: must be an object with at least one of rules, package, tokens"
+         else
+           ($kind == "code" and has("product_repo")) as $linked
+           | .design_system
+           | (if has("rules") then
+               (if (.rules | type) == "string" and (.rules | startswith("product_repo:")) then
+                 (if $linked then empty
+                  else "design_system.rules: product_repo: prefix allowed only in a code repository with product_repo" end),
+                 (if (.rules | ltrimstr("product_repo:") | relpath) then empty
+                  else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path, no leading / or .. segment)" end)
+                elif (.rules | relpath) then empty
+                else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path or product_repo:<path>)" end)
+              else empty end),
+             (if has("package") and (.package | nonempty | not)
+               then "design_system.package: must be a non-empty string" else empty end),
+             (if has("tokens") then
+               (if (.tokens | type) == "array" and (.tokens | length) > 0 then
+                 (.tokens[] | select((relpath | not) or startswith("product_repo:"))
+                  | "design_system.tokens: invalid entry \(tojson) (non-empty relative path, no product_repo: prefix)")
+                elif (.tokens | type) == "string" and (.tokens | relpath) and (.tokens | startswith("product_repo:") | not) then empty
+                else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
+              else empty end)
+         end)
        else empty end)
     ]
   end;
@@ -74,10 +103,20 @@ path_matches() { # path pattern
   [[ $path == $pat || $path == $base || $path == $base/* ]]
 }
 
+# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 한다. 상대 경로는 --root 기준이다.
+warn_missing_product_repo() { # product_path
+  local product_dir="$1"
+  [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
+  if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
+    printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
+      "$1" "$product_dir" >&2
+  fi
+}
+
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -142,11 +181,18 @@ case "$command_name" in
     link="${rest#*$'\n'}"
     product_path="${link%%$'\n'*}"
     printf '%s\n' "$link"
-    product_dir="$product_path"
-    [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
-    if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
-      printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
-        "$product_path" "$product_dir" >&2
+    warn_missing_product_repo "$product_path"
+    ;;
+  design-system)
+    jq -r '.design_system // empty
+      | (if has("rules") then
+           if (.rules | startswith("product_repo:")) then "rules\tproduct_repo\t\(.rules | ltrimstr("product_repo:"))"
+           else "rules\trepo\t\(.rules)" end
+         else empty end),
+        (if has("package") then "package\t\(.package)" else empty end),
+        (if has("tokens") then (.tokens | if type == "array" then .[] else . end | "tokens\t\(.)") else empty end)' "$manifest"
+    if jq -e '(.design_system.rules // "") | startswith("product_repo:")' "$manifest" >/dev/null; then
+      warn_missing_product_repo "$(jq -r '.product_repo.path' "$manifest")"
     fi
     ;;
 esac

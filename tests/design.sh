@@ -592,4 +592,25 @@ assert_contains "$(<"$ROOT/README.md")" "| \`/ux-writing-audit\` |" "README list
 if ! bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/skills/ux-writing-builder" "$ROOT/skills/ux-writing-audit" "$UX_LINT" >/dev/null; then fail "UX writing files carry organization-specific values"; fi
 pass "ux-writing: deterministic lint, builder template, audit contract, consumers"
 
+# design_system 위치(#768): design-system-builder는 manifest 위치를 먼저 보고, 기획 저장소 규칙 문서·패키지는 인계하며
+# manifest는 고치지 않는다. tokens.md는 공용 원시값·간격과 제품 모드별 의미 토큰을 나눈다.
+DSL_BUILDER="$(<"$DSB_DIR/SKILL.md")"
+DSL_INSPECT="$(sed -n '/^## 1\. Inspect/,/^## 2\./p' "$DSB_DIR/SKILL.md")"
+for phrase in 'harness-manifest.sh design-system' design_system 'product_repo:'; do
+  assert_contains "$DSL_INSPECT" "$phrase" "design-system-builder Inspect reads the manifest: $phrase"
+done
+for phrase in '인계 — 기획 저장소' 'Do not edit the manifest yourself' "propose adding \`design_system\`"; do
+  assert_contains "$DSL_BUILDER" "$phrase" "design-system-builder design_system handoff: $phrase"
+done
+DSL_OUTPUT="$(<"$DSB_DIR/references/output-format.md")"
+assert_contains "$DSL_OUTPUT" 'design_system.rules' "output-format puts manifest rules before the default path"
+assert_contains "$DSL_OUTPUT" 'Products sharing one system' "output-format brand mode line points at the shared-system section"
+DSL_TOKENS="$(<"$DSB_DIR/references/tokens.md")"
+for phrase in '## Products sharing one system' 'shared by every product mode' 'semantic/<mode>.json' '{palette.' 'mode × theme'; do
+  assert_contains "$DSL_TOKENS" "$phrase" "tokens.md shared system: $phrase"
+done
+assert_contains "$(<"$DSB_DIR/references/theme-and-components.md")" 'Products sharing one system' "theme-and-components points at the shared-system section"
+if ! bash "$ROOT/scripts/identifier-scan.sh" "$DSB_DIR" "$ROOT/templates/design-audit" "$ROOT/skills/design-screen" >/dev/null; then fail "design skills carry organization-specific values"; fi
+pass "design-system-builder reads the manifest location and documents shared primitives with per-mode semantics (#768)"
+
 finish_tests
