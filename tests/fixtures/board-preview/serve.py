@@ -83,6 +83,10 @@ def status(scenario):
             {"id": "w8", "section": "work", "kind": "bg", "project": "orders", "state": "review", "status": "idle", "live": True, "in_repo": True,
              "at": ago(130), "title": "orders datadog:9a8b7c6d5e4f3a2b", "actions": ["view", "send"],
              "detail": "— 재고 차감 순서를 바꿔야 합니다. 수정 PR을 열지 정해 주세요."},
+            # PR 호스트 일시 장애(#776): 원인 cause가 달린 막힘 카드
+            {"id": "b10", "section": "harness", "kind": "schedule", "project": "orders", "state": "blocked", "at": ago(20),
+             "title": "지난 동기화 PR 상태를 확인할 수 없어 멈춤", "reason": "sync_pr_status_unknown", "cause": "sync_pr_transient",
+             "detail": "최근 2일 2회 건너뜀 · 마지막 실패: exit 5 · HTTP 503", "actions": []},
             {"id": "b9", "section": "harness", "kind": "schedule", "project": "스케줄", "state": "blocked", "at": ago(15),
              "title": "정기 실행 LLM 단계 건너뜀", "detail": "열린 세션이 계속 활동 중이라 정기 실행의 LLM 단계(세션 정리·자동 개선·동기화)를 미뤘습니다.", "actions": []},
             # 읽지 않은 결과

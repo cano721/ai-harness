@@ -3,15 +3,19 @@
 # 이슈 기반 실행(#712)의 러너·감시 큐가 트래커마다 다른 조회·상태 전환을 몰라도 되게 한다.
 #   detect <ref>                   ref(번호·키·URL)의 출처 판별 {"source","id"}
 #   config                         해석된 설정(개인 로컬 > 기준 브랜치 manifest > origin GitHub 기본값)과 출처(from)
-#   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author,author_id,created,updated}(시각은 UTC Z)
+#   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author,author_id,created,updated,depends_on}(시각은 UTC Z)
+#                                  depends_on: 선행 이슈 참조 — GitHub 본문 `Depends on #N`·`Blocked by #N`(대소문자 무관) → "#N", Jira "is blocked by" 링크 키, command []
 #                                  author는 표시용, author_id는 바뀌지 않는 식별자(GitHub login·Jira accountId·command author_id) — 허용 판정은 author_id로
 #   candidates --since <ISO8601> [--by created|updated]
 #                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
+#                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
+#   status <ref>                   선행 확인용 {id,source,open}. 읽지 못하면 exit 3, command 출처는 exit 5
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
 #   comments <ref> [--since <ISO>] [{id,author,author_id,body,created}] — author_id는 fetch와 같은 식별자(허용 작성자 판정용)
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
 # 종료 코드(monitor-fetch.sh와 같다): 2 인자 오류, 3 요청 실패, 4 설정·자격증명 오류, 5 설정 없음(그 출처를 쓸 수 없음).
+# 라벨 설정(exclude_labels·priority_labels·state_labels)의 형식이 틀리면 모든 동작이 사유 한 줄과 exit 4로 멈춘다(규칙은 issue-labels.jq).
 # 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
 set -euo pipefail
 
@@ -27,6 +31,7 @@ usage:
   issue-source.sh fetch <ref>
   issue-source.sh candidates --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
+  issue-source.sh status <ref>
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
@@ -43,6 +48,8 @@ STATES="queued working pr-open done needs-info needs-decision needs-review faile
 is_state() { [[ -n "$1" && "$1" != *" "* && " $STATES " == *" $1 "* ]]; }
 
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# 라벨 설정 형식 규칙(harness-manifest.sh validate와 같은 정의)
+IL_JQ="$(cat "$DIR/issue-labels.jq")"
 
 # ── jq 공용 정의 ───────────────────────────────────────────────────────────────
 # shellcheck disable=SC2016  # jq 변수($l·$s 등)를 문자 그대로 쓴다
@@ -63,6 +70,8 @@ def iso_epoch:
 def zulu: iso_epoch as $e | if $e == null then "" else ($e | floor | todate) end;
 def since_ok($since; f): $since == null or ((f | iso_epoch) as $e | $e != null and $e >= $since);
 def uniq_keep: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+# 본문의 같은 저장소 선행 참조: `Depends on #N`·`Blocked by #N`(대소문자 무관, 여러 개) → ["#N", ...]
+def md_depends: [match("\\b(?:depends\\s+on|blocked\\s+by)\\s+#([0-9]+)\\b"; "gi") | "#" + .captures[0].string] | uniq_keep;
 # Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 목록 항목. 체크박스 표시는 뗀다.
 def md_acceptance:
   (split("\n") | map(sub("\r$"; ""))) as $l
@@ -105,7 +114,7 @@ def gh_issue: {
   id: (.number | tostring), source: "github", url: (.url // ""), title: (.title // ""), body: (.body // ""),
   type: (if any((.labels // [])[]; .name == "bug") then "bug-fix" else "feature" end),
   labels: [(.labels // [])[] | .name], acceptance: ((.body // "") | md_acceptance), author: (.author.login // ""), author_id: (.author.login // ""),
-  created: (.createdAt | zulu), updated: (.updatedAt | zulu)};
+  created: (.createdAt | zulu), updated: (.updatedAt | zulu), depends_on: ((.body // "") | md_depends)};
 def jira_issue($base; $af):
   .fields as $f | ($f.description // null) as $d | {
   id: .key, source: "jira", url: ($base + "/browse/" + .key), title: ($f.summary // ""),
@@ -114,14 +123,15 @@ def jira_issue($base; $af):
   labels: ($f.labels // []),
   acceptance: (($d | adf_acceptance) + (if $af == "" then [] else ($f[$af] | field_items) end) | map(select(length > 0)) | uniq_keep),
   author: ($f.reporter.displayName // $f.reporter.accountId // ""), author_id: ($f.reporter.accountId // ""),
-  created: ($f.created | zulu), updated: ($f.updated | zulu)};
+  created: ($f.created | zulu), updated: ($f.updated | zulu),
+  depends_on: ([($f.issuelinks // [])[]? | select((.type.inward // "") == "is blocked by") | (.inwardIssue.key // empty) | tostring] | uniq_keep)};
 def text_of: if type == "object" then (.text // .name // .login // .displayName // "") else (. // "") end | tostring;
 def cmd_issue: {
   id: ((.id // "") | tostring), source: "command", url: ((.url // "") | tostring), title: ((.title // "") | tostring),
   body: ((.body // "") | tostring),
   type: (if (((.type // "") | tostring) as $t | $t == "bug-fix" or $t == "bug") then "bug-fix" else "feature" end),
   labels: [(.labels // [])[]? | text_of], acceptance: [(.acceptance // [])[]? | text_of], author: (.author | text_of), author_id: (.author_id | text_of),
-  created: (.created | zulu), updated: (.updated | zulu)};
+  created: (.created | zulu), updated: (.updated | zulu), depends_on: []};
 '
 
 # ── 설정 해석 ──────────────────────────────────────────────────────────────────
@@ -159,7 +169,7 @@ read_origin() {
 load_config() {
   if (( CONFIG_LOADED )); then return 0; fi
   CONFIG_LOADED=1
-  local manifest="" file="" cfg=""
+  local manifest="" file="" cfg="" viol=""
   manifest="$(git -C "$ROOT_DIR" show "$(hm_resolve_base "$ROOT_DIR" --no-fetch):.ai-harness/harness.json" 2>/dev/null \
     || cat "$ROOT_DIR/.ai-harness/harness.json" 2>/dev/null || true)"
   PROJECT_ID="$(jq -r '.project_id // empty' <<<"$manifest" 2>/dev/null || true)"
@@ -185,6 +195,9 @@ load_config() {
       github|jira|command) ;;
       *) die "이슈 소스 source는 github·jira·command 중 하나여야 합니다($CONFIG_FROM 설정)" 4 ;;
     esac
+    # 라벨 설정이 틀리면 추측으로 진행하지 않는다 — 개인 로컬 설정은 manifest 검증을 거치지 않는다.
+    viol="$(jq -r "$IL_JQ"' il_violations | first // empty' <<<"$cfg" 2>/dev/null)" || viol="issue_source: 라벨 설정을 읽지 못했습니다"
+    [[ -z "$viol" ]] || die "이슈 소스 라벨 설정 형식 오류($CONFIG_FROM 설정): $viol" 4
   fi
   CONFIG="$cfg"
 }
@@ -200,6 +213,18 @@ cfg_json() { # $1=키 → JSON 값(없으면 $2)
   jq -c --arg k "$1" --argjson d "$2" '.[$k] // $d' <<<"$c"
 }
 cfg_source() { cfg source; }
+state_map() { # $1=prefix $2=출처 → {상태: 라벨} 실효 매핑. 설정 출처가 다르면(다른 트래커의 ref) 매핑 없이 <prefix><상태>
+  local c="{}"
+  if [[ -n "$CONFIG" && "$(cfg_source)" == "$2" ]]; then c="$CONFIG"; fi
+  jq -c --arg p "$1" "$IL_JQ"' . + {state_label_prefix: $p} | il_state_map' <<<"$c"
+}
+# set_state 계획: 붙일 라벨은 매핑 이름, 뗄 후보는 8개 상태의 매핑 이름과 <prefix><상태> 모두(매핑을 바꾼 뒤 옛 라벨이 남지 않게).
+# 입력 {labels:[이름], ...} → {target, has, cur, remove}
+# shellcheck disable=SC2016  # jq 변수
+SET_PLAN='(($m | to_entries | map(.value)) + ($states | split(" ") | map($p + .))
+    + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | $m[$t] as $target
+  | [.labels[] | select(. as $n | any($sl[]; . == $n))] as $cur
+  | {target: $target, has: any($cur[]; . == $target), cur: $cur, remove: ($cur - [$target])}'
 
 # ── 출처 판별 ──────────────────────────────────────────────────────────────────
 REF_SOURCE=""; REF_ID=""; REF_REPO=""
@@ -285,6 +310,14 @@ gh_fetch() {
   jq -c "$JQ_LIB gh_issue" <<<"$raw" || die "gh 응답을 읽지 못했습니다: $GH_REPO#$REF_ID" 3
 }
 
+# 선행 확인: 없는 이슈는 빈 출력(exit 0)일 수 있어 state가 없으면 읽지 못한 것으로 본다.
+gh_status() {
+  local raw=""
+  raw="$(gh_view state)"
+  jq -ce --arg id "$REF_ID" '(.state // "" | tostring | ascii_upcase) as $s | if $s == "" then empty
+    else {id: $id, source: "github", open: ($s != "CLOSED")} end' <<<"$raw" 2>/dev/null || die "GitHub 이슈 상태를 읽지 못했습니다: $GH_REPO#$REF_ID" 3
+}
+
 gh_candidates() {
   local raw="" labels="[]" authors="[]"
   if [[ "$(cfg_source)" == github ]]; then
@@ -319,11 +352,9 @@ gh_set_state() {
   local -a args=()
   raw="$(gh_view state,labels)"
   # shellcheck disable=SC2016  # jq 변수
-  plan="$(jq -c --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" '
-    (($states | split(" ") | map($p + .)) + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | ($p + $t) as $target
-    | [(.labels // [])[] | .name | select(. as $n | any($sl[]; . == $n))] as $cur
-    | {closed: ((.state // "") | ascii_upcase == "CLOSED"), target: $target,
-       has: any($cur[]; . == $target), remove: ($cur - [$target])}' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
+  plan="$(jq -c --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" --argjson m "$(state_map "$GH_PREFIX" github)" '
+    ((.state // "") | ascii_upcase == "CLOSED") as $closed
+    | {labels: [(.labels // [])[] | .name]} | '"$SET_PLAN"' | . + {closed: $closed}' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
   if [[ "$STATE" != "done" && "$(jq -r .closed <<<"$plan")" == true ]]; then result_json false 'done'; return 0; fi
   if [[ "$(jq -r '.has and (.remove | length == 0)' <<<"$plan")" == true ]]; then result_json false already; return 0; fi
   target="$(jq -r .target <<<"$plan")"
@@ -442,6 +473,13 @@ jira_fetch() {
   jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" "$JQ_LIB"' jira_issue($base; $af)' <<<"$raw" || die "Jira 응답을 읽지 못했습니다" 3
 }
 
+jira_status() {
+  local raw=""
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID?fields=status")"
+  jq -ce --arg id "$REF_ID" '(.fields.status.statusCategory.key // "" | tostring) as $c | if $c == "" then empty
+    else {id: $id, source: "jira", open: ($c != "done")} end' <<<"$raw" 2>/dev/null || die "Jira 이슈 상태를 읽지 못했습니다: $REF_ID" 3
+}
+
 jira_candidates() {
   local jql="" from="" query="" fields="" body="" resp="" all="[]" token="" page=0
   jql="$(cfg jql)"
@@ -449,7 +487,7 @@ jira_candidates() {
   # JQL 날짜는 Jira 사용자 시간대로 읽힌다. 어느 시간대여도 놓치지 않게 12시간 앞당겨 검색하고, 정확한 경계는 created·updated로 다시 거른다.
   from="$(jq -rn --argjson e "$((SINCE_EPOCH - 43200))" '$e | strftime("%Y-%m-%d %H:%M")')"
   query="($jql) AND $BY >= \"$from\" ORDER BY $BY ASC"
-  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","updated","status"] + (if $af == "" then [] else [$af] end)')"
+  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","updated","status","issuelinks"] + (if $af == "" then [] else [$af] end)')"
   while :; do
     # shellcheck disable=SC2016  # jq 변수
     body="$(jq -cn --arg q "$query" --argjson f "$fields" --arg t "$token" \
@@ -478,11 +516,9 @@ jira_set_state() {
   local raw="" plan="" category="" target="" remove="" tid="" changed=false
   raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID?fields=status,labels")"
   # shellcheck disable=SC2016  # jq 변수
-  plan="$(jq -c --arg p "$JIRA_PREFIX" --arg t "$STATE" --arg states "$STATES" '
-    (($states | split(" ") | map($p + .)) + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | ($p + $t) as $target
-    | [(.fields.labels // [])[] | tostring | select(. as $n | any($sl[]; . == $n))] as $cur
-    | {category: (.fields.status.statusCategory.key // ""), target: $target,
-       label_ok: ($cur == [$target]), remove: ($cur - [$target])}' <<<"$raw")" || die "Jira 응답을 읽지 못했습니다" 3
+  plan="$(jq -c --arg p "$JIRA_PREFIX" --arg t "$STATE" --arg states "$STATES" --argjson m "$(state_map "$JIRA_PREFIX" jira)" '
+    (.fields.status.statusCategory.key // "") as $category
+    | {labels: [(.fields.labels // [])[] | tostring]} | '"$SET_PLAN"' | . + {category: $category, label_ok: (.cur == [.target])}' <<<"$raw")" || die "Jira 응답을 읽지 못했습니다" 3
   category="$(jq -r .category <<<"$plan")"
   if [[ "$STATE" != "done" && "$category" == "done" ]]; then result_json false 'done'; return 0; fi
   if [[ "$STATE" == working && "$category" != indeterminate ]]; then
@@ -638,6 +674,12 @@ case "$action" in
     STATE="$2"
     need_ref "$1"
     dispatch set_state
+    ;;
+  status)
+    [[ $# -eq 1 ]] || usage
+    need_ref "$1"
+    [[ "$REF_SOURCE" != command ]] || die "command 출처는 status(선행 확인)를 지원하지 않습니다" 5
+    dispatch status
     ;;
   comment)
     [[ $# -eq 2 ]] || usage

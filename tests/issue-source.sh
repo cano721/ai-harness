@@ -136,7 +136,7 @@ pass "issue-source config priority"
 # 6. GitHub fetch — 공통 형식 아홉 키, bug 라벨 → bug-fix, 수용 기준 절의 체크박스 항목
 is_reset_logs
 out="$(is_run fetch 42)"
-assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "gh fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","depends_on","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "gh fetch keys"
 assert_eq '42|github|bug-fix|alice|Login fails' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "gh fetch fields"
 assert_eq alice "$(jq -r .author_id <<<"$out")" "gh author_id is the login"
 assert_eq '["로그인 성공 시 홈으로 이동","실패 시 오류 표시"]' "$(jq -c .acceptance <<<"$out")" "gh acceptance"
@@ -152,7 +152,7 @@ pass "issue-source github fetch"
 # 7. GitHub candidates — since 이전 제외, 생성 오름차순, 허용 라벨·작성자 필터
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["12","11"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates since and order"
-assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"])' <<<"$out")" "gh candidates common shape"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","depends_on","id","labels","source","title","type","updated","url"])' <<<"$out")" "gh candidates common shape"
 assert_contains "$(cat "$IS_STUB/gh.log")" "created:>=2026-11-01T00:00:00Z" "gh search since"
 is_local '{"source":"github","repo":"acme/svc","labels":["auto"]}'
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
@@ -170,7 +170,7 @@ JIRA_CFG='{"source":"jira","jql":"project = ABC","acceptance_field":"customfield
 is_local "$JIRA_CFG"
 is_reset_logs
 out="$(is_run fetch ABC-123)"
-assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "jira fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","depends_on","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "jira fetch keys"
 assert_eq 'ABC-123|jira|bug-fix|Alice|로그인 실패' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "jira fetch fields"
 assert_eq acc-1 "$(jq -r .author_id <<<"$out")" "jira author_id is the accountId, not the editable display name"
 assert_eq 'https://acme.atlassian.net/browse/ABC-123' "$(jq -r .url <<<"$out")" "jira url"
@@ -205,7 +205,7 @@ mkdir -p "$IS_REPO/scripts"
 cp "$IS_FIX/fake-tracker.sh" "$IS_REPO/scripts/fake-tracker.sh"
 is_local '{"source":"command","command":"scripts/fake-tracker.sh","hosts":["tracker.example.com"]}'
 out="$(is_run fetch 7)"
-assert_eq '["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "command fetch keys"
+assert_eq '["acceptance","author","author_id","body","created","depends_on","id","labels","source","title","type","updated","url"]' "$(jq -c 'keys' <<<"$out")" "command fetch keys"
 assert_eq '7|command|bug-fix|carol|T 7' "$(jq -r '[.id,.source,.type,.author,.title]|join("|")' <<<"$out")" "command fetch fields"
 assert_eq u-7 "$(jq -r .author_id <<<"$out")" "command author_id passes through"
 out="$(is_run comments 7)"
@@ -213,7 +213,7 @@ assert_eq 'dave|u-9' "$(jq -r '.[0] | [.author, .author_id] | join("|")' <<<"$ou
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["1","2"]' "$(jq -c 'map(.id)' <<<"$out")" "command candidates"
 assert_eq '["a"]' "$(jq -c '.[1].acceptance' <<<"$out")" "command candidates acceptance"
-assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","id","labels","source","title","type","updated","url"] and .source == "command")' <<<"$out")" "command candidates shape"
+assert_eq 'true' "$(jq -c 'all(.[]; keys == ["acceptance","author","author_id","body","created","depends_on","id","labels","source","title","type","updated","url"] and .source == "command")' <<<"$out")" "command candidates shape"
 out="$(is_run detect https://tracker.example.com/t/2)"
 assert_eq command "$(jq -r .source <<<"$out")" "command host detect"
 rc=0; FAKE_TRACKER_MODE=bad is_run fetch 7 >/dev/null 2>&1 || rc=$?
@@ -409,6 +409,97 @@ is_reset_logs
 IS_GH_VIEW="$TEST_TMP/gh-retry.json" is_run set_state 42 working >/dev/null
 [[ "$(grep '^issue edit' "$IS_STUB/gh.log")" != *harness:retry* ]] || fail "working must not remove retry"
 pass "issue-source candidates --by and retry removal"
+
+# T10(#777) set_state 상태 라벨 이름 매핑: state_labels[상태] // <prefix><상태>를 붙이고, 8개 상태의 매핑 이름과 <prefix><상태>를 모두 뗀다.
+is_local '{"source":"github","repo":"acme/svc","state_labels":{"working":"in-progress","needs-review":"in-review"}}'
+printf 'in-progress\nin-review\nharness:pr-open\n' >>"$IS_STUB/gh-labels"
+jq '.labels=[{name:"bug"},{name:"harness:queued"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-map-1.json"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-map-1.json" is_run set_state 42 working >/dev/null
+edit="$(grep '^issue edit' "$IS_STUB/gh.log")"
+assert_contains "$edit" "--add-label in-progress" "mapped working label is added"
+assert_contains "$edit" "--remove-label harness:queued" "queued label is removed"
+[[ "$edit" != *harness:working* ]] || fail "mapped state does not add harness:working ($edit)"
+jq '.labels=[{name:"bug"},{name:"in-progress"},{name:"harness:working"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-map-2.json"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-map-2.json" is_run set_state 42 needs-review >/dev/null
+edit="$(grep '^issue edit' "$IS_STUB/gh.log")"
+assert_contains "$edit" "--add-label in-review" "mapped needs-review label is added"
+assert_contains "$edit" "--remove-label in-progress" "the previous mapped label is removed"
+assert_contains "$edit" "--remove-label harness:working" "an old prefix label left behind is removed too"
+[[ "$edit" != *"--remove-label bug"* ]] || fail "non-state labels stay"
+is_reset_logs
+IS_GH_VIEW="$TEST_TMP/gh-map-2.json" is_run set_state 42 pr-open >/dev/null
+assert_contains "$(grep '^issue edit' "$IS_STUB/gh.log")" "--add-label harness:pr-open" "an unmapped state keeps harness:<state>"
+is_reset_logs
+grep -vxF in-review "$IS_STUB/gh-labels" >"$IS_STUB/gh-labels.new"; mv "$IS_STUB/gh-labels.new" "$IS_STUB/gh-labels"
+IS_GH_VIEW="$TEST_TMP/gh-map-2.json" is_run set_state 42 needs-review >/dev/null
+assert_eq 1 "$(grep -c '^label create in-review ' "$IS_STUB/gh.log" || true)" "a missing mapped label is created once"
+# Jira도 같은 규칙: PUT 본문 add/remove
+export IS_JIRA_ISSUE="$TEST_TMP/jira-state.json"
+is_local '{"source":"jira","jql":"project = ABC","state_labels":{"working":"in-progress","needs-review":"in-review"}}'
+jira_issue indeterminate '["backend","harness-queued"]'
+is_reset_logs
+is_run set_state ABC-123 working >/dev/null
+put="$(grep '^PUT ' "$IS_STUB/http-args.log")"
+assert_contains "$put" '{"add":"in-progress"}' "jira mapped working label"
+assert_contains "$put" '{"remove":"harness-queued"}' "jira queued removed"
+jira_issue indeterminate '["backend","in-progress","harness-working"]'
+is_reset_logs
+is_run set_state ABC-123 needs-review >/dev/null
+put="$(grep '^PUT ' "$IS_STUB/http-args.log")"
+assert_contains "$put" '{"add":"in-review"}' "jira mapped needs-review label"
+assert_contains "$put" '{"remove":"in-progress"}' "jira previous mapped label removed"
+assert_contains "$put" '{"remove":"harness-working"}' "jira old prefix label removed"
+[[ "$put" != *backend* ]] || fail "jira non-state label touched"
+is_local_rm
+pass "issue-source set_state follows state_labels and removes old names"
+
+# T11(#777) 선행 이슈: GitHub 본문 Depends on #N·Blocked by #N(대소문자 무관·중복 제거) → depends_on, Jira "is blocked by" 링크만,
+# status <ref>는 열림·닫힘, 없는 GitHub 이슈는 exit 3, command 출처는 exit 5.
+jq '.body = "설명\nDepends on #5\nblocked BY #6\ndepends ON #5\nrelated to #9"' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-deps.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-deps.json" is_run fetch 42)"
+assert_eq '["#5","#6"]' "$(jq -c .depends_on <<<"$out")" "github fetch depends_on"
+out="$(is_run candidates --since 2026-01-01T00:00:00Z)"
+assert_eq true "$(jq -c 'all(.[]; .depends_on | type == "array")' <<<"$out")" "github candidates carry depends_on"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-deps.json" is_run status 42)"
+assert_eq '{"id":"42","source":"github","open":true}' "$out" "github status open"
+jq '.state = "CLOSED"' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-closed.json"
+assert_eq false "$(IS_GH_VIEW="$TEST_TMP/gh-closed.json" is_run status 42 | jq -r .open)" "github status closed"
+: >"$TEST_TMP/gh-empty.json"
+rc=0; IS_GH_VIEW="$TEST_TMP/gh-empty.json" is_run status 99 >/dev/null 2>&1 || rc=$?
+assert_eq 3 "$rc" "a missing github issue is exit 3"
+is_local "$JIRA_CFG"
+out="$(IS_JIRA_ISSUE="$IS_FIX/jira-issue-links.json" is_run fetch ABC-123)"
+assert_eq '["ABC-1"]' "$(jq -c .depends_on <<<"$out")" "jira depends_on from is-blocked-by links only"
+is_reset_logs
+is_run candidates --since 2026-01-01T00:00:00Z >/dev/null
+assert_contains "$(grep 'search/jql' "$IS_STUB/http-args.log" | head -n 1)" '"issuelinks"' "jira candidates request issuelinks"
+jira_issue 'done' '[]'
+assert_eq '{"id":"ABC-123","source":"jira","open":false}' "$(is_run status ABC-123)" "jira status done is closed"
+jira_issue indeterminate '[]'
+assert_eq true "$(is_run status ABC-123 | jq -r .open)" "jira status in progress is open"
+unset IS_JIRA_ISSUE
+is_local '{"source":"command","command":"tracker.sh"}'
+rc=0; is_run status 7 >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "command source has no status"
+is_local_rm
+pass "issue-source depends_on and status"
+
+# T8(#777) 라벨 설정 형식 오류: 개인 로컬·manifest 어느 쪽이 이기든 같은 규칙(scripts/issue-labels.jq)으로 검증하고 모든 동작이 exit 4로 멈춘다.
+is_local '{"source":"github","repo":"acme/svc","exclude_labels":"blocked"}'
+rc=0; err="$(is_run config 2>&1 >/dev/null)" || rc=$?
+assert_eq 4 "$rc" "a bad local label setting stops config"
+assert_contains "$err" "exclude_labels" "the reason names the key"
+rc=0; is_run set_state 42 working >/dev/null 2>&1 || rc=$?
+assert_eq 4 "$rc" "a bad label setting stops set_state"
+is_local_rm
+is_manifest '{"project_id":"is-svc","issue_source":{"source":"github","repo":"acme/svc","state_labels":{"wip":"x"}}}'
+rc=0; err="$(is_run config 2>&1 >/dev/null)" || rc=$?
+assert_eq 4 "$rc" "a bad manifest label setting stops config"
+assert_contains "$err" "state_labels" "the manifest reason names the key"
+is_manifest '{"project_id":"is-svc"}'
+pass "issue-source stops on malformed label settings"
 
 # 16. 인자 오류 — usage와 exit 2
 rc=0; err="$(is_run fetch 2>&1 >/dev/null)" || rc=$?

@@ -165,6 +165,7 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 {"source": "github", "repo": "acme/svc", "labels": ["auto"], "authors": ["alice"], "state_label_prefix": "harness:"}
 {"source": "jira", "base_url": "https://acme.atlassian.net", "jql": "project = ABC AND labels = auto", "acceptance_field": "customfield_10100"}
 {"source": "command", "command": "scripts/tracker.sh", "hosts": ["tracker.example.com"]}
+{"source": "github", "exclude_labels": ["blocked", "wip"], "priority_labels": ["p0", "p1"], "state_labels": {"working": "in-progress", "needs-review": "in-review"}}
 ```
 
 | 출처 | 키 |
@@ -173,8 +174,19 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 | jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택), `state_label_prefix`(기본 `harness-`) |
 | command | `command`(저장소 루트 기준 상대 경로. `/`로 시작하거나 `..`가 들면 거부), `hosts`(이 호스트의 이슈 URL을 command로 보냄) |
 
+[이슈 감시 큐](automation.md#issue-auto)의 라벨 설정은 세 출처 모두에 둘 수 있습니다(선택, 키가 없으면 기본값으로 동작). 개인 `HM_ISSUE_AUTO_*` 설정에는 없습니다.
+
+| 키 | 기본값 | 형식 | 뜻 |
+|---|---|---|---|
+| `exclude_labels` | `["in-progress","in-review","blocked","needs-human"]` | 문자열 배열, `[]`이면 끔 | 이 라벨이 붙은 이슈는 큐에 넣지 않는다 |
+| `priority_labels` | `["priority:high"]` | 문자열 배열, `[]`이면 우선순위 없음 | 앞일수록 먼저 꺼낸다. 같은 순위 안은 들어온 순서 |
+| `state_labels` | 없음(모두 `<접두어><상태>`) | `{<상태>: <라벨>}` | 상태 라벨 이름 매핑. 지정하지 않은 상태는 `<접두어><상태>` |
+
+- 형식: 배열 원소와 매핑 값은 비어 있지 않고 쉼표가 없는 문자열이어야 합니다(`gh --add-label`이 쉼표로 나눕니다). `state_labels`의 키는 8개 상태 중 하나여야 하고, 실효 매핑(지정하지 않은 상태의 `<접두어><상태>` 포함)끼리 겹치거나 제어 라벨(`<접두어>auto`·`skip`·`retry`)과 같으면 안 됩니다. manifest는 `harness-manifest.sh validate`가 `harness.json: issue_source.<키>: <이유>`로 알리고(exit 1), 실행 때는 어댑터가 이긴 설정(개인 로컬이든 manifest든)을 같은 규칙으로 검사해 틀리면 모든 동작을 사유 한 줄과 exit 4로 멈춥니다.
+
 - **후보(`candidates --since <ISO> [--by created|updated]`)** 는 `--by` 시각(기본 `created`)이 `--since` 이후인 이슈를 그 시각 오름차순으로 냅니다. GitHub는 검색어 `<by>:>=<since> sort:<by>-asc`로 **오름차순 앞 100건**만 받으므로, 더 있으면 부른 쪽이 커서를 그 페이지의 마지막 시각으로 옮겨 이어 읽습니다. Jira는 `ORDER BY <by> ASC`(페이지를 넘겨 끝까지)입니다. command 출처에는 `--by`를 넘기지 않습니다. 이슈 객체(`fetch`·`candidates`)에는 `created`·`updated`(UTC `YYYY-MM-DDTHH:MM:SSZ`, 없으면 빈 값)가 함께 옵니다. 작성자는 표시용 `author`와 바뀌지 않는 식별자 `author_id`(GitHub login, Jira 보고자 `accountId`, command는 출력의 `author_id`)로 함께 옵니다 — 허용 여부 판정에는 `author_id`를 씁니다.
-- **상태(`set_state`)** 는 `queued`·`working`·`pr-open`·`done`·`needs-info`·`needs-decision`·`needs-review`·`failed` 8개입니다. 그 밖의 값은 exit 2입니다. 상태 라벨은 `<접두어><상태>`(GitHub `harness:working`, Jira `harness-working`) 하나만 남기고 같은 접두어의 다른 상태 라벨은 뗍니다. `queued`·`needs-info`로 바꿀 때는 제어 라벨 `<접두어>retry`도 뗍니다(재판정한 뒤 같은 이슈가 반복해 들어가거나 기준 요청 코멘트가 반복되지 않게). Jira `working`은 statusCategory가 진행 중(indeterminate)인 전환도 함께 합니다. `done`은 라벨만 붙이고 이슈를 닫지 않습니다. 이미 완료된 이슈(GitHub 닫힘, Jira 완료 category)는 `done`일 때만 상태 라벨을 `done` 하나로 맞추고(PR 병합으로 닫힌 이슈에 `needs-review`가 남지 않게), 다른 상태로는 바꾸지 않습니다. GitHub는 붙일 상태 라벨이 저장소에 없으면 붙이기 전에 그 라벨을 만듭니다(`gh label create`, 라벨을 만들 권한이 필요). 이미 있는 라벨의 색·설명은 바꾸지 않습니다. Jira 라벨은 붙일 때 생기므로 따로 만들지 않습니다.
+- **상태(`set_state`)** 는 `queued`·`working`·`pr-open`·`done`·`needs-info`·`needs-decision`·`needs-review`·`failed` 8개입니다. 그 밖의 값은 exit 2입니다. 상태 라벨은 `state_labels[<상태>]`, 없으면 `<접두어><상태>`(GitHub `harness:working`, Jira `harness-working`) 하나만 남기고 다른 상태 라벨(8개 상태 각각의 매핑 이름과 `<접두어><상태>` 이름 모두)은 뗍니다. `queued`·`needs-info`로 바꿀 때는 제어 라벨 `<접두어>retry`도 뗍니다(재판정한 뒤 같은 이슈가 반복해 들어가거나 기준 요청 코멘트가 반복되지 않게). Jira `working`은 statusCategory가 진행 중(indeterminate)인 전환도 함께 합니다. `done`은 라벨만 붙이고 이슈를 닫지 않습니다. 이미 완료된 이슈(GitHub 닫힘, Jira 완료 category)는 `done`일 때만 상태 라벨을 `done` 하나로 맞추고(PR 병합으로 닫힌 이슈에 `needs-review`가 남지 않게), 다른 상태로는 바꾸지 않습니다. GitHub는 붙일 상태 라벨이 저장소에 없으면 붙이기 전에 그 라벨을 만듭니다(`gh label create`, 라벨을 만들 권한이 필요). 이미 있는 라벨의 색·설명은 바꾸지 않습니다. Jira 라벨은 붙일 때 생기므로 따로 만들지 않습니다.
+- **선행(`depends_on`)·`status <ref>`**: 이슈 객체(`fetch`·`candidates`)에 선행 이슈 참조 배열 `depends_on`이 옵니다 — GitHub는 본문의 `Depends on #N`·`Blocked by #N`(대소문자 무관, 중복 제거)을 `"#N"`으로, Jira는 이슈 링크 중 "is blocked by"인 이슈 키(candidates 요청 fields에 `issuelinks`를 넣습니다), command 출처는 `[]`입니다. `status <ref>`는 `{"id","source","open":true|false}`를 냅니다(GitHub `gh issue view --json state`가 `CLOSED`면 닫힘, Jira statusCategory가 `done`이면 닫힘). 읽지 못하면(없는 이슈·권한) exit 3, command 출처는 지원하지 않아 exit 5입니다.
 - **Jira 자격증명**은 설정 파일에 두지 않습니다. `JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`을 프로세스 환경 → `~/.claude/settings.json`의 `env` → `~/.ai-harness/secrets.env`(`/setup`이 쓰는 파일) 순으로 찾습니다. GitHub는 `gh` 로그인을 씁니다.
 - **command 계약**: `<command> <동작> <인자...>`를 저장소 루트에서 실행합니다. `fetch <id>`는 이슈 객체(`created`·`updated`가 있으면 UTC Z로 맞춤), `candidates --since <ISO>`·`comments <id> [--since <ISO>]`는 배열을 JSON으로 냅니다. 빠진 키는 빈 값으로 채웁니다. `set_state`·`comment`·`link_pr`은 종료 코드를 그대로 돌려줍니다. command 설정이면 URL이 아닌 ref는 모두 command로 갑니다.
 

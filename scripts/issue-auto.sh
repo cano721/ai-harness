@@ -14,6 +14,9 @@
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈가 다시 큐에 들어가고, `<prefix>skip`은 늘 제외한다.
+# 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
+# 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
+# 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
 # 실행은 한 번에 하나(autofix·harvest와 같은 running.lock)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
 # HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
@@ -142,17 +145,26 @@ src() { # $1=repo, 나머지 어댑터 인자
   shift
   (cd "$repo" && bash "$DIR/issue-source.sh" "$@")
 }
-SRC_KIND="" PREFIX=""
-source_info() { # $1=repo → SRC_KIND, PREFIX(상태·제어 라벨 접두어)
-  local cfg=""
-  cfg="$(src "$1" config 2>/dev/null)" || return 1
-  SRC_KIND="$(jq -r '.source // ""' <<<"$cfg")"
-  PREFIX="$(jq -r '.state_label_prefix // "" | tostring' <<<"$cfg")"
-  if [[ -z "$PREFIX" ]]; then
-    if [[ "$SRC_KIND" == jira ]]; then PREFIX="harness-"; else PREFIX="harness:"; fi
-  fi
+# 라벨 설정의 기본값·실효 매핑은 어댑터 검증과 같은 정의(issue-labels.jq)에서 온다.
+IL_JQ="$(cat "$DIR/issue-labels.jq")"
+SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}'
+# $1=repo → SRC_KIND, PREFIX(상태·제어 라벨 접두어), SRC_FROM, SRC_SETTINGS({exclude_labels, priority_labels, state_labels(실효 8개)}).
+# 실패: 1 설정 없음·읽기 실패, 2 설정 형식 오류(어댑터 exit 4, SRC_ERR에 어댑터 메시지 300자).
+source_info() {
+  local cfg="" errf="" rc=0 line=""
+  SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}'
+  errf="$(mktemp "${TMPDIR:-/tmp}/issue-auto.XXXXXX")"
+  cfg="$(src "$1" config 2>"$errf")" || rc=$?
+  SRC_ERR="$(head -c 300 "$errf")"
+  find "$errf" -delete 2>/dev/null
+  if (( rc == 4 )); then return 2; fi
+  (( rc == 0 )) || return 1
+  line="$(jq -r "$IL_JQ"' [(.source // "" | tostring), il_prefix, (.from // "" | tostring), (il_settings | tojson)] | join("\u001f")' <<<"$cfg" 2>/dev/null)" || return 1
+  IFS=$'\037' read -r SRC_KIND PREFIX SRC_FROM SRC_SETTINGS <<<"$line"
+  [[ -n "$SRC_SETTINGS" ]] || SRC_SETTINGS='{}'
   [[ -n "$SRC_KIND" ]]
 }
+source_error_json() { jq -cn --arg e "$SRC_ERR" '{reason:"invalid_config", error:$e}'; }
 
 # 상태 라벨 쓰기는 실패해도 처리를 막지 않는다(처리 기록이 중복 방지의 기준이다). 실패만 기록한다.
 set_label() { # $1=project $2=repo $3=key $4=id $5=state
@@ -171,35 +183,50 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 }
 
 # ── 대상 판정(메타데이터만) ─────────────────────────────────────────────────────
-# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title}]
+# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on)
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
-# 순서가 보안 경계다: 작성자·auto 라벨 → skip → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문을 쓰지 않는다.
+# 순서가 보안 경계다: 작성자·auto 라벨 → skip → 제외 라벨 → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문(유래 값)을 쓰지 않는다.
+# 제외 라벨($excl): 처리 기록이 진행 상태면 큐 자신의 상태 라벨(매핑 이름·<prefix><상태>)은 근거로 보지 않는다. 그 밖의 제외 라벨이
+# 붙으면 시작 전(queued) 기록은 큐에서 빼고(dequeue), 이미 시작한 기록은 런을 끊지 않고 keep한다.
+# 상태 라벨($smap: 상태→라벨)은 매핑 이름과 <prefix><상태>를 둘 다 상태로 읽는다. 큐에서 빠진(ignored) 기록에 남은 큐 자신의
+# queued 라벨은 상태로 읽지 않는다 — 제외 라벨을 떼면 다시 queue 판정을 받는다(라벨 정리는 하지 않는다). 우선순위는 $prio에서 가장 앞선 일치 라벨이다.
 DECIDE='
   ($states | split(" ")) as $st
+  | ([$st[] | $smap[.], ($p + .)]) as $own
   | map(
     . as $c | ($proj + "#" + ($c.id | tostring)) as $key | ($iss[$key] // null) as $r
     | ($c.labels // []) as $l
-    | ([$st[] | . as $s | select(any($l[]; . == ($p + $s))) ] | first // "") as $label_state
-    | (any($l[]; . == ($p + "retry"))) as $retry
     | ($r.status // "") as $rs
+    | ([$st[] | select(($rs == "ignored" and . == "queued") | not) | . as $s
+        | select(any($l[]; . == $smap[$s] or . == ($p + $s))) ] | first // "") as $label_state
+    | (any($l[]; . == ($p + "retry"))) as $retry
+    | (($rs | IN($active[]))) as $is_active
+    | ([$l[] | . as $x | select(any($excl[]; . == $x)) | select(($is_active and any($own[]; . == $x)) | not)] | first) as $hit
+    | ([range(0; $prio | length) | . as $i | select(any($l[]; . == $prio[$i]))] | first) as $pi
     | {key: $key, id: ($c.id | tostring), updated: ($c.updated // ""), type: ($c.type // "feature"), url: ($c.url // ""),
-       title: ($c.title // "" | tostring | gsub("[\\r\\n\\t]+"; " ") | .[0:300])}
+       title: ($c.title // "" | tostring | gsub("[\\r\\n\\t]+"; " ") | .[0:300]),
+       priority: (if $pi == null then null else {rank: $pi, label: $prio[$pi]} end)}
     + if $r != null and ($c.updated // "") != "" and ($r.seen // "") == $c.updated then {decision: "seen", reason: "seen"}
       elif ((($c.author_id // "") as $aid | $aid != "" and any($authors[]; . == $aid)) or any($l[]; . == ($p + "auto"))) | not then {decision: "ignore", reason: "not_allowed"}
       elif any($l[]; . == ($p + "skip")) then {decision: "ignore", reason: "skip"}
+      elif $hit != null and ($is_active | not) then {decision: "ignore", reason: ("excluded_label:" + $hit)}
+      elif $hit != null and $rs == "queued" then {decision: "ignore", reason: ("excluded_label:" + $hit), dequeue: true}
       elif ($label_state | IN("working", "pr-open", "needs-review", "needs-decision", "queued")) or ($rs | IN($active[]))
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
       elif (($label_state | IN("failed", "needs-info", "done")) or ($rs | IN("failed", "needs-info", "done"))) and ($retry | not)
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
       elif (($c.acceptance // []) | length) == 0 then {decision: "needs-info", reason: "no_acceptance"}
-      else {decision: "queue", reason: (if $retry then "retry" else "new" end)} end)'
+      else {decision: "queue", reason: (if $retry then "retry" else "new" end)} end
+    | if .decision == "queue" or (.decision == "keep" and $rs == "queued")
+      then . + {depends_on: [($c.depends_on // [])[]? | tostring | select(test("^(#[0-9]+|[A-Za-z][A-Za-z0-9_]*-[0-9]+)$"))]} else . end)'
 STATES="queued working pr-open done needs-info needs-decision needs-review failed"
 # 진행 중 기록 상태: 다시 큐에 넣지 않고 상태를 덮지 않는다. merge-queued·verifying은 자동 병합 관문 뒤 단계(#717)다.
 ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
 
-decide() { # $1=project $2=candidates json → decisions json
+decide() { # $1=project $2=candidates json → decisions json (source_info가 정한 PREFIX·SRC_SETTINGS로)
   jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_get | jq -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
-    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" "$DECIDE" <<<"$2"
+    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" \
+    '($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap | '"$DECIDE" <<<"$2"
 }
 
 # 커서 이동: 오름차순 페이지의 최대 updated로. 같은 시각만으로 꽉 찼으면(그 초에 100건 이상) 움직이지 않고 stalled.
@@ -216,7 +243,11 @@ scan_repo() { # $1=repo row
   local row="$1" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
   local decision="" reason="" type="" url="" errf="" title=""
   project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
-  source_info "$repo" || { log_event "$project" source_error "" '{"reason":"no_issue_source"}'; return 0; }
+  rc=0
+  source_info "$repo" || rc=$?
+  if (( rc == 2 )); then log_event "$project" source_error "" "$(source_error_json)"; return 0; fi
+  (( rc == 0 )) || { log_event "$project" source_error "" '{"reason":"no_issue_source"}'; return 0; }
+  rc=0
   cursor="$(state_get | jq -r --arg p "$project" '.cursors[$p] // ""')"
   if [[ ! "$cursor" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
     # 첫 실행: 켜기 전에 있던 이슈를 한꺼번에 처리하지 않는다. 과거 이슈는 auto·retry가 붙어 갱신되면 잡힌다.
@@ -232,13 +263,17 @@ scan_repo() { # $1=repo row
   fi
   decisions="$(decide "$project" "$cands")" || return 0
   next="$(jq -c --arg cur "$cursor" --arg tick "$TICK_STARTED" --argjson limit "$PAGE_LIMIT" "$NEXT_CURSOR" <<<"$decisions")"
-  # 제외·무시는 한 번에 쓴다(본문·라벨·코멘트를 건드리지 않는 기록뿐이다). 진행 중 기록의 상태는 바꾸지 않는다.
+  # 제외·무시는 한 번에 쓴다(본문·라벨·코멘트를 건드리지 않는 기록뿐이다). 진행 중 기록의 상태는 바꾸지 않는다 —
+  # 시작 전(queued) 기록에 제외 라벨이 붙은 경우(dequeue)만 큐에서 뺀다. queued keep 기록은 우선순위·선행 목록을 갱신한다.
   state_update '.cursors[$p] = $n.cursor
     | reduce ($d[] | select(.decision == "keep" or .decision == "ignore")) as $x (.;
         .issues[$x.key] as $cur
         | .issues[$x.key] = (($cur // {}) + {project: $p, id: $x.id, seen: $x.updated, reason: $x.reason, at: $now}
-            + (if $x.decision == "ignore" and (($cur.status // "") | IN($active[]) | not)
-               then {status: "ignored"} else {} end)))' \
+            + (if $x.decision == "ignore" and ((($cur.status // "") | IN($active[]) | not) or $x.dequeue == true)
+               then {status: "ignored"} else {} end)
+            + (if $x.decision == "keep" and ($cur.status // "") == "queued"
+               then {priority_rank: ($x.priority.rank // null), priority_label: ($x.priority.label // null), depends_on: ($x.depends_on // [])}
+               else {} end)))' \
     --arg p "$project" --argjson n "$next" --argjson d "$decisions" --argjson active "$ACTIVE_JSON" || return 0
   if [[ "$(jq -r .stalled <<<"$next")" == true ]]; then
     log_event "$project" cursor_stalled "" "$(jq -cn --arg c "$cursor" '{cursor:$c}')"
@@ -262,8 +297,10 @@ scan_repo() { # $1=repo row
         set_label "$project" "$repo" "$key" "$id" queued
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
-            run_id:null, pr:null, result:null, clone:null} + (if $title == "" then {} else {title:$title} end)' \
-          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" || true
+            run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null} + (if $title == "" then {} else {title:$title} end)
+            + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
+          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
+          --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
         log_event "$project" queued "$key" "$(jq -c --arg r "$reason" '{reason:$r} + .' <<<"$(issue_ref_json "$title" "$url")")"
         ;;
     esac
@@ -547,12 +584,49 @@ cost_today() {
 }
 lock_busy() { [[ -d "$RUN_LOCK" ]] && alive "$(sed -n '1p' "$RUN_LOCK/pid" 2>/dev/null)"; }
 
+# 선행 확인: 기록의 depends_on을 어댑터 status로 본다. 출력: 대기 사유(없으면 빈 줄) \037 대기 참조 JSON 배열.
+# 열린 선행 → waiting_on:<첫 참조>, 읽지 못한 선행(권한·삭제·지원 안 함) → dependency_unreadable:<첫 참조>(이쪽이 먼저).
+deps_wait() { # $1=repo $2=depends_on JSON 배열
+  local ref="" out="" rc=0 open="[]" unread="[]"
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] || continue
+    rc=0
+    out="$(src "$1" status "$ref" 2>/dev/null)" || rc=$?
+    case "$( (( rc == 0 )) && jq -r '.open | if type == "boolean" then tostring else "" end' <<<"$out" 2>/dev/null)" in
+      false) ;;
+      true) open="$(jq -c --arg r "$ref" '. + [$r]' <<<"$open")" ;;
+      *) unread="$(jq -c --arg r "$ref" '. + [$r]' <<<"$unread")" ;;
+    esac
+  done <<<"$(jq -r '.[]? | tostring' <<<"$2")"
+  jq -rn --argjson o "$open" --argjson u "$unread" '[(if ($u | length) > 0 then "dependency_unreadable:" + $u[0]
+    elif ($o | length) > 0 then "waiting_on:" + $o[0] else "" end), ($o + $u | tojson)] | join("\u001f")'
+}
+
+# 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
 launch_next() { # $1=허용 저장소 rows
-  local rows="$1" key="" project=""
-  key="$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
-    | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))] | sort_by(.value.queued_at // "") | first | .key // empty')"
+  local rows="$1" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand=""
+  while IFS=$'\037' read -r cand project deps prev; do
+    [[ -n "$cand" ]] || continue
+    if [[ "$deps" != "[]" && -n "$deps" ]]; then
+      repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+      wait="$(deps_wait "$repo" "$deps")"
+      reason="${wait%%$'\037'*}" refs="${wait#*$'\037'}"
+      if [[ -n "$reason" ]]; then
+        rec_set "$cand" '{waiting_on:$w, wait_reason:$r}' --argjson w "$refs" --arg r "$reason" || true
+        [[ "$reason" == "$prev" ]] || log_event "$project" waiting "$cand" "$(jq -cn --arg r "$reason" --argjson w "$refs" '{reason:$r, waiting_on:$w}')"
+        continue
+      fi
+    fi
+    if [[ -n "$prev" ]]; then
+      state_update '.issues[$k] |= del(.waiting_on, .wait_reason)' --arg k "$cand" || true
+    fi
+    key="$cand"
+    break
+  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
+    | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))]
+    | sort_by([(.value.priority_rank // 1000000), (.value.queued_at // "")])[]
+    | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // "")] | join("\u001f")')"
   [[ -n "$key" ]] || return 0
-  project="$(rec_get "$key" | jq -r '.project')"
   # 시작 전 한도는 상태를 바꾸지 않는다 — 이슈는 queued에 남고 다음 회차에 다시 고른다.
   if (( DAILY_MAX < DAILY_UNLIMITED && $(started_today) >= DAILY_MAX )); then log_event "$project" skipped "$key" '{"reason":"daily_max"}'; return 0; fi
   if lock_busy; then log_event "$project" skipped "$key" '{"reason":"busy"}'; return 0; fi
@@ -1005,10 +1079,17 @@ command_candidates() {
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
     project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
-    if ! source_info "$repo"; then
+    rc=0
+    source_info "$repo" || rc=$?
+    if (( rc == 2 )); then
+      jq -cn --arg p "$project" --arg m "$SRC_ERR" '{project:$p, error:"invalid_config", message:$m}'
+      continue
+    elif (( rc != 0 )); then
       jq -cn --arg p "$project" '{project:$p, error:"no_issue_source"}'
       continue
     fi
+    # 적용 중인 라벨 설정 한 줄(id 없음)을 판정 줄 앞에 낸다 — 후보가 0건이어도 값을 볼 수 있다.
+    jq -cn --arg p "$project" --argjson s "$SRC_SETTINGS" '{project:$p, settings:$s}'
     cursor="$(state_get | jq -r --arg p "$project" '.cursors[$p] // ""')"
     [[ -n "$cursor" ]] || cursor="$TICK_STARTED"
     rc=0
@@ -1109,16 +1190,37 @@ command_configure() {
   [[ -z "$ensure" ]] || ensure_labels
 }
 
+# 저장소마다 적용 중인 라벨 설정(읽기 전용): {project, from, exclude_labels, priority_labels, state_labels} | {project, error, message}
+sources_json() {
+  local row="" project="" repo="" rc=0 out=""
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    rc=0
+    source_info "$repo" || rc=$?
+    if (( rc == 0 )); then
+      out+="$(jq -cn --arg p "$project" --arg f "$SRC_FROM" --argjson s "$SRC_SETTINGS" '{project:$p, from:$f} + $s')"$'\n'
+    else
+      out+="$(jq -cn --arg p "$project" --arg e "$([[ "$rc" == 2 ]] && echo invalid_config || echo no_issue_source)" --arg m "$SRC_ERR" \
+        '{project:$p, error:$e} + (if $m == "" then {} else {message:$m} end)')"$'\n'
+    fi
+  done <<<"$(allowed_rows)"
+  printf '%s' "$out" | jq -sc '.'
+}
+
 command_status() {
   local st="" busy=false
   st="$(state_get)"
   if lock_busy; then busy=true; fi
-  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson cost "$(cost_today)" '
+  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson cost "$(cost_today)" \
+    --argjson sources "$(sources_json)" '
     def ref: {title, url} | with_entries(select((.value // "") != ""));
+    def opt($k): if (.[$k] // null) == null or .[$k] == [] or .[$k] == "" then {} else {($k): .[$k]} end;
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
     | {config: $cfg, started_today: $today, runner_lock_busy: $lock,
-       last_tick: ($st.last_tick // null), cost_today_usd: $cost,
-       queue: ($all | map(select(.status == "queued")) | sort_by(.queued_at // "") | map({key, queued_at, reason} + ref)),
+       last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources,
+       queue: ($all | map(select(.status == "queued")) | sort_by([(.priority_rank // 1000000), (.queued_at // "")])
+         | map({key, queued_at, reason} + ref + opt("priority_label") + opt("waiting_on") + opt("wait_reason"))),
        running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone} + ref)),
        waiting: ($all | map(select(.status | IN("needs-review", "needs-decision", "needs-info")))
          | map({key, status, pr, run_id, clone} + ref + (if (.runner_dir // "") == "" then {} else {runner_dir} end)
