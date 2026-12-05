@@ -2942,7 +2942,8 @@ post_merge_verify() {
   go post_merge_verify post_merge_verified
 }
 
-CONTEXT="Read AGENTS.md, .ai-harness/workflows/$TEMPLATE.md, .ai-harness/workflows/$GRAPH_NAME and the project docs they select before anything else."
+# 끝의 run 표지는 /metrics가 노드 세션을 run 하나로 묶는 키다 — extract-claude.jq·extract-codex.sh의 runner_prompt와 문장을 맞춘다.
+CONTEXT="Read AGENTS.md, .ai-harness/workflows/$TEMPLATE.md, .ai-harness/workflows/$GRAPH_NAME and the project docs they select before anything else. (workflow run $RUN_ID)"
 
 BRIEF_SCHEMA="$RUN/brief-schema.json"
 REVIEW_SCHEMA="$RUN/review-schema.json"

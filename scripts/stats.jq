@@ -56,7 +56,10 @@ def code_file:
 | ($all | map(select(.kind!="session" and $sidset[.sid // ""] == true))) as $E
 | ($S | length) as $total
 | ($S | map({(.sid): (.project // "?")}) | add // {}) as $sidProject
-| ($S | map(select((.turns // 0) >= active_min_turns))) as $A
+# 그래프 러너 노드 세션(runner)은 1턴이라 활성 세션 필터를 통과하지 못한다 — 대화형과 나눠 run 단위로 센다(#771).
+| ($S | map(select(.runner == null))) as $I
+| ($S | map(select(.runner != null))) as $R
+| ($I | map(select((.turns // 0) >= active_min_turns))) as $A
 # 워크플로 본문은 슬래시 커맨드 없이 Read·cat으로도 진입한다(workspace 멤버 세션 대부분).
 | ($E | map(select(.kind=="doc_read" and (.target | startswith(".ai-harness/workflows/"))))) as $wfReads
 # 프로젝트가 둔 워크플로 이름은 그 프로젝트 안에서만 인정한다 — 다른 저장소의 `refactor.md`가 여기의 `/refactor`를 경유로 만들지 않게.
@@ -71,13 +74,20 @@ def code_file:
 # `~/.ai-harness/` 데이터(config·events)도 같은 접두어로 정규화되므로 docs·workflows만 하네스 근거로 본다.
 | ($E | map(select(.kind=="doc_read" and (.target | test("^\\.ai-harness/(docs|workflows)/"))))) as $harnessReads
 | ($harnessReads | map({($sidProject[.sid] // "?"): true}) | add // {}) as $harnessProjects
-| ($A | map(select($harnessProjects[.project // "?"] == true and has_coverage("workflow") and has_coverage("doc_read")))) as $WA
+# 러너 run 하나 = 작업 단위 하나. run 표지가 없는 예전 transcript는 프로젝트·워크플로·시작 UTC 날짜로 묶는다(과소 집계 쪽).
+| ($R | group_by([.project // "?", .runner.workflow, (.runner.run // ("day:" + ((.started // .ended // "")[0:10])))])) as $runs
 # 워크플로 대상 세션: 경유했거나 구현 페르소나에 위임했거나 코드 파일을 고친 세션. 조회·설정만 바꾼 세션을 미경유로 세지 않는다.
 | ($wfPassed + ($E | map(select((.kind=="persona" and (.target // "" | implementation_persona))
       or (.kind=="file_edit" and (.target // "" | code_file))) | {(.sid): true}) | add // {})) as $wfTarget
-| ($WA | map(select($wfTarget[.sid] == true))) as $WT
 # 저장소 정보 활용: 하네스 docs·워크플로 문서를 Read한 세션. AGENTS.md·CLAUDE.md는 세션 시작 때 자동 로드되므로 근거가 아니다.
 | ($harnessReads | map({(.sid): true}) | add // {}) as $infoUsed
+# 비율 단위: 대화형 활성 세션 하나, 또는 러너 run 하나(구성원 중 하나라도 경유·대상·정보 활용이면 참).
+| (($A | map({project: (.project // "?"), cov: (has_coverage("workflow") and has_coverage("doc_read")),
+      passed: ($wfPassed[.sid] == true), target: ($wfTarget[.sid] == true), info: ($infoUsed[.sid] == true)}))
+   + ($runs | map({project: (.[0].project // "?"), cov: all(has_coverage("workflow") and has_coverage("doc_read")),
+      passed: any($wfPassed[.sid] == true), target: any($wfTarget[.sid] == true), info: any($infoUsed[.sid] == true)}))) as $units
+| ($units | map(select($harnessProjects[.project] == true and .cov))) as $WA
+| ($WA | map(select(.target))) as $WT
 
 | "# Harness Metrics"
 + "\n\n기간: \(if $until != "" then "\($cutoff) ~ \($until) 전날" | ltrimstr(" ") elif $cutoff=="" then "전체" else $cutoff + " 이후" end)"
@@ -115,16 +125,18 @@ def code_file:
      else map("| \(.src) | \(.n) | \(if .coverage=="" then "legacy event" else .coverage end) |") | join("\n")
      end)
 
-+ "\n\n## 비율\n\n활성 세션 = 턴 ≥ \(active_min_turns). 워크플로 경유의 분모는 하네스 프로젝트(기간 안에 `.ai-harness/` 문서가 읽힌 프로젝트)의 활성 세션이다. 대상 세션은 그중 워크플로를 경유했거나 구현 페르소나(developer·*implementer·test-engineer)에 위임했거나 코드 파일을 고친 세션이다 — `.ai-harness/`·`.claude/`(worktree 안 코드는 제외하지 않음)·scratchpad·memory 아래, 문서(`.md`), 빌드·CI·설정 파일 편집은 코드 변경으로 보지 않는다. 저장소 정보 활용은 대상 세션 중 `.ai-harness/docs/`·`.ai-harness/workflows/` 문서를 읽은 세션이다 — 세션 시작 때 자동 로드되는 AGENTS.md·CLAUDE.md는 세지 않고, 서브에이전트가 읽은 문서도 부모 세션에 잡히지 않는다(구형 Claude transcript 제외).\n\n| 지표 | 값 |\n|---|---|\n"
-+ "| 워크플로 경유 세션 | \(ratio_pct([$WA[] | select($wfPassed[.sid] == true)] | length; $WA | length)) |\n"
-+ "| 워크플로 대상 세션 경유 | \(ratio_pct([$WT[] | select($wfPassed[.sid] == true)] | length; $WT | length)) |\n"
-+ "| 저장소 정보 활용 | \(ratio_pct([$WT[] | select($infoUsed[.sid] == true)] | length; $WT | length)) |"
++ "\n\n## 비율\n\n활성 세션 = 턴 ≥ \(active_min_turns). 러너 실행 = 그래프 러너가 노드마다 띄운 세션을 run 하나로 묶은 단위로, 턴 수와 관계없이 센다(run 표지가 없는 예전 기록은 프로젝트·워크플로·날짜로 묶는다). 워크플로 경유의 분모는 하네스 프로젝트(기간 안에 `.ai-harness/` 문서가 읽힌 프로젝트)의 대화형 활성 세션과 러너 실행이다. 대상 세션은 그중 워크플로를 경유했거나 구현 페르소나(developer·*implementer·test-engineer)에 위임했거나 코드 파일을 고친 세션이다 — `.ai-harness/`·`.claude/`(worktree 안 코드는 제외하지 않음)·scratchpad·memory 아래, 문서(`.md`), 빌드·CI·설정 파일 편집은 코드 변경으로 보지 않는다. 저장소 정보 활용은 대상 세션 중 `.ai-harness/docs/`·`.ai-harness/workflows/` 문서를 읽은 세션이다 — 세션 시작 때 자동 로드되는 AGENTS.md·CLAUDE.md는 세지 않고, 서브에이전트가 읽은 문서도 부모 세션에 잡히지 않는다(구형 Claude transcript 제외).\n\n| 지표 | 값 |\n|---|---|\n"
++ "| 워크플로 경유 세션 | \(ratio_pct([$WA[] | select(.passed)] | length; $WA | length)) |\n"
++ "| 워크플로 대상 세션 경유 | \(ratio_pct([$WT[] | select(.passed)] | length; $WT | length)) |\n"
++ "| 저장소 정보 활용 | \(ratio_pct([$WT[] | select(.info)] | length; $WT | length)) |\n"
++ "| 대화형 활성 세션 | \($A | length) |\n"
++ "| 러너 실행 (노드 세션) | \($runs | length) (\($R | length)) |"
 + (if ($WA|length)==0 then ""
    else "\n\n| 프로젝트 | 워크플로 경유 | 대상 경유 | 정보 활용 |\n|---|---|---|---|\n"
      + ($WA | group_by(.project)
-        | map({p:.[0].project, n:length, k:(map(select($wfPassed[.sid] == true)) | length),
-            tn:(map(select($wfTarget[.sid] == true)) | length),
-            ti:(map(select($wfTarget[.sid] == true and $infoUsed[.sid] == true)) | length)})
+        | map({p:.[0].project, n:length, k:(map(select(.passed)) | length),
+            tn:(map(select(.target)) | length),
+            ti:(map(select(.target and .info)) | length)})
         | sort_by(-.n)
         | map("| \(.p) | \(ratio_pct(.k; .n)) | \(ratio_pct(.k; .tn)) | \(ratio_pct(.ti; .tn)) |") | join("\n"))
    end)

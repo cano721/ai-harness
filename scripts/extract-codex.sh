@@ -56,6 +56,10 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
   def error_samples($k): group_by(.) | map({kind:$k, target:.[0], n:length}) | sort_by(-.n) | .[0:10] | .[];
   # Claude 어댑터와 같은 내부 세션 판정 — 자동 harvest(--auto)가 띄운 headless 세션.
   def is_internal_prompt: test("^ai-harness harvest skill을 인자 \".*--auto");
+  # Claude 어댑터와 같은 그래프 러너 노드 세션 판정 — 첫 사용자 텍스트가 러너 CONTEXT 고정 문장(끝에 run 표지 선택).
+  def runner_prompt:
+    capture("^Read AGENTS\\.md, \\.ai-harness/workflows/(?<wf>[A-Za-z0-9_-]+)\\.md, \\.ai-harness/workflows/[A-Za-z0-9_.-]+\\.json and the project docs they select before anything else\\.( \\(workflow run (?<run>[0-9]{8}T[0-9]{6}Z-[0-9]+)\\))?")
+    | {workflow: .wf, run: .run};
   # 발췌는 한 줄로 접는다 — Claude 어댑터와 같은 이유(마크다운 불릿 렌더).
   [inputs | fromjson? // empty] as $L
   | (first($L[] | select(.type=="session_meta")) // {}) as $meta
@@ -105,7 +109,8 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
         "jira_issue", "error", "guard_block", "guard_sample", "permission_deny", "compact",
         "error_sample", "context"
       ]
-    }),
+    }
+    + ([($texts | first // "") | runner_prompt] | if length > 0 then {runner: .[0]} else {} end)),
   # Workflow commands are explicit in user prompts for both slash commands
   # and the Codex `$skill` invocation syntax.
   ( [ ( $texts[] | select(test("^/[a-z]")) | capture("^/(?<c>[a-z0-9:_-]+)").c ),
