@@ -579,7 +579,8 @@ assert_eq "null" "$(b5_item "$B6_T" ns/1 .branch)" "the repository's current bra
 assert_eq "null" "$(b5_item "$B6_T" nr/1 .branch)" "a runner whose repository folder is gone has a null branch"
 assert_eq "done|null" "$(b5_item "$B6_T" nr/1 '"\(.state)|\(.cmd)"')" "an unfinished runner whose folder is gone and has no PR is done"
 assert_eq "true" "$(b5_item "$B6_T" nr/1 '.detail | test("작업 폴더가 지워져")')" "the done card says the work folder is gone"
-assert_eq "needs_human" "$(b5_item "$B6_T" ng/1 .state)" "a runner whose folder is gone but has a PR is still judged by that PR"
+assert_eq "done|null" "$(b5_item "$B6_T" ng/1 '"\(.state)|\(.cmd)"')" "a runner whose folder is gone is done even with a PR"
+assert_eq "https://github.com/acme/shop/pull/615" "$(b5_item "$B6_T" ng/1 .link)" "the done card of a runner whose folder is gone keeps the PR link"
 assert_eq "null" "$(b5_item "$B6_T" ru/1 .branch)" "a running runner does not read the repository's current branch"
 assert_eq "null" "$(b5_item "$B6_T" dn/1 .branch)" "a done runner does not read the repository's current branch"
 assert_eq "feature|null" "$(b5_item "$B6_T" br/1 '"\(.workflow)|\(.release_tag)"')" "a feature runner card carries its workflow and a null release_tag"
@@ -1086,7 +1087,7 @@ b7_none env-blank '{"env":{"ATLASSIAN_USER":"","BITBUCKET_API_TOKEN":""}}'
 pass "board server fills missing Bitbucket credentials from the Claude settings env at load, keeps existing env, ignores malformed settings, and never leaks the token"
 
 # 멈춘 러너의 지워진 작업 폴더·나이(#775): incomplete·stopped·조용한 running은 작업 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없어 끝남(링크는 PR 유지),
-# 폴더가 있어도 BOARD_DAYS보다 오래된 멈춤은 접고, 최근이고 폴더가 있으면 기존처럼 막힘+이어 가기다. 결정 대기·실패는 폴더가 지워져도 PR로 판정한다(위 ng/1).
+# 폴더가 있어도 BOARD_DAYS보다 오래된 멈춤은 접고, 최근이고 폴더가 있으면 기존처럼 막힘+이어 가기다. 결정 대기·실패·기준 변경·불변식 위반도 폴더가 지워지면 PR이 있어도 끝남이다(위 ng/1, 아래 #801 블록).
 B8_T="$BA_T/data775"
 B8_OLD="$(jq -rn '(now - 8 * 86400) | floor | todate')"
 B8_PR='.publish.pr_url = "https://github.com/acme/shop/pull/775"'
@@ -1188,5 +1189,43 @@ assert_contains "$(<"$B9_TPL")" "sync_pr_transient:" "the board template has the
 assert_contains "$(<"$B9_TPL")" "다음 정기 실행에서 다시 확인" "the transient fix says the next scheduled run checks again"
 assert_contains "$(<"$B9_TPL")" "copyBtn('명령 복사', fix.cmd)" "the drawer fix block offers the fix command to copy for a single card"
 pass "board status gives PR status skips a cause from the last failure and drops skip cards once the project ran again"
+
+# 지워진 작업 폴더의 결정 대기·실패(#801): 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없으므로 상태와 상관없이 끝남(링크는 PR 유지)이어야 하고,
+# BOARD_DAYS보다 오래된 것은 카드가 없어야 한다. 예전에는 PR이 있으면 '할 일'·'막힘(decision_stale)'에 영영 남았다. 폴더가 남은 결정 대기는 기존대로다.
+G801_T="$BA_T/data801"
+G801_OLD="$(jq -rn '(now - 8 * 86400) | floor | todate')"
+G801_PR_URL="https://github.com/acme/shop/pull/801"
+G801_PR=".publish.pr_url = \"$G801_PR_URL\""
+mkdir -p "$G801_T"
+b5_run "$G801_T" g801old/1 user_decision user_decision "$G801_PR | .presented_at = \"$G801_OLD\" | .finished_at = \"$G801_OLD\" | .started_at = \"$G801_OLD\""
+b5_run "$G801_T" g801new/1 user_decision user_decision "$G801_PR | .presented_at = \"$B5_NOW\" | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801fail/1 failed fix "$G801_PR | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801base/1 baseline_changed approval "$G801_PR | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801inv/1 invariant_violation invariant_violation "$G801_PR | .finished_at = \"$B5_NOW\""
+rmdir "$BA_T/repo-g801old/1" "$BA_T/repo-g801new/1" "$BA_T/repo-g801fail/1" "$BA_T/repo-g801base/1" "$BA_T/repo-g801inv/1"
+b5_run "$G801_T" k801old/1 user_decision user_decision "$G801_PR | .presented_at = \"$G801_OLD\" | .finished_at = \"$G801_OLD\" | .started_at = \"$G801_OLD\""
+b5_run "$G801_T" k801new/1 user_decision user_decision ".presented_at = \"$B5_NOW\" | .finished_at = \"$B5_NOW\""
+# (a) 폴더 없음 + 오래된 결정 대기: 기본 BOARD_DAYS에서는 카드가 없고, 넓히면 막힘이 아니라 끝남이다
+assert_eq "" "$(b5_item "$G801_T" g801old/1 .state)" "a decision-waiting runner whose folder is gone and older than BOARD_DAYS is not shown"
+assert_eq "done" "$(b5_item "$G801_T" g801old/1 .state BOARD_DAYS=99999)" "BOARD_DAYS widens it to a done card, not a blocked one"
+assert_contains "$(b5_item "$G801_T" g801old/1 .detail BOARD_DAYS=99999)" "작업 폴더가 지워져 이어 갈 수 없음(user_decision" "the widened card says the work folder is gone"
+assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" g801old/1 .link BOARD_DAYS=99999)" "the widened card keeps the PR as link"
+assert_eq "null" "$(b5_item "$G801_T" g801old/1 '.stall' BOARD_DAYS=99999)" "the widened card is not a decision_stale stall"
+# (b) 폴더 없음 + 최근 결정 대기
+assert_eq "done|null" "$(b5_item "$G801_T" g801new/1 '"\(.state)|\(.cmd)"')" "a recent decision-waiting runner whose folder is gone is done with no command"
+assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" g801new/1 .link)" "the done card keeps the PR as link"
+assert_contains "$(b5_item "$G801_T" g801new/1 .detail)" "작업 폴더가 지워져 이어 갈 수 없음(user_decision · 노드 user_decision)" "the done card names the status and node"
+# 실패·기준 변경·불변식 위반도 같은 규칙이다
+for G801_CASE in g801fail/1:failed:fix g801base/1:baseline_changed:approval g801inv/1:invariant_violation:invariant_violation; do
+  G801_DIR="${G801_CASE%%:*}"
+  G801_REST="${G801_CASE#*:}"
+  assert_eq "done|null" "$(b5_item "$G801_T" "$G801_DIR" '"\(.state)|\(.cmd)"')" "a $G801_DIR runner whose folder is gone is done even with a PR"
+  assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" "$G801_DIR" .link)" "the done card for $G801_DIR keeps the PR as link"
+  assert_contains "$(b5_item "$G801_T" "$G801_DIR" .detail)" "작업 폴더가 지워져 이어 갈 수 없음(${G801_REST%%:*} · 노드 ${G801_REST#*:})" "the done card for $G801_DIR says the work folder is gone"
+done
+# (c) 폴더가 남은 결정 대기는 그대로: 오래되면 막힘+decision_stale, 최근이면 사람 필요
+assert_eq "blocked|decision_stale" "$(b5_item "$G801_T" k801old/1 '"\(.state)|\(.stall)"')" "an old decision-waiting runner whose folder remains is blocked as decision_stale"
+assert_eq "needs_human" "$(b5_item "$G801_T" k801new/1 .state)" "a recent decision-waiting runner whose folder remains still waits for a person"
+pass "board status folds decision and failure runners whose folder is gone to done and keeps the ones whose folder remains"
 
 finish_tests
