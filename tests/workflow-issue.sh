@@ -229,4 +229,13 @@ assert_contains "$(<"$ROOT/skills/issue/SKILL.md")" "start --issue" "the issue s
 assert_contains "$(<"$ROOT/skills/issue/SKILL.md")" "workflow-driver.sh wait" "the issue skill waits with the runner wait command"
 pass "issue skill drives the runner"
 
+# PRD 스토리 카드 동기화(#767): 카드에서 이슈를 만들고, 카드가 바뀌면 덮어쓰기 전에 diff를 보여 주고 본문을 맞춘다.
+# 이슈 키 형식은 팀 규칙에서 읽는다.
+WI_SKILL="$(<"$ROOT/skills/issue/SKILL.md")"
+for w in "story-sync" "PRD 스토리 카드" "덮어쓰기 전에 diff" "ai-harness:story" "이슈 키 형식은 팀 규칙" "/.ai-harness/skills/issue.md" "사용자 확인 뒤"; do
+  assert_contains "$WI_SKILL" "$w" "issue skill story sync: $w"
+done
+if grep -nE '\[A-Z\]|\[0-9\]\+|\\d\+' "$ROOT/skills/issue/SKILL.md"; then fail "issue skill has no issue key pattern literal"; fi
+pass "issue skill creates and syncs issues from PRD story cards (#767)"
+
 finish_tests

@@ -2,17 +2,22 @@
 set -euo pipefail
 # manifest(.ai-harness/harness.json)의 저장소 종류 필드를 검증하고 판정한다(#763).
 #   기획 저장소: kind:"product", code_paths(그 아래는 코드 규칙), code_repos("workspace" 또는 경로 목록)
+#   기획 저장소 설정(#766): product {policy_glob(필수), template, issue_key(ERE), branch_rule, doc_protection{branches,owners},
+#     guards(template-check·commit-issue-key·protected-push의 부분집합, 생략은 [])} — kind:"product"에서만, 켠 가드는 필요한 필드가 있어야 한다
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
+#   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768)
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
-# manifest는 고치지 않는다. init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
+# design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
+# manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system은 init·sync 모두 쓰지 않고 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system> --root <project-root> [--path <relative-path>]\n' "$0" >&2
   exit 2
 }
 
@@ -21,6 +26,7 @@ usage() {
 # shellcheck disable=SC2016  # jq 프로그램이라 $변수는 jq 쪽 변수다
 FACTS_JQ='
 def nonempty: type == "string" and length > 0;
+def relpath: nonempty and (startswith("/") | not) and (split("/") | any(. == "..") | not);
 def violations:
   if type != "object" then ["(root): must be a JSON object"] else
   (if has("kind") then .kind else "code" end) as $kind
@@ -52,6 +58,60 @@ def violations:
              then "product_repo.branch: must be \"same-as-code\" or omitted (got \(.product_repo.branch | tojson))" else empty end)
          end)
        else empty end),
+      (if has("product") then
+        (if $kind != "product" then "product: allowed only with kind \"product\"" else empty end),
+        (if (.product | type) != "object" then "product: must be an object {policy_glob, template, issue_key, branch_rule, doc_protection, guards}"
+         else .product as $p
+           | (if ($p.policy_glob | nonempty) then empty else "product.policy_glob: required non-empty string" end),
+             ($p | ("template", "issue_key", "branch_rule") as $f
+               | select(has($f) and (.[$f] | nonempty | not)) | "product.\($f): must be a non-empty string when present"),
+             (if ($p | has("doc_protection")) then
+               (if ($p.doc_protection | type) != "object" then "product.doc_protection: must be an object {branches, owners}"
+                else $p.doc_protection | ("branches", "owners") as $f
+                  | select(has($f) and ((.[$f] | type) != "array" or (.[$f] | any(nonempty | not))))
+                  | "product.doc_protection.\($f): must be an array of non-empty strings" end)
+              else empty end),
+             (if ($p | has("guards") | not) then empty
+              elif ($p.guards | type) != "array" then "product.guards: must be an array (template-check, commit-issue-key, protected-push)"
+              else
+                ($p.guards[] | select(IN("template-check", "commit-issue-key", "protected-push") | not)
+                  | "product.guards: unknown guard \(tojson) (allowed: template-check, commit-issue-key, protected-push)"),
+                (if ($p.guards | index("template-check")) and ($p.template | nonempty | not)
+                  then "product.template: required when guards has template-check" else empty end),
+                (if ($p.guards | index("commit-issue-key")) and ($p.issue_key | nonempty | not)
+                  then "product.issue_key: required when guards has commit-issue-key" else empty end),
+                (if ($p.guards | index("protected-push"))
+                    and ((($p.doc_protection.branches? // []) | length) == 0 or (($p.doc_protection.owners? // []) | length) == 0)
+                  then "product.doc_protection: branches and owners must be non-empty when guards has protected-push" else empty end)
+              end)
+         end)
+       else empty end),
+      (if has("design_system") then
+        (if (.design_system | type) != "object" or (.design_system | (has("rules") or has("package") or has("tokens")) | not)
+          then "design_system: must be an object with at least one of rules, package, tokens"
+         else
+           ($kind == "code" and has("product_repo")) as $linked
+           | .design_system
+           | (if has("rules") then
+               (if (.rules | type) == "string" and (.rules | startswith("product_repo:")) then
+                 (if $linked then empty
+                  else "design_system.rules: product_repo: prefix allowed only in a code repository with product_repo" end),
+                 (if (.rules | ltrimstr("product_repo:") | relpath) then empty
+                  else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path, no leading / or .. segment)" end)
+                elif (.rules | relpath) then empty
+                else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path or product_repo:<path>)" end)
+              else empty end),
+             (if has("package") and (.package | nonempty | not)
+               then "design_system.package: must be a non-empty string" else empty end),
+             (if has("tokens") then
+               (if (.tokens | type) == "array" and (.tokens | length) > 0 then
+                 (.tokens[] | select((relpath | not) or startswith("product_repo:"))
+                  | "design_system.tokens: invalid entry \(tojson) (non-empty relative path, no product_repo: prefix)")
+                elif (.tokens | type) == "string" and (.tokens | relpath) and (.tokens | startswith("product_repo:") | not) then empty
+                else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
+              else empty end)
+         end)
+       else empty end),
       (if has("issue_source") then (.issue_source | il_violations[]) else empty end)
     ]
   end;
@@ -79,10 +139,20 @@ path_matches() { # path pattern
   [[ $path == $pat || $path == $base || $path == $base/* ]]
 }
 
+# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 한다. 상대 경로는 --root 기준이다.
+warn_missing_product_repo() { # product_path
+  local product_dir="$1"
+  [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
+  if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
+    printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
+      "$1" "$product_dir" >&2
+  fi
+}
+
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -147,11 +217,18 @@ case "$command_name" in
     link="${rest#*$'\n'}"
     product_path="${link%%$'\n'*}"
     printf '%s\n' "$link"
-    product_dir="$product_path"
-    [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
-    if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
-      printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
-        "$product_path" "$product_dir" >&2
+    warn_missing_product_repo "$product_path"
+    ;;
+  design-system)
+    jq -r '.design_system // empty
+      | (if has("rules") then
+           if (.rules | startswith("product_repo:")) then "rules\tproduct_repo\t\(.rules | ltrimstr("product_repo:"))"
+           else "rules\trepo\t\(.rules)" end
+         else empty end),
+        (if has("package") then "package\t\(.package)" else empty end),
+        (if has("tokens") then (.tokens | if type == "array" then .[] else . end | "tokens\t\(.)") else empty end)' "$manifest"
+    if jq -e '(.design_system.rules // "") | startswith("product_repo:")' "$manifest" >/dev/null; then
+      warn_missing_product_repo "$(jq -r '.product_repo.path' "$manifest")"
     fi
     ;;
 esac

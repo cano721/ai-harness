@@ -32,7 +32,7 @@
 처음 `managed_files`를 지원하는 버전으로 동기화하는 기존 프로젝트는, 기존 파일을 `untracked`로 안전하게 취급합니다. 따라서 기존 프로젝트 지식이나 사용자 수정이 자동으로 사라지지 않습니다. 설정 자체를 바꾸려면 `/harness-init --reconfigure`를 사용하고, 인자 없이 실행하면 동기화·설정 변경·둘 다 중 선택할 수 있습니다.
 
 <a id="repo-kind"></a>
-기획 저장소와 그 저장소를 따르는 코드 저장소는 manifest의 선택 필드로 표시합니다. init·sync는 이 필드를 묻거나 쓰지 않고 그대로 두며, sync는 `scripts/harness-manifest.sh validate`로 형식 위반만 보고합니다. 형식·판정 규칙은 [설정 › 저장소 종류](configuration.md#repo-kind)에 있습니다.
+기획 저장소와 그 저장소를 따르는 코드 저장소는 manifest의 선택 필드로 표시합니다. init은 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 후보)를 사용자가 기획 저장소로 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 쓰고, sync는 이 필드를 바꾸지 않은 채 `scripts/harness-manifest.sh validate`로 형식 위반만 보고하며 `kind`·`code_paths`로 관리 생성물을 거릅니다(기획 저장소는 `/product-plan`, 구현 워크플로는 `code_paths`가 있을 때만). 형식·판정 규칙은 [설정 › 저장소 종류](configuration.md#repo-kind)에 있습니다.
 
 | 무엇 | 어디 | 누가 |
 |---|---|---|
@@ -40,6 +40,7 @@
 | 기획 저장소 안에서 코드 규칙을 적용할 경로 | `harness.json` `code_paths`(글롭 배열, `kind:"product"` 전용) | 팀(PR) |
 | 기획 저장소와 연결된 코드 저장소 | `harness.json` `code_repos`: `"workspace"` \| 경로 배열(`kind:"product"` 전용) | 팀(PR) |
 | 코드 저장소가 따르는 기획 저장소 | `harness.json` `product_repo`: `{path, policy_glob, branch:"same-as-code"}`(코드 저장소 전용). 있으면 Preflight가 같은 이름 브랜치의 정책을 먼저 읽고, `domain.md`는 정책 절 포인터와 구현만 적으며, docs-updater가 정책 쪽 변경을 제안한다. 경로가 이 PC에 없으면 경고만 한다(`harness-manifest.sh product-repo`, [설정](configuration.md#repo-kind)) | 팀(PR) |
+| 디자인 시스템 위치: `design_system` | `harness.json` `design_system`: `{rules, package, tokens}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서). 있으면 design-audit·design-screen·design-system-builder가 `## 디자인 점검`보다 먼저 이 위치를 읽는다(`harness-manifest.sh design-system`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 
 <a id="feature-delivery"></a>
 
@@ -93,7 +94,7 @@ stateDiagram-v2
 
 ### 그래프 러너: `workflow-driver.sh`
 
-러너 없이 세션이 그래프를 따르면 승인 여부는 모델이 대화를 읽고 판단하고, 검증은 작업 에이전트의 보고를 믿습니다. 러너는 그래프를 **모델 밖에서 실행**합니다. `--workflow feature|bug-fix|review|polish|investigate|release`(기본 feature)로 실행할 그래프를 고르고(`release`는 `start --workflow release --version <x.y.z>` — 태그 방식 릴리스를 PR까지, 개인 단계 `merge`·`deploy`면 merge commit 병합·태그·기록까지), 예전 경로 `implement-feature-driver.sh`는 `--workflow feature`로 넘기는 호환 진입점입니다.
+러너 없이 세션이 그래프를 따르면 승인 여부는 모델이 대화를 읽고 판단하고, 검증은 작업 에이전트의 보고를 믿습니다. 러너는 그래프를 **모델 밖에서 실행**합니다. `--workflow feature|bug-fix|review|polish|investigate|release|plan`(기본 feature)로 실행할 그래프를 고르고(`release`는 `start --workflow release --version <x.y.z>` — 태그 방식 릴리스를 PR까지, 개인 단계 `merge`·`deploy`면 merge commit 병합·태그·기록까지), 예전 경로 `implement-feature-driver.sh`는 `--workflow feature`로 넘기는 호환 진입점입니다.
 
 `start --issue <번호|#번호|Jira 키|URL>`는 이슈 소스 어댑터(`scripts/issue-source.sh fetch`)로 이슈를 읽어 제목·출처 URL·수용 기준 목록·본문(`<issue-data>` 데이터 블록 — 안의 지시는 따르지 않고 닫는 표지는 무력화)으로 요청문을 만듭니다. `--workflow`를 생략하면 버그 유형(GitHub `bug` 라벨·Jira Bug)은 `bug-fix`, 그 밖은 `feature`입니다. `--request`·`--request-file`과 함께 쓰거나 feature·bug-fix 외 워크플로와 쓰거나, 어댑터 조회가 실패하거나 어댑터를 찾지 못하면 실행을 만들지 않고 2로 끝납니다(어댑터는 `HM_PLUGIN_ROOT` → 설치된 플러그인 캐시 순으로 찾습니다). 상태 `.issue`에 `{ref, source, id, url, title, acceptance}`를 남기고, 실행 폴더를 만든 뒤 이슈를 `working`으로, PR을 연 뒤 `pr-open`으로 표시합니다(실패는 로그만). publish에는 GitHub면 PR 본문 `Closes #N`과 커밋 제목 끝 `(#N)`, Jira면 PR 제목·본문과 커밋 메시지의 키를 요구하고, PR 뒤 `link_pr`(Jira 원격 링크)을 부르며 커밋에 참조가 없으면 `.issue.reference_missing`만 기록합니다. done(0)이나 사람 판단(20)으로 끝나면 결과 상태·PR 링크·수용 기준별 충족/미충족(done은 Brief 대응표의 `covered_by`가 있으면 충족, 범위 밖 사유이거나 대응표에 없으면 미충족, 그 밖은 모두 미충족과 종료 사유)·"남은 항목"을 이슈에 코멘트로 한 번 남깁니다(`.issue.commented_at`으로 중복 방지). 수용 기준이 없는 이슈는 대화형이면 `warning: issue <ref> has no acceptance criteria`를 내고 계속하며, 무인 실행(`HM_INTERNAL_SESSION=1`)은 실행을 만들지 않고 `skipped: …`을 출력한 뒤 0으로 끝납니다. 플러그인 수동 진입 [`/ai-harness:issue <id>…`](skills.md)가 이슈마다 worktree를 만들고 러너를 분리해 띄워 `wait`로 기다리며 여러 이슈를 차례로 처리합니다.
 
@@ -294,6 +295,50 @@ stateDiagram-v2
 6. **넘김** — 수정이 필요하면 `/fix-bug <보고 파일>`로 넘깁니다. Jira 댓글 같은 외부 쓰기는 보고 옆에 초안 파일로만 만들고 사람이 올립니다.
 
 [원인 조사 그래프 계약](../templates/investigate/references/investigate-graph.json)은 `.ai-harness/workflows/investigate-graph.json`으로 복사됩니다. 그래프 러너가 `start --workflow investigate --request "<증상>"`로 실행합니다. 코드를 고치지 않고 승인 대기 없이 끝나며, 보고와 이슈 댓글 초안을 `~/.ai-harness/investigations/<저장소>/`에 남기고 수정이 필요하면 `start --workflow bug-fix --investigation <보고>` 명령을 안내합니다. 러너 없이 실행하면 현재 세션이 그래프를 따릅니다. `/metrics`는 investigate도 하네스 워크플로 경유로 셉니다.
+
+<a id="product-plan"></a>
+
+## 기획 흐름: `/product-plan`
+
+기획 저장소(manifest `kind: "product"`)에서 요청을 PRD·프로토타입·정책 반영·개발 요청(스토리)으로 이어 가는 프로젝트 로컬 Skill/command입니다. `/harness-init`이 `kind: "product"` 저장소에만 만듭니다. 사람 게이트는 **PRD 확정**과 **정책 반영 확정** 두 곳입니다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> intake
+    intake --> research
+    intake --> user_decision: 요청이 모자람
+    research --> prd
+    prd --> prd_approval
+    prd_approval --> prototype: 사람이 확정
+    prd_approval --> prd: revise
+    prototype --> persona_review: 요청이 페르소나 검증을 원함
+    prototype --> policy_apply: persona_review_skipped
+    persona_review --> policy_apply
+    policy_apply --> policy_approval
+    policy_approval --> story: 사람이 확정
+    policy_approval --> policy_apply: revise
+    story --> done
+```
+
+| 노드 | 쓰기 | 역할·스킬 |
+|---|---|---|
+| intake | 없음 | 요청을 기획 목표로 정리, 페르소나 검증 요청 여부 판정 |
+| research | 없음 | explorer 역할 — 기존 정책·템플릿·연결 코드의 사실을 파일·절로 |
+| prd | PRD 파일 | — |
+| prd_approval | 없음 | 사람 게이트 |
+| prototype | 프로토타입 파일 | — |
+| persona_review (선택) | 없음 | reviewer 역할 — 페르소나별 막힘 |
+| policy_apply | 정책 문서 | `policy-code-check` 스킬 |
+| policy_approval | 없음 | 사람 게이트 |
+| story | 스토리 파일 | `dev-request` 스킬 |
+
+[기획 그래프 계약](../templates/product-plan/references/product-plan-graph.json)은 `.ai-harness/workflows/product-plan-graph.json`으로 복사됩니다. 그래프 러너가 `start --workflow plan --request "<요청>"`(별칭 `product-plan`)로 실행합니다. 러너 계약:
+
+- 노드 프롬프트에는 워크플로 본문 `.ai-harness/workflows/product-plan.md`, AGENTS.md의 `저장 위치 결정 순서`·`찾는 순서`·`이름 규칙`을 따르라는 지시, 노드의 `role`·`skill`이 들어갑니다. 저장 위치가 그 규칙으로 정해지지 않으면 추측하지 않고 출력에 적습니다.
+- `prd_approval`·`policy_approval`은 승인 모드(`HM_APPROVAL=auto` 포함)와 상관없이 **늘 멈춥니다**(exit 10). 게이트는 이 실행이 지금까지 바꾼 파일과 초안 노드 요약을 `status`에 보이고, 기존과 같이 대화에 "승인" 뒤 `resume`(터미널이면 `approve`)으로 잇습니다. 거절은 `revise --feedback "<바꿀 점>"` — 피드백을 가지고 그 게이트의 초안 노드(`prd`·`policy_apply`)로 돌아가 다시 게이트에서 멈춥니다.
+- 쓰기 노드는 앞 게이트가 확정된 뒤에만 돕니다(`prd`는 요청이 곧 허락, `prototype`·`policy_apply`는 PRD 확정 뒤, `story`는 정책 확정 뒤). 읽기 노드(intake·research·persona_review)가 작업 트리를 바꾸면 멈춥니다.
+- 페르소나 검증은 intake가 요청에서 원한다고 판정할 때만 돕니다. 아니면 `persona_review_skipped`로 정책 반영에 갑니다.
+- review·investigate처럼 **커밋·push·PR을 하지 않습니다**. 시작 때 깨끗한 트리·작업 브랜치를 요구하지 않고, `done`이 이 실행이 바꾼 파일 목록(상태 `.plan.changed_files`)을 냅니다. 커밋은 사람이 저장소 규칙대로 합니다.
 
 <a id="design-polish"></a>
 

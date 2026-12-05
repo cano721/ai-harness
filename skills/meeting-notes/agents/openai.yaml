@@ -1,0 +1,4 @@
+interface:
+  display_name: "Meeting Notes"
+  short_description: "Turn a meeting memo or transcript into decisions, action items, policy sections to change, and open items."
+  default_prompt: "Use $meeting-notes to organize this meeting: $ARGUMENTS"

@@ -99,6 +99,25 @@ A scale says which gaps exist; it does not say which gap goes where. The rule do
 - Shadow: only if the elevation answer is layered or hybrid; 3–4 levels, each tied to a use (raised card, popover, modal).
 - Z-index: named layers (`--z-dropdown`, `--z-sticky`, `--z-modal`, `--z-toast`), never raw numbers in components.
 
+## Products sharing one system
+
+When several products use one design system, express each product as a mode on the brand axis (`theme-and-components.md` "More than one axis"). Split the tokens in two tiers:
+
+- **Shared**: primitives (the palette), spacing, radius, and the type scale are shared by every product mode. One definition, never redefined per mode.
+- **Per product mode**: semantic color tokens only. Every mode defines the same keys; only the primitive each key points to changes.
+- **Web**: `:root` holds the primitives, spacing, and the default semantic mapping; `[data-brand="<mode>"]` redefines semantic tokens only. A mode selector that sets a primitive or a `--space-*` value is a bug.
+- **DTCG**: one shared file for the `primitives` and `spacing` groups, plus one `semantic/<mode>.json` per mode with identical keys whose values are aliases into the shared primitives (`"$value": "{palette.blue.600}"`). Platform files are generated per mode from the shared file plus that mode's semantic file.
+
+```text
+tokens/
+  primitives.json      # palette, spacing, radius, type scale — shared
+  semantic/
+    <mode-a>.json      # color.accent → {palette.blue.600}
+    <mode-b>.json      # color.accent → {palette.green.600} — same keys
+```
+
+Check contrast for every mode × theme pair ("Contrast"); a mapping that passes in one mode can fail in another. Record the modes on the rule document's `브랜드 모드:` line.
+
 ## Token file by stack
 
 | Stack | Token file | Notes |

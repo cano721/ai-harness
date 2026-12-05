@@ -1,0 +1,4 @@
+interface:
+  display_name: "Persona UX Check"
+  short_description: "Walk a screen or prototype as each persona and report where they get stuck, read-only."
+  default_prompt: "Use $persona-ux-check to walk through this screen as our personas: $ARGUMENTS"
