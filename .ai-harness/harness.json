@@ -128,7 +128,7 @@
       "template_version": "0.108.0"
     },
     ".agents/skills/design-audit/SKILL.md": {
-      "content_sha256": "20e6af168affc82c62d795783b24b4f860a41779844506d14ed911c22256cc9e",
+      "content_sha256": "5b9b5c1a493a8f8f5f4358865fbe0e4a19f308f6c8b10d73f95092f9bcd134c8",
       "template_version": "0.108.0"
     },
     ".agents/skills/design-audit/references/design-skills.md": {
@@ -140,7 +140,7 @@
       "template_version": "0.108.0"
     },
     ".claude/skills/design-audit/SKILL.md": {
-      "content_sha256": "20e6af168affc82c62d795783b24b4f860a41779844506d14ed911c22256cc9e",
+      "content_sha256": "5b9b5c1a493a8f8f5f4358865fbe0e4a19f308f6c8b10d73f95092f9bcd134c8",
       "template_version": "0.108.0"
     },
     ".claude/skills/design-audit/references/design-skills.md": {

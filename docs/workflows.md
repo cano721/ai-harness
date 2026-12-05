@@ -40,6 +40,7 @@
 | 기획 저장소 안에서 코드 규칙을 적용할 경로 | `harness.json` `code_paths`(글롭 배열, `kind:"product"` 전용) | 팀(PR) |
 | 기획 저장소와 연결된 코드 저장소 | `harness.json` `code_repos`: `"workspace"` \| 경로 배열(`kind:"product"` 전용) | 팀(PR) |
 | 코드 저장소가 따르는 기획 저장소 | `harness.json` `product_repo`: `{path, policy_glob, branch:"same-as-code"}`(코드 저장소 전용). 있으면 Preflight가 같은 이름 브랜치의 정책을 먼저 읽고, `domain.md`는 정책 절 포인터와 구현만 적으며, docs-updater가 정책 쪽 변경을 제안한다. 경로가 이 PC에 없으면 경고만 한다(`harness-manifest.sh product-repo`, [설정](configuration.md#repo-kind)) | 팀(PR) |
+| 디자인 시스템 위치: `design_system` | `harness.json` `design_system`: `{rules, package, tokens}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서). 있으면 design-audit·design-screen·design-system-builder가 `## 디자인 점검`보다 먼저 이 위치를 읽는다(`harness-manifest.sh design-system`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 
 <a id="feature-delivery"></a>
 

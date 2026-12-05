@@ -524,4 +524,22 @@ assert_contains "$(<"$ROOT/skills/design-system-builder/SKILL.md")" "inside the 
 pass "design-audit axis E precedence with a UX writing rule document and the copy rule question limit (#533)"
 
 
+# design_system 위치(#768): design-audit·design-screen은 manifest design_system.rules를 `## 디자인 점검`보다 먼저 읽고,
+# 필드가 없으면 지금 순서 그대로다. 사본은 원본과 바이트 동일하다.
+DSL_AUDIT_FILE="$ROOT/templates/design-audit/SKILL.md"
+DSL_AUDIT="$(<"$DSL_AUDIT_FILE")"
+for phrase in design_system 'harness-manifest.sh design-system' 'product_repo:' 'git -C <product> show <branch>:<path>' \
+  "manifest \`design_system.rules\` → 없으면" "\`design_system\`이 없으면 이 단계는 건너뛴다" 'manifest를 쓰고 그 차이를 "참고한 파일"에 적는다'; do
+  assert_contains "$DSL_AUDIT" "$phrase" "design-audit reads design_system: $phrase"
+done
+for DSL_COPY in skills/design-screen/references/design-audit.md .claude/skills/design-audit/SKILL.md .agents/skills/design-audit/SKILL.md; do
+  cmp -s "$ROOT/$DSL_COPY" "$DSL_AUDIT_FILE" || fail "$DSL_COPY must match templates/design-audit/SKILL.md byte for byte"
+done
+DSL_RULE_ROW="$(grep '^| \*\*Rule document\*\*' "$ROOT/skills/design-screen/SKILL.md")"
+assert_contains "$DSL_RULE_ROW" 'design_system.rules' "design-screen rule document row reads the manifest"
+DSL_BEFORE="${DSL_RULE_ROW%%"## 디자인 점검"*}"
+assert_contains "$DSL_BEFORE" 'design_system.rules' "design-screen reads design_system before ## 디자인 점검"
+assert_contains "$(grep '^| \*\*Design system sources\*\*' "$ROOT/skills/design-screen/SKILL.md")" 'design_system' "design-screen sources row reads tokens and package"
+pass "design-audit and design-screen read the manifest design_system location first (#768)"
+
 finish_tests

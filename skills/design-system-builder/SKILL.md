@@ -27,7 +27,9 @@ Look, do not guess. Record what you find; it decides the mode and the output for
 
 - **Stack** → token file format and reference screen kind (table in `references/tokens.md`): plain CSS with server templates (Jinja, Thymeleaf, JSP, ERB, Blade), Tailwind v3 or v4, CSS-in-JS with a theme object, Flutter, Jetpack Compose, SwiftUI, or several of these at once.
 - **Existing design sources**, in the extraction priority order of `references/extract.md`: CSS custom properties, Tailwind config, CSS-in-JS theme, `tokens.json`, component library, global CSS, computed styles.
-- **Existing rule document** — `DESIGN.md`, `docs/design-system.md`, `docs/design/*.md`, or whatever `frontend.md`/`ui.md` points to.
+- **Manifest design system location** — when `.ai-harness/harness.json` exists, run `$ROOT/scripts/harness-manifest.sh design-system --root .` (`$ROOT` is the ai-harness plugin root). Its tab-separated lines name the rule document (`rules<TAB>repo<TAB><path>` in this repository, `rules<TAB>product_repo<TAB><path>` in the product repository), the design system package (`package<TAB><name>`, an installed dependency such as `node_modules/<name>`), and the token files (`tokens<TAB><path>`). They come before `frontend.md`/`ui.md`; when the two disagree, use the manifest and report the difference. A `product_repo:` rule document is read only, with `git -C <product> show <branch>:<path>` using the `product-repo` path and branch rule (same-name branch, else the default branch). If the command warns that the product repository is missing, fall back to the next source and say so in the report. Without `design_system`, nothing changes.
+  - In a product repository (`kind:"product"`), the rule document and token files may live in a package folder under `code_paths` (for example `packages/ui/`); write the outputs there when the manifest points there.
+- **Existing rule document** — the manifest `design_system.rules`, else `DESIGN.md`, `docs/design-system.md`, `docs/design/*.md`, or whatever `frontend.md`/`ui.md` points to.
 - **Existing reference screen** — a `/design-system` style page, a Storybook, a component gallery.
 - **Themes** in use (light only, light + dark, high contrast) and how the theme is switched (attribute, class, media query, platform API).
 - **Screens** — routes or templates grouped by what they are (list, detail, form, dashboard, auth, settings…). Axis A and D of the rule document need this.
@@ -111,6 +113,8 @@ Do not end with documents only. Say why the chosen place is blocked, then build 
 `.ai-harness/docs/frontend.md` (its `## 디자인 점검` section) and `.ai-harness/docs/ui.md` are protected, human-owned files. **Show the proposed diff and apply it only after the user approves.** Never edit `AGENTS.md` or harness workflows from this skill.
 
 If the project has a rule document and a reference screen but the harness does not yet run `design-audit` (no `design-system` in `.ai-harness/harness.json` `stacks`), tell the user that `/harness-init --reconfigure` can add it. Do not edit the manifest yourself.
+
+When the manifest `design_system.rules` is `product_repo:<path>`, this session works in the code repository and does not write to the product repository: present the proposed rule document change and list it in the report as `인계 — 기획 저장소, <path>`. When `design_system.package` is set, do not edit that package; hand the token or component change off the same way (`인계 — <package>`). When the manifest has no `design_system` and the outputs live somewhere the skills would not find by default, propose adding `design_system` (`rules`, `package`, `tokens`) in the report; the team adds it.
 
 ## 6. Verify before reporting
 

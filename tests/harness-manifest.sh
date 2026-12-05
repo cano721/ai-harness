@@ -240,4 +240,109 @@ for token in 'product-repo --root .' '보호 파일 후속 조치' '개선 diff'
 done
 pass "sync reports product_repo warnings and protected-file diffs"
 
+# design-system을 돌려 exit·stdout·stderr를 남긴다(#768).
+hmf_design_system() { # root
+  hmf_code=0
+  "$HMF" design-system --root "$1" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+
+# AC-M1 design_system이 없는 manifest는 validate·design-system 모두 조용하다.
+"$HMF" validate --root "$LEGACY_ROOT" >"$TEST_TMP/hmf.out" 2>&1 || fail "legacy manifest validates without design_system"
+assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "legacy validate stays silent"
+hmf_design_system "$LEGACY_ROOT"
+assert_eq 0 "$hmf_code" "design-system exit without the field"
+assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "design-system prints nothing without the field"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "design-system warns nothing without the field"
+pass "design-system is silent without design_system"
+
+# AC-M2 rules·package·tokens(배열)는 탭 구분 줄로, tokens 문자열은 한 줄로 나온다.
+DS_ROOT="$(hmf_project ds-full '{"design_system":{"rules":"docs/design-system.md","package":"@acme/ui","tokens":["src/tokens.css","tokens.json"]}}')"
+"$HMF" validate --root "$DS_ROOT" || fail "full design_system validates"
+hmf_design_system "$DS_ROOT"
+assert_eq 0 "$hmf_code" "design-system exit with full field"
+assert_eq "$(printf 'rules\trepo\tdocs/design-system.md\npackage\t@acme/ui\ntokens\tsrc/tokens.css\ntokens\ttokens.json')" "$(cat "$TEST_TMP/hmf.out")" "design-system prints rules, package, tokens lines"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "repo rules print no warning"
+DS_STR_ROOT="$(hmf_project ds-tokens-str '{"design_system":{"tokens":"src/tokens.css"}}')"
+hmf_design_system "$DS_STR_ROOT"
+assert_eq "$(printf 'tokens\tsrc/tokens.css')" "$(cat "$TEST_TMP/hmf.out")" "string tokens print one line"
+pass "design-system prints the location lines"
+
+# AC-M3 product_repo: 규칙 문서는 product_repo 출처로 나오고, 기획 저장소가 있으면 경고가 없다.
+DS_PR_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"design_system":{"rules":"product_repo:design/rules.md"}}'
+DS_PR_ROOT="$(hmf_project ds-linked/acme "$DS_PR_JSON")"
+mkdir -p "$TEST_TMP/ds-linked/acme-product"
+git -C "$TEST_TMP/ds-linked/acme-product" init -q
+"$HMF" validate --root "$DS_PR_ROOT" || fail "product_repo rules validate"
+hmf_design_system "$DS_PR_ROOT"
+assert_eq 0 "$hmf_code" "design-system exit with product_repo rules"
+assert_eq "$(printf 'rules\tproduct_repo\tdesign/rules.md')" "$(cat "$TEST_TMP/hmf.out")" "product_repo rules line"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "existing product repo prints no warning"
+pass "design-system resolves product_repo: rules"
+
+# AC-M4 기획 저장소가 없으면 같은 출력에 경고 한 줄, exit 0.
+DS_PR_MISSING_ROOT="$(hmf_project ds-missing/acme "$DS_PR_JSON")"
+hmf_design_system "$DS_PR_MISSING_ROOT"
+assert_eq 0 "$hmf_code" "design-system exit with missing product repo"
+assert_eq "$(printf 'rules\tproduct_repo\tdesign/rules.md')" "$(cat "$TEST_TMP/hmf.out")" "missing product repo keeps stdout"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path:" "missing product repo warns"
+assert_eq 1 "$(wc -l <"$TEST_TMP/hmf.err" | tr -d ' ')" "missing product repo warns once"
+pass "design-system warns and continues without the product repo"
+
+# AC-M5 design_system 형식 위반은 exit 1과 필드명이 든 stderr.
+hmf_invalid '{"design_system":["docs/a.md"]}' design_system "design_system array"
+hmf_invalid '{"design_system":"docs/a.md"}' design_system "design_system string"
+hmf_invalid '{"design_system":{}}' design_system "design_system empty object"
+hmf_invalid '{"design_system":{"rules":""}}' design_system.rules "rules empty"
+hmf_invalid '{"design_system":{"rules":"/abs.md"}}' design_system.rules "rules absolute"
+hmf_invalid '{"design_system":{"rules":"../x.md"}}' design_system.rules "rules dotdot"
+hmf_invalid '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"design_system":{"rules":"product_repo:"}}' design_system.rules "rules empty product_repo path"
+hmf_invalid '{"design_system":{"rules":"product_repo:a.md"}}' design_system.rules "rules prefix without product_repo"
+hmf_invalid '{"kind":"product","design_system":{"rules":"product_repo:a.md"}}' design_system.rules "rules prefix on product kind"
+hmf_invalid '{"design_system":{"package":""}}' design_system.package "package empty"
+hmf_invalid '{"design_system":{"tokens":[]}}' design_system.tokens "tokens empty array"
+hmf_invalid '{"design_system":{"tokens":[""]}}' design_system.tokens "tokens empty entry"
+hmf_invalid '{"design_system":{"tokens":"/abs"}}' design_system.tokens "tokens absolute"
+hmf_invalid '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"design_system":{"tokens":"product_repo:t.css"}}' design_system.tokens "tokens product_repo prefix"
+pass "invalid design_system exits 1 and names the field"
+
+# AC-M6 기획 저장소는 접두어 없는 rules를 쓸 수 있다.
+DS_PRODUCT_ROOT="$(hmf_project ds-product '{"kind":"product","design_system":{"rules":"design/rules.md"}}')"
+"$HMF" validate --root "$DS_PRODUCT_ROOT" || fail "product kind with plain rules validates"
+pass "product kind accepts plain design_system.rules"
+
+# AC-M7 design-system 인자 오류는 exit 2와 usage, usage에 design-system이 있다.
+code=0; "$HMF" design-system --root "$DS_ROOT" --path a >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "design-system with --path"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "design-system --path prints usage"
+code=0; "$HMF" design-system >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "design-system without --root"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "design-system" "usage lists design-system"
+BAD_DS_ROOT="$(hmf_project bad-ds '{"design_system":{}}')"
+hmf_design_system "$BAD_DS_ROOT"
+assert_eq 1 "$hmf_code" "design-system on invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: design_system" "design-system names the violation"
+pass "design-system exits 1 on invalid manifest and 2 on usage errors"
+
+# AC-M8 sync record는 design_system을 보존하고, 없으면 만들지 않는다.
+DS_KEEP_ROOT="$(hmf_project sync-keep-ds '{"project_id":"acme","level":"standard","integrations":["codex"],"design_system":{"rules":"docs/design-system.md","package":"@acme/ui","tokens":["src/tokens.css"]}}')"
+mkdir -p "$DS_KEEP_ROOT/.agents/skills/example"
+printf '%s\n' 'generated' >"$DS_KEEP_ROOT/.agents/skills/example/SKILL.md"
+DS_KEEP_BEFORE="$(jq -c '.design_system' "$DS_KEEP_ROOT/.ai-harness/harness.json")"
+"$ROOT/scripts/harness-sync-state.sh" record --root "$DS_KEEP_ROOT" --version 0.2.0 --file .agents/skills/example/SKILL.md
+assert_eq "$DS_KEEP_BEFORE" "$(jq -c '.design_system' "$DS_KEEP_ROOT/.ai-harness/harness.json")" "record keeps design_system"
+DS_NONE_ROOT="$(hmf_project sync-no-ds '{"project_id":"acme","level":"standard","integrations":["codex"]}')"
+mkdir -p "$DS_NONE_ROOT/.agents/skills/example"
+printf '%s\n' 'generated' >"$DS_NONE_ROOT/.agents/skills/example/SKILL.md"
+"$ROOT/scripts/harness-sync-state.sh" record --root "$DS_NONE_ROOT" --version 0.2.0 --file .agents/skills/example/SKILL.md
+assert_eq false "$(jq 'has("design_system")' "$DS_NONE_ROOT/.ai-harness/harness.json")" "record adds no design_system"
+pass "sync record preserves design_system and never adds it"
+
+# AC-D1 문서 계약: design_system 필드와 design-system 명령.
+for token in design_system 'product_repo:' 'harness-manifest.sh design-system'; do
+  assert_contains "$CONFIG_DOC" "$token" "configuration.md documents $token"
+done
+assert_contains "$WORKFLOWS_DOC" "| 디자인 시스템 위치: \`design_system\`" "workflows.md field table has design_system row"
+assert_contains "$SKILL_DOC" design_system "harness-init SKILL.md documents design_system"
+pass "docs describe the design_system manifest field"
+
 finish_tests

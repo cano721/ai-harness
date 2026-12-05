@@ -121,6 +121,9 @@ HM_IMPACT_HINT_DAYS=30
 
 // 코드 저장소
 "product_repo": { "path": "../acme-product", "policy_glob": "policies/**/*.md", "branch": "same-as-code" }
+
+// 두 종류 공통(선택): 디자인 시스템 위치
+"design_system": { "rules": "product_repo:design-system/rules.md", "package": "@acme/ui", "tokens": ["src/tokens.css"] }
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -129,10 +132,13 @@ HM_IMPACT_HINT_DAYS=30
 | `code_paths` | `kind:"product"`만 | 코드 규칙을 적용할 경로의 글롭 배열. 빈 문자열·절대 경로·`..` 세그먼트는 쓸 수 없습니다. 맞지 않는 경로는 기획 규칙 대상입니다 |
 | `code_repos` | `kind:"product"`만 | `"workspace"`(workspace 멤버 목록) 또는 경로 배열 |
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
+| `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
 - **기획 저장소 연결 읽기**: `scripts/harness-manifest.sh product-repo --root <저장소>`는 `product_repo`가 있으면 `path`(적힌 값 그대로)·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않습니다(exit 0). 상대 `path`는 저장소 루트 기준입니다. 그 경로가 이 PC에 없거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다.
+- **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소가 이 PC에 없으면 `product-repo`와 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
+- **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
 - `/harness-init`과 sync는 이 필드를 묻거나 쓰지 않고 그대로 보존합니다. sync는 `validate` 위반을 보고만 하고 manifest를 고치지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
   - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
