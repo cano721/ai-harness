@@ -246,7 +246,7 @@ fi
 # 3) 워크플로 러너: state.json 상태로 판정. state.json에는 프로세스 기록(pid)이 없어, 실행 폴더에 최근
 # RUNNER_STALE_MIN분 안에 바뀐 파일이 있는지로 살아 있는지 본다(노드 로그·progress.log가 도구 호출마다 쌓인다).
 # running인데 그 사이 기록이 없거나, 러너가 중간에 끝낸 incomplete·stop으로 멈춘 stopped는 '중단됨'(stall)이고 resume으로 이어 간다.
-# 중단됨인데 작업 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없어 끝남으로, BOARD_DAYS보다 오래됐으면 접는다(#775).
+# 작업 폴더가 지워졌으면 상태·PR과 무관하게 이어 갈 수 없어 끝남으로(PR 링크는 유지), BOARD_DAYS보다 오래됐으면 접는다(#615·#775·#801).
 # 결정 대기(needs_user_decision·await 노드·user_decision·waiting_approval)는 사람 필요지만, presented_at부터
 # DECISION_STALE_DAYS일이 지나면 막힘(decision_stale)으로 내린다. 모르는 status는 '작업 중'이 아니라 막힘으로 둔다(#564).
 # 같은 러너 폴더(runs/<러너>/)에 더 나중 실행(폴더명 사전순)이 있으면 앞선 미완료 실행은 대체된 것이라 끝남으로 내린다(#703).
@@ -277,7 +277,7 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
   fi
   # 작업 브랜치(#605): 기록이 없는 옛 상태 파일이고 끝나지도 도는 중도 아니면 저장소의 현재 브랜치를 쓴다. 보드가 그 브랜치의 PR로 판정한다.
   # 그 브랜치가 런이 만든 커밋(head ≠ start_head)을 담을 때만 쓴다. 폴더가 다른 브랜치로 바뀌었으면 상관없는 PR로 판정하게 된다(#615).
-  # 작업 폴더가 지워졌으면(gone) resume할 수 없어, PR 주소가 없는 한 끝남으로 정리한다(#615).
+  # 작업 폴더가 지워졌으면(gone) resume할 수 없어, 상태·PR과 무관하게 끝남으로 정리한다(#615·#775·#801).
   repo_branch=""
   gone=false
   IFS=$'\037' read -r st_status st_branch st_repo st_head st_start <<<"$(jq -r '[(.status // ""), (.branch // .publish.branch? // ""), (.repo // ""), (.head // ""), (.start_head // "")] | join("\u001f")' "$s" 2>/dev/null || true)"
@@ -338,10 +338,10 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
             {kind: "runner", project: $proj, cwd: .repo, state: "done", at: $at, title: $title,
              detail: "다음 실행으로 대체됨(\(.status) · 노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
           else empty end
-      elif $gone and (.publish.pr_url? // null) == null then
+      elif $gone then
         if (.finished_at // .started_at) >= $since then
           {kind: "runner", project: $proj, cwd: .repo, state: "done", at: (.finished_at // .started_at), title: $title,
-           detail: "작업 폴더가 지워져 이어 갈 수 없음(\(.status) · 노드 \(.node))", link: null, log: $path, cmd: null}
+           detail: "작업 폴더가 지워져 이어 갈 수 없음(\(.status) · 노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
         else empty end
       elif .status == "baseline_changed" then
         {kind: "runner", project: $proj, cwd: .repo, state: "needs_human", at: (.finished_at // .started_at), title: $title,
@@ -374,9 +374,6 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
       elif .status == "incomplete" or .status == "stopped" or (.status == "running" and $quiet) then
         (if .status == "running" then "no_activity" else .status end) as $why
         | if (.finished_at // .started_at) < $since then empty
-          elif $gone then
-            {kind: "runner", project: $proj, cwd: .repo, state: "done", at: (.finished_at // .started_at), title: $title,
-             detail: "작업 폴더가 지워져 이어 갈 수 없음(\(.status) · 노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}
           else
             {kind: "runner", project: $proj, cwd: .repo, state: "blocked", stall: $why, at: (.finished_at // .started_at), title: $title,
              detail: (if $why == "incomplete" then "노드 \(.node)에서 중단됨: \(.message // "이유 기록 없음")"
