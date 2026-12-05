@@ -20,6 +20,11 @@ assert_eq "$(git --git-dir "$(sy_remote)" rev-parse refs/heads/main)" "$(remote_
 assert_eq "$(remote_head)" "$(run_state '.base_syncs[0].to')" "the record names the pushed commit"
 assert_contains "$(<"$FAKE_LOG")" "gh merge https://github.com/acme/app/pull/7 --squash --match-head-commit $(remote_head)" "the merge is pinned to the synced head"
 assert_eq "0" "$(grep -c '^sync_base' "$FAKE_LOG" || true)" "a clean base merge does not call an agent"
+# sync_base는 fetch·검사·push 앞에 무엇을 기다리는지 진행 줄을 남긴다(#809).
+A1_PROGRESS="$(cat "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")/progress.log")"
+assert_contains "$A1_PROGRESS" "sync_base · waiting: fetch origin/main and origin/feat/add-feature" "sync_base announces the fetch"
+assert_contains "$A1_PROGRESS" "sync_base · waiting: checks on the merge commit" "sync_base announces the checks"
+assert_contains "$A1_PROGRESS" "sync_base · waiting: push " "sync_base announces the push"
 pass "a base conflict alone goes through sync_base, remote CI, and merge again"
 
 # A2: 실제 텍스트 충돌은 sync_base 에이전트 세션이 풀고, 러너가 표식이 없음을 확인한 뒤 merge 커밋을 만든다.
