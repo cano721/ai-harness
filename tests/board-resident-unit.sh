@@ -45,16 +45,25 @@ import resident as r
 stub, data, cwd = sys.argv[2], sys.argv[3], sys.argv[4]
 res = r.Residents(data, lambda: None, claude_bin=stub)
 
+import io
 class Fake:
-    def __init__(self, lines): self.stdout, self.pid = lines, 0
+    def __init__(self, lines): self.stdout, self.pid, self.stdin = lines, 0, io.StringIO()
     def wait(self): return 0
     def poll(self): return 0
 s = r.Session("11111111-1111-4111-8111-111111111111", cwd, None, "t")
 fake = Fake([json.dumps({"type": "control_request", "request_id": "x", "request": "not a dict"}) + "\n",
              json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "after"}]}}) + "\n"])
 s.proc = fake
-res._read(s, fake)
+err, sys.stderr = sys.stderr, io.StringIO()
+try:
+    res._read(s, fake)
+finally:
+    caught, sys.stderr = sys.stderr.getvalue(), err
 assert s.last_text == "after" and s.state == "ended", (s.last_text, s.state)  # 이상한 줄 뒤에도 계속 읽는다
+assert "AttributeError" not in caught, caught  # dict가 아닌 request도 예외 없이 처리한다
+sent = [json.loads(x) for x in fake.stdin.getvalue().splitlines()]
+assert sent and sent[0]["type"] == "control_response" and sent[0]["response"]["subtype"] == "error" \
+    and sent[0]["response"]["request_id"] == "x", sent  # 지원하지 않는 요청 응답을 돌려준다
 
 r.MAX_LIVE = 1
 one = res.start(cwd, "hello", "one")

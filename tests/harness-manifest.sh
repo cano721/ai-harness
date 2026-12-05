@@ -253,6 +253,21 @@ hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["unknown"]
 hmf_invalid '{"kind":"product","product":{"template":"t.md"}}' 'product.policy_glob: required' "product without policy_glob"
 pass "manifest product settings validate guards against their required fields"
 
+# #798 product.node_skills: policy_apply·story 노드 스킬 덮어쓰기(둘 다 선택, 비어 있지 않은 문자열).
+for skills in '{"policy_apply":"acme-policy-apply"}' '{"policy_apply":"acme-policy-apply","story":"acme-story"}'; do
+  NS_ROOT="$(hmf_project "node-skills-$RANDOM" "{\"kind\":\"product\",\"product\":{\"policy_glob\":\"p\",\"node_skills\":$skills}}")"
+  NS_CODE=0
+  "$HMF" validate --root "$NS_ROOT" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || NS_CODE=$?
+  assert_eq "0::" "$NS_CODE:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "valid node_skills $skills passes silently"
+done
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":"acme-story"}}' 'product.node_skills: must be an object {policy_apply, story}' "node_skills string"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":["acme-story"]}}' 'product.node_skills: must be an object {policy_apply, story}' "node_skills array"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"research":"acme-research"}}}' 'product.node_skills: unknown node "research" (allowed: policy_apply, story)' "node_skills unknown node"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"story":""}}}' 'product.node_skills.story: must be a non-empty string' "node_skills empty value"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"policy_apply":3}}}' 'product.node_skills.policy_apply: must be a non-empty string' "node_skills number value"
+hmf_invalid '{"product":{"policy_glob":"p","node_skills":{"story":"acme-story"}}}' 'product: allowed only with kind "product"' "node_skills on a code repository"
+pass "manifest product.node_skills validates node names and skill values (#798)"
+
 # design-system을 돌려 exit·stdout·stderr를 남긴다(#768).
 hmf_design_system() { # root
   hmf_code=0
@@ -372,5 +387,21 @@ hmf_invalid '{"issue_source":{"source":"github","state_labels":{"working":"harne
 LABELS_ROOT="$(hmf_project issue-labels '{"issue_source":{"source":"github","exclude_labels":[],"priority_labels":["p0","p1"],"state_labels":{"working":"in-progress","needs-review":"in-review"}}}')"
 "$HMF" validate --root "$LABELS_ROOT" || fail "issue_source label settings validate"
 pass "issue_source label settings are validated"
+
+# T13(#799) entrypoints: Claude 진입점 위치. {claude: ".claude/commands" | "none"} 객체만 받고 두 저장소 종류 공통이다.
+EP_ROOT="$(hmf_project entrypoints-none '{"entrypoints":{"claude":"none"}}')"
+code=0; out="$("$HMF" validate --root "$EP_ROOT")" || code=$?
+assert_eq 0 "$code" "entrypoints none validates"
+assert_eq "" "$out" "entrypoints none prints nothing"
+EP_DEFAULT_ROOT="$(hmf_project entrypoints-default '{"entrypoints":{"claude":".claude/commands"}}')"
+"$HMF" validate --root "$EP_DEFAULT_ROOT" || fail "entrypoints default location validates"
+EP_PRODUCT_ROOT="$(hmf_project entrypoints-product '{"kind":"product","entrypoints":{"claude":"none"}}')"
+"$HMF" validate --root "$EP_PRODUCT_ROOT" || fail "entrypoints on product kind validates"
+hmf_invalid '{"entrypoints":"none"}' 'entrypoints: must be an object {claude}' "entrypoints string"
+hmf_invalid '{"entrypoints":{"claude":"x"}}' 'entrypoints.claude: must be ".claude/commands" or "none"' "entrypoints unknown value"
+hmf_invalid '{"entrypoints":{"codex":"none"}}' 'entrypoints: unknown integration "codex" (allowed: claude)' "entrypoints unknown integration"
+# shellcheck disable=SC2016  # 백틱은 마크다운 리터럴, 확장 의도 아님
+assert_contains "$CONFIG_DOC" '| `entrypoints`' "configuration.md field table has entrypoints row"
+pass "entrypoints manifest field is validated"
 
 finish_tests

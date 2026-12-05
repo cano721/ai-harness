@@ -11,7 +11,7 @@
     "prd_approval": {"write": false, "actor": "human", "output": "approved_prd"},
     "prototype": {"write": true, "actor": "agent", "output": "prototype"},
     "persona_review": {"write": false, "actor": "agent", "role": "reviewer", "optional": true, "output": "persona_findings"},
-    "policy_apply": {"write": true, "actor": "agent", "skill": "policy-code-check", "output": "policy_changes"},
+    "policy_apply": {"write": true, "actor": "agent", "skill": "policy-sync", "output": "policy_changes"},
     "policy_approval": {"write": false, "actor": "human", "output": "approved_policy"},
     "story": {"write": true, "actor": "agent", "skill": "dev-request", "output": "dev_stories"},
     "done": {"write": false, "actor": "terminal", "output": "plan_handoff"},
@@ -36,7 +36,7 @@
     "Two human gates decide the product: prd_approval confirms the PRD and policy_approval confirms the policy changes. Both always stop for a person regardless of the approval mode; nothing after a gate runs until a person approves it.",
     "Only the drafting node feeds a gate: prd is the only node before prd_approval that writes, and policy_apply is the only node that enters policy_approval.",
     "research runs as the explorer role and never writes; persona_review is optional and runs as the reviewer role without writing.",
-    "policy_apply uses the policy-code-check skill and story uses the dev-request skill.",
+    "policy_apply uses the policy-sync skill and story uses the dev-request skill by default; a product repository manifest may name other skills for these two nodes in product.node_skills, and the runner applies them when it runs.",
     "Every artifact is saved where AGENTS.md says (the storage location rules); the run never commits, pushes, or opens a pull request, and done lists the changed files."
   ]
 }

@@ -43,9 +43,9 @@ jq -e '
   .nodes.research.role == "explorer"
   and .nodes.persona_review.role == "reviewer"
   and .nodes.persona_review.write == false
-  and .nodes.policy_apply.skill == "policy-code-check"
+  and .nodes.policy_apply.skill == "policy-sync"
   and .nodes.story.skill == "dev-request"
-' "$graph_path" >/dev/null || invalid "role/skill mapping (research=explorer, persona_review=reviewer, policy_apply=policy-code-check, story=dev-request)"
+' "$graph_path" >/dev/null || invalid "role/skill mapping (research=explorer, persona_review=reviewer, policy_apply=policy-sync, story=dev-request)"
 
 has_transition() {
   local from="$1" to="$2" when="${3:-}"

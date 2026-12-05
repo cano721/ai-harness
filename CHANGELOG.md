@@ -8,6 +8,26 @@
 
 ## Unreleased
 
+## v0.115.0 (2026-12-06)
+### 업데이트 후 해야 할 일
+
+- 기획 저장소는 `/ai-harness:harness-init --sync`로 `product-plan-graph.json`·`/product-plan`을 갱신합니다. (#798)
+
+### 새 기능
+
+- 기획 저장소 manifest `product.node_skills`로 `policy_apply`·`story` 단계가 쓸 스킬을 바꿀 수 있습니다. 그래프 러너가 실행할 때 반영하고, `harness-manifest.sh validate`가 형식을 검사합니다. (#798)
+- 저장소 `.claude-plugin/plugin.json`이 `.claude/commands`(또는 `.claude`)를 플러그인으로 내보내면 `/harness-init`이 하네스 진입점 위치를 묻습니다. manifest `entrypoints.claude: "none"`을 고르면 `.claude/commands` 진입점을 만들지 않고, sync가 그 파일을 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled`로 정리 제안), AGENTS.md에는 러너 직접 시작 명령이 실립니다 (#799)
+
+### 동작 변경
+
+- 기획 그래프(`/product-plan`)의 정책 반영 단계(`policy_apply`)가 기본으로 `/policy-sync` 스킬을 씁니다(이전 `/policy-code-check`). (#798)
+
+### 버그 수정
+
+- 워크플로 계약 검사와 러너가 한글 등 ASCII 밖 이름의 경로를 git 이스케이프 없이 원래 경로로 비교한다. 페르소나 쓰기 범위에 비ASCII 폴더를 넣어도 `write_scope_unmatched` 오탐이 나지 않고, 되돌림 검사·화면 변경 감지가 그런 파일을 놓치지 않는다. (#797)
+- 보드: 작업 폴더(worktree)가 지워진 러너는 PR이 있어도 결정 대기·실패·저장소 변경 멈춤 상태로 '할 일'·'막힘'에 남지 않고 '작업 폴더가 지워져 이어 갈 수 없음' 끝난 일로 내려갑니다(PR 링크는 유지). (#801)
+- 무인 러너(issue-auto·자동 harvest·sync·autofix) 안에서 돌린 `tests/run.sh`가 러너의 `HM_HARVEST_RUNNING`·`HM_INTERNAL_SESSION`을 물려받아 automation·autofix·workflow-merge 등 영역이 늘 실패하던 문제를 고쳤다. 테스트 하네스가 시작할 때 이 변수를 비운다. (#805)
+
 ## v0.114.0 (2026-12-05)
 ### 새 기능
 

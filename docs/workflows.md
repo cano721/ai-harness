@@ -41,6 +41,7 @@
 | 기획 저장소와 연결된 코드 저장소 | `harness.json` `code_repos`: `"workspace"` \| 경로 배열(`kind:"product"` 전용) | 팀(PR) |
 | 코드 저장소가 따르는 기획 저장소 | `harness.json` `product_repo`: `{path, policy_glob, branch:"same-as-code"}`(코드 저장소 전용). 있으면 Preflight가 같은 이름 브랜치의 정책을 먼저 읽고, `domain.md`는 정책 절 포인터와 구현만 적으며, docs-updater가 정책 쪽 변경을 제안한다. 경로가 이 PC에 없으면 경고만 한다(`harness-manifest.sh product-repo`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 | 디자인 시스템 위치: `design_system` | `harness.json` `design_system`: `{rules, package, tokens}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서). 있으면 design-audit·design-screen·design-system-builder가 `## 디자인 점검`보다 먼저 이 위치를 읽는다(`harness-manifest.sh design-system`, [설정](configuration.md#repo-kind)) | 팀(PR) |
+| 하네스 진입점 위치: `entrypoints` | `harness.json` `entrypoints`: `{claude: ".claude/commands" \| "none"}`(두 종류 공통). `"none"`이면 `.claude/commands/*` 진입점을 만들지 않고 sync가 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled` orphan), AGENTS.md에 러너 직접 시작 명령(`workflow-driver.sh start --workflow ...`)을 싣는다. `.claude-plugin/plugin.json`이 `.claude/commands`를 내보낼 때 init이 묻는다([설정](configuration.md#repo-kind)) | 팀(PR) |
 
 <a id="feature-delivery"></a>
 
@@ -328,9 +329,9 @@ stateDiagram-v2
 | prd_approval | 없음 | 사람 게이트 |
 | prototype | 프로토타입 파일 | — |
 | persona_review (선택) | 없음 | reviewer 역할 — 페르소나별 막힘 |
-| policy_apply | 정책 문서 | `policy-code-check` 스킬 |
+| policy_apply | 정책 문서 | `policy-sync` 스킬(manifest `product.node_skills.policy_apply`로 바꿀 수 있음) |
 | policy_approval | 없음 | 사람 게이트 |
-| story | 스토리 파일 | `dev-request` 스킬 |
+| story | 스토리 파일 | `dev-request` 스킬(manifest `product.node_skills.story`로 바꿀 수 있음) |
 
 [기획 그래프 계약](../templates/product-plan/references/product-plan-graph.json)은 `.ai-harness/workflows/product-plan-graph.json`으로 복사됩니다. 그래프 러너가 `start --workflow plan --request "<요청>"`(별칭 `product-plan`)로 실행합니다. 러너 계약:
 

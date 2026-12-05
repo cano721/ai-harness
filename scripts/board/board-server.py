@@ -52,6 +52,12 @@ POST /agenda/personal {t, source, id, personal}  할 일·답할 것 업무/개�
 GET  /agenda/settings?t&source    소스 설정 폼(#632): settings를 선언하고 연결된 소스의 필드·선택지(options)·현재값(get)
 POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검사(목록·범위·타입)하고 get 현재값에 합쳐 set 표준 입력으로.
                                  danger 필드를 켜거나 항목을 더하는데 confirm:true가 없으면 409 needs_confirm. 기록에 설정값은 남기지 않음
+GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 지원 여부(account_switch: {supported, host,
+                                 capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
+                                 (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다
+POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
+                                 검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
+                                 맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
 GET  /settings/skills?t=...      하네스 설정 > 스킬(#494): setup.sh list·design list 상태 + 진행 중 setup 세션. 끝난 세션은 지우고 다시 읽음
 POST /settings/skills/check {t, name}  setup.sh check(외부 API) — 버튼으로만, 결과(ok·at·error)만 기록
 POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 스킬 하나에 setup 세션(install·setup·remove)을 띄움.
@@ -73,6 +79,9 @@ import groups
 import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
 import agenda as hagenda  # noqa: E402
+import account_switch as haccount  # noqa: E402
+import account_host as hacchost  # noqa: E402
+import session_state as hsession  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
 import impact as himpact  # noqa: E402
@@ -164,15 +173,8 @@ def utc():
 
 
 def _orca_executable():
-    """화면 읽기 프로그램과 혼동하지 않도록 현재 세션용 Orca CLI만 고른다."""
-    configured = os.environ.get("ORCA_CLI_COMMAND")
-    if configured:
-        return configured
-    if os.environ.get("ORCA_DEV_REPO_ROOT") and shutil.which("orca-dev"):
-        return shutil.which("orca-dev")
-    if sys.platform.startswith("linux"):
-        return shutil.which("orca-ide")
-    return shutil.which("orca")
+    """화면 읽기 프로그램과 혼동하지 않도록 현재 세션용 Orca CLI만 고른다(판정은 session_state 한 곳)."""
+    return hsession.orca_executable()
 
 
 def log(entry):
@@ -728,18 +730,8 @@ def can_close(item):
     return closable(item) and item.get("status") == "idle" and item.get("state") in ("idle", "review")
 
 
-CLOSE_LEVELS = ("idle", "ask", "waiting", "busy")  # 가벼운 순. 화면은 이 수준으로 확인창을 고르고 정리 요청에 confirm으로 싣는다
-
-
-def close_level(item):
-    """정리 확인 수준: idle 쉬는 중·결과 확인 · ask 본문 질문 답 대기(프로세스 idle) · waiting 질문 도구·권한 요청 대기 · busy 작업 중."""
-    if not item.get("live"):
-        return "idle"
-    if item.get("status") == "busy" or item.get("state") == "running":
-        return "busy"
-    if item.get("status") != "idle" or item.get("permission"):
-        return "waiting"
-    return "ask" if item.get("ask") else "idle"
+CLOSE_LEVELS = hsession.CLOSE_LEVELS  # 판정은 계정 전환 실행기와 같은 공용 모듈(session_state)에 둔다(#738)
+close_level = hsession.close_level
 
 
 def _level_rank(level):
@@ -1595,7 +1587,33 @@ def settings_state():
         rows.append(row)
     return {"ok": True, "repos": rows, "config": hsettings.CONFIG,
             "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS},
+            "account_switch": hacchost.describe(),
             "idle_exit": idle_exit_state(cfg)}
+
+
+def account_switch_save(req):
+    """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제.
+    (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
+    host = hacchost.detect()
+    if not host or not host.can("select"):
+        return 409, {"ok": False, "message": "지원하는 세션 호스트를 찾지 못해 계정 자동 전환 설정을 저장하지 않았습니다."}
+    cfg, err = haccount.validate(req.get("settings"))
+    if err:
+        return 400, {"ok": False, **err}
+    try:
+        haccount.save_settings(cfg, DATA)
+    except OSError as e:
+        return 500, {"ok": False, "message": f"설정을 저장하지 못했습니다: {e.strerror or e}"}
+    res = {"ok": True, "message": "계정 자동 전환 설정을 저장했습니다.", "settings": cfg}
+    try:
+        out = subprocess.run(["bash", hautofix.SCHEDULE_SH, "install-account-switch"], capture_output=True, text=True, timeout=60)
+        res["schedule"] = {"install_rc": out.returncode, "install": ((out.stdout or "") + (out.stderr or "")).strip()[-600:]}
+        if out.returncode != 0:
+            res["message"] = "설정을 저장했습니다. 정기 실행 등록은 아래 안내를 확인하십시오."
+    except (OSError, subprocess.SubprocessError) as e:
+        res["schedule"] = {"install_rc": None, "install": str(e)[-600:]}
+        res["message"] = "설정을 저장했습니다. 정기 실행을 등록하지 못했습니다."
+    return 200, res
 
 
 def check_protection(repo):
@@ -2768,6 +2786,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, settings_state())
         if u.path == "/settings/skills":
             return self._send(200, skills_state())
+        if u.path == "/settings/account-switch":
+            return self._send(200, haccount.view(DATA))
         if u.path == "/repos":
             return self._send(200, known_repos())
         if u.path == "/impact":
@@ -2959,6 +2979,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, res)
         if path == "/settings/protection":
             return self._send(200, check_protection(req.get("repo")))
+        if path == "/settings/account-switch":
+            code, res = account_switch_save(req)
+            log({"action": "account_switch", "ok": res["ok"], "enabled": (res.get("settings") or {}).get("enabled"),
+                 "field": res.get("field"), "schedule_rc": (res.get("schedule") or {}).get("install_rc")})
+            return self._send(code, res)
         if path == "/settings/skills/check":
             res = SKILLS.check(req.get("name"))
             log({"action": "skill_check", "name": req.get("name") if isinstance(req.get("name"), str) else None,

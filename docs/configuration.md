@@ -107,6 +107,32 @@ HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안�
 HM_IMPACT_HINT_DAYS=30
 ```
 
+<a id="account-switch"></a>
+
+## Claude 계정 자동 전환 (보드 > 하네스 설정 > 개인)
+
+Orca에 Claude 계정을 여럿 등록해 쓰는 경우, 사용량에 따라 Orca의 Claude 계정을 자동으로 바꿉니다. 기본은 꺼져 있고, 계정 목록과 임계값에는 기본값이 없어 직접 채워야 켤 수 있습니다. `개인` 탭은 늘 보입니다. 지원하는 세션 호스트가 없으면 이 섹션에는 "이 기능은 지금 Orca에서만 동작합니다" 안내와 꺼진 상태만 보이고, 저장 요청은 거부됩니다(409, 설정 파일·정기 실행을 만들지 않음).
+
+**지원 범위**: 지금은 Orca 하나입니다. 실행기·보드는 호스트 경계(`scripts/board/account_host.py`의 계정 제공자·세션 제어기 인터페이스)만 보고, Orca를 부르는 코드는 `scripts/board/account_host_orca.py`에만 있습니다. 다른 세션 호스트는 같은 모양의 구현(`account_host_<이름>.py`)을 하나 더해 등록하면 지원할 수 있고, 감지 결과로 구현을 고릅니다. `python3 scripts/board/account_switch.py detect`가 감지 결과(`{supported, host, capabilities}`)를 냅니다.
+
+| 항목 | 뜻 |
+|---|---|
+| 자동 전환 | 켜면 LaunchAgent `com.ai-harness.account-switch`가 5분마다 실행기(`scripts/board/account_switch.py`)를 부릅니다. 끄면 등록을 내립니다. 보드 창을 닫아도 돕니다 |
+| 기본 계정·보조 계정 | `orca account list`의 계정에서 고릅니다. 보조 계정은 위·아래 버튼으로 순서를 정합니다 |
+| 전환 임계값(%) | 기본 계정 사용량이 이 값 이상이면 보조 계정으로 바꿉니다 |
+| 보조 계정 사용 임계값(%) | 사용량이 이 값 미만인 보조 계정만 고릅니다. 쓰던 보조 계정이 이 값에 닿으면 다음 보조 계정으로 넘어가고, 갈 곳이 없으면 그대로 둡니다 |
+| 기본 계정 복귀 임계값(%) | 보조 계정을 쓰는 동안 기본 계정 사용량이 이 값 미만이면 기본 계정으로 돌아갑니다. 전환 임계값보다 작아야 저장됩니다 |
+| 최소 유지 시간(분) | 마지막 전환 뒤 이 시간 안에는 어느 방향으로도 바꾸지 않습니다. 복귀 임계값 근처에서 사용량이 오르내려도 전환이 반복되지 않습니다 |
+| 작업 중이면 전환 미루기 | 턴이 도는 세션이 있으면 전환을 미룹니다. 처음 미룬 뒤 30분(고정)이 지나면 더 기다리지 않고 바꿉니다. 턴이 도는지는 아래 "바쁜 세션 판단"을 따릅니다 |
+| 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다 |
+
+- 사용자가 Orca 상태줄에서 손으로 계정을 바꾼 경우에는 재개를 보내지 않습니다. 현재 계정이 기본·보조 계정 어느 쪽도 아니면 실행기는 계정을 바꾸지 않습니다.
+- 설정은 `~/.ai-harness/account-switch.json`(권한 600)에 둡니다. 계정은 Orca의 ID가 아니라 이메일(없으면 라벨)로 저장하고 실행할 때마다 현재 ID를 다시 찾으므로, 계정을 다시 등록해 ID가 바뀌어도 설정이 유효합니다. 찾지 못한 계정은 건너뛰고 화면과 이력에 알립니다.
+- 상태와 이력은 `~/.ai-harness/account-switch/`(`state.json`·`history.jsonl`)에 둡니다. 화면은 최근 10건을 보입니다.
+- **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 세션(5시간)·주간 사용률 중 큰 값입니다. 둘 다 없거나 `ok`가 아니면(한도 초과·조회 실패 등) "알 수 없음"으로 보이고, 그 계정 때문에는 전환하지 않습니다(옮길 곳으로도 고르지 않습니다). 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
+- **바쁜 세션 판단**: 미루기와 재개 대상은 `claude agents --json`의 `status`(`busy`면 턴이 도는 중)로 봅니다. 상속한 환경(`CLAUDE_CONFIG_DIR`)으로 한 번, 기본·보조 계정의 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부릅니다. 이 판단은 세션 호스트와 무관합니다. 명령이 없거나 모두 실패하면 보드가 보는 세션 상태로 판단합니다. 재개는 호스트 터미널에 보내야 하므로 Orca 터미널에 붙은 세션 중 보드 세션 상태가 작업 중이거나 `claude agents`의 busy 항목과 pid·세션 id가 맞는 세션만 대상입니다.
+- macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
+
 <a id="repo-kind"></a>
 
 ## 저장소 종류 (`harness.json`)
@@ -124,6 +150,9 @@ HM_IMPACT_HINT_DAYS=30
 
 // 두 종류 공통(선택): 디자인 시스템 위치
 "design_system": { "rules": "product_repo:design-system/rules.md", "package": "@acme/ui", "tokens": ["src/tokens.css"] }
+
+// 두 종류 공통(선택): Claude 진입점 위치
+"entrypoints": { "claude": "none" }
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -131,9 +160,10 @@ HM_IMPACT_HINT_DAYS=30
 | `kind` | 모두 | `"code"`(생략 시 기본) \| `"product"` |
 | `code_paths` | `kind:"product"`만 | 코드 규칙을 적용할 경로의 글롭 배열. 빈 문자열·절대 경로·`..` 세그먼트는 쓸 수 없습니다. 맞지 않는 경로는 기획 규칙 대상입니다 |
 | `code_repos` | `kind:"product"`만 | `"workspace"`(workspace 멤버 목록) 또는 경로 배열 |
-| `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다 |
+| `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다. `node_skills`(#798, `{policy_apply, story}`, 둘 다 선택)는 기획 그래프의 `policy_apply`(기본 `policy-sync`)·`story`(기본 `dev-request`) 노드가 쓸 스킬 이름을 바꿉니다. 그래프 러너가 실행할 때 반영하고, 형식이 틀린 값은 러너가 무시하고 `harness-manifest.sh validate`가 알립니다. 이 필드는 러너가 실행할 때 노드 프롬프트에 적용되고, 그래프 파일(`product-plan-graph.json`)에는 기본값(`policy_apply=policy-sync`, `story=dev-request`)이 그대로 남습니다 |
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
 | `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
+| `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
@@ -141,6 +171,10 @@ HM_IMPACT_HINT_DAYS=30
 - **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소가 이 PC에 없으면 `product-repo`와 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
 - **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
 - `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
+- **진입점 위치(`entrypoints`)**: 저장소의 `.claude-plugin/plugin.json` `commands`가 `.claude/commands`(또는 `.claude` 전체)를 플러그인으로 내보내면 `/harness-init`이 그 사실(`scripts/existing-assets.sh scan`의 `plugin_exports_claude_commands`)을 보고 진입점 위치를 묻습니다 — `.claude/commands`에 만들면 하네스 진입점이 플러그인 명령으로 함께 배포됩니다. "진입점 없음"을 고르면 manifest에 `"entrypoints": {"claude": "none"}`을 씁니다. 감지되지 않으면 묻지 않고 필드도 쓰지 않습니다. `"none"`이면:
+  - `.claude/commands/*` 진입점을 만들지 않고, sync(`harness-sync-state.sh plan`)도 그 경로를 생성·갱신·drift(`approval_required`) 대상으로 보지 않습니다. 이전에 관리하던 진입점은 `orphaned`에 사유 `entrypoints_disabled`로 올라 사용자 확인 뒤 지우고 `forget`(또는 `exclude`)합니다.
+  - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
+  - `entrypoints`는 init(인터뷰 답)만 쓰고 sync는 보존합니다. 위치를 바꾸려면 이 필드만 고치고 다음 sync의 orphan 정리를 따릅니다. Codex 진입점(`.agents/skills/*`)과 `.claude/agents`·`.claude/skills`는 영향받지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
   - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
   - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.

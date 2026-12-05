@@ -24,9 +24,11 @@ Follow the graph nodes in order:
 4. **prd_approval** — Stop. A person confirms the PRD; approval mode never skips this gate.
 5. **prototype** — Build the prototype the PRD calls for.
 6. **persona_review** (optional) — Review the prototype as the reviewer persona from the user personas' point of view, without writing.
-7. **policy_apply** — Apply the policy changes with the `policy-code-check` skill.
+7. **policy_apply** — Apply the policy changes with the `policy-sync` skill.
 8. **policy_approval** — Stop. A person confirms the policy changes.
 9. **story** — Write the development requests with the `dev-request` skill.
+
+These are the default skills. A planning repository can name its own skills for `policy_apply` and `story` in `product.node_skills` of `.ai-harness/harness.json` (for example `{"policy_apply": "<skill>", "story": "<skill>"}`); the graph runner uses them when it runs.
 
 ## Graph runner
 
