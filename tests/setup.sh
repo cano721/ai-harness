@@ -189,6 +189,12 @@ if team_cmd apply confluence --sha "$(team_cmd list | jq -r '.skills[] | select(
 printf '<!-- ai-harness:team-rules:begin source="x" ref="" sha256="%s" -->\n' "$(printf '%064d' 0)" >"$TEAM_SRC/skills/sentry.md"
 if team_cmd diff sentry >/dev/null 2>&1; then fail "a source carrying a marker is accepted"; fi
 if team_cmd diff nope >/dev/null 2>&1; then fail "unknown skill accepted"; fi
+# 카탈로그 밖이라도 팀 규칙 파일을 읽는 플러그인 스킬(기획 스킬, #765)은 팀 규칙 대상이다.
+printf -- '- 정책 경로: docs/policy/**/*.md\n' >"$TEAM_SRC/skills/policy-lookup.md"
+assert_eq "policy-lookup:new" "$(team_cmd list | jq -r '.skills[] | select(.name=="policy-lookup") | "\(.name):\(.state)"')" "list includes plugin skills that read team rules (#765)"
+assert_contains "$(team_cmd diff policy-lookup)" "+- 정책 경로: docs/policy/**/*.md" "diff works for a plugin skill (#765)"
+assert_eq "applied" "$(team_cmd apply policy-lookup --sha "$(team_cmd list | jq -r '.skills[] | select(.name=="policy-lookup") | .sha256')" | jq -r '.action')" "apply works for a plugin skill (#765)"
+assert_contains "$(<"$SETUP_T/data/skills/policy-lookup.md")" "- 정책 경로: docs/policy/**/*.md" "plugin skill team block written (#765)"
 # 저장소 표식이 가리키지만 아직 가져오지 않은 원본은 원본마다 한 번 알린다.
 TEAM_REPO2="$SETUP_T/repo2"
 mkdir -p "$TEAM_REPO2/.ai-harness" "$SETUP_T/team2/skills"

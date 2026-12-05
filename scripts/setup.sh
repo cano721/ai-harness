@@ -85,6 +85,10 @@ foreign_entry() { [[ -L "$1" || (-e "$1" && ! -d "$1") ]]; }
 catalog_names() { jq -r '.skills[].name' "$CATALOG"; }
 in_catalog() { jq -e --arg n "$1" 'any(.skills[]; .name == $n)' "$CATALOG" >/dev/null; }
 catalog_version() { jq -r '.version' "$CATALOG"; }
+# 팀 규칙 대상: 카탈로그 스킬 + 카탈로그 밖이지만 ~/.ai-harness/skills/<name>.md를 읽는 플러그인 스킬(기획 스킬, #765).
+team_plugin_names() { printf '%s\n' policy-lookup policy-code-check dev-request; }
+team_names() { catalog_names; team_plugin_names; }
+is_team_target() { in_catalog "$1" || [[ $'\n'"$(team_plugin_names)"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 read_state() {
   if [[ -f "$STATE" ]] && jq -e 'type == "object"' "$STATE" >/dev/null 2>&1; then
@@ -1159,7 +1163,7 @@ team_err() { jq -cn --arg e "$1" --argjson d "$2" '$d + {error:$e}'; exit 1; }
 team_prepare() { # name disc
   local skills
   TEAM_NAME="$1"
-  in_catalog "$TEAM_NAME" || team_err "unknown skill" "$2"
+  is_team_target "$TEAM_NAME" || team_err "unknown skill" "$2"
   TEAM_SRC="$(jq -r '.source // empty' <<<"$2")"
   TEAM_REF="$(jq -r '.ref // ""' <<<"$2")"
   [[ -n "$TEAM_SRC" ]] || team_err "no team rules source" "$2"
@@ -1204,7 +1208,7 @@ command_team() {
         sha="$(sha256_stdin <"$f")"
         out="$(jq -c --arg n "$n" --arg sha "$sha" --arg p "$PROFILE_DIR/$n.md" --arg st "$(team_state "$PROFILE_DIR/$n.md" "$sha")" \
           '. + [{name:$n, sha256:$sha, profile:$p, state:$st}]' <<<"$out")"
-      done < <(catalog_names)
+      done < <(team_names)
       jq -c --argjson s "$out" '. + {skills:$s}' <<<"$disc"
       ;;
     diff)

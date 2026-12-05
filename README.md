@@ -65,6 +65,9 @@ flowchart LR
 | `/harness-update` | 설치 버전을 확인하고(`--check`), 명시하면 업데이트합니다(`--apply`). |
 | `/understand-change` | AI가 만든 변경이나 낯선 PR의 배경·흐름·위험·검증을 설명합니다(읽기 전용). |
 | `/explain-for` | 이해한 내용을 다른 청자에게 맞춰 다시 씁니다(읽기 전용). |
+| `/policy-lookup` | 기획 저장소 정책 질문에 원문 위치와 함께 답하고, 운영·다음 릴리즈 브랜치 차이를 보입니다(읽기 전용). |
+| `/policy-code-check` | 정책 하나나 한 릴리즈의 바뀐 정책을 절마다 연결된 코드와 대조해 판정 표로 보고합니다(정책·코드 무수정). |
+| `/dev-request` | 정책 절·PRD·화면·이슈를 모아 코드 저장소 `/implement-feature` 인계문을 만듭니다. |
 | `/board` | 세션·자동 실행·개인 설정을 한 화면에서 보는 [Harness Board](docs/board.md#board)를 엽니다. |
 | `/handsfree` | "헤이 클로드"로 시작한 말로 Claude Code 세션을 조작합니다(macOS·Orca). |
 | `/handsfree-ui` | 핸즈프리 상태 화면을 열어 들은 말과 설정을 보고 바꿉니다. |

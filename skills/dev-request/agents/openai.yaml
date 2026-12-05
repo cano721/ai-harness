@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dev Request"
+  short_description: "Turn policy sections, PRD, screens, and issues into an /implement-feature handoff for a code repository."
+  default_prompt: "Use $dev-request to write an /implement-feature handoff for the code repository from this material: $ARGUMENTS"

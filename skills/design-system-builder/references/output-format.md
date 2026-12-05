@@ -2,7 +2,7 @@
 
 ## Rule document
 
-Default path: `docs/design-system.md`. Use an existing path instead when the project already has a rule document or when `.ai-harness/docs/frontend.md` / `ui.md` names one.
+Path, in order: the manifest `design_system.rules` (`harness-manifest.sh design-system`; a `product_repo:` path is handed off, not written — SKILL.md §5); else an existing rule document or the one `.ai-harness/docs/frontend.md` / `ui.md` names; else the default `docs/design-system.md`. Token files likewise go to the manifest `design_system.tokens` paths when set.
 
 ### Required sections — the design-audit input contract
 
@@ -45,7 +45,7 @@ A project may add sections after these. It may not rename or drop a required one
 - 확인 대기: <count> — 목록은 마지막 보고에 있다
 - Figma 라이브러리: <file URL> (libraryKey <key>) — 생성 <YYYY-MM-DD>, 기준 <token file path>@<commit>   ← Figma output을 만든 경우
 - Figma 라이브러리: <kit URL> (libraryKey <key>) — 원천   ← Figma 키트가 값의 원천인 경우
-- 브랜드 모드: <mode names> — 화면별 기본: <rule> (변수 모드가 테마가 아니라 브랜드일 때만)
+- 브랜드 모드: <mode names> — 화면별 기본: <rule> (변수 모드가 테마가 아니라 브랜드일 때만. 한 시스템을 여러 제품이 나눠 쓰면 제품 모드를 이 줄에 적는다 — `tokens.md` "Products sharing one system")
 - 문구 규칙 미분리   ← `## 문구` is the full form because there is no UX writing rule document
 ```
 

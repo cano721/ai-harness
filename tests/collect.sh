@@ -837,4 +837,71 @@ find "$DUE_DATA/.backfill-due.lock" -depth -delete
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" "backfill-due.sh" "SessionStart schedules backfill"
 pass "scheduled background backfill"
 
+# 그래프 러너가 노드마다 띄우는 1턴 claude -p 세션은 CONTEXT 첫 줄로 식별한다(#771). session 이벤트에 runner{workflow,run}를 남기고
+# harvest --auto 판정(internal)과는 별개다. 러너가 아닌 세션에는 runner 키 자체가 없다. 표지 없는 예전 형식은 run이 null이다.
+RUNNER_FIX="$ROOT/tests/fixtures/runner"
+RUNNER_DATA="$TEST_TMP/runner-data"
+for runner_t in "$RUNNER_FIX"/claude/*.jsonl; do
+  HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-claude.sh" "$runner_t" "other"
+done
+HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-codex.sh" "$RUNNER_FIX/codex/rollout-2026-10-10T00-00-00-eeeeeeee-7710-4000-8000-000000000004.jsonl"
+runner_of() { jq -r 'select(.kind=="session") | "\(.runner.workflow // "-")|\(.runner.run // "null")|\(.internal)"' "$RUNNER_DATA/events/$1.jsonl"; }
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000001)" "runner node session carries workflow and run id and is not internal"
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000002)" "second node session of the same run carries the same run id"
+assert_eq "fix-bug|null|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000003)" "old-format runner session without a run marker has a null run"
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of codex-2026-10-10T00-00-00-eeeeeeee-7710-4000-8000-000000000004)" "Codex runner rollout carries runner too"
+assert_eq "false" "$(jq -r 'select(.kind=="session") | has("runner")' "$CLAUDE_EVENT")" "interactive Claude session has no runner key"
+assert_eq "false" "$(jq -r 'select(.kind=="session") | has("runner")' "$CODEX_EVENT")" "interactive Codex session has no runner key"
+RUNNER_INTERNAL="$TEST_TMP/runner-internal/ffffffff-7710-4000-8000-000000000005.jsonl"
+mkdir -p "${RUNNER_INTERNAL%/*}"
+jq -cR 'fromjson? // empty | if .uuid=="u1" then .message.content = "<command-name>/ai-harness:harvest</command-name>\n<command-args>service --auto</command-args>" else . end' "$CLAUDE_FIXTURE" >"$RUNNER_INTERNAL"
+HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-claude.sh" "$RUNNER_INTERNAL" "other"
+assert_eq "true|false" "$(jq -r 'select(.kind=="session") | "\(.internal)|\(has("runner"))"' "$RUNNER_DATA/events/claude-ffffffff-7710-4000-8000-000000000005.jsonl")" "auto-harvest internal session is internal and has no runner key"
+pass "extractors mark graph runner node sessions"
+
+# 비율 분모는 러너 노드 세션(1턴)이 빠지지 않게 실행 단위로 센다: 대화형 활성 세션 + 러너 run(구성원 중 하나라도 경유·대상·정보면 참).
+RUNNER_STATS_DATA="$TEST_TMP/runner-stats-data"
+mkdir -p "$RUNNER_STATS_DATA/events"
+runner_session() { # data sid turns runner-json [events-json...] — 프로젝트 svc
+  local data="$1" sid="$2" turns="$3" runner="$4"; shift 4
+  {
+    jq -cn --arg sid "$sid" --argjson t "$turns" --argjson r "$runner" \
+      '{v:1, src:"claude", sid:$sid, project:"svc", kind:"session", started:"2026-10-10T00:00:00Z",
+        ended:"2026-10-10T01:00:00Z", turns:$t, coverage:["workflow","doc_read","persona","file_edit"]}
+       + (if $r == null then {} else {runner:$r} end)'
+    for ev in "$@"; do
+      jq -cn --arg sid "$sid" --argjson e "$ev" '{v:1, src:"claude", sid:$sid, project:"svc", n:1} + $e'
+    done
+  } >"$data/events/claude-$sid.jsonl"
+}
+RUN_A='{"workflow":"fix-bug","run":"20261010T000000Z-1"}'
+RUN_OLD='{"workflow":"implement-feature","run":null}'
+runner_session "$RUNNER_STATS_DATA" i1 6 null '{"kind":"doc_read","target":".ai-harness/docs/testing.md"}' '{"kind":"file_edit","target":"/repo/src/b.ts"}'
+runner_session "$RUNNER_STATS_DATA" r1 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RUNNER_STATS_DATA" r2 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RUNNER_STATS_DATA" r3 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}' '{"kind":"file_edit","target":"/repo/src/app.ts"}'
+runner_session "$RUNNER_STATS_DATA" r4 1 "$RUN_OLD" '{"kind":"doc_read","target":".ai-harness/workflows/implement-feature.md"}'
+runner_session "$RUNNER_STATS_DATA" r5 1 "$RUN_OLD" '{"kind":"doc_read","target":".ai-harness/workflows/implement-feature.md"}'
+RUNNER_STATS="$(HARNESS_METRICS_DIR="$RUNNER_STATS_DATA" "$ROOT/scripts/stats.sh")"
+assert_contains "$RUNNER_STATS" "| 워크플로 경유 세션 | 67% (2/3) |" "runner node sessions count as one unit per run in the pass ratio"
+assert_contains "$RUNNER_STATS" "| 워크플로 대상 세션 경유 | 67% (2/3) |" "runner runs count in the target ratio"
+assert_contains "$RUNNER_STATS" "| 저장소 정보 활용 | 100% (3/3) |" "runner runs count in the repo info ratio"
+assert_contains "$RUNNER_STATS" "| svc | 67% (2/3) | 67% (2/3) | 100% (3/3) |" "per-project row uses run units"
+assert_contains "$RUNNER_STATS" "| 대화형 활성 세션 | 1 |" "interactive active session count is reported"
+assert_contains "$RUNNER_STATS" "| 러너 실행 (노드 세션) | 2 (5) |" "runner runs and node sessions are reported (old format groups by project, workflow and day)"
+pass "ratio denominators count graph runner runs as units"
+
+# 러너 run을 더해도 대화형 활성 세션 수는 그대로다 — 기존 RATIO 데이터에 러너 run을 얹어 비교한다.
+RATIO_RUNNER_DATA="$TEST_TMP/ratio-runner-data"
+cp -R "$RATIO_DATA" "$RATIO_RUNNER_DATA"
+interactive_row() { sed -n 's/^| 대화형 활성 세션 | \([0-9][0-9]*\) |$/\1/p' <<<"$1"; }
+RATIO_BASE_N="$(interactive_row "$(HARNESS_METRICS_DIR="$RATIO_DATA" "$ROOT/scripts/stats.sh")")"
+[[ -n "$RATIO_BASE_N" ]] || fail "baseline stats reports the interactive active session count"
+runner_session "$RATIO_RUNNER_DATA" rr1 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RATIO_RUNNER_DATA" rr2 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+RATIO_RUNNER_STATS="$(HARNESS_METRICS_DIR="$RATIO_RUNNER_DATA" "$ROOT/scripts/stats.sh")"
+assert_eq "$RATIO_BASE_N" "$(interactive_row "$RATIO_RUNNER_STATS")" "adding runner runs does not change the interactive active session count"
+assert_contains "$RATIO_RUNNER_STATS" "| 러너 실행 (노드 세션) | 1 (2) |" "added runner run shows up in the runner row"
+pass "runner runs leave the interactive count unchanged"
+
 finish_tests

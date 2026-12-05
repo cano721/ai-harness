@@ -1,0 +1,4 @@
+interface:
+  display_name: "Policy Lookup"
+  short_description: "Answer policy questions with source path, section, and branch, and show operating vs next release differences."
+  default_prompt: "Use $policy-lookup to answer this policy question with sources: $ARGUMENTS"

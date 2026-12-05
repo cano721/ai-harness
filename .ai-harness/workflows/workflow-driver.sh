@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# 프로젝트 워크플로 그래프(feature-delivery·bug-fix·review·design-polish·investigate·release)를 실행하는 그래프 러너. 모델이 아니라 이 스크립트가 전이를 정한다.
-#   - 워크플로: --workflow feature|bug-fix|review|polish|investigate|release(기본 feature)가 실행할 그래프를 고른다. resume·status는 실행 상태의 워크플로를 따른다.
+# 프로젝트 워크플로 그래프(feature-delivery·bug-fix·review·design-polish·investigate·release·product-plan)를 실행하는 그래프 러너. 모델이 아니라 이 스크립트가 전이를 정한다.
+#   - 워크플로: --workflow feature|bug-fix|review|polish|investigate|release|plan(기본 feature)가 실행할 그래프를 고른다. resume·status는 실행 상태의 워크플로를 따른다.
 #   - release(태그 방식 릴리스, manifest release_policy): plan(버전 확정) → approval → prepare(러너가 origin/<source>에서 릴리스 브랜치를 따고
 #     prepare_cmd·커밋·checks) → publish(PR, base는 release_policy.base) → remote_ci. 개인 단계 merge·deploy면 merge(merge commit만) →
 #     post_merge_verify → release(notes_cmd 노트로 태그·릴리스, 노트가 비면 만들지 않는다) → verify(deploy만) → record → sync(main → develop
 #     ff 판정, 명령은 사람 몫) → done. source가 움직이면 revalidate가 push 전에는 rebase, push 뒤에는 merge로 따라잡고 checks를 다시 돈다.
 #     실패는 수리하지 않고 사람에게 넘긴다. 러너는 force push와 source·base 직접 push를 하지 않는다.
+#   - plan(기획 흐름, product-plan 그래프, 별칭 product-plan): intake → research(explorer) → prd → prd_approval(사람) → prototype →
+#     (요청이 원하면) persona_review(reviewer) → policy_apply(policy-code-check) → policy_approval(사람) → story(dev-request) → done.
+#     두 사람 게이트는 승인 모드와 상관없이 늘 멈추고(approve·resume으로 잇고, revise는 초안 노드로 돌아간다), 커밋·push·PR은 하지 않는다.
+#     산출물은 AGENTS.md의 저장 위치 규칙대로 작업 트리에 남고 done이 바뀐 파일 목록을 낸다.
 #   - investigate(원인 조사): 코드를 고치지 않고 승인 대기 없이 끝난다. baseline(기준 커밋)·handoff(fix-bug 시작 명령)는 이 스크립트가 직접 정하고,
 #     report 노드가 낸 보고는 이 스크립트가 저장소 밖(~/.ai-harness/investigations/<저장소>/)에 쓴다.
 #   - polish(기존 화면 품질 개선): measure(브라우저 캡처·design-audit 채점) → diagnose(독립 비평, 고칠 목록) → approval(사람이 항목 선택,
@@ -94,7 +98,7 @@ fi
 
 usage() {
   cat >&2 <<'EOF'
-usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|investigate|release] [options]
+usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|investigate|release|plan] [options]
 
   start   --request "<요청>" | --request-file <file>   계획 노드를 실행하고 승인 대기에서 멈춘다
           | --issue <번호|#번호|Jira 키|URL>             feature·bug-fix만: 플러그인의 이슈 소스 어댑터(scripts/issue-source.sh)로 이슈를 읽어 제목·출처·수용 기준과
@@ -137,9 +141,10 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
                                                         exit 0 깨끗함 · 1 되돌림 있음(한 줄에 하나) · 2 사용법 오류·ref 없음
 
   워크플로: feature(기능 개발, 기본) · bug-fix(버그 수정) · review(변경 검토) · polish(기존 화면 품질 개선) · investigate(수정 전 원인 조사)
-          · release(태그 방식 릴리스 — manifest release_policy가 있어야 시작한다).
+          · release(태그 방식 릴리스 — manifest release_policy가 있어야 시작한다) · plan(기획 흐름, 별칭 product-plan).
           start의 --request는 각각 기능 요청·버그 보고·검토 대상(PR, 브랜치, diff)·다듬을 화면·조사할 버그 보고다.
           investigate는 코드를 고치지 않고 승인 대기 없이 끝나며, 보고를 ~/.ai-harness/investigations/<저장소>/에 남긴다.
+          plan은 PRD 확정(prd_approval)·정책 반영 확정(policy_approval)에서 승인 모드와 상관없이 늘 멈추고, 커밋·push·PR 없이 끝난다.
   공통: [--run <id>] (기본: 이 저장소의 최근 실행, --workflow가 있으면 그 워크플로의 최근 실행) [--repo <dir>] [--runtime codex|claude]
         start의 노드 런타임: --runtime > ~/.ai-harness/config의 HM_RUNTIME_REPOS(저장소별) > HM_RUNTIME(claude|codex)
         > 부른 런타임(Claude Code·Codex) > integrations에 설치된 것이 하나 > 설치된 CLI가 하나. 못 정하면 exit 2.
@@ -226,6 +231,7 @@ case "$WORKFLOW" in
   review) ;;
   polish|design-polish) WORKFLOW=polish ;;
   investigate|release) ;;
+  plan|product-plan) WORKFLOW=plan ;;
   *) printf 'unknown workflow: %s\n' "$WORKFLOW" >&2; usage ;;
 esac
 # 릴리스 버전은 릴리스를 시작할 때만 받는다. 형식은 x.y.z(태그 접두어는 release_policy.tag_prefix가 붙인다).
@@ -556,6 +562,7 @@ case "$WORKFLOW" in
   polish) GRAPH_NAME=design-polish-graph.json TEMPLATE=design-polish BRIEF_TITLE="Polish fix list" UI_UNVERIFIED="screens unmeasured" ;;
   investigate) GRAPH_NAME=investigate-graph.json TEMPLATE=investigate BRIEF_TITLE="Investigation report" UI_UNVERIFIED="investigation" ;;
   release) GRAPH_NAME=release-graph.json TEMPLATE=release BRIEF_TITLE="Release plan" UI_UNVERIFIED="release" ;;
+  plan) GRAPH_NAME=product-plan-graph.json TEMPLATE=product-plan BRIEF_TITLE="Plan gate" UI_UNVERIFIED="plan" ;;
 esac
 # 고칠 항목 선택은 polish의 고칠 목록에만 있다.
 [[ -z "$SELECT" || ( "$CMD" == revise && "$WORKFLOW" == polish ) ]] \
@@ -575,15 +582,17 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
     (.nodes | to_entries[] | .value as $v | ["N", .key, $v.write, ($v.browser // false), ($v.network // $v.browser // false),
-      ($v.commands // $v.network // $v.browser // false), ($v.reads_run // false), ($v.commands == true)])
+      ($v.commands // $v.network // $v.browser // false), ($v.reads_run // false), ($v.commands == true)]),
+    (.nodes | to_entries[] | select(.value.role or .value.skill) | ["R", .key, (.value.role // ""), (.value.skill // "")])
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
-GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_AUDIT_PASS=90
+GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
 while IFS=$'\037' read -r kind a b c d e f g; do
   case "$kind" in
     L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
+    R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
     N) GRAPH_NODES+="$a"$'\t'"$b"$'\t'"$c"$'\t'"$d"$'\t'"$e"$'\t'"$f"$'\n'
        [[ "$g" != true ]] || GRAPH_COMMANDS_TRUE+="$a"$'\n' ;;
   esac
@@ -1393,8 +1402,15 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
   # 승인 여부와 지켜야 할 HEAD를 에이전트 전에 jq 한 번에 읽는다(#640). .head는 이 러너만 옮기고 에이전트가 도는 동안에는 옮기지 않는다.
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
   if [[ "$writable" == true ]]; then
-    [[ "$rn_approved" == true ]] \
-      || finish invariant_violation "write node '$node' reached without approval of the current brief"
+    if [[ "$WORKFLOW" == plan ]]; then
+      # plan의 쓰기 노드는 앞 사람 게이트(prd_approval·policy_approval)의 확정 뒤에만 돈다. PRD 초안(prd)은 요청이 곧 허락이다.
+      rn_approved="$(plan_gate_before "$node")"
+      [[ -z "$rn_approved" || "$(state "(.plan_gates // {}) | has(\"$rn_approved\")")" == true ]] \
+        || finish invariant_violation "write node '$node' reached before a person confirmed $rn_approved"
+    else
+      [[ "$rn_approved" == true ]] \
+        || finish invariant_violation "write node '$node' reached without approval of the current brief"
+    fi
     run_agent "$@"
     guard_head "$node" "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'none')" "$rn_head"
   else
@@ -1631,6 +1647,17 @@ brief_context() {
 print_brief() {
   printf '== %s · run %s ==\n\n' "$BRIEF_TITLE" "$RUN_ID"
   cat "$RUN/brief.md"
+  if [[ "$WORKFLOW" == plan ]]; then
+    # plan 게이트는 검증 명령이 없다. 무엇을 확정하는지와 잇는 방법만 보인다.
+    cat <<EOF
+
+== 다음 ==
+확정: 위 파일을 읽고 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve). 이 게이트는 승인 모드(HM_APPROVAL)와 상관없이 사람이 확정한다
+수정: 바꿀 점을 말하면 revise --feedback "<바꿀 점>"으로 $(plan_draft_node "$(state .node)") 노드부터 다시 만든다
+EOF
+    workspace_hint
+    return
+  fi
   printf '\n== 드라이버가 직접 실행할 검증 ==\n'
   # 상태의 검증 명령과 Brief의 열린 질문을 jq 한 번에 낸다(#640). Brief 출력이 없으면 질문 없이 검증 명령만 낸다.
   local pb_args=(--argjson pb_b '[]')
@@ -2942,7 +2969,8 @@ post_merge_verify() {
   go post_merge_verify post_merge_verified
 }
 
-CONTEXT="Read AGENTS.md, .ai-harness/workflows/$TEMPLATE.md, .ai-harness/workflows/$GRAPH_NAME and the project docs they select before anything else."
+# 끝의 run 표지는 /metrics가 노드 세션을 run 하나로 묶는 키다 — extract-claude.jq·extract-codex.sh의 runner_prompt와 문장을 맞춘다.
+CONTEXT="Read AGENTS.md, .ai-harness/workflows/$TEMPLATE.md, .ai-harness/workflows/$GRAPH_NAME and the project docs they select before anything else. (workflow run $RUN_ID)"
 
 BRIEF_SCHEMA="$RUN/brief-schema.json"
 REVIEW_SCHEMA="$RUN/review-schema.json"
@@ -3600,6 +3628,88 @@ release_finish() {
     + (if $r.stopped_because then "; stopped: " + $r.stopped_because else "" end)')"
 }
 
+# ---- plan(기획 흐름, product-plan 그래프, #766) ----
+# 요청 → 리서치 → PRD → (사람: PRD 확정) → 프로토타입 → (선택) 페르소나 검증 → 정책 반영 → (사람: 정책 확정) → 스토리.
+# 두 사람 게이트는 승인 모드와 상관없이 늘 멈춘다. 커밋·push·PR은 하지 않고, 산출물은 AGENTS.md의 저장 위치 규칙대로 작업 트리에 남는다.
+plan_gate_before() { # write node → 그 노드 전에 사람이 확정해야 하는 게이트(없으면 빈 값)
+  case "$1" in
+    prd) ;;
+    story) printf 'policy_approval' ;;
+    *) printf 'prd_approval' ;;
+  esac
+}
+plan_draft_node() { # gate → 그 게이트가 확정하는 초안 노드(revise가 돌아가는 곳)
+  case "$1" in
+    prd_approval) printf 'prd' ;;
+    policy_approval) printf 'policy_apply' ;;
+  esac
+}
+plan_role_skill() { # node → "<role>\t<skill>" (그래프 노드의 role·skill, 없으면 빈 값)
+  local rest
+  if [[ "$GRAPH_ROLES" == *$'\n'"$1"$'\t'* ]]; then
+    rest="${GRAPH_ROLES#*$'\n'"$1"$'\t'}"
+    printf '%s' "${rest%%$'\n'*}"
+  else
+    printf '\t'
+  fi
+}
+plan_changed_files() { # → 이번 실행이 시작한 뒤 바뀐 파일(한 줄에 하나)
+  local start
+  start="$(state '.plan.start_tree // ""')"
+  [[ -n "$start" ]] || return 0
+  git -C "$REPO" diff --name-only "$start" "$(worktree_tree)" 2>/dev/null || true
+}
+plan_prompt() { # node instructions
+  local node="$1" role skill persona=""
+  IFS=$'\t' read -r role skill <<<"$(plan_role_skill "$node")"
+  printf '%s\n\nYou are the %s node of the product-plan graph.' "$CONTEXT" "$node"
+  [[ -z "$role" ]] || printf ' Act as the project'\''s %s role (.ai-harness/agents/%s.md).' "$role" "$role"
+  [[ -z "$skill" ]] || printf ' Use the %s skill for this step.' "$skill"
+  printf '\n%s\n' "$2"
+  printf 'Save every artifact where AGENTS.md says: follow its 저장 위치 결정 순서, 찾는 순서, and 이름 규칙 sections. When they do not settle where an artifact goes, do not guess; say so in your output. Do not commit, push, or open a pull request; the run leaves its changes in the working tree for a person.\n'
+  [[ "$(state '.plan.persona_review // false')" != true || ! -f "$RUN/persona_review.out" || "$node" != policy_apply ]] \
+    || persona="$(printf '\nPersona review findings:\n%s\n' "$(<"$RUN/persona_review.out")")"
+  printf '\nRequest:\n%s\n' "$(state .request)"
+  [[ ! -f "$RUN/research.out" || "$node" == intake || "$node" == research ]] || printf '\nResearch from the research node:\n%s\n' "$(<"$RUN/research.out")"
+  printf '%s' "$persona"
+  [[ "$(state '.feedback // ""')" == "" ]] || printf '\nRevise it with this feedback from the person:\n%s\n' "$(state .feedback)"
+}
+plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다. HM_APPROVAL=auto여도 멈춘다
+  local gate="$1" g_presented g_approved files evidence
+  IFS=$'\037' read -r g_presented g_approved <<<"$(state_fields '(.plan_gate // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring))')"
+  if [[ "$g_presented" != "$gate" ]]; then
+    files="$(plan_changed_files)"
+    {
+      printf '# %s — %s\n\n' "$gate" "$(if [[ "$gate" == prd_approval ]]; then printf 'PRD 확정'; else printf '정책 반영 확정'; fi)"
+      printf '이 실행이 지금까지 바꾼 파일(커밋하지 않음):\n'
+      if [[ -n "$files" ]]; then printf '%s\n' "$files" | sed 's/^/- /'; else printf -- '- (없음)\n'; fi
+      printf '\n## %s 노드 요약\n\n%s\n' "$(plan_draft_node "$gate")" "$(cat "$RUN/$(plan_draft_node "$gate").out" 2>/dev/null)"
+    } >"$RUN/brief.md"
+    jq -n --arg g "$gate" --arg f "$files" '{gate: $g, artifacts: ($f | split("\n") | map(select(length > 0)))}' >"$RUN/brief.json"
+    state_set '.plan_gate = $g | .presented_at = $t | .brief_hash = $h | .plan.artifacts = $b[0].artifacts' --arg g "$gate" --arg t "$(now_utc)" \
+      --arg h "$({ printf '%s\n' "$gate"; cat "$RUN/brief.md"; } | git hash-object --stdin)" --slurpfile b "$RUN/brief.json"
+    g_approved=false
+  fi
+  if [[ "$g_approved" != true ]]; then
+    evidence="$(transcript_approval "$(state .presented_at | cut -c1-19)" | head -n 1)"
+    [[ -n "$evidence" ]] && record_approval "$evidence" && g_approved=true
+  fi
+  if [[ "$g_approved" == true ]]; then
+    go "$gate" user_explicitly_approved '.plan_gates[$pg_g] = .approval | .plan_gate = null' --arg pg_g "$gate"
+    return
+  fi
+  state_set '.status = "waiting_approval"'
+  print_brief
+  log "waiting for a person at $gate (always, whatever the approval mode): run $RUN_ID"
+  exit "$(status_exit_code waiting_approval)"
+}
+plan_finish() {
+  local files
+  files="$(plan_changed_files)"
+  state_set '.plan.changed_files = ($f | split("\n") | map(select(length > 0)))' --arg f "$files"
+  finish "done" "plan finished; nothing was committed or pushed. Changed files: $(if [[ -n "$files" ]]; then printf '%s' "$files" | paste -sd ',' - | sed 's/,/, /g'; else printf '(none)'; fi). Review them and commit as the project's git rules say"
+}
+
 execute() {
   local node awaiting_node brief gap
   while :; do
@@ -3616,6 +3726,7 @@ execute() {
           finish fix_list "critique only — the project has no design rule document and reference screen to score against, so nothing was changed. Fix list: $RUN/brief.md (captures: $(state .baseline.evidence_dir)). To polish with scoring, create the rules with /ai-harness:design-system-builder, or when they already exist enable the design-system stack with /harness-init --reconfigure, then start again" ;;
         done)
           [[ "$WORKFLOW" != release ]] || release_finish
+          [[ "$WORKFLOW" != plan ]] || plan_finish
           if [[ "$WORKFLOW" == investigate ]]; then
             finish "done" "$(state '(.investigation_report // {}) as $r
               | ("investigation report: " + ($r.path // "") + (if ($r.comment // "") != "" then "; comment draft: " + $r.comment else "" end)) as $files
@@ -4401,6 +4512,70 @@ $(brief_context)"
       post_merge_verify)
         post_merge_verify
         ;;
+      intake)
+        # 시작 때의 작업 트리를 남겨 게이트·done이 이 실행이 바꾼 파일만 보이게 한다.
+        [[ -n "$(state '.plan.start_tree // ""')" ]] || state_set '.plan.start_tree = $t' --arg t "$(worktree_tree)"
+        cat >"$RUN/intake-schema.json" <<'EOF'
+{"type":"object","additionalProperties":false,"required":["status","summary","persona_review","questions"],
+ "properties":{"status":{"type":"string","enum":["clear","unclear"]},"summary":{"type":"string"},
+  "persona_review":{"type":"boolean"},"questions":{"type":"array","items":{"type":"string"}}}}
+EOF
+        run_node intake intake "$(plan_prompt intake "Do not edit any file. Restate the request below as a planning goal: the problem, who it is for, the outcome, and the constraints it names.
+status: clear when the request is enough to research and draft a PRD; unclear when a person must answer first (put the questions in questions).
+persona_review: true only when the request asks to validate the prototype with personas (persona review, user personas, 페르소나 검증); otherwise false.
+Return only JSON matching the schema.")" "$RUN/intake-schema.json"
+        jq -e '(.status | IN("clear", "unclear")) and (.persona_review | type) == "boolean" and (.questions | type) == "array"' "$RUN/intake.out" >/dev/null 2>&1 \
+          || finish incomplete "intake output does not match the schema ($RUN/intake.out)"
+        if [[ "$(jq -r .status "$RUN/intake.out")" == unclear ]]; then
+          state_set '.findings = (["the request needs answers before planning: " + $i[0].summary] + $i[0].questions) | .needs_user_decision = true' --slurpfile i "$RUN/intake.out"
+          go intake request_unclear
+          continue
+        fi
+        go intake "" '.plan.persona_review = $i[0].persona_review' --slurpfile i "$RUN/intake.out"
+        ;;
+      research)
+        run_node research research "$(plan_prompt research "Do not edit any file. Collect the facts the PRD needs: the existing policy documents, templates, and earlier PRDs or stories this request touches (path and section), the code repositories or paths AGENTS.md links when behavior must be checked, and what is still unknown. Cite every fact with its file and section; do not invent one.")"
+        go research ""
+        ;;
+      prd)
+        run_node prd prd "$(plan_prompt prd "Write or update the PRD for the request from the research below, in the project's PRD template when AGENTS.md or the docs name one. Then report the PRD path and a short summary of its decisions and open questions.")"
+        go prd "" '.feedback = null | .plan_gate = null'
+        ;;
+      prd_approval|policy_approval)
+        plan_gate "$node"
+        ;;
+      prototype)
+        run_node prototype prototype "$(plan_prompt prototype "Build the prototype the confirmed PRD calls for (screens, flows, or sample data), where AGENTS.md says prototypes go. Report its paths and how to open it.
+
+Confirmed PRD (prd node summary):
+$(cat "$RUN/prd.out" 2>/dev/null)")"
+        if [[ "$(state '.plan.persona_review // false')" == true ]]; then
+          go prototype persona_review_requested
+        else
+          go prototype persona_review_skipped
+        fi
+        ;;
+      persona_review)
+        run_node persona_review persona_review "$(plan_prompt persona_review "Do not edit any file. Walk through the prototype below as each persona the PRD or the project docs define, and list what blocks or confuses each one, with the screen or step. Do not fix anything.
+
+Prototype (prototype node summary):
+$(cat "$RUN/prototype.out" 2>/dev/null)")"
+        go persona_review ""
+        ;;
+      policy_apply)
+        run_node policy_apply policy_apply "$(plan_prompt policy_apply "Apply the confirmed PRD to the policy documents (the files the manifest policy_glob covers), in the project's policy template. Check each changed rule against the linked code with the skill and record where the code differs. Report every policy file you changed and the differences you found.
+
+Confirmed PRD (prd node summary):
+$(cat "$RUN/prd.out" 2>/dev/null)")"
+        go policy_apply "" '.feedback = null | .plan_gate = null'
+        ;;
+      story)
+        run_node story story "$(plan_prompt story "Write the development requests (stories) for the confirmed policy changes below with the skill, one per change a developer can pick up, each pointing at its policy section. Do not file them in an issue tracker; save them as files. Report their paths.
+
+Confirmed policy changes (policy_apply node summary):
+$(cat "$RUN/policy_apply.out" 2>/dev/null)")"
+        go story ""
+        ;;
       *) finish invariant_violation "the driver has no handler for graph node '$node'" ;;
     esac
   done
@@ -4595,7 +4770,7 @@ case "$CMD" in
     # review·investigate는 커밋하지 않는다. 병합·자동화 단계·시작 검사(깨끗한 트리·기준 브랜치)는 체크포인트 커밋을 위한 것이라 건너뛴다.
     # 쓰기는 노드마다 하는 지문 비교가 막는다.
     commits_workflow=1
-    [[ "$WORKFLOW" != review && "$WORKFLOW" != investigate ]] || commits_workflow=""
+    [[ "$WORKFLOW" != review && "$WORKFLOW" != investigate && "$WORKFLOW" != plan ]] || commits_workflow=""
     if [[ "$manifest_has_approval" == true ]]; then
       notices="$(jq -c '. + [".ai-harness/harness.json approval is ignored; set HM_APPROVAL or HM_APPROVAL_REPOS in ~/.ai-harness/config (/ai-harness:setup)"]' <<<"$notices")"
     fi
@@ -4766,7 +4941,7 @@ case "$CMD" in
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
-        policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release") | not)),
+        policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
           + (if $guard == null then {} else {guard:$guard} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
@@ -5113,6 +5288,10 @@ case "$CMD" in
     node="$(state .node)"
     if [[ "$node" == approval ]]; then
       revise_edge=brief_changed_or_not_approved
+    elif [[ "$WORKFLOW" == plan && -z "$SELECT" && "$(state .status)" == waiting_approval ]] && [[ "$node" == prd_approval || "$node" == policy_approval ]]; then
+      # plan 게이트의 거절: 피드백을 가지고 그 게이트가 확정하려던 초안 노드(prd·policy_apply)로 돌아간다.
+      revise_edge="$(edge_when "$node" "$(plan_draft_node "$node")")"
+      [[ -n "$revise_edge" ]] || { printf 'the project graph has no edge from %s back to %s; sync the harness (/harness-init --sync)\n' "$node" "$(plan_draft_node "$node")" >&2; exit 2; }
     elif [[ -z "$SELECT" ]] && has_edge "$node" brief_revised; then
       revise_edge=brief_revised
     else

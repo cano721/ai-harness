@@ -28,6 +28,7 @@ Adapted from `design-system-patterns` (wshobson/agents, MIT, `plugins/ui-design/
 
 - Brand and mode are separate axes. A multi-brand product sets `[data-brand]` and `[data-theme]` independently; each brand re-maps semantic tokens to its own primitives, and each brand × mode pair is checked for contrast (`tokens.md` "Contrast").
 - Add a brand axis only when the product actually ships several brands. One brand is the semantic layer, not an axis.
+- Several products sharing one design system are expressed on this brand axis — one product mode per brand value. What is shared and what each mode re-maps is in `tokens.md` "Products sharing one system".
 
 ### User and system settings
 

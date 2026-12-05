@@ -117,6 +117,11 @@ case "$command_name" in
     level="$(jq -r '.level // ""' "$manifest")"
     integrations="$(jq -c '.integrations // []' "$manifest")"
     stacks="$(jq -c '.stacks // []' "$manifest")"
+    # 저장소 종류 게이트(#766): artifact kind "product"는 기획 저장소에서만, "code"는 코드 저장소(kind 없음 포함)이거나
+    # code_paths가 있는 기획 저장소에서만 대상이다. kind가 없는 artifact는 언제나 대상이다.
+    repo_kind="$(jq -r 'if .kind == "product" then "product" else "code" end' "$manifest")"
+    code_gate=true
+    [[ "$repo_kind" != product ]] || jq -e '(.code_paths // []) | length > 0' "$manifest" >/dev/null || code_gate=false
     plan_items="$(
       while IFS= read -r artifact; do
         path="$(jq -r '.path' <<<"$artifact")"
@@ -125,6 +130,10 @@ case "$command_name" in
         # stack은 문자열 또는 배열이다. 배열이면 전부 manifest stacks에 있어야 한다(예: fe-designer = frontend-team + design-system).
         required_stacks="$(jq -c '[.stack // empty] | flatten | map(select(. != ""))' <<<"$artifact")"
         [[ "$artifact_level" == "$level" ]] || continue
+        case "$(jq -r '.kind // ""' <<<"$artifact")" in
+          (product) [[ "$repo_kind" == product ]] || continue ;;
+          (code) [[ "$code_gate" == true ]] || continue ;;
+        esac
         if [[ -n "$integration" ]] && ! jq -e --arg integration "$integration" 'index($integration)' <<<"$integrations" >/dev/null; then
           continue
         fi
@@ -200,7 +209,7 @@ case "$command_name" in
                   + (if $tracked then "" else " — not recorded as a managed file, so it may be user-owned with the same name; review its content before proposing removal" end))}'
           done | jq -s '.'
     )"
-    # 설정이 바뀌어(level·integration·stack 제거, 역할을 기존 에이전트나 스택 역할 세트에 넘김) 더는 생성 대상이 아닌
+    # 설정이 바뀌어(level·integration·stack 제거, 저장소 종류 변경(kind_changed), 역할을 기존 에이전트나 스택 역할 세트에 넘김) 더는 생성 대상이 아닌
     # 관리 생성물. 카탈로그나 역할 agent 경로로 출처를 확인할 수 있는 것만 올린다 — retired와 같은 이유로
     # "카탈로그에 없음"만으로는 추론하지 않는다.
     orphaned="$(
@@ -211,11 +220,13 @@ case "$command_name" in
             orphan_reason=""
             artifact="$(jq -c --arg path "$path" 'first(.artifacts[] | select(.path == $path)) // empty' "$catalog")"
             if [[ -n "$artifact" ]]; then
-              orphan_reason="$(jq -r --arg level "$level" --argjson integrations "$integrations" --argjson stacks "$stacks" '
+              orphan_reason="$(jq -r --arg level "$level" --argjson integrations "$integrations" --argjson stacks "$stacks" \
+                --arg repo_kind "$repo_kind" --argjson code_gate "$code_gate" '
                 (.integration // "") as $integration | ([.stack // empty] | flatten | map(select(. != ""))) as $required
                 | if (.level // "") != $level then "level_changed"
                   elif $integration != "" and ($integrations | index($integration) | not) then "integration_removed"
                   elif ($required | any(. as $s | $stacks | index($s) | not)) then "stack_removed"
+                  elif (.kind == "product" and $repo_kind != "product") or (.kind == "code" and ($code_gate | not)) then "kind_changed"
                   else "" end' <<<"$artifact")"
             else
               role_integration=""

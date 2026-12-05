@@ -24,6 +24,7 @@
         { "id": "templates/review", "since": "0.16.0", "run": "harness", "title": "변경 리뷰", "summary": "PR이나 로컬 변경을 독립적으로 검토하고 고칠 점을 심각도 순으로 냅니다.", "ask": "이 PR 리뷰해줘", "entry": true },
         { "id": "templates/design-polish", "since": "0.83.0", "run": "harness", "title": "화면 다듬기", "summary": "이미 동작하는 화면을 측정해 고칠 목록을 내고, 고른 항목을 고친 뒤 다시 잽니다.", "ask": "이 화면 전반적으로 다듬어줘", "entry": true },
         { "id": "templates/release", "since": "0.92.0", "run": "harness", "title": "릴리스", "summary": "버전을 정하고 릴리스 PR을 열며, 배포 단계에 따라 merge commit 병합·태그·노트 발행까지 러너가 진행합니다.", "ask": "다음 버전 릴리스해줘", "entry": true },
+        { "id": "templates/product-plan", "since": "0.113.0", "run": "harness", "title": "기획 진행", "summary": "기획 저장소에서 요청 → 리서치 → PRD → 프로토타입 → 정책 반영 → 스토리 순서로 진행하고, PRD와 정책 반영은 사람이 확정합니다.", "ask": "이 요청 기획해줘", "entry": true },
         { "id": "skills/issue", "since": "0.109.0", "run": "harness", "title": "이슈로 러너 실행", "summary": "이슈 번호·Jira 키·URL만으로 러너를 돌려 PR까지 만들고, 수용 기준별 충족 여부를 이슈에 코멘트로 남깁니다.", "ask": "#123 이슈 처리해줘" }
       ]
     },
@@ -71,6 +72,16 @@
       "items": [
         { "id": "skills/understand-change", "since": "0.16.0", "run": "repo", "title": "변경 이해하기", "summary": "변경·PR의 배경과 흐름·위험·검증 방법을 설명해 다음 설계 판단에 참여할 수 있게 합니다.", "ask": "이 PR 뭐가 바뀐 건지 설명해줘" },
         { "id": "skills/explain-for", "since": "0.26.0", "run": "optional", "title": "듣는 사람에 맞춰 설명", "summary": "사실은 그대로 두고 듣는 사람(직무·경력·아이·가족)에 맞춰 말과 깊이를 바꿉니다.", "ask": "이거 팀장님께 설명하듯 정리해줘" }
+      ]
+    },
+    {
+      "key": "planning",
+      "label": "기획과 정책",
+      "desc": "기획 저장소의 정책 문서를 원문 위치와 함께 찾아보고, 연결된 코드 저장소와 대조하거나 개발 인계문으로 넘깁니다. 정책 문서와 코드는 고치지 않습니다.",
+      "items": [
+        { "id": "skills/policy-lookup", "since": "0.113.0", "run": "harness", "title": "정책 찾아보기", "summary": "정책 질문에 원문 위치(파일·절·브랜치)를 붙여 답하고, 운영 브랜치와 다음 릴리즈 브랜치의 차이를 같이 보여 줍니다.", "ask": "환불 정책 어떻게 돼? 다음 릴리즈에서 바뀌는 것도 알려줘" },
+        { "id": "skills/policy-code-check", "since": "0.113.0", "run": "harness", "title": "정책과 코드 대조", "summary": "정책 하나나 한 릴리즈에서 바뀐 정책을 절마다 연결된 코드와 대조해 판정 표로 보고합니다. 정책은 고치지 않습니다.", "ask": "이번 릴리즈에서 바뀐 정책이 코드에 반영됐는지 봐줘" },
+        { "id": "skills/dev-request", "since": "0.113.0", "run": "harness", "title": "개발 요청 만들기", "summary": "정책 절·PRD·화면·이슈를 모아 코드 저장소에서 바로 돌릴 기능 개발 인계문(요청·수용 기준·정책 위치)을 만듭니다.", "ask": "이 정책으로 개발 요청 인계문 만들어줘" }
       ]
     },
     {
