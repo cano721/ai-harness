@@ -1,0 +1,4 @@
+interface:
+  display_name: "Product Plan"
+  short_description: "Plan a feature from research to PRD, policy, and stories."
+  default_prompt: "Use the generated $product-plan entrypoint to plan this request through research, PRD, prototype, policy changes, and development stories: $ARGUMENTS"
