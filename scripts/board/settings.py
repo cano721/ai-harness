@@ -115,7 +115,8 @@ PERSONAL_KEYS = ("HM_DELIVERY_LEVEL", "HM_DELIVERY_LEVEL_REPOS",
                  "HM_APPROVAL", "HM_APPROVAL_REPOS",
                  "HM_RUNTIME", "HM_RUNTIME_REPOS",
                  "HM_HARVEST_AUTO", "HM_SYNC_AUTO", "HM_HARVEST_AUTO_MERGE", "HM_SYNC_AUTO_MERGE",
-                 "HM_HARVEST_AUTO_DAILY_MAX", "HM_SYNC_AUTO_DAILY_MAX", "HM_ISSUE_AUTO_MERGE")
+                 "HM_HARVEST_AUTO_DAILY_MAX", "HM_SYNC_AUTO_DAILY_MAX", "HM_ISSUE_AUTO_MERGE",
+                 "HM_BOARD_IDLE_EXIT")
 DAILY_DEFAULT = {"harvest": 2, "sync": 6}  # harvest-auto.sh 기본값
 UNLIMITED = 1000  # harvest-auto.sh에 '무제한' 값이 없어 사실상 닿지 않는 수로 둔다(batch당 1회·동시 1개·실행당 비용 상한은 그대로)
 HARNESS_STAGES = ("off", "run", "merge")  # 끔 / 자동 실행(draft PR까지) / 자동 실행 + 자동 병합
