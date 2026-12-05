@@ -52,9 +52,11 @@ POST /agenda/personal {t, source, id, personal}  할 일·답할 것 업무/개�
 GET  /agenda/settings?t&source    소스 설정 폼(#632): settings를 선언하고 연결된 소스의 필드·선택지(options)·현재값(get)
 POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검사(목록·범위·타입)하고 get 현재값에 합쳐 set 표준 입력으로.
                                  danger 필드를 켜거나 항목을 더하는데 confirm:true가 없으면 409 needs_confirm. 기록에 설정값은 남기지 않음
-GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 설정·계정(사용량·현재·재로그인 필요)·
-                                 찾지 못한 계정·최근 전환·재개 이력 10건(account_switch.view). 전환은 하지 않는다
-POST /settings/account-switch {t, settings}  검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
+GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 지원 여부(account_switch: {supported, host,
+                                 capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
+                                 (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다
+POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
+                                 검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
                                  맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
 GET  /settings/skills?t=...      하네스 설정 > 스킬(#494): setup.sh list·design list 상태 + 진행 중 setup 세션. 끝난 세션은 지우고 다시 읽음
 POST /settings/skills/check {t, name}  setup.sh check(외부 API) — 버튼으로만, 결과(ok·at·error)만 기록
@@ -78,6 +80,7 @@ import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
 import agenda as hagenda  # noqa: E402
 import account_switch as haccount  # noqa: E402
+import account_host as hacchost  # noqa: E402
 import session_state as hsession  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
@@ -1572,14 +1575,15 @@ def settings_state():
         rows.append(row)
     return {"ok": True, "repos": rows, "config": hsettings.CONFIG,
             "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS},
-            "orca_available": bool(hsession.orca_path())}
+            "account_switch": hacchost.describe()}
 
 
 def account_switch_save(req):
     """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제.
     (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
-    if not hsession.orca_path():
-        return 409, {"ok": False, "message": "Orca CLI를 찾지 못해 계정 자동 전환을 쓸 수 없습니다."}
+    host = hacchost.detect()
+    if not host or not host.can("select"):
+        return 409, {"ok": False, "message": "지원하는 세션 호스트를 찾지 못해 계정 자동 전환 설정을 저장하지 않았습니다."}
     cfg, err = haccount.validate(req.get("settings"))
     if err:
         return 400, {"ok": False, **err}

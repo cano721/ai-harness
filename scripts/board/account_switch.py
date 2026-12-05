@@ -3,18 +3,22 @@
 
 LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh install-account-switch)가 부른다. 보드 창이 닫혀 있어도
 돌아야 하므로 보드에 묻지 않는다 — 보드는 설정과 표시만 하고 전환은 이 실행기만 한다.
-순서: 설정 읽기 → `orca account list`로 계정·사용량 조회 → 규칙 적용 → `orca account select` → (켜져 있으면) 끊긴 세션 재개 → 이력 기록.
+순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
+→ (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
 
-- 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 Orca의 ID가 아니라 이메일(없으면 라벨)로 저장하고
+- 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
+  Orca 하나(account_host_orca.py). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+- 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
 - 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록)·history.jsonl.
-  이력에는 이메일 대신 라벨, 라벨이 없으면 local part를 가린 이메일만 남긴다.
-- 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 select를 부르지 않는다. Orca가 없으면 조용히 exit 0.
-- Orca CLI 모양에 기대는 코드는 `_orca_*` 함수에만 둔다. Orca가 사용량을 주지 않으면 그 계정은 '알 수 없음'이고 전환 근거로 쓰지 않는다.
-- 재개는 이 실행기가 select한 전환(전환 id)에만, select 직전에 턴이 돌던(busy) 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
-  원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, select한 다음 실행부터 보낸다
-  (Orca가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 세션 판정은 보드와 같은 close_level.
-- 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
+  이력에는 이메일 대신 라벨, 라벨이 없으면 local part를 가린 이메일만 남긴다. 이력의 terminal 키는 호스트 참조(host_ref)다.
+- 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
+- 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
+  모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
+- 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
+  원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
+  (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다).
+- 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import fcntl, json, os, re, subprocess, sys, tempfile, time, uuid
 from datetime import datetime, timezone
@@ -22,6 +26,7 @@ from datetime import datetime, timezone
 DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DIR)
 import asks  # noqa: E402
+import account_host  # noqa: E402
 import session_state  # noqa: E402
 
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
@@ -31,8 +36,8 @@ HISTORY_KEEP = 200
 PCT_KEYS = ("switch_at", "secondary_max", "return_below")
 MAX_HOLD_MINUTES = 1440
 MAX_SECONDARIES = 10
-HANDLE = re.compile(r"term_[0-9a-f-]{36}")
-PROMPT_CHARS = ("❯", ">")
+AGENTS_TIMEOUT = 15        # `claude agents --json` 한 번의 상한(초)
+_UNSET = object()
 
 
 def data_dir():
@@ -158,80 +163,6 @@ def save_settings(cfg, d=None):
     _write_json(settings_path(d), cfg)
 
 
-# ---- Orca adapter: `orca account`·`orca terminal` 출력 모양에 기대는 곳은 여기뿐 ----
-def _orca_run(exe, args, timeout=20):
-    try:
-        out = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
-        return json.loads(out.stdout or "{}")
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-
-
-def _orca_account_usage(acct):
-    """계정 사용량(%) — Orca가 주는 필드가 있으면 그 값, 없으면 None(알 수 없음)."""
-    for key in ("usagePercent", "usedPercent"):
-        v = acct.get(key)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return v
-    u = acct.get("usage")
-    if isinstance(u, (int, float)) and not isinstance(u, bool):
-        return u
-    if isinstance(u, dict):
-        for key in ("percent", "usedPercent", "usagePercent"):
-            v = u.get(key)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return v
-    return None
-
-
-def _orca_account_list(exe):
-    """{accounts:[{id, email, label, name, usage, needs_sign_in, home}], active} 또는 None(조회 실패)."""
-    res = _orca_run(exe, ["account", "list", "--agent", "claude", "--json"])
-    if not isinstance(res, dict) or not res.get("ok"):
-        return None
-    result = res.get("result") or {}
-    accounts = []
-    for a in result.get("accounts") or []:
-        if not isinstance(a, dict) or not a.get("id"):
-            continue
-        email = a.get("email") if isinstance(a.get("email"), str) else ""
-        label = a.get("label") if isinstance(a.get("label"), str) else ""
-        if not (email or label):
-            continue
-        accounts.append({"id": a["id"], "email": email, "label": label, "name": email or label,
-                         "usage": _orca_account_usage(a), "needs_sign_in": bool(a.get("needsSignIn")),
-                         "home": a.get("home") if isinstance(a.get("home"), str) else None})
-    return {"accounts": accounts, "active": result.get("activeAccountId")}
-
-
-def _orca_account_select(exe, account_id):
-    res = _orca_run(exe, ["account", "select", "--agent", "claude", "--account", account_id, "--json"])
-    return isinstance(res, dict) and bool(res.get("ok"))
-
-
-def _orca_terminal_send(exe, handle, text):
-    """보드 send_to_terminal과 같은 인자로 붙여넣고 Enter."""
-    res = _orca_run(exe, ["terminal", "send", "--terminal", handle, "--text", text, "--enter", "--json"])
-    return isinstance(res, dict) and bool(res.get("ok"))
-
-
-def _orca_terminal_draft(exe, handle):
-    """입력창에 쓰던 글. 화면의 마지막 프롬프트 줄(❯·>) 뒤 글자, 또는 Orca가 주는 draft. 읽지 못하면 None."""
-    res = _orca_run(exe, ["terminal", "read", "--terminal", handle, "--screen", "--json"])
-    if not isinstance(res, dict) or not res.get("ok"):
-        return None
-    term = (res.get("result") or {}).get("terminal") or {}
-    draft = term.get("draft")
-    if isinstance(draft, str) and draft.strip():
-        return draft.strip()
-    for line in reversed([ln for ln in term.get("tail") or [] if isinstance(ln, str)]):
-        s = line.strip().strip("│").strip()
-        for ch in PROMPT_CHARS:
-            if s.startswith(ch):
-                return s[len(ch):].strip()
-    return ""
-
-
 # ---- 계정 찾기·표시 ----
 def find_account(accounts, name):
     """저장한 이메일·라벨로 계정을 찾는다(대소문자 무시)."""
@@ -336,8 +267,8 @@ def decide(cfg, accounts, active_id, st, now):
 
 
 # ---- 세션 ----
-def collect_sessions():
-    """보드와 같은 출처(work.sh)의 세션 항목에 Orca 터미널과 본문 질문(ask)을 붙인다."""
+def collect_sessions(controller=None):
+    """보드와 같은 출처(work.sh)의 세션 항목에 호스트 참조(host_ref)와 본문 질문(ask)을 붙인다."""
     path = os.environ.get("HM_ACCOUNT_SWITCH_SESSIONS_FILE")
     if path:
         items = _read_json(path) or []
@@ -347,14 +278,10 @@ def collect_sessions():
             items = json.loads(out.stdout or "[]")
         except (OSError, subprocess.SubprocessError, ValueError):
             return []
-        try:
-            import groups
-            handles = groups._handles_of([i["pid"] for i in items if isinstance(i, dict) and i.get("pid")])
-        except Exception:
-            handles = {}
-        for i in items:
-            if isinstance(i, dict) and i.get("pid") in handles:
-                i["orca_handle"] = handles[i["pid"]]
+        if not isinstance(items, list):
+            return []
+        if controller:
+            controller.annotate(items)
     items = [i for i in items if isinstance(i, dict)]
     for i in items:
         if i.get("state") == "done" and i.get("live") and "ask" not in i:
@@ -371,7 +298,53 @@ def _real(p):
         return None
 
 
-def resume_skip_reason(item, managed_homes, other_homes, exe):
+def _agents_once(env):
+    """`claude agents --json` 한 번 → 항목 배열 또는 None(명령 없음·exit≠0·JSON 아님·배열 아님)."""
+    try:
+        out = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=AGENTS_TIMEOUT, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        data = json.loads(out.stdout or "")
+    except ValueError:
+        return None
+    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+
+
+def busy_agents(homes):
+    """턴이 도는 Claude 세션(`claude agents --json`의 status=="busy") 목록. 세션 호스트와 무관하다.
+
+    기본 환경(상속한 CLAUDE_CONFIG_DIR)으로 한 번, 관리 대상 계정 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부른다.
+    모든 호출이 실패하면 None — 부른 쪽이 보드 세션 상태(close_level)로 되돌아간다."""
+    default = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    seen, ok, busy, keys = set(), False, [], set()
+    for home in [None, *homes]:
+        if home is not None and not os.path.isdir(home):
+            continue
+        key = _real(home or default)
+        if key in seen:
+            continue
+        seen.add(key)
+        env = dict(os.environ)
+        if home is not None:
+            env["CLAUDE_CONFIG_DIR"] = home
+        got = _agents_once(env)
+        if got is None:
+            continue
+        ok = True
+        for a in got:
+            if a.get("status") != "busy":
+                continue
+            k = (a.get("sessionId"), a.get("pid"))
+            if k not in keys or k == (None, None):
+                keys.add(k)
+                busy.append(a)
+    return busy if ok else None
+
+
+def resume_skip_reason(item, managed_homes, other_homes, controller):
     """재개를 보내지 않을 이유, 보내도 되면 None."""
     cfg_dir = _real(item.get("config_dir")) if item.get("config_dir") else None
     if cfg_dir and (cfg_dir in other_homes or ("/claude-profiles/" in cfg_dir and cfg_dir not in managed_homes)):
@@ -381,7 +354,7 @@ def resume_skip_reason(item, managed_homes, other_homes, exe):
         return "작업 중인 세션"
     if level in ("waiting", "ask"):
         return "선택 대화상자·답을 기다리는 세션"
-    draft = _orca_terminal_draft(exe, item["orca_handle"])
+    draft = controller.draft(item["host_ref"])
     if draft is None:
         return "입력 줄을 읽지 못함"
     if draft:
@@ -393,13 +366,31 @@ def _busy(sessions):
     return [i for i in sessions if i.get("live") and session_state.close_level(i) == "busy"]
 
 
-def resume_targets(sessions):
-    """select 직전에 턴이 돌던 agent 세션의 Orca 터미널 핸들 — 전환으로 끊길 세션이다."""
-    return sorted({i["orca_handle"] for i in _busy(sessions)
-                   if i.get("kind") == "agent" and HANDLE.fullmatch(i.get("orca_handle") or "")})
+def _resumable(item, controller):
+    return item.get("kind") == "agent" and item.get("live") and controller.valid_ref(item.get("host_ref"))
 
 
-def resume(cfg, st, exe, accounts, sessions, d, now):
+def resume_targets(sessions, controller, agents=None):
+    """select 직전에 턴이 돌던 agent 세션의 호스트 참조 — 전환으로 끊길 세션이다.
+    보드 세션 상태가 busy인 세션과, `claude agents`의 busy 항목과 pid 또는 session id가 맞는 세션의 합집합."""
+    if not controller:
+        return []
+    pids = {a.get("pid") for a in agents or [] if a.get("pid")}
+    sids = {a.get("sessionId") for a in agents or [] if a.get("sessionId")}
+    out = set()
+    for i in sessions:
+        if not _resumable(i, controller):
+            continue
+        if session_state.close_level(i) == "busy" or (i.get("pid") and i.get("pid") in pids) or (i.get("sid") and i.get("sid") in sids):
+            out.add(i["host_ref"])
+    return sorted(out)
+
+
+def _managed(cfg, accounts):
+    return [a for a in (find_account(accounts, n) for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]) if a]
+
+
+def resume(cfg, st, controller, accounts, sessions, d, now):
     sid = st.get("switch_id")
     at = st.get("last_switch_at")
     if not sid or not isinstance(at, (int, float)) or now - at > RESUME_WINDOW:
@@ -409,28 +400,27 @@ def resume(cfg, st, exe, accounts, sessions, d, now):
         return
     rs.setdefault("sent", [])
     rs.setdefault("skipped", {})
-    managed = [find_account(accounts, n) for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]]
-    managed_homes = {_real(a["home"]) for a in managed if a and a.get("home")}
+    managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
     other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
     for item in sessions:
-        handle = item.get("orca_handle") or ""
-        if item.get("kind") != "agent" or not item.get("live") or not HANDLE.fullmatch(handle):
+        if not _resumable(item, controller):
             continue
-        if handle not in rs["targets"] or handle in rs["sent"]:
+        ref = item["host_ref"]
+        if ref not in rs["targets"] or ref in rs["sent"]:
             continue
-        why = resume_skip_reason(item, managed_homes, other_homes, exe)
+        why = resume_skip_reason(item, managed_homes, other_homes, controller)
         if why:
-            if rs["skipped"].get(handle) != why:
-                rs["skipped"][handle] = why
-                record({"kind": "resume_skip", "switch_id": sid, "terminal": handle, "reason": why}, d)
+            if rs["skipped"].get(ref) != why:
+                rs["skipped"][ref] = why
+                record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
             continue
-        if _orca_terminal_send(exe, handle, RESUME_TEXT):
-            rs["sent"].append(handle)
-            rs["skipped"].pop(handle, None)
-            record({"kind": "resume", "switch_id": sid, "terminal": handle}, d)
-        elif rs["skipped"].get(handle) != "보내지 못함":
-            rs["skipped"][handle] = "보내지 못함"
-            record({"kind": "resume_skip", "switch_id": sid, "terminal": handle, "reason": "보내지 못함"}, d)
+        if controller.send_resume(ref, RESUME_TEXT):
+            rs["sent"].append(ref)
+            rs["skipped"].pop(ref, None)
+            record({"kind": "resume", "switch_id": sid, "terminal": ref}, d)
+        elif rs["skipped"].get(ref) != "보내지 못함":
+            rs["skipped"][ref] = "보내지 못함"
+            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "보내지 못함"}, d)
     st["resume"] = rs
 
 
@@ -445,7 +435,7 @@ def note_missing(cfg, accounts, st, d):
         st["missing"] = shown
 
 
-def run(now=None):
+def run(now=None, host=None):
     d = data_dir()
     cfg = load_settings(d)
     if not cfg or cfg.get("enabled") is not True or not cfg.get("primary"):
@@ -453,8 +443,8 @@ def run(now=None):
     cfg, err = validate(cfg)
     if err:
         return 0
-    exe = session_state.orca_path()
-    if not exe:
+    host = host or account_host.detect()
+    if not host or not host.provider or not host.can("usage") or not host.can("select"):
         return 0
     os.makedirs(state_dir(d), exist_ok=True)
     lock = open(os.path.join(state_dir(d), "lock"), "w")
@@ -463,63 +453,69 @@ def run(now=None):
     except OSError:
         return 0
     try:
-        return _run_locked(cfg, exe, d, now if now is not None else time.time())
+        return _run_locked(cfg, host, d, now if now is not None else time.time())
     finally:
         lock.close()
 
 
-def _run_locked(cfg, exe, d, now):
+def _run_locked(cfg, host, d, now):
     st = load_state(d)
-    listing = _orca_account_list(exe)
+    listing = host.provider.list()
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     target, why = decide(cfg, accounts, active, st, now)
     switched = False
     if target:
-        sessions = collect_sessions() if cfg["defer_when_busy"] or cfg["resume"] else []
-        busy = _busy(sessions)
-        if cfg["defer_when_busy"] and busy:
+        sessions, agents = [], None
+        if cfg["defer_when_busy"] or cfg["resume"]:
+            sessions = collect_sessions(controller)
+            agents = busy_agents([a["home"] for a in _managed(cfg, accounts) if a.get("home")])
+        n_busy = len(agents) if agents is not None else len(_busy(sessions))
+        if cfg["defer_when_busy"] and n_busy:
             since = st.get("defer_since")
             if not isinstance(since, (int, float)):
                 st["defer_since"] = since = now
-                record({"kind": "defer", "to": display(target["name"], target), "reason": f"작업 중인 세션 {len(busy)}개"}, d)
+                record({"kind": "defer", "to": display(target["name"], target), "reason": f"작업 중인 세션 {n_busy}개"}, d)
             if now - since < DEFER_LIMIT:
                 save_state(st, d)
                 return 0
         cur = next((a for a in accounts if a["id"] == active), None)
-        if _orca_account_select(exe, target["id"]):
+        if host.provider.select(target["id"]):
             st.update({"last_switch_at": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None})
-            st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions), "sent": [], "skipped": {}}
+            st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
+                            "sent": [], "skipped": {}}
             switched = True
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
                     "to": display(target["name"], target), "reason": why}, d)
         else:
-            record({"kind": "skip", "to": display(target["name"], target), "reason": "orca account select 실패"}, d)
+            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패"}, d)
     else:
         st["defer_since"] = None
-    if cfg["resume"] and st.get("switch_id") and not switched:
-        resume(cfg, st, exe, accounts, collect_sessions(), d, now)
+    if cfg["resume"] and controller and st.get("switch_id") and not switched:
+        resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
     return 0
 
 
 # ---- 보드가 쓰는 표시 ----
-def view(d=None):
-    """GET /settings/account-switch: 설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건."""
+def view(d=None, host=_UNSET):
+    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건."""
+    if host is _UNSET:
+        host = account_host.detect()
     cfg = load_settings(d)
-    exe = session_state.orca_path()
-    out = {"ok": True, "orca_available": bool(exe), "settings": cfg, "accounts": [], "accounts_error": None,
-           "missing": [], "history": history(10, d)}
+    out = {"ok": True, "account_switch": account_host.describe(host), "settings": cfg, "accounts": [],
+           "accounts_error": None, "missing": [], "history": history(10, d)}
     st = load_state(d)
     out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
                     "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
-    if not exe:
+    if not host or not host.provider or not host.can("usage"):
         return out
-    listing = _orca_account_list(exe)
+    listing = host.provider.list()
     if listing is None:
-        out["accounts_error"] = "Orca에서 계정 목록을 읽지 못했습니다."
+        out["accounts_error"] = "계정 목록을 읽지 못했습니다."
         return out
     out["accounts"] = [{"name": a["name"], "email": a["email"], "label": a["label"], "usage": a["usage"],
                         "needs_sign_in": a["needs_sign_in"], "active": a["id"] == listing["active"]}
@@ -530,5 +526,15 @@ def view(d=None):
     return out
 
 
+def main(argv):
+    if argv[:1] == ["detect"]:
+        print(json.dumps(account_host.describe(), ensure_ascii=False))
+        return 0
+    if argv:
+        print("사용법: account_switch.py [detect]", file=sys.stderr)
+        return 2
+    return run()
+
+
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main(sys.argv[1:]))

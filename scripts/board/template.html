@@ -839,6 +839,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
 .b-option[aria-pressed="true"] { background: var(--color-surface-selected); border-color: var(--color-accent); box-shadow: inset 0 0 0 1px var(--color-accent); font-weight: var(--font-weight-strong); }
 .b-option:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .b-option:disabled { color: var(--color-text-muted); cursor: not-allowed; }
+/* 쓸 수 없는 켜기·끄기(계정 자동 전환, 지원 호스트 없음): 값만 보이고 누를 수 없다 */
+.b-segment--off > button:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+.b-segment--off > button:disabled:hover { background: none; }
+.b-segment--off > button[aria-checked="true"]:disabled:hover { background: var(--color-surface-selected); }
 /* 자동완성 팝오버 */
 .b-ac { position: absolute; left: 0; right: 0; bottom: calc(100% + var(--space-1)); max-height: calc(var(--size-row) * 6); overflow: auto; z-index: var(--z-popover);
   background: var(--color-surface-overlay); border: 1px solid var(--color-border); border-radius: var(--radius-md); box-shadow: var(--shadow-overlay); }
@@ -4093,9 +4097,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     ['skills', '스킬', '기본 스킬과 디자인 스킬의 설치·토큰·연결 상태를 보고, 버튼으로 그 스킬 하나만 설정하는 세션을 띄웁니다.'],
     ['personal', '개인', 'Claude 계정을 사용량에 따라 자동으로 바꾸고, 전환으로 끊긴 세션에 이어서 하라고 알립니다(내 설정이라 다른 사람에게 영향이 없습니다).'],
   ];
-  // 개인 탭(계정 자동 전환, 이슈 738)은 Orca CLI가 있을 때만 보인다. 설정을 읽기 전에도 숨긴다.
-  function visibleStabs(d) {
-    return STABS.filter(([k]) => k !== 'personal' || !!(d && d.orca_available));
+  // 탭은 늘 모두 보인다. 개인 탭의 계정 자동 전환은 지원 호스트가 없으면 섹션 안에서 안내와 꺼진 상태만 그린다(이슈 738).
+  function visibleStabs() {
+    return STABS;
   }
   const LEVELS = [['pr', 'PR까지'], ['merge', '병합까지'], ['deploy', '배포·검증까지']];
   const LVL = Object.fromEntries(LEVELS);
@@ -4108,7 +4112,6 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (!force && sdata && Date.now() - sfetchedAt < (sLive() ? 4000 : 15000)) return;
     const ver = sver;
     try { const r = await fetch('/settings?t=' + encodeURIComponent(TOKEN)); if (!r.ok) throw new Error(`HTTP ${r.status}`); const d = await r.json(); if (ver !== sver) return; sdata = d; sfetchedAt = Date.now(); serr = null; } catch (e) { if (ver !== sver) return; serr = e.message; }
-    if (sdata && stab === 'personal' && !sdata.orca_available) { stab = 'work'; store('hb-stab', 'work'); }
     if (view === 'settings') renderAll();
   }
   const sameVal = (a, b) => String(a ?? '') === String(b ?? '');
@@ -4174,7 +4177,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     loadSettings(false);
     if (stab === 'harness') return board.replaceChildren(...harnessSettings(sdata.personal || {}));
     if (stab === 'autofix') return board.replaceChildren(...renderAutofixSettings());
-    if (stab === 'personal' && sdata.orca_available) return board.replaceChildren(...renderAccountSettings());
+    if (stab === 'personal') return board.replaceChildren(...renderAccountSettings());
     board.replaceChildren(...workSettings(sdata.personal || {}));
   }
   function repoRow(r) {
@@ -4503,7 +4506,21 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (res.ok) xdraft = null; else if (res.field) xFieldErr[res.field] = res.message;
     await loadAccount(true);
   }
+  // 지원 호스트(account_switch.supported)가 없으면 안내와 꺼진 상태만 — 계정 목록·입력 칸·저장 버튼은 그리지 않는다.
+  const xUnsupported = () => { const a = (xdata && xdata.account_switch) || (sdata && sdata.account_switch); return !!a && !a.supported; };
+  function accountUnsupported() {
+    const sec = el('section', 'ds-stack'); sec.append(el('h2', 'ds-label b-sechead', 'Claude 계정 자동 전환'));
+    sec.append(notice('info', '이 기능은 지금 Orca에서만 동작합니다.'));
+    const seg = segment('set-x-enabled', [[false, '꺼짐'], [true, '켬']], false, () => {});
+    seg.classList.add('b-segment--off'); seg.setAttribute('aria-disabled', 'true');
+    for (const b of seg.querySelectorAll('button')) b.disabled = true;
+    const rows = el('div', 'ds-rows');
+    rows.append(settingRow('set-x-enabled', '자동 전환', ['지원하는 세션 호스트가 없어 켤 수 없습니다.'], [seg], false));
+    sec.append(rows);
+    return [sec];
+  }
   function renderAccountSettings() {
+    if (xUnsupported()) return accountUnsupported();
     if (!xdata) { if (!xerr) loadAccount(true); return xerr ? [errorBox('계정 자동 전환 설정을 불러오지 못했습니다', `보드 서버가 설정을 읽지 못했습니다(${xerr}).`, () => loadAccount(true))] : loading('계정 자동 전환 설정을 불러오는 중'); }
     loadAccount(false);
     if (!xdraft) xdraft = xDraftFrom(xdata.settings);
@@ -5703,7 +5720,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     setInterval(() => { if (((view === 'list' && tab === 'autofix') || (view === 'settings' && stab === 'autofix')) && !document.hidden) loadAutofix(false); }, 15000);
     setInterval(() => { if (view === 'settings' && stab === 'skills' && !document.hidden) loadSkills(false); }, 4000);
     setInterval(() => { if (view === 'settings' && stab !== 'skills' && !document.hidden && sLive()) loadSettings(false); }, 4000);
-    setInterval(() => { if (view === 'settings' && stab === 'personal' && !document.hidden) loadAccount(false); }, 4000);
+    setInterval(() => { if (view === 'settings' && stab === 'personal' && !document.hidden && !xUnsupported()) loadAccount(false); }, 4000);
     setInterval(() => { if (!document.hidden) loadIssueAuto(false); }, 15000);  // 이슈 감시 탭·설정에선 15초, 다른 화면에선 60초마다(새 처리 결과 토스트)
     refresh().then(() => { loadSettings(true); loadAutofix(true); loadRefs(true); loadIssueAuto(true); }).catch(fail);
     loadChanges();

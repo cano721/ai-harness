@@ -326,6 +326,16 @@ $ROOT/scripts/board/board.sh launcher install    # 지우기: launcher remove
 
 같은 화면의 할 일은 보드 입력 칸이나 `$ROOT/scripts/board/board.sh todo add <내용>`으로 적는다.
 
+### 8-5. Claude 계정 자동 전환 안내
+
+지원하는 세션 호스트가 있는지만 본다. **묻지 않고 켜지 않는다.**
+
+```bash
+python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|false, "host": ..., "capabilities": [...]}
+```
+
+`supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지금 지원 호스트는 Orca 하나다.
+
 ## 디자인 스킬 (`design`)
 
 ai-harness는 디자인 데이터셋을 담지 않고 절차만 둔다. 빈자리를 채우는 외부 디자인 스킬은 `catalog/design-skills.json`이 원본 저장소·고정 커밋·라이선스·실행 스크립트 검토 결과를 적고, 어느 작업에서 어느 스킬이 주도하는지는 디자인 스킬 지도(`$ROOT/templates/ui-review/references/design-skills.md`)가 정한다. 위 기본 카탈로그와 달리 사본을 들고 있지 않고 **원본 저장소의 고정 커밋에서 받는다**. 예외로 작고 안정적인 3종(`web-design-guidelines`·`emil-design-eng`·`design-system-patterns`)은 ai-harness에 고정 사본으로 내장돼 있어(`builtin: "ai-harness"`) 설치하지 않는다.
