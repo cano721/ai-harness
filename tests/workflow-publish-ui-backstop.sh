@@ -25,4 +25,9 @@ assert_contains "$DRIVER_OUT" "implementation done, UI unverified: the project g
 assert_eq "null" "$(run_state .publish)" "nothing is published without UI verification"
 pass "a missed screen change is backstopped and a graph without ui_review never reaches verified"
 
+# ASCII 밖 이름의 화면 파일도 화면 변경으로 본다 — core.quotepath 이스케이프 경로는 확장자 판정에서 빠졌다(#797).
+start_and_approve screen_backstop_nonascii
+assert_contains "$(run_state '.ui_scenarios[0] // ""')" "화면/목록.html" "a non-ASCII screen file becomes a UI scenario with its own path"
+pass "a non-ASCII screen change is backstopped (#797)"
+
 finish_tests
