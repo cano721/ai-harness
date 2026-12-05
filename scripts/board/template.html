@@ -1106,7 +1106,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   // 같은 원인으로 막힌 항목을 풀 방법. 키는 서버가 준 원인(cause)이나 건너뛴 이유(reason)다.
   const FIX = {
     remote_blocked: { text: '원격 호스트가 접속 위치(IP 허용 목록·VPN)나 권한으로 막고 있는지 확인한 뒤 동기화를 다시 실행하세요.', cmd: '/ai-harness:harness-init --sync --apply' },
-    sync_pr_status_unknown: { text: '저장소 호스트 로그인이 풀렸거나 PR을 읽을 권한이 없습니다. 터미널에서 로그인 상태를 확인하면 함께 풀립니다.', cmd: 'gh auth status' },
+    sync_pr_status_unknown: { text: '지난 동기화 PR 상태를 읽지 못했고 원인은 기록되지 않았습니다. 다음 정기 실행에서 다시 확인하며, 계속 반복되면 PR 호스트 로그인·권한을 확인하세요.' },
+    sync_pr_auth: { text: 'PR 호스트가 로그인·권한 문제(HTTP 401/403)로 PR 상태를 거부했습니다. GitHub이면 터미널에서 gh auth status로 로그인을, Bitbucket이면 API 토큰 만료와 저장소 읽기 권한을 확인하세요.', cmd: '/ai-harness:setup' },
+    sync_pr_transient: { text: 'PR 호스트 일시 장애(요청 한도·서버 오류·네트워크)로 상태를 읽지 못했습니다. 다음 정기 실행에서 다시 확인합니다.' },
     sync_pr_no_credentials: { text: '무인 실행이 PR 호스트 자격증명을 찾지 못했습니다. Bitbucket이면 ATLASSIAN_USER·BITBUCKET_API_TOKEN을 ~/.claude/settings.json의 env에 두면 다음 정기 실행부터 풀립니다.', cmd: '/ai-harness:setup' },
     sync_pr_in_review: { text: '지난 동기화 PR에 사람이 남긴 검토가 있습니다. 그 PR을 마무리하면 다음 동기화가 이어서 돕니다.' },
     daily_max: { text: '오늘 실행 상한에 닿았습니다. 내일 이어서 돌거나, 하네스 설정에서 상한을 올릴 수 있습니다.' },
@@ -3236,8 +3238,12 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const parts = [kvList([['상태', badge(statusOf(it))], ['저장소', it.project], ['종류', KIND[it.kind] || it.kind], ['시각', stamp(it.at)],
         ['비용', it.cost != null ? `${usd(it.cost)} · ${dur(it.duration_s)}` : '']])];
       if (it.detail) { const d = el('div', 'b-detailgrid'); d.append(md(it.detail)); parts.push(block('내용', d)); }
-      if (it.cause && FIX[it.cause]) parts.push(block('풀 방법', el('p', null, FIX[it.cause].text)));
-      if (it.reason && FIX[it.reason]) parts.push(block('풀 방법', el('p', null, FIX[it.reason].text)));
+      const fix = (it.cause && FIX[it.cause]) || (it.reason && FIX[it.reason]);
+      if (fix) {
+        const how = [el('p', null, fix.text)];
+        if (fix.cmd && fix.cmd !== it.cmd) { const c = el('div', 'ds-cluster'); c.append(el('code', null, fix.cmd), copyBtn('명령 복사', fix.cmd)); how.push(c); }
+        parts.push(block('풀 방법', ...how));
+      }
       if (it.cmd) { const c = el('div', 'ds-cluster'); c.append(el('code', null, it.cmd), copyBtn('명령 복사', it.cmd)); parts.push(block('명령', c)); }
       if (it.log) { const c = el('div', 'ds-cluster'); c.append(el('code', 'b-raw', it.log), copyBtn('경로 복사', it.log)); parts.push(block('로그', c)); }
       else if (it.log_note) parts.push(block('로그', el('p', null, it.log_note)));

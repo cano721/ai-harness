@@ -1141,4 +1141,52 @@ assert_eq "harvest|1" "$(jq -r '[.quiet_runs[] | select(.reason == "sessions_onl
 assert_eq "0" "$(jq '[.quiet_runs[] | select(.reason == "no_harness_repo")] | length' <<<"$B8_SOUT")" "no_harness_repo skips are never counted as quiet runs"
 pass "board status drops stale skip cards and counts sessions_only skips as quiet runs"
 
+# 상태 조회 실패 원인과 지난 건너뜀 카드(#776): sync_pr_status_unknown 카드는 마지막 detail의 HTTP 상태·curl 오류로 cause(sync_pr_auth·sync_pr_transient)를 달고,
+# detail에 마지막 실패를 덧붙인다. 같은 프로젝트에 그 뒤 started/finished가 오면 어떤 skip 이유든 카드를 내리고, 다른 프로젝트의 실행은 내리지 않는다.
+B9_S="$BA_T/data776"
+mkdir -p "$B9_S/harvest-auto"
+B9_OLD="$(jq -rn '(now - 600) | floor | todate')"
+B9_LATE="$(jq -rn '(now - 300) | floor | todate')"
+b9_skip() { # $1=project $2=detail(선택)
+  jq -cn --arg at "$B9_OLD" --arg p "$1" --arg d "${2:-}" \
+    '{at: $at, event: "skipped", project: $p, batch: "b", reason: "sync_pr_status_unknown"} + (if $d == "" then {} else {detail: $d} end)'
+}
+b9_run_ev() { # $1=event $2=project
+  jq -cn --arg at "$B9_LATE" --arg e "$1" --arg p "$2" '{at: $at, event: $e, project: $p, batch: "b", scope: "sync", result: "no-change"}'
+}
+{
+  b9_skip c776-transient "exit 5 · HTTP 503"
+  b9_skip c776-auth "exit 5 · HTTP 401"
+  b9_skip c776-curl "exit 28 · curl: (28) Operation timed out after 30001 milliseconds"
+  b9_skip c776-other "exit 5 · HTTP 404"
+  b9_skip c776-done "exit 5 · HTTP 503"
+  b9_run_ev started c776-done
+  b9_run_ev finished c776-done
+  b9_skip c776-kept "exit 5 · HTTP 503"
+  b9_run_ev started c776-elsewhere
+  b9_skip c776-legacy
+  jq -cn --arg at "$B9_OLD" '{at: $at, event: "skipped", project: "c776-daily", batch: "b", reason: "daily_max"}'
+  b9_run_ev finished c776-daily
+} >"$B9_S/harvest-auto/runs.jsonl"
+B9_OUT="$(ba_status HARNESS_METRICS_DIR="$B9_S")"
+b9_card() { jq -c --arg p "$1" '[.items[] | select(.kind == "schedule" and .project == $p)] | first // empty' <<<"$B9_OUT"; }
+assert_eq "sync_pr_transient" "$(b9_card c776-transient | jq -r '.cause')" "an HTTP 503 skip is a transient PR host failure"
+assert_contains "$(b9_card c776-transient | jq -r '.detail')" "HTTP 503" "the card detail carries the last failure"
+assert_contains "$(b9_card c776-transient | jq -r '.detail')" "최근 2일 1회 건너뜀" "the card detail keeps the skip count"
+assert_eq "sync_pr_status_unknown" "$(b9_card c776-transient | jq -r '.reason')" "the card keeps the reason key"
+assert_eq "sync_pr_auth" "$(b9_card c776-auth | jq -r '.cause')" "an HTTP 401 skip is an auth failure"
+assert_eq "sync_pr_transient" "$(b9_card c776-curl | jq -r '.cause')" "a curl error skip is a transient failure"
+assert_eq "null" "$(b9_card c776-other | jq -r '.cause')" "an HTTP 404 skip has no cause"
+assert_eq "" "$(b9_card c776-done)" "a later started/finished run of the same project drops the skip card"
+assert_eq "sync_pr_transient" "$(b9_card c776-kept | jq -r '.cause')" "another project's run keeps the card"
+assert_eq "null" "$(b9_card c776-legacy | jq -r '.cause')" "a skip without detail keeps the card with no cause"
+assert_contains "$(b9_card c776-legacy | jq -r '.detail')" "최근 2일 1회 건너뜀" "a skip without detail keeps the plain count detail"
+assert_eq "" "$(b9_card c776-daily)" "a later run drops any skip reason, not only the PR status one"
+B9_TPL="$ROOT/scripts/board/template.html"
+assert_contains "$(<"$B9_TPL")" "sync_pr_auth:" "the board template has the sync_pr_auth fix"
+assert_contains "$(<"$B9_TPL")" "sync_pr_transient:" "the board template has the sync_pr_transient fix"
+assert_contains "$(<"$B9_TPL")" "다음 정기 실행에서 다시 확인" "the transient fix says the next scheduled run checks again"
+assert_contains "$(<"$B9_TPL")" "copyBtn('명령 복사', fix.cmd)" "the drawer fix block offers the fix command to copy for a single card"
+pass "board status gives PR status skips a cause from the last failure and drops skip cards once the project ran again"
+
 finish_tests
