@@ -130,9 +130,13 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
-  ps      [--all]                                       모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
+  ps      [--all] [--line]                              모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
                                                         러너 생존 · 노드 경과 · 마지막 활동 경과와 그 줄. 기본은 running·waiting_approval·waiting_decision·stale
                                                         (running인데 러너가 없으면 stale), --all이면 끝난 런도. cwd·--repo와 무관하고 읽기만 한다. 런이 없으면 안내 한 줄과 0
+          --line                                        상태 표시줄용 한 줄(--all과 함께 쓰지 않는다): "<기호> <이슈|worktree> <노드> <노드 경과> · <마지막 활동 경과> 전"을
+                                                        " | "로 잇는다. 기호 ▶ 실행 중 · ? pid 없음(생존 미상) · ⚠ stale · … quiet · ⏸ 승인·결정 대기. 마지막 활동이 최근인 순으로
+                                                        최대 HM_RUN_LINE_MAX(기본 3)개와 넘친 수 +K, HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빼고 +K 낡음만.
+                                                        줄바꿈 없이 내고, 표시할 런이 없으면 빈 출력과 0. 읽지 못한 상태는 조용히 건너뛴다
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
@@ -202,6 +206,7 @@ DECIDED_BY=""
 WATCH_ONCE=""
 WATCH_LINES=""
 PS_ALL=""
+PS_LINE=""
 while (($#)); do
   case "$1" in
     --repo) [[ $# -ge 2 ]] || usage; REPO="$2"; shift 2 ;;
@@ -237,6 +242,7 @@ while (($#)); do
     --once) WATCH_ONCE=1; shift ;;
     --lines) [[ $# -ge 2 ]] || usage; WATCH_LINES="$2"; shift 2 ;;
     --all) PS_ALL=1; shift ;;
+    --line) PS_LINE=1; shift ;;
     -h|--help) usage ;;
     *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
   esac
@@ -284,6 +290,8 @@ unset decide_arg
 [[ -z "$WATCH_LINES" || -n "$WATCH_ONCE" ]] || { printf -- '--lines goes with watch --once\n' >&2; usage; }
 [[ -z "$WATCH_LINES" || "$WATCH_LINES" =~ ^[1-9][0-9]*$ ]] || { printf -- '--lines must be a positive whole number, not %s\n' "$WATCH_LINES" >&2; usage; }
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
+[[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
+[[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
 
@@ -363,8 +371,67 @@ ps_runs() {
   fi
   printf '%s' "$out" | sort -t$'\t' -k1,1nr | cut -f2-
 }
+short_dur() { # seconds → "45s" · "4m" · "2h07m" (상태 표시줄용)
+  local s="$1"
+  ((s >= 0)) || s=0
+  if ((s < 60)); then printf '%ss' "$s"
+  elif ((s < 3600)); then printf '%sm' $((s / 60))
+  else printf '%sh%02dm' $((s / 3600)) $((s % 3600 / 60)); fi
+}
+# 상태 표시줄용 한 줄(#810). ps_runs와 같은 상태 필드·러너 생존 판정을 쓰고, stdout은 그 한 줄뿐이다(stderr도 내지 않는다).
+ps_line() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" f dir fields repo node status pid lstart entry ref act now
+  local quiet_min old_h max sym label suffix items="" old=0 out="" n=0 rest=0 line
+  [[ -d "$root" ]] || return 0
+  now="$(date +%s)"
+  quiet_min="${HM_RUN_QUIET_MINUTES:-10}"
+  [[ "$quiet_min" =~ ^[0-9]+$ ]] || quiet_min=10
+  old_h="${HM_RUN_OLD_HOURS:-24}"
+  [[ "$old_h" =~ ^[1-9][0-9]*$ ]] || old_h=24
+  max="${HM_RUN_LINE_MAX:-3}"
+  [[ "$max" =~ ^[1-9][0-9]*$ ]] || max=3
+  for f in "$root"/*/*/state.json; do
+    [[ -f "$f" ]] || continue
+    dir="$(dirname "$f")"
+    fields="$(jq -r "$JQ_DUR"' [(.repo // ""), (.node // ""), (.status // ""), (.process.pid // ""), (.process.lstart // ""),
+        ((.history // [])[-1].at // .started_at | epoch_of // ""), (.issue.ref // "")] | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || continue
+    [[ -n "$fields" ]] || continue
+    IFS=$'\037' read -r repo node status pid lstart entry ref <<<"$fields"
+    case "$status" in running|waiting_approval|waiting_decision|stale) ;; *) continue ;; esac
+    act="$(file_mtime "$dir/progress.log" || file_mtime "$f")" || continue
+    if ((now - act > old_h * 3600)); then old=$((old + 1)); continue; fi
+    suffix=""
+    case "$status" in
+      waiting_approval) sym="⏸"; suffix=" 승인 대기" ;;
+      waiting_decision) sym="⏸"; suffix=" 결정 대기" ;;
+      stale) sym="⚠" ;;
+      *)
+        if [[ -z "$pid" ]]; then sym="?"
+        elif ! runner_alive "$pid" "$lstart"; then sym="⚠"
+        elif ((now - act >= 10#$quiet_min * 60)); then sym="…"
+        else sym="▶"; fi ;;
+    esac
+    if [[ -n "$ref" ]]; then
+      label="$ref"
+      [[ ! "$label" =~ ^[0-9]+$ ]] || label="#$label"
+    else
+      label="$(basename "${repo:-$(dirname "$dir")}")"
+    fi
+    if [[ "$entry" =~ ^[0-9]+$ ]]; then entry="$(short_dur $((now - entry)))"; else entry="-"; fi
+    items+="$act"$'\t'"$sym $label ${node:--} $entry · $(short_dur $((now - act))) 전$suffix"$'\n'
+  done
+  if [[ -n "$items" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      if ((n < max)); then out+="${out:+ | }$line"; n=$((n + 1)); else rest=$((rest + 1)); fi
+    done <<<"$(printf '%s' "$items" | sort -t$'\t' -k1,1nr | cut -f2-)"
+  fi
+  ((rest == 0)) || out+="${out:+ | }+$rest"
+  ((old == 0)) || out+="${out:+ | }+$old 낡음"
+  printf '%s' "$out"
+}
 if [[ "$CMD" == ps ]]; then
-  ps_runs
+  if [[ -n "$PS_LINE" ]]; then ps_line; else ps_runs; fi
   exit 0
 fi
 # 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.

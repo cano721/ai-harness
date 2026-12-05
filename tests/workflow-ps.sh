@@ -177,4 +177,115 @@ for doc in "$FEATURE_SKILL" "$ROOT/docs/workflows.md"; do
 done
 pass "usage and docs mention ps and watch --once"
 
+# L0(#810). ps --line 픽스처: 런 상태를 state.json·progress.log로 직접 만든다. 살아 있는 러너는 이 영역 셸($$)이다.
+# 경과는 분 단위로 단언한다 — 초 단위는 픽스처를 만든 뒤 흐른 시간에 따라 흔들린다.
+LIVE_PID=$$
+LIVE_LSTART="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$LIVE_PID")"
+LINE_AT="$(python3 -I -c 'import time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 300)))')"
+line_run() { # root id status pid issue activity-age-seconds [repo] → 노드 진입은 5분 전
+  local root="$1" id="$2" st="$3" pid="$4" issue="$5" age="$6" repo="${7:-$TEST_TMP/wt/repo-$2}" node=deliver d
+  case "$st" in waiting_*) node=approval ;; esac
+  d="$root/$(basename "$repo")-00000000/$id"
+  mkdir -p "$d"
+  jq -n --arg repo "$repo" --arg id "$id" --arg st "$st" --arg node "$node" --arg pid "$pid" --arg ls "$LIVE_LSTART" --arg issue "$issue" --arg at "$LINE_AT" \
+    '{repo:$repo, run_id:$id, workflow:"feature", node:$node, status:$st, started_at:$at, history:[{from:"brief", to:$node, outcome:"", at:$at}]}
+     + (if $pid == "" then {} else {process:{pid:($pid | tonumber), lstart:$ls}} end)
+     + (if $issue == "" then {} else {issue:{ref:$issue}} end)' >"$d/state.json"
+  printf '12:00:00 step\n' >"$d/progress.log"
+  age_file "$d/progress.log" "$age"
+}
+line_cmd() { # root [ps args...] → LINE_RC, LINE_OUT, LINE_ERR, LINE_RAW(끝 줄바꿈 포함)
+  local root="$1"
+  shift
+  LINE_RC=0
+  (cd "$PS_CWD" && HM_FEATURE_RUNS_DIR="$root" bash "$DRIVER" ps --line "$@" >"$TEST_TMP/line.out" 2>"$TEST_TMP/line.err") || LINE_RC=$?
+  LINE_RAW="$(cat "$TEST_TMP/line.out"; printf x)"
+  LINE_RAW="${LINE_RAW%x}"
+  LINE_OUT="$LINE_RAW"
+  LINE_ERR="$(<"$TEST_TMP/line.err")"
+}
+
+# L1(A1·A2). 살아 있는 이슈 런 하나는 줄바꿈 없는 한 줄, 이슈 없는 런은 worktree 이름표.
+L1_ROOT="$TEST_TMP/line-one"
+line_run "$L1_ROOT" r809 running "$LIVE_PID" 809 60
+line_cmd "$L1_ROOT"
+assert_eq "0:▶ #809 deliver 5m · 1m 전" "$LINE_RC:$LINE_OUT" "a live issue run is one short line"
+[[ "$LINE_RAW" != *$'\n'* ]] || fail "ps --line prints no newline"
+L2_ROOT="$TEST_TMP/line-noissue"
+line_run "$L2_ROOT" rx running "$LIVE_PID" "" 150 "$TEST_TMP/wt/feat-x"
+line_cmd "$L2_ROOT"
+assert_eq "▶ feat-x deliver 5m · 2m 전" "$LINE_OUT" "a run without an issue is labeled by its worktree name"
+pass "ps --line prints one line with issue or worktree label, node and ages"
+
+# L2(A3·A5·A8). 대기·stale·quiet·생존 미상은 기호로 나뉘고, 최근 활동 순으로 최대 N개와 +K를 낸다. git·깨진 state는 출력에 닿지 않는다.
+L3_ROOT="$TEST_TMP/line-many"
+line_run "$L3_ROOT" ra waiting_approval "" 1 120
+line_run "$L3_ROOT" rb waiting_decision "" 2 180
+line_run "$L3_ROOT" rc running "$(dead_pid)" 3 240
+line_run "$L3_ROOT" rd running "$LIVE_PID" 4 900
+line_run "$L3_ROOT" re running "" 5 360
+line_run "$L3_ROOT" rf "done" "" 6 60
+mkdir -p "$L3_ROOT/broken-00000000/r1"
+printf '{' >"$L3_ROOT/broken-00000000/r1/state.json"
+HM_RUN_LINE_MAX=9 line_cmd "$L3_ROOT"
+assert_eq "0" "$LINE_RC" "ps --line exits 0 with a broken state"
+assert_eq "" "$LINE_ERR" "a broken state is skipped silently"
+assert_eq "⏸ #1 approval 5m · 2m 전 승인 대기 | ⏸ #2 approval 5m · 3m 전 결정 대기 | ⚠ #3 deliver 5m · 4m 전 | ? #5 deliver 5m · 6m 전 | … #4 deliver 5m · 15m 전" \
+  "$LINE_OUT" "symbols tell waiting, stale, unknown and quiet runs apart, newest activity first"
+line_cmd "$L3_ROOT"
+assert_eq "⏸ #1 approval 5m · 2m 전 승인 대기 | ⏸ #2 approval 5m · 3m 전 결정 대기 | ⚠ #3 deliver 5m · 4m 전 | +2" "$LINE_OUT" "three items and +2 by default"
+HM_RUN_LINE_MAX=1 line_cmd "$L3_ROOT"
+assert_eq "⏸ #1 approval 5m · 2m 전 승인 대기 | +4" "$LINE_OUT" "HM_RUN_LINE_MAX=1 keeps one item"
+HM_RUN_LINE_MAX=x line_cmd "$L3_ROOT"
+assert_contains "$LINE_OUT" " | +2" "a non-numeric HM_RUN_LINE_MAX falls back to 3"
+NOGIT="$TEST_TMP/nogit"
+mkdir -p "$NOGIT"
+printf '#!/bin/sh\ntouch "%s/called"\nexit 1\n' "$NOGIT" >"$NOGIT/git"
+chmod +x "$NOGIT/git"
+L3_EXPECT="$LINE_OUT"
+PATH="$NOGIT:$PATH" line_cmd "$L3_ROOT"
+assert_eq "$L3_EXPECT" "$LINE_OUT" "ps --line gives the same line without git"
+assert_not_file "$NOGIT/called" "ps --line calls no git"
+pass "ps --line tells states apart by symbol, limits items, and reads no git"
+
+# L3(A6). 마지막 활동이 HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빠지고 개수만 +K 낡음으로 보인다.
+L4_ROOT="$TEST_TMP/line-old"
+line_run "$L4_ROOT" oa waiting_approval "" 11 90000
+line_run "$L4_ROOT" ob running "" 12 90000
+line_cmd "$L4_ROOT"
+assert_eq "0:+2 낡음" "$LINE_RC:$LINE_OUT" "runs older than 24 hours show only as a count"
+HM_RUN_OLD_HOURS=48 line_cmd "$L4_ROOT"
+assert_contains "$LINE_OUT" "⏸ #11 approval" "HM_RUN_OLD_HOURS=48 shows the waiting run again"
+assert_contains "$LINE_OUT" "? #12 deliver" "HM_RUN_OLD_HOURS=48 shows the unknown run again"
+line_run "$L4_ROOT" oc running "$LIVE_PID" 13 120
+line_cmd "$L4_ROOT"
+assert_eq "▶ #13 deliver 5m · 2m 전 | +2 낡음" "$LINE_OUT" "old runs are counted after the items"
+pass "ps --line drops runs older than HM_RUN_OLD_HOURS and counts them"
+
+# L4(A4·A7). 런이 없으면 빈 출력과 0이고 루트를 만들지 않는다. --line은 ps 전용이고 --all과 함께 쓰지 않는다.
+line_cmd "$TEST_TMP/line-missing"
+assert_eq "0:" "$LINE_RC:$LINE_OUT" "a missing root prints nothing"
+assert_not_file "$TEST_TMP/line-missing" "ps --line does not create the runs root"
+mkdir -p "$TEST_TMP/line-empty"
+line_cmd "$TEST_TMP/line-empty"
+assert_eq "0:" "$LINE_RC:$LINE_OUT" "an empty root prints nothing"
+line_cmd "$L3_ROOT" --all
+assert_eq "2" "$LINE_RC" "ps --line --all is a usage error"
+LINE_RC=0
+(cd "$PS_CWD" && bash "$DRIVER" status --line >/dev/null 2>&1) || LINE_RC=$?
+assert_eq "2" "$LINE_RC" "status --line is a usage error"
+pass "ps --line is empty without runs and rejects other commands and --all"
+
+# L5(A16). 러너 원본과 생성물 사본, usage·문서가 --line을 안내한다.
+cmp -s "$DRIVER" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the generated runner copy matches the template"
+PS_USAGE="$(bash "$DRIVER" --help 2>&1 || true)"
+assert_contains "$PS_USAGE" "  ps      [--all] [--line]" "usage lists ps --line"
+for word in HM_RUN_LINE_MAX HM_RUN_OLD_HOURS; do
+  assert_contains "$PS_USAGE" "$word" "usage names $word"
+  assert_contains "$(<"$ROOT/docs/workflows.md")" "$word" "docs/workflows.md names $word"
+done
+assert_contains "$(<"$ROOT/docs/workflows.md")" "ps --line" "docs/workflows.md mentions ps --line"
+assert_contains "$(<"$ROOT/docs/workflows.md")" "refreshInterval" "docs/workflows.md records the refresh check"
+pass "the runner copy matches and usage and docs mention ps --line"
+
 finish_tests
