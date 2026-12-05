@@ -153,5 +153,40 @@ assert_eq "false|false" "$(jq -r '"\(.on)|\(.merge)"' <<<"$(bi_get)")" "off and 
 [[ "$(cat "$BI_DATA/config")" != *HM_ISSUE_AUTO_MERGE* ]] || fail "merge off removes the line"
 pass "board configure writes issue-auto settings and keeps other lines and the mode"
 
+# T13(#777) GET /api/issue-auto: status의 sources(저장소별 적용 중인 라벨 설정·설정 오류)와 대기열 항목의 우선순위·선행 대기 사유를 싣는다.
+# 화면은 읽기 전용 '라벨 설정'(iaLabelSettings)만 그리고 편집 컨트롤·쓰기 요청이 없다.
+BI_SRC_OK="$BI_T/src-ok"; BI_SRC_BAD="$BI_T/src-bad"
+make_repo "$BI_SRC_OK"; make_repo "$BI_SRC_BAD"
+mkdir -p "$BI_SRC_OK/.ai-harness" "$BI_SRC_BAD/.ai-harness"
+printf '%s\n' '{"project_id":"acme","issue_source":{"source":"github","repo":"acme/svc","state_labels":{"working":"in-progress"}}}' >"$BI_SRC_OK/.ai-harness/harness.json"
+printf '%s\n' '{"project_id":"bad","issue_source":{"source":"github","repo":"acme/bad","exclude_labels":"blocked"}}' >"$BI_SRC_BAD/.ai-harness/harness.json"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'jq -cn --arg r %q %s\n' "$BI_SRC_OK" "'{repo:\$r, project:\"acme\"}'"
+  printf 'jq -cn --arg r %q %s\n' "$BI_SRC_BAD" "'{repo:\$r, project:\"bad\"}'"
+} >"$BI_T/repos"
+chmod +x "$BI_T/repos"
+# 보드는 자식 환경에서 HM_ISSUE_*를 빼므로 가짜 issue-auto 래퍼가 저장소 목록 명령을 넘긴다.
+{ sed -n '1p' "$BI_T/issue-auto.sh"; printf 'export HM_ISSUE_AUTO_REPOS_CMD=%q\n' "$BI_T/repos"; sed '1d' "$BI_T/issue-auto.sh"; } >"$BI_T/issue-auto.sh.new"
+mv "$BI_T/issue-auto.sh.new" "$BI_T/issue-auto.sh"; chmod +x "$BI_T/issue-auto.sh"
+grep -v '^HM_ISSUE_AUTO_REPOS=' "$BI_DATA/config" >"$BI_T/config.new"; printf 'HM_ISSUE_AUTO_REPOS="acme,bad"\n' >>"$BI_T/config.new"
+cat "$BI_T/config.new" >"$BI_DATA/config"
+jq '.issues["acme#7"] += {priority_label:"priority:high", priority_rank:0, waiting_on:["#5"], wait_reason:"waiting_on:#5"}
+  | .issues["acme#8"] += {waiting_on:["#99"], wait_reason:"dependency_unreadable:#99"}' "$BI_DATA/issue-auto/state.json" >"$BI_T/st" \
+  && mv "$BI_T/st" "$BI_DATA/issue-auto/state.json"
+BI_GET="$(bi_get)"
+assert_eq 'priority:high|["#5"]|waiting_on:#5' "$(jq -r '.queue[] | select(.key == "acme#7") | "\(.priority_label)|\(.waiting_on | tojson)|\(.wait_reason)"' <<<"$BI_GET")" "queue rows carry priority and wait ($BI_GET)"
+assert_eq 'dependency_unreadable:#99' "$(jq -r '.queue[] | select(.key == "acme#8") | .wait_reason' <<<"$BI_GET")" "an unreadable dependency reaches the screen"
+assert_eq 'manifest|["in-progress","in-review","blocked","needs-human"]|["priority:high"]|in-progress|harness:queued' \
+  "$(jq -r '.sources[] | select(.project == "acme") | "\(.from)|\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.working)|\(.state_labels.queued)"' <<<"$BI_GET")" "sources show the label settings in use"
+assert_eq invalid_config "$(jq -r '.sources[] | select(.project == "bad") | .error' <<<"$BI_GET")" "a malformed setting shows as an error"
+assert_contains "$(jq -r '.sources[] | select(.project == "bad") | .message' <<<"$BI_GET")" "exclude_labels" "the error carries the reason"
+fn="$(sed -n '/function iaLabelSettings(/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+assert_contains "$fn" "라벨 설정" "the template renders the label settings"
+for bad in "'input'" "'select'" "'textarea'" "btn(" "post(" "iaConfigure("; do
+  [[ "$fn" != *"$bad"* ]] || fail "label settings stay read-only (found $bad)"
+done
+pass "board issue-auto view shows label settings and queue waits read-only"
+
 assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
 finish_tests

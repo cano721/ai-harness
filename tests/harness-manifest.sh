@@ -240,4 +240,19 @@ for token in 'product-repo --root .' '보호 파일 후속 조치' '개선 diff'
 done
 pass "sync reports product_repo warnings and protected-file diffs"
 
+# T12(#777) issue_source 라벨 설정: exclude_labels·priority_labels는 문자열 배열(빈 문자열·쉼표 불가), state_labels는 8개 상태 키의
+# 객체(값은 같은 형식, 중복·제어 라벨 불가 — 규칙은 scripts/issue-labels.jq). 위반은 harness.json: issue_source.<키>와 exit 1, 올바른 세 키는 valid.
+hmf_invalid '{"issue_source":{"source":"github","exclude_labels":"blocked"}}' issue_source.exclude_labels "exclude_labels string"
+hmf_invalid '{"issue_source":{"source":"github","exclude_labels":["blocked",""]}}' issue_source.exclude_labels "exclude_labels empty entry"
+hmf_invalid '{"issue_source":{"source":"github","priority_labels":["p0",1]}}' issue_source.priority_labels "priority_labels number entry"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":["in-progress"]}}' issue_source.state_labels "state_labels array"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":{"wip":"in-progress"}}}' issue_source.state_labels "state_labels unknown state"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":{"working":""}}}' issue_source.state_labels "state_labels empty value"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":{"working":"wip","needs-review":"wip"}}}' issue_source.state_labels "state_labels duplicate value"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":{"working":"a,b"}}}' issue_source.state_labels "state_labels comma value"
+hmf_invalid '{"issue_source":{"source":"github","state_labels":{"working":"harness:auto"}}}' issue_source.state_labels "state_labels control label"
+LABELS_ROOT="$(hmf_project issue-labels '{"issue_source":{"source":"github","exclude_labels":[],"priority_labels":["p0","p1"],"state_labels":{"working":"in-progress","needs-review":"in-review"}}}')"
+"$HMF" validate --root "$LABELS_ROOT" || fail "issue_source label settings validate"
+pass "issue_source label settings are validated"
+
 finish_tests

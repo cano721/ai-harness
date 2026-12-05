@@ -43,6 +43,14 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 `$ROOT/scripts/issue-auto.sh`가 정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 읽고, 허용 작성자이거나 `harness:auto`(Jira `harness-auto`) 라벨이 붙은 이슈만 사람 호출 없이 처리한다. 진행은 이슈의 `harness:` 상태 라벨 하나로 보인다(queued → working → pr-open → needs-review → done, 그 밖 needs-info·needs-decision·failed). 실패는 `harness:failed`와 사유 코멘트로 남고 자동으로 다시 하지 않는다 — `harness:retry`를 붙이면 다시 큐에 들어가고, `harness:skip`은 늘 제외한다. 설정은 개인 `~/.ai-harness/config`이고 기본은 꺼져 있다.
 
+라벨 설정은 저장소의 이슈 소스 설정(manifest `issue_source` 또는 개인 로컬 `~/.ai-harness/issues/<project_id>.json`)에 둔다. 개인 `HM_ISSUE_AUTO_*`에는 없다. 키가 없어도 기본값으로 동작한다.
+
+- `exclude_labels`(기본 `["in-progress","in-review","blocked","needs-human"]`, `[]`이면 끔): 이 라벨이 붙은 이슈는 auto 라벨·허용 작성자여도 큐에 넣지 않는다(`candidates` 사유 `excluded_label:<이름>`). 이 큐가 처리 중인 이슈에 큐 자신이 붙인 상태 라벨은 근거로 보지 않는다. 시작 전(queued) 이슈에 붙으면 큐에서 빠지고, 이미 시작한 런은 끊지 않는다.
+- `priority_labels`(기본 `["priority:high"]`, 앞일수록 먼저): 큐에서 먼저 꺼낸다. 같은 우선순위 안은 들어온 순서다.
+- `state_labels`(`{<상태>: <라벨>}`): 상태 라벨 이름을 바꾼다(예: `{"working": "in-progress"}`). 지정하지 않은 상태는 `harness:<상태>`다.
+- 선행 작업: GitHub 본문의 `Depends on #N`·`Blocked by #N`(같은 저장소, 대소문자 무관), Jira "is blocked by" 링크가 열려 있으면 queued에 두고 `waiting_on`·`wait_reason`(`waiting_on:#N` 또는 `dependency_unreadable:#N`)을 남긴 채 다음 이슈를 띄운다. 선행이 닫히면 다음 tick에 진행한다.
+- 형식이 틀리면(배열·객체 아님, 빈 문자열·쉼표, 모르는 상태, 겹치는 라벨, 제어 라벨과 같은 이름) 그 저장소는 감시를 멈추고 `source_error`(`invalid_config`)를 남긴다. `issue-auto.sh status`의 `sources`와 `candidates` 첫 줄(`settings`), 보드 '이슈 감시'의 '라벨 설정'이 적용 중인 값을 보여 준다.
+
 ### setup
 
 1. `$ROOT/scripts/issue-auto.sh configure`로 현재 설정을 보여 준다(전역 설정이라 모든 저장소에 적용된다).

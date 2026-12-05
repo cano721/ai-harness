@@ -10,7 +10,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-board-resident.sh"
 
 # 스킬 상태는 격리 폴더·빈 설정으로 읽고, 작업 목록·스킬 캐시는 바로 다시 읽게 한다(br_start가 이 환경을 물려받는다).
-export HARNESS_CLAUDE_SETTINGS="$BR_T/settings.json" BOARD_SKILLS_TTL=0 BOARD_STALE_SYNC_SECONDS=1
+# BOARD_STUB_HOLD 파일이 있는 동안 가짜 claude가 턴을 미룬다(진행 중 상태 확인용, 평소엔 파일 없음).
+export HARNESS_CLAUDE_SETTINGS="$BR_T/settings.json" BOARD_SKILLS_TTL=0 BOARD_STALE_SYNC_SECONDS=1 BOARD_STUB_HOLD="$BR_T/hold"
 for BSR_K in DATADOG_API_KEY DD_API_KEY DATADOG_APP_KEY DD_APP_KEY SENTRY_AUTH_TOKEN ATLASSIAN_USER ATLASSIAN_API_TOKEN CONFLUENCE_BASE_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY GA_KEY_FILE; do
   unset "$BSR_K"
 done
@@ -73,6 +74,7 @@ pass "skill setup and install sessions start as resident sessions in the home fo
 mkdir -p "$HM_CLAUDE_SKILLS_DIR/needsetup"
 jq -n '{id: "needsetup", name: "설정 세션 소스", fetch: ["true"], requires: ["$HM_DATA_DIR/needsetup-missing"], setup_prompt: "ASK SLOW 색을 고르세요"}' >"$HM_CLAUDE_SKILLS_DIR/needsetup/agenda.json"
 bsr_src() { bsr_get /agenda | jq -c '[.sources[] | select(.id == "needsetup")] | first'; }
+touch "$BOARD_STUB_HOLD"
 BSR_AG="$(bsr_post /settings/skills/session '{"kind":"agenda","name":"needsetup","action":"setup"}')"
 assert_eq "true" "$(jq -r '.ok' <<<"$BSR_AG")" "an agenda source setup session starts ($BSR_AG)"
 BSR_AG_RID="$(jq -r '.id // empty' <<<"$BSR_AG")"
@@ -83,14 +85,15 @@ assert_eq "$BSR_AG_SID" "$(jq -r '.["agenda:needsetup"].sid' "$BSR_SESS")" "skil
 bsr_wait_stdin "$BSR_AG_SID"
 assert_eq "false|$HOME" "$(bsr_argv "$BSR_AG_SID" 'index("--bg") != null' | tr -d '\n')|$(bsr_item "$BSR_AG_SID" | jq -r '.cwd')" "the agenda session is resident, not --bg, and runs in the home folder"
 assert_eq "내 일정: 소스 설정 needsetup" "$(bsr_argv "$BSR_AG_SID" '.[index("--name") + 1]' | jq -r '.')" "the agenda session is named for the source id"
-# 진행 중: 질문을 하기 전(SLOW 1.5초)엔 running, 묻고 나면 needs_human
+# 진행 중: 질문을 하기 전(hold 파일이 있는 동안)엔 running, 지우면 묻고 needs_human — 부하로 느려도 running을 놓치지 않는다
 BSR_STATE=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 100); do
   BSR_STATE="$(bsr_src | jq -r '.session.state // empty')"
   [[ "$BSR_STATE" == running ]] && break
-  sleep 0.05
+  sleep 0.1
 done
 assert_eq "running" "$BSR_STATE" "a running agenda setup session shows on the source row"
+rm -f "$BOARD_STUB_HOLD"
 br_wait "[[ \"\$(bsr_src | jq -r '.session.state // empty')\" == needs_human ]]" 100 || fail "a waiting question shows needs_human on the source row ($(bsr_src))"
 BSR_Q="$(bsr_item "$BSR_AG_SID")"
 BSR_PID="$(jq -r '.question.pid // empty' <<<"$BSR_Q")"

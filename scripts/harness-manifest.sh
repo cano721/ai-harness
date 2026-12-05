@@ -6,6 +6,10 @@ set -euo pipefail
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
 # manifest는 고치지 않는다. init·sync(harness-sync-state.sh)는 이 필드를 쓰지 않고 보존하며, 소비처는 같은 명령으로 판정한다.
+# validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
+# 이슈 소스 어댑터(issue-source.sh)와 같다.
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   printf 'usage: %s <validate|kind|classify|product-repo> --root <project-root> [--path <relative-path>]\n' "$0" >&2
@@ -47,7 +51,8 @@ def violations:
            (if (.product_repo | has("branch")) and .product_repo.branch != "same-as-code"
              then "product_repo.branch: must be \"same-as-code\" or omitted (got \(.product_repo.branch | tojson))" else empty end)
          end)
-       else empty end)
+       else empty end),
+      (if has("issue_source") then (.issue_source | il_violations[]) else empty end)
     ]
   end;
 violations as $v
@@ -102,7 +107,7 @@ manifest="$root/.ai-harness/harness.json"
   usage
 }
 
-facts="$(jq -r "$FACTS_JQ" "$manifest" 2>/dev/null)" || {
+facts="$(jq -r "$(cat "$DIR/issue-labels.jq")$FACTS_JQ" "$manifest" 2>/dev/null)" || {
   printf 'harness.json: (root): not valid JSON\n' >&2
   exit 1
 }
