@@ -8,6 +8,27 @@
 
 ## Unreleased
 
+## v0.113.0 (2026-12-05)
+### 새 기능
+
+- 기획 저장소를 manifest로 표시할 수 있습니다: `kind: "product"`, `code_paths`, `code_repos`, 코드 저장소 쪽 `product_repo`. `scripts/harness-manifest.sh validate|kind|classify`로 검증·판정합니다. 기존 manifest는 그대로 동작합니다 (#763)
+- 코드 저장소 manifest에 `product_repo`가 있으면 하네스 생성물이 기획 저장소 정책을 따릅니다: AGENTS.md Preflight가 같은 이름 브랜치의 정책 문서를 먼저 읽게 하고(`git -C <product> show <branch>:<path>`), `domain.md`는 사용자에게 보이는 규칙을 정책 절 포인터로만 적으며, docs-updater는 규칙이 바뀌면 정책 쪽 변경을 제안합니다. `scripts/harness-manifest.sh product-repo`는 `product_repo.path`가 이 PC에 없으면 경고만 하고 진행합니다. `product_repo`가 없으면 생성물은 그대로입니다 (#764)
+- 기획 저장소용 플러그인 스킬 세 개를 추가합니다: `/policy-lookup`(정책 질문에 원문 위치와 함께 답하고 운영·다음 릴리즈 브랜치 차이를 같이 보임), `/policy-code-check`(정책 하나 또는 한 릴리즈의 바뀐 정책을 절마다 연결된 코드 저장소와 대조해 "정책이 맞음 / 문서가 맞음 / 결과 같음 / 정책과 다름" 판정 표로 보고, 정책은 고치지 않음), `/dev-request`(정책 절·PRD·화면·이슈를 모아 코드 저장소 `/implement-feature` 인계문을 만듦). 정책 경로·코드 저장소·이슈 키 형식은 manifest와 `/setup` 팀 규칙에서 읽습니다 (#765)
+- `/harness-init`이 빌드 파일 없이 문서 폴더로 이뤄진 저장소를 기획 저장소(`kind: "product"`) 후보로 제안하고, 확정하면 정책 문서 경로·템플릿·이슈 키·연결 코드 저장소·브랜치 규칙·문서 보호를 묻습니다. 실측한 폴더 구조로 AGENTS.md의 저장 위치·찾는 순서·이름 규칙과 `policy-format.md`를 만들고, 선택형 가드(저장 후 템플릿 대조·커밋 메시지 이슈 키·문서 담당 외 보호 브랜치 push 차단, 기본 꺼짐)를 켤 수 있습니다. (#766)
+- 기획 흐름 `/product-plan`과 러너 `--workflow plan`: 요청 → 리서치 → PRD → (사람 확정) → 프로토타입 → 선택 페르소나 검증 → 정책 반영 → (사람 확정) → 스토리. 두 사람 게이트는 승인 모드와 무관하게 멈추고, 커밋·PR은 하지 않습니다. (#766)
+- 기획 저장소용 스킬 `/plan-start`·`/policy-sync`·`/testcase-write`·`/decision-needed`·`/meeting-notes`·`/catalog`·`/prototype-kit`·`/persona-ux-check`·`/qa-board`를 추가하고, `/issue`(PRD 스토리 카드에서 이슈 생성·본문 동기화)·`/design-screen`(HTML 프로토타입 대상)·`/ux-writing-audit`(기획 저장소 프로토타입 문구)·`/qa`(보드 뒤 "페르소나로도 볼까요?(기본 아니오)", 이슈 초안을 `/qa-board`로 인계)를 잇습니다. 정책 경로·템플릿·이슈 키 형식·페르소나 같은 팀 고유 값은 manifest와 `/setup` 팀 규칙에서 읽습니다 (#767)
+- `harness.json`에 선택 필드 `design_system`(`rules`·`package`·`tokens`)을 추가했습니다. `rules`는 `product_repo:<경로>`로 기획 저장소 안의 디자인 규칙 문서를 가리킬 수 있습니다. design-audit·design-screen·design-system-builder가 이 위치를 먼저 읽고, 필드가 없으면 지금과 같습니다. `scripts/harness-manifest.sh design-system`으로 위치를 읽고, design-system-builder의 토큰 문서에 공용 원시값과 제품 모드별 의미 토큰을 나누는 방법을 적었습니다. (#768)
+
+### 동작 변경
+
+- 관리 생성물 카탈로그에 `kind` 게이트가 생겼습니다. 기존 코드 저장소의 sync 결과는 같고, 기획 저장소는 `code_paths`가 있을 때만 구현 워크플로를 받습니다. (#766)
+
+### 버그 수정
+
+- 창 앱·launchd로 띄운 보드가 `~/.claude/settings.json` env에만 있는 Bitbucket 자격증명(`ATLASSIAN_USER`·`BITBUCKET_API_TOKEN`)을 읽지 못해 병합된 sync PR 카드가 '검토할 것'에 남던 문제를 고쳤습니다. (#756)
+- `/metrics` 비율이 활성 세션(턴 ≥ 5)만 분모로 세어, 그래프 러너가 노드마다 띄우는 1턴 세션이 워크플로 경유·대상 경유·저장소 정보 활용 분모에서 모두 빠지던 문제를 고쳤습니다. 러너 노드 세션은 턴 수와 관계없이 실행(run) 단위로 묶어 분모에 넣고, 비율 절에 대화형 활성 세션 수와 러너 실행(노드 세션) 수를 따로 보여 줍니다. (#771)
+- 보드 '대기 · 막힘'에서, 작업 폴더(worktree)를 지운 러너 중단 카드는 끝남으로 내리고 `BOARD_DAYS`보다 오래된 중단 카드는 접습니다. 신호 없어 건너뛴 무인 harvest(`sessions_only`)는 횟수로만 세고, 세션 경로가 사라진 프로젝트의 건너뜀 카드는 내지 않습니다. 하네스 막힘 카드는 상세의 '숨기기'로 치울 수 있고, 새 일이 생기기 전까지 숨겨 둡니다. (#775)
+
 ## v0.112.1 (2026-12-04)
 ### 버그 수정
 
