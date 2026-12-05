@@ -388,4 +388,20 @@ LABELS_ROOT="$(hmf_project issue-labels '{"issue_source":{"source":"github","exc
 "$HMF" validate --root "$LABELS_ROOT" || fail "issue_source label settings validate"
 pass "issue_source label settings are validated"
 
+# T13(#799) entrypoints: Claude 진입점 위치. {claude: ".claude/commands" | "none"} 객체만 받고 두 저장소 종류 공통이다.
+EP_ROOT="$(hmf_project entrypoints-none '{"entrypoints":{"claude":"none"}}')"
+code=0; out="$("$HMF" validate --root "$EP_ROOT")" || code=$?
+assert_eq 0 "$code" "entrypoints none validates"
+assert_eq "" "$out" "entrypoints none prints nothing"
+EP_DEFAULT_ROOT="$(hmf_project entrypoints-default '{"entrypoints":{"claude":".claude/commands"}}')"
+"$HMF" validate --root "$EP_DEFAULT_ROOT" || fail "entrypoints default location validates"
+EP_PRODUCT_ROOT="$(hmf_project entrypoints-product '{"kind":"product","entrypoints":{"claude":"none"}}')"
+"$HMF" validate --root "$EP_PRODUCT_ROOT" || fail "entrypoints on product kind validates"
+hmf_invalid '{"entrypoints":"none"}' 'entrypoints: must be an object {claude}' "entrypoints string"
+hmf_invalid '{"entrypoints":{"claude":"x"}}' 'entrypoints.claude: must be ".claude/commands" or "none"' "entrypoints unknown value"
+hmf_invalid '{"entrypoints":{"codex":"none"}}' 'entrypoints: unknown integration "codex" (allowed: claude)' "entrypoints unknown integration"
+# shellcheck disable=SC2016  # 백틱은 마크다운 리터럴, 확장 의도 아님
+assert_contains "$CONFIG_DOC" '| `entrypoints`' "configuration.md field table has entrypoints row"
+pass "entrypoints manifest field is validated"
+
 finish_tests

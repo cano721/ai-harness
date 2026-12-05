@@ -124,6 +124,9 @@ HM_IMPACT_HINT_DAYS=30
 
 // 두 종류 공통(선택): 디자인 시스템 위치
 "design_system": { "rules": "product_repo:design-system/rules.md", "package": "@acme/ui", "tokens": ["src/tokens.css"] }
+
+// 두 종류 공통(선택): Claude 진입점 위치
+"entrypoints": { "claude": "none" }
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -134,6 +137,7 @@ HM_IMPACT_HINT_DAYS=30
 | `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다. `node_skills`(#798, `{policy_apply, story}`, 둘 다 선택)는 기획 그래프의 `policy_apply`(기본 `policy-sync`)·`story`(기본 `dev-request`) 노드가 쓸 스킬 이름을 바꿉니다. 그래프 러너가 실행할 때 반영하고, 형식이 틀린 값은 러너가 무시하고 `harness-manifest.sh validate`가 알립니다. 이 필드는 러너가 실행할 때 노드 프롬프트에 적용되고, 그래프 파일(`product-plan-graph.json`)에는 기본값(`policy_apply=policy-sync`, `story=dev-request`)이 그대로 남습니다 |
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
 | `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
+| `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
@@ -141,6 +145,10 @@ HM_IMPACT_HINT_DAYS=30
 - **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소가 이 PC에 없으면 `product-repo`와 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
 - **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
 - `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
+- **진입점 위치(`entrypoints`)**: 저장소의 `.claude-plugin/plugin.json` `commands`가 `.claude/commands`(또는 `.claude` 전체)를 플러그인으로 내보내면 `/harness-init`이 그 사실(`scripts/existing-assets.sh scan`의 `plugin_exports_claude_commands`)을 보고 진입점 위치를 묻습니다 — `.claude/commands`에 만들면 하네스 진입점이 플러그인 명령으로 함께 배포됩니다. "진입점 없음"을 고르면 manifest에 `"entrypoints": {"claude": "none"}`을 씁니다. 감지되지 않으면 묻지 않고 필드도 쓰지 않습니다. `"none"`이면:
+  - `.claude/commands/*` 진입점을 만들지 않고, sync(`harness-sync-state.sh plan`)도 그 경로를 생성·갱신·drift(`approval_required`) 대상으로 보지 않습니다. 이전에 관리하던 진입점은 `orphaned`에 사유 `entrypoints_disabled`로 올라 사용자 확인 뒤 지우고 `forget`(또는 `exclude`)합니다.
+  - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
+  - `entrypoints`는 init(인터뷰 답)만 쓰고 sync는 보존합니다. 위치를 바꾸려면 이 필드만 고치고 다음 sync의 orphan 정리를 따릅니다. Codex 진입점(`.agents/skills/*`)과 `.claude/agents`·`.claude/skills`는 영향받지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
   - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
   - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.

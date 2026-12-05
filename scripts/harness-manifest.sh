@@ -6,12 +6,13 @@ set -euo pipefail
 #     guards(template-check·commit-issue-key·protected-push의 부분집합, 생략은 []), node_skills{policy_apply, story}(#798, plan 그래프 노드 스킬
 #     덮어쓰기, 둘 다 선택·비어 있지 않은 문자열)} — kind:"product"에서만, 켠 가드는 필요한 필드가 있어야 한다
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
-#   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768)
+#   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768),
+#     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
-# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system은 init·sync 모두 쓰지 않고 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system은 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 
@@ -119,6 +120,15 @@ def violations:
                 elif (.tokens | type) == "string" and (.tokens | relpath) and (.tokens | startswith("product_repo:") | not) then empty
                 else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
               else empty end)
+         end)
+       else empty end),
+      (if has("entrypoints") then
+        (if (.entrypoints | type) != "object" then "entrypoints: must be an object {claude}"
+         else .entrypoints | to_entries[]
+           | if .key != "claude" then "entrypoints: unknown integration \(.key | tojson) (allowed: claude)"
+             elif (.value | IN(".claude/commands", "none") | not)
+               then "entrypoints.claude: must be \".claude/commands\" or \"none\" (got \(.value | tojson))"
+             else empty end
          end)
        else empty end),
       (if has("issue_source") then (.issue_source | il_violations[]) else empty end)

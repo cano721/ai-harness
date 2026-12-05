@@ -2,6 +2,8 @@
 # 기존 에이전트 자산 인벤토리 (읽기 전용). /harness-init이 덮어쓰거나 옆에 중복을 세우기 전에 본다.
 #   scan --root <dir> [--templates <plugin templates dir>]
 # 사실만 모은다 — 어느 기존 에이전트가 어느 하네스 역할을 맡을지는 판정하지 않는다(init이 사용자와 정한다).
+# plugin_exports_claude_commands(#799): .claude-plugin/plugin.json의 commands가 .claude/commands(또는 .claude 전체)를 담으면
+# true — 하네스 진입점이 플러그인 명령으로 함께 배포되므로 init이 진입점 위치를 묻는다.
 set -euo pipefail
 
 usage() {
@@ -147,6 +149,11 @@ if [[ -f "$root/.claude/settings.json" ]] && jq -e . "$root/.claude/settings.jso
   enabled_plugins="$(jq -c '.enabled_plugins | map(split("@")[0])' <<<"$settings")"
 fi
 commands="$(for f in "$root"/.claude/commands/*.md; do basename "$f" .md; done | jq -R -s -c 'split("\n") | map(select(. != ""))')"
+plugin_exports_commands="$(jq '[.commands? // empty | if type == "array" then .[] else . end | strings
+    | until(startswith("./") | not; .[2:]) | until(endswith("/") | not; .[:-1])
+    | select(. == ".claude" or . == ".claude/commands" or startswith(".claude/commands/"))] | length > 0' \
+  "$root/.claude-plugin/plugin.json" 2>/dev/null || true)"
+[[ "$plugin_exports_commands" == true ]] || plugin_exports_commands=false
 
 # 5. 플러그인 네임스페이스 참조(`plugin:agent`) — 저장소가 그 플러그인을 선언하지 않으면 설치 안 한 팀원에게서 끊긴다
 for f in "$root"/CLAUDE.md "$root"/.claude/CLAUDE.md "$root"/.claude/agents/*.md "$root"/.claude/skills/*/SKILL.md "$root"/.claude/commands/*.md; do
@@ -171,5 +178,7 @@ fi
 jq -n --slurpfile instructions "$TMP/instructions.jsonl" --slurpfile agents "$TMP/agents.jsonl" \
   --slurpfile skills "$TMP/skills.jsonl" --slurpfile refs "$TMP/refs.jsonl" \
   --argjson commands "$commands" --argjson settings "$settings" --argjson ignored "$ignored" \
+  --argjson plugin_exports "$plugin_exports_commands" \
   '{instructions:$instructions, agents:$agents, skills:$skills, commands:$commands, settings:$settings,
-    external_refs:($refs | unique_by([.ref, .file, .line]) | sort_by(.file, .line)), claude_dir_ignored:$ignored}'
+    external_refs:($refs | unique_by([.ref, .file, .line]) | sort_by(.file, .line)), claude_dir_ignored:$ignored,
+    plugin_exports_claude_commands:$plugin_exports}'

@@ -83,4 +83,49 @@ assert_eq ".claude/skills/orchestrator/SKILL.md" "$(printf '%s' "$ROLE_SCAN" | j
 assert_eq "0" "$(printf '%s' "$ROLE_SCAN" | jq -r '[.findings[] | select(.token=="alice")] | length')" "existing mapped agent passes"
 pass "role mapping contract"
 
+# #799 플러그인 내보내기 감지: .claude-plugin/plugin.json의 commands가 .claude/commands(또는 .claude 전체)를 담으면
+# init이 진입점 위치를 묻는다. 감지만 하고 판정은 init이 사용자와 한다.
+ep_plugin_scan() { # name plugin-json-or-empty('-'는 파일 없음)
+  local dir="$TEST_TMP/ep-plugin-$1"
+  mkdir -p "$dir"
+  if [[ "$2" != - ]]; then
+    mkdir -p "$dir/.claude-plugin"
+    printf '%s\n' "$2" >"$dir/.claude-plugin/plugin.json"
+  fi
+  "$ROOT/scripts/existing-assets.sh" scan --root "$dir" | jq -r '.plugin_exports_claude_commands'
+}
+assert_eq true "$(ep_plugin_scan dir '{"name":"acme","commands":"./.claude/commands"}')" "commands string to .claude/commands is detected"
+assert_eq true "$(ep_plugin_scan whole '{"name":"acme","commands":["./.claude/"]}')" "commands exporting all of .claude is detected"
+assert_eq true "$(ep_plugin_scan file '{"name":"acme","commands":["./.claude/commands/a.md"]}')" "commands listing a file under .claude/commands is detected"
+assert_eq false "$(ep_plugin_scan none '{"name":"acme"}')" "plugin.json without commands is not detected"
+assert_eq false "$(ep_plugin_scan other '{"name":"acme","commands":"./commands"}')" "commands elsewhere is not detected"
+assert_eq false "$(ep_plugin_scan missing -)" "missing plugin.json is not detected"
+assert_eq false "$(ep_plugin_scan broken '{not json')" "broken plugin.json is not detected"
+pass "plugin export of .claude/commands is detected"
+
+# #799 entrypoints.claude "none": .claude/commands 진입점은 plan items에서 빠지고(drift 아님), 이전 생성물은
+# entrypoints_disabled orphan으로 오른다. AGENTS.md의 러너 명령 표(.ai-harness/workflows/<name>.md)는 등재로 본다.
+EP_ROOT="$TEST_TMP/entrypoints-none"
+mkdir -p "$EP_ROOT/.ai-harness" "$EP_ROOT/.claude/commands"
+printf '%s\n' '{"project_id":"acme","level":"standard","integrations":["claude"],"entrypoints":{"claude":"none"}}' >"$EP_ROOT/.ai-harness/harness.json"
+printf '%s\n' 'team review' >"$EP_ROOT/.claude/commands/review.md"
+# shellcheck disable=SC2016  # 백틱은 마크다운 리터럴, 확장 의도 아님
+printf '%s\n' '# AGENTS' '| `bash .ai-harness/workflows/workflow-driver.sh start --workflow feature` | `.ai-harness/workflows/implement-feature.md` |' >"$EP_ROOT/AGENTS.md"
+EP_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$EP_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq 0 "$(jq '[.items[] | select(.path | startswith(".claude/commands/"))] | length' <<<"$EP_PLAN")" "entrypoints none drops .claude/commands items"
+assert_eq add "$(jq -r '.items[] | select(.path == ".ai-harness/workflows/feature-delivery-graph.json") | .action' <<<"$EP_PLAN")" "entrypoints none keeps other managed artifacts"
+assert_eq 0 "$(jq '[.suggestions[] | select(.type == "agents_md_reference" and .workflow == "implement-feature")] | length' <<<"$EP_PLAN")" "runner command table counts as an AGENTS.md reference"
+"$ROOT/scripts/harness-sync-state.sh" record --root "$EP_ROOT" --version 0.37.0 --file .claude/commands/review.md
+mkdir -p "$EP_ROOT/.claude/commands" && printf '%s\n' 'old' >"$EP_ROOT/.claude/commands/implement-feature.md"
+"$ROOT/scripts/harness-sync-state.sh" record --root "$EP_ROOT" --version 0.37.0 --file .claude/commands/implement-feature.md
+EP_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$EP_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq entrypoints_disabled "$(jq -r '.orphaned[] | select(.path == ".claude/commands/implement-feature.md") | .reason' <<<"$EP_PLAN")" "managed entry point orphans as entrypoints_disabled"
+assert_eq 0 "$(jq '[.items[] | select(.path | startswith(".claude/commands/"))] | length' <<<"$EP_PLAN")" "tracked entry points are not plan items either"
+jq 'del(.entrypoints)' "$EP_ROOT/.ai-harness/harness.json" >"$EP_ROOT/manifest.tmp" && mv "$EP_ROOT/manifest.tmp" "$EP_ROOT/.ai-harness/harness.json"
+EP_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$EP_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq 0 "$(jq '.orphaned | length' <<<"$EP_PLAN")" "default entrypoints orphans nothing"
+assert_eq add "$(jq -r '.items[] | select(.path == ".claude/commands/fix-bug.md") | .action' <<<"$EP_PLAN")" "default entrypoints still adds .claude/commands"
+assert_eq 1 "$(jq '[.suggestions[] | select(.type == "agents_md_reference" and .workflow == "fix-bug")] | length' <<<"$EP_PLAN")" "default entrypoints keeps the /<workflow> reference rule"
+pass "entrypoints none keeps .claude/commands out of sync"
+
 finish_tests
