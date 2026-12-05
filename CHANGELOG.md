@@ -18,6 +18,8 @@
 - 기획 흐름 `/product-plan`과 러너 `--workflow plan`: 요청 → 리서치 → PRD → (사람 확정) → 프로토타입 → 선택 페르소나 검증 → 정책 반영 → (사람 확정) → 스토리. 두 사람 게이트는 승인 모드와 무관하게 멈추고, 커밋·PR은 하지 않습니다. (#766)
 - 기획 저장소용 스킬 `/plan-start`·`/policy-sync`·`/testcase-write`·`/decision-needed`·`/meeting-notes`·`/catalog`·`/prototype-kit`·`/persona-ux-check`·`/qa-board`를 추가하고, `/issue`(PRD 스토리 카드에서 이슈 생성·본문 동기화)·`/design-screen`(HTML 프로토타입 대상)·`/ux-writing-audit`(기획 저장소 프로토타입 문구)·`/qa`(보드 뒤 "페르소나로도 볼까요?(기본 아니오)", 이슈 초안을 `/qa-board`로 인계)를 잇습니다. 정책 경로·템플릿·이슈 키 형식·페르소나 같은 팀 고유 값은 manifest와 `/setup` 팀 규칙에서 읽습니다 (#767)
 - `harness.json`에 선택 필드 `design_system`(`rules`·`package`·`tokens`)을 추가했습니다. `rules`는 `product_repo:<경로>`로 기획 저장소 안의 디자인 규칙 문서를 가리킬 수 있습니다. design-audit·design-screen·design-system-builder가 이 위치를 먼저 읽고, 필드가 없으면 지금과 같습니다. `scripts/harness-manifest.sh design-system`으로 위치를 읽고, design-system-builder의 토큰 문서에 공용 원시값과 제품 모드별 의미 토큰을 나누는 방법을 적었습니다. (#768)
+- 선택 설치 스킬 `discord-hub`: Discord 서버의 글로 내 컴퓨터의 에이전트를 부른다. 글 맨 앞에 `@이름`을 쓰면 그 에이전트가 스레드에서 답한다. `/setup`에서 고르면 봇 만들기부터 상주 실행 등록까지 단계별로 안내한다. 설치하지 않으면 달라지는 것이 없다. (#782)
+  요약: Discord에서 `@이름`으로 내 에이전트를 부르는 허브를 선택 설치할 수 있습니다.
 
 ### 동작 변경
 
@@ -25,9 +27,13 @@
 
 ### 버그 수정
 
-- 창 앱·launchd로 띄운 보드가 `~/.claude/settings.json` env에만 있는 Bitbucket 자격증명(`ATLASSIAN_USER`·`BITBUCKET_API_TOKEN`)을 읽지 못해 병합된 sync PR 카드가 '검토할 것'에 남던 문제를 고쳤습니다. (#756)
 - `/metrics` 비율이 활성 세션(턴 ≥ 5)만 분모로 세어, 그래프 러너가 노드마다 띄우는 1턴 세션이 워크플로 경유·대상 경유·저장소 정보 활용 분모에서 모두 빠지던 문제를 고쳤습니다. 러너 노드 세션은 턴 수와 관계없이 실행(run) 단위로 묶어 분모에 넣고, 비율 절에 대화형 활성 세션 수와 러너 실행(노드 세션) 수를 따로 보여 줍니다. (#771)
 - 보드 '대기 · 막힘'에서, 작업 폴더(worktree)를 지운 러너 중단 카드는 끝남으로 내리고 `BOARD_DAYS`보다 오래된 중단 카드는 접습니다. 신호 없어 건너뛴 무인 harvest(`sessions_only`)는 횟수로만 세고, 세션 경로가 사라진 프로젝트의 건너뜀 카드는 내지 않습니다. 하네스 막힘 카드는 상세의 '숨기기'로 치울 수 있고, 새 일이 생기기 전까지 숨겨 둡니다. (#775)
+
+## v0.112.2 (2026-12-04)
+### 버그 수정
+
+- 창 앱·launchd로 띄운 보드가 `~/.claude/settings.json` env에만 있는 Bitbucket 자격증명(`ATLASSIAN_USER`·`BITBUCKET_API_TOKEN`)을 읽지 못해 병합된 sync PR 카드가 '검토할 것'에 남던 문제를 고쳤습니다. (#756)
 
 ## v0.112.1 (2026-12-04)
 ### 버그 수정
