@@ -420,7 +420,7 @@ if command -v node >/dev/null 2>&1; then
     console.log([visibleStabs({ account_switch: { supported: false } }), visibleStabs({ account_switch: { supported: true } }), visibleStabs(null)].map((l) => l.map(([k]) => k).join(",")).join(" "));`)')"
   assert_eq "work,harness,autofix,skills,personal work,harness,autofix,skills,personal work,harness,autofix,skills,personal" "$AS_OUT" "the personal tab always shows"
 fi
-assert_contains "$(<"$ROOT/scripts/board/template.html")" "이 기능은 지금 Orca에서만 동작합니다" "the template explains the unsupported state"
+assert_contains "$(<"$ROOT/scripts/board/template.html")" "지원하는 세션 호스트가 없습니다. Orca를 쓰거나 아래에서 자체 계정 제공자를 설치·등록하면 켤 수 있습니다." "the template explains the unsupported state"
 case "$(<"$ROOT/scripts/board/template.html")" in *orca_available*) fail "the template does not branch on orca_available" ;; esac
 pass "A3 personal tab always shows with an unsupported notice"
 

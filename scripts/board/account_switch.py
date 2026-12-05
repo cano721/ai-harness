@@ -8,7 +8,7 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
-  Orca 하나(account_host_orca.py). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+  Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
 - 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
 - 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록)·history.jsonl.
@@ -172,7 +172,7 @@ def find_account(accounts, name):
     if not want:
         return None
     for a in accounts:
-        if want in (a["email"].lower(), a["label"].lower()):
+        if want in ((a.get("email") or "").lower(), (a.get("label") or "").lower()):
             return a
     return None
 
@@ -315,12 +315,13 @@ def _agents_once(env):
     return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
 
 
-def busy_agents(homes):
+def busy_agents(homes, default_home=None):
     """턴이 도는 Claude 세션(`claude agents --json`의 status=="busy") 목록. 세션 호스트와 무관하다.
 
     기본 환경(상속한 CLAUDE_CONFIG_DIR)으로 한 번, 관리 대상 계정 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부른다.
+    default_home은 기본 환경의 claude가 실제로 쓰는 폴더(자체 계정 제공자의 PATH shim이 넣는 현재 계정 폴더)다.
     모든 호출이 실패하면 None — 부른 쪽이 보드 세션 상태(close_level)로 되돌아간다."""
-    default = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    default = os.environ.get("CLAUDE_CONFIG_DIR") or default_home or os.path.expanduser("~/.claude")
     seen, ok, busy, keys = set(), False, [], set()
     for home in [None, *homes]:
         if home is not None and not os.path.isdir(home):
@@ -481,7 +482,8 @@ def _run_locked(cfg, host, d, now):
         sessions, agents = [], None
         if cfg["defer_when_busy"] or cfg["resume"]:
             sessions = collect_sessions(controller)
-            agents = busy_agents([a["home"] for a in _managed(cfg, accounts) if a.get("home")])
+            agents = busy_agents([a["home"] for a in _managed(cfg, accounts) if a.get("home")],
+                                 getattr(host.provider, "default_home", lambda: None)())
         n_busy = len(agents) if agents is not None else len(_busy(sessions))
         if cfg["defer_when_busy"] and n_busy:
             since = st.get("defer_since")
@@ -516,10 +518,12 @@ def view(d=None, host=_UNSET):
         host = account_host.detect()
     cfg = load_settings(d)
     out = {"ok": True, "account_switch": account_host.describe(host), "settings": cfg, "accounts": [],
-           "accounts_error": None, "missing": [], "history": history(10, d)}
+           "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None}
     st = load_state(d)
     out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
                     "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
+    if host and host.provider and not host.can("select"):
+        out["select_unavailable"] = getattr(host.provider, "select_unavailable", None)
     if not host or not host.provider or not host.can("usage"):
         return out
     listing = host.provider.list()
@@ -527,6 +531,7 @@ def view(d=None, host=_UNSET):
         out["accounts_error"] = "계정 목록을 읽지 못했습니다."
         return out
     out["accounts"] = [{"name": a["name"], "email": a["email"], "label": a["label"], "usage": a["usage"],
+                        "usage_estimated": a.get("usage_estimated") is True, "usage_at": a.get("usage_at"),
                         "needs_sign_in": a["needs_sign_in"], "active": a["id"] == listing["active"]}
                        for a in listing["accounts"]]
     if cfg:

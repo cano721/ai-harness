@@ -41,7 +41,17 @@ ai-harness 보드의 '내 일정' 화면이 무엇을 읽고 어디에 두는지
 | `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들 |
 | `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다 |
 
-계정 목록과 사용량은 실행할 때마다 Orca(`orca account list`)에서 읽고 저장하지 않습니다. 작업 중인 세션은 `claude agents --json`으로 이 PC에서 확인하며, 그 결과도 저장하지 않습니다.
+Orca를 쓰면 계정 목록과 사용량은 실행할 때마다 Orca(`orca account list`)에서 읽고 저장하지 않습니다. 작업 중인 세션은 `claude agents --json`으로 이 PC에서 확인하며, 그 결과도 저장하지 않습니다.
+
+Orca 없이 자체 계정 제공자(`scripts/account-local.sh install`)를 쓰면 아래도 이 PC에만 둡니다. 외부로 보내지 않습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `~/.ai-harness/account-local/accounts.json` | 등록한 계정의 이름·폴더 이름·대화 기록 공유 여부·등록 시각(권한 600) |
+| `~/.ai-harness/account-local/current.json` | 새로 띄우는 claude가 쓸 계정의 폴더 이름(권한 600) |
+| `~/.ai-harness/account-local/homes/<이름>/` | 계정마다 쓰는 Claude 설정 폴더. 로그인 자격 증명과 대화 기록은 Claude Code가 이 안에 둡니다. 해제해도 지우지 않습니다 |
+| `~/.ai-harness/account-local/usage/<이름>.json` | 상태 표시줄 기록기가 남긴 사용량: 5시간·주간 창별 사용률(%)과 리셋 시각, 기록 시각만. 등록한 계정 폴더에서 뜬 세션일 때만 계정 폴더별로 덮어씁니다(권한 600). 상태 표시줄 입력의 다른 내용(모델·작업 폴더·세션 id 등)은 남기지 않습니다 |
+| `~/.ai-harness/account-local/statusline.orig` | 설치 전 상태 표시줄 명령(제거 때 되돌리는 용도) |
 
 ## 보내는 곳
 

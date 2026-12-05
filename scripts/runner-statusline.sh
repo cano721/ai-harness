@@ -2,7 +2,8 @@
 # 조율 세션의 Claude Code 상태 표시줄 앞에 러너 요약(workflow-driver.sh ps --line)을 붙인다(#810). 기본은 꺼짐이다.
 #   on      지금 statusLine.command를 보관하고 고정 경로 shim으로 바꾼다. 이미 켜져 있으면 shim만 다시 쓴다.
 #           refreshInterval이 없으면 30초를 넣는다 — 상태 표시줄은 대화 이벤트 때만 다시 그려져 러너를 기다리는 동안 멈춰 보인다.
-#   off     자기 shim이면 보관한 명령으로 되돌린다. handsfree shim 아래에 끼어 있으면 handsfree 원본에서만 빠진다.
+#   off     자기 shim이면 보관한 명령으로 되돌린다. handsfree shim이나 계정 사용량 기록기(account-local, #780) 아래에
+#           끼어 있으면 그 래퍼의 원본에서만 빠진다.
 #           정체를 모르는 래퍼 위에서는 settings를 건드리지 않고 shim을 요약 없는 통과 모드로 둔다.
 #   status  켜짐·꺼짐·통과 모드를 한 줄로 낸다.
 #   render  shim이 부르는 진입점: "요약 | 원래 출력"(하나가 비면 남은 하나만).
@@ -21,6 +22,8 @@ REFRESH_ADDED="$DIR/refresh-added"
 MARK="runner-statusline/bin/statusline"
 HF_ORIG="$DATA/handsfree/statusline.orig"
 HF_MARKS=("handsfree/bin/statusline" "handsfree/scripts/statusline")
+AL_MARK="account-local/bin/statusline"
+AL_ORIG="$DATA/account-local/statusline.orig"
 SETTINGS="${HARNESS_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 REFRESH_SECONDS=30
 
@@ -61,6 +64,8 @@ is_hf() { # command → handsfree shim이면 0
 
 hf_orig_is_mine() { [[ -f "$HF_ORIG" && "$(<"$HF_ORIG")" == "$SHIM" ]]; }
 
+al_holds_me() { [[ "$1" == *"$AL_MARK"* && -f "$AL_ORIG" && "$(<"$AL_ORIG")" == "$SHIM" ]]; } # 계정 사용량 기록기 아래에 있으면 0
+
 read_settings() { # → settings JSON(파일이 없으면 {}). JSON 객체가 아니면 실패
   if [[ ! -e "$SETTINGS" ]]; then printf '{}'; return 0; fi
   jq -e 'if type == "object" then . else error("not an object") end' "$SETTINGS" 2>/dev/null \
@@ -78,7 +83,7 @@ cmd_on() {
   json="$(read_settings)"
   current="$(jq -r '.statusLine.command // ""' <<<"$json")"
   rm -f "$DISABLED"
-  if [[ "$current" == *"$MARK"* ]] || { is_hf "$current" && hf_orig_is_mine; }; then
+  if [[ "$current" == *"$MARK"* ]] || { is_hf "$current" && hf_orig_is_mine; } || al_holds_me "$current"; then
     write_shim
     printf '러너 요약 상태 표시줄 이미 켜짐\n'
     return 0
@@ -128,6 +133,11 @@ cmd_off() {
     # handsfree가 자기 shim을 원본으로 보관하고 있다: 그 원본을 자기 원본으로 바꿔 사슬에서 빠진다.
     printf '%s' "$orig" >"$HF_ORIG.runner-statusline.tmp"
     mv "$HF_ORIG.runner-statusline.tmp" "$HF_ORIG"
+    write_settings "$(drop_refresh "$json")"
+  elif al_holds_me "$current"; then
+    # 계정 사용량 기록기가 자기 shim을 원본으로 보관하고 있다: 같은 방식으로 그 원본에서만 빠진다.
+    printf '%s' "$orig" >"$AL_ORIG.runner-statusline.tmp"
+    mv "$AL_ORIG.runner-statusline.tmp" "$AL_ORIG"
     write_settings "$(drop_refresh "$json")"
   else
     : >"$DISABLED"
