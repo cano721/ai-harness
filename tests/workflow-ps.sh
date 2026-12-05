@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — 그래프 러너 — 진행 조회(#809): ps(모든 저장소 런 한 줄씩)·status 경과·quiet 경고·watch --once·usage·문서
+# 실행: bash tests/run.sh workflow-ps
+# shellcheck disable=SC2016  # edit_state 필터의 $p는 셸이 아니라 jq 변수다
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-driver.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
+
+state_file() { find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1; }
+run_dir() { dirname "$(state_file)"; }
+edit_state() { # jq-filter [jq args...] → 지금 저장소 실행의 상태 파일을 고친다
+  local f filter="$1"
+  shift
+  f="$(state_file)"
+  jq "$@" "$filter" "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+dead_pid() { # → 이미 끝난 프로세스의 PID
+  sleep 0 &
+  local p=$!
+  wait "$p" 2>/dev/null || true
+  printf '%s' "$p"
+}
+age_file() { # file seconds → mtime을 seconds초 전으로 돌린다
+  python3 -I -c 'import os, sys, time; t = time.time() - int(sys.argv[2]); os.utime(sys.argv[1], (t, t))' "$1" "$2"
+}
+PS_CWD="$TEST_TMP/not-a-repo"
+mkdir -p "$PS_CWD"
+ps_cmd() { # [ps args...] → PS_RC, PS_OUT(stdout), PS_ERR. 저장소가 아닌 cwd에서 --repo 없이 부른다
+  PS_RC=0
+  PS_OUT="$(cd "$PS_CWD" && HM_FEATURE_RUNS_DIR="${PS_ROOT:-$DRIVER_TMP/runs}" bash "$DRIVER" ps "$@" 2>"$TEST_TMP/ps.err")" || PS_RC=$?
+  PS_ERR="$(<"$TEST_TMP/ps.err")"
+}
+line_of() { grep -F -- "$1" <<<"$PS_OUT" || true; } # run-id → 그 런의 ps 줄
+
+# P1(AC1). 저장소 두 개의 런(승인 대기·실행 중)을 저장소 밖 cwd에서 --repo 없이 한 줄씩, 최근 시작 순으로 낸다.
+new_driver_repo psa
+driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "repo A waits for approval ($DRIVER_OUT)"
+PSA_REPO="$DRIVER_REPO" PSA_ID="$(run_state .run_id)" PSA_DIR="$(run_dir)"
+# 시작 시각을 한 시간 앞으로 돌려 정렬 순서를 확정한다(둘 다 같은 초에 시작할 수 있다).
+edit_state '.started_at = "2000-01-01T00:00:00Z"'
+new_driver_repo psb
+FAKE_SCENARIO=hang
+touch "$FAKE_LOG.hold"
+( driver start --runtime codex --request "add feature"; printf '%s' "$DRIVER_RC" >"$DRIVER_TMP/psb.rc" ) >/dev/null 2>&1 &
+for _ in $(seq 1 50); do
+  [[ -n "$(run_state '.process.child_pgid // ""' 2>/dev/null || true)" ]] && break
+  sleep 0.2
+done
+[[ -n "$(run_state '.process.child_pgid // ""' 2>/dev/null || true)" ]] || fail "the hanging runner for repo B did not record its node process group within 10s"
+PSB_REPO="$DRIVER_REPO" PSB_ID="$(run_state .run_id)" PSB_DIR="$(run_dir)"
+ps_cmd
+assert_eq "0" "$PS_RC" "ps exits 0 outside any repository ($PS_ERR)"
+assert_eq "2" "$(grep -c . <<<"$PS_OUT")" "ps prints one line per active run ($PS_OUT)"
+assert_contains "$(sed -n 1p <<<"$PS_OUT")" "$PSB_ID" "the run started last comes first"
+assert_contains "$(sed -n 2p <<<"$PS_OUT")" "$PSA_ID" "the older run comes second"
+assert_contains "$(line_of "$PSB_ID")" "$PSB_REPO · $PSB_ID · feature · discover · running · runner alive · node " "the running line names repo, run, workflow, node, status, and a live runner"
+assert_contains "$(line_of "$PSA_ID")" "$PSA_REPO · $PSA_ID · feature · approval · waiting_approval · runner gone · node " "the waiting line names its repo, run, workflow, node, and status"
+pass "ps lists the active runs of every repository from outside a repository, newest first"
+
+# P2(AC5). 각 줄에 마지막 활동 경과와 progress.log 마지막 줄(80자까지 잘라서)이 있다. 깨진 state는 건너뛰고 경고한다.
+PS_LONG="$(printf 'x%.0s' $(seq 1 130))"
+printf '12:00:00 %s\n' "$PS_LONG" >>"$PSA_DIR/progress.log"
+mkdir -p "$DRIVER_TMP/runs/broken-00000000/r1"
+printf '{' >"$DRIVER_TMP/runs/broken-00000000/r1/state.json"
+ps_cmd
+assert_eq "0" "$PS_RC" "ps exits 0 with a broken state file"
+assert_contains "$(line_of "$PSA_ID")" " · last activity " "the line has a last activity field"
+assert_contains "$(line_of "$PSA_ID")" " ago: 12:00:00 xxxx" "the line has the last activity age and its line"
+assert_contains "$(line_of "$PSA_ID")" "$(printf '12:00:00 %s...' "${PS_LONG:0:68}")" "a long last line is cut to 80 characters"
+[[ "$(line_of "$PSA_ID")" != *"$PS_LONG"* ]] || fail "the whole 130-character line is not printed"
+assert_contains "$PS_ERR" "skipping unreadable run state: $DRIVER_TMP/runs/broken-00000000/r1/state.json" "a broken state is skipped with a warning on stderr"
+assert_eq "2" "$(grep -c . <<<"$PS_OUT")" "a broken state adds no line"
+rm -rf "$DRIVER_TMP/runs/broken-00000000"
+pass "ps shows the last activity and its clipped line, and skips broken states"
+
+# P3(AC8). running이고 러너가 살아 있는데 progress.log가 임계값 넘게 조용하면 status가 quiet 줄을 낸다.
+DRIVER_REPO="$PSB_REPO"
+age_file "$PSB_DIR/progress.log" 900
+driver status
+assert_eq "0" "$DRIVER_RC" "status exits 0 for a running run ($DRIVER_OUT)"
+assert_contains "$DRIVER_OUT" "quiet: 15 min without a progress line" "a live runner quiet for 15 minutes gets a quiet line"
+assert_contains "$DRIVER_OUT" "(15m 0" "the last activity age follows the progress.log mtime"
+HM_RUN_QUIET_MINUTES=30 driver status
+[[ "$DRIVER_OUT" != *"quiet:"* ]] || fail "HM_RUN_QUIET_MINUTES=30 raises the threshold above 15 minutes ($DRIVER_OUT)"
+HM_RUN_QUIET_MINUTES=abc driver status
+assert_contains "$DRIVER_OUT" "quiet: 15 min" "a non-numeric HM_RUN_QUIET_MINUTES falls back to 10 minutes"
+touch "$PSB_DIR/progress.log"
+driver status
+[[ "$DRIVER_OUT" != *"quiet:"* ]] || fail "a fresh progress line clears the quiet warning ($DRIVER_OUT)"
+rm -f "$DRIVER_TMP/psb.log.hold"
+for _ in $(seq 1 150); do [[ -f "$DRIVER_TMP/psb.rc" ]] && break; sleep 0.2; done
+[[ -f "$DRIVER_TMP/psb.rc" ]] || fail "the hanging runner for repo B did not end within 30s"
+pass "status warns when a live runner wrote no progress line for HM_RUN_QUIET_MINUTES"
+
+# P4(AC2). running인데 기록된 러너 PID가 죽었으면 ps가 stale·runner gone으로 낸다.
+new_driver_repo psc
+driver start --runtime codex --request "add feature"
+PSC_ID="$(run_state .run_id)"
+edit_state '.status = "running" | .process.pid = $p' --argjson p "$(dead_pid)"
+ps_cmd
+assert_contains "$(line_of "$PSC_ID")" " · stale · runner gone · " "a running run whose runner is gone is stale"
+pass "ps marks a running run with a dead runner as stale"
+
+# P5(AC3). 끝난 런은 기본 목록에 없고 --all에는 있다.
+start_and_approve ok
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the ok run is done"
+PSD_ID="$(run_state .run_id)"
+ps_cmd
+assert_eq "" "$(line_of "$PSD_ID")" "a finished run is not in the default list"
+ps_cmd --all
+assert_contains "$(line_of "$PSD_ID")" " · done · " "ps --all lists the finished run"
+assert_contains "$(line_of "$PSC_ID")" " · stale · " "ps --all still lists active runs"
+pass "ps hides finished runs unless --all"
+
+# P6(AC4). 런이 없거나 루트가 없으면 안내 한 줄과 0. 루트를 만들지 않는다.
+PS_ROOT="$TEST_TMP/no-runs-root" ps_cmd
+assert_eq "0:no active runs under $TEST_TMP/no-runs-root" "$PS_RC:$PS_OUT" "a missing root prints one notice"
+assert_not_file "$TEST_TMP/no-runs-root" "ps does not create the runs root"
+PS_ROOT="$TEST_TMP/no-runs-root" ps_cmd --all
+assert_eq "0:no runs under $TEST_TMP/no-runs-root" "$PS_RC:$PS_OUT" "ps --all on a missing root prints its notice"
+mkdir -p "$TEST_TMP/empty-root"
+PS_ROOT="$TEST_TMP/empty-root" ps_cmd
+assert_eq "0:no active runs under $TEST_TMP/empty-root" "$PS_RC:$PS_OUT" "an empty root prints one notice"
+[[ -z "$(ls -A "$TEST_TMP/empty-root")" ]] || fail "ps writes nothing into the runs root"
+pass "ps with no runs prints a notice and exits 0 without creating the root"
+
+# P7(AC6). status는 노드 진입 시각·경과와 마지막 활동을 내고, 이력 줄에 전이 시각을 붙인다.
+DRIVER_REPO="$PSA_REPO"
+driver status
+assert_eq "0" "$DRIVER_RC" "status exits 0 ($DRIVER_OUT)"
+assert_contains "$DRIVER_OUT" "node approval since $(run_state '.history[-1].at') (" "status names when the node was entered"
+assert_contains "$DRIVER_OUT" "last activity " "status shows the last activity"
+assert_contains "$DRIVER_OUT" "ago): 12:00:00 xxxx" "the last activity carries the last progress line"
+assert_contains "$DRIVER_OUT" "  discover --next--> brief ($(run_state '.history[0].at'))" "a history line carries its transition time"
+[[ "$DRIVER_OUT" != *"quiet:"* ]] || fail "a run waiting for approval gets no quiet line"
+pass "status shows node and last activity ages and transition times"
+
+# P8(AC7). 시각이 없는 옛 state에서도 status는 0이고, since를 빼고 이력 줄은 옛 형식이다.
+edit_state 'del(.started_at) | .history |= map(del(.at))'
+driver status
+assert_eq "0" "$DRIVER_RC" "status on an old state exits 0 ($DRIVER_OUT)"
+grep -qx 'node approval' <<<"$DRIVER_OUT" || fail "the node line has no since part without times ($DRIVER_OUT)"
+grep -qx '  discover --next--> brief' <<<"$DRIVER_OUT" || fail "a history line without a time keeps the old format ($DRIVER_OUT)"
+pass "status stays compatible with states that recorded no times"
+
+# P9(AC9). watch --once는 progress.log 최근 N줄(기본 50)을 내고 바로 끝나며 progress.log에 줄을 더하지 않는다.
+seq -f 'line %g' 1 60 >"$PSA_DIR/progress.log"
+driver watch --once
+assert_eq "0" "$DRIVER_RC" "watch --once exits 0"
+assert_eq "50:line 11:line 60" "$(grep -c . <<<"$DRIVER_OUT"):$(sed -n 1p <<<"$DRIVER_OUT"):$(sed -n '$p' <<<"$DRIVER_OUT")" "watch --once prints the last 50 lines"
+driver watch --once --lines 5
+assert_eq "5:line 56" "$(grep -c . <<<"$DRIVER_OUT"):$(sed -n 1p <<<"$DRIVER_OUT")" "--lines 5 prints the last 5 lines"
+assert_eq "60" "$(wc -l <"$PSA_DIR/progress.log" | tr -d ' ')" "watch --once adds no progress line"
+for bad in "watch --once --lines 0" "watch --once --lines x" "watch --lines 5" "status --all" "ps --once"; do
+  # shellcheck disable=SC2086  # 인자 목록을 단어로 나눈다
+  driver $bad
+  assert_eq "2" "$DRIVER_RC" "$bad is a usage error"
+done
+rm -f "$PSA_DIR/progress.log"
+driver watch --once
+assert_eq "0" "$DRIVER_RC" "watch --once without progress.log exits 0"
+assert_contains "$DRIVER_OUT" "has no progress lines yet" "watch --once without progress.log says so"
+assert_not_file "$PSA_DIR/progress.log" "watch --once does not create progress.log"
+pass "watch --once prints recent progress lines and ends"
+
+# P10(AC11). usage와 사람이 읽는 문서가 ps·watch --once를 안내한다.
+PS_USAGE="$(bash "$DRIVER" --help 2>&1 || true)"
+assert_contains "$PS_USAGE" "  ps      [--all]" "usage lists ps"
+assert_contains "$PS_USAGE" "watch --once" "usage lists watch --once"
+assert_contains "$PS_USAGE" "HM_RUN_QUIET_MINUTES" "usage names the quiet threshold"
+assert_contains "$PS_USAGE" "HM_WAIT_LOG_SECONDS" "usage names the waiting line interval"
+for doc in "$FEATURE_SKILL" "$ROOT/docs/workflows.md"; do
+  assert_contains "$(<"$doc")" "workflow-driver.sh ps" "$(basename "$doc") mentions ps"
+  assert_contains "$(<"$doc")" "watch --once" "$(basename "$doc") mentions watch --once"
+done
+pass "usage and docs mention ps and watch --once"
+
+finish_tests

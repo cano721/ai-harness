@@ -143,6 +143,8 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 
 러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>] [--timeout <초>]`로 기다립니다(도구의 백그라운드 실행으로 돌려 완료 알림을 받습니다). 상태에 기록된 러너 프로세스(`.process.pid`·시작 시각)가 살아 있는 동안 기다리고(`HM_WAIT_POLL_SECONDS` 간격, 기본 2초), 끝나면 `run <id> · <status> · <message>` 한 줄을 내고 러너와 같은 코드로 끝납니다. 이미 끝난 실행은 바로 그 코드로, `stopped`와 러너 없이 `running`인 실행(`stale`)은 기다리지 않고 `30`으로, 실행이 없으면 `2`로 끝납니다. `--timeout`이 지나도 러너가 살아 있으면 `still running`과 함께 `124`로 끝나고 러너는 그대로 둡니다. 상태 → 종료 코드 표는 러너 안의 하나(`status_exit_code`)를 러너 종료와 `wait`이 같이 씁니다. `pgrep -f`·명령줄 패턴으로 기다리지 않습니다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸립니다.
 
+진행 조회(#809): 다른 worktree·세션에서는 `workflow-driver.sh ps [--all]`로 이 머신의 모든 저장소 런(`HM_FEATURE_RUNS_DIR` 아래)을 최근 시작 순으로 한 줄씩 봅니다 — `저장소 · run · workflow · node · status · 러너 생존(runner alive/gone/-) · node <경과> · last activity <경과> ago: <마지막 진행 줄 80자>`. 기본은 `running`·`waiting_approval`·`waiting_decision`·`stale`(running인데 러너 PID가 죽음)만, `--all`이면 끝난 런도 냅니다. cwd·`--repo`와 무관하고 읽기만 하며(runs 폴더를 만들지 않음), 런이 없으면 안내 한 줄과 `0`으로 끝납니다. 끝나는 조회는 `watch --once [--lines N]`(progress.log 최근 N줄, 기본 50)이고, `--once` 없는 `watch`는 지금처럼 따라 봅니다. `status`는 첫 줄 다음에 `node <노드> since <시각> (<경과>)`와 `last activity <HH:MM:SS> (<경과> ago): <마지막 줄>`(progress.log 수정 시각 기준)을 내고, running이고 러너가 살아 있는데 `HM_RUN_QUIET_MINUTES`(기본 10)분 넘게 진행 줄이 없으면 `quiet: N min without a progress line`을 냅니다. 이력 줄에는 전이 시각이 붙습니다(시각이 없는 옛 상태는 그대로). 에이전트 없이 기다리는 `merge`·`sync_base`는 호스트 조회·병합 확인 폴링·fetch·검사·push 앞에 `<node> · waiting: <무엇>`을 progress.log에 남기고, 같은 내용은 `HM_WAIT_LOG_SECONDS`(기본 60)초마다 한 번, 바뀌면 바로 남깁니다.
+
 <a id="merge-policy"></a>
 #### 병합 (개인 단계 `merge`·`deploy`)
 
