@@ -131,7 +131,7 @@ HM_IMPACT_HINT_DAYS=30
 | `kind` | 모두 | `"code"`(생략 시 기본) \| `"product"` |
 | `code_paths` | `kind:"product"`만 | 코드 규칙을 적용할 경로의 글롭 배열. 빈 문자열·절대 경로·`..` 세그먼트는 쓸 수 없습니다. 맞지 않는 경로는 기획 규칙 대상입니다 |
 | `code_repos` | `kind:"product"`만 | `"workspace"`(workspace 멤버 목록) 또는 경로 배열 |
-| `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다 |
+| `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다. `node_skills`(#798, `{policy_apply, story}`, 둘 다 선택)는 기획 그래프의 `policy_apply`(기본 `policy-sync`)·`story`(기본 `dev-request`) 노드가 쓸 스킬 이름을 바꿉니다. 그래프 러너가 실행할 때 반영하고, 형식이 틀린 값은 러너가 무시하고 `harness-manifest.sh validate`가 알립니다. 이 필드는 러너가 실행할 때 노드 프롬프트에 적용되고, 그래프 파일(`product-plan-graph.json`)에는 기본값(`policy_apply=policy-sync`, `story=dev-request`)이 그대로 남습니다 |
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
 | `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
 

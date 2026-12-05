@@ -328,9 +328,9 @@ stateDiagram-v2
 | prd_approval | 없음 | 사람 게이트 |
 | prototype | 프로토타입 파일 | — |
 | persona_review (선택) | 없음 | reviewer 역할 — 페르소나별 막힘 |
-| policy_apply | 정책 문서 | `policy-code-check` 스킬 |
+| policy_apply | 정책 문서 | `policy-sync` 스킬(manifest `product.node_skills.policy_apply`로 바꿀 수 있음) |
 | policy_approval | 없음 | 사람 게이트 |
-| story | 스토리 파일 | `dev-request` 스킬 |
+| story | 스토리 파일 | `dev-request` 스킬(manifest `product.node_skills.story`로 바꿀 수 있음) |
 
 [기획 그래프 계약](../templates/product-plan/references/product-plan-graph.json)은 `.ai-harness/workflows/product-plan-graph.json`으로 복사됩니다. 그래프 러너가 `start --workflow plan --request "<요청>"`(별칭 `product-plan`)로 실행합니다. 러너 계약:
 

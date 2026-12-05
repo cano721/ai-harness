@@ -253,6 +253,21 @@ hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["unknown"]
 hmf_invalid '{"kind":"product","product":{"template":"t.md"}}' 'product.policy_glob: required' "product without policy_glob"
 pass "manifest product settings validate guards against their required fields"
 
+# #798 product.node_skills: policy_apply·story 노드 스킬 덮어쓰기(둘 다 선택, 비어 있지 않은 문자열).
+for skills in '{"policy_apply":"acme-policy-apply"}' '{"policy_apply":"acme-policy-apply","story":"acme-story"}'; do
+  NS_ROOT="$(hmf_project "node-skills-$RANDOM" "{\"kind\":\"product\",\"product\":{\"policy_glob\":\"p\",\"node_skills\":$skills}}")"
+  NS_CODE=0
+  "$HMF" validate --root "$NS_ROOT" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || NS_CODE=$?
+  assert_eq "0::" "$NS_CODE:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "valid node_skills $skills passes silently"
+done
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":"acme-story"}}' 'product.node_skills: must be an object {policy_apply, story}' "node_skills string"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":["acme-story"]}}' 'product.node_skills: must be an object {policy_apply, story}' "node_skills array"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"research":"acme-research"}}}' 'product.node_skills: unknown node "research" (allowed: policy_apply, story)' "node_skills unknown node"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"story":""}}}' 'product.node_skills.story: must be a non-empty string' "node_skills empty value"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"policy_apply":3}}}' 'product.node_skills.policy_apply: must be a non-empty string' "node_skills number value"
+hmf_invalid '{"product":{"policy_glob":"p","node_skills":{"story":"acme-story"}}}' 'product: allowed only with kind "product"' "node_skills on a code repository"
+pass "manifest product.node_skills validates node names and skill values (#798)"
+
 # design-system을 돌려 exit·stdout·stderr를 남긴다(#768).
 hmf_design_system() { # root
   hmf_code=0

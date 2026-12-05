@@ -7,7 +7,8 @@
 #     ff 판정, 명령은 사람 몫) → done. source가 움직이면 revalidate가 push 전에는 rebase, push 뒤에는 merge로 따라잡고 checks를 다시 돈다.
 #     실패는 수리하지 않고 사람에게 넘긴다. 러너는 force push와 source·base 직접 push를 하지 않는다.
 #   - plan(기획 흐름, product-plan 그래프, 별칭 product-plan): intake → research(explorer) → prd → prd_approval(사람) → prototype →
-#     (요청이 원하면) persona_review(reviewer) → policy_apply(policy-code-check) → policy_approval(사람) → story(dev-request) → done.
+#     (요청이 원하면) persona_review(reviewer) → policy_apply(policy-sync) → policy_approval(사람) → story(dev-request) → done.
+#     policy_apply·story의 스킬은 기획 저장소 manifest product.node_skills가 덮어쓴다(#798, 잘못된 값은 무시하고 그래프 기본값).
 #     두 사람 게이트는 승인 모드와 상관없이 늘 멈추고(approve·resume으로 잇고, revise는 초안 노드로 돌아간다), 커밋·push·PR은 하지 않는다.
 #     산출물은 AGENTS.md의 저장 위치 규칙대로 작업 트리에 남고 done이 바뀐 파일 목록을 낸다.
 #   - investigate(원인 조사): 코드를 고치지 않고 승인 대기 없이 끝난다. baseline(기준 커밋)·handoff(fix-bug 시작 명령)는 이 스크립트가 직접 정하고,
@@ -598,6 +599,19 @@ while IFS=$'\037' read -r kind a b c d e f g; do
   esac
 done <<<"$graph_table"
 unset graph_table
+# plan(#798): 기획 저장소 manifest product.node_skills가 policy_apply·story 노드의 skill 칸을 덮어쓴다(role 칸은 그대로).
+# manifest가 없거나 형식이 틀린 값은 무시하고 그래프 기본값을 쓴다 — 형식 위반은 harness-manifest.sh validate가 알린다.
+if [[ "$WORKFLOW" == plan && -f "$REPO/.ai-harness/harness.json" ]]; then
+  while IFS=$'\t' read -r ns_node ns_skill; do
+    [[ -n "$ns_node" && -n "$ns_skill" && "$GRAPH_ROLES" == *$'\n'"$ns_node"$'\t'* ]] || continue
+    ns_rest="${GRAPH_ROLES#*$'\n'"$ns_node"$'\t'}"
+    GRAPH_ROLES="${GRAPH_ROLES%%$'\n'"$ns_node"$'\t'*}"$'\n'"$ns_node"$'\t'"${ns_rest%%$'\t'*}"$'\t'"$ns_skill"$'\n'"${ns_rest#*$'\n'}"
+  done < <(jq -r '.product.node_skills? | objects | to_entries[]
+      | select((.key == "policy_apply" or .key == "story") and (.value | type) == "string"
+        and (.value | test("\\S")) and (.value | test("[\\t\\n\\r]") | not))
+      | "\(.key)\t\(.value)"' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)
+  unset ns_node ns_skill ns_rest
+fi
 is_terminal() { [[ "$GRAPH_TERMINALS" == *$'\n'"$1"$'\n'* ]]; }
 has_node() { [[ "$GRAPH_NODES" == *$'\n'"$1"$'\t'* ]]; }
 node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_run>" (그래프에 없는 노드는 jq의 null·false 기본값과 같다)
@@ -3661,7 +3675,9 @@ plan_changed_files() { # → 이번 실행이 시작한 뒤 바뀐 파일(한 �
 }
 plan_prompt() { # node instructions
   local node="$1" role skill persona=""
-  IFS=$'\t' read -r role skill <<<"$(plan_role_skill "$node")"
+  # 탭은 IFS 공백이라 read로 나누면 빈 role 칸이 사라져 skill이 role로 읽힌다(#798). 첫 탭에서 직접 자른다.
+  skill="$(plan_role_skill "$node")"
+  role="${skill%%$'\t'*}" skill="${skill#*$'\t'}"
   printf '%s\n\nYou are the %s node of the product-plan graph.' "$CONTEXT" "$node"
   [[ -z "$role" ]] || printf ' Act as the project'\''s %s role (.ai-harness/agents/%s.md).' "$role" "$role"
   [[ -z "$skill" ]] || printf ' Use the %s skill for this step.' "$skill"

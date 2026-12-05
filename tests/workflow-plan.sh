@@ -43,7 +43,8 @@ driver resume
 assert_eq "10:policy_approval" "$DRIVER_RC:$(run_state .node)" "plan stops again at policy_approval"
 assert_eq "research>prd>prd_approval>prototype>policy_apply>policy_approval" "$(plan_history)" "persona_review is skipped when not requested"
 assert_contains "$(run_state '[.history[] | .outcome] | join(",")')" "persona_review_skipped" "the skip edge is persona_review_skipped"
-assert_contains "$(<"$FAKE_LOG.policy_apply.prompt")" "policy-code-check" "policy_apply uses the policy-code-check skill"
+assert_contains "$(<"$FAKE_LOG.policy_apply.prompt")" "Use the policy-sync skill" "policy_apply uses the policy-sync skill (#798)"
+[[ "$(<"$FAKE_LOG.policy_apply.prompt")" != *"policy-sync role"* ]] || fail "a skill-only node is not read as a role (#798)"
 driver status
 assert_contains "$DRIVER_OUT" "policies/checkout.md" "policy gate shows the changed policy file"
 pass "approval at prd_approval runs prototype and policy_apply, then waits at policy_approval"
@@ -53,7 +54,7 @@ say_in_claude "승인"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "plan reaches done"
 assert_eq "research>prd>prd_approval>prototype>policy_apply>policy_approval>story>done" "$(plan_history)" "story runs after policy_approval"
-assert_contains "$(<"$FAKE_LOG.story.prompt")" "dev-request" "story uses the dev-request skill"
+assert_contains "$(<"$FAKE_LOG.story.prompt")" "Use the dev-request skill" "story uses the dev-request skill"
 assert_eq "$COMMITS_BEFORE" "$(commit_count)" "the plan run makes no commit"
 assert_contains "$DRIVER_OUT" "stories/checkout-coupon.md" "done lists the changed files"
 assert_contains "$(run_state '.plan.changed_files | join(",")')" "policies/checkout.md" "state keeps the changed files"
@@ -88,6 +89,46 @@ plan_repo plan_unclear
 driver start --workflow plan --runtime codex --request "coupon"
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .node)" "an unclear request goes to user_decision"
 pass "an unclear plan request goes to a person"
+
+# #798: manifest product.node_skills가 policy_apply·story 노드의 skill을 덮어쓴다(role은 그대로). 한 키만 주면 그 노드만 바뀐다.
+plan_node_skills() { # json — product.node_skills를 manifest에 넣고 커밋한다
+  jq --argjson s "$1" '.product.node_skills = $s' "$DRIVER_REPO/.ai-harness/harness.json" >"$DRIVER_TMP/harness.json"
+  mv "$DRIVER_TMP/harness.json" "$DRIVER_REPO/.ai-harness/harness.json"
+  git -C "$DRIVER_REPO" commit -q -am node-skills
+}
+plan_to_done() { # 두 게이트를 승인해 done까지 간다
+  driver start --workflow plan --runtime codex --request "checkout coupon"
+  say_in_claude "승인"
+  driver resume
+  say_in_claude "승인"
+  driver resume
+  assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "plan reaches done with node_skills"
+}
+plan_repo plan_node_skills
+plan_node_skills '{"policy_apply":"acme-policy-apply","story":"acme-story"}'
+plan_to_done
+POLICY_PROMPT="$(<"$FAKE_LOG.policy_apply.prompt")" STORY_PROMPT="$(<"$FAKE_LOG.story.prompt")"
+assert_contains "$POLICY_PROMPT" "Use the acme-policy-apply skill" "policy_apply uses the manifest skill"
+[[ "$POLICY_PROMPT" != *"policy-sync"* ]] || fail "policy_apply prompt still names the default policy-sync skill"
+assert_contains "$STORY_PROMPT" "Use the acme-story skill" "story uses the manifest skill"
+[[ "$STORY_PROMPT" != *"dev-request"* ]] || fail "story prompt still names the default dev-request skill"
+assert_contains "$(<"$FAKE_LOG.research.prompt")" "explorer" "research keeps the explorer role"
+pass "manifest product.node_skills overrides the policy_apply and story skills (#798)"
+
+plan_repo plan_node_skills_one
+plan_node_skills '{"policy_apply":"acme-policy-apply"}'
+plan_to_done
+assert_contains "$(<"$FAKE_LOG.policy_apply.prompt")" "Use the acme-policy-apply skill" "policy_apply alone is overridden"
+assert_contains "$(<"$FAKE_LOG.story.prompt")" "Use the dev-request skill" "story keeps the default when not overridden"
+pass "a single node_skills key overrides only that node (#798)"
+
+plan_repo plan_node_skills_bad
+plan_node_skills '{"policy_apply":"","story":3,"research":"acme-research"}'
+plan_to_done
+assert_contains "$(<"$FAKE_LOG.policy_apply.prompt")" "Use the policy-sync skill" "an empty override falls back to the graph"
+assert_contains "$(<"$FAKE_LOG.story.prompt")" "Use the dev-request skill" "a non-string override falls back to the graph"
+assert_contains "$(<"$FAKE_LOG.research.prompt")" "explorer" "unknown node keys are ignored"
+pass "malformed node_skills fall back to the graph defaults without failing the run (#798)"
 
 # 모르는 워크플로는 여전히 사용법 오류다.
 driver start --workflow unknown --runtime codex --request "x"
