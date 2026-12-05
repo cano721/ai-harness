@@ -1,11 +1,11 @@
 ---
 name: setup
-description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga·discord-hub)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
+description: ai-harness 설치 후 사용자 전역 셋업. 기본 스킬 카탈로그(datadog·sentry·jira·confluence·langfuse·ga·discord-hub)에서 고른 것만 ~/.claude/skills·~/.agents/skills에 설치·갱신·제거하고, 외부 디자인 스킬(impeccable 등)을 원본 저장소의 고정 커밋으로 설치하며(대화형 셋업에서 함께 묻는다), macOS에서 Gradle 테스트 JVM을 headless로 돌리는 전역 init script를 물어서 설치·제거하고, 토큰 발급을 안내해 대화에 남기지 않고 저장한 뒤 연결을 확인하며, 회사·팀 전용 값(기본 프로젝트·필드 ID·생성 규칙·이슈 타입 계층)을 팀 규칙 원본에서 차이를 확인해 가져오거나 물어서 사용자 규칙 파일로 남기고, 선택형 자동화 옵션을 켠다. 플러그인을 처음 설치했을 때, 세션 시작 안내가 셋업을 권할 때, 또는 기본 스킬을 추가·제거하고 싶을 때 쓴다.
 ---
 
 # /setup — ai-harness 전역 셋업
 
-플러그인 설치만으로는 아무 스킬도 사용자 전역 폴더에 깔지 않는다. 이 Skill이 사용자가 고른 것만 설치한다. 인자: `$ARGUMENTS` (없으면 대화형 셋업, `update`면 4단계만, `status`면 1단계와 6단계(연결 확인), 디자인 스킬 상태 요약만, `design`이면 [디자인 스킬](#디자인-스킬-design)만, `team`이면 [팀 규칙 가져오기](#7-0-팀-규칙-가져오기)만, `<스킬 이름>`이면 그 스킬의 5~7단계만).
+플러그인 설치만으로는 아무 스킬도 사용자 전역 폴더에 깔지 않는다. 이 Skill이 사용자가 고른 것만 설치한다. 인자: `$ARGUMENTS` (없으면 대화형 셋업, `update`면 4단계만, `status`면 1단계와 6단계(연결 확인), 디자인 스킬 상태 요약, Gradle headless 상태 한 줄만, `design`이면 [디자인 스킬](#디자인-스킬-design)만, `team`이면 [팀 규칙 가져오기](#7-0-팀-규칙-가져오기)만, `<스킬 이름>`이면 그 스킬의 5~7단계만).
 
 경로 표기: 아래 `$ROOT` = 이 SKILL.md가 있는 디렉터리의 두 단계 상위(플러그인 루트).
 
@@ -36,6 +36,14 @@ $ROOT/scripts/setup.sh design list
 ```
 
 한 줄로 요약한다: 묶음별로 설치됨(`current`)·직접 둔 사본(`foreign`)·안 됨(`absent`)·갱신 필요(`outdated`)·고친 사본(`modified`), 내장(`builtin`)·수동(`manual`) 항목 이름, `superseded`·`conflict`가 있으면 그 안내. 도구마다 상태가 다르면 도구별로 나눠 쓴다. 상태값 뜻은 [디자인 스킬](#디자인-스킬-design) 1번.
+
+Gradle 테스트 JVM headless 상태도 함께 본다(대화형 셋업과 `status`):
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless status
+```
+
+한 줄로 요약한다: `status`(위 표와 뜻이 같다)와 `path`. `eligible`이 false면(macOS가 아니거나 Gradle 홈·JDK가 없음) "해당 없음"으로 쓴다. 자세한 안내는 [8-5](#8-5-gradle-테스트-jvm-headless-선택-macos).
 
 ## 2. 고르기
 
@@ -334,6 +342,32 @@ $ROOT/scripts/board/board.sh launcher install    # 지우기: launcher remove
   4. 클라이언트를 바꾼 뒤에는 이미 연결한 계정을 끊고 다시 연결한다(토큰은 발급한 클라이언트로만 갱신된다).
 
 같은 화면의 할 일은 보드 입력 칸이나 `$ROOT/scripts/board/board.sh todo add <내용>`으로 적는다.
+
+### 8-5. Gradle 테스트 JVM headless (선택, macOS)
+
+Gradle 테스트·`JavaExec` JVM에 `java.awt.headless=true`를 주는 전역 init script다. 사용자 전역 Gradle 설정을 바꾸므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless status
+```
+
+`eligible`이 false면(macOS가 아니거나, Gradle 홈(`GRADLE_USER_HOME` 또는 `~/.gradle`)도 JDK도 없음) 이 항목을 건너뛴다. 상태별로:
+- `absent` — 설치할지 묻는다. `outdated` — 갱신할지 묻는다(손대지 않은 사본이라 안전하다).
+- `current` — 설치돼 있다고 알리고 지울지 묻는다.
+- `foreign`(표식 없는 같은 이름 파일·디렉터리·링크)·`modified`(설치한 사본을 고침) — 손대지 않는다고 알리고 묻지 않는다. `install`·`remove`도 이 파일을 건너뛴다.
+
+물을 때 함께 알린다.
+- 왜 필요한가: macOS에서 `java.awt`를 건드리는 테스트 JVM(흔히 Apache POI 엑셀 테스트의 폰트 측정)은 GUI 앱으로 등록돼 Dock에 Java 아이콘이 뜨고 포커스를 가져간다. 에이전트가 여러 worktree에서 `./gradlew test`를 동시에 돌리면 아이콘이 쌓이고, 다른 창에서 입력하던 중 포커스를 뺏긴다.
+- `~/.gradle/gradle.properties`의 `org.gradle.jvmargs`는 프로젝트 값(`-Xmx` 등)을 덮어써서, `JAVA_TOOL_OPTIONS`는 모든 JVM에 `Picked up ...` 줄을 찍어서 쓰지 않는다. init script는 테스트·`JavaExec` 태스크에만 시스템 속성을 더한다.
+- 새로 뜨는 Gradle 데몬부터 적용된다. 이미 떠 있는 데몬에서 그대로면 프로젝트에서 `./gradlew --stop` 뒤 다시 돌린다.
+
+고르면:
+
+```bash
+$ROOT/scripts/setup.sh gradle-headless install    # 지우기: gradle-headless remove
+```
+
+`${GRADLE_USER_HOME:-~/.gradle}/init.d/ai-harness-headless.gradle`을 만든다. 첫 줄 `// ai-harness:managed gradle-headless sha256=<본문 해시>`가 ai-harness가 관리한다는 표식이다. 결과 `action`은 `installed`·`updated`·`unchanged`·`removed`·`absent`, 건너뛰면 `skipped`와 `detail`(`foreign`/`modified`). `remove`는 이 파일만 지우고 `init.d`는 둔다.
 
 ## 디자인 스킬 (`design`)
 
