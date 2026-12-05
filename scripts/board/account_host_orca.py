@@ -119,7 +119,8 @@ class OrcaSessions(account_host.SessionController):
         return _ok(_run(self.exe, ["terminal", "send", "--terminal", ref, "--text", text, "--enter", "--json"]))
 
     def draft(self, ref):
-        """화면의 마지막 프롬프트 줄(❯·>) 뒤 글자, 또는 Orca가 주는 draft. 읽지 못하면 None."""
+        """화면의 마지막 프롬프트 줄(❯·>) 뒤 글자, 또는 Orca가 주는 draft. 읽지 못하거나 프롬프트 줄이 없으면 None —
+        다시 뜨는 중인 화면에 Enter를 보내지 않는다(#818)."""
         res = _run(self.exe, ["terminal", "read", "--terminal", ref, "--screen", "--json"])
         if not _ok(res):
             return None
@@ -132,7 +133,7 @@ class OrcaSessions(account_host.SessionController):
             for ch in PROMPT_CHARS:
                 if s.startswith(ch):
                     return s[len(ch):].strip()
-        return ""
+        return None
 
 
 def detect():
