@@ -17,10 +17,12 @@
 
 - 기획 저장소 manifest `product.node_skills`로 `policy_apply`·`story` 단계가 쓸 스킬을 바꿀 수 있습니다. 그래프 러너가 실행할 때 반영하고, `harness-manifest.sh validate`가 형식을 검사합니다. (#798)
 - 저장소 `.claude-plugin/plugin.json`이 `.claude/commands`(또는 `.claude`)를 플러그인으로 내보내면 `/harness-init`이 하네스 진입점 위치를 묻습니다. manifest `entrypoints.claude: "none"`을 고르면 `.claude/commands` 진입점을 만들지 않고, sync가 그 파일을 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled`로 정리 제안), AGENTS.md에는 러너 직접 시작 명령이 실립니다 (#799)
+- 하네스 설정 > 개인에서 사용량에 따라 Claude 계정을 자동으로 바꾸고, 전환으로 끊긴 세션에 이어서 하라는 지시를 보낼 수 있습니다. 기본은 꺼져 있습니다. Orca가 주는 활성·비활성 계정 사용량(세션·주간 중 큰 값)으로 판단하고, 턴이 도는 세션은 `claude agents --json`으로 봅니다. (#738)
 
 ### 동작 변경
 
 - 기획 그래프(`/product-plan`)의 정책 반영 단계(`policy_apply`)가 기본으로 `/policy-sync` 스킬을 씁니다(이전 `/policy-code-check`). (#798)
+- 하네스 설정 `개인` 탭이 늘 보입니다. Orca가 없으면 계정 자동 전환 섹션에 안내만 보이고 저장되지 않습니다. `/ai-harness:setup`은 Orca가 있으면 계정 자동 전환을 켤 수 있다는 한 줄 안내를 냅니다. (#738)
 
 ### 버그 수정
 
