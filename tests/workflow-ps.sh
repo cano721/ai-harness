@@ -288,4 +288,18 @@ assert_contains "$(<"$ROOT/docs/workflows.md")" "ps --line" "docs/workflows.md m
 assert_contains "$(<"$ROOT/docs/workflows.md")" "refreshInterval" "docs/workflows.md records the refresh check"
 pass "the runner copy matches and usage and docs mention ps --line"
 
+# L6(#781). 사용량 한도로 기다리는 running 런은 ps·ps --line에 "usage limit · resumes HH:MM"이 붙는다.
+L6_ROOT="$TEST_TMP/line-limit"
+line_run "$L6_ROOT" r781 running "$LIVE_PID" 781 60
+L6_RESUME="$(($(date +%s) + 3600))"
+L6_STATE="$(find "$L6_ROOT" -name state.json)"
+jq --argjson ra "$L6_RESUME" '.limit_wait = {node: "deliver", resume_at: $ra, resets_at: ($ra - 120)}' "$L6_STATE" >"$L6_STATE.tmp" && mv "$L6_STATE.tmp" "$L6_STATE"
+age_file "$(dirname "$L6_STATE")/progress.log" 60
+L6_HM="$(date -r "$L6_RESUME" +%H:%M 2>/dev/null || date -d "@$L6_RESUME" +%H:%M)"
+line_cmd "$L6_ROOT"
+assert_eq "▶ #781 deliver 5m · 1m 전 usage limit · resumes $L6_HM" "$LINE_OUT" "ps --line shows the usage limit wait"
+L6_PS="$(cd "$PS_CWD" && HM_FEATURE_RUNS_DIR="$L6_ROOT" bash "$DRIVER" ps 2>/dev/null)"
+assert_contains "$L6_PS" "running · runner alive · usage limit · resumes $L6_HM" "ps shows the usage limit wait"
+pass "ps and ps --line show a usage limit wait"
+
 finish_tests
