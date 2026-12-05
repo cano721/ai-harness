@@ -8,6 +8,21 @@
 
 ## Unreleased
 
+## v0.114.0 (2026-12-05)
+### 새 기능
+
+- 이슈 감시 큐: 이슈 소스 설정(`issue_source`)에 `exclude_labels`(기본 in-progress·in-review·blocked·needs-human 제외)·`priority_labels`(기본 priority:high 먼저)·`state_labels`(상태 라벨 이름 매핑)를 추가하고, 본문 `Depends on #N`·`Blocked by #N`과 Jira "is blocked by" 선행 이슈가 닫힐 때까지 기다립니다. `issue-auto.sh status`·`candidates`와 보드 '이슈 감시'가 적용 중인 값과 대기 사유를 보여 줍니다. (#777)
+- **보드 자동 종료 시간을 하네스 설정에서 고를 수 있다** — 하네스 설정 > 하네스 동작에서 보드가 꺼지는 시간을 바꿀 수 있다. 환경변수 없이도 창 앱에 적용된다. (#783)
+- `/ai-harness:setup`에 macOS용 선택 옵션 추가: Gradle 테스트·JavaExec JVM을 headless로 돌리는 전역 init script(`~/.gradle/init.d/ai-harness-headless.gradle`, `GRADLE_USER_HOME` 존중)를 설치·제거한다. 여러 worktree에서 `./gradlew test`를 돌려도 Dock에 Java 아이콘이 쌓이거나 포커스를 뺏기지 않는다. `setup.sh gradle-headless status|install|remove`, 사용자가 고친 사본·직접 둔 파일은 건드리지 않는다. (#787)
+
+### 동작 변경
+
+- 설정이 없어도 `in-progress`·`in-review`·`blocked`·`needs-human` 라벨이 붙은 이슈는 이슈 감시 큐에 들어가지 않습니다. 끄려면 `issue_source.exclude_labels`를 `[]`로 둡니다. (#777)
+
+### 버그 수정
+
+- 무인 동기화가 PR 상태를 읽지 못해 멈출 때 실패 요약(종료 코드, HTTP 코드 또는 curl 오류)을 기록하고, 보드가 HTTP 401/403이면 로그인 확인을, 429·5xx·네트워크 오류면 일시 장애로 안내합니다. 이후 같은 저장소 실행이 다시 돌면 건너뜀 카드를 내립니다. (#776)
+
 ## v0.113.0 (2026-12-05)
 ### 새 기능
 
