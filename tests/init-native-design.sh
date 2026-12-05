@@ -340,8 +340,10 @@ pass "unattended sync places copy artifacts byte for byte"
 
 # 워크플로 진입점(mode:render)은 LLM이 손으로 써서 결과가 흔들렸고 자동 병합이 검증하지 못했다(#316).
 # 스크립트가 같은 입력에서 바이트 같은 결과를 내고, 이 저장소 생성물이 그 결과(golden)와 같아야 한다.
-RD_PATHS="$(jq -r '.artifacts[] | select(.mode == "render") | .path' "$ROOT/templates/managed-files.json")"
-assert_eq "12" "$(grep -c . <<<"$RD_PATHS")" "twelve workflow entry points are render artifacts"
+# 기획 저장소 진입점(kind product, #766)은 코드 저장소인 이 저장소에 생성되지 않으므로 golden 비교에서 뺀다(렌더는 init-product가 본다).
+assert_eq "14" "$(jq '[.artifacts[] | select(.mode == "render")] | length' "$ROOT/templates/managed-files.json")" "fourteen workflow entry points are render artifacts"
+RD_PATHS="$(jq -r '.artifacts[] | select(.mode == "render" and .kind != "product") | .path' "$ROOT/templates/managed-files.json")"
+assert_eq "12" "$(grep -c . <<<"$RD_PATHS")" "twelve of them are generated in this code repository"
 while IFS= read -r rd_path; do
   "$ROOT/scripts/render-managed-file.sh" --path "$rd_path" >"$TEST_TMP/render-1" || fail "render $rd_path"
   "$ROOT/scripts/render-managed-file.sh" --path "$rd_path" >"$TEST_TMP/render-2" || fail "render $rd_path again"

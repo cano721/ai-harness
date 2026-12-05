@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — manifest 저장소 종류 스키마(kind·code_paths·code_repos·product_repo)의 검증·판정(scripts/harness-manifest.sh)과
+# 회귀 테스트 — manifest 저장소 종류 스키마(kind·code_paths·code_repos·product·product_repo)의 검증·판정(scripts/harness-manifest.sh)과
 # 새 필드에 대한 sync 보존(harness-sync-state.sh plan·record), 문서 계약
 # 실행: bash tests/run.sh harness-manifest
 # shellcheck source=tests/lib.sh
@@ -239,6 +239,19 @@ for token in 'product-repo --root .' '보호 파일 후속 조치' '개선 diff'
   assert_contains "$SYNC_SECTION" "$token" "sync section documents $token"
 done
 pass "sync reports product_repo warnings and protected-file diffs"
+
+# AC21 기획 저장소 설정 product(#766): kind product에서만, policy_glob 필수, 켠 가드는 필요한 필드가 있어야 한다.
+PRODUCT_CFG='{"kind":"product","product":{"policy_glob":"policies/**/*.md"}}'
+code=0
+"$HMF" validate --root "$(hmf_project product-cfg "$PRODUCT_CFG")" >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 0 "$code" "product with only policy_glob validates"
+hmf_invalid '{"product":{"policy_glob":"policies/**/*.md"}}' 'product: allowed only with kind "product"' "product without kind"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["template-check"]}}' 'product.template: required' "template-check without template"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["commit-issue-key"]}}' 'product.issue_key: required' "commit-issue-key without issue_key"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["protected-push"]}}' 'product.doc_protection' "protected-push without doc_protection"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","guards":["unknown"]}}' 'product.guards: unknown guard' "unknown guard"
+hmf_invalid '{"kind":"product","product":{"template":"t.md"}}' 'product.policy_glob: required' "product without policy_glob"
+pass "manifest product settings validate guards against their required fields"
 
 # design-system을 돌려 exit·stdout·stderr를 남긴다(#768).
 hmf_design_system() { # root
