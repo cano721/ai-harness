@@ -255,6 +255,14 @@ def terminal_actions(items):
         i["actions"] = acts
 
 
+def hide_actions(items):
+    """하네스 쪽 막힘 카드는 고칠 동작이 없어도 치울 수 있게 숨기기(hide)를 붙인다(#775) — 숨김은 그 시각(item_at)까지만,
+    새 일이 생기면 drop_hidden이 다시 보인다."""
+    for i in items:
+        if i.get("section") == "harness" and i.get("state") == "blocked" and "hide" not in i.get("actions", []):
+            i["actions"] = i.get("actions", []) + ["hide"]
+
+
 def _done_hours():
     try:
         return max(0.0, float(os.environ.get("BOARD_DONE_HOURS") or 48))
@@ -299,6 +307,7 @@ def _build(cached=False):
         if i.get("kind") == "schedule" and i.get("state") == "blocked" and i.get("title") == "하루 실행 상한 도달" \
                 and daily.isdigit() and int(daily) >= 1000:
             i["state"], i["title"] = "done", "하루 실행 상한 도달(지난 기록) → 지금은 제한 없음"
+    hide_actions(data["items"])
     data["jira_base"] = JIRA
     data["snapshot_at"] = None  # 새로 모은 목록. SSE meta가 화면의 "N분 전 상태" 표시를 지우게 키는 늘 싣는다
     return data
@@ -943,13 +952,16 @@ def unhide_keys(keys):
 
 
 def drop_hidden(items):
-    """세션이 아닌 항목(하네스 동작·자동 수정)의 숨김을 적용한다. 같은 항목이라도 그 뒤 새 일이 생기면(시각이 바뀌거나
-    끝난 상태가 아니게 되면) 다시 보인다."""
+    """세션이 아닌 항목(하네스 동작·자동 수정)의 숨김을 적용한다. 끝난 항목과 막힘(blocked) 항목을 숨기고, 같은 항목이라도
+    그 뒤 새 일이 생기면(시각이 바뀌거나 숨길 수 있는 상태가 아니게 되면) 다시 보인다. 막힘은 숨긴 시각(item_at)이
+    같을 때만 숨긴다 — 시각 없는 옛 문자열 기록으로는 새 일을 가릴 수 있다(#775)."""
     hidden = _load(HIDDEN) or {}
     out = []
     for i in items:
         h = hidden.get("item:" + str(i.get("id")))
-        if h and i.get("state") in DONE_STATES and (not isinstance(h, dict) or h.get("item_at") == i.get("at")):
+        state = i.get("state")
+        same_at = isinstance(h, dict) and h.get("item_at") == i.get("at")
+        if h and ((state in DONE_STATES and (not isinstance(h, dict) or same_at)) or (state == "blocked" and same_at)):
             continue
         out.append(i)
     return out
@@ -2631,6 +2643,10 @@ def run_action(item, action, req):
         return focus_terminal(item)
     if action == "cleanup":
         return cleanup(item, bool(req.get("worktree")), background=True, confirm=req.get("confirm"))
+    if action == "hide":
+        hide_items([item])
+        _cache["data"] = None
+        return {"ok": True, "message": "숨김 — 새 일이 생기면 다시 보입니다. '숨긴 항목'에서 되돌릴 수 있습니다"}
     if action == "open_agent":
         # 자동 수정 카드는 원문 로그 제목 대신 시그니처로 이름을 붙인다(원문이 세션 이름으로 새지 않고, 시그니처로 카드와 이어진다)
         name = (f"{item['project']} 에러 이어 보기 {item['signature']}" if item.get("kind") == "autofix" and item.get("signature")
