@@ -22,11 +22,14 @@ REGISTRY = ("account_host_orca", "account_host_local")
 
 class AccountProvider:
     """계정 제공자. list()는 {accounts:[{id, email, label, name, usage, needs_sign_in, home}], active} 또는 None(조회 실패).
-    구현은 계정 항목에 usage_estimated·usage_at을 더할 수 있다. select_unavailable은 select가 없을 때 화면에 보일 이유(없으면 None)."""
+    구현은 계정 항목에 선택 필드를 더할 수 있다: usage_estimated(추정치), usage_at(사용량 갱신 시각 ISO|None),
+    usage_resets_at(사용량을 정한 창의 리셋 시각 epoch|None), usage_stale(갱신이 stale_after보다 오래돼 usage를 None으로 냄, bool).
+    list(stale_after=초)는 선택 인자다 — 갱신 시각을 모르는 구현은 받아도 무시한다(#819).
+    select_unavailable은 select가 없을 때 화면에 보일 이유(없으면 None)."""
     capabilities = ()
     select_unavailable = None
 
-    def list(self):
+    def list(self, stale_after=None):
         raise NotImplementedError
 
     def select(self, account_id):
