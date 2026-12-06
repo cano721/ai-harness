@@ -197,7 +197,7 @@ if command -v node >/dev/null 2>&1; then
   assert_contains "$BI_JS" "async function loadIssueAuto(" "the template has loadIssueAuto"
   BI_OUT="$(BI_JS="$BI_JS" node -e 'eval(process.env.BI_JS + `
     const SERVER = true, TOKEN = "t"; let view = "settings", tab = "harness", stab = "harness";
-    const store = () => null, issueToasts = () => {}, renderBoard = () => {};
+    let toastThrow = false; const store = () => null, issueToasts = () => { if (toastThrow) throw new Error("toast"); }, renderBoard = () => {};
     let renders = 0, toasts = [], serverVal, fetches = [], postRes = { ok: true, message: "저장했습니다" };
     const renderAll = () => { renders++; };
     const toast = (m, ok) => { toasts.push([m, ok]); };
@@ -229,9 +229,9 @@ if command -v node >/dev/null 2>&1; then
     await settle();
 
     // (a3) 응답 처리 중 예외가 나도 busy가 풀려 다음 읽기가 나간다
-    serverVal = null; iaData = base();
+    serverVal = base(); iaData = base(); toastThrow = true;
     const pe = loadIssueAuto(true).catch(() => {});
-    fetches.shift()(); await flush(); await pe;
+    fetches.shift()(); await flush(); await pe; toastThrow = false;
     out.push("a3.busy=" + iaBusy);
     serverVal = base(); const pn = loadIssueAuto(true); await flush();
     out.push("a3.next=" + fetches.length);
