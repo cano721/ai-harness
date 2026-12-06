@@ -16,7 +16,8 @@
 # PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 유휴 게이트 밖에서 매 회차 부른다.
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
-# `<prefix>retry`를 붙이면 failed·needs-info·done 이슈가 다시 큐에 들어가고, `<prefix>skip`은 늘 제외한다.
+# `<prefix>retry`를 붙이면 failed·needs-info·done 이슈와, 결정 질문 없이 멈춘 needs-decision(러너 exit 20·승인 대기)이 다시 큐에 들어가
+# 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision)은 retry로 버리지 않는다. `<prefix>skip`은 늘 제외한다.
 # 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
@@ -220,6 +221,8 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 # 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on)
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
 # 순서가 보안 경계다: 작성자·auto 라벨 → skip → 제외 라벨 → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문(유래 값)을 쓰지 않는다.
+# retryable(#811): needs-decision 기록이 결정 질문을 기다리지 않으면(runner_status가 waiting_decision이 아니고 reason이 decision_rejected가
+# 아니며, runner_status 없는 옛 기록은 runner_exit_10이 아니면) retry 라벨로 keep을 건너뛰어 큐로 간다. 제외 라벨·skip 판정이 먼저다.
 # 제외 라벨($excl): 처리 기록이 진행 상태면 큐 자신의 상태 라벨(매핑 이름·<prefix><상태>)은 근거로 보지 않는다. 그 밖의 제외 라벨이
 # 붙으면 시작 전(queued) 기록은 큐에서 빼고(dequeue), 이미 시작한 기록은 런을 끊지 않고 keep한다.
 # 상태 라벨($smap: 상태→라벨)은 매핑 이름과 <prefix><상태>를 둘 다 상태로 읽는다. 큐에서 빠진(ignored) 기록에 남은 큐 자신의
@@ -234,8 +237,11 @@ DECIDE='
     | ([$st[] | select(($rs == "ignored" and . == "queued") | not) | . as $s
         | select(any($l[]; . == $smap[$s] or . == ($p + $s))) ] | first // "") as $label_state
     | (any($l[]; . == ($p + "retry"))) as $retry
+    | (($r.runner_status // null) as $rst
+       | ($rst == "waiting_decision" or ($r.reason // "") == "decision_rejected" or ($rst == null and ($r.reason // "") == "runner_exit_10")) | not) as $no_open_question
     | (($rs | IN($active[]))) as $is_active
     | ([$l[] | . as $x | select(any($excl[]; . == $x)) | select(($is_active and any($own[]; . == $x)) | not)] | first) as $hit
+    | ($retry and $rs == "needs-decision" and ($label_state | IN("needs-decision", "")) and $hit == null and $no_open_question) as $retryable
     | ([range(0; $prio | length) | . as $i | select(any($l[]; . == $prio[$i]))] | first) as $pi
     | {key: $key, id: ($c.id | tostring), updated: ($c.updated // ""), type: ($c.type // "feature"), url: ($c.url // ""),
        title: ($c.title // "" | tostring | gsub("[\\r\\n\\t]+"; " ") | .[0:300]),
@@ -245,7 +251,7 @@ DECIDE='
       elif any($l[]; . == ($p + "skip")) then {decision: "ignore", reason: "skip"}
       elif $hit != null and ($is_active | not) then {decision: "ignore", reason: ("excluded_label:" + $hit)}
       elif $hit != null and $rs == "queued" then {decision: "ignore", reason: ("excluded_label:" + $hit), dequeue: true}
-      elif ($label_state | IN("working", "pr-open", "needs-review", "needs-decision", "queued")) or ($rs | IN($active[]))
+      elif (($label_state | IN("working", "pr-open", "needs-review", "needs-decision", "queued")) or ($rs | IN($active[]))) and ($retryable | not)
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
       elif (($label_state | IN("failed", "needs-info", "done")) or ($rs | IN("failed", "needs-info", "done"))) and ($retry | not)
         then {decision: "keep", reason: ("state:" + (if $label_state != "" then $label_state else $rs end))}
@@ -275,7 +281,7 @@ NEXT_CURSOR='
 
 scan_repo() { # $1=repo row
   local row="$1" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf="" title=""
+  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args=""
   project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
   rc=0
   source_info "$repo" || rc=$?
@@ -329,13 +335,23 @@ scan_repo() { # $1=repo row
         ;;
       queue)
         set_label "$project" "$repo" "$key" "$id" queued
+        # 결정 질문 없이 멈춘 needs-decision을 retry로 다시 큐에 넣는다(#811): 남은 clone을 지우고 옛 런의 resume 상태를 비운다.
+        # 안 비우면 command_worker가 옛 런을 resume한다.
+        prev_run=""
+        if [[ "$(rec_get "$key" | jq -r '.status // ""')" == needs-decision ]]; then
+          prev_run="$(rec_get "$key" | jq -r '.run_id // ""')"
+          remove_clone "$(rec_get "$key" | jq -r '.clone // ""')"
+          prev_args="$(rec_get "$key" | jq -r '.resume_args // ""')"
+          [[ -z "$prev_args" || ! -f "$prev_args" ]] || find "$prev_args" -delete 2>/dev/null || true
+        fi
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
-            run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null} + (if $title == "" then {} else {title:$title} end)
+            run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
+            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null} + (if $title == "" then {} else {title:$title} end)
             + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
           --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
           --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
-        log_event "$project" queued "$key" "$(jq -c --arg r "$reason" '{reason:$r} + .' <<<"$(issue_ref_json "$title" "$url")")"
+        log_event "$project" queued "$key" "$(jq -c --arg r "$reason" --arg pr "$prev_run" '{reason:$r} + (if $pr == "" then {} else {replaced_run:$pr} end) + .' <<<"$(issue_ref_json "$title" "$url")")"
         ;;
     esac
   done <<<"$(jq -r '.[] | select(.decision == "needs-info" or .decision == "queue") | [.key, .id, .updated, .decision, .reason, .type, .url] | @tsv' <<<"$decisions")"
@@ -919,7 +935,8 @@ decision_text() { # $1=exit $2=run id
   local what="사람의 판단이 필요해 멈췄습니다"
   [[ "$1" != 10 ]] || what="Brief 승인을 기다리며 멈췄습니다"
   printf '%s\n' "ai-harness 이슈 감시 큐: 러너가 $what(종료 코드 $1)." "" "- 런 ID: ${2:-(없음)}" "" \
-    "이 런을 실행한 기기에서 \`/ai-harness:issue status\`로 작업 clone을 확인하고 \`workflow-driver.sh status --run ${2:-<id>}\`로 내용을 본 뒤 \`resume --run ${2:-<id>}\`(승인 대기면 \`approve\`)로 이어 갑니다."
+    "이 런을 실행한 기기에서 \`/ai-harness:issue status\`로 작업 clone을 확인하고 \`workflow-driver.sh status --run ${2:-<id>}\`로 내용을 본 뒤 \`resume --run ${2:-<id>}\`(승인 대기면 \`approve\`)로 이어 갑니다." "" \
+    "원인을 기준 브랜치에서 고친 뒤 \`${PREFIX}retry\` 라벨을 붙이면 최신 기준 브랜치의 새 clone에서 새 런으로 다시 처리하고, 남은 clone은 정리합니다."
 }
 
 command_worker() {
@@ -1134,13 +1151,13 @@ command_worker() {
   # 러너가 이어 갈 수 있게 멈췄으면(승인 대기·사람 판단·미완료·멈춤) clone을 남긴다(resume용).
   if [[ -n "$RUNNER_ID" && "$next" == needs-decision ]]; then keep=1; fi
   [[ -n "$keep" ]] || { remove_clone "$work_dir"; work_dir=""; }
-  rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end),
+  rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" || true
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
