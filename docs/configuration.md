@@ -6,6 +6,8 @@
 
 ## 설정 (선택)
 
+설정 변수의 `HM_` 접두어는 플러그인의 첫 이름 `harness-metrics`에서 왔고, 지금은 `~/.ai-harness/config`의 설정 변수 전체에 씁니다. `~/.ai-harness/config`(`HM_*`)에는 사람마다 다른 실행 정책(승인 모드·자동화 단계·켜기/끄기·예산 등)을 두고, 팀과 저장소가 함께 지킬 사실(라벨 어휘·기준 브랜치·검사 명령 등)은 저장소 manifest `.ai-harness/harness.json`에 둡니다. 예를 들어 이슈 라벨 어휘는 개인 `HM_*` 설정이 아니라 [`issue_source` 라벨 설정](#issue-source)에 둡니다.
+
 `~/.ai-harness/config`에 아래 값을 둘 수 있습니다.
 
 ```bash
