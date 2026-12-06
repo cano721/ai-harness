@@ -3922,20 +3922,31 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   const iaSent = new Map();  // 답을 보낸 런 → 보낸 시각. 러너가 이어 가 카드가 바뀔 때까지 버튼을 다시 열지 않는다
   const iaFieldErr = {};     // 설정 칸 id → 오류 문구(저장하지 않은 잘못된 값)
   const iaOnTab = () => (view === 'list' && tab === 'harness') || (view === 'settings' && stab === 'harness');
+  let iaLoading = null, iaAgain = false;  // 진행 중 읽기의 Promise와, 그동안 온 강제 호출 — 진행 중 읽기는 저장 전 값일 수 있어 끝난 뒤 한 번 더 읽는다
   async function loadIssueAuto(force) {
-    if (!SERVER || iaBusy) return;
+    if (!SERVER) return;
+    if (iaBusy) { if (force) iaAgain = true; return iaLoading; }
     if (!force && iaData && Date.now() - iaFetchedAt < (iaOnTab() ? 15000 : 60000)) return;
     if (!force && iaErrAt && Date.now() - iaErrAt < 15000) return;  // 실패 뒤에는 잠시 쉰다 — 화면 그리기가 다시 부르는 고리를 끊는다
     iaBusy = true;
-    try {
-      const r = await fetch('/api/issue-auto?t=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const next = await r.json();
-      if (next.ok) { iaData = next; iaFetchedAt = Date.now(); iaErr = null; iaErrAt = 0; issueToasts(next.history || []); }
-      else { iaErr = next.message || '이슈 감시 상태를 읽지 못했습니다.'; iaErrAt = Date.now(); }
-    } catch (e) { iaErr = '보드 서버에 닿지 못했습니다. 서버가 꺼졌을 수 있습니다.'; iaErrAt = Date.now(); }
-    iaBusy = false;
-    if (iaOnTab()) renderBoard();
+    iaLoading = (async () => {
+      do {
+        iaAgain = false;
+        let next = null, err = null;
+        try {
+          const r = await fetch('/api/issue-auto?t=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          next = await r.json();
+        } catch (e) { err = '보드 서버에 닿지 못했습니다. 서버가 꺼졌을 수 있습니다.'; }
+        if (iaAgain) continue;  // 읽는 사이 저장이 있었다 — 이 응답은 저장 전 값이라 버리고 다시 읽는다
+        if (err) { iaErr = err; iaErrAt = Date.now(); }
+        else if (next.ok) { iaData = next; iaFetchedAt = Date.now(); iaErr = null; iaErrAt = 0; issueToasts(next.history || []); }
+        else { iaErr = next.message || '이슈 감시 상태를 읽지 못했습니다.'; iaErrAt = Date.now(); }
+      } while (iaAgain);
+      iaBusy = false;
+      if (iaOnTab()) renderBoard();
+    })();
+    return iaLoading;
   }
   const iaName = (h) => (h.title ? `${h.key} ${h.title}` : h.key);
   // 새 처리 결과만 토스트로: 첫 로드는 기준선만 잡는다. 처리 완료는 성공, 결정 필요·실패는 실패 토스트이고 결정 필요는 그 런 카드로 가는 동작을 단다.
@@ -4101,6 +4112,17 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     let res; try { res = await post('/api/issue-auto/configure', body); } catch (e) { res = { ok: false, message: '설정을 저장하지 못했습니다. 보드 서버에 닿지 못했습니다.' }; }
     toast(res.message, !!res.ok);
     if (!res.ok && fieldId) iaFieldErr[fieldId] = res.message;
+    if (res.ok && iaData) {  // 저장한 값을 서버 응답을 기다리지 않고 바로 그린다. 뒤이은 다시 읽기가 서버 값으로 맞춘다
+      const D = { ...iaData };
+      if ('on' in body) D.on = !!body.on;
+      if ('merge' in body) D.merge = !!body.merge;
+      if ('daily_max' in body) { D.daily_unlimited = body.daily_max === 'unlimited'; if (!D.daily_unlimited) D.daily_max = Number(body.daily_max); }
+      if ('budget' in body) D.budget_usd = body.budget === 'unlimited' ? 'unlimited' : Number(body.budget);
+      if ('authors' in body) D.authors = [...body.authors];
+      if (body.actions) D.actions = { ...(D.actions || {}), ...body.actions };
+      iaData = D;
+    }
+    if (view === 'settings') renderAll();
     await loadIssueAuto(true);
     if (view === 'settings') renderAll();
   }
