@@ -806,4 +806,82 @@ assert_contains "$(cat "$TEST_TMP/ia-tick-active/logs/schedule.jsonl" 2>/dev/nul
 assert_file "$IA_STUB/repos-called"
 pass "backfill-due syncs issue records even while the user is active"
 
+# R1(#811) 러너 exit 20(PR 없음)으로 멈춘 needs-decision은 resume할 결정이 없다 — 코멘트가 harness:retry 안내를 담고,
+# retry 라벨 + 갱신이면 이전 clone을 지우고 새 런을 시작한다(retry 소비, queued 이벤트 reason retry).
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+ia_issue 301 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 301 '| "\(.status)|\(.reason)"')" "exit 20 stops as needs-decision"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the decision comment explains how to start a new run with harness:retry"
+old_run="$(ia_rec 301 .run_id)"
+old_clone="$(ia_rec 301 .clone)"
+assert_file "$old_clone/.ai-harness/workflows/workflow-driver.sh"
+assert_eq 1 "$(ia_starts)" "the first run started once"
+old_dir="$(ia_rec 301 .runner_dir)"
+# 옛 런의 답 인자 파일·결정 커서가 남은 기록: 다시 큐에 넣을 때 비우지 않으면 worker가 옛 런을 resume하거나 커서가 어긋난다.
+stale_args="$TEST_TMP/stale-resume-301.args"
+printf -- '--decision-answers x\n' >"$stale_args"
+jq --arg f "$stale_args" '.issues["acme#301"] += {resume_args:$f, decision_cursor:{at:"2026-11-02T00:00:00Z", ids:["c1"]}}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia_edit_issue 301 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_starts)" "retry on an exit-20 needs-decision starts a new run"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+[[ "$(ia_rec 301 .run_id)" != "$old_run" ]] || fail "the retry run has a new run id (old=$old_run)"
+[[ ! -d "$old_clone" ]] || fail "the previous clone is removed on retry ($old_clone)"
+assert_contains "$(cat "$IA_STUB/gh.log")" "--remove-label harness:retry" "queued removes the retry label"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" '"reason":"retry"' "the queued event says retry"
+assert_eq needs-review "$(ia_rec 301 .status)" "the retried run reaches the PR"
+assert_eq null "$(ia_rec 301 .resume_args)" "no stale resume_args remain"
+assert_eq null "$(ia_rec 301 .decision_cursor)" "no stale decision_cursor remains"
+assert_not_file "$stale_args"
+[[ "$(ia_rec 301 .runner_dir)" != "$old_dir" ]] || fail "runner_dir points to the new run (old=$old_dir)"
+pass "issue-auto retry replaces an exit-20 needs-decision with a new run"
+
+# R2(#811) 결정 대기(waiting_decision, exit 10)는 retry 라벨이 붙어도 keep — 답을 기다리는 런과 clone을 버리지 않는다.
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 302 alice "" "$ACC"
+ia run >/dev/null 2>&1
+clone="$(ia_rec 302 .clone)"
+assert_file "$clone/.ai-harness/workflows/workflow-driver.sh"
+ia_edit_issue 302 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia run >/dev/null 2>&1
+assert_eq "state:needs-decision" "$(ia_rec 302 .reason)" "retry does not replace a run waiting for decisions"
+assert_eq 1 "$(ia_starts)" "no new run starts while the decision is pending"
+assert_eq "$clone" "$(ia_rec 302 .clone)" "the clone is kept"
+assert_file "$clone/.ai-harness/workflows/workflow-driver.sh"
+pass "issue-auto retry keeps a run that waits for decisions"
+
+# R3(#811) runner_status가 없는 옛 기록: reason runner_exit_10은 결정 대기로 보고 keep, runner_exit_20은 retry로 새 런을 시작한다.
+ia_reset
+ia_issue 303 alice "harness:needs-decision,harness:retry" "$ACC"
+jq '.issues["acme#303"] = {project:"acme", id:"303", status:"needs-decision", reason:"runner_exit_10", result:"needs_decision", run_id:"r1", clone:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a legacy exit-10 record is treated as waiting for a decision"
+assert_eq "state:needs-decision" "$(ia_rec 303 .reason)" "a legacy exit-10 record is kept"
+ia_reset
+ia_issue 304 alice "harness:needs-decision,harness:retry" "$ACC"
+jq '.issues["acme#304"] = {project:"acme", id:"304", status:"needs-decision", reason:"runner_exit_20", result:"needs_decision", run_id:"r1", clone:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a legacy exit-20 record with retry starts a new run"
+pass "issue-auto retry on legacy records without runner_status"
+
+# R4(#811) 제외 라벨(harness:skip)이 붙은 exit 20 needs-decision은 retry가 있어도 큐에 넣지 않는다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+ia_issue 305 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 305 '| "\(.status)|\(.reason)"')" "exit 20 stops as needs-decision"
+ia_edit_issue 305 '.labels += [{name:"harness:skip"},{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a skip-labelled issue is not requeued by retry"
+assert_eq needs-decision "$(ia_rec 305 .status)" "the record stays needs-decision"
+pass "issue-auto retry does not requeue an excluded needs-decision issue"
+
 finish_tests

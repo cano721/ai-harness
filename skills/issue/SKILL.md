@@ -54,7 +54,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 ## 이슈 감시 큐 (opt-in)
 
-`$ROOT/scripts/issue-auto.sh`가 정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 읽고, 허용 작성자이거나 `harness:auto`(Jira `harness-auto`) 라벨이 붙은 이슈만 사람 호출 없이 처리한다. 진행은 이슈의 `harness:` 상태 라벨 하나로 보인다(queued → working → pr-open → needs-review → done, 그 밖 needs-info·needs-decision·failed). 연결 PR이 병합돼 done이 되면 GitHub 이슈도 닫는다 — 기준 브랜치가 develop처럼 기본 브랜치가 아니어도 같고, 큐 기록 없이 pr-open·needs-review 라벨만 남은 이슈(수동 러너)도 병합된 PR 본문의 `Closes #N`으로 찾아 정리한다. 이 PR 동기화는 사용자가 활동 중이어도 매 회차 돈다. 실패는 `harness:failed`와 사유 코멘트로 남고 자동으로 다시 하지 않는다 — `harness:retry`를 붙이면 다시 큐에 들어가고, `harness:skip`은 늘 제외한다. 설정은 개인 `~/.ai-harness/config`이고 기본은 꺼져 있다.
+`$ROOT/scripts/issue-auto.sh`가 정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 읽고, 허용 작성자이거나 `harness:auto`(Jira `harness-auto`) 라벨이 붙은 이슈만 사람 호출 없이 처리한다. 진행은 이슈의 `harness:` 상태 라벨 하나로 보인다(queued → working → pr-open → needs-review → done, 그 밖 needs-info·needs-decision·failed). 연결 PR이 병합돼 done이 되면 GitHub 이슈도 닫는다 — 기준 브랜치가 develop처럼 기본 브랜치가 아니어도 같고, 큐 기록 없이 pr-open·needs-review 라벨만 남은 이슈(수동 러너)도 병합된 PR 본문의 `Closes #N`으로 찾아 정리한다. 이 PR 동기화는 사용자가 활동 중이어도 매 회차 돈다. 실패는 `harness:failed`와 사유 코멘트로 남고 자동으로 다시 하지 않는다 — `harness:retry`를 붙이면 다시 큐에 들어가고(결정 질문 없이 멈춘 needs-decision도 같다 — 새 런으로 시작하고 남은 clone은 지운다), `harness:skip`은 늘 제외한다. 설정은 개인 `~/.ai-harness/config`이고 기본은 꺼져 있다.
 
 라벨 설정은 저장소의 이슈 소스 설정(manifest `issue_source` 또는 개인 로컬 `~/.ai-harness/issues/<project_id>.json`)에 둔다. 개인 `HM_ISSUE_AUTO_*`에는 없다. 키가 없어도 기본값으로 동작한다.
 
@@ -85,7 +85,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 ### status
 
-`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다.
+`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다. 결정 질문이 없는 needs-decision(러너 exit 20·승인 대기)은 원인을 고친 뒤 `harness:retry`를 붙이면 최신 기준 브랜치의 새 런으로 다시 처리된다(멈춤 코멘트에도 적힌다)는 것도 사용자에게 알린다. 열린 결정 질문(`waiting_decision`)은 retry로 버리지 않고 아래 `/harness` 답으로만 잇는다.
 
 ### 결정 답하기 (/harness 코멘트)
 
