@@ -275,4 +275,25 @@ assert_eq "unset unset unset" "$(sed -n 1p <<<"$host_env_out")" "tests/lib.sh cl
 assert_eq "1 1 1" "$(sed -n 2p <<<"$host_env_out")" "a block that sets the markers explicitly still passes them to child processes"
 pass "the test harness drops inherited runner markers but keeps values a block sets"
 
+# 러너는 무인 표시뿐 아니라 ~/.ai-harness/config에서 읽은 개인 설정(HM_APPROVAL·HM_AUTOFIX_REPOS·HM_DELIVERY_LEVEL_REPOS 등)도
+# export한 채 검사를 돈다. 이름별 목록으로는 새 키가 계속 새므로 하네스는 HM_TEST_*를 뺀 HM_*·AI_HARNESS_*를 모두 비운다.
+# run.sh가 넘기는 HM_TEST_*, lib.sh가 뒤에서 정하는 격리 기본값, 블록이 명령 앞에 넣는 값은 그대로 남아야 한다. (#805)
+# shellcheck disable=SC2016  # 안쪽 셸이 lib.sh를 source한 뒤의 값을 봐야 한다
+host_cfg_out="$(env HM_APPROVAL=auto HM_AUTOFIX_REPOS=x HM_DELIVERY_LEVEL_REPOS=x HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 \
+  HM_TEST_REPO_TEMPLATE="$TEST_TMP/host-cfg-template" HM_TEST_BASE=HEAD bash -c '
+  source "$1/tests/lib.sh"
+  printf "%s %s %s %s %s %s\n" "${HM_APPROVAL-unset}" "${HM_AUTOFIX_REPOS-unset}" "${HM_DELIVERY_LEVEL_REPOS-unset}" \
+    "${HM_HARVEST_RUNNING-unset}" "${HM_INTERNAL_SESSION-unset}" "${AI_HARNESS_HEADLESS-unset}"
+  printf "%s %s\n" "${HM_TEST_REPO_TEMPLATE-unset}" "${HM_TEST_BASE-unset}"
+  case "$HM_AUTO_WORKTREE_DIR" in "$TEST_TMP"/*) wt=under-test-tmp ;; *) wt="outside:$HM_AUTO_WORKTREE_DIR" ;; esac
+  printf "%s %s %s\n" "${HM_SETUP_HINT-unset}" "${HM_BACKFILL_INTERVAL_HOURS-unset}" "$wt"
+  HM_APPROVAL=auto HM_HARVEST_RUNNING=1 bash -c "printf \"%s %s\\n\" \"\$HM_APPROVAL\" \"\$HM_HARVEST_RUNNING\""
+  finish_tests >/dev/null
+' _ "$ROOT" 2>&1)" || fail "sourcing tests/lib.sh under runner config env failed: $host_cfg_out"
+assert_eq "unset unset unset unset unset unset" "$(sed -n 1p <<<"$host_cfg_out")" "tests/lib.sh clears inherited personal config and runner markers"
+assert_eq "$TEST_TMP/host-cfg-template HEAD" "$(sed -n 2p <<<"$host_cfg_out")" "tests/lib.sh keeps the HM_TEST_* values run.sh passes"
+assert_eq "0 0 under-test-tmp" "$(sed -n 3p <<<"$host_cfg_out")" "tests/lib.sh still sets its isolation defaults after clearing"
+assert_eq "auto 1" "$(sed -n 4p <<<"$host_cfg_out")" "a block that sets HM_* values on the command line still passes them to child processes"
+pass "the test harness drops every inherited HM_*/AI_HARNESS_* value except HM_TEST_*"
+
 finish_tests
