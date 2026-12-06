@@ -39,6 +39,8 @@ assert_eq "fix;measure;review" "$(sed -n '3,5p' "$FAKE_LOG" | cut -d' ' -f1 | pa
 assert_eq "fix workspace-write schema=" "$(sed -n 3p "$FAKE_LOG")" "only fix writes"
 assert_contains "$(<"$FAKE_LOG.fix.prompt")" "Test-first is not required" "polish does not force test-first for visual fixes"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "measure-baseline" "the reviewer compares with the baseline captures"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "could not run" "the polish reviewer records what it could not run (#834)"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "Do not change git state" "the polish reviewer is told not to change git state (#834)"
 assert_contains "$DRIVER_OUT" "polished P1, P2; design-audit 80 -> 93" "done reports what was fixed and the score change"
 assert_eq "verify" "$(run_state '[.history[] | select(.from == "fix") | .to] | first')" "every fix goes through the driver's checks"
 

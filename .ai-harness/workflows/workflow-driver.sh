@@ -1359,6 +1359,17 @@ run_tee() { # log command... → 출력을 사람이 보는 stderr와 로그에 
 in_repo() { cd "$REPO" && "$@"; }
 # 권한 경계(#710)를 claude 인자·세션 환경으로 펼친다. guard 실행에서 처음 쓸 때 한 번만 읽는다(guard 없는 실행은 jq를 더 부르지 않는다).
 GUARD_ALLOW=() GUARD_DISALLOW=() GUARD_ENV=() GUARD_SETTINGS="" GUARD_LOADED=""
+# 명령을 실행하는 읽기 노드(리뷰·재현, #834)가 미리 거부할 명령. 작업 트리 지문 비교는 세션이 끝난 뒤에야 알아차리고
+# 브랜치·태그·stash·원격 쓰기는 지문에 잡히지 않는다 — 사용자 체크아웃 위에서 도는 리뷰가 미커밋 작업을 옮기거나 지우지 않게 한다.
+# 패턴은 사고성 실행을 막는 그물이고 우회를 막는 경계가 아니다(경계는 guard 실행의 허용 목록).
+READ_NODE_DENY=("Bash(git commit*)" "Bash(git checkout*)" "Bash(git switch*)" "Bash(git restore*)" "Bash(git reset*)"
+  "Bash(git stash*)" "Bash(git clean*)" "Bash(git branch*)" "Bash(git tag*)" "Bash(git config*)" "Bash(git push*)"
+  "Bash(git merge*)" "Bash(git rebase*)" "Bash(git cherry-pick*)" "Bash(git revert*)" "Bash(git am*)" "Bash(git apply*)"
+  "Bash(git update-ref*)" "Bash(git rm*)" "Bash(git mv*)" "Bash(git add*)"
+  "Bash(gh pr merge*)" "Bash(gh pr review*)" "Bash(gh pr comment*)" "Bash(gh pr create*)" "Bash(gh pr edit*)" "Bash(gh pr close*)"
+  "Bash(gh pr ready*)" "Bash(gh issue comment*)" "Bash(gh issue edit*)" "Bash(gh issue close*)" "Bash(gh issue create*)"
+  "Bash(gh api*-X*)" "Bash(gh api*--method*)" "Bash(gh api*-f *)" "Bash(gh api*-F *)" "Bash(gh api*--field*)"
+  "Bash(gh api*--raw-field*)" "Bash(gh api*--input*)")
 guard_load() {
   [[ -z "$GUARD_LOADED" ]] || return 0
   local kind value
@@ -1626,7 +1637,7 @@ run_agent() {
   local out="$RUN/$label.out" network browser commands reads_run runtime
   fp_invalidate
   # 화면 검증(browser)은 앱 서버를 띄우고 브라우저를 조종해야 하므로 네트워크 노드처럼 명령과 로컬 네트워크를 연다.
-  # 재현(commands)은 테스트·명령을 실행해야 하므로 명령만 연다. 둘 다 쓰기는 지문 비교가 막는다.
+  # 재현·리뷰(commands)는 테스트·명령을 실행해야 하므로 명령만 연다. 둘 다 쓰기는 지문 비교가 막는다.
   read -r writable browser network commands reads_run <<<"$(node_attrs "$node")"
   # 런타임은 start가 처음 쓴 뒤 바뀌지 않는다. 이 프로세스가 시작할 때 읽어 둔 값을 쓴다(#640).
   runtime="${RUN_RUNTIME:-$(state .runtime)}"
@@ -1664,13 +1675,18 @@ run_agent() {
           args+=(--tools "Read,Grep,Glob,Bash")
         fi
         args+=(--permission-mode dontAsk --allowedTools "${GUARD_ALLOW[@]}")
-        ((${#GUARD_DISALLOW[@]} == 0)) || args+=(--disallowedTools "${GUARD_DISALLOW[@]}")
+        local deny=("${GUARD_DISALLOW[@]}")
+        # 읽기 노드는 허용 목록의 커밋·브랜치·push·PR 열기도 거부한다(거부가 허용보다 우선) — 리뷰가 판정 전에 내보내지 않게.
+        [[ "$writable" == true || "$network" == true ]] || deny+=("${READ_NODE_DENY[@]}")
+        ((${#deny[@]} == 0)) || args+=(--disallowedTools "${deny[@]}")
         args+=(--settings "$GUARD_SETTINGS")
       elif [[ "$writable" == true ]]; then
         args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent" --permission-mode acceptEdits --allowedTools "Bash")
       elif [[ "$commands" == true ]]; then
         # 재현·원격 CI 조회·화면 검증은 명령이 필요하다. 작업 트리를 바꾸면 run_node의 지문 비교가 멈춘다.
         args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --allowedTools "Bash")
+        # 네트워크 노드(원격 CI 조회·병합)는 gh 쓰기가 일이다. 그 밖의 명령 실행 읽기 노드는 git 상태·원격 쓰기를 미리 거부한다.
+        [[ "$network" == true ]] || args+=(--disallowedTools "${READ_NODE_DENY[@]}")
       else
         args+=(--tools "Read,Grep,Glob" --permission-mode dontAsk)
         # 읽기 노드도 외부 입력(에러 본문)을 읽는다. guard 실행이면 데이터 디렉토리·자격증명 읽기 금지를 같이 건다.
@@ -1681,9 +1697,9 @@ run_agent() {
       fi
       [[ -n "$schema" ]] && args+=(--json-schema "$(<"$schema")")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
-      # 측정 증거(캡처·채점 보고)를 읽어 판정하는 읽기 노드(reads_run). 읽기 도구만 있고, 측정 디렉터리만 연다 —
-      # 수정 쪽 요약(fix-N.out)·이전 판정·state.json을 보지 않아야 독립 판정이다.
-      if [[ "$writable" != true && "$commands" != true && "$reads_run" == true ]]; then
+      # 측정 증거(캡처·채점 보고)를 읽어 판정하는 읽기 노드(reads_run). 명령은 열지만 측정 디렉터리를 따로 열고,
+      # 수정 쪽 요약(fix-N.out)·이전 판정·state.json은 판정 근거로 쓰지 않게 프롬프트가 막는다 — 그래야 독립 판정이다.
+      if [[ "$writable" != true && "$reads_run" == true ]]; then
         local ev
         while IFS= read -r ev; do
           [[ -n "$ev" && -d "$ev" ]] && args+=(--add-dir "$ev")
@@ -3317,6 +3333,11 @@ UI_SCENARIO_RULE="If the change alters what users see or operate (markup, styles
 # 대량 조회 메모리(#499): 판정·집계만 하는 다건 조회가 대형 본문 컬럼까지 읽거나 상한이 없어 운영 OOM이 난다. 리뷰 노드가 데이터 조회가 있는 변경에서만 본다.
 BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes server-side code that reads from a database or another data store (an ORM or query layer, SQL, a repository or DAO method); skip it for changes without such data access, such as front-end code. On paths that read many rows in one run or request (batch jobs, sweeps, scheduled jobs, bulk or internal batch APIs), look for a multi-row query with no bound (no limit, chunk, or keyset paging); a query that only decides or aggregates but loads whole rows or entities with large columns (LONGTEXT, MEDIUMTEXT, TEXT, LOB/BLOB/CLOB, large JSON) instead of only the columns it needs; a collection fetch join combined with paging (JPA/Hibernate, for example, then pages in memory); and, on such decide-or-aggregate read paths, a caller's per-request count that does not match the receiving API's bound. An existing query counts when this change alters its call path, call conditions, or row count: do not leave it out because its definition is outside the diff when its caller is inside it. Open the column definitions of every entity or table the query loads, including those pulled in by fetch joins or association loading and those in other modules, to size the row. For each, estimate the memory as row-count bound × row size and write the estimate in the finding. It is blocking when the estimate puts availability at risk (out of memory, a stalled job); a bounded query that already reads only the columns it needs is not a finding, and neither is a caller/receiver count mismatch on a write path or when the receiving query reads only the small columns it needs."
 
+# 리뷰 세션의 명령 실행(#834): 요약을 믿지 않고 diff·테스트·재현을 직접 돌린다. 산출물은 증거 디렉터리에만 둔다(쓰기는 지문 비교가 막는다).
+review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
+  printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
+}
+
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
 APP_SERVER_RULE="App server: start any server with the tool's background run, not with &, nohup, or setsid inside the command, and poll the port or a health URL with a time limit instead of ending your turn to wait for it. Reuse a server already running for this working tree instead of starting another on the same port. Before you finish, stop the whole process group of every server you started (TERM, a few seconds, then KILL) and confirm no process of that group is left; a free port does not mean it stopped, because dev workers close the port and survive TERM."
 NODE_TEST_RULE="Tests: the driver runs the broad regression itself after you finish (the checks it lists); do not run the full suite yourself. Run only the tests for the areas you changed (for example bash tests/run.sh <area> where the project has it) in the foreground and wait for them to finish. Never start tests or other long-running commands in the background and end your reply while they are still running."
@@ -4566,7 +4587,8 @@ $(brief_context)"
           r_label="review-$(state .attempts)"
           run_node review "$r_label" "$CONTEXT
 
-You are the review node of the design-polish graph. Do not edit any file. You did not make this change; judge it only from the evidence, not from the fixer's summary.
+You are the review node of the design-polish graph. Do not edit any file. You did not make this change; judge it only from the evidence, not from the fixer's summary. Do not read the fixer's output (fix-*.out), earlier review verdicts, or state.json in the run directory.
+$(review_run_rule "$r_label")
 Compare the baseline captures in $(state .baseline.evidence_dir) with the captures after the fix in $(state '(.measurements | last).evidence_dir') — every screen, viewport, and theme pair, the sibling screens as closely as the targets — and read both design-audit reports when they exist. The change is git diff $(state .start_head) (including the driver's checkpoint commits).
 Look at each capture first for empty bands (a row or column stretched with no content), horizontal overflow, and clipped or cut-off elements, then for the rest. A defect that was already in the baseline capture is still a defect on a target screen. A full-page capture shows a sticky or fixed element only at the top of the page, so its background seems to end at the viewport height; that alone is not a defect.
 $(polish_layout_text last)
@@ -4620,6 +4642,7 @@ else
   printf 'A blocking finding is incorrect or missing behavior, a regression, security or data risk, or a material scope violation.'
 fi) A completion condition of the original request or a quoted or linked issue that the change does not meet is blocking unless the approved brief put it out of scope with a reason, even when the brief left the condition out. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
+$(review_run_rule "$rv_label")
 $BULK_READ_RULE
 Return only JSON matching the schema.
 
@@ -4667,6 +4690,7 @@ $(state .request)" "$SCOPE_SCHEMA"
 You are the inspect node of the change-review graph. Do not edit any file. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) against the review scope below.
 Check behavior, required checks, security and data, compatibility, scope, and generated files. A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation; give each with its file and line. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
+$(review_run_rule inspect)
 $BULK_READ_RULE
 $UI_SCENARIO_RULE
 Return only JSON matching the schema.
@@ -4685,6 +4709,7 @@ $(brief_context)" "$INSPECT_SCHEMA"
 You are the re_review node of the change-review graph. Do not edit any file. The blocking findings below were repaired and the driver's required checks passed. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) again: confirm each previous blocking finding is resolved and look for new ones the repair introduced.
 A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
+$(review_run_rule "re-review-$(state .attempts)")
 $BULK_READ_RULE
 Return only JSON matching the schema.
 

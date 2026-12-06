@@ -9,7 +9,7 @@
     "brief": {"write": false, "actor": "agent", "output": "implementation_brief"},
     "approval": {"write": false, "actor": "human", "output": "approved_brief"},
     "deliver": {"write": true, "actor": "agent", "output": "slice_evidence"},
-    "review": {"write": false, "actor": "agent", "output": "findings"},
+    "review": {"write": false, "actor": "agent", "commands": true, "output": "findings"},
     "ui_review": {"write": false, "actor": "agent", "browser": true, "output": "ui_review_report"},
     "repair": {"write": true, "actor": "agent", "output": "repair_evidence"},
     "publish": {"write": true, "actor": "agent", "network": true, "output": "pull_request"},

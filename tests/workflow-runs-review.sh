@@ -14,7 +14,7 @@ review_run() { # scenario → 커밋 안 된 변경을 검토하기 시작한다
 }
 review_run rv_clean
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a review without blocking findings is done"
-assert_eq "scope read-only schema=yes;inspect read-only schema=yes;" "$(tr '\n' ';' <"$FAKE_LOG")" "the initial review is read-only"
+assert_eq "scope read-only schema=yes;inspect workspace-write schema=yes add-dir=yes;" "$(tr '\n' ';' <"$FAKE_LOG")" "the initial review runs commands and keeps its evidence in the run directory"
 assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(run_state .diff_base)" "the review measures the change from the base the scope node named"
 new_driver_repo rv_empty
 driver start --workflow review --runtime codex --request "review my uncommitted change"
@@ -36,6 +36,10 @@ for node in inspect re_review; do
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "neither is a caller/receiver count mismatch on a write path or when the receiving query reads only the small columns it needs" "$node does not flag the bound of a write path or a small projection"
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "do not leave it out because its definition is outside the diff when its caller is inside it" "$node keeps an existing query whose caller changed"
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "pulled in by fetch joins or association loading and those in other modules" "$node sizes rows from the entities a query pulls in"
+  # 명령을 실행하는 리뷰(#834): 못 돌린 것 기록, git 상태·원격 쓰기 금지, 기준 비교는 저장소 밖에서
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "could not run" "$node records what it could not run"
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "Do not change git state" "$node is told not to change git state"
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "git show" "$node compares with the base without touching the working tree"
 done
 assert_eq "repair;re_review" "$(tail -n 2 "$FAKE_LOG" | cut -d' ' -f1 | paste -sd ';' -)" "every repair is followed by checks and re-review"
 assert_eq "fixed:1" "$(<"$DRIVER_REPO/feature.txt"):$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "the repair stays uncommitted in the working tree"
