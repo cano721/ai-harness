@@ -122,12 +122,36 @@ repo_rows() { # 하네스 저장소 목록(JSON lines: repo, project, base, mani
 list_json() { printf '%s' "${1:-}" | jq -Rsc '[splits("[,]+") | gsub("^\\s+|\\s+$"; "") | select(. != "")]'; }
 # 대상은 사용자가 config의 HM_ISSUE_AUTO_REPOS(project_id)에 적은 저장소뿐이다. 세션 기록에 나온 아무 저장소나
 # 무인 실행을 일으키지 못하게 한다.
+allowed_filter() { # stdin 저장소 목록, $1=허용 project JSON 배열, [$2=project] → JSON lines
+  jq -c --arg p "${2:-}" --argjson allowed "$1" \
+    'select(type == "object" and (.project as $x | $allowed | index($x)) and ($p == "" or .project == $p))' 2>/dev/null
+}
 allowed_rows() { # [$1=project] → JSON lines
   local allowed=""
   allowed="$(list_json "${HM_ISSUE_AUTO_REPOS:-}")"
   [[ "$allowed" != "[]" ]] || return 0
-  repo_rows 2>/dev/null | jq -c --arg p "${1:-}" --argjson allowed "$allowed" \
-    'select(type == "object" and (.project as $x | $allowed | index($x)) and ($p == "" or .project == $p))' 2>/dev/null
+  repo_rows 2>/dev/null | allowed_filter "$allowed" "${1:-}"
+}
+# status(읽기 전용 표시) 전용: 저장소 목록 명령은 세션 기록의 저장소를 모두 훑어 수 초 걸린다(#829).
+# TTL(초, 기본 300, find -mmin이라 분 단위로 올림) 안이고, 캐시를 만들 때와 허용 목록이 같거나 허용 project가 모두 들어 있으면
+# 캐시를 쓴다. 허용 목록을 같이 적어 두므로 목록에 없는 project(오타·기록 없는 저장소)가 있어도 매번 다시 읽지 않는다.
+# 실행 경로(tick 등)는 allowed_rows로 매번 새로 읽는다.
+cached_allowed_rows() {
+  local allowed="" cache="$IA_DIR/repos-cache.jsonl" ttl="${HM_ISSUE_AUTO_REPOS_TTL:-300}" rows="" tmp=""
+  allowed="$(list_json "${HM_ISSUE_AUTO_REPOS:-}")"
+  [[ "$allowed" != "[]" ]] || return 0
+  [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=300
+  if (( ttl > 0 )) && [[ -f "$cache" ]] && [[ -n "$(find "$cache" -mmin "-$(( (ttl + 59) / 60 ))" 2>/dev/null)" ]] \
+    && { [[ "$(cat "$cache.allowed" 2>/dev/null)" == "$allowed" ]] \
+      || [[ "$(jq -sr --argjson a "$allowed" '[.[] | objects | .project] as $p | all($a[]; . as $x | $p | index($x))' "$cache" 2>/dev/null)" == true ]]; }; then
+    allowed_filter "$allowed" <"$cache"
+    return 0
+  fi
+  rows="$(repo_rows 2>/dev/null)" || rows=""
+  if [[ -n "$rows" ]] && mkdir -p "$IA_DIR" 2>/dev/null && tmp="$(mktemp "$IA_DIR/repos-cache.XXXXXX" 2>/dev/null)"; then
+    if printf '%s\n' "$rows" >"$tmp" && mv -f "$tmp" "$cache"; then printf '%s' "$allowed" >"$cache.allowed" 2>/dev/null || true; else rm -f "$tmp"; fi
+  fi
+  printf '%s\n' "$rows" | allowed_filter "$allowed"
 }
 
 # 조치 단계: HM_ISSUE_ACTION_REPOS의 <id>=triage|pr|merge(쉼표 구분), 없으면 pr.
@@ -1205,7 +1229,7 @@ sources_json() {
       out+="$(jq -cn --arg p "$project" --arg e "$([[ "$rc" == 2 ]] && echo invalid_config || echo no_issue_source)" --arg m "$SRC_ERR" \
         '{project:$p, error:$e} + (if $m == "" then {} else {message:$m} end)')"$'\n'
     fi
-  done <<<"$(allowed_rows)"
+  done <<<"$(cached_allowed_rows)"
   printf '%s' "$out" | jq -sc '.'
 }
 
