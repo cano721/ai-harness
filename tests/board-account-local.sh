@@ -383,13 +383,16 @@ assert_contains "$AL_DOC" "--share-history" "configuration documents history sha
 assert_contains "$AL_DOC" "Orca가 감지되면" "configuration documents Orca precedence"
 assert_contains "$(<"$ROOT/docs/privacy.md")" "account-local/usage/" "privacy documents the usage records"
 assert_contains "$(<"$ROOT/skills/setup/SKILL.md")" "account-local.sh install" "setup mentions the local provider"
-assert_file "$ROOT/changelog.d/780-local-account-provider.md"
+# 릴리스 준비(release-prep.sh)가 조각을 CHANGELOG.md로 합치고 지우므로 둘 중 한 곳에 있으면 된다.
+assert_contains "$(cat "$ROOT"/changelog.d/780-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#780" "changelog records the local provider"
 pass "docs describe the local provider"
 
+AL_FRAG=""
+for f in "$ROOT"/changelog.d/780-*.md; do if [[ -f "$f" ]]; then AL_FRAG="$f"; fi; done
 # L13: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_host_local.py" "$ROOT/scripts/board/account_local.py" \
   "$ROOT/scripts/account-local.sh" "$ROOT/tests/board-account-local.sh" "$ROOT/docs/configuration.md" "$ROOT/docs/privacy.md" \
-  "$ROOT/changelog.d/780-local-account-provider.md" >/dev/null || fail "identifier scan passes"
+  ${AL_FRAG:+"$AL_FRAG"} >/dev/null || fail "identifier scan passes"
 pass "L13 identifier scan"
 
 finish_tests
