@@ -976,7 +976,8 @@ decide_resume() {
 
 # 이슈 런(#714)의 종료 대조 코멘트: 결과·PR·수용 기준별 충족 여부·남은 항목을 $RUN/issue-comment.md에 쓰고 이슈에 한 번 단다.
 # 판정은 모델 없이 결정적으로 한다 — done이면 승인된 Brief acceptance_map에서 같은 기준(공백 정규화)의 covered_by가 있을 때만 충족,
-# done이 아니면 모두 미충족이다. 실패해도 log만 남기고 종료 코드는 바꾸지 않는다.
+# done이 아니면 모두 미충족이다. scripts/issue-auto.sh issue_acceptance()와 같은 규칙이다. 기준마다 원문 행이 있는지는
+# brief 노드의 issue_acceptance_gap()이 승인 전에 강제한다(#828). 실패해도 log만 남기고 종료 코드는 바꾸지 않는다.
 issue_comment() { # ref status message
   local file="$RUN/issue-comment.md" bf="$RUN/brief.json"
   [[ -f "$bf" ]] || bf=/dev/null
@@ -1141,6 +1142,16 @@ coverage_gap() { # brief-json
 }
 
 # bug-fix Brief의 영향·데이터 출처·후속 항목(#729) 빈틈(없으면 빈 값). 모델 없이 정해지는 것만 본다 — diff가 출처를 실제로 고쳤는지는 review가 본다.
+# 이슈 수용 기준 중 acceptance_map에 원문 행(issue_comment와 같은 공백 정규화 일치)이 없는 것(없으면 빈 값, #828).
+# 기준을 나누거나 고쳐 적은 행은 종료 대조에서 어떤 기준과도 맞지 않아 미충족이 되므로 승인 전에 막는다.
+issue_acceptance_gap() { # brief-json
+  jq -r --slurpfile b "$1" '
+    def norm: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+    [($b[0].acceptance_map // [])[] | .criterion // "" | norm] as $rows
+    | [(.issue.acceptance // [])[] | select((norm | IN($rows[])) | not)]
+    | if length == 0 then "" else "issue acceptance criteria with no verbatim acceptance_map entry: " + join("; ") end' "$STATE"
+}
+
 root_cause_gap() { # brief-json
   jq -r 'def blank: test("\\S") | not;
     def outside: test("^\\s*저장소 밖");
@@ -3370,6 +3381,10 @@ $(cat "$RUN/discover.out")"
 ask: the decisions only a person can make that have discrete options and change what gets built (a product choice between behaviors, a format or rule the request leaves open). One entry each: id (D1, D2, ... in order), question, options [{key, text}] with short keys (A, B, ...), recommended (the key you recommend, or an empty string), rationale, depends_on (ids of decisions that must be answered before this one can be asked). Leave ask empty when there is none. Every entry stops the run before any change until a person answers it on the issue or with resume --decide; do not put a choice you can make from the project's documents there.$(decisions_prompt)"
   role+="
 acceptance_map: list every completion condition of the request and of any issue it quotes or links (each scope item, each done or acceptance criterion, each required test), one entry per condition in the request's words. Do not drop or merge conditions. For each, name in covered_by the acceptance case or verification command of this brief that covers it, or, when the brief leaves it out of scope, give the reason in out_of_scope_reason; use an empty string for the other field. The driver shows this map in the brief and the review checks the change against it."
+  if [[ "$(state '.issue.acceptance // [] | length')" -gt 0 ]]; then
+    role+="
+This run comes from an issue: copy each acceptance criterion of the issue verbatim, character for character, as the criterion of one acceptance_map entry; do not split, reword, or merge it. Add separate entries for its sub-parts if you need them. The driver rejects a brief that has no entry matching an issue acceptance criterion word for word."
+  fi
   printf '%s\n\n%s\n%s\n%s\n\n%s\n%s' "$CONTEXT" "$role" "$UI_SCENARIO_RULE" "$(if [[ "$bp_approval" == auto ]]; then cat <<'EOF'
 approval is auto: no person reads this brief before the change is made, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one, write the brief to follow it, and record it in decisions as {question, choice, rationale}.
 Put in needs_human only what a person alone can decide: a product judgment that changes the scope of the request; a hard-to-reverse choice such as deleting data, a migration, creating or dropping an index, or a deployment; a write to an external system. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
@@ -4318,6 +4333,16 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             continue
           fi
           finish incomplete "the bug-fix brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
+        fi
+        # 이슈 수용 기준마다 원문 행이 없으면(#828) 승인 모드와 상관없이 같은 방식으로 다시 요청하고, 한도를 넘으면 끝낸다.
+        if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] && gap="$(issue_acceptance_gap "$brief")" && [[ -n "$gap" ]]; then
+          if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
+            state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
+              --arg f "[runner] the brief was rejected: $gap. Copy each issue acceptance criterion verbatim as the criterion of one entry; do not split or reword it; add extra entries for sub-parts if needed."
+            log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
+            continue
+          fi
+          finish incomplete "the brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
         fi
         # 승인 대상은 Brief 본문(결정 사항 포함)과 검증 명령 전체다. 둘 중 하나라도 바뀌면 이전 승인은 무효다.
         local b_filter='.checks = ([.cli_checks[], $bf_b[0].checks[]] | map(select(length > 0)) | unique)
