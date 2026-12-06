@@ -209,10 +209,41 @@ case "$node:$scenario" in
         && ask="$ask + [{id:\"D4\", question:\"인코딩\", options:[{key:\"A\", text:\"UTF-8\"}, {key:\"B\", text:\"EUC-KR\"}], recommended:\"A\", rationale:\"표준\", depends_on:[]}]"
     fi
     jq -n --arg c "$check" --arg auto "$auto" "{brief:\"# Brief\\n- add feature.txt\", checks:[\$c], acceptance_map:[
-      {criterion:\"내보낸 파일에 주문 번호가 들어간다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"}], ask:($ask)}
+      {criterion:\"CSV 버튼이 목록 위에 보인다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"},
+      {criterion:\"내보낸 파일에 주문 번호가 들어간다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"},
+      {criterion:\"큰 목록은 백그라운드로 만든다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"}], ask:($ask)}
       + if \$auto == \"yes\" then {decisions:[], needs_human:[]} else {open_questions:[]} end" >"$out" ;;
-  # 이슈 입력(#714): 이슈 기준 셋 중 하나는 공백만 다르게 대응, 하나는 범위 밖, 하나는 표에 없다(gh-issue-runner.json).
+  # 이슈 수용 기준 원문 대응(#828): gh-issue-multi.json의 기준 셋은 각각 두 문장이다. is_acc_ok는 기준마다 원문 한 행(공백만 다르게 하나),
+  # is_acc_split_keep은 문장마다 한 행으로 쪼개고 다시 써도 그대로, is_acc_split_fix는 다시 쓰라는 피드백(Revise it with this feedback)을 받으면 원문 행으로 고친다.
+  brief:is_acc_ok|brief:is_acc_split_keep|brief:is_acc_split_fix)
+    verbatim='[{criterion:"목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색어가 없으면 전체 목록을 보여 준다.   결과가 없으면 안내 문구를 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색 기록은 서버에 저장하지 않는다. 브라우저를 닫으면 사라진다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]'
+    split='[{criterion:"목록 화면에 검색 입력란이 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"입력하면 결과가 바로 줄어든다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색어가 없으면 전체 목록을 보여 준다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"결과가 없으면 안내 문구를 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색 기록은 서버에 저장하지 않는다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"브라우저를 닫으면 사라진다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]'
+    map="$verbatim"
+    [[ "$scenario" == is_acc_split_keep ]] && map="$split"
+    [[ "$scenario" == is_acc_split_fix ]] && map="$split"
+    [[ "$scenario" == is_acc_split_fix && "$prompt" == *"Revise it with this feedback"* ]] && map="$verbatim"
+    jq -n --arg c "$check" --argjson m "$(jq -n "$map")" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:$m}' >"$out" ;;
+  # Jira 이슈 입력: jira-issue.json의 기준 다섯 개를 원문 행으로 모두 대응한다(#828 게이트 통과용).
+  brief:is_jira_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"토큰 갱신", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"오류 메시지", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"세션 유지", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"필드 기준 A", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"필드 기준 B", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]}' >"$out" ;;
+  # 버그 이슈 입력: gh-issue-42.json의 기준 둘을 원문 행으로 대응한다(#828 게이트 통과용).
+  brief:is_bug) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"로그인 성공 시 홈으로 이동", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"실패 시 오류 표시", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]}' >"$out" ;;
+  # 이슈 입력(#714): 이슈 기준 셋 중 하나는 공백만 다르게 대응, 하나는 범위 밖, 하나는 대응 없이 비어 있다(gh-issue-runner.json, 원문 행 필요 #828).
   brief:is_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"CSV 버튼이 목록 위에 보인다", covered_by:"", out_of_scope_reason:""},
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
     {criterion:"큰 목록은 백그라운드로 만든다", covered_by:"", out_of_scope_reason:"후속 이슈에서 다룬다"}]}' >"$out" ;;
   brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
