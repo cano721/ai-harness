@@ -76,7 +76,7 @@ assert_eq "Read,Grep,Glob,Bash" "$(rv_after --tools)" "a claude review session m
 assert_eq "$RV_RUN_DIR/review-0" "$(rv_after --add-dir)" "a claude review session writes only under its evidence directory"
 # 지문 비교는 끝난 뒤에야 알아차린다. git 상태·원격을 바꾸는 명령은 세션에서 미리 거부한다(#834 리뷰).
 RV_DENY="$(jq -r '.args as $a | ($a | index("--disallowedTools")) as $i | if $i == null then "" else $a[$i + 1:] | join(" ") end' <<<"$RV_CALL")"
-for pat in "Bash(git stash*)" "Bash(git checkout*)" "Bash(git reset*)" "Bash(git commit*)" "Bash(git push*)" "Bash(gh pr merge*)" "Bash(gh pr comment*)"; do
+for pat in "Bash(git stash*)" "Bash(git checkout*)" "Bash(git reset*)" "Bash(git commit*)" "Bash(git push*)" "Bash(gh pr merge*)" "Bash(gh pr comment*)" "Bash(gh api*-X*)" "Bash(gh api*--method*)"; do
   assert_contains "$RV_DENY" "$pat" "a claude review session refuses $pat"
 done
 pass "claude review session: Bash tool and evidence directory"

@@ -1368,7 +1368,8 @@ READ_NODE_DENY=("Bash(git commit*)" "Bash(git checkout*)" "Bash(git switch*)" "B
   "Bash(git update-ref*)" "Bash(git rm*)" "Bash(git mv*)" "Bash(git add*)"
   "Bash(gh pr merge*)" "Bash(gh pr review*)" "Bash(gh pr comment*)" "Bash(gh pr create*)" "Bash(gh pr edit*)" "Bash(gh pr close*)"
   "Bash(gh pr ready*)" "Bash(gh issue comment*)" "Bash(gh issue edit*)" "Bash(gh issue close*)" "Bash(gh issue create*)"
-  "Bash(gh api * -X *)" "Bash(gh api * --method *)" "Bash(gh api * -f *)" "Bash(gh api * -F *)" "Bash(gh api * --input *)")
+  "Bash(gh api*-X*)" "Bash(gh api*--method*)" "Bash(gh api*-f *)" "Bash(gh api*-F *)" "Bash(gh api*--field*)"
+  "Bash(gh api*--raw-field*)" "Bash(gh api*--input*)")
 guard_load() {
   [[ -z "$GUARD_LOADED" ]] || return 0
   local kind value
