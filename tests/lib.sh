@@ -166,6 +166,8 @@ export HARNESS_CLAUDE_JSON="$TEST_TMP/claude.json"  # 보드 새 세션 저장�
 # AI_HARNESS_HEADLESS는 같은 러너 표시 묶음이고 pr-delivery-guard·permission-hook이 읽는다.
 # 러너 안에서 돌려도 사람 실행과 결과가 같게 한다. 이 값이 필요한 블록은 직접 넣는다.
 unset HM_HARVEST_RUNNING HM_INTERNAL_SESSION AI_HARNESS_HEADLESS
+# 개인 자동 병합 스위치도 러너가 export해 넘긴다. 끈 상태가 기본인 단언이 사용자 설정에 흔들리지 않게 비운다.
+unset HM_SYNC_AUTO_MERGE HM_HARVEST_AUTO_MERGE HM_ISSUE_AUTO_MERGE
 # shellcheck source=scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 

@@ -368,6 +368,7 @@ SMOKE_TIMEOUT_MIN=15
 
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
 # 결정적 규칙(공백 정규화 일치, covered_by가 비어 있지 않을 때만 충족, done이 아니면 모두 미충족)으로 계산한다.
+# 기준마다 원문 행이 있는지는 driver brief 노드(issue_acceptance_gap)가 승인 전에 강제한다(#828). 판정 규칙을 바꾸면 양쪽을 함께 바꾼다.
 issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, met}]}
   local bf="$2"
   [[ -n "$bf" && -f "$bf" ]] || bf=/dev/null
