@@ -692,4 +692,39 @@ done
 assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
 pass "docs describe the issue label settings"
 
+# T15 status는 저장소 목록 명령을 매번 부르지 않는다(#829): TTL 안의 두 번째 status는 캐시를 쓰고, 허용 프로젝트가 캐시에 없거나 TTL=0이면 다시 부른다.
+ia_reset
+find "$IA_DATA" -name 'repos-cache*' -exec rm -rf {} + 2>/dev/null || true
+IA_CNT="$TEST_TMP/repos-count"
+cat >"$IA_STUB/repos-counted" <<EOF
+#!/usr/bin/env bash
+printf 'x\n' >>"$IA_CNT"
+exec "$IA_STUB/repos"
+EOF
+chmod +x "$IA_STUB/repos-counted"
+ia_counted() { # 호출 횟수를 세는 저장소 목록 명령으로 status를 부른다. $1=TTL
+  env -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_AUTO_REPOS_TTL HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" \
+    PATH="$IA_STUB/bin:$PATH" HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos-counted" HM_ISSUE_AUTO_REPOS_TTL="$1" "$ROOT/scripts/issue-auto.sh" status
+}
+ia_calls() { if [[ -f "$IA_CNT" ]]; then wc -l <"$IA_CNT" | tr -d ' '; else echo 0; fi; }
+rm -f "$IA_CNT"
+st1="$(ia_counted 300)"
+st2="$(ia_counted 300)"
+assert_eq 1 "$(ia_calls)" "two status calls within the TTL list the repos once"
+assert_eq "$(jq -c .sources <<<"$st1")" "$(jq -c .sources <<<"$st2")" "the cached status shows the same sources"
+assert_eq 'acme|local|["in-progress","in-review","blocked","needs-human"]|["priority:high"]|harness:queued|harness:working' \
+  "$(jq -r '.sources[0] | "\(.project)|\(.from)|\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.queued)|\(.state_labels.working)"' <<<"$st2")" "sources are unchanged by the cache"
+printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme,beta\n' >"$IA_DATA/config"
+ia_counted 300 >/dev/null
+assert_eq 2 "$(ia_calls)" "an allowed project missing from the cache lists the repos again"
+ia_counted 300 >/dev/null
+assert_eq 2 "$(ia_calls)" "the same allowed list reuses the cache even when a project is not in the repo list"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+rm -f "$IA_CNT"
+find "$IA_DATA" -name 'repos-cache*' -exec rm -rf {} + 2>/dev/null || true
+for _ in 1 2 3; do ia_counted 0 >/dev/null; done
+assert_eq 3 "$(ia_calls)" "TTL=0 lists the repos on every status"
+pass "issue-auto status caches the repo list within the TTL"
+
 finish_tests

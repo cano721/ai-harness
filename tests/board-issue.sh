@@ -188,5 +188,118 @@ for bad in "'input'" "'select'" "'textarea'" "btn(" "post(" "iaConfigure("; do
 done
 pass "board issue-auto view shows label settings and queue waits read-only"
 
+# BI-829. 이슈 감시 설정을 바꾸면(#829) 서버 응답을 기다리지 않고 화면 값이 바뀌고, 저장 전에 시작한 읽기 응답만 버린다.
+# 그리기 경로의 강제 호출은 진행 중 읽기를 함께 기다린다(첫 로드 응답을 버리면 로딩이 끝나지 않는다).
+# 템플릿의 loadIssueAuto·iaConfigure를 그대로 꺼내 가짜 fetch(해제 시점을 테스트가 쥔다)·post로 돌린다.
+if command -v node >/dev/null 2>&1; then
+  BI_JS="$(sed -n '/^  const IA_SEEN = /,/^  }$/p;/^  async function iaConfigure(/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+  assert_contains "$BI_JS" "async function iaConfigure(" "the template has iaConfigure"
+  assert_contains "$BI_JS" "async function loadIssueAuto(" "the template has loadIssueAuto"
+  BI_OUT="$(BI_JS="$BI_JS" node -e 'eval(process.env.BI_JS + `
+    const SERVER = true, TOKEN = "t"; let view = "settings", tab = "harness", stab = "harness";
+    let toastThrow = false; const store = () => null, issueToasts = () => { if (toastThrow) throw new Error("toast"); }, renderBoard = () => {};
+    let renders = 0, toasts = [], serverVal, fetches = [], postRes = { ok: true, message: "저장했습니다" };
+    const renderAll = () => { renders++; };
+    const toast = (m, ok) => { toasts.push([m, ok]); };
+    const post = async () => postRes;
+    const fetch = () => { const snap = JSON.parse(JSON.stringify(serverVal)); return new Promise((res) => { fetches.push(() => res({ ok: true, json: async () => snap })); }); };
+    const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+    const base = () => ({ ok: true, on: false, daily_max: 5, daily_unlimited: false, budget_usd: 10, merge: false, authors: ["alice"], actions: { acme: "pr", beta: "triage" }, history: [] });
+    const out = [];
+    (async () => {
+    const settle = async () => { await flush(); while (fetches.length) { fetches.shift()(); await flush(); } };
+
+    // (a) 읽는 중 그리기 경로의 강제 호출: 진행 중 응답을 버리지 않고 함께 기다린다(다시 읽지 않는다)
+    serverVal = base(); iaData = null;
+    const p1 = loadIssueAuto(true);
+    let forceDone = false; const p2 = loadIssueAuto(true).then(() => { forceDone = true; });
+    fetches.shift()(); await flush(); await p1; await p2;
+    out.push("a.refetch=" + fetches.length);
+    out.push("a.doneAfter=" + forceDone);
+    out.push("a.value=" + (iaData && iaData.daily_max));
+    await settle();
+
+    // (a1) 첫 응답보다 짧은 간격으로 그리기 경로가 강제 호출을 거듭해도 첫 응답이 iaData가 된다
+    serverVal = base(); iaData = null; let calls = 0;
+    const pa = loadIssueAuto(true);
+    for (let i = 0; i < 5; i++) { loadIssueAuto(true); calls++; await flush(); }
+    fetches.shift()(); await flush(); await pa;
+    out.push("a1.filled=" + (iaData !== null && iaData.daily_max === 5));
+    out.push("a1.fetches=" + fetches.length);
+    await settle();
+
+    // (a3) 응답 처리 중 예외가 나도 busy가 풀려 다음 읽기가 나간다
+    serverVal = base(); iaData = base(); toastThrow = true;
+    const pe = loadIssueAuto(true).catch(() => {});
+    fetches.shift()(); await flush(); await pe; toastThrow = false;
+    out.push("a3.busy=" + iaBusy);
+    serverVal = base(); const pn = loadIssueAuto(true); await flush();
+    out.push("a3.next=" + fetches.length);
+    await settle(); await pn;
+
+    // (a2) 읽는 중 설정 성공: 진행 중 읽기(저장 전 값)가 끝나도 화면 값은 새 값을 지킨다
+    serverVal = base(); iaData = base();
+    const pr = loadIssueAuto(true);
+    serverVal = Object.assign(base(), { daily_max: 10 });
+    const pr2 = iaConfigure({ daily_max: 10 }); await flush();
+    out.push("a2.optimistic=" + iaData.daily_max);
+    fetches.shift()(); await flush();
+    out.push("a2.afterStale=" + iaData.daily_max);
+    out.push("a2.reread=" + fetches.length);
+    await settle(); await pr; await pr2;
+    out.push("a2.final=" + iaData.daily_max);
+
+    // (b) 설정 성공: GET이 끝나기 전에 화면 값이 바뀐다
+    const cases = [
+      ["daily10", { daily_max: 10 }, (d) => d.daily_max === 10 && d.daily_unlimited === false],
+      ["dailyUnl", { daily_max: "unlimited" }, (d) => d.daily_unlimited === true],
+      ["budget", { budget: 5 }, (d) => d.budget_usd === 5],
+      ["budgetUnl", { budget: "unlimited" }, (d) => d.budget_usd === "unlimited"],
+      ["actions", { actions: { acme: "merge" } }, (d) => d.actions.acme === "merge" && d.actions.beta === "triage"],
+      ["merge", { merge: true }, (d) => d.merge === true],
+      ["on", { on: true }, (d) => d.on === true],
+      ["authors", { authors: ["bob", "carol"] }, (d) => JSON.stringify(d.authors) === "[\\"bob\\",\\"carol\\"]"],
+    ];
+    for (const [name, body, ok] of cases) {
+      serverVal = base(); iaData = base(); renders = 0; postRes = { ok: true, message: "저장했습니다" };
+      const pc = iaConfigure(body); await flush();
+      out.push("b." + name + "=" + (fetches.length === 1 && ok(iaData) && renders > 0));
+      await settle(); await pc;
+    }
+
+    // (c) 설정 실패: 화면 값은 그대로, 칸 오류만 남는다
+    serverVal = base(); iaData = base(); postRes = { ok: false, message: "허용하지 않는 값입니다" };
+    const pf = iaConfigure({ daily_max: 99 }, "set-ia-daily-in"); await flush();
+    out.push("c.unchanged=" + (iaData.daily_max === 5 && iaData.daily_unlimited === false));
+    await settle(); await pf;
+    out.push("c.fieldErr=" + iaFieldErr["set-ia-daily-in"]);
+    out.push("c.toastFail=" + (toasts.length > 0 && toasts[toasts.length - 1][1] === false));
+    console.log(out.join("\\n"));
+    })().catch((e) => { console.log("harness error: " + e.stack); });`)' 2>&1 || true)"
+  assert_contains "$BI_OUT" "a.value=" "the iaData harness ran ($BI_OUT)"
+  assert_contains "$BI_OUT" "a.refetch=0" "a render-path forced load during an in-flight fetch does not read again ($BI_OUT)"
+  assert_contains "$BI_OUT" "a.doneAfter=true" "the forced load resolves with the in-flight read ($BI_OUT)"
+  assert_contains "$BI_OUT" "a.value=5" "the in-flight response is kept ($BI_OUT)"
+  assert_contains "$BI_OUT" "a1.filled=true" "repeated render-path forced loads keep the first response ($BI_OUT)"
+  assert_contains "$BI_OUT" "a1.fetches=0" "repeated render-path forced loads start no extra GET ($BI_OUT)"
+  assert_contains "$BI_OUT" "a3.busy=false" "an exception while applying a response releases iaBusy ($BI_OUT)"
+  assert_contains "$BI_OUT" "a3.next=1" "the next load after an exception starts a GET ($BI_OUT)"
+  assert_contains "$BI_OUT" "a2.optimistic=10" "configure during an in-flight read shows the new value at once ($BI_OUT)"
+  assert_contains "$BI_OUT" "a2.afterStale=10" "the stale in-flight response does not revert the new value ($BI_OUT)"
+  assert_contains "$BI_OUT" "a2.reread=1" "the stale response is dropped and read again ($BI_OUT)"
+  assert_contains "$BI_OUT" "a2.final=10" "the re-read matches the new server value ($BI_OUT)"
+  for k in daily10 dailyUnl budget budgetUnl actions merge on authors; do
+    assert_contains "$BI_OUT" "b.$k=true" "iaConfigure($k) applies the value before the GET returns ($BI_OUT)"
+  done
+  assert_contains "$BI_OUT" "c.unchanged=true" "a failed configure leaves iaData untouched ($BI_OUT)"
+  assert_contains "$BI_OUT" "c.fieldErr=허용하지 않는 값입니다" "a failed configure fills iaFieldErr ($BI_OUT)"
+  assert_contains "$BI_OUT" "c.toastFail=true" "a failed configure toasts the failure ($BI_OUT)"
+else
+  BI_TPL="$(<"$ROOT/scripts/board/template.html")"
+  assert_contains "$BI_TPL" "iaConfigure(" "static: the template configures issue-auto"
+  assert_contains "$BI_TPL" "iaGen" "static: loadIssueAuto drops only responses older than a saved change"
+fi
+pass "board issue-auto settings apply optimistically and drop only stale responses"
+
 assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
 finish_tests
