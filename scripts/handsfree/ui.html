@@ -405,9 +405,12 @@ function showHero() {
   let title = PHASES[state.phase] || PHASES.idle;
   if (state.phase === "idle" && state.speaking) title = "읽어 주는 중";
   if (state.phase === "idle" && state.armed_left > 0) title = "불렀습니다";
+  if (state.mic_dead_for) title = "마이크에서 소리가 오지 않습니다";
   $("phase").textContent = title;
   const hint = $("hint");
-  if (state.phase === "paused") {
+  if (state.mic_dead_for) {
+    hint.textContent = Math.max(1, Math.round(state.mic_dead_for / 60)) + "분째 · 녹음을 다시 띄우는 중입니다. 마이크 연결과 권한을 확인하세요";
+  } else if (state.phase === "paused") {
     const left = Math.max(1, Math.round((state.paused_until - state.now) / 60));
     hint.replaceChildren(document.createTextNode(state.paused_until ? "약 " + left + "분 뒤 돌아옵니다 · " : ""),
       el("b", "", quote(state.wake + ", 다시 켜")));
@@ -485,8 +488,10 @@ function showLast() {
   const index = state.events.indexOf(heard);
   const missed = state.events.slice(0, index).filter((e) => e.kind === "ignored");
   const count = missed.reduce((sum, e) => sum + e.count, 0);
+  // 앞머리는 부르려다 빗나간 말에만 남는다. 있으면 가장 최근 것을 보여 변형으로 넣을지 판단하게 한다.
+  const near = missed.map((e) => e.texts[e.texts.length - 1]).find(Boolean);
   $("missed").textContent = count
-    ? "그 뒤 호출어 없이 들린 소리 " + count + "건 · 마지막은 " + quote(strip(missed[0].texts[missed[0].texts.length - 1]))
+    ? "그 뒤 호출어 없이 들린 소리 " + count + "건" + (near ? " · 빗나간 호출 " + quote(strip(near)) : "")
     : "";
 }
 
@@ -522,7 +527,7 @@ function showEvents() {
       e.results.forEach((r) => body.append(el("div", "sub " + (r.ok ? "ok" : "no"), (r.ok ? "✓ " : "✕ ") + r.text)));
     } else if (e.kind === "ignored") {
       const shown = e.texts.slice(0, 3).map(strip).join(", ");
-      body.append(el("div", "said", "호출어 없이 들린 소리 " + e.count + "건 · " + shown + (e.texts.length > 3 ? " 외" : "")));
+      body.append(el("div", "said", "호출어 없이 들린 소리 " + e.count + "건" + (shown ? " · 빗나간 호출 " + shown + (e.texts.length > 3 ? " 외" : "") : "")));
     } else if (e.kind === "result") {
       e.results.forEach((r) => body.append(el("div", "sub " + (r.ok ? "ok" : "no"), (r.ok ? "✓ " : "✕ ") + r.text)));
     } else {

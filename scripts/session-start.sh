@@ -61,6 +61,15 @@ queue_result="$(printf '%s' "$input" | "$ROOT/scripts/harvest-queue.sh" notify 2
 queue_message="$(jq -r '.systemMessage // empty' <<<"$queue_result" 2>/dev/null || true)"
 [[ -n "$queue_message" ]] && messages+=("$queue_message")
 
+# 러너 요약 상태 표시줄(#810)을 켠 사용자만: 업데이트로 바뀐 설치 경로로 고정 shim을 다시 쓴다.
+if [[ -f "${HM_DATA_DIR:-${HARNESS_METRICS_DIR:-$HOME/.ai-harness}}/runner-statusline/bin/statusline" ]]; then
+  bash "$ROOT/scripts/runner-statusline.sh" refresh >/dev/null 2>&1 || true
+fi
+# 자체 계정 제공자(#780)를 설치한 사용자만: 같은 이유로 claude·상태 표시줄 shim을 지금 설치 경로로 다시 쓴다.
+if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-local/bin" ]]; then
+  bash "$ROOT/scripts/account-local.sh" refresh >/dev/null 2>&1 || true
+fi
+
 if ((${#messages[@]} > 0)); then
   joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"
   jq -cn --arg systemMessage "$joined" '{systemMessage:$systemMessage}'

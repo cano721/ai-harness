@@ -84,6 +84,8 @@
 #     시간이 지났다고 기본값·추천안으로 확정하지 않는다. 승인으로 반영된 답(applied)은 바꾸지 않고 revise를 안내한다.
 #   - 기다림(wait, #704): 세션과 분리해 띄운 러너의 끝을 상태에 기록된 러너 프로세스(.process.pid·lstart)로 기다리고, 결과 한 줄과
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
+#   - 진행 조회(#809): ps는 저장소와 무관하게 runs 루트의 모든 런을 한 줄씩 읽기만 하고, status는 노드·마지막 활동 경과와 정체(quiet) 경고를,
+#     watch --once는 끝나는 진행 조회를 준다. merge·sync_base는 호스트·원격을 기다리는 동안 wait_note로 대기 줄을 남긴다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
 set -euo pipefail
 
@@ -125,14 +127,25 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   approve [--accept-changes]                            터미널에서 사람이 Brief(review는 수리 범위)를 보고 승인한 뒤 이어 간다
           resume·approve·revise는 에이전트를 부르기 전에 러너가 멈춘 때의 기준점(HEAD·작업 트리)과 지금을 대조한다.
           바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다
-  status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다
+  status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
+                                                        노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
+                                                        running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
+  ps      [--all] [--line]                              모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
+                                                        러너 생존 · 노드 경과 · 마지막 활동 경과와 그 줄. 기본은 running·waiting_approval·waiting_decision·stale
+                                                        (running인데 러너가 없으면 stale), --all이면 끝난 런도. cwd·--repo와 무관하고 읽기만 한다. 런이 없으면 안내 한 줄과 0
+          --line                                        상태 표시줄용 한 줄(--all과 함께 쓰지 않는다): "<기호> <이슈|worktree> <노드> <노드 경과> · <마지막 활동 경과> 전"을
+                                                        " | "로 잇는다. 기호 ▶ 실행 중 · ? pid 없음(생존 미상) · ⚠ stale · … quiet · ⏸ 승인·결정 대기. 마지막 활동이 최근인 순으로
+                                                        최대 HM_RUN_LINE_MAX(기본 3)개와 넘친 수 +K, HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빼고 +K 낡음만.
+                                                        줄바꿈 없이 내고, 표시할 런이 없으면 빈 출력과 0. 읽지 못한 상태는 조용히 건너뛴다
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
   wait    [--timeout <초>]                              분리해 띄운 러너가 끝날 때까지 상태에 기록된 러너 프로세스로 기다린다(HM_WAIT_POLL_SECONDS 간격, 기본 2).
                                                         끝나면 "run <id> · <status> · <message>" 한 줄을 내고 러너와 같은 코드로 끝난다. 이미 끝난 런은 바로,
                                                         러너 없이 running이면 stale로 보고 기다리지 않는다. pgrep -f·명령줄 패턴으로 기다리지 않는다
-  watch                                                 실행의 노드 전환·도구 호출을 따라 본다. 호출 때의 최근 실행을 계속 보고, 끝나도 대기한다 (Ctrl+C)
+  watch   [--once [--lines N]]                          실행의 노드 전환·도구 호출을 따라 본다. 호출 때의 최근 실행을 계속 보고, 끝나도 대기한다 (Ctrl+C).
+                                                        watch --once는 progress.log 최근 N줄(기본 50)만 내고 바로 끝난다
+                                                        merge·sync_base는 기다리는 동안 "<node> · waiting: <무엇>"을 남긴다(같은 내용은 HM_WAIT_LOG_SECONDS, 기본 60초마다)
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
                                                         실패·미확인은 progress.log ALERT·상태 alerts·데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
   revert-check --base <branch> [--since <commit>] [--issue <n>]...
@@ -190,6 +203,10 @@ ISSUE_REF=""
 REQUEST_GIVEN=""
 DECIDES=()
 DECIDED_BY=""
+WATCH_ONCE=""
+WATCH_LINES=""
+PS_ALL=""
+PS_LINE=""
 while (($#)); do
   case "$1" in
     --repo) [[ $# -ge 2 ]] || usage; REPO="$2"; shift 2 ;;
@@ -222,6 +239,10 @@ while (($#)); do
     --monitor-error) [[ $# -ge 2 && -f "$2" ]] || usage; MONITOR_ERROR="$(<"$2")"; shift 2 ;;
     --guard) [[ $# -ge 2 && -f "$2" ]] || usage; GUARD_FILE="$2"; shift 2 ;;
     --investigation) [[ $# -ge 2 && -s "$2" ]] || usage; INVESTIGATION_FILE="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift 2 ;;
+    --once) WATCH_ONCE=1; shift ;;
+    --lines) [[ $# -ge 2 ]] || usage; WATCH_LINES="$2"; shift 2 ;;
+    --all) PS_ALL=1; shift ;;
+    --line) PS_LINE=1; shift ;;
     -h|--help) usage ;;
     *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
   esac
@@ -264,8 +285,160 @@ unset decide_arg
 [[ -z "$GUARD_FILE" || "$CMD" == start ]] || { printf -- '--guard is an option of start; resume, approve, and revise reuse the guard stored in the run\n' >&2; exit 2; }
 [[ -z "$WAIT_TIMEOUT" || "$CMD" == wait ]] || { printf -- '--timeout is an option of wait\n' >&2; usage; }
 [[ -z "$WAIT_TIMEOUT" || "$WAIT_TIMEOUT" =~ ^[0-9]+$ ]] || { printf -- '--timeout must be a whole number of seconds (0 or more), not %s\n' "$WAIT_TIMEOUT" >&2; usage; }
+# 진행 조회(#809): --once·--lines는 watch, --all은 ps 전용이다. --lines는 --once와 함께 양의 정수로만 받는다.
+[[ -z "$WATCH_ONCE" || "$CMD" == watch ]] || { printf -- '--once is an option of watch\n' >&2; usage; }
+[[ -z "$WATCH_LINES" || -n "$WATCH_ONCE" ]] || { printf -- '--lines goes with watch --once\n' >&2; usage; }
+[[ -z "$WATCH_LINES" || "$WATCH_LINES" =~ ^[1-9][0-9]*$ ]] || { printf -- '--lines must be a positive whole number, not %s\n' "$WATCH_LINES" >&2; usage; }
+[[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
+[[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
+[[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
+
+# 실행 중인 런의 프로세스: 러너는 실행에 들어갈 때 .process{pid, pgid, lstart}를, 노드 자식을 띄울 때 .process.child_pgid를 남긴다.
+proc_lstart() { # pid → 시작 시각. ps lstart는 로케일·TZ를 따르므로 고정해야 다른 환경에서 부른 stop·resume과 비교된다.
+  LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null
+}
+runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된 러너가 살아 있으면 0. lstart가 다르면 PID를 다른 프로세스가 다시 쓴 것이다.
+  local pid
+  if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
+    && [[ "$(proc_lstart "$pid")" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
+}
+file_mtime() { # file → epoch 초(GNU stat -c %Y, BSD stat -f %m). 없으면 1
+  local m
+  m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null)" || return 1
+  [[ "$m" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$m"
+}
+fmt_dur() { # seconds → "45s" · "3m 05s" · "2h 07m"
+  local s="$1"
+  ((s >= 0)) || s=0
+  if ((s < 60)); then printf '%ss' "$s"
+  elif ((s < 3600)); then printf '%sm %02ds' $((s / 60)) $((s % 60))
+  else printf '%sh %02dm' $((s / 3600)) $((s % 3600 / 60)); fi
+}
+clip_line() { # text max → 한 줄로 max자까지(넘치면 ...로 끝낸다)
+  local t="${1//$'\t'/ }"
+  if ((${#t} > $2)); then printf '%s...' "${t:0:$(($2 - 3))}"; else printf '%s' "$t"; fi
+}
+# jq 쪽 경과 표기. fmt_dur와 같은 형식이다.
+JQ_DUR='def dur: (if . < 0 then 0 else floor end) as $s | if $s < 60 then "\($s)s"
+  elif $s < 3600 then "\($s / 60 | floor)m \($s % 60 | if . < 10 then "0\(.)" else tostring end)s"
+  else "\($s / 3600 | floor)h \($s % 3600 / 60 | floor | if . < 10 then "0\(.)" else tostring end)m" end;
+  def epoch_of: if type == "string" and . != "" then (sub("\\.[0-9]+"; "") | fromdateiso8601? // null) else null end;'
+
+# 진행 조회(#809): 모든 저장소의 런을 한 줄씩 낸다. 저장소·cwd와 무관하고 읽기만 한다 — runs 루트·상태를 만들지 않는다.
+ps_runs() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" f dir fields repo id wf node status pid lstart entry started key now
+  local runner act_line act_epoch act lim out=""
+  now="$(date +%s)"
+  if [[ -d "$root" ]]; then
+    for f in "$root"/*/*/state.json; do
+      [[ -f "$f" ]] || continue
+      dir="$(dirname "$f")"
+      if ! fields="$(jq -r "$JQ_DUR"' [(.repo // ""), (.run_id // ""), (.workflow // "feature"), (.node // ""), (.status // ""),
+          (.process.pid // ""), (.process.lstart // ""), ((.history // [])[-1].at // .started_at | epoch_of // ""), (.started_at | epoch_of // ""),
+          (if (.limit_wait.resume_at? | type) == "number" then (.limit_wait.resume_at | strflocaltime("%H:%M")) else "" end)]
+          | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || [[ -z "$fields" ]]; then
+        printf 'skipping unreadable run state: %s\n' "$f" >&2
+        continue
+      fi
+      IFS=$'\037' read -r repo id wf node status pid lstart entry started lim <<<"$fields"
+      [[ -n "$repo" ]] || repo="$(basename "$(dirname "$dir")")"
+      [[ -n "$id" ]] || id="$(basename "$dir")"
+      runner="-"
+      if [[ -n "$pid" ]]; then
+        if runner_alive "$pid" "$lstart"; then runner="runner alive"; else runner="runner gone"; fi
+      fi
+      [[ "$status" != running || "$runner" != "runner gone" ]] || status=stale
+      if [[ -z "$PS_ALL" ]]; then
+        case "$status" in running|waiting_approval|waiting_decision|stale) ;; *) continue ;; esac
+      fi
+      act="last activity -"
+      if act_epoch="$(file_mtime "$dir/progress.log")"; then
+        act_line="$(tail -n 1 "$dir/progress.log" 2>/dev/null || true)"
+        act="last activity $(fmt_dur $((now - act_epoch))) ago: $(clip_line "$act_line" 80)"
+      fi
+      key="$started"
+      [[ -n "$key" ]] || key="$(file_mtime "$f" || printf 0)"
+      if [[ "$entry" =~ ^[0-9]+$ ]]; then entry="$(fmt_dur $((now - entry)))"; else entry="-"; fi
+      # 사용량 한도 대기(#781)는 running 그대로라 이어 갈 시각을 덧붙인다.
+      [[ "$status" == running && -n "$lim" ]] && runner="$runner · usage limit · resumes $lim"
+      out+="$key"$'\t'"$repo · $id · $wf · ${node:--} · ${status:--} · $runner · node $entry · $act"$'\n'
+    done
+  fi
+  if [[ -z "$out" ]]; then
+    if [[ -n "$PS_ALL" ]]; then printf 'no runs under %s\n' "$root"; else printf 'no active runs under %s\n' "$root"; fi
+    return 0
+  fi
+  printf '%s' "$out" | sort -t$'\t' -k1,1nr | cut -f2-
+}
+short_dur() { # seconds → "45s" · "4m" · "2h07m" (상태 표시줄용)
+  local s="$1"
+  ((s >= 0)) || s=0
+  if ((s < 60)); then printf '%ss' "$s"
+  elif ((s < 3600)); then printf '%sm' $((s / 60))
+  else printf '%sh%02dm' $((s / 3600)) $((s % 3600 / 60)); fi
+}
+# 상태 표시줄용 한 줄(#810). ps_runs와 같은 상태 필드·러너 생존 판정을 쓰고, stdout은 그 한 줄뿐이다(stderr도 내지 않는다).
+ps_line() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" f dir fields repo node status pid lstart entry ref act now
+  local quiet_min old_h max sym label suffix lim items="" old=0 out="" n=0 rest=0 line
+  [[ -d "$root" ]] || return 0
+  now="$(date +%s)"
+  quiet_min="${HM_RUN_QUIET_MINUTES:-10}"
+  [[ "$quiet_min" =~ ^[0-9]+$ ]] || quiet_min=10
+  old_h="${HM_RUN_OLD_HOURS:-24}"
+  [[ "$old_h" =~ ^[1-9][0-9]*$ ]] || old_h=24
+  max="${HM_RUN_LINE_MAX:-3}"
+  [[ "$max" =~ ^[1-9][0-9]*$ ]] || max=3
+  for f in "$root"/*/*/state.json; do
+    [[ -f "$f" ]] || continue
+    dir="$(dirname "$f")"
+    fields="$(jq -r "$JQ_DUR"' [(.repo // ""), (.node // ""), (.status // ""), (.process.pid // ""), (.process.lstart // ""),
+        ((.history // [])[-1].at // .started_at | epoch_of // ""), (.issue.ref // ""),
+        (if (.limit_wait.resume_at? | type) == "number" then (.limit_wait.resume_at | strflocaltime("%H:%M")) else "" end)] | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || continue
+    [[ -n "$fields" ]] || continue
+    IFS=$'\037' read -r repo node status pid lstart entry ref lim <<<"$fields"
+    case "$status" in running|waiting_approval|waiting_decision|stale) ;; *) continue ;; esac
+    act="$(file_mtime "$dir/progress.log" || file_mtime "$f")" || continue
+    if ((now - act > old_h * 3600)); then old=$((old + 1)); continue; fi
+    suffix=""
+    case "$status" in
+      waiting_approval) sym="⏸"; suffix=" 승인 대기" ;;
+      waiting_decision) sym="⏸"; suffix=" 결정 대기" ;;
+      stale) sym="⚠" ;;
+      *)
+        if [[ -z "$pid" ]]; then sym="?"
+        elif ! runner_alive "$pid" "$lstart"; then sym="⚠"
+        elif ((now - act >= 10#$quiet_min * 60)); then sym="…"
+        else sym="▶"; fi
+        [[ -z "$lim" ]] || suffix=" usage limit · resumes $lim" ;;
+    esac
+    if [[ -n "$ref" ]]; then
+      label="$ref"
+      [[ ! "$label" =~ ^[0-9]+$ ]] || label="#$label"
+    else
+      label="$(basename "${repo:-$(dirname "$dir")}")"
+    fi
+    if [[ "$entry" =~ ^[0-9]+$ ]]; then entry="$(short_dur $((now - entry)))"; else entry="-"; fi
+    items+="$act"$'\t'"$sym $label ${node:--} $entry · $(short_dur $((now - act))) 전$suffix"$'\n'
+  done
+  if [[ -n "$items" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      if ((n < max)); then out+="${out:+ | }$line"; n=$((n + 1)); else rest=$((rest + 1)); fi
+    done <<<"$(printf '%s' "$items" | sort -t$'\t' -k1,1nr | cut -f2-)"
+  fi
+  ((rest == 0)) || out+="${out:+ | }+$rest"
+  ((old == 0)) || out+="${out:+ | }+$old 낡음"
+  printf '%s' "$out"
+}
+if [[ "$CMD" == ps ]]; then
+  if [[ -n "$PS_LINE" ]]; then ps_line; else ps_runs; fi
+  exit 0
+fi
 # 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.
 GUARD_JSON=null
 if [[ -n "$GUARD_FILE" ]]; then
@@ -384,6 +557,17 @@ log() {
   printf '[%s] %s\n' "${TEMPLATE:-workflow-driver}" "$*" >&2
   [[ -n "${RUN:-}" && -d "$RUN" ]] && printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$RUN/progress.log"
   return 0
+}
+# 에이전트 없이 기다리는 노드(merge·sync_base)의 대기 줄(#809): "<node> · waiting: <what>". 내용이 바뀌면 바로,
+# 같은 내용이면 HM_WAIT_LOG_SECONDS(기본 60)가 지난 뒤에만 다시 남긴다. 서브셸에서 부르면 마지막 기록을 잃는다.
+WAIT_NOTE_LAST="" WAIT_NOTE_AT=0
+wait_note() { # node what
+  local msg="$1 · waiting: $2" every="${HM_WAIT_LOG_SECONDS:-60}" t
+  [[ "$every" =~ ^[0-9]+$ ]] || every=60
+  t="$(epoch_now)"
+  [[ "$msg" != "$WAIT_NOTE_LAST" ]] || ((t - WAIT_NOTE_AT >= 10#$every)) || return 0
+  WAIT_NOTE_LAST="$msg" WAIT_NOTE_AT="$t"
+  log "$msg"
 }
 
 # 플러그인 위치: HM_PLUGIN_ROOT → 설치된 가장 새 버전(업데이트로 옛 캐시가 지워져도 따라간다) → 정기 실행이 기록한 경로.
@@ -1112,17 +1296,8 @@ check_baseline() {
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
 }
 
-# 실행 중인 런의 프로세스: 러너는 실행에 들어갈 때 .process{pid, pgid, lstart}를, 노드 자식을 띄울 때 .process.child_pgid를 남긴다.
+# 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive는 ps 분기 앞(파일 위쪽)에 있다.
 # stop은 이 기록에 있는 프로세스만 끈다. 패턴 kill(pkill -f 등)은 같은 머신의 다른 런·세션까지 끈다(#495).
-proc_lstart() { # pid → 시작 시각. ps lstart는 로케일·TZ를 따르므로 고정해야 다른 환경에서 부른 stop·resume과 비교된다.
-  LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null
-}
-runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된 러너가 살아 있으면 0. lstart가 다르면 PID를 다른 프로세스가 다시 쓴 것이다.
-  local pid
-  if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
-    && [[ "$(proc_lstart "$pid")" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
-}
 child_alive() { # [pgid lstart — 방금 상태에서 읽은 값] → 기록된 노드 자식 그룹이 살아 있으면 0. 러너만 밖에서 죽으면(그룹 SIGKILL·터미널 닫힘) 이 그룹은 고아로 남아 작업 트리를 계속 쓴다.
   local g l
   if (($#)); then g="$1"; else g="$(state '.process.child_pgid // ""')"; fi
@@ -1161,6 +1336,7 @@ run_in_group() { # command... → 그 명령의 종료 코드
 }
 on_stop_signal() {
   [[ -z "$CHILD_PGID" ]] || terminate "-$CHILD_PGID"
+  [[ -z "$LIMIT_SLEEP_PID" ]] || kill "$LIMIT_SLEEP_PID" 2>/dev/null || true
   log "runner stopped by a signal at $(state .node); continue with resume"
   exit "$(status_exit_code stopped)"
 }
@@ -1215,6 +1391,8 @@ claude_session() { # label args... — 세션 출력은 도구 호출 줄과 res
     guard_load
     envp+=(${GUARD_ENV[@]+"${GUARD_ENV[@]}"} HM_INTERNAL_SESSION=1)
   fi
+  # 한도 계정 재시도(#781)가 고른 계정 폴더는 이 노드 세션에만 넘긴다(env -u 뒤에 둔다). 러너 자신의 환경은 바꾸지 않는다.
+  [[ -z "$SESSION_CONFIG_DIR" ]] || envp+=("CLAUDE_CONFIG_DIR=$SESSION_CONFIG_DIR")
   (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 claude "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
 }
 stop_run() { # reason
@@ -1321,13 +1499,115 @@ stream_progress() { # label → stdout: result 이벤트 한 줄
             | if $a == "" then "" else " " + $a end
           end | gsub("[\t\n]"; " ") | .[:160])
     elif .type == "result" then "R\t" + tojson
+    elif .type == "rate_limit_event" then (.rate_limit_info // {}) | select(.status == "rejected")
+      | "L\t\(.resetsAt // "" | tostring | gsub("[\t\n]"; " "))\t\(.rateLimitType // "" | tostring | gsub("[\t\n]"; " "))"
     else empty end' |
   while IFS=$'\t' read -r kind line; do
     case "$kind" in
       P) log "$label · $line" ;;
       R) printf '%s\n' "$line" ;;
+      # 거절된 사용량 한도 이벤트(#781)는 따로 둔다. $label.json은 result만 담아야 .out을 만드는 jq -rs last가 그대로 읽는다.
+      L) printf '%s\n' "$line" >>"$RUN/$label.limit" ;;
     esac
   done
+}
+# ---- 사용량 한도(#781, claude 런타임 노드만) ----
+# 실패한 세션(종료 코드 ≠ 0 또는 마지막 result가 is_error)만 본다. 한도는 거절된 rate_limit_event($label.limit) 또는
+# result 오류 문구(hit your … limit · usage limit reached)다. 네트워크·5xx·overloaded 같은 다른 오류는 지금처럼 incomplete로 끝난다.
+# 설정(user_config): HM_RUNNER_LIMIT_RESUME(기본 1) · _FALLBACK_MINUTES(60) · _MAX_WAIT_HOURS(192) · _MAX_RETRIES(3) · _ACCOUNT_RETRY(0)
+# · 테스트 이음매 _MARGIN_SECONDS(120) · _POLL_SECONDS(30). codex 노드는 대상이 아니다.
+# 재대기 횟수·시도한 계정 폴더는 노드 세션(run_agent 한 번) 안에서 센다. 상태의 .limit_waits[node]·.limit_accounts[node]는 그 기록이다.
+SESSION_CONFIG_DIR="" LIMIT_TRIED="" LIMIT_WAITS=0 LIMIT_SLEEP_PID="" LIMIT_RESET="" LIMIT_TYPE=""
+limit_int() { # KEY default → 0 이상의 정수 설정값(아니면 기본값)
+  local v
+  v="$(user_config "$1")"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then printf '%s' "$((10#$v))"; else printf '%s' "$2"; fi
+}
+limit_clock() { # epoch → 로컬 "HH:MM"(오늘이 아니면 "MM-DD HH:MM"). BSD date -r, GNU date -d @
+  local d t
+  d="$(date -r "$1" '+%m-%d' 2>/dev/null || date -d "@$1" '+%m-%d' 2>/dev/null)" || { printf '%s' "$1"; return 0; }
+  t="$(date -r "$1" '+%H:%M' 2>/dev/null || date -d "@$1" '+%H:%M')"
+  if [[ "$d" == "$(date '+%m-%d')" ]]; then printf '%s' "$t"; else printf '%s %s' "$d" "$t"; fi
+}
+limit_detect() { # label → 한도면 0. LIMIT_RESET(epoch 초, 모르면 빈 값)·LIMIT_TYPE을 둔다
+  local label="$1" line text lc re_hit='hit your .*limit' re_reached='usage limit reached' re_epoch='\|[[:space:]]*([0-9]{9,})'
+  LIMIT_RESET="" LIMIT_TYPE=""
+  text="$(jq -rs 'last // {} | select(.is_error == true) | .result // "" | tostring' "$RUN/$label.json" 2>/dev/null || true)"
+  lc="$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]')"
+  if [[ -s "$RUN/$label.limit" ]]; then
+    line="$(tail -n 1 "$RUN/$label.limit")"
+    LIMIT_RESET="${line%%$'\t'*}" LIMIT_TYPE="${line#*$'\t'}"
+    LIMIT_RESET="${LIMIT_RESET%%.*}"
+    [[ "$LIMIT_RESET" =~ ^[0-9]+$ ]] || LIMIT_RESET=""
+  elif ! [[ "$lc" =~ $re_hit || "$lc" =~ $re_reached ]]; then
+    return 1
+  fi
+  # 옛 형식 "Claude AI usage limit reached|<epoch>"
+  [[ -n "$LIMIT_RESET" || ! "$text" =~ $re_epoch ]] || LIMIT_RESET="${BASH_REMATCH[1]}"
+  if [[ -z "$LIMIT_TYPE" ]]; then
+    case "$lc" in *weekly*) LIMIT_TYPE=weekly ;; *session*) LIMIT_TYPE=session ;; esac
+  fi
+  return 0
+}
+limit_next_account() { # node → 시도하지 않은 다음 계정 폴더를 SESSION_CONFIG_DIR에 두면 0. 계정을 선택(select)하지 않는다.
+  local node="$1" root homes pick
+  root="$(plugin_root)"
+  [[ -n "$root" && -f "$root/scripts/board/account_switch.py" ]] || return 1
+  homes="$(python3 "$root/scripts/board/account_switch.py" homes 2>/dev/null)" || return 1
+  # 물려받은 계정 폴더는 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
+  pick="$(jq -rn --arg tried "$LIMIT_TRIED" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$homes" '
+    ($tried | split("\n") | map(select(. != "")) + [$inh]) as $tried
+    | if ($h | type) == "array" and ($h | length) >= 2 then
+        first($h[] | select((.home | type) == "string" and .home != "" and .needs_sign_in != true
+          and (.usage | type) == "number" and .usage < 100 and (.home as $x | $tried | index($x) | not)) | .home) // ""
+      else "" end' 2>/dev/null)" || return 1
+  [[ -n "$pick" ]] || return 1
+  state_set '.limit_accounts[$n] = ((if $first == "1" then [] else (.limit_accounts[$n] // []) end) + [$h])' \
+    --arg n "$node" --arg h "$pick" --arg first "$([[ -n "$LIMIT_TRIED" ]] || printf 1)"
+  LIMIT_TRIED+="$pick"$'\n'
+  SESSION_CONFIG_DIR="$pick"
+  log "$node · account retry: usage limit; running $node again now with CLAUDE_CONFIG_DIR=$pick"
+}
+limit_handle() { # node label → 다시 돌릴 준비(계정 전환 또는 리셋까지 대기)가 끝나면 돌아온다. 기다리지 않으면 finish로 끝낸다
+  local node="$1" label="$2" type now reset at msg poll margin maxh maxr attempt s
+  type="${LIMIT_TYPE:-unknown}"
+  if [[ "$(user_config HM_RUNNER_LIMIT_ACCOUNT_RETRY)" == 1 ]] && limit_next_account "$node"; then return 0; fi
+  now="$(epoch_now)"
+  reset="$LIMIT_RESET"
+  [[ -n "$reset" ]] || reset=$((now + $(limit_int HM_RUNNER_LIMIT_FALLBACK_MINUTES 60) * 60))
+  at="$(limit_clock "$reset")"
+  [[ "$(user_config HM_RUNNER_LIMIT_RESUME)" != 0 ]] \
+    || finish incomplete "$label: usage limit ($type) · resets $at; the runner does not wait (HM_RUNNER_LIMIT_RESUME=0). Run resume after the reset"
+  maxh="$(limit_int HM_RUNNER_LIMIT_MAX_WAIT_HOURS 192)"
+  ((reset - now <= maxh * 3600)) \
+    || finish incomplete "$label: usage limit ($type) · resets $at, more than ${maxh}h away (HM_RUNNER_LIMIT_MAX_WAIT_HOURS). Run resume after the reset"
+  maxr="$(limit_int HM_RUNNER_LIMIT_MAX_RETRIES 3)"
+  attempt=$((LIMIT_WAITS + 1))
+  ((attempt <= maxr)) \
+    || finish incomplete "$label: usage limit ($type) again after $maxr waits at $node (HM_RUNNER_LIMIT_MAX_RETRIES) · resets $at. Run resume after the reset"
+  margin="$(limit_int HM_RUNNER_LIMIT_MARGIN_SECONDS 120)"
+  poll="$(limit_int HM_RUNNER_LIMIT_POLL_SECONDS 30)"
+  ((poll > 0)) || poll=1
+  at="$(limit_clock $((reset + margin)))"
+  msg="usage limit ($type); resuming $node at $at"
+  # 상태는 running·.process를 그대로 둔다 — stop·ps·wait·stale 판정이 지금처럼 동작한다.
+  state_set '.limit_wait = {node: $n, label: $lb, reason: "usage_limit", limit_type: $ty, resets_at: $r, resume_at: $ra, attempt: $a}
+    | .limit_waits[$n] = $a | .message = $m' \
+    --arg n "$node" --arg lb "$label" --arg ty "$type" --argjson r "$reset" --argjson ra "$((reset + margin))" --argjson a "$attempt" --arg m "$msg"
+  LIMIT_WAITS="$attempt"
+  log "$label: $msg (resets $(limit_clock "$reset"); wait $attempt of $maxr)"
+  # 짧게 나눠 자고 wait로 기다린다 — 그래야 stop의 TERM trap이 바로 돈다. 대기 줄은 보드의 기록 없음 판정을 피한다.
+  while now="$(epoch_now)"; ((now < reset + margin)); do
+    wait_note "$node" "$msg"
+    s=$((reset + margin - now))
+    ((s <= poll)) || s="$poll"
+    sleep "$s" &
+    LIMIT_SLEEP_PID=$!
+    wait "$LIMIT_SLEEP_PID" || true
+    LIMIT_SLEEP_PID=""
+  done
+  state_set 'del(.limit_wait, .message)'
+  log "$label: usage limit wait is over; running $node again"
 }
 # run_agent <node> <label> <prompt> [schema] → $RUN/<label>.out. 쓰기 권한은 그래프의 nodes.<node>.write가 정한다.
 run_agent() {
@@ -1398,13 +1678,25 @@ run_agent() {
           [[ -n "$ev" && -d "$ev" ]] && args+=(--add-dir "$ev")
         done <<<"$(state '(.measurements // [])[].evidence_dir')"
       fi
-      # 답할 사람이 없는 세션이다. 보드 권한 훅이 이 세션의 권한 요청을 보드로 넘겨 붙잡지 않게 표시한다(없으면 바로 거부된다).
-      run_in_group claude_session "$label" "${args[@]}" || rc=$?
-      if ((rc == 0)); then
-        # 세션이 result를 여러 번 내도 .out은 마지막 result 하나에서 만든 문서 하나다(소비자가 jq -r·--slurpfile로 읽는다).
-        jq -rs 'last | if .structured_output then (.structured_output | tojson) else (.result // empty) end' \
-          "$RUN/$label.json" >"$out" 2>/dev/null || rc=1
-      fi
+      # 사용량 한도(#781): 실패한 세션이 한도로 끝났으면 다른 계정 폴더로 곧바로, 아니면 리셋 뒤에 같은 노드 세션을 처음부터 다시 띄운다.
+      SESSION_CONFIG_DIR="" LIMIT_TRIED="" LIMIT_WAITS=0
+      while :; do
+        rc=0
+        rm -f "$out" "$RUN/$label.limit"
+        # 답할 사람이 없는 세션이다. 보드 권한 훅이 이 세션의 권한 요청을 보드로 넘겨 붙잡지 않게 표시한다(없으면 바로 거부된다).
+        run_in_group claude_session "$label" "${args[@]}" || rc=$?
+        if ((rc == 0)); then
+          # 세션이 result를 여러 번 내도 .out은 마지막 result 하나에서 만든 문서 하나다(소비자가 jq -r·--slurpfile로 읽는다).
+          # 마지막 result가 오류(is_error)면 종료 코드가 0이어도 실패다 — 오류 문구를 산출물로 읽지 않는다.
+          jq -rs 'last | if .is_error == true then error("result is_error")
+            elif .structured_output then (.structured_output | tojson) else (.result // empty) end' \
+            "$RUN/$label.json" >"$out" 2>/dev/null || rc=1
+        fi
+        ((rc != 0)) || break
+        limit_detect "$label" || break
+        limit_handle "$node" "$label"
+      done
+      SESSION_CONFIG_DIR=""
       ;;
   esac
   ((rc == 0)) && [[ -s "$out" ]] || finish incomplete "$label session failed (exit $rc); see $RUN/$label.log. Fix the cause and run resume"
@@ -2457,7 +2749,7 @@ merge() {
       break
     fi
     pending_try=$((pending_try + 1))
-    log "the host has not finished checking for conflicts on $url; asking again in ${pending_wait}s ($pending_try/$pending_max)"
+    wait_note merge "mergeable=pending ($pending_try/$pending_max) — the host has not finished checking for conflicts on $url; asking again in ${pending_wait}s"
     sleep "$pending_wait"
     fp_invalidate
   done
@@ -2491,6 +2783,7 @@ merge() {
   # 호스트가 강제하지 않아도 러너가 직접 판정한다. 규칙을 읽지 못하면 모르는 채로 병합하지 않는다. 방식은 저장소 설정을 따른다.
   # 이전 버전이 시작 때 정한 require·min_approvals·method(개인 HM_MERGE_* 또는 기본값)는 resume에서도 쓰지 않는다.
   if [[ "$blocked" == "[]" ]]; then
+    wait_note merge "host to report the branch protection of $mp_base"
     if ! protection="$(branch_protection "$url" "$mp_base" 2>"$RUN/protection.why")"; then
       blocked="$(jq -c --arg b "$mp_base" --arg e "$(head -c 300 "$RUN/protection.why")" \
         '. + ["cannot read the branch protection of \($b) from the host (\($e)); the runner merges only by the rules the repository sets — merge by hand or let the runner read the protection"]' <<<"$blocked")"
@@ -2546,6 +2839,7 @@ merge() {
   done <<<"$(jq -r '.require[]?' <<<"$mp")"
   # 병합 직전에 base를 새로 가져와 push한 head가 base의 최근 변경을 되돌리지 않는지 본다(#601). sync_base로 base를 다시 들여도 되돌림은 남으므로 사람에게 넘긴다.
   if [[ "$WORKFLOW" != release ]]; then
+    wait_note merge "fetch origin/${mp_base:-base} for the stale revert check"
     revert_scan "$head" "$mp_base" "$rv_since" "$rv_issues"
     [[ "$RV_PROBLEMS" == "[]" ]] || blocked="$(jq -c --argjson r "$RV_PROBLEMS" '. + $r' <<<"$blocked")"
   fi
@@ -2579,7 +2873,7 @@ merge() {
     facts="$(pr_facts "$url" 2>/dev/null || printf '{}')"
     IFS=$'\037' read -r f_state f_commit f_merged_at <<<"$(json_fields '(.state // ""), (.merge_commit // ""), .merged_at' "$facts")"
     [[ "$f_state" == MERGED && -n "$f_commit" ]] && break
-    ((i == 5)) || sleep "${HM_MERGE_POLL_SECONDS:-5}"
+    ((i == 5)) || { wait_note merge "host to report the merge (state=${f_state:-unknown})"; sleep "${HM_MERGE_POLL_SECONDS:-5}"; }
     fp_invalidate
   done
   [[ "$f_state" == MERGED && -n "$f_commit" ]] \
@@ -2643,6 +2937,7 @@ sync_base() {
     git -C "$REPO" merge --abort >/dev/null 2>&1 || true
   fi
   from="$(state .head)"
+  wait_note sync_base "fetch origin/$base and origin/$branch"
   if ! sync_fetch "$base" "$branch" >"$log" 2>&1; then
     base_sync_fail "cannot fetch origin/$base: $(tail -c 300 "$log")"
     return
@@ -2708,11 +3003,13 @@ $(brief_context)" "$SYNC_BASE_SCHEMA"
   state_set '.head = $h' --arg h "$to"
   save_baseline
   # 원격 CI가 최종 관문이면 push한 merge 커밋이 remote_ci를 다시 거치므로 checks만 다시 돈다(#557).
+  wait_note sync_base "checks on the merge commit ${to:0:12}"
   if ! run_checks "$label" "$(state '(.checks // []) + (if .policy.final_gate == "remote_ci" then [] else (.final_checks // []) end)')"; then
     base_sync_fail "checks failed after merging origin/$base (the merge commit ${to:0:12} stays local and was not pushed): $(failed_check_commands "$RUN/$label.checks.json" | jq -r 'join("; ")')" \
       "$(check_findings "$label")"
     return
   fi
+  wait_note sync_base "push ${to:0:12} to origin/$branch"
   if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" push -q origin "HEAD:refs/heads/$branch" </dev/null >>"$log" 2>&1; then
     base_sync_fail "pushing the merge with origin/$base to $branch failed (a normal push; nothing was forced): $(tail -c 300 "$log")"
     return
@@ -4979,6 +5276,12 @@ case "$CMD" in
     ;;
   watch)
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+    # --once(#809)는 최근 줄만 내고 끝난다. 아래 진행 안내 log보다 먼저 끝나 progress.log에 줄을 더하지 않는다.
+    if [[ -n "$WATCH_ONCE" ]]; then
+      [[ -f "$RUN/progress.log" ]] || { printf 'run %s has no progress lines yet: %s\n' "$RUN_ID" "$RUN/progress.log" >&2; exit 0; }
+      tail -n "${WATCH_LINES:-50}" "$RUN/progress.log"
+      exit 0
+    fi
     touch "$RUN/progress.log"
     exec tail -n 50 -f "$RUN/progress.log"
     ;;
@@ -5274,7 +5577,26 @@ EOF
 
 case "$CMD" in
   status)
-    jq -r '"run \(.run_id) · workflow \(.workflow // "feature") · node \(.node) · status \(.status) · repair \(.attempts) · approval \(.policy.approval // "human") (\(.policy.approval_source // "legacy")) · git_policy \(if .policy.git == "merge" then "pr-only" else (.policy.git // "") end)\((.policy.delivery.level // (if .policy.git == "merge" then "merge" else null end)) | if . then " · delivery \(.)" else "" end)\n" + (.history | map("  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)") | join("\n"))' "$STATE"
+    # 노드 진입·마지막 활동 경과와 정체 경고(#809). 마지막 활동은 progress.log mtime이다 — 줄 시각은 날짜가 없어 자정을 넘으면 틀린다.
+    status_alive=""
+    if [[ -n "$run_pid" ]] && runner_alive "$run_pid" "$run_lstart"; then status_alive=1; fi
+    act_line=""
+    if act_epoch="$(file_mtime "$RUN/progress.log")"; then
+      act_line="$(clip_line "$(tail -n 1 "$RUN/progress.log" 2>/dev/null || true)" 120)"
+    else
+      act_epoch=""
+    fi
+    quiet_min="${HM_RUN_QUIET_MINUTES:-10}"
+    [[ "$quiet_min" =~ ^[0-9]+$ ]] || quiet_min=10
+    jq -r --argjson now "$(epoch_now)" --arg ae "$act_epoch" --arg al "$act_line" --argjson qm "$((10#$quiet_min))" --arg alive "$status_alive" "$JQ_DUR"'
+      ((.history // [])[-1].at // .started_at // "") as $since | ($since | epoch_of) as $se
+      | "run \(.run_id) · workflow \(.workflow // "feature") · node \(.node) · status \(.status) · repair \(.attempts) · approval \(.policy.approval // "human") (\(.policy.approval_source // "legacy")) · git_policy \(if .policy.git == "merge" then "pr-only" else (.policy.git // "") end)\((.policy.delivery.level // (if .policy.git == "merge" then "merge" else null end)) | if . then " · delivery \(.)" else "" end)"
+      + "\nnode \(.node)" + (if $se then " since \($since) (\($now - $se | dur))" else "" end)
+      + (if $ae == "" then "" else ($ae | tonumber) as $a
+          | "\nlast activity \($a | strflocaltime("%H:%M:%S")) (\($now - $a | dur) ago): \($al)"
+          + (if .status == "running" and $alive == "1" and ($now - $a) >= $qm * 60 then "\nquiet: \(($now - $a) / 60 | floor) min without a progress line" else "" end) end)
+      + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
+      + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))' "$STATE"
     [[ "$(state '.release // null')" == null ]] || state '.release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command else "" end)'
@@ -5286,7 +5608,7 @@ case "$CMD" in
       | "checks \($l): \(.command) \(if .skipped then "skipped" elif .reused then "reused" elif .exit == 0 then "passed" else "failed" end) \(.seconds // 0)s"' "$RUN/$latest_checks.checks.json"
     if [[ "$(state .status)" == stopped ]]; then
       state '"stopped at \(.stopped.node) \(.stopped.at): \(.stopped.reason); continue with resume"'
-    elif [[ "$(state .status)" == running && -n "$(state '.process.pid // ""')" ]] && ! runner_alive; then
+    elif [[ "$run_status" == running && -n "$run_pid" && -z "$status_alive" ]]; then
       if child_alive; then
         printf 'stale: runner process %s is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$(state .process.pid)" "$(state .process.child_pgid)" "$RUN_ID"
       else
@@ -5368,7 +5690,8 @@ if [[ "$CMD" == start ]]; then
   # start는 상태를 처음 쓸 때 running·프로세스 기록을 함께 썼다. 첫 노드는 그래프의 entry이고 대기 중인 수리 동의는 없다.
   GO_NODE="$GRAPH_ENTRY"
 else
-  state_set '.status = "running" | .process = {pid: $p, pgid: $g, lstart: $l}' --argjson p "$$" \
+  # 대기 중 끊긴 런의 사용량 한도 대기 기록(#781)은 이어 가는 러너가 같은 노드를 다시 돌리므로 지운다.
+  state_set '.status = "running" | .process = {pid: $p, pgid: $g, lstart: $l} | del(.limit_wait)' --argjson p "$$" \
     --argjson g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(proc_lstart $$)"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
   [[ "$CMD" != resume || -n "$run_awaiting" ]] || GO_NODE="$run_node"

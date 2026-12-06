@@ -6,6 +6,8 @@
 
 ## 설정 (선택)
 
+설정 변수의 `HM_` 접두어는 플러그인의 첫 이름 `harness-metrics`에서 왔고, 지금은 `~/.ai-harness/config`의 설정 변수 전체에 씁니다. `~/.ai-harness/config`(`HM_*`)에는 사람마다 다른 실행 정책(승인 모드·자동화 단계·켜기/끄기·예산 등)을 두고, 팀과 저장소가 함께 지킬 사실(라벨 어휘·기준 브랜치·검사 명령 등)은 저장소 manifest `.ai-harness/harness.json`에 둡니다. 예를 들어 이슈 라벨 어휘는 개인 `HM_*` 설정이 아니라 [`issue_source` 라벨 설정](#issue-source)에 둡니다.
+
 `~/.ai-harness/config`에 아래 값을 둘 수 있습니다.
 
 ```bash
@@ -56,6 +58,13 @@ HM_DELIVERY_LEVEL_REPOS=         # 저장소별 단계(<project_id>=<단계>, �
 HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림)
 HM_TARGET_CI_REPOS=              # 저장소별 값(<project_id>=wait|notify, 쉼표 구분). 전체 설정보다 우선
 HM_DESKTOP_NOTIFY=1              # 0이면 병합 커밋 CI 감시의 데스크톱 알림을 보내지 않음(progress.log ALERT·상태 alerts는 남김)
+HM_RUNNER_LIMIT_RESUME=1         # 러너 claude 노드가 사용량 한도로 끝나면 리셋 시각까지 기다렸다 같은 노드부터 다시 돎. 0이면 기다리지 않고 incomplete(메시지에 리셋 시각)
+HM_RUNNER_LIMIT_FALLBACK_MINUTES=60  # 한도 이벤트·문구에 리셋 시각이 없을 때 기다릴 분
+HM_RUNNER_LIMIT_MAX_WAIT_HOURS=192   # 리셋이 이보다 멀면(기본 8일) 기다리지 않고 incomplete
+HM_RUNNER_LIMIT_MAX_RETRIES=3    # 한 노드 세션이 한도로 다시 기다리는 횟수 상한. 넘으면 incomplete
+HM_RUNNER_LIMIT_ACCOUNT_RETRY=0  # 1이면 한도에 걸린 노드만 계정 자동 전환(account-switch.json)의 다른 계정 폴더로 곧바로 다시 돎. 계정 선택은 바꾸지 않음
+HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이음매
+HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
 HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 자동 수정(draft PR)·해결 검증
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
 HM_AUTOFIX_INTERVAL_MINUTES=     # 자동 수정 sweep 전용 주기(분). 비면 정기 backfill 주기에 같이 돎. 바꾸면 schedule.sh install
@@ -111,9 +120,9 @@ HM_IMPACT_HINT_DAYS=30
 
 ## Claude 계정 자동 전환 (보드 > 하네스 설정 > 개인)
 
-Orca에 Claude 계정을 여럿 등록해 쓰는 경우, 사용량에 따라 Orca의 Claude 계정을 자동으로 바꿉니다. 기본은 꺼져 있고, 계정 목록과 임계값에는 기본값이 없어 직접 채워야 켤 수 있습니다. `개인` 탭은 늘 보입니다. 지원하는 세션 호스트가 없으면 이 섹션에는 "이 기능은 지금 Orca에서만 동작합니다" 안내와 꺼진 상태만 보이고, 저장 요청은 거부됩니다(409, 설정 파일·정기 실행을 만들지 않음).
+Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자동으로 바꿉니다. Orca에 계정을 등록해 쓰면 Orca의 계정을, Orca가 없으면 아래 [자체 계정 제공자](#account-local)에 등록한 계정을 바꿉니다. 기본은 꺼져 있고, 계정 목록과 임계값에는 기본값이 없어 직접 채워야 켤 수 있습니다. `개인` 탭은 늘 보입니다. 지원하는 세션 호스트가 없으면 이 섹션에는 "지원하는 세션 호스트가 없습니다. Orca를 쓰거나 아래에서 자체 계정 제공자를 설치·등록하면 켤 수 있습니다." 안내와 꺼진 상태만 보이고, 저장 요청은 거부됩니다(409, 설정 파일·정기 실행을 만들지 않음).
 
-**지원 범위**: 지금은 Orca 하나입니다. 실행기·보드는 호스트 경계(`scripts/board/account_host.py`의 계정 제공자·세션 제어기 인터페이스)만 보고, Orca를 부르는 코드는 `scripts/board/account_host_orca.py`에만 있습니다. 다른 세션 호스트는 같은 모양의 구현(`account_host_<이름>.py`)을 하나 더해 등록하면 지원할 수 있고, 감지 결과로 구현을 고릅니다. `python3 scripts/board/account_switch.py detect`가 감지 결과(`{supported, host, capabilities}`)를 냅니다.
+**지원 범위**: Orca와 자체 계정 제공자 둘입니다. 실행기·보드는 호스트 경계(`scripts/board/account_host.py`의 계정 제공자·세션 제어기 인터페이스)만 보고, Orca를 부르는 코드는 `scripts/board/account_host_orca.py`에, 자체 제공자는 `scripts/board/account_host_local.py`에만 있습니다. 등록 순서대로 처음 감지된 구현 하나만 씁니다 — Orca가 감지되면 Orca를 쓰고 자체 제공자는 계정을 바꾸지 않습니다. 다른 세션 호스트는 같은 모양의 구현(`account_host_<이름>.py`)을 하나 더해 등록하면 지원할 수 있습니다. `python3 scripts/board/account_switch.py detect`가 감지 결과(`{supported, host, capabilities}`)를 냅니다.
 
 | 항목 | 뜻 |
 |---|---|
@@ -132,6 +141,30 @@ Orca에 Claude 계정을 여럿 등록해 쓰는 경우, 사용량에 따라 Orc
 - **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 세션(5시간)·주간 사용률 중 큰 값입니다. 둘 다 없거나 `ok`가 아니면(한도 초과·조회 실패 등) "알 수 없음"으로 보이고, 그 계정 때문에는 전환하지 않습니다(옮길 곳으로도 고르지 않습니다). 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
 - **바쁜 세션 판단**: 미루기와 재개 대상은 `claude agents --json`의 `status`(`busy`면 턴이 도는 중)로 봅니다. 상속한 환경(`CLAUDE_CONFIG_DIR`)으로 한 번, 기본·보조 계정의 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부릅니다. 이 판단은 세션 호스트와 무관합니다. 명령이 없거나 모두 실패하면 보드가 보는 세션 상태로 판단합니다. 재개는 호스트 터미널에 보내야 하므로 Orca 터미널에 붙은 세션 중 보드 세션 상태가 작업 중이거나 `claude agents`의 busy 항목과 pid·세션 id가 맞는 세션만 대상입니다.
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
+- 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
+- **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다.
+
+<a id="account-local"></a>
+
+### 자체 계정 제공자 (Orca 없이)
+
+Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)로 계정을 나눠 자동 전환을 쓸 수 있습니다. Orca가 감지되면 Orca가 우선하고 이 제공자는 쓰이지 않습니다.
+
+1. **설치**: 터미널에서 `bash <플러그인>/scripts/account-local.sh install`을 실행합니다(보드는 명령만 안내합니다).
+   - claude 실행 연결(PATH shim) `~/.ai-harness/account-local/bin/claude`를 만들고, 셸 rc(`$SHELL`이 zsh면 `~/.zshrc`, bash면 `~/.bashrc`, 그 밖에는 `~/.profile`)에 `# >>> ai-harness account-local >>>` 표식 블록을 덧붙여 그 폴더를 PATH 앞에 둡니다. 새 터미널부터 적용됩니다.
+   - shim은 `CLAUDE_CONFIG_DIR`가 이미 있거나 Orca 터미널(`ORCA_TERMINAL_HANDLE`)이면, 또는 현재 계정이 없으면 손대지 않고 실제 claude를 실행합니다. 그 밖에는 현재 계정 폴더를 `CLAUDE_CONFIG_DIR`로 넣어 실행합니다.
+   - 설치 뒤 새 셸에서 `claude`가 이 연결이 아닌 다른 shim·셸 함수·alias로 풀리면 경고만 합니다. 그 설정은 건드리지 않습니다.
+   - `~/.claude/settings.json`의 `statusLine` 키 하나만 상태 표시줄 사용량 기록기(`~/.ai-harness/account-local/bin/statusline`)로 바꾸고 원래 명령은 `~/.ai-harness/account-local/statusline.orig`에 보관합니다. 기록기는 원래 상태 표시줄 출력을 바이트 그대로 내고(원래 없었으면 아무것도 내지 않음), 등록한 계정 폴더에서 뜬 세션일 때만 사용량을 기록합니다. 러너 요약(`runner-statusline.sh`)·handsfree 상태 표시줄과 어느 순서로 켜고 꺼도 서로의 원본을 덮지 않습니다.
+2. **등록**: 보드 하네스 설정 > 개인의 "자체 계정 제공자"에서 이름을 넣고 [등록]하거나 `python3 <플러그인>/scripts/board/account_local.py register <이름> [--source <원본폴더>] [--share-history]`를 실행합니다. 계정 폴더는 `~/.ai-harness/account-local/homes/<이름>/`에 생깁니다.
+   - 원본(기본 `~/.claude`)의 `settings.json`·`CLAUDE.md`·`skills/`·`agents/`·`commands/`·`plugins/`는 심볼릭 링크로 공유합니다.
+   - 대화 기록(`projects/`·`todos/` 등)과 로그인(자격 증명)은 계정마다 따로 둡니다. `--share-history`(보드의 "대화 기록 공유", 기본 끔)를 켜면 `projects/`·`todos/`도 링크합니다.
+   - 계정 폴더에 이미 있는 파일은 덮지 않고 건너뛰며 건너뛴 경로를 알립니다.
+3. **로그인**: 로그인은 대행하지 않습니다. 계정 폴더에 `.credentials.json`이 있거나 `.claude.json`에 `oauthAccount`가 있으면 로그인된 것으로 봅니다. 아니면 "로그인 필요"로 보이고, 안내대로 `CLAUDE_CONFIG_DIR=<계정 폴더> claude`를 실행한 뒤 `/login` 합니다(`account_local.py login <이름>`도 같은 안내를 냅니다).
+4. **현재 계정**: 새로 띄우는 claude가 쓸 계정은 `~/.ai-harness/account-local/current.json`(권한 600)입니다. 자동 전환은 이 파일만 바꿉니다. 처음 등록한 계정(보드·CLI 모두)이 현재 계정이 되고, 현재 계정을 해제하면 남은 첫 계정으로 옮깁니다. 손으로 바꾸려면 `account_local.py select <이름>`을 씁니다. 이미 떠 있는 세션은 그대로이고, 다음에 띄우는 claude부터 바뀐 계정을 씁니다.
+5. **사용량**: 기록기가 남긴 계정별 5시간·주간 창의 사용률 중 큰 값입니다. 창의 리셋 시각이 지났으면 그 창은 0으로 봅니다. 기록이 10분 넘게 갱신되지 않았으면(그 계정으로 도는 세션이 없음) "(추정)"으로 보이고, 기록이 없으면 "알 수 없음"입니다.
+6. **해제·제거**: 보드의 [해제]나 `account_local.py unregister <이름>`은 목록에서만 빼고 계정 폴더는 지우지 않습니다(남은 경로를 알립니다). `bash <플러그인>/scripts/account-local.sh uninstall`은 rc 표식 블록만 정확히 지우고 `statusLine`을 원래 값으로 되돌리며(원래 없었으면 키를 지움) shim을 지웁니다. 설치 뒤 사용자가 `statusLine`을 바꿨거나 모르는 래퍼가 감싸고 있으면 settings를 덮지 않고 경고하며, 기록기는 기록 없이 원래 명령만 넘기는 통과 모드로 남깁니다. `status`는 설치 상태를 보입니다.
+- shim이 설치되지 않았으면 계정을 바꿔도 실제 실행에 반영되지 않으므로, 보드는 자동 전환 섹션에 "자체 계정 제공자의 claude 실행 연결(shim)이 설치되지 않아 켤 수 없습니다"를 보이고 저장을 거부합니다(409).
+- 테스트 이음매: `HM_ACCOUNT_LOCAL_RC`(rc 파일), `HM_ACCOUNT_LOCAL_SHELL`(설치 뒤 `type claude`를 확인할 셸, 기본 `$SHELL`), `HARNESS_CLAUDE_SETTINGS`(settings 파일).
 
 <a id="repo-kind"></a>
 

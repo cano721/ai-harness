@@ -1,6 +1,7 @@
 """받아쓴 문장을 동작으로 바꾼다. 입출력만 있고 부수 효과는 없다."""
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 SINO = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "칠": 7, "팔": 8, "구": 9, "십": 10}
 NATIVE = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10, "첫": 1}
@@ -30,9 +31,12 @@ PAUSE_MISHEARD = {"오픈시어": 5, "오픈시오": 5}
 CHO_GROUPS = [{0, 1, 15}, {3, 4, 16}, {7, 8, 17}, {12, 13, 14}, {9, 10}]
 JUNG_GROUPS = [{1, 5}, {3, 7}, {10, 11, 15}]
 H, IEUNG, UI, I = 18, 11, 19, 20
+# 한쪽으로만 바뀌는 중성. ㅔ→ㅣ("하네스"→"하니스")는 합성 음성 실측에서 놓친 호출의 3분의 2였다(#807).
+# 반대(ㅣ→ㅔ)는 관찰되지 않아 넣지 않는다 — "헤이"가 "헤에"로도 불리게 된다.
+JUNG_ONE_WAY = {5: {I}}
 # 소리 규칙으로 안 나오는 표기(영어·장음). 단어 통째로 바뀐다.
 LOANWORDS = {"헤이": ["hey", "헤"], "클로드": ["claude", "클라우드", "클로우드"], "오케이": ["ok", "okay"],
-             "자비스": ["jarvis"], "하이": ["hi"]}
+             "자비스": ["jarvis"], "하이": ["hi"], "하네스": ["harness", "안네스"]}
 
 
 def _syllable_alts(ch, word_start):
@@ -41,7 +45,8 @@ def _syllable_alts(ch, word_start):
         return []
     cho, jung, jong = code // 588, code % 588 // 28, code % 28
     chos = sorted(next((g for g in CHO_GROUPS if cho in g), {cho}))
-    jungs = sorted(next((g for g in JUNG_GROUPS if jung in g), {I} if jung == UI else {jung}) | {jung})
+    jungs = sorted(next((g for g in JUNG_GROUPS if jung in g), {I} if jung == UI else {jung}) | {jung}
+                   | JUNG_ONE_WAY.get(jung, set()))
     # 초성과 중성 중 한쪽만 바꾼다. 둘 다 바꾸면 다른 말이 된다. 단어 첫 ㅎ이 빠지는 것("헤이"→"애이")만 함께 바뀐다.
     pairs = [(c, jung) for c in chos] + [(cho, j) for j in jungs]
     if word_start and cho == H:
@@ -116,6 +121,31 @@ def has_wake(text, wake_words):
     """문장 어디에든 호출어가 있는지. 읽어 주는 소리와 섞여 들어온 말에서 찾을 때 쓴다."""
     stripped = unicodedata.normalize("NFC", text)
     return any(re.search(wake_pattern(w), stripped, flags=re.I) for w in wake_words if squash(w))
+
+
+def wake_head(text, wake):
+    """말 앞머리에서 호출어 낱말 수만큼. 호출어와 견줄 때 쓴다."""
+    return " ".join(re.sub(r"[\.,!\?~\"'“”]", " ", text).split()[:len(wake.split())]).strip("- ")
+
+
+def wake_likeness(head, wake):
+    """앞머리가 호출어와 얼마나 비슷하게 받아써졌는지(0~1)."""
+    return SequenceMatcher(None, squash(head), squash(wake)).ratio()
+
+
+def near_wake(text, wake_words):
+    """호출어로 받지는 않았지만 부르려던 말로 보이는지.
+
+    앞머리가 대표 호출어와 비슷하게 받아써졌거나("테이 클로드"), 여러 낱말 호출어의 끝 낱말만
+    한마디로 들린 경우("헤이 클로드" → "클로드")다. 받아들이는 기준이 아니라 알려 주는 기준이다.
+    """
+    main = next((w for w in wake_words if squash(w)), "")
+    if not main or not squash(text):
+        return False
+    if wake_likeness(wake_head(text, main), main) >= 0.6:
+        return True
+    parts = main.split()
+    return len(parts) > 1 and re.sub(r"[야아]$", "", squash(text)) == squash(parts[-1])
 
 
 def match_command(key, cfg):

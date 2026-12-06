@@ -13,9 +13,22 @@ sys.path.insert(0, HERE)
 import common  # noqa: E402
 import orca  # noqa: E402
 
+
+def settings_path():
+    """훅과 상태 표시줄을 넣을 Claude Code 설정 파일. 세션이 실제로 읽는 파일이어야 한다.
+
+    CLAUDE_CONFIG_DIR 로 설정 폴더를 바꿔 쓰는 환경(계정 프로필을 나눠 쓰는 터미널 등)에서는
+    ~/.claude/settings.json 을 고쳐도 그 세션에 붙지 않는다(#807).
+    """
+    explicit = os.environ.get("HANDSFREE_CLAUDE_SETTINGS")
+    if explicit:
+        return explicit
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")
+
+
 WHISPER_REPO = "https://github.com/ggml-org/whisper.cpp.git"
 MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-SETTINGS = os.environ.get("HANDSFREE_CLAUDE_SETTINGS") or os.path.expanduser("~/.claude/settings.json")
+SETTINGS = settings_path()
 # settings.json 에는 플러그인 설치 경로 대신 고정 경로의 연결 스크립트를 넣는다. 플러그인을 업데이트하면
 # 설치 경로가 바뀌어 훅이 끊기기 때문이다. 연결 스크립트는 start·hooks·statusline 때마다 지금 경로로 다시 쓴다.
 SPEAK_SHIM = os.path.join(common.HOME_DIR, "bin", "speak")
@@ -23,6 +36,19 @@ STATUS_SHIM = os.path.join(common.HOME_DIR, "bin", "statusline")
 HOOK_COMMAND = SPEAK_SHIM
 MARKS = ("handsfree/bin/speak", "handsfree/scripts/speak.py")
 STATUS_MARKS = ("handsfree/bin/statusline", "handsfree/scripts/statusline")
+# 계정 사용량 기록기(account-local.sh, #780)도 statusLine을 감싼다. 그 아래에 끼어 있으면 그 원본에서만 빠진다.
+ACCOUNT_LOCAL_MARK = "account-local/bin/statusline"
+ACCOUNT_LOCAL_ORIG = os.path.join(os.path.dirname(common.HOME_DIR), "account-local", "statusline.orig")
+
+
+def _under_account_local(command):
+    if ACCOUNT_LOCAL_MARK not in str(command or ""):
+        return False
+    try:
+        with open(ACCOUNT_LOCAL_ORIG, encoding="utf-8") as f:
+            return f.read() == STATUS_SHIM
+    except OSError:
+        return False
 
 
 def write_shims():
@@ -84,14 +110,22 @@ def setup():
 
 def start():
     write_shims()
-    if common.listener_pid():
-        print("이미 듣는 중 (pid %d)" % common.listener_pid())
-        return
+    pid, command = common.listener_command()
+    restarting = False
+    if pid:
+        if not common.listener_is_stale(command):
+            print("이미 듣는 중 (pid %d)" % pid)
+            return
+        # 플러그인을 업데이트해도 떠 있던 프로세스는 옛 코드로 계속 돈다. 고친 것이 듣기에 닿지 않는다.
+        print("이전 설치본으로 듣는 중이라 지금 버전으로 다시 시작합니다 (pid %d)" % pid)
+        stop()
+        restarting = True
     problems = missing()
     if problems:
         sys.exit("준비 안 됨: %s → handsfree setup" % ", ".join(problems))
     handle = os.environ.get("ORCA_TERMINAL_HANDLE")
-    if handle:
+    # 버전만 바꿔 다시 띄울 때는 쓰던 입력 대상을 그대로 둔다. "이미 듣는 중"일 때와 같게.
+    if handle and not restarting:
         common.update_state(current=handle)
     out_path = os.path.join(common.HOME_DIR, "listener.out")
     out = open(out_path, "w")
@@ -133,9 +167,14 @@ def tail(count):
 
 def status():
     cfg = common.load_config()
-    pid = common.listener_pid()
+    pid, command = common.listener_command()
     paused = common.paused_until()
     print("듣기: %s%s" % ("켜짐 (pid %d)" % pid if pid else "꺼짐", " · 쉬는 중" if pid and paused else ""))
+    if pid and common.listener_is_stale(command):
+        print("이전 설치본으로 실행 중 — handsfree start 로 지금 버전으로 다시 시작하세요")
+    mic = common.mic_status(common.read_json(common.HEARTBEAT_PATH, {})) if pid else ""
+    if mic:
+        print(mic)
     print("호출어: %s" % ", ".join(cfg["wake_words"]))
     print("읽어 주기: %s · 보내기 전 확인: %s · AI 분류: %s" % tuple(
         "켬" if cfg.get(k) else "끔" for k in ("tts", "confirm_before_send", "ai_fallback")))
@@ -171,7 +210,7 @@ def hooks():
     if added:
         backup()
         common.write_json(SETTINGS, settings)
-    print("훅 추가: %s" % ", ".join(added) if added else "훅 이미 있음")
+    print("훅 추가: %s (%s)" % (", ".join(added), SETTINGS) if added else "훅 이미 있음 (%s)" % SETTINGS)
 
 
 def statusline():
@@ -181,8 +220,8 @@ def statusline():
     with open(SETTINGS, encoding="utf-8") as f:
         settings = json.load(f)
     current = settings.get("statusLine") or {}
-    if any(m in str(current.get("command", "")) for m in STATUS_MARKS):
-        print("상태 표시줄 이미 설정됨")
+    if any(m in str(current.get("command", "")) for m in STATUS_MARKS) or _under_account_local(current.get("command")):
+        print("상태 표시줄 이미 설정됨 (%s)" % SETTINGS)
         return
     os.makedirs(common.HOME_DIR, exist_ok=True)
     with open(os.path.join(common.HOME_DIR, "statusline.orig"), "w", encoding="utf-8") as f:
@@ -190,7 +229,7 @@ def statusline():
     backup()
     settings["statusLine"] = dict(current, type="command", command=wrapper)
     common.write_json(SETTINGS, settings)
-    print("상태 표시줄 설정 완료")
+    print("상태 표시줄 설정 완료 (%s)" % SETTINGS)
 
 
 def open_ui():
@@ -226,8 +265,14 @@ def unhook():
             settings["statusLine"] = dict(line, command=original)
         else:
             del settings["statusLine"]
+    elif _under_account_local(line.get("command")):
+        orig_path = os.path.join(common.HOME_DIR, "statusline.orig")
+        original = open(orig_path, encoding="utf-8").read().strip() if os.path.exists(orig_path) else ""
+        with open(ACCOUNT_LOCAL_ORIG + ".handsfree.tmp", "w", encoding="utf-8") as f:
+            f.write(original)
+        os.replace(ACCOUNT_LOCAL_ORIG + ".handsfree.tmp", ACCOUNT_LOCAL_ORIG)
     common.write_json(SETTINGS, settings)
-    print("훅과 상태 표시줄을 원래대로 돌렸습니다")
+    print("훅과 상태 표시줄을 원래대로 돌렸습니다 (%s)" % SETTINGS)
 
 
 def main():

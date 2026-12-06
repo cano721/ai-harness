@@ -383,7 +383,10 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
           end
       elif .status == "running" then
         {kind: "runner", project: $proj, cwd: .repo, state: "running", at: .started_at, title: $title,
-         detail: "현재 노드: \(.node)", link: (.publish.pr_url? // null), log: $path, cmd: null}
+         detail: (if (.limit_wait | type) == "object" and (.limit_wait.resume_at | type) == "number"
+                  then "사용량 한도 · \(.limit_wait.resume_at | strflocaltime("%H:%M"))에 이어 감 (노드 \(.limit_wait.node // .node))"
+                  else "현재 노드: \(.node)" end),
+         link: (.publish.pr_url? // null), log: $path, cmd: null}
       else
         {kind: "runner", project: $proj, cwd: .repo, state: "blocked", at: (.finished_at // .started_at), title: $title,
          detail: "알 수 없는 상태: \(.status) (노드 \(.node))", link: (.publish.pr_url? // null), log: $path, cmd: null}

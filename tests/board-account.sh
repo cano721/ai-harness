@@ -225,6 +225,26 @@ AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason
 assert_eq "11=다른 계정으로 고정된 세션 12=작업 중인 세션 13=선택 대화상자·답을 기다리는 세션 14=입력창에 쓰던 글이 있는 세션 " "$AS_SKIPS" "skipped sessions keep their reason"
 pass "A7 resume skips pinned, busy, dialog and typing sessions"
 
+# A7b(#818): 다시 뜨는 중이라 화면에 프롬프트 줄이 없는 세션에는 보내지 않고(입력 줄을 읽지 못함), 프롬프트가 보이면 그때 보낸다.
+# 대상인데 세션 목록에 없는 세션(핸들이 바뀌었거나 사라짐)은 '세션을 찾지 못함'을 전환마다 한 번만 남긴다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 false true
+{ as_session 31 "$AS_BUSY"; as_session 32 "$AS_BUSY"; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+jq -cn --arg h "$(as_handle 31)" '{ok:true,result:{terminal:{handle:$h,status:"running",tail:["Starting Claude Code..."]}}}' >"$AS_SCREENS/$(as_handle 31).json"
+as_session 31 | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+as_run || fail "runner run"
+assert_eq "0" "$(as_sends)" "no resume while the prompt line is not on screen"
+AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason)"' "$AS_HIST" | sort | tr '\n' ' ')"
+assert_eq "31=입력 줄을 읽지 못함 32=세션을 찾지 못함 " "$AS_SKIPS" "unreadable and missing targets are recorded once"
+rm -f "$AS_SCREENS/$(as_handle 31).json"
+as_run || fail "runner run"
+assert_eq "1" "$(as_sends)" "the resume goes once the prompt is back"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 31)" "the restarted session is resumed"
+pass "A7b resume waits for the prompt line and records missing targets"
+
 # A8: `claude agents --json`에 busy 세션이 있고 미루기가 켜져 있으면(보드 세션 파일은 비어 있어도) 30분 안에는 select 0번,
 # 미루기 시작을 30분 전으로 돌리면 1번.
 as_reset
@@ -400,7 +420,7 @@ if command -v node >/dev/null 2>&1; then
     console.log([visibleStabs({ account_switch: { supported: false } }), visibleStabs({ account_switch: { supported: true } }), visibleStabs(null)].map((l) => l.map(([k]) => k).join(",")).join(" "));`)')"
   assert_eq "work,harness,autofix,skills,personal work,harness,autofix,skills,personal work,harness,autofix,skills,personal" "$AS_OUT" "the personal tab always shows"
 fi
-assert_contains "$(<"$ROOT/scripts/board/template.html")" "이 기능은 지금 Orca에서만 동작합니다" "the template explains the unsupported state"
+assert_contains "$(<"$ROOT/scripts/board/template.html")" "지원하는 세션 호스트가 없습니다. Orca를 쓰거나 아래에서 자체 계정 제공자를 설치·등록하면 켤 수 있습니다." "the template explains the unsupported state"
 case "$(<"$ROOT/scripts/board/template.html")" in *orca_available*) fail "the template does not branch on orca_available" ;; esac
 pass "A3 personal tab always shows with an unsupported notice"
 
@@ -457,10 +477,31 @@ assert_eq "" "$(sed -n '/^def account_switch_save/,/^def /p' "$ROOT/scripts/boar
 assert_contains "$(<"$ROOT/scripts/board/account_host_orca.py")" '"account", "list"' "the Orca implementation owns the account calls"
 pass "G1 Orca calls stay behind the host interface"
 
+# H1(#781): homes는 primary·secondaries 순서로 {name, home, needs_sign_in, usage}만 내고 select를 부르지 않는다.
+# 설정이 없거나 호스트가 없으면 []와 exit 0. 러너의 한도 계정 재시도가 읽는다.
+as_reset
+as_accounts a rl 40 10/20
+as_model '.accounts[1].needsSignIn = true'
+as_settings true 0
+AS_H1="$(as_run homes)" || fail "homes exits 0"
+assert_eq "a@example.com|$AS_PRI_HOME|false|null;b@example.com|$AS_B_HOME|true|40;c@example.com|$AS_C_HOME|false|20" \
+  "$(jq -r 'map("\(.name)|\(.home)|\(.needs_sign_in)|\(.usage)") | join(";")' <<<"$AS_H1")" "homes lists primary then secondaries with home, sign-in, and usage"
+assert_eq "0" "$(as_selects)" "homes never selects an account"
+assert_not_file "$AS_STATE" "homes writes no state"
+rm -f "$AS_CFG"
+assert_eq "[]" "$(as_run homes)" "homes without settings prints []"
+as_settings true 0
+assert_eq "[]" "$(AS_ORCA=/nonexistent/orca as_run homes)" "homes without a host prints []"
+AS_RC=0
+as_run nope >/dev/null 2>&1 || AS_RC=$?
+assert_eq "2" "$AS_RC" "an unknown subcommand is a usage error"
+assert_contains "$(as_run nope 2>&1 || true)" "detect|homes" "usage lists homes"
+pass "H1 homes lists the configured account folders read-only"
+
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
-  "$ROOT/skills/setup/SKILL.md" "$ROOT/changelog.d/738-account-switch.md" \
+  "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" \
   "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 

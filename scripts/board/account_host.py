@@ -1,7 +1,8 @@
 """계정 자동 전환(#738)의 호스트 경계 — 인터페이스·등록부·감지(표준 라이브러리만).
 
 전환 규칙·설정·이력(account_switch.py)과 보드 화면·API는 이 모듈의 인터페이스만 본다. 실제 호스트 CLI를 부르는 코드는
-구현 모듈(`account_host_<이름>.py`) 안에만 둔다. 지금 구현은 Orca 하나(account_host_orca.py)다.
+구현 모듈(`account_host_<이름>.py`) 안에만 둔다. 지금 구현은 Orca(account_host_orca.py)와 Orca 없이 계정 폴더로 나누는
+자체 계정 제공자(account_host_local.py, #780) 둘이고, REGISTRY 순서대로 처음 감지된 것 하나만 쓴다 — Orca가 있으면 Orca다.
 다른 세션 호스트를 지원하려면 같은 모양의 `detect() -> Host | None`을 가진 모듈을 하나 더 두고 REGISTRY에 이름을 넣는다.
 
 - AccountProvider: 계정 목록·사용량 조회(`usage`)와 계정 선택(`select`).
@@ -16,18 +17,24 @@ DIR = os.path.dirname(os.path.abspath(__file__))
 if DIR not in sys.path:
     sys.path.insert(0, DIR)
 
-REGISTRY = ("account_host_orca",)
+REGISTRY = ("account_host_orca", "account_host_local")
 
 
 class AccountProvider:
-    """계정 제공자. list()는 {accounts:[{id, email, label, name, usage, needs_sign_in, home}], active} 또는 None(조회 실패)."""
+    """계정 제공자. list()는 {accounts:[{id, email, label, name, usage, needs_sign_in, home}], active} 또는 None(조회 실패).
+    구현은 계정 항목에 usage_estimated·usage_at을 더할 수 있다. select_unavailable은 select가 없을 때 화면에 보일 이유(없으면 None)."""
     capabilities = ()
+    select_unavailable = None
 
     def list(self):
         raise NotImplementedError
 
     def select(self, account_id):
         raise NotImplementedError
+
+    def default_home(self):
+        """CLAUDE_CONFIG_DIR 없이 부른 claude가 실제로 쓰는 계정 폴더(호스트가 바꿔 넣는 경우), 모르면 None."""
+        return None
 
 
 class SessionController:
