@@ -4,6 +4,17 @@
 # shellcheck disable=SC2034  # 여기서 정한 값은 영역 파일이 쓴다
 set -euo pipefail
 
+# 호스트 자동화·개인 설정 env를 비운다(#805). 무인 러너(issue-auto·harvest·sync·autofix·auto-merge·workflow-driver)는
+# 재귀·무인 표시(HM_HARVEST_RUNNING·HM_INTERNAL_SESSION·AI_HARNESS_HEADLESS)와 ~/.ai-harness/config에서 읽은
+# 개인 설정(HM_APPROVAL·HM_DELIVERY_LEVEL_REPOS·HM_AUTOFIX_REPOS·HM_*_AUTO_MERGE 등)을 export한 채 검사를 돌린다.
+# 이름별 목록은 새 키가 생길 때마다 새므로 접두사 전체를 비워 결과를 사람 실행과 같게 한다.
+# HM_TEST_*는 run.sh가 넘기는 실행 값이라 남긴다. 아래에서 export하는 테스트 기본값과 블록이 명령 앞에 넣는 값은
+# 이 뒤라 그대로 쓰인다. 이 값이 필요한 블록은 직접 넣는다.
+for _hm_var in $(compgen -e); do
+  case "$_hm_var" in HM_TEST_*) ;; HM_*|AI_HARNESS_*) unset "$_hm_var" ;; esac
+done
+unset _hm_var
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-tests.XXXXXX")"
 TESTS=0
@@ -152,17 +163,6 @@ PROJECT_REPO="$TEST_TMP/repos/service"
 PROJECT_WORKTREE="$TEST_TMP/worktrees/service-NMRS-999"
 HARNESS_METRICS_DIR="$TEST_TMP/lib-data"
 export HARNESS_METRICS_DIR
-# 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)는 재귀·무인 표시(#805)와 개인 설정(~/.ai-harness/config의
-# HM_AUTOFIX_REPOS·HM_APPROVAL·HM_DELIVERY_LEVEL·자동 병합 스위치 등)을 export해 넘긴다. 설정 파일에 없는 키를
-# 환경변수로 채우는 user_config가 이 값을 섞으면 러너 안에서 돌린 결과가 사람 실행과 달라진다.
-# run.sh가 넘기는 HM_TEST_*만 남기고 모두 비운다. 이 값이 필요한 블록은 직접 넣는다.
-for _hm_var in $(compgen -e); do
-  case "$_hm_var" in
-    HM_TEST_*) ;;
-    HM_* | AI_HARNESS_*) unset "$_hm_var" ;;
-  esac
-done
-unset _hm_var
 # SessionStart가 실제 ~/.claude 전체를 백그라운드 backfill하지 않게 기본 비활성화. 전용 테스트만 켠다.
 export HM_BACKFILL_INTERVAL_HOURS=0
 export HM_AUTO_WORKTREE_DIR="$TEST_TMP/auto-worktrees"
