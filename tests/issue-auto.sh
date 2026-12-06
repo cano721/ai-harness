@@ -727,4 +727,83 @@ for _ in 1 2 3; do ia_counted 0 >/dev/null; done
 assert_eq 3 "$(ia_calls)" "TTL=0 lists the repos on every status"
 pass "issue-auto status caches the repo list within the TTL"
 
+# A-close-review(#838) 사람 리뷰 경로(needs-review → MERGED)는 라벨만 done으로 바꾸고 끝내지 않고 이슈도 닫는다 — develop 병합은 Closes #N이 이슈를 닫지 못한다.
+ia_reset
+ia_issue 301 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]' "$(ia_labels 301)" "needs-review before merge (close case)"
+printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 301)" "done label after the PR merged (close case)"
+assert_eq "done" "$(ia_rec 301 .status)" "record done (close case)"
+assert_eq 1 "$(grep -c '^issue close 301 ' "$IA_STUB/gh.log" || true)" "the merged PR's issue is closed once"
+assert_contains "$(grep '^issue close 301 ' "$IA_STUB/gh.log" || true)" "--reason completed" "closed as completed"
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 301) | .state' "$IA_STUB/issues.json")" "the issue is CLOSED"
+pass "issue-auto closes the issue when a human-reviewed PR is merged"
+
+# A-close-already(#838) 이미 닫힌 이슈에는 issue close를 부르지 않고 라벨만 done으로 바꾼다.
+ia_reset
+ia_issue 302 alice "" "$ACC"
+ia run >/dev/null 2>&1
+printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
+ia_edit_issue 302 '.state = "CLOSED"'
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 302)" "closed issue relabeled done (already closed)"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "an already closed issue is not closed again"
+pass "issue-auto skips the close call for an already closed issue"
+
+# A-untracked(#838) state.json 기록 없이 pr-open 라벨만 남은 이슈: 병합된 PR 본문이 Closes #N이면 done + 닫기. 번호만 비슷한(#500) 본문은 건드리지 않는다.
+ia_reset
+ia_issue 50 alice "harness:pr-open" "$ACC"
+printf '[{"url":"https://github.com/acme/svc/pull/70","body":"Closes #50","state":"MERGED","baseRefName":"develop"}]\n' >"$IA_STUB/prs-list.json"
+ia sync >/dev/null 2>&1 || true
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 50) | .state' "$IA_STUB/issues.json")" "an untracked pr-open issue is closed after its PR merged"
+assert_eq '["harness:done"]' "$(ia_labels 50)" "the untracked issue is relabeled done"
+assert_contains "$(cat "$IA_STUB/pr-search.log" 2>/dev/null)" "50 in:body" "merged PRs are searched by the issue number"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null)" '"event":"merged_untracked"' "merged_untracked is logged"
+ia_reset
+ia_issue 51 alice "harness:needs-review" "$ACC"
+printf '[{"url":"https://github.com/acme/svc/pull/71","body":"Closes #500","state":"MERGED","baseRefName":"develop"}]\n' >"$IA_STUB/prs-list.json"
+ia sync >/dev/null 2>&1 || true
+assert_eq OPEN "$(jq -r '.[] | select(.number == 51) | .state' "$IA_STUB/issues.json")" "a PR that closes #500 does not close #51"
+assert_eq '["harness:needs-review"]' "$(ia_labels 51)" "the label of #51 is untouched"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "no close call for a different issue number"
+pass "issue-auto syncs untracked labelled issues by the merged PR body"
+
+# A-sync-no-launch(#838) sync 하위 명령은 기록 동기화만 한다 — queued 이슈가 있어도 러너를 띄우지 않고 새 이슈를 스캔하지 않으며 last_tick은 남긴다.
+ia_reset
+ia_issue 60 alice "harness:queued" "$ACC"
+ia_issue 61 alice "" "$ACC" 2026-11-03T00:00:00Z
+jq '.issues["acme#60"] = {project:"acme", id:"60", status:"queued", queued_at:"2026-11-02T00:00:00Z"}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+rc=0; ia sync >/dev/null 2>&1 || rc=$?
+assert_eq 0 "$rc" "sync exits 0"
+assert_eq 0 "$(ia_starts)" "sync never starts the runner"
+assert_eq null "$(ia_rec 61 .status)" "sync does not scan new issues"
+[[ ! -s "$IA_STUB/gh-search.log" ]] || fail "sync must not search issues: $(cat "$IA_STUB/gh-search.log")"
+[[ "$(ia status | jq -r '.last_tick // ""')" =~ $ISO_RE ]] || fail "sync records last_tick ($(ia status | jq -c .last_tick))"
+ia_reset
+rm -f "$IA_DATA/config"
+ia_issue 62 alice "harness:pr-open" "$ACC"
+ia sync >/dev/null 2>&1 || true
+assert_eq "" "$(cat "$IA_STUB/gh.log")" "sync while off makes no gh call"
+pass "issue-auto sync only syncs records and never launches"
+
+# A-backfill-active(#838) 사용자가 계속 활동 중이라 LLM 단계가 never_idle로 넘어가도 backfill-due worker는 issue-auto.sh sync를 부른다(병합된 PR 이슈 닫기).
+ia_tick_active() { # $1=data dir — 방금 활동한 세션 파일이 있고 대기 상한 0이라 llm_steps_ready가 바로 never_idle로 넘긴다
+  mkdir -p "$1" "$TEST_TMP/ia-claude/proj"
+  printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme\n' >"$1/config"
+  printf '{"timestamp":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >"$TEST_TMP/ia-claude/proj/active.jsonl"
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$1" HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/ia-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/ia-codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0 PATH="$IA_STUB/bin:$PATH" \
+    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos-marker" "$ROOT/scripts/backfill-due.sh" --worker >/dev/null 2>&1
+  rm -f "$TEST_TMP/ia-claude/proj/active.jsonl"
+}
+rm -f "$IA_STUB/repos-called"
+ia_tick_active "$TEST_TMP/ia-tick-active"
+assert_contains "$(cat "$TEST_TMP/ia-tick-active/logs/schedule.jsonl" 2>/dev/null)" '"reason":"never_idle"' "the LLM steps were skipped as never_idle"
+assert_file "$IA_STUB/repos-called"
+pass "backfill-due syncs issue records even while the user is active"
+
 finish_tests

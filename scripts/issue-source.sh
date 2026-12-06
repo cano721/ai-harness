@@ -11,6 +11,8 @@
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
 #   status <ref>                   선행 확인용 {id,source,open}. 읽지 못하면 exit 3, command 출처는 exit 5
+#   close <ref>                    GitHub: 열린 이슈를 completed로 닫는다 {closed:true}, 이미 닫혔으면 {closed:false,reason:"already"}.
+#                                  Jira·command 출처는 exit 5 — 완료 전환은 조직 workflow마다 달라 이름 없이 고르지 않는다
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
 #   comments <ref> [--since <ISO>] [{id,author,author_id,body,created}] — author_id는 fetch와 같은 식별자(허용 작성자 판정용)
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
@@ -32,6 +34,7 @@ usage:
   issue-source.sh candidates --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
   issue-source.sh status <ref>
+  issue-source.sh close <ref>
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
@@ -316,6 +319,17 @@ gh_status() {
   raw="$(gh_view state)"
   jq -ce --arg id "$REF_ID" '(.state // "" | tostring | ascii_upcase) as $s | if $s == "" then empty
     else {id: $id, source: "github", open: ($s != "CLOSED")} end' <<<"$raw" 2>/dev/null || die "GitHub 이슈 상태를 읽지 못했습니다: $GH_REPO#$REF_ID" 3
+}
+
+# 기준 브랜치가 기본 브랜치가 아니면(develop 병합) PR 본문의 Closes #N이 이슈를 닫지 않아 감시 큐가 직접 닫는다(#838).
+gh_close() {
+  local raw=""
+  raw="$(gh_view state)"
+  if [[ "$(jq -r '(.state // "") | ascii_upcase' <<<"$raw" 2>/dev/null)" == CLOSED ]]; then
+    jq -cn '{closed: false, reason: "already"}'; return 0
+  fi
+  gh issue close "$REF_ID" --repo "$GH_REPO" --reason completed >/dev/null || die "gh issue close 실패: $GH_REPO#$REF_ID" 3
+  jq -cn '{closed: true}'
 }
 
 gh_candidates() {
@@ -680,6 +694,12 @@ case "$action" in
     need_ref "$1"
     [[ "$REF_SOURCE" != command ]] || die "command 출처는 status(선행 확인)를 지원하지 않습니다" 5
     dispatch status
+    ;;
+  close)
+    [[ $# -eq 1 ]] || usage
+    need_ref "$1"
+    [[ "$REF_SOURCE" == github ]] || die "$REF_SOURCE 출처는 close를 지원하지 않습니다" 5
+    dispatch close
     ;;
   comment)
     [[ $# -eq 2 ]] || usage

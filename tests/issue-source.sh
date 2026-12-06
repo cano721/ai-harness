@@ -510,4 +510,23 @@ assert_eq 2 "$rc" "unknown subcommand"
 assert_contains "$err" "usage" "unknown subcommand usage"
 pass "issue-source usage errors"
 
+# 17(#838). close <ref>: 열린 GitHub 이슈는 gh issue close --reason completed로 닫고, 이미 닫힌 이슈는 부르지 않으며, Jira·command 출처는 지원하지 않는다(exit 5).
+is_reset_logs
+printf '{"number":42,"state":"OPEN"}\n' >"$TEST_TMP/gh-close-open.json"
+printf '{"number":42,"state":"CLOSED"}\n' >"$TEST_TMP/gh-close-done.json"
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-close-open.json" is_run close 42 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "close of an open issue exits 0"
+assert_eq true "$(jq -r .closed <<<"$out" 2>/dev/null)" "close reports closed:true"
+assert_contains "$(cat "$IS_STUB/gh.log")" "issue close 42 --repo acme/svc --reason completed" "close calls gh issue close as completed"
+is_reset_logs
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-close-done.json" is_run close 42 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "close of a closed issue exits 0"
+assert_eq 'false|already' "$(jq -r '"\(.closed)|\(.reason)"' <<<"$out" 2>/dev/null)" "close reports already closed"
+assert_eq 0 "$(grep -c '^issue close ' "$IS_STUB/gh.log" || true)" "an already closed issue is not closed again"
+is_local '{"source":"command","command":"tracker.sh"}'
+rc=0; is_run close 7 >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "command source cannot close"
+is_local_rm
+pass "issue-source close"
+
 finish_tests

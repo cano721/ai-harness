@@ -22,6 +22,11 @@ EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$"))
 arg() { local want="$1" prev="" a=""; shift; for a in "$@"; do [[ "$prev" == "$want" ]] && { printf '%s' "$a"; return; }; prev="$a"; done; }
 case "$1 $2" in
   "issue list")
+    lab="$(arg --label "$@")"
+    if [[ -n "$lab" ]]; then # 라벨 조회(기록 없는 라벨 이슈 동기화)는 검색 로그를 늘리지 않는다
+      printf '%s\n' "$lab" >>"$IA_STUB/gh-label.log"
+      jq --arg l "$lab" '[.[] | select(.state == "OPEN") | select(any(.labels[]?; .name == $l))]' "$DB"; exit 0
+    fi
     q="$(arg --search "$@")"; lim="$(arg --limit "$@")"
     printf '%s\n' "$q" >>"$IA_STUB/gh-search.log"
     since="$(sed -n 's/.*updated:>=\([^ ]*\).*/\1/p' <<<"$q")"
@@ -43,6 +48,11 @@ case "$1 $2" in
       | map(if (.number | tostring) == $n then
           .labels = ([.labels[] | select(.name as $x | $r | index($x) | not)] + [$a[] | {name: .}] | unique_by(.name)) | .updatedAt = $now
         else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+  "issue close")
+    jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+  "pr list")
+    printf '%s\n' "$(arg --search "$@")" >>"$IA_STUB/pr-search.log"
+    cat "$IA_STUB/prs-list.json" 2>/dev/null || echo '[]' ;;
   "issue comment")
     f="$(arg --body-file "$@")"
     printf '%s\t%s\n' "$3" "$(head -n 1 "$f")" >>"$IA_STUB/comments.log"
@@ -142,7 +152,7 @@ ia_conf() { # 기본 설정 + 추가 줄
 ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
-  rm -f "$IA_STUB"/{gh.log,gh-search.log,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
+  rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
   rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count}
   rm -rf "$IA_DATA/auto-merge"
   touch "$IA_STUB/gh.log" "$IA_STUB/runner.log" "$IA_STUB/comments.log" "$IA_STUB/gh-labels"
