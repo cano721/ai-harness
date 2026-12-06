@@ -14,7 +14,7 @@ review_run() { # scenario → 커밋 안 된 변경을 검토하기 시작한다
 }
 review_run rv_clean
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a review without blocking findings is done"
-assert_eq "scope read-only schema=yes;inspect read-only schema=yes;" "$(tr '\n' ';' <"$FAKE_LOG")" "the initial review is read-only"
+assert_eq "scope read-only schema=yes;inspect workspace-write schema=yes add-dir=yes;" "$(tr '\n' ';' <"$FAKE_LOG")" "the initial review runs commands and keeps its evidence in the run directory"
 assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(run_state .diff_base)" "the review measures the change from the base the scope node named"
 new_driver_repo rv_empty
 driver start --workflow review --runtime codex --request "review my uncommitted change"

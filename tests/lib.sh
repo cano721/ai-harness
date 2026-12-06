@@ -152,6 +152,17 @@ PROJECT_REPO="$TEST_TMP/repos/service"
 PROJECT_WORKTREE="$TEST_TMP/worktrees/service-NMRS-999"
 HARNESS_METRICS_DIR="$TEST_TMP/lib-data"
 export HARNESS_METRICS_DIR
+# 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)는 재귀·무인 표시(#805)와 개인 설정(~/.ai-harness/config의
+# HM_AUTOFIX_REPOS·HM_APPROVAL·HM_DELIVERY_LEVEL·자동 병합 스위치 등)을 export해 넘긴다. 설정 파일에 없는 키를
+# 환경변수로 채우는 user_config가 이 값을 섞으면 러너 안에서 돌린 결과가 사람 실행과 달라진다.
+# run.sh가 넘기는 HM_TEST_*만 남기고 모두 비운다. 이 값이 필요한 블록은 직접 넣는다.
+for _hm_var in $(compgen -e); do
+  case "$_hm_var" in
+    HM_TEST_*) ;;
+    HM_* | AI_HARNESS_*) unset "$_hm_var" ;;
+  esac
+done
+unset _hm_var
 # SessionStart가 실제 ~/.claude 전체를 백그라운드 backfill하지 않게 기본 비활성화. 전용 테스트만 켠다.
 export HM_BACKFILL_INTERVAL_HOURS=0
 export HM_AUTO_WORKTREE_DIR="$TEST_TMP/auto-worktrees"
@@ -161,13 +172,6 @@ export HM_SETUP_HINT=0
 export HM_IMPACT_HINT=0
 export HM_CLAUDE_SKILLS_DIR="$TEST_TMP/global-skills/claude" HM_CODEX_SKILLS_DIR="$TEST_TMP/global-skills/codex"
 export HARNESS_CLAUDE_JSON="$TEST_TMP/claude.json"  # 보드 새 세션 저장소 후보가 실제 ~/.claude.json을 읽지 않게
-# 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)가 export하는 재귀·무인 표시를 비운다(#805).
-# HM_HARVEST_RUNNING은 harvest/autofix sweep을, HM_INTERNAL_SESSION은 driver merge와 collect를 끊는다.
-# AI_HARNESS_HEADLESS는 같은 러너 표시 묶음이고 pr-delivery-guard·permission-hook이 읽는다.
-# 러너 안에서 돌려도 사람 실행과 결과가 같게 한다. 이 값이 필요한 블록은 직접 넣는다.
-unset HM_HARVEST_RUNNING HM_INTERNAL_SESSION AI_HARNESS_HEADLESS
-# 개인 자동 병합 스위치도 러너가 export해 넘긴다. 끈 상태가 기본인 단언이 사용자 설정에 흔들리지 않게 비운다.
-unset HM_SYNC_AUTO_MERGE HM_HARVEST_AUTO_MERGE HM_ISSUE_AUTO_MERGE
 # shellcheck source=scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 
