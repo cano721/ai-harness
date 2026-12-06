@@ -717,6 +717,8 @@ assert_eq 'acme|local|["in-progress","in-review","blocked","needs-human"]|["prio
 printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme,beta\n' >"$IA_DATA/config"
 ia_counted 300 >/dev/null
 assert_eq 2 "$(ia_calls)" "an allowed project missing from the cache lists the repos again"
+ia_counted 300 >/dev/null
+assert_eq 2 "$(ia_calls)" "the same allowed list reuses the cache even when a project is not in the repo list"
 # shellcheck disable=SC2119  # 기본 설정만 쓴다
 ia_conf
 rm -f "$IA_CNT"

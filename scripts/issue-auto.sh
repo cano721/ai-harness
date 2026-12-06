@@ -133,20 +133,23 @@ allowed_rows() { # [$1=project] → JSON lines
   repo_rows 2>/dev/null | allowed_filter "$allowed" "${1:-}"
 }
 # status(읽기 전용 표시) 전용: 저장소 목록 명령은 세션 기록의 저장소를 모두 훑어 수 초 걸린다(#829).
-# TTL(초, 기본 300) 안이고 허용 project가 모두 들어 있으면 캐시를 쓴다. 실행 경로(tick 등)는 allowed_rows로 매번 새로 읽는다.
+# TTL(초, 기본 300, find -mmin이라 분 단위로 올림) 안이고, 캐시를 만들 때와 허용 목록이 같거나 허용 project가 모두 들어 있으면
+# 캐시를 쓴다. 허용 목록을 같이 적어 두므로 목록에 없는 project(오타·기록 없는 저장소)가 있어도 매번 다시 읽지 않는다.
+# 실행 경로(tick 등)는 allowed_rows로 매번 새로 읽는다.
 cached_allowed_rows() {
   local allowed="" cache="$IA_DIR/repos-cache.jsonl" ttl="${HM_ISSUE_AUTO_REPOS_TTL:-300}" rows="" tmp=""
   allowed="$(list_json "${HM_ISSUE_AUTO_REPOS:-}")"
   [[ "$allowed" != "[]" ]] || return 0
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=300
   if (( ttl > 0 )) && [[ -f "$cache" ]] && [[ -n "$(find "$cache" -mmin "-$(( (ttl + 59) / 60 ))" 2>/dev/null)" ]] \
-    && [[ "$(jq -sr --argjson a "$allowed" '[.[] | objects | .project] as $p | all($a[]; . as $x | $p | index($x))' "$cache" 2>/dev/null)" == true ]]; then
+    && { [[ "$(cat "$cache.allowed" 2>/dev/null)" == "$allowed" ]] \
+      || [[ "$(jq -sr --argjson a "$allowed" '[.[] | objects | .project] as $p | all($a[]; . as $x | $p | index($x))' "$cache" 2>/dev/null)" == true ]]; }; then
     allowed_filter "$allowed" <"$cache"
     return 0
   fi
   rows="$(repo_rows 2>/dev/null)" || rows=""
   if [[ -n "$rows" ]] && mkdir -p "$IA_DIR" 2>/dev/null && tmp="$(mktemp "$IA_DIR/repos-cache.XXXXXX" 2>/dev/null)"; then
-    if printf '%s\n' "$rows" >"$tmp" && mv -f "$tmp" "$cache"; then :; else rm -f "$tmp"; fi
+    if printf '%s\n' "$rows" >"$tmp" && mv -f "$tmp" "$cache"; then printf '%s' "$allowed" >"$cache.allowed" 2>/dev/null || true; else rm -f "$tmp"; fi
   fi
   printf '%s\n' "$rows" | allowed_filter "$allowed"
 }
