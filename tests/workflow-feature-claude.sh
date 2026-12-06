@@ -74,6 +74,11 @@ RV_CALL="$(jq -c 'select(.node == "review")' "$FAKE_CLAUDE_ARGS_LOG" | head -n 1
 rv_after() { jq -r --arg f "$1" '.args as $a | ($a | index($f)) as $i | if $i == null then "" else $a[$i + 1] end' <<<"$RV_CALL"; }
 assert_eq "Read,Grep,Glob,Bash" "$(rv_after --tools)" "a claude review session may run Bash besides the read tools"
 assert_eq "$RV_RUN_DIR/review-0" "$(rv_after --add-dir)" "a claude review session writes only under its evidence directory"
+# 지문 비교는 끝난 뒤에야 알아차린다. git 상태·원격을 바꾸는 명령은 세션에서 미리 거부한다(#834 리뷰).
+RV_DENY="$(jq -r '.args as $a | ($a | index("--disallowedTools")) as $i | if $i == null then "" else $a[$i + 1:] | join(" ") end' <<<"$RV_CALL")"
+for pat in "Bash(git stash*)" "Bash(git checkout*)" "Bash(git reset*)" "Bash(git commit*)" "Bash(git push*)" "Bash(gh pr merge*)" "Bash(gh pr comment*)"; do
+  assert_contains "$RV_DENY" "$pat" "a claude review session refuses $pat"
+done
 pass "claude review session: Bash tool and evidence directory"
 
 # 리뷰 프롬프트: diff 직접 확인, 관련 테스트·재현 직접 실행, 못 돌린 것과 이유 기록, 바뀐 동작을 설명하는 skills·docs 갱신 확인(#834). 키워드: git diff / run the relevant tests / reproduction / could not run / skills or docs.
@@ -84,6 +89,8 @@ assert_contains "$RV_PROMPT" "reproduction" "the review re-runs the reproduction
 assert_contains "$RV_PROMPT" "could not run" "the review records what it could not run and why"
 assert_contains "$RV_PROMPT" "skills" "the review checks that skills describing the changed behavior were updated"
 assert_contains "$RV_PROMPT" "skills or docs" "the review checks that skills or docs describing the changed behavior were updated"
+assert_contains "$RV_PROMPT" "Do not change git state" "the review is told not to change git state"
+assert_contains "$RV_PROMPT" "do not run the full suite" "the review runs only the tests for the changed areas"
 pass "review prompt: run tests, record what could not run, check skills and docs"
 
 # 리뷰 세션이 Bash를 받아도 작업 트리는 지문 비교가 지킨다 — claude 런에서도 exit 40으로 멈춘다(회귀 방지 안전망, 수정 전에도 통과할 수 있다).

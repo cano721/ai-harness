@@ -1359,6 +1359,16 @@ run_tee() { # log command... → 출력을 사람이 보는 stderr와 로그에 
 in_repo() { cd "$REPO" && "$@"; }
 # 권한 경계(#710)를 claude 인자·세션 환경으로 펼친다. guard 실행에서 처음 쓸 때 한 번만 읽는다(guard 없는 실행은 jq를 더 부르지 않는다).
 GUARD_ALLOW=() GUARD_DISALLOW=() GUARD_ENV=() GUARD_SETTINGS="" GUARD_LOADED=""
+# 명령을 실행하는 읽기 노드(리뷰·재현, #834)가 미리 거부할 명령. 작업 트리 지문 비교는 세션이 끝난 뒤에야 알아차리고
+# 브랜치·태그·stash·원격 쓰기는 지문에 잡히지 않는다 — 사용자 체크아웃 위에서 도는 리뷰가 미커밋 작업을 옮기거나 지우지 않게 한다.
+# 패턴은 사고성 실행을 막는 그물이고 우회를 막는 경계가 아니다(경계는 guard 실행의 허용 목록).
+READ_NODE_DENY=("Bash(git commit*)" "Bash(git checkout*)" "Bash(git switch*)" "Bash(git restore*)" "Bash(git reset*)"
+  "Bash(git stash*)" "Bash(git clean*)" "Bash(git branch*)" "Bash(git tag*)" "Bash(git config*)" "Bash(git push*)"
+  "Bash(git merge*)" "Bash(git rebase*)" "Bash(git cherry-pick*)" "Bash(git revert*)" "Bash(git am*)" "Bash(git apply*)"
+  "Bash(git update-ref*)" "Bash(git rm*)" "Bash(git mv*)" "Bash(git add*)"
+  "Bash(gh pr merge*)" "Bash(gh pr review*)" "Bash(gh pr comment*)" "Bash(gh pr create*)" "Bash(gh pr edit*)" "Bash(gh pr close*)"
+  "Bash(gh pr ready*)" "Bash(gh issue comment*)" "Bash(gh issue edit*)" "Bash(gh issue close*)" "Bash(gh issue create*)"
+  "Bash(gh api * -X *)" "Bash(gh api * --method *)" "Bash(gh api * -f *)" "Bash(gh api * -F *)" "Bash(gh api * --input *)")
 guard_load() {
   [[ -z "$GUARD_LOADED" ]] || return 0
   local kind value
@@ -1664,13 +1674,18 @@ run_agent() {
           args+=(--tools "Read,Grep,Glob,Bash")
         fi
         args+=(--permission-mode dontAsk --allowedTools "${GUARD_ALLOW[@]}")
-        ((${#GUARD_DISALLOW[@]} == 0)) || args+=(--disallowedTools "${GUARD_DISALLOW[@]}")
+        local deny=("${GUARD_DISALLOW[@]}")
+        # 읽기 노드는 허용 목록의 커밋·브랜치·push·PR 열기도 거부한다(거부가 허용보다 우선) — 리뷰가 판정 전에 내보내지 않게.
+        [[ "$writable" == true || "$network" == true ]] || deny+=("${READ_NODE_DENY[@]}")
+        ((${#deny[@]} == 0)) || args+=(--disallowedTools "${deny[@]}")
         args+=(--settings "$GUARD_SETTINGS")
       elif [[ "$writable" == true ]]; then
         args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent" --permission-mode acceptEdits --allowedTools "Bash")
       elif [[ "$commands" == true ]]; then
         # 재현·원격 CI 조회·화면 검증은 명령이 필요하다. 작업 트리를 바꾸면 run_node의 지문 비교가 멈춘다.
         args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --allowedTools "Bash")
+        # 네트워크 노드(원격 CI 조회·병합)는 gh 쓰기가 일이다. 그 밖의 명령 실행 읽기 노드는 git 상태·원격 쓰기를 미리 거부한다.
+        [[ "$network" == true ]] || args+=(--disallowedTools "${READ_NODE_DENY[@]}")
       else
         args+=(--tools "Read,Grep,Glob" --permission-mode dontAsk)
         # 읽기 노드도 외부 입력(에러 본문)을 읽는다. guard 실행이면 데이터 디렉토리·자격증명 읽기 금지를 같이 건다.
@@ -3319,7 +3334,7 @@ BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes serv
 
 # 리뷰 세션의 명령 실행(#834): 요약을 믿지 않고 diff·테스트·재현을 직접 돌린다. 산출물은 증거 디렉터리에만 둔다(쓰기는 지문 비교가 막는다).
 review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
-  printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run."
+  printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
 }
 
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
