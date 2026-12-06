@@ -54,7 +54,7 @@ say_in_claude "승인"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a typed approval lets the run reach done"
 assert_eq "claude-transcript" "$(run_state .approval.source)" "approval evidence is recorded"
-assert_eq "deliver workspace-write schema=;review read-only schema=yes;" "$(tail -n 2 "$FAKE_LOG" | tr '\n' ';')" "only delivery writes; review is read-only with a schema"
+assert_eq "deliver workspace-write schema=;review workspace-write schema=yes add-dir=yes;" "$(tail -n 2 "$FAKE_LOG" | tr '\n' ';')" "only delivery writes; review may run commands, keeps its evidence in the run directory, and has a schema"
 assert_contains "$(run_state .publish.skipped)" "does not allow the agent to commit" "without a permissive git_policy, publish is skipped"
 assert_eq "1" "$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "without a permissive git_policy, the runner never commits"
 

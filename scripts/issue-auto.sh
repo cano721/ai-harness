@@ -11,6 +11,9 @@
 #   병합은 auto-merge sweep(호스트 조건)이 한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
 #   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
+# done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
+# 큐 기록 없이 pr-open·needs-review 라벨만 남은 GitHub 이슈(수동 러너)도 병합된 PR 본문의 Closes #N으로 찾아 done + 닫기 한다.
+# PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 유휴 게이트 밖에서 매 회차 부른다.
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈가 다시 큐에 들어가고, `<prefix>skip`은 늘 제외한다.
@@ -68,6 +71,7 @@ usage:
                                      # 설정을 ~/.ai-harness/config에 쓴다(인자 없으면 현재 값만 보여 준다)
   issue-auto.sh candidates [--project <id>]   # 읽기 전용 미리보기: 저장소마다 대상·제외와 사유(라벨·커서·코멘트를 쓰지 않음)
   issue-auto.sh run                  # tick 한 회차(HM_ISSUE_AUTO=1일 때): 동기화 → 후보 판정 → 큐에서 하나 실행
+  issue-auto.sh sync                 # 동기화만(HM_ISSUE_AUTO=1일 때, LLM 없음): 진행 기록·PR 상태와 기록 없는 상태 라벨 이슈를 맞춘다
   issue-auto.sh status               # 설정·큐·진행 중·오늘 시작 수·커서
   issue-auto.sh runs [--limit N]     # 실행 기록(runs.jsonl)
   issue-auto.sh answer --run <run_id> --decide <ID>=<KEY|답|all=recommended>... [--decided-by <출처>]
@@ -122,12 +126,36 @@ repo_rows() { # 하네스 저장소 목록(JSON lines: repo, project, base, mani
 list_json() { printf '%s' "${1:-}" | jq -Rsc '[splits("[,]+") | gsub("^\\s+|\\s+$"; "") | select(. != "")]'; }
 # 대상은 사용자가 config의 HM_ISSUE_AUTO_REPOS(project_id)에 적은 저장소뿐이다. 세션 기록에 나온 아무 저장소나
 # 무인 실행을 일으키지 못하게 한다.
+allowed_filter() { # stdin 저장소 목록, $1=허용 project JSON 배열, [$2=project] → JSON lines
+  jq -c --arg p "${2:-}" --argjson allowed "$1" \
+    'select(type == "object" and (.project as $x | $allowed | index($x)) and ($p == "" or .project == $p))' 2>/dev/null
+}
 allowed_rows() { # [$1=project] → JSON lines
   local allowed=""
   allowed="$(list_json "${HM_ISSUE_AUTO_REPOS:-}")"
   [[ "$allowed" != "[]" ]] || return 0
-  repo_rows 2>/dev/null | jq -c --arg p "${1:-}" --argjson allowed "$allowed" \
-    'select(type == "object" and (.project as $x | $allowed | index($x)) and ($p == "" or .project == $p))' 2>/dev/null
+  repo_rows 2>/dev/null | allowed_filter "$allowed" "${1:-}"
+}
+# status(읽기 전용 표시) 전용: 저장소 목록 명령은 세션 기록의 저장소를 모두 훑어 수 초 걸린다(#829).
+# TTL(초, 기본 300, find -mmin이라 분 단위로 올림) 안이고, 캐시를 만들 때와 허용 목록이 같거나 허용 project가 모두 들어 있으면
+# 캐시를 쓴다. 허용 목록을 같이 적어 두므로 목록에 없는 project(오타·기록 없는 저장소)가 있어도 매번 다시 읽지 않는다.
+# 실행 경로(tick 등)는 allowed_rows로 매번 새로 읽는다.
+cached_allowed_rows() {
+  local allowed="" cache="$IA_DIR/repos-cache.jsonl" ttl="${HM_ISSUE_AUTO_REPOS_TTL:-300}" rows="" tmp=""
+  allowed="$(list_json "${HM_ISSUE_AUTO_REPOS:-}")"
+  [[ "$allowed" != "[]" ]] || return 0
+  [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=300
+  if (( ttl > 0 )) && [[ -f "$cache" ]] && [[ -n "$(find "$cache" -mmin "-$(( (ttl + 59) / 60 ))" 2>/dev/null)" ]] \
+    && { [[ "$(cat "$cache.allowed" 2>/dev/null)" == "$allowed" ]] \
+      || [[ "$(jq -sr --argjson a "$allowed" '[.[] | objects | .project] as $p | all($a[]; . as $x | $p | index($x))' "$cache" 2>/dev/null)" == true ]]; }; then
+    allowed_filter "$allowed" <"$cache"
+    return 0
+  fi
+  rows="$(repo_rows 2>/dev/null)" || rows=""
+  if [[ -n "$rows" ]] && mkdir -p "$IA_DIR" 2>/dev/null && tmp="$(mktemp "$IA_DIR/repos-cache.XXXXXX" 2>/dev/null)"; then
+    if printf '%s\n' "$rows" >"$tmp" && mv -f "$tmp" "$cache"; then printf '%s' "$allowed" >"$cache.allowed" 2>/dev/null || true; else rm -f "$tmp"; fi
+  fi
+  printf '%s\n' "$rows" | allowed_filter "$allowed"
 }
 
 # 조치 단계: HM_ISSUE_ACTION_REPOS의 <id>=triage|pr|merge(쉼표 구분), 없으면 pr.
@@ -171,6 +199,12 @@ set_label() { # $1=project $2=repo $3=key $4=id $5=state
   local err=""
   err="$(src "$2" set_state "$4" "$5" 2>&1 >/dev/null)" \
     || log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "${err:0:300}" '{state:$s,error:$e}')"
+}
+# 이슈 닫기도 같은 관례다. 닫기를 지원하지 않는 출처(어댑터 exit 5: Jira·command)는 done 라벨만 남긴다.
+close_issue() { # $1=project $2=repo $3=key $4=id
+  local err="" rc=0
+  err="$(src "$2" close "$4" 2>&1 >/dev/null)" || rc=$?
+  (( rc == 0 || rc == 5 )) || log_event "$1" close_error "$3" "$(jq -cn --arg e "${err:0:300}" '{error:$e}')"
 }
 post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
   local file="" err=""
@@ -332,6 +366,7 @@ sync_records() { # $1=허용 저장소 rows
         case "$st" in
           MERGED)
             set_label "$project" "$repo" "$key" "$id" 'done'
+            close_issue "$project" "$repo" "$key" "$id"
             rec_set "$key" '{status:"done", result:"merged", finished_at:$now}' || true
             log_event "$project" merged "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
             ;;
@@ -359,6 +394,48 @@ sync_records() { # $1=허용 저장소 rows
     | [.key, (.value.project // ""), (.value.id // ""), .value.status, (.value.pr // ""), ((.value.worker_pid // "") | tostring)] | @tsv')"
 }
 
+# 기록 없는 상태 라벨 이슈(#838): 수동 `start --issue` 러너는 큐 기록 없이 pr-open·needs-review 라벨만 남긴다.
+# GitHub 출처만 본다 — 열린 이슈를 상태 라벨(실효 이름)로 읽고, 병합된 PR 중 본문에 닫기 키워드 + #N(또는 owner/repo#N)이
+# 단어 경계로 맞는 것이 있으면 done + 닫기. closingIssuesReferences는 기본 브랜치 대상 PR에만 채워져 develop 병합에서 비어 있다.
+SYNC_LABELED_MAX=20
+sync_labeled() { # $1=허용 저장소 rows
+  local rows="$1" row="" project="" repo="" slug="" lab="" list="" n="" key="" prs="" pr="" left="$SYNC_LABELED_MAX"
+  local -a rflag=()
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    (( left > 0 )) || return 0
+    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    source_info "$repo" || continue
+    [[ "$SRC_KIND" == github ]] || continue
+    # 저장소 이름은 설정의 repo, 없으면 gh가 사용자 저장소의 origin으로 정한다(어댑터 기본 출처와 같다).
+    slug="$(src "$repo" config 2>/dev/null | jq -r '.repo // "" | select(test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"))' 2>/dev/null)"
+    rflag=()
+    [[ -z "$slug" ]] || rflag=(--repo "$slug")
+    list=""
+    for lab in "$(jq -r '.state_labels["pr-open"] // empty' <<<"$SRC_SETTINGS")" "$(jq -r '.state_labels["needs-review"] // empty' <<<"$SRC_SETTINGS")"; do
+      [[ -n "$lab" ]] || continue
+      list+="$( (cd "$repo" && gh issue list ${rflag[@]+"${rflag[@]}"} --state open --label "$lab" --json number --limit "$SYNC_LABELED_MAX") 2>/dev/null \
+        | jq -r '.[]?.number // empty' 2>/dev/null)"$'\n'
+    done
+    while IFS= read -r n; do
+      [[ "$n" =~ ^[0-9]+$ ]] || continue
+      (( left > 0 )) || return 0
+      key="$project#$n"
+      [[ "$(state_get | jq -r --arg k "$key" '.issues | has($k)')" != true ]] || continue
+      left=$(( left - 1 ))
+      prs="$( (cd "$repo" && gh pr list ${rflag[@]+"${rflag[@]}"} --state merged --search "$n in:body" --json url,body,state,baseRefName --limit 20) 2>/dev/null)" || continue
+      pr="$(jq -r --arg n "$n" --arg slug "$slug" '
+        ($slug | gsub("\\."; "\\.")) as $s
+        | ("\\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\\s+" + (if $s == "" then "" else "(" + $s + ")?" end) + "#" + $n + "\\b") as $re
+        | first(.[]? | select((.state // "MERGED" | ascii_upcase) == "MERGED") | select((.body // "") | test($re; "i")) | .url // "") // empty' <<<"$prs" 2>/dev/null)"
+      [[ -n "$pr" ]] || continue
+      set_label "$project" "$repo" "$key" "$n" 'done'
+      close_issue "$project" "$repo" "$key" "$n"
+      log_event "$project" merged_untracked "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
+    done <<<"$(printf '%s' "$list" | awk 'NF && !seen[$0]++')"
+  done <<<"$rows"
+}
+
 # ── 자동 병합 관문·병합 뒤 검증(#717) ────────────────────────────────────────
 AM_RUNS_FILE="$HM_DATA_DIR/harvest-auto/runs.jsonl"
 AM_PENDING_DIR="$HM_DATA_DIR/auto-merge/pending"
@@ -368,6 +445,7 @@ SMOKE_TIMEOUT_MIN=15
 
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
 # 결정적 규칙(공백 정규화 일치, covered_by가 비어 있지 않을 때만 충족, done이 아니면 모두 미충족)으로 계산한다.
+# 기준마다 원문 행이 있는지는 driver brief 노드(issue_acceptance_gap)가 승인 전에 강제한다(#828). 판정 규칙을 바꾸면 양쪽을 함께 바꾼다.
 issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, met}]}
   local bf="$2"
   [[ -n "$bf" && -f "$bf" ]] || bf=/dev/null
@@ -563,6 +641,7 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
     remove_clone "$dir"
   fi
   set_label "$project" "$repo" "$key" "$id" 'done'
+  close_issue "$project" "$repo" "$key" "$id"
   post_comment "$project" "$repo" "$key" "$id" "$(verify_text 통과 "$pr" "$mc" "$lines")"
   rec_set "$key" '{status:"done", result:"merged", finished_at:$now}' || true
   log_event "$project" post_merge_verified "$key" "$(jq -cn --arg u "$pr" --arg mc "$mc" --arg l "${level:-}" '{pr:$u, merge_commit:$mc, level:$l}')"
@@ -646,20 +725,34 @@ launch_next() { # $1=허용 저장소 rows
   fi
 }
 
-command_tick() {
-  [[ "${HM_ISSUE_AUTO:-0}" == "1" ]] || return 0
+TICK_ROWS=""
+tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_tick. 돌지 않을 회차면 1
+  [[ "${HM_ISSUE_AUTO:-0}" == "1" ]] || return 1
   # 무인 실행 안(러너 노드·harvest 세션)에서 불리면 큐를 돌리지 않는다.
-  [[ -z "${HM_HARVEST_RUNNING:-}" && -z "${HM_INTERNAL_SESSION:-}" ]] || return 0
-  local rows="" row=""
-  rows="$(allowed_rows)"
-  [[ -n "$rows" ]] || return 0
+  [[ -z "${HM_HARVEST_RUNNING:-}" && -z "${HM_INTERNAL_SESSION:-}" ]] || return 1
+  TICK_ROWS="$(allowed_rows)"
+  [[ -n "$TICK_ROWS" ]] || return 1
   mkdir -p "$IA_DIR"
-  hm_acquire_lock "$TICK_LOCK" 1 || return 0
+  hm_acquire_lock "$TICK_LOCK" 1 || return 1
   trap 'hm_release_lock "$TICK_LOCK"' EXIT
   TICK_STARTED="$(now_iso)"
   # 마지막 확인 시각: 이벤트가 없는 회차도 남긴다(보드의 '마지막 확인').
   state_update '.last_tick = $now' || true
+}
+
+# 동기화만(LLM 없음): backfill-due가 유휴 게이트 밖에서 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
+command_sync() {
+  tick_begin || return 0
+  sync_records "$TICK_ROWS"
+  sync_labeled "$TICK_ROWS"
+}
+
+command_tick() {
+  local rows="" row=""
+  tick_begin || return 0
+  rows="$TICK_ROWS"
   sync_records "$rows"
+  sync_labeled "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
   # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다 — 같은 lock을 쓰므로 한 회차에 하나만 돈다.
   collect_decisions "$rows" || launch_next "$rows"
@@ -1204,7 +1297,7 @@ sources_json() {
       out+="$(jq -cn --arg p "$project" --arg e "$([[ "$rc" == 2 ]] && echo invalid_config || echo no_issue_source)" --arg m "$SRC_ERR" \
         '{project:$p, error:$e} + (if $m == "" then {} else {message:$m} end)')"$'\n'
     fi
-  done <<<"$(allowed_rows)"
+  done <<<"$(cached_allowed_rows)"
   printf '%s' "$out" | jq -sc '.'
 }
 
@@ -1340,6 +1433,7 @@ case "$command" in
   configure) command_configure "$@" ;;
   candidates) command_candidates "$@" ;;
   run) [[ $# -eq 0 ]] || usage; command_tick ;;
+  sync) [[ $# -eq 0 ]] || usage; command_sync ;;
   status) [[ $# -eq 0 ]] || usage; command_status ;;
   runs) command_runs "$@" ;;
   answer) command_answer "$@" ;;

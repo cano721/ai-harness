@@ -1,0 +1,12 @@
+{
+  "number": 42,
+  "url": "https://github.com/acme/svc/issues/42",
+  "title": "Add search to the list",
+  "body": "목록에 검색을 붙인다.\n\n## 수용 기준\n\n- [ ] 목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다.\n- [ ] 검색어가 없으면 전체 목록을 보여 준다. 결과가 없으면 안내 문구를 보인다.\n- [ ] 검색 기록은 서버에 저장하지 않는다. 브라우저를 닫으면 사라진다.\n",
+  "labels": [],
+  "author": {
+    "login": "alice"
+  },
+  "state": "OPEN",
+  "createdAt": "2026-11-02T10:00:00Z"
+}

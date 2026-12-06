@@ -126,19 +126,20 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
 
 | 항목 | 뜻 |
 |---|---|
-| 자동 전환 | 켜면 LaunchAgent `com.ai-harness.account-switch`가 5분마다 실행기(`scripts/board/account_switch.py`)를 부릅니다. 끄면 등록을 내립니다. 보드 창을 닫아도 돕니다 |
+| 자동 전환 | 켜면 LaunchAgent `com.ai-harness.account-switch`가 5분마다 실행기(`scripts/board/account_switch.py`)를 부릅니다. 끄면 등록을 내립니다. 보드 창을 닫아도 돕니다. 켜져 있던 것을 끌 때 지금 계정이 보조 계정이면 기본 계정으로 되돌립니다(기본 계정에 다시 로그인해야 하거나 찾지 못하면 그대로 두고 저장 결과 메시지로 알립니다. 설정은 그대로 저장됩니다) |
 | 기본 계정·보조 계정 | `orca account list`의 계정에서 고릅니다. 보조 계정은 위·아래 버튼으로 순서를 정합니다 |
 | 전환 임계값(%) | 기본 계정 사용량이 이 값 이상이면 보조 계정으로 바꿉니다 |
-| 보조 계정 사용 임계값(%) | 사용량이 이 값 미만인 보조 계정만 고릅니다. 쓰던 보조 계정이 이 값에 닿으면 다음 보조 계정으로 넘어가고, 갈 곳이 없으면 그대로 둡니다 |
+| 보조 계정 사용 임계값(%) | 사용량이 이 값 미만인 보조 계정만 고릅니다. 쓰던 보조 계정이 이 값에 닿으면 다음 보조 계정으로 넘어갑니다. 다른 보조 계정도 모두 찼으면 기본 계정 사용량이 전환 임계값 미만일 때 기본 계정으로 돌아가고, 그것도 아니면 그대로 둡니다 |
 | 기본 계정 복귀 임계값(%) | 보조 계정을 쓰는 동안 기본 계정 사용량이 이 값 미만이면 기본 계정으로 돌아갑니다. 전환 임계값보다 작아야 저장됩니다 |
-| 최소 유지 시간(분) | 마지막 전환 뒤 이 시간 안에는 어느 방향으로도 바꾸지 않습니다. 복귀 임계값 근처에서 사용량이 오르내려도 전환이 반복되지 않습니다 |
+| 최소 유지 시간(분) | 마지막 전환 뒤 이 시간 안에는 어느 방향으로도 바꾸지 않습니다. 사람이 직접 바꾼 것도 포함합니다. 복귀 임계값 근처에서 사용량이 오르내려도 전환이 반복되지 않습니다 |
+| 사용량 유효 시간(분) | 마지막 갱신(`updatedAt`) 뒤 이 시간이 지난 사용량은 "알 수 없음"으로 봅니다. 비우면 30분입니다. 5~1440. 켤 때 필수가 아니고, 이 키가 없는 기존 설정도 그대로 씁니다 |
 | 작업 중이면 전환 미루기 | 턴이 도는 세션이 있으면 전환을 미룹니다. 처음 미룬 뒤 30분(고정)이 지나면 더 기다리지 않고 바꿉니다. 턴이 도는지는 아래 "바쁜 세션 판단"을 따릅니다 |
 | 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다 |
 
-- 사용자가 Orca 상태줄에서 손으로 계정을 바꾼 경우에는 재개를 보내지 않습니다. 현재 계정이 기본·보조 계정 어느 쪽도 아니면 실행기는 계정을 바꾸지 않습니다.
+- 사용자가 Orca 상태줄에서 손으로 계정을 바꾸면 실행기가 다음 실행(5분 안)에 지난 실행과 다른 계정을 보고 직접 전환으로 기록하고(이력 '직접 전환'), 그때부터 최소 유지 시간 동안 덮어쓰지 않습니다. 설치 후 첫 실행은 기록만 하고 직접 전환으로 보지 않습니다. 직접 전환에는 재개를 보내지 않습니다. 현재 계정이 기본·보조 계정 어느 쪽도 아니면 실행기는 계정을 바꾸지 않습니다.
 - 설정은 `~/.ai-harness/account-switch.json`(권한 600)에 둡니다. 계정은 Orca의 ID가 아니라 이메일(없으면 라벨)로 저장하고 실행할 때마다 현재 ID를 다시 찾으므로, 계정을 다시 등록해 ID가 바뀌어도 설정이 유효합니다. 찾지 못한 계정은 건너뛰고 화면과 이력에 알립니다.
 - 상태와 이력은 `~/.ai-harness/account-switch/`(`state.json`·`history.jsonl`)에 둡니다. 화면은 최근 10건을 보입니다.
-- **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 세션(5시간)·주간 사용률 중 큰 값입니다. 둘 다 없거나 `ok`가 아니면(한도 초과·조회 실패 등) "알 수 없음"으로 보이고, 그 계정 때문에는 전환하지 않습니다(옮길 곳으로도 고르지 않습니다). 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
+- **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 사용률(`usedPercent`)이 있는 창 — 세션(5시간)·주간과 모델별 주간 한도(`fableWeekly` 등) — 중 큰 값입니다. 창이 없거나 `ok`가 아니면(한도 초과·조회 실패 등), 또는 갱신 시각(`updatedAt`)이 사용량 유효 시간보다 오래됐으면 "알 수 없음"으로 보고, 그 계정 때문에는 전환하지 않습니다(옮길 곳으로도 고르지 않습니다). `updatedAt`이 없는 응답은 값을 그대로 믿습니다. 예외는 기본 계정입니다: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(사용량을 정한 창의 `resetsAt`, 응답에 없으면 기본 계정 사용량을 마지막으로 알았을 때의 리셋 시각)이 지났을 때 기본 계정으로 돌아갑니다. 리셋 시각을 하나도 모르면 돌아가지 않습니다. 시각은 ISO 8601 문자열과 epoch 숫자를 모두 받습니다. 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
 - **바쁜 세션 판단**: 미루기와 재개 대상은 `claude agents --json`의 `status`(`busy`면 턴이 도는 중)로 봅니다. 상속한 환경(`CLAUDE_CONFIG_DIR`)으로 한 번, 기본·보조 계정의 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부릅니다. 이 판단은 세션 호스트와 무관합니다. 명령이 없거나 모두 실패하면 보드가 보는 세션 상태로 판단합니다. 재개는 호스트 터미널에 보내야 하므로 Orca 터미널에 붙은 세션 중 보드 세션 상태가 작업 중이거나 `claude agents`의 busy 항목과 pid·세션 id가 맞는 세션만 대상입니다.
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
 - 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
@@ -254,6 +255,7 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 - **후보(`candidates --since <ISO> [--by created|updated]`)** 는 `--by` 시각(기본 `created`)이 `--since` 이후인 이슈를 그 시각 오름차순으로 냅니다. GitHub는 검색어 `<by>:>=<since> sort:<by>-asc`로 **오름차순 앞 100건**만 받으므로, 더 있으면 부른 쪽이 커서를 그 페이지의 마지막 시각으로 옮겨 이어 읽습니다. Jira는 `ORDER BY <by> ASC`(페이지를 넘겨 끝까지)입니다. command 출처에는 `--by`를 넘기지 않습니다. 이슈 객체(`fetch`·`candidates`)에는 `created`·`updated`(UTC `YYYY-MM-DDTHH:MM:SSZ`, 없으면 빈 값)가 함께 옵니다. 작성자는 표시용 `author`와 바뀌지 않는 식별자 `author_id`(GitHub login, Jira 보고자 `accountId`, command는 출력의 `author_id`)로 함께 옵니다 — 허용 여부 판정에는 `author_id`를 씁니다.
 - **상태(`set_state`)** 는 `queued`·`working`·`pr-open`·`done`·`needs-info`·`needs-decision`·`needs-review`·`failed` 8개입니다. 그 밖의 값은 exit 2입니다. 상태 라벨은 `state_labels[<상태>]`, 없으면 `<접두어><상태>`(GitHub `harness:working`, Jira `harness-working`) 하나만 남기고 다른 상태 라벨(8개 상태 각각의 매핑 이름과 `<접두어><상태>` 이름 모두)은 뗍니다. `queued`·`needs-info`로 바꿀 때는 제어 라벨 `<접두어>retry`도 뗍니다(재판정한 뒤 같은 이슈가 반복해 들어가거나 기준 요청 코멘트가 반복되지 않게). Jira `working`은 statusCategory가 진행 중(indeterminate)인 전환도 함께 합니다. `done`은 라벨만 붙이고 이슈를 닫지 않습니다. 이미 완료된 이슈(GitHub 닫힘, Jira 완료 category)는 `done`일 때만 상태 라벨을 `done` 하나로 맞추고(PR 병합으로 닫힌 이슈에 `needs-review`가 남지 않게), 다른 상태로는 바꾸지 않습니다. GitHub는 붙일 상태 라벨이 저장소에 없으면 붙이기 전에 그 라벨을 만듭니다(`gh label create`, 라벨을 만들 권한이 필요). 이미 있는 라벨의 색·설명은 바꾸지 않습니다. Jira 라벨은 붙일 때 생기므로 따로 만들지 않습니다.
 - **선행(`depends_on`)·`status <ref>`**: 이슈 객체(`fetch`·`candidates`)에 선행 이슈 참조 배열 `depends_on`이 옵니다 — GitHub는 본문의 `Depends on #N`·`Blocked by #N`(대소문자 무관, 중복 제거)을 `"#N"`으로, Jira는 이슈 링크 중 "is blocked by"인 이슈 키(candidates 요청 fields에 `issuelinks`를 넣습니다), command 출처는 `[]`입니다. `status <ref>`는 `{"id","source","open":true|false}`를 냅니다(GitHub `gh issue view --json state`가 `CLOSED`면 닫힘, Jira statusCategory가 `done`이면 닫힘). 읽지 못하면(없는 이슈·권한) exit 3, command 출처는 지원하지 않아 exit 5입니다.
+- **`close <ref>`**: GitHub 이슈가 열려 있으면 `gh issue close --reason completed`로 닫고 `{"closed":true}`, 이미 닫혔으면 부르지 않고 `{"closed":false,"reason":"already"}`를 냅니다. Jira·command 출처는 완료 전환이 조직 workflow마다 달라 지원하지 않습니다(exit 5). 이슈 감시 큐가 연결 PR 병합을 확인한 뒤 부릅니다 — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 `Closes #N`이 이슈를 닫지 않기 때문입니다.
 - **Jira 자격증명**은 설정 파일에 두지 않습니다. `JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`을 프로세스 환경 → `~/.claude/settings.json`의 `env` → `~/.ai-harness/secrets.env`(`/setup`이 쓰는 파일) 순으로 찾습니다. GitHub는 `gh` 로그인을 씁니다.
 - **command 계약**: `<command> <동작> <인자...>`를 저장소 루트에서 실행합니다. `fetch <id>`는 이슈 객체(`created`·`updated`가 있으면 UTC Z로 맞춤), `candidates --since <ISO>`·`comments <id> [--since <ISO>]`는 배열을 JSON으로 냅니다. 빠진 키는 빈 값으로 채웁니다. `set_state`·`comment`·`link_pr`은 종료 코드를 그대로 돌려줍니다. command 설정이면 URL이 아닌 ref는 모두 command로 갑니다.
 

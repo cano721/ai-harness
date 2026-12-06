@@ -192,4 +192,43 @@ assert_eq '["harness:done"]|done' "$(ia_labels 133)|$(ia_rec 133 .status)" "huma
 if grep -q 'run list' "$IA_STUB/gh.log"; then fail "human review path does not verify"; fi
 pass "issue-auto human review path stays done on merge"
 
+# IA-9(#828). 수용 기준 대조 규칙은 그대로다: 기준마다 공백 정규화로 같은 criterion 행이 있고 covered_by가 비어 있지 않을 때만 met:true, done이 아니면 모두 false.
+# 기준을 문장마다 쪼갠 Brief는 행이 맞지 않아 false다(러너가 승인 전에 거부하므로 정상 경로에는 오지 않는다). 규칙 자체를 고정한다.
+IA_ACC_S1="목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다."
+IA_ACC_S2="검색어가 없으면 전체 목록을 보여 준다. 결과가 없으면 안내 문구를 보인다."
+IA_ACC_ARR="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[$a, $b]')"
+ia_acc_met() { # $1=번호 $2=runner status $3=map(JSON) → --acceptance의 met 목록(쉼표)
+  ia_reset
+  ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+  ia_mode "$(jq -cn --arg pr "$IA_PR" --arg st "$2" --argjson acc "$IA_ACC_ARR" --argjson m "$3" '{exit:0, status:$st, pr:$pr, acceptance:$acc, map:$m}')"
+  echo 'auto_merge_skipped too_many_files:12' >"$IA_STUB/am-reply"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  jq -r '[.criteria[].met] | map(tostring) | join(",")' <<<"$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+}
+IA_MAP_VERBATIM="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[{criterion:$a, covered_by:"AM-I1"}, {criterion:($b | gsub(" "; "  ")), covered_by:"AM-I2"}]')"
+IA_MAP_SPLIT='[{"criterion":"목록 화면에 검색 입력란이 보인다.","covered_by":"AM-I1"},{"criterion":"입력하면 결과가 바로 줄어든다.","covered_by":"AM-I1"},{"criterion":"검색어가 없으면 전체 목록을 보여 준다.","covered_by":"AM-I2"},{"criterion":"결과가 없으면 안내 문구를 보인다.","covered_by":"AM-I2"}]'
+IA_MAP_EMPTY_COVER="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[{criterion:$a, covered_by:"AM-I1"}, {criterion:$b, covered_by:""}]')"
+assert_eq "true,true" "$(ia_acc_met 140 "done" "$IA_MAP_VERBATIM")" "verbatim rows (whitespace aside) with covered_by make every criterion met"
+assert_eq "false,false" "$(ia_acc_met 141 "done" "$IA_MAP_SPLIT")" "rows split per sentence match no criterion, so both are unmet"
+assert_eq "true,false" "$(ia_acc_met 142 "done" "$IA_MAP_EMPTY_COVER")" "a matching row with an empty covered_by is unmet"
+assert_eq "false,false" "$(ia_acc_met 143 failed "$IA_MAP_VERBATIM")" "when the run is not done every criterion is unmet"
+pass "issue-auto acceptance matching: whitespace-normalized exact criterion plus covered_by, done only (#828)"
+
+# IA-10(#838). 자동 병합 뒤 검증(verifying → done)이 끝나면 라벨만 done으로 바꾸지 않고 이슈도 닫는다. 검증 실패(failed)에서는 닫지 않는다.
+ia_queued 150 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"success"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 150)" "verified merge is done (close case)"
+assert_eq 1 "$(grep -c '^issue close 150 ' "$IA_STUB/gh.log" || true)" "the verified merge closes the issue"
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 150) | .state' "$IA_STUB/issues.json")" "the issue is CLOSED after verification"
+ia_queued 151 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"failure"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 151)" "failed verification is failed"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "a failed verification does not close the issue"
+pass "issue-auto closes the issue after a verified auto merge only"
+
 finish_tests

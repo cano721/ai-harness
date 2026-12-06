@@ -90,6 +90,8 @@ if [[ "${1:-}" == "--worker" ]]; then
   if [[ "${HM_HARVEST_AUTO_MERGE:-0}" == "1" || "${HM_SYNC_AUTO_MERGE:-0}" == "1" || "${HM_ISSUE_AUTO_MERGE:-0}" == "1" ]]; then
     "$DIR/auto-merge.sh" sweep >/dev/null 2>&1 || true
   fi
+  # 이슈 감시 큐의 PR 동기화(병합된 이슈 닫기·병합 뒤 검증)도 LLM이 없어 사용자 활동 중에도 매 회차 돈다(#838). run과 같은 lock이다.
+  [[ "${HM_ISSUE_AUTO:-0}" != "1" ]] || "$DIR/issue-auto.sh" sync >/dev/null 2>&1 || true
   "$DIR/check-update.sh" refresh >/dev/null 2>&1 || true
   exit 0
 fi

@@ -10,7 +10,7 @@
     "approval": {"write": false, "actor": "human", "output": "selected_fix_list"},
     "fix": {"write": true, "output": "fix_evidence"},
     "verify": {"write": false, "output": "verification_evidence"},
-    "review": {"write": false, "reads_run": true, "output": "polish_review"},
+    "review": {"write": false, "commands": true, "reads_run": true, "output": "polish_review"},
     "publish": {"write": true, "network": true, "output": "pull_request"},
     "remote_ci": {"write": false, "network": true, "output": "remote_ci_result"},
     "merge": {"write": false, "network": true, "output": "merge_result"},

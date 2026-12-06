@@ -9,9 +9,13 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+- 전환 규칙의 빈틈(#819): 기본 계정 사용량을 모르면 리셋 시각이 지났을 때 복귀, 보조 계정이 모두 차면 전환 임계값 미만인 기본 계정으로
+  복귀, 사람이 직접 바꾼 계정도 최소 유지 시간 적용(state의 active_seen과 다르면 감지), 사용량 유효 시간(stale_after_minutes, 기본 30분)을
+  넘긴 사용량은 모름, 보드에서 켬 → 끔으로 저장하면 보조 계정에서 기본 계정으로 되돌림(revert_on_disable).
 - 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
-- 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록)·history.jsonl.
+- 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록·지난 실행의 활성 계정 ID
+  active_seen·직접 전환 감지 시각 manual_switch_at·기본 계정의 마지막 리셋 시각 primary_resets_at)·history.jsonl.
   이력에는 이메일 대신 라벨, 라벨이 없으면 local part를 가린 이메일만 남긴다. 이력의 terminal 키는 호스트 참조(host_ref)다.
 - 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
 - 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
@@ -37,6 +41,8 @@ RESUME_TEXT = "이어서 진행해 주세요"
 HISTORY_KEEP = 200
 PCT_KEYS = ("switch_at", "secondary_max", "return_below")
 MAX_HOLD_MINUTES = 1440
+DEFAULT_STALE_MINUTES = 30  # stale_after_minutes가 비었을 때: 마지막 갱신 뒤 이만큼 지난 사용량은 모름(#819)
+STALE_MINUTES = (5, 1440)
 MAX_SECONDARIES = 10
 AGENTS_TIMEOUT = 15        # `claude agents --json` 한 번의 상한(초)
 _UNSET = object()
@@ -147,6 +153,15 @@ def validate(raw):
         if n is None:
             return None, {"field": "min_hold_minutes", "message": f"최소 유지 시간은 0부터 {MAX_HOLD_MINUTES} 사이의 분 단위 정수여야 합니다."}
         out["min_hold_minutes"] = n
+    v = raw.get("stale_after_minutes")
+    if _blank(v):
+        out["stale_after_minutes"] = None
+    else:
+        n = _int_in(v, *STALE_MINUTES)
+        if n is None:
+            return None, {"field": "stale_after_minutes",
+                          "message": f"사용량 유효 시간은 {STALE_MINUTES[0]}부터 {STALE_MINUTES[1]} 사이의 분 단위 정수여야 합니다."}
+        out["stale_after_minutes"] = n
     if out["return_below"] is not None and out["switch_at"] is not None and out["return_below"] >= out["switch_at"]:
         return None, {"field": "return_below", "message": "기본 계정 복귀 임계값은 전환 임계값보다 작아야 합니다."}
     if out["enabled"]:
@@ -233,22 +248,32 @@ def history(n=10, d=None):
 
 
 # ---- 규칙 ----
+def _ts(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _known(a):
+    return a["usage"] is not None and not a.get("usage_stale")
+
+
 def decide(cfg, accounts, active_id, st, now):
-    """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다."""
+    """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는(None·stale) 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+    예외는 기본 계정 하나: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
+    지났을 때 돌아간다(#819 규칙 1). 최소 유지 시간은 실행기의 전환과 사람이 직접 바꾼 시각 중 늦은 쪽부터 잰다(규칙 3)."""
     primary = find_account(accounts, cfg.get("primary"))
     secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a]
     if not primary:
         return None, "기본 계정을 찾지 못함"
     hold = (cfg.get("min_hold_minutes") or 0) * 60
-    last = st.get("last_switch_at")
-    if isinstance(last, (int, float)) and now - last < hold:
+    marks = [t for t in (_ts(st.get("last_switch_at")), _ts(st.get("manual_switch_at"))) if t is not None]
+    if marks and now - max(marks) < hold:
         return None, "최소 유지 시간 안"
 
     def usable(a):
-        return a["usage"] is not None and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
+        return _known(a) and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
 
     if active_id == primary["id"]:
-        if primary["usage"] is None or primary["usage"] < cfg["switch_at"]:
+        if not _known(primary) or primary["usage"] < cfg["switch_at"]:
             return None, "기본 계정 사용량이 전환 임계값 미만이거나 알 수 없음"
         for a in secs:
             if usable(a):
@@ -257,13 +282,21 @@ def decide(cfg, accounts, active_id, st, now):
     idx = next((i for i, a in enumerate(secs) if a["id"] == active_id), None)
     if idx is None:
         return None, "현재 계정이 기본·보조 계정이 아님"
-    if primary["usage"] is not None and not primary["needs_sign_in"] and primary["usage"] < cfg["return_below"]:
-        return primary, "기본 계정 사용량이 복귀 임계값 미만"
+    if not primary["needs_sign_in"]:
+        if _known(primary) and primary["usage"] < cfg["return_below"]:
+            return primary, "기본 계정 사용량이 복귀 임계값 미만"
+        if not _known(primary):
+            reset = _ts(primary.get("usage_resets_at"))
+            reset = reset if reset is not None else _ts(st.get("primary_resets_at"))
+            if reset is not None and reset <= now:
+                return primary, "기본 계정 사용량을 모르지만 리셋 시각이 지남"
     cur = secs[idx]
-    if cur["usage"] is not None and cur["usage"] >= cfg["secondary_max"]:
+    if _known(cur) and cur["usage"] >= cfg["secondary_max"]:
         for a in secs[idx + 1:] + secs[:idx]:
             if usable(a):
                 return a, "보조 계정 사용량이 보조 사용 임계값 이상"
+        if _known(primary) and not primary["needs_sign_in"] and primary["usage"] < cfg["switch_at"]:
+            return primary, "보조 계정이 모두 소진, 기본 계정 사용량이 전환 임계값 미만"
         return None, "옮길 다음 보조 계정이 없음"
     return None, "전환 조건 아님"
 
@@ -456,11 +489,8 @@ def run(now=None, host=None):
     host = host or account_host.detect()
     if not host or not host.provider or not host.can("usage") or not host.can("select"):
         return 0
-    os.makedirs(state_dir(d), exist_ok=True)
-    lock = open(os.path.join(state_dir(d), "lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock = _lock(d)
+    if not lock:
         return 0
     try:
         return _run_locked(cfg, host, d, now if now is not None else time.time())
@@ -468,14 +498,47 @@ def run(now=None, host=None):
         lock.close()
 
 
+def _lock(d, wait=0.0):
+    """실행기·끄기 되돌림이 함께 쓰는 잠금. wait초 안에 못 잡으면 None."""
+    os.makedirs(state_dir(d), exist_ok=True)
+    lock = open(os.path.join(state_dir(d), "lock"), "w")
+    deadline = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except OSError:
+            if time.time() >= deadline:
+                lock.close()
+                return None
+            time.sleep(0.2)
+
+
+def note_manual(accounts, active, st, d, now):
+    """지난 실행의 활성 계정(active_seen)과 지금이 다르면 사람이 직접 바꾼 것 — 최소 유지 시간을 이 시각부터 잰다(#819 규칙 3).
+    실행기의 select는 곧바로 active_seen을 옮기므로 여기에 걸리지 않는다. 첫 실행(active_seen 없음)은 기록만 한다. 재개는 보내지 않는다."""
+    seen = st.get("active_seen")
+    if isinstance(active, str) and isinstance(seen, str) and active != seen:
+        st["manual_switch_at"] = now
+        acct = next((a for a in accounts if a["id"] == active), None)
+        record({"kind": "manual", "to": display(acct["name"], acct) if acct else None}, d)
+    if isinstance(active, str):
+        st["active_seen"] = active
+
+
 def _run_locked(cfg, host, d, now):
     st = load_state(d)
-    listing = host.provider.list()
+    stale = (cfg.get("stale_after_minutes") or DEFAULT_STALE_MINUTES) * 60
+    listing = host.provider.list(stale_after=stale)
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
+    note_manual(accounts, active, st, d, now)
+    primary = find_account(accounts, cfg.get("primary"))
+    if primary and _known(primary) and _ts(primary.get("usage_resets_at")) is not None:
+        st["primary_resets_at"] = primary["usage_resets_at"]
     target, why = decide(cfg, accounts, active, st, now)
     switched = False
     if target:
@@ -495,7 +558,9 @@ def _run_locked(cfg, host, d, now):
                 return 0
         cur = next((a for a in accounts if a["id"] == active), None)
         if host.provider.select(target["id"]):
-            st.update({"last_switch_at": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None})
+            st.update({"last_switch_at": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None, "active_seen": target["id"]})
+            if primary and target["id"] == primary["id"]:
+                st["primary_resets_at"] = None
             st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
                             "sent": [], "skipped": {}}
             switched = True
@@ -509,6 +574,44 @@ def _run_locked(cfg, host, d, now):
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
     return 0
+
+
+def revert_on_disable(prev_cfg, new_cfg, host, d=None):
+    """보드에서 자동 전환을 켬 → 끔으로 저장한 직후(#819 규칙 6): 지금 계정이 설정된 보조 계정이면 기본 계정으로 되돌린다.
+    기본 계정은 새 설정의 primary, 비면 이전 설정의 것. 재로그인이 필요하거나 찾지 못하거나 선택에 실패하면 그대로 둔다.
+    전환 id·재개는 만들지 않는다. {reverted, message} — message가 None이면 알릴 것이 없다."""
+    prev_cfg, new_cfg = prev_cfg if isinstance(prev_cfg, dict) else {}, new_cfg if isinstance(new_cfg, dict) else {}
+    if prev_cfg.get("enabled") is not True or new_cfg.get("enabled") is not False:
+        return {"reverted": False, "message": None}
+    if not host or not host.provider or not host.can("usage") or not host.can("select"):
+        return {"reverted": False, "message": None}
+    lock = _lock(d, wait=5)
+    if not lock:
+        return {"reverted": False, "message": "자동 전환 실행기가 도는 중이라 기본 계정으로 되돌리지 않았습니다. 필요하면 직접 바꾸십시오."}
+    try:
+        listing = host.provider.list()
+        if listing is None:
+            return {"reverted": False, "message": "계정 목록을 읽지 못해 지금 계정을 그대로 둡니다."}
+        accounts, active = listing["accounts"], listing["active"]
+        names = [*(new_cfg.get("secondaries") or []), *(prev_cfg.get("secondaries") or [])]
+        if not any(a and a["id"] == active for a in (find_account(accounts, n) for n in names)):
+            return {"reverted": False, "message": None}
+        primary = find_account(accounts, new_cfg.get("primary") or prev_cfg.get("primary"))
+        if not primary or primary["id"] == active:
+            return {"reverted": False, "message": None if primary else "기본 계정을 찾지 못해 지금 계정을 그대로 둡니다."}
+        if primary["needs_sign_in"]:
+            return {"reverted": False, "message": "기본 계정에 다시 로그인해야 해서 지금 계정을 그대로 둡니다."}
+        if not host.provider.select(primary["id"]):
+            return {"reverted": False, "message": "기본 계정으로 되돌리지 못해 지금 계정을 그대로 둡니다."}
+        cur = next((a for a in accounts if a["id"] == active), None)
+        st = load_state(d)
+        st["active_seen"] = primary["id"]
+        save_state(st, d)
+        record({"kind": "switch", "from": display(cur["name"], cur) if cur else None,
+                "to": display(primary["name"], primary), "reason": "자동 전환을 꺼 기본 계정으로 되돌림"}, d)
+        return {"reverted": True, "message": f"기본 계정({display(primary['name'], primary)})으로 되돌렸습니다."}
+    finally:
+        lock.close()
 
 
 # ---- 보드가 쓰는 표시 ----

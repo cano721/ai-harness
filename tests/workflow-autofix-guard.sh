@@ -29,7 +29,7 @@ guarded() { # node-call-json 설명
   has_arg "$c" "--disallowedTools" || fail "$2: credential and data paths are denied"
   has_arg "$c" "Write(//runs/**)" || fail "$2: the run directory cannot be written"
   # PR은 origin에 고정된 pr_tool로만 연다. gh pr create(--repo로 남의 저장소)와 다른 저장소를 겨눈 gh는 막힌다.
-  jq -e '.args | any(.[]; startswith("Bash(gh pr create")) | not' <<<"$c" >/dev/null || fail "$2: gh pr create is not allowed"
+  jq -e '.args as $a | ($a | index("--disallowedTools") // ($a | length)) as $d | $a[:$d] | any(.[]; startswith("Bash(gh pr create")) | not' <<<"$c" >/dev/null || fail "$2: gh pr create is not allowed"
   has_arg "$c" "Bash(gh * --repo*)" || fail "$2: gh against another repository (--repo) is denied"
   has_arg "$c" "Bash(gh * -R*)" || fail "$2: gh against another repository (-R) is denied"
   assert_eq "dontAsk" "$(after_flag "$c" --permission-mode)" "$2: unlisted commands are denied without asking"
@@ -55,6 +55,12 @@ driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the guarded run finishes after approval"
 guarded "$(calls fix | head -n 1)" "fix after resume (write node)"
 guarded "$(calls regression | head -n 1)" "regression after resume (write node)"
+# 명령을 실행하는 읽기 노드는 허용 목록의 커밋·push도 거부한다(거부가 허용보다 우선, #834). 쓰기 노드는 그대로 push한다.
+for n in reproduce review; do
+  has_arg "$(calls "$n" | head -n 1)" "Bash(git push*)" || fail "the guarded $n session refuses push before its verdict"
+  has_arg "$(calls "$n" | head -n 1)" "Bash(git commit*)" || fail "the guarded $n session refuses commits"
+done
+has_arg "$(calls fix | head -n 1)" "Bash(git push*)" && fail "a guarded write node keeps its push"
 pass "A7: a guarded run limits Bash on write and command nodes, also after resume"
 
 # A7: guard는 명령 단위 허용 목록이 있는 claude만 받는다. 틀린 guard와 이어 가는 명령의 --guard는 거부한다.

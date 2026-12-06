@@ -38,7 +38,7 @@ ai-harness 보드의 '내 일정' 화면이 무엇을 읽고 어디에 두는지
 | 파일 | 내용 |
 |---|---|
 | `~/.ai-harness/account-switch.json` | 켜기 여부, 기본·보조 계정의 이메일(없으면 Orca 라벨), 임계값. Orca 계정 ID는 저장하지 않습니다(권한 600) |
-| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들 |
+| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들, 지난 실행의 현재 계정 ID(직접 전환 감지용)와 직접 전환을 감지한 시각, 기본 계정의 마지막 리셋 시각(권한 600) |
 | `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다 |
 
 Orca를 쓰면 계정 목록과 사용량은 실행할 때마다 Orca(`orca account list`)에서 읽고 저장하지 않습니다. 작업 중인 세션은 `claude agents --json`으로 이 PC에서 확인하며, 그 결과도 저장하지 않습니다.

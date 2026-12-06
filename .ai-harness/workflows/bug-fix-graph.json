@@ -12,7 +12,7 @@
     "regression": {"write": true, "output": "regression_evidence"},
     "fix": {"write": true, "output": "fix_evidence"},
     "verify": {"write": false, "output": "verification_evidence"},
-    "review": {"write": false, "output": "findings"},
+    "review": {"write": false, "commands": true, "output": "findings"},
     "ui_review": {"write": false, "browser": true, "output": "ui_review_report"},
     "repair": {"write": true, "output": "repair_evidence"},
     "publish": {"write": true, "network": true, "output": "pull_request"},

@@ -1597,8 +1597,8 @@ def settings_state():
 
 
 def account_switch_save(req):
-    """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제.
-    (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
+    """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켬 → 끔이면 보조 계정에서 기본 계정으로 되돌림(#819)
+    → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제. (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
     host = hacchost.detect()
     if not host or not host.can("select"):
         why = getattr(host.provider, "select_unavailable", None) if host and host.provider else None
@@ -1606,11 +1606,17 @@ def account_switch_save(req):
     cfg, err = haccount.validate(req.get("settings"))
     if err:
         return 400, {"ok": False, **err}
+    prev = haccount.load_settings(DATA)
     try:
         haccount.save_settings(cfg, DATA)
     except OSError as e:
         return 500, {"ok": False, "message": f"설정을 저장하지 못했습니다: {e.strerror or e}"}
     res = {"ok": True, "message": "계정 자동 전환 설정을 저장했습니다.", "settings": cfg}
+    # 켬 → 끔이면 보조 계정에서 기본 계정으로 되돌린다(#819). 되돌리지 못해도 설정은 저장된 채 200이고 안내만 덧붙인다.
+    try:
+        res["revert"] = haccount.revert_on_disable(prev, cfg, host, DATA)
+    except Exception as e:  # 되돌림 실패가 저장 응답을 깨지 않게
+        res["revert"] = {"reverted": False, "message": f"기본 계정으로 되돌리지 못했습니다: {e}"}
     try:
         out = subprocess.run(["bash", hautofix.SCHEDULE_SH, "install-account-switch"], capture_output=True, text=True, timeout=60)
         res["schedule"] = {"install_rc": out.returncode, "install": ((out.stdout or "") + (out.stderr or "")).strip()[-600:]}
@@ -1619,6 +1625,8 @@ def account_switch_save(req):
     except (OSError, subprocess.SubprocessError) as e:
         res["schedule"] = {"install_rc": None, "install": str(e)[-600:]}
         res["message"] = "설정을 저장했습니다. 정기 실행을 등록하지 못했습니다."
+    if res["revert"].get("message"):
+        res["message"] += " " + res["revert"]["message"]
     return 200, res
 
 
