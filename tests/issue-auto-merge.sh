@@ -215,4 +215,20 @@ assert_eq "true,false" "$(ia_acc_met 142 "done" "$IA_MAP_EMPTY_COVER")" "a match
 assert_eq "false,false" "$(ia_acc_met 143 failed "$IA_MAP_VERBATIM")" "when the run is not done every criterion is unmet"
 pass "issue-auto acceptance matching: whitespace-normalized exact criterion plus covered_by, done only (#828)"
 
+# IA-10(#838). 자동 병합 뒤 검증(verifying → done)이 끝나면 라벨만 done으로 바꾸지 않고 이슈도 닫는다. 검증 실패(failed)에서는 닫지 않는다.
+ia_queued 150 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"success"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 150)" "verified merge is done (close case)"
+assert_eq 1 "$(grep -c '^issue close 150 ' "$IA_STUB/gh.log" || true)" "the verified merge closes the issue"
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 150) | .state' "$IA_STUB/issues.json")" "the issue is CLOSED after verification"
+ia_queued 151 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"failure"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 151)" "failed verification is failed"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "a failed verification does not close the issue"
+pass "issue-auto closes the issue after a verified auto merge only"
+
 finish_tests
