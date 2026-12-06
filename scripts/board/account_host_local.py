@@ -85,7 +85,8 @@ class LocalAccounts(account_host.AccountProvider):
         self.d = d
         self.capabilities = ("usage", "select") if shim else ("usage",)
 
-    def list(self):
+    def list(self, stale_after=None):
+        """stale_after는 받기만 한다 — 오래된 기록은 usage_estimated로 이미 표시한다(#819)."""
         entries = []
         for a in account_local.accounts(self.d):
             home = account_local.home_of(a["id"], self.d)
