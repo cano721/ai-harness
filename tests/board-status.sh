@@ -1180,7 +1180,7 @@ LW_OUT="$(env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$
   BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
 lw_get() { jq -r --arg l "$LW_DATA/runs/$1/20261101T000000Z-1/state.json" "[.items[] | select(.log == \$l)][0] | $2" <<<"$LW_OUT"; }
 LW_HM="$(date -r "$LW_RESUME" +%H:%M 2>/dev/null || date -d "@$LW_RESUME" +%H:%M)"
-assert_eq "running|사용량 한도 · $LW_HM에 이어 감 (노드 deliver)" "$(lw_get lw-wait '"\(.state)|\(.detail)"')" "a run waiting for the usage limit is running with the resume time"
+assert_eq "running|사용량 한도 · ${LW_HM}에 이어 감 (노드 deliver)" "$(lw_get lw-wait '"\(.state)|\(.detail)"')" "a run waiting for the usage limit is running with the resume time"
 assert_eq "running|현재 노드: deliver" "$(lw_get lw-plain '"\(.state)|\(.detail)"')" "without .limit_wait the card keeps the current node"
 assert_eq "blocked|no_activity" "$(lw_get lw-quiet '"\(.state)|\(.stall)"')" "a waiting run with no progress line for over an hour is still no_activity"
 pass "board status shows a usage limit wait as running with the resume time"
