@@ -1153,11 +1153,12 @@ command_worker() {
   [[ -n "$keep" ]] || { remove_clone "$work_dir"; work_dir=""; }
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
+      + (if $rd == "" then {} else {runner_dir:$rd} end)
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" --arg rd "$RUNNER_DIR" || true
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \

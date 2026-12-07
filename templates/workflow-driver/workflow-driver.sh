@@ -5340,6 +5340,7 @@ case "$CMD" in
     # 첫 기준점(save_baseline)과 러너 프로세스 기록도 상태를 처음 쓰는 jq에서 함께 쓴다(#640). 따로 쓰던 때와 키 순서·값이 같다.
     read_head
     fp_now "$REPO_HEAD_OUT"
+    # 저장소 식별자(origin·git_common_dir, #165): RUNS_DIR 키가 경로라 다른 worktree·체크아웃의 SessionStart가 이 값으로 같은 저장소의 실행을 찾는다.
     # 띄운 쪽(launched_by, #674): 보드가 이 런을 띄운 세션 묶음에 넣는다. start 때 한 번만 쓰고 resume·노드 세션은 바꾸지 않는다.
     # 무인 실행은 비운다. Claude 세션 → Codex 세션 → 터미널에서 사람이 직접 → 그 밖(비움) 순이다.
     lb_rt="" lb_sid="" lb_human=""
@@ -5354,12 +5355,15 @@ case "$CMD" in
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
       --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" --argjson issue "$ISSUE_STATE" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
+      --arg origin "$(git -C "$REPO" remote get-url origin 2>/dev/null || true)" \
+      --arg common "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)" \
       --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
+        origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common == "" then null else $common end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
           + (if $guard == null then {} else {guard:$guard} end)),

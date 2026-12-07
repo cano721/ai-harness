@@ -70,7 +70,43 @@ if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-local/bin" ]]; then
   bash "$ROOT/scripts/account-local.sh" refresh >/dev/null 2>&1 || true
 fi
 
-if ((${#messages[@]} > 0)); then
-  joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"
-  jq -cn --arg systemMessage "$joined" '{systemMessage:$systemMessage}'
+# 미완료 러너 실행(#165): run 디렉터리 키가 저장소 경로라 다른 worktree에서 시작한 실행은 이 체크아웃에서 보이지 않는다.
+# 같은 저장소(git common-dir 또는 origin, 옛 state는 .repo 경로)의 done이 아닌 실행 중 7일 안에 활동한 것 하나를
+# 모델 컨텍스트(additionalContext)에 알린다. 현재 브랜치와 같은 실행이 먼저, 그다음 최근 활동 순이다.
+# SessionStart timeout(3초) 안에 들도록 state.json 전체를 jq 한 번으로 훑는다. 깨진 JSON이 섞이면 알리지 않는다.
+run_context=""
+runs_root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}"
+cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null || true)"
+[[ -n "$cwd" ]] || cwd="$PWD"
+if [[ -d "$runs_root" ]] && git_ids="$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null)"; then
+  run_states=()
+  for f in "$runs_root"/*/*/state.json; do
+    [[ -f "$f" ]] && run_states+=("$f")
+  done
+  if ((${#run_states[@]} > 0)); then
+    found="$(jq -rn --arg cd "${git_ids%%$'\n'*}" --arg top "${git_ids#*$'\n'}" \
+      --arg origin "$(git -C "$cwd" remote get-url origin 2>/dev/null || true)" \
+      --arg br "$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null || true)" '
+      def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
+      [inputs | objects | select(.status != "done")
+        | select((.git_common_dir // "") == $cd or ($origin != "" and (.origin // "") == $origin) or (.repo // "") == $top)
+        | {s: ., t: ((([.history[]? | .at? // empty] | last) // .started_at // "") | epoch)}
+        | select(.t != null and .t >= (now - 7 * 86400))]
+      | sort_by([(if $br != "" and .s.branch == $br then 0 else 1 end), -.t]) | first // empty | .s
+      | (.repo // ""), "ai-harness 미완료 러너 실행: run \(.run_id) · node \(.node) · status \(.status) · 남은 finding \((.findings // []) | length)개 · 이어가기: bash .ai-harness/workflows/workflow-driver.sh resume --run \(.run_id) --repo \(.repo) --workflow \(.workflow)"
+    ' "${run_states[@]}" 2>/dev/null || true)"
+    if [[ "$found" == *$'\n'* ]]; then
+      run_repo="${found%%$'\n'*}"
+      run_context="${found#*$'\n'}"
+      [[ -d "$run_repo" ]] || run_context="$run_context (worktree 경로 없음)"
+    fi
+  fi
+fi
+
+if ((${#messages[@]} > 0)) || [[ -n "$run_context" ]]; then
+  joined=""
+  ((${#messages[@]} == 0)) || joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"
+  jq -cn --arg systemMessage "$joined" --arg ctx "$run_context" \
+    '(if $systemMessage == "" then {} else {systemMessage:$systemMessage} end)
+      + (if $ctx == "" then {} else {hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}} end)'
 fi

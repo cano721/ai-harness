@@ -11,7 +11,9 @@
 | 시점 | hook | 하는 일 | 하지 않는 일 |
 |---|---|---|---|
 | 응답이 끝날 때마다 | `Stop` → `scripts/tick.sh` → `scripts/backfill-due.sh` | 마지막 회차가 10분(`HM_AUTO_INTERVAL_MINUTES`) 넘었는지만 확인(수 ms). 넘었으면 세션과 분리된 저우선순위 작업으로 backfill(수집, `HM_COLLECT_INTERVAL_MINUTES` 기본 60분마다) → LLM 정리·자동 harvest sweep·자동 수정·이슈 감시 → 릴리스 정보 갱신 | 세션을 막는 작업 |
-| 세션 시작 | `SessionStart` → `scripts/session-start.sh` | 캐시된 릴리스 정보로 analysis batch·새 버전·버전 스큐·저장소 하네스 버전 차이·자동 적용 내역을 알림 (네트워크 조회 없음). 같은 `backfill-due.sh` 확인 | `/harvest` 실행, 플러그인 설치·업데이트 |
+| 세션 시작 | `SessionStart` → `scripts/session-start.sh` | 캐시된 릴리스 정보로 analysis batch·새 버전·버전 스큐·저장소 하네스 버전 차이·자동 적용 내역을 알림 (네트워크 조회 없음). 같은 저장소의 미완료 러너 실행을 모델 컨텍스트에 한 줄로 알림. 같은 `backfill-due.sh` 확인 | `/harvest` 실행, 플러그인 설치·업데이트 |
+
+세션 시작 hook은 이어갈 러너 실행도 알립니다(#165). 세션의 cwd 저장소와 같은 저장소의 실행 — `state.json`의 `git_common_dir`이 같거나, `origin`이 비어 있지 않고 같거나, 두 값이 없는 옛 실행이면 `repo`가 지금 체크아웃 경로와 같은 실행 — 중 `status`가 `done`이 아니고 마지막 활동(`history`의 마지막 시각, 없으면 `started_at`)이 7일 안인 것을 고릅니다. 현재 브랜치와 같은 `branch`의 실행이 먼저, 그다음 최근 활동 순으로 하나만 `ai-harness 미완료 러너 실행: run … · node … · status … · 남은 finding N개 · 이어가기: bash .ai-harness/workflows/workflow-driver.sh resume --run … --repo … --workflow …` 한 줄로 냅니다. 이 줄은 사용자 알림(`systemMessage`)이 아니라 모델 컨텍스트(`hookSpecificOutput.additionalContext`)로 가서, 원본 체크아웃에서 연 새 세션이 다른 worktree에서 시작한 실행을 이어 갈 수 있습니다. 그 worktree가 지워졌으면 줄 끝에 `(worktree 경로 없음)`을 붙입니다. 실행 상태는 `HM_FEATURE_RUNS_DIR`(기본 `~/.ai-harness/runs`) 아래를 jq 한 번으로 훑고, 무인 세션(`HM_INTERNAL_SESSION=1`)·git 저장소 밖·실행이 없을 때는 아무것도 내지 않습니다.
 
 수집은 세션 종료 hook에도, OS 스케줄러에도 기대지 않습니다. 종료 hook은 터미널·탭을 그냥 닫으면 실행되지 않아 실측 43%를 놓쳤고, launchd·cron·작업 스케줄러는 OS마다 따로 설치해야 합니다. 대신 Claude Code·Codex 공통 hook(세션 시작과 응답마다)이 주기를 확인하고, transcript 전체를 훑는 backfill이 유일한 수집 경로입니다. 며칠 이어지는 세션 하나만 켜 둬도 응답마다 확인하므로 주기대로 돕니다. 세션이 전혀 없으면 새로 쌓일 기록도 없습니다.
 
