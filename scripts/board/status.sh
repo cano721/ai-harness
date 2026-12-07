@@ -328,8 +328,9 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
     | if .status == "done" or .status == "abandoned" or .status == "fix_list" then
         if (.finished_at // .started_at) >= $since then
           {kind: "runner", project: $proj, cwd: .repo, state: "done", at: (.finished_at // .started_at), title: $title,
-           detail: (if .status == "done" then "워크플로 완료 · 정책 \(.policy.git // "?")"
-                    else "워크플로 끝남(\(.status)) · 노드 \(.node)" end),
+           detail: ((if .status == "done" then "워크플로 완료 · 정책 \(.policy.git // "?")"
+                     else "워크플로 끝남(\(.status)) · 노드 \(.node)" end)
+                    + (if (.baseline_warning // null) != null then " · 끝난 뒤 저장소가 바뀜 — 바뀐 코드는 새 실행으로 확인" else "" end)),
            link: (.publish.pr_url? // null), log: $path, cmd: null}
         else empty end
       elif $superseded then
@@ -360,7 +361,9 @@ while [ "$i" -lt "${#runner_states[@]}" ]; do
         | (if .status == "user_decision" and $reason != "" then "결정 필요: \($reason)"
            elif .status == "user_decision" then "결정 필요: \(.message // "노드 \(.node)")"
            elif .status == "waiting_decision" then "결정 필요: 답할 결정 \([$decisions[] | select(.status == "open")] | length)건"
-           else "노드 \(.node)에서 사람 결정을 기다림" end) as $why
+           else "노드 \(.node)에서 사람 결정을 기다림" end) as $why0
+        | ($why0 + (if .status == "waiting_approval" and (.baseline_warning // null) != null
+                    then " — 저장소가 바뀌어 승인이 막힘: 되돌리거나 resume --accept-changes" else "" end)) as $why
         | if $age != null and $age >= $decision_days then
             {kind: "runner", project: $proj, cwd: .repo, state: "blocked", stall: "decision_stale", at: $at, title: $title,
              detail: "\($why) — \($age)일째 응답 없음", link: (.publish.pr_url? // null), log: $path, cmd: $cmd}

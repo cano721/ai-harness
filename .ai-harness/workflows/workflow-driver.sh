@@ -131,7 +131,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
                                                         모두 답하면 Brief를 다시 써 승인 게이트로 간다. --decide 없는 resume은 결정 대기를 바꾸지 않고 10
   approve [--accept-changes]                            터미널에서 사람이 Brief(review는 수리 범위)를 보고 승인한 뒤 이어 간다
           resume·approve·revise는 에이전트를 부르기 전에 러너가 멈춘 때의 기준점(HEAD·작업 트리)과 지금을 대조한다.
-          바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다
+          바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다.
+          끝난 실행은 기록된 결과를 그대로 두고, approve가 막힌 실행은 승인 대기로 남는다(둘 다 state의 baseline_warning에 남고 status가 보인다)
   status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
@@ -826,6 +827,7 @@ node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_
 
 # 실행 상태 → 러너가 그 상태로 끝날 때의 종료 코드. finish·승인 대기·stop 신호·wait이 모두 이 표 하나를 쓴다(#704).
 # stopped·stale은 미완료와 같은 다음 행동(resume)이라 30, 표에 없는 상태(user_decision·baseline_changed·종착 노드 이름)는 사람 판단 20이다.
+# 기준점 경고(baseline_warn)는 상태를 바꾸지 않고 baseline_changed의 코드(20)로만 끝난다.
 status_exit_code() { # status → stdout: 종료 코드
   case "$1" in
     done|fix_list) printf 0 ;;
@@ -1289,14 +1291,30 @@ save_baseline() { # [--unless-violation | --have-head] [jq-filter [jq args...]]
 
 # 이어 가기 전에 기준점과 지금을 대조한다. 같으면 그대로, 다르면 에이전트를 부르기 전에 차이·남은 검사를 보이고 멈춘다.
 # 기준점이 없는 이전 버전의 실행은 HEAD만 대조한다. --accept-changes는 진행 중인 실행의 기준점만 옮긴다 — 끝난 실행의 성공은 바뀐 코드를 검사한 것이 아니다.
+# 끝난 실행과 approve가 막힌 승인 대기는 기록된 상태(status·message·finished_at)를 덮어쓰지 않고 .baseline_warning만 남긴다(#416):
+# 끝난 일은 끝난 일로 남고, 승인 대기는 되돌린 뒤 다시 approve할 수 있다. 경고는 기준점이 다시 맞거나 변경을 받아들이면 지운다.
+baseline_warn() { # node head message — 상태는 그대로 두고 경고만 남긴 뒤 baseline_changed의 종료 코드(20)로 끝난다
+  state_set '.baseline_warning = {at: $t, node: $n, head: $h, message: $m}' --arg t "$(now_utc)" --arg n "$1" --arg h "$2" --arg m "$3"
+  log "$3"
+  log "run: $RUN_ID ($RUN)"
+  exit "$(status_exit_code baseline_changed)"
+}
 check_baseline() {
-  local saved_head saved_fp saved_tree head node report tree
-  state_vars 'saved_head=(.repo_baseline.head // .head // .start_head)' 'saved_fp=(.repo_baseline.fingerprint // "")' 'saved_tree=(.repo_baseline.tree // "")'
+  local saved_head saved_fp saved_tree warned head node report tree same=""
+  state_vars 'saved_head=(.repo_baseline.head // .head // .start_head)' 'saved_fp=(.repo_baseline.fingerprint // "")' 'saved_tree=(.repo_baseline.tree // "")' \
+    'warned=(.baseline_warning != null)'
   head="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)"
   if [[ "$head" == "$saved_head" ]]; then
-    [[ -z "$saved_fp" ]] && return 0
-    fp_now
-    [[ "$FP" != "$saved_fp" ]] || return 0
+    if [[ -z "$saved_fp" ]]; then
+      same=1
+    else
+      fp_now
+      [[ "$FP" != "$saved_fp" ]] || same=1
+    fi
+  fi
+  if [[ -n "$same" ]]; then
+    [[ "$warned" != true ]] || state_set 'del(.baseline_warning)'
+    return 0
   fi
   node="$(state .node)"
   report="$RUN/baseline-changes.txt"
@@ -1321,7 +1339,7 @@ check_baseline() {
   } >"$report"
   while IFS= read -r line; do log "$line"; done <"$report"
   if is_terminal "$node"; then
-    finish baseline_changed "the repository changed after the run ended at $node, so its result no longer covers the code; undo the change and resume, or start a new run to check it (see $report)"
+    baseline_warn "$node" "$head" "the repository changed after the run ended at $node, so its result no longer covers the code; the recorded result is kept. Undo the change and resume, or start a new run to check it (see $report)"
   fi
   # 리뷰를 지난 변경만 push·병합된다. 그 뒤에 받아들인 변경은 검증·리뷰를 다시 거치지 않으므로 새 실행으로 보낸다.
   case "$node" in
@@ -1329,13 +1347,17 @@ check_baseline() {
       finish baseline_changed "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
   esac
   if [[ -z "$ACCEPT_CHANGES" ]]; then
+    # approve는 승인 대기에서만 여기 온다. 상태를 바꾸면 다음 approve가 nothing to approve로 막히므로 승인 대기를 그대로 둔다.
+    if [[ "$CMD" == approve ]]; then
+      baseline_warn "$node" "$head" "the repository changed after the runner stopped at $node; nothing was approved and the run still waits for approval. Undo the change and approve again, or take it into this run with resume --accept-changes (or approve --accept-changes) (see $report)"
+    fi
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
     if [[ "$(state .status)" == running ]]; then
       finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
     fi
     finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
   fi
-  state_set '.head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
+  state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
   save_baseline
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
 }
@@ -5760,7 +5782,8 @@ case "$CMD" in
           | "\nlast activity \($a | strflocaltime("%H:%M:%S")) (\($now - $a | dur) ago): \($al)"
           + (if .status == "running" and $alive == "1" and ($now - $a) >= $qm * 60 then "\nquiet: \(($now - $a) / 60 | floor) min without a progress line" else "" end) end)
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
-      + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))' "$STATE"
+      + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
+      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
     [[ "$(state '.release // null')" == null ]] || state '.release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command else "" end)'
@@ -5849,7 +5872,13 @@ case "$CMD" in
     if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
     ;;
   approve)
-    [[ "$(state .status)" == waiting_approval ]] || { printf 'nothing to approve (node: %s)\n' "$(state .node)" >&2; exit 2; }
+    ap_status="" ap_node="" ap_hint=""
+    state_vars 'ap_status=.status' 'ap_node=.node'
+    if [[ "$ap_status" != waiting_approval ]]; then
+      [[ "$ap_status" != baseline_changed ]] || ap_hint=": the run stopped because the repository changed; undo the change and run resume, or take it in with resume --accept-changes"
+      printf 'nothing to approve (node: %s)%s\n' "$ap_node" "$ap_hint" >&2
+      exit 2
+    fi
     check_baseline
     # 에이전트의 Bash 도구·codex exec에는 제어 터미널이 없어 여기서 열리지 않는다.
     (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit "$(status_exit_code waiting_approval)"; }
