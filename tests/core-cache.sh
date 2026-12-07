@@ -92,4 +92,30 @@ for jobs in 1 2; do # 1: 직렬 경로(HM_TEST_JOBS=1), 2: 병렬 경로
 done
 pass "run.sh creates the run template cache before areas and removes it at the end"
 
+# run.sh는 BOARD_LAUNCHER_DIR를 실행 캐시 아래로 덮어 export한다(#686) — 어떤 영역도 실제 ~/Applications의 창 앱에 쓰지 못한다.
+# 호출자가 준 값도 덮고, lib-repo-template.sh가 없어도 실행 캐시를 만들며, 끝나면 캐시와 함께 지운다.
+RL_FIXTURE="$TEST_TMP/run-launcher"
+mkdir -p "$RL_FIXTURE/tests"
+cp "$ROOT/tests/run.sh" "$RL_FIXTURE/tests/"
+for n in la lb; do
+  cat >"$TEST_TMP/rl-area.$n" <<AREA
+#!/usr/bin/env bash
+printf '%s\n' "\${BOARD_LAUNCHER_DIR:-}" >>"$TEST_TMP/rl-seen.$n"
+printf 'ok 1 - $n\n1..1\n'
+AREA
+done
+for fixture in "$RC_FIXTURE" "$RL_FIXTURE"; do # RL_FIXTURE: lib-repo-template.sh 없음
+  for n in la lb; do cp "$TEST_TMP/rl-area.$n" "$fixture/tests/$n.sh"; done
+  for jobs in 1 2; do # 1: 직렬 경로(HM_TEST_JOBS=1), 2: 병렬 경로
+    rm -f "$TEST_TMP"/rl-seen.*
+    TMPDIR="$TEST_TMP/rc-tmp" HM_TEST_JOBS="$jobs" BOARD_LAUNCHER_DIR="$TEST_TMP/caller-apps" bash "$fixture/tests/run.sh" la lb >"$TEST_TMP/rl.out" 2>&1 \
+      || fail "run.sh -j $jobs passes: $(<"$TEST_TMP/rl.out")"
+    seen="$(<"$TEST_TMP/rl-seen.la")"
+    assert_eq "$seen" "$(<"$TEST_TMP/rl-seen.lb")" "-j $jobs: both areas share one launcher dir"
+    case "$seen" in "$TEST_TMP/rc-tmp/ai-harness-testcache."*/launcher-apps) ;; *) fail "-j $jobs: BOARD_LAUNCHER_DIR lives in TMPDIR/ai-harness-testcache.* ($seen)" ;; esac
+    assert_eq "" "$(ls -A "$TEST_TMP/rc-tmp")" "-j $jobs: the launcher dir is removed with the run cache"
+  done
+done
+pass "run.sh exports a per-run BOARD_LAUNCHER_DIR over the caller value"
+
 finish_tests
