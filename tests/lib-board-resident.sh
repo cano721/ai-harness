@@ -43,4 +43,22 @@ br_wait() { # 조건 셸 식, 0.1초 단위 횟수
   for ((i = 0; i < $2; i++)); do eval "$1" && return 0; sleep 0.1; done
   return 1
 }
+br_roundtrip_diag() { # <id> <roundtrip json>: 왕복이 안 끝났을 때 원인 추적용 상태를 stdout에 남긴다(실패해도 0)
+  local id="$1" rt="$2" sid hp="" sp="" item resid line
+  sid="${id#res|}"
+  hp="${BR_HOST_PID:-}"
+  sp="$(br_launch_pid "$sid" 2>/dev/null || true)"
+  item="$(br_client item "$id" 2>/dev/null | jq -c '{state, detail, seen}' 2>/dev/null || true)"
+  [[ -n "$item" ]] || item="null"
+  resid="$(jq -c . "$BR_DATA/board/residents.json" 2>/dev/null || true)"
+  [[ -n "$resid" ]] || resid="missing"
+  echo "# round trip diagnostics: $id"
+  echo "#   roundtrip: $rt"
+  echo "#   item: $item"
+  echo "#   residents.json: $resid"
+  echo "#   host pid $hp alive=$([[ -n "$hp" ]] && br_alive "$hp" && echo yes || echo no), session pid $sp alive=$([[ -n "$sp" ]] && br_alive "$sp" && echo yes || echo no)"
+  echo "#   BR_LOG tail ($BR_LOG):"
+  while IFS= read -r line; do echo "#   $line"; done < <(tail -20 "$BR_LOG" 2>/dev/null || true)
+  return 0
+}
 BR_HOST_JSON="$BR_DATA/board/host/host.json"

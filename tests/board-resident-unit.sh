@@ -157,4 +157,55 @@ assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "세션을 쥔 동안만 사
 assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "board.sh host-stop" "the board skill tells how to stop the resident host"
 pass "resume on host start stays within MAX_LIVE, board python stays 3.9 compatible, and the skill describes the host"
 
+# send 경합(#759): 가짜 claude가 stdin에 쓰는 순간 init·답·result를 읽기 스레드처럼 바로 처리하면(= 답이 send가 돌아오기 전에 도착),
+# send가 뒤늦게 running으로 덮어써 카드가 영영 running에 걸리면 안 된다. 쓰기가 실패하면 보내기 전 상태·시각·표시가 그대로여야 한다.
+mkdir -p "$BRU_T/race/board"
+python3 -I -B -c '
+import io, sys
+sys.path.insert(0, sys.argv[1])
+import resident as r
+stub, data = sys.argv[2], sys.argv[3]
+res = r.Residents(data, lambda: None, claude_bin=stub)
+
+class Stdin:
+    closed = False
+    def __init__(self, on_write): self.on_write = on_write
+    def write(self, text): self.on_write(text)
+    def flush(self): pass
+class Proc:
+    pid = 0
+    def __init__(self, on_write): self.stdin = Stdin(on_write)
+    def poll(self): return None
+    def wait(self, timeout=None): return 0
+
+def make(sid, on_write):
+    s = r.Session(sid, data, None, "t")
+    s.proc, s.state, s.quiet, s.at, s.closed, s.interrupted = Proc(on_write), "idle", False, "2020-01-01T00:00:00Z", True, True
+    res._sessions[sid] = s
+    return s
+
+sid = "66666666-6666-4666-8666-666666666666"
+def answer_at_once(text):
+    res._handle(s, {"type": "system", "subtype": "init"})
+    res._handle(s, {"type": "assistant", "message": {"content": [{"type": "text", "text": "echo hi"}]}})
+    res._handle(s, {"type": "result", "subtype": "success"})
+s = make(sid, answer_at_once)
+out = res.send("res|" + sid, "hi")
+assert out["ok"], out
+assert s.state == "idle", ("state after the answer arrived during send", s.state)
+got = res.item("res|" + sid)["state"]
+assert got == "review", ("card state", got, s.state)
+
+bad = "77777777-7777-4777-8777-777777777777"
+def broken(text): raise OSError("broken pipe")
+b = make(bad, broken)
+before = (b.state, b.closed, b.interrupted, b.at)
+out = res.send("res|" + bad, "hi")
+assert not out["ok"] and "세션에 쓰지 못함" in out["message"], out
+after = (b.state, b.closed, b.interrupted, b.at)
+assert after == before, ("state/closed/interrupted/at changed by a failed send", before, after)
+' "$ROOT/scripts/board" "$ROOT/tests/fixtures/board-resident/claude" "$BRU_T/race" \
+  || fail "a send whose answer arrives before the send returns ends in review, not stuck running"
+pass "a send whose answer arrives before the send returns ends in review, not stuck running"
+
 finish_tests
