@@ -149,6 +149,19 @@ assert_eq feature "$(jq -r .type <<<"$out")" "gh feature type"
 assert_eq '[]' "$(jq -c .acceptance <<<"$out")" "gh no acceptance"
 pass "issue-source github fetch"
 
+# 6b. 수용 기준 절의 번호 목록(`1.`·`2)`)도 항목으로 읽는다 — 하이픈·별표 목록과 섞여도, 다음 절은 제외 (#844)
+jq --arg b $'## 수용 기준\n\n1. A\n2) B\n' '.body=$b' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-numbered.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-numbered.json" is_run fetch 42)"
+assert_eq '["A","B"]' "$(jq -c .acceptance <<<"$out")" "gh numbered acceptance"
+jq --arg b $'## 수용 기준\n\n- dash\n1. one\n* star\n2) two\n- [ ] box\n3. [x] numbox\n\n## 다음\n\n- after\n' '.body=$b' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-mixed.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-mixed.json" is_run fetch 42)"
+assert_eq '["dash","one","star","two","box","numbox"]' "$(jq -c .acceptance <<<"$out")" "gh mixed list acceptance"
+assert_eq 'false' "$(jq -c '.acceptance | index("after") != null' <<<"$out")" "gh acceptance excludes next section"
+jq --arg b $'## 수용 기준\n\n- A\n- [ ] B\n' '.body=$b' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-bullets.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-bullets.json" is_run fetch 42)"
+assert_eq '["A","B"]' "$(jq -c .acceptance <<<"$out")" "gh bullet acceptance baseline"
+pass "issue-source numbered acceptance list"
+
 # 7. GitHub candidates — since 이전 제외, 생성 오름차순, 허용 라벨·작성자 필터
 out="$(is_run candidates --since 2026-11-01T00:00:00Z)"
 assert_eq '["12","11"]' "$(jq -c 'map(.id)' <<<"$out")" "gh candidates since and order"
