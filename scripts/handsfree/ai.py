@@ -51,23 +51,11 @@ def summarize(text, cfg):
 
 def classify(text, dialog, cfg):
     """동작 dict 또는 None(판단 실패)."""
-    binary = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
-    if not os.path.exists(binary):
-        return None
     context = "승인 창: " + dialog["text"]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}
-    env["HANDSFREE_INTERNAL"] = "1"
-    try:
-        proc = subprocess.run(
-            [binary, "-p", "--model", str(cfg.get("ai_model", "haiku")), "--no-session-persistence",
-             "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--tools", "",
-             "--system-prompt", SYSTEM, "%s\n사용자 말: \"%s\"" % (context, text)],
-            capture_output=True, text=True, timeout=20, env=env, cwd=common.HOME_DIR,
-            stdin=subprocess.DEVNULL,
-        )
-    except (subprocess.TimeoutExpired, OSError):
+    out = run(SYSTEM, "%s\n사용자 말: \"%s\"" % (context, text), cfg, timeout=20)
+    if not out:
         return None
-    m = re.search(r"\{.*\}", proc.stdout, flags=re.S)
+    m = re.search(r"\{.*\}", out, flags=re.S)
     if not m:
         return None
     try:
