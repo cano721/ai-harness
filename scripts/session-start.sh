@@ -70,7 +70,65 @@ if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-local/bin" ]]; then
   bash "$ROOT/scripts/account-local.sh" refresh >/dev/null 2>&1 || true
 fi
 
-if ((${#messages[@]} > 0)); then
-  joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"
-  jq -cn --arg systemMessage "$joined" '{systemMessage:$systemMessage}'
+# 미완료 러너 실행(#165): run 디렉터리 키가 저장소 경로라 다른 worktree에서 시작한 실행은 이 체크아웃에서 보이지 않는다.
+# 같은 저장소(git common-dir 또는 origin, 두 식별자가 없는 옛 state만 .repo 경로)의 끝나지 않은 실행 중 7일 안에 활동한 것 하나를
+# 모델 컨텍스트(additionalContext)에 알린다. 현재 브랜치와 같은 실행이 먼저, 그다음 최근 활동 순이다.
+# 끝난 상태는 러너 exit 0(done·fix_list)과 보드 완료(abandoned)와 같은 묶음이고, issue-auto 무인 실행(policy.unattended)은 큐가 이어 가므로 뺀다.
+# running은 러너가 살아 있으면 wait를, 죽었으면 ps_runs처럼 stale로 보고 resume을 안내한다.
+# SessionStart timeout(3초) 안에 들도록 state.json 전체를 jq 한 번으로 훑는다. 깨진 JSON이 섞이면 알리지 않는다.
+run_context=""
+runs_root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}"
+cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null || true)"
+[[ -n "$cwd" ]] || cwd="$PWD"
+if [[ -d "$runs_root" ]] && git_ids="$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null)"; then
+  run_cd="${git_ids%%$'\n'*}"
+  # --path-format을 모르는 옛 git은 옵션을 그대로 찍는다 — 절대경로가 아니면 common-dir 비교를 하지 않는다.
+  [[ "$run_cd" == /* ]] || run_cd=""
+  run_states=()
+  for f in "$runs_root"/*/*/state.json; do
+    [[ -f "$f" ]] && run_states+=("$f")
+  done
+  if ((${#run_states[@]} > 0)); then
+    found="$(jq -rn --arg cd "$run_cd" --arg top "${git_ids##*$'\n'}" \
+      --arg origin "$(git -C "$cwd" remote get-url origin 2>/dev/null || true)" \
+      --arg br "$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null || true)" '
+      def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
+      [inputs | objects | select((.status // "") | IN("done", "abandoned", "fix_list") | not)
+        | select((.policy.unattended // false) | not)
+        | select(($cd != "" and (.git_common_dir // "") == $cd) or ($origin != "" and (.origin // "") == $origin)
+            or (.git_common_dir == null and .origin == null and (.repo // "") == $top))
+        | {s: ., t: ((([.history[]? | .at? // empty] | last) // .started_at // "") | epoch)}
+        | select(.t != null and .t >= (now - 7 * 86400))]
+      | sort_by([(if $br != "" and .s.branch == $br then 0 else 1 end), -.t]) | first // empty | .s
+      | [(.repo // ""), (.run_id // ""), (.node // ""), (.status // ""), ((.findings // []) | length), (.workflow // "feature"),
+         (.process.pid // ""), (.process.lstart // "")] | map(tostring) | join("\u001f")
+    ' "${run_states[@]}" 2>/dev/null || true)"
+    if [[ -n "$found" ]]; then
+      IFS=$'\037' read -r run_repo run_id run_node run_status run_findings run_wf run_pid run_lstart <<<"$found"
+      run_next="resume"
+      if [[ "$run_status" == running ]]; then
+        if [[ -n "$run_pid" ]] && kill -0 "$run_pid" 2>/dev/null \
+          && [[ "$(LC_ALL=C TZ=UTC ps -o lstart= -p "$run_pid" 2>/dev/null)" == "$run_lstart" ]]; then
+          run_next="wait"
+        else
+          run_status=stale
+        fi
+      fi
+      run_context="ai-harness 미완료 러너 실행: run $run_id · node $run_node · status $run_status · 남은 finding ${run_findings}개 · "
+      if [[ "$run_next" == wait ]]; then
+        run_context+="실행 중 — 끝날 때까지 기다리기: bash .ai-harness/workflows/workflow-driver.sh wait --run $run_id --repo $run_repo --workflow $run_wf"
+      else
+        run_context+="이어가기: bash .ai-harness/workflows/workflow-driver.sh resume --run $run_id --repo $run_repo --workflow $run_wf"
+      fi
+      [[ -d "$run_repo" ]] || run_context="$run_context (worktree 경로 없음)"
+    fi
+  fi
+fi
+
+if ((${#messages[@]} > 0)) || [[ -n "$run_context" ]]; then
+  joined=""
+  ((${#messages[@]} == 0)) || joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"
+  jq -cn --arg systemMessage "$joined" --arg ctx "$run_context" \
+    '(if $systemMessage == "" then {} else {systemMessage:$systemMessage} end)
+      + (if $ctx == "" then {} else {hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}} end)'
 fi
