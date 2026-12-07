@@ -964,4 +964,68 @@ assert_eq "$RATIO_BASE_N" "$(interactive_row "$RATIO_RUNNER_STATS")" "adding run
 assert_contains "$RATIO_RUNNER_STATS" "| 러너 실행 (노드 세션) | 1 (2) |" "added runner run shows up in the runner row"
 pass "runner runs leave the interactive count unchanged"
 
+# 러너 런 결과(#870): runs/<repo>-<hash>/<run>/state.json을 워크플로별로 모아 종료 상태·repair·첫 remote_ci·review 첫 라운드를 낸다.
+RUN_RESULT_DATA="$TEST_TMP/run-result-data"
+RUN_RESULT_ROOT="$RUN_RESULT_DATA/runs/acme-1a2b3c4d"
+mkdir -p "$RUN_RESULT_DATA/events"
+runner_session "$RUN_RESULT_DATA" rs1 6 null '{"kind":"doc_read","target":".ai-harness/docs/testing.md"}'
+run_state() { # run-id workflow status started finished|"" history-json
+  mkdir -p "$RUN_RESULT_ROOT/$1"
+  jq -n --arg wf "$2" --arg s "$3" --arg st "$4" --arg fin "$5" --argjson h "$6" \
+    '{run_id:"x", workflow:$wf, status:$s, repo:"/tmp/acme", started_at:$st, history:$h, request:"r"}
+     + (if $fin == "" then {} else {finished_at:$fin} end)' >"$RUN_RESULT_ROOT/$1/state.json"
+}
+run_state 20261010T000000Z-1 feature "done" 2026-10-10T00:00:00Z 2026-10-10T02:00:00Z '[
+  {"from":"review","outcome":"blocking_findings","to":"repair"},{"from":"repair","outcome":"repaired","to":"review"},
+  {"from":"review","outcome":"no_blocking_findings","to":"publish"},{"from":"publish","outcome":"published","to":"remote_ci"},
+  {"from":"remote_ci","outcome":"remote_ci_failed","to":"repair"},{"from":"repair","outcome":"repaired","to":"review"},
+  {"from":"review","outcome":"no_blocking_findings","to":"publish"},{"from":"remote_ci","outcome":"remote_ci_passed_or_not_required","to":"done"}]'
+run_state 20261011T000000Z-2 feature user_decision 2026-10-11T00:00:00Z 2026-10-11T01:00:00Z '[
+  {"from":"review","outcome":"no_blocking_findings","to":"publish"},{"from":"remote_ci","outcome":"remote_ci_passed_or_not_required","to":"done"}]'
+run_state 20261012T000000Z-3 bug-fix running 2026-10-12T00:00:00Z "" '[]'
+run_result() { HM_FEATURE_RUNS_DIR='' HARNESS_METRICS_DIR="$RUN_RESULT_DATA" "$ROOT/scripts/stats.sh" "$@"; }
+RUN_RESULT_HEAD='| 워크플로 | 런 | done | user_decision | 진행 중 | 기타 | repair 중앙값 | 첫 remote_ci 통과 | review 첫 라운드 blocking |'
+RUN_RESULT_FEATURE='| feature | 2 | 50% (1/2) | 50% (1/2) | 0% (0/2) | 0% (0/2) | 2 | 50% (1/2) | 50% (1/2) |'
+RUN_RESULT_BUGFIX='| bug-fix | 1 | 0% (0/1) | 0% (0/1) | 100% (1/1) | 0% (0/1) | 0 | - | - |'
+RUN_RESULT_OUT="$(run_result)"
+assert_contains "$RUN_RESULT_OUT" "## 러너 런 결과" "stats has the runner run result section"
+assert_contains "$RUN_RESULT_OUT" "$RUN_RESULT_HEAD" "runner run result table header"
+assert_contains "$RUN_RESULT_OUT" "$RUN_RESULT_FEATURE" "feature row: run count, end-state ratios, repair median, first remote_ci pass, first review blocking"
+assert_contains "$RUN_RESULT_OUT" "$RUN_RESULT_BUGFIX" "bug-fix row: running run is in progress and has no remote_ci or review verdict"
+assert_contains "$RUN_RESULT_OUT" '| 전체 | 3 | 33% (1/3) | 33% (1/3) | 33% (1/3) | 0% (0/3) | 0 | 50% (1/2) | 50% (1/2) |' "total row sums every run"
+pass "stats reports runner run results per workflow from state.json"
+
+# 기간·프로젝트 필터는 started_at과 repo basename에 걸린다. 깨진 state.json은 건너뛴다.
+run_state 20260901T000000Z-0 feature "done" 2026-09-01T00:00:00Z 2026-09-01T01:00:00Z '[]'
+mkdir -p "$RUN_RESULT_ROOT/20261013T000000Z-9"
+printf '{not json' >"$RUN_RESULT_ROOT/20261013T000000Z-9/state.json"
+assert_contains "$(run_result)" "| 전체 | 4 |" "runs before --since count without a period filter"
+RUN_RESULT_SINCE="$(run_result --since 2026-10-01 --project acme 2>"$TEST_TMP/run-result.err")" || fail "stats exits 0 with a broken state.json"
+assert_contains "$RUN_RESULT_SINCE" "$RUN_RESULT_FEATURE" "run started before --since is not counted"
+assert_contains "$RUN_RESULT_SINCE" "| 전체 | 3 |" "broken state.json is skipped and the rest are counted"
+assert_contains "$(run_result --project other)" "러너 런 없음" "another project shows no runner runs"
+RUN_RESULT_ENV="$(HM_FEATURE_RUNS_DIR="$TEST_TMP/no-such-runs" HARNESS_METRICS_DIR="$RUN_RESULT_DATA" "$ROOT/scripts/stats.sh")"
+assert_contains "$RUN_RESULT_ENV" "러너 런 없음" "HM_FEATURE_RUNS_DIR takes precedence over the data dir runs"
+pass "runner run results honor period, project and runs dir, skipping broken state.json"
+
+# runs가 없거나 비어 있어도 이벤트가 있으면 exit 0과 '러너 런 없음'. 이벤트가 없으면 기존처럼 exit 1이다.
+RUN_EMPTY_DATA="$TEST_TMP/run-empty-data"
+mkdir -p "$RUN_EMPTY_DATA/events"
+runner_session "$RUN_EMPTY_DATA" re1 6 null
+for run_empty_case in missing empty; do
+  [[ "$run_empty_case" == empty ]] && mkdir -p "$RUN_EMPTY_DATA/runs"
+  RUN_EMPTY_OUT="$(HM_FEATURE_RUNS_DIR='' HARNESS_METRICS_DIR="$RUN_EMPTY_DATA" "$ROOT/scripts/stats.sh" 2>"$TEST_TMP/run-empty.err")" \
+    || fail "stats exits 0 when runs is $run_empty_case"
+  assert_contains "$RUN_EMPTY_OUT" "러너 런 없음" "no runner runs line when runs is $run_empty_case"
+  assert_eq "" "$(cat "$TEST_TMP/run-empty.err")" "no stderr when runs is $run_empty_case"
+done
+RUN_NOEVENT_DATA="$TEST_TMP/run-noevent-data"
+mkdir -p "$RUN_NOEVENT_DATA"
+cp -R "$RUN_RESULT_DATA/runs" "$RUN_NOEVENT_DATA/runs"
+if RUN_NOEVENT_OUT="$(HM_FEATURE_RUNS_DIR='' HARNESS_METRICS_DIR="$RUN_NOEVENT_DATA" "$ROOT/scripts/stats.sh")"; then
+  fail "stats without events still exits 1 even when runs exist"
+fi
+assert_eq "집계할 이벤트 없음" "$RUN_NOEVENT_OUT" "no-event message is unchanged"
+pass "runner run results tolerate missing runs and keep the no-event exit"
+
 finish_tests

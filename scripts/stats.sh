@@ -42,4 +42,13 @@ else
   done
 fi
 [[ ${#files[@]} -eq 0 ]] && { echo "집계할 이벤트 없음"; exit 1; }
-jq -s -r --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" -f "$DIR/stats.jq" "${files[@]}"
+# 러너 런 결과 표의 입력: 그래프 러너가 남긴 state.json에서 필요한 필드만 모은다. 깨진 파일은 건너뛴다.
+RUNS_DIR="${HM_FEATURE_RUNS_DIR:-$HM_DATA_DIR/runs}"
+RUN_STATES="$(mktemp "${TMPDIR:-/tmp}/ai-harness-stats-runs.XXXXXX")"
+trap 'rm -f "$RUN_STATES"' EXIT
+for state_file in "$RUNS_DIR"/*/*/state.json; do
+  run_state="$(jq -c '{workflow, status, repo, started_at, finished_at, history}' "$state_file" 2>/dev/null)" || continue
+  printf '%s\n' "$run_state" >>"$RUN_STATES"
+done
+jq -s -r --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" --slurpfile state_runs "$RUN_STATES" \
+  -f "$DIR/stats.jq" "${files[@]}"

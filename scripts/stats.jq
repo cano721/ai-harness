@@ -33,6 +33,34 @@ def tok_in_norm: if .src=="codex" and (has_coverage("context") | not)
 def median: sort | if length==0 then null else .[length/2 | floor] end;
 def ratio_pct($a; $b): if $b==0 then "-" else "\($a*100/$b | round)% (\($a)/\($b))" end;
 # 기능·버그 워크플로 대상인 구현 작업의 근거. 하네스 생성물·메모·문서·빌드/CI 설정 편집은 코드 변경으로 보지 않는다.
+# 러너 런(state.json) 하나를 표의 한 단위로 줄인다. finished_at이 없으면 resume할 수 있으므로 진행 중으로 본다.
+# 판정 칸은 판정 항목이 없으면 null(분모에서 뺌)이고, 첫 판정이 실패면 false다 — `//`는 false를 버리므로 .[0]로 꺼낸다.
+def runner_run_unit:
+  (.history // []) as $h
+  | {workflow: (.workflow // "?"),
+     end: (if .finished_at == null then "running"
+           elif .status == "done" or .status == "user_decision" then .status
+           else "other" end),
+     repair: ([$h[] | select(.to == "repair")] | length),
+     ci: ([$h[] | select(.from == "remote_ci") | .outcome // ""
+           | if . == "remote_ci_passed_or_not_required" or . == "remote_ci_passed_and_merge_policy" then true
+             elif . == "remote_ci_failed" or . == "remote_ci_unverified" then false
+             else empty end] | .[0]),
+     blocking: ([$h[] | select(.from == "review" or .from == "classify") | .outcome // ""
+           | if startswith("blocking_findings") then true
+             elif startswith("no_blocking_findings") then false
+             else empty end] | .[0])};
+def runner_run_row($label):
+  length as $n
+  | "| \($label) | \($n)"
+    + " | \(ratio_pct(map(select(.end == "done")) | length; $n))"
+    + " | \(ratio_pct(map(select(.end == "user_decision")) | length; $n))"
+    + " | \(ratio_pct(map(select(.end == "running")) | length; $n))"
+    + " | \(ratio_pct(map(select(.end == "other")) | length; $n))"
+    + " | \(map(.repair) | median // "-")"
+    + " | \(map(select(.ci != null)) | ratio_pct(map(select(.ci)) | length; length))"
+    + " | \(map(select(.blocking != null)) | ratio_pct(map(select(.blocking)) | length; length)) |";
+
 def implementation_persona: test("(developer|implementer|test-engineer)$");
 # Claude Code worktree(`.claude/worktrees/<이름>/`) 안은 저장소 상대 경로로 본다. 파일 이름이 없는 target
 # (Codex patch 경로가 디렉토리에서 잘린 것)과 대체값 `apply_patch`는 무엇을 고쳤는지 모르므로 세지 않는다.
@@ -140,6 +168,18 @@ def code_file:
         | sort_by(-.n)
         | map("| \(.p) | \(ratio_pct(.k; .n)) | \(ratio_pct(.k; .tn)) | \(ratio_pct(.ti; .tn)) |") | join("\n"))
    end)
+
++ "\n\n## 러너 런 결과\n\n그래프 러너의 `state.json` 기준(위 노드 세션 행과 별개). 기간은 `started_at`, 프로젝트는 저장소 경로의 마지막 이름으로 고른다. 진행 중 = `finished_at`이 없는 런(대기·멈춤 포함), 기타 = done·user_decision이 아닌 종료. 비율의 분모는 각 칸 괄호에 있다 — remote_ci·review 칸은 그 판정을 거친 런만 센다.\n\n"
++ ($state_runs
+   | map(select(($cutoff == "" or (.started_at // "") >= $cutoff)
+       and ($until == "" or (.started_at // "") < $until)
+       and ($project == "" or (.repo // "" | split("/") | last) == $project))
+     | runner_run_unit)
+   | if length == 0 then "러너 런 없음"
+     else "| 워크플로 | 런 | done | user_decision | 진행 중 | 기타 | repair 중앙값 | 첫 remote_ci 통과 | review 첫 라운드 blocking |\n|---|---|---|---|---|---|---|---|---|\n"
+       + (group_by(.workflow) | sort_by(-length, .[0].workflow) | map(runner_run_row(.[0].workflow)) | join("\n"))
+       + "\n" + runner_run_row("전체")
+     end)
 
 + "\n\n## 워크플로/커맨드\n\n| 대상 | 횟수 |\n|---|---|\n"
 + metric_table(($E | rank("workflow"; 15)); coverage_count($S; "workflow"); $total)
