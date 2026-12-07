@@ -25,21 +25,6 @@ valid_date() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; }
 
 git_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || true; }
 
-# 설치일과 그 출처를 "date<TAB>source"로 낸다.
-install_date() { # $1=root $2=--at
-  local root="$1" at="$2" d=""
-  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
-  if [[ -f "$root/.ai-harness/harness.json" ]]; then
-    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
-    if valid_date "$d"; then printf '%s\tharness.json\n' "$d"; return 0; fi
-  fi
-  if [[ -n "$(git_root "$root")" ]]; then
-    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
-    if valid_date "$d"; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
-  fi
-  return 1
-}
-
 prev_day() { jq -rn --arg d "$1" '$d + "T00:00:00Z" | fromdateiso8601 - 86400 | todate[0:10]'; }
 
 rework_json() { # repo author since until(포함) → JSON 또는 null
@@ -99,7 +84,7 @@ command_compare() {
     project="$(jq -r '.project_id // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
   fi
   [[ -n "$project" ]] || project="$(project_id_for_cwd "$root")"
-  installed="$(install_date "$root" "$at")" || {
+  installed="$(hm_install_date "$root" "$at")" || {
     echo "설치일을 찾지 못함: $root 에 .ai-harness/harness.json(initialized)·AGENTS.md 커밋이 없음. --at YYYY-MM-DD 로 지정" >&2
     exit 3
   }

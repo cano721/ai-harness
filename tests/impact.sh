@@ -476,6 +476,11 @@ assert_contains "$(sed -n '1,5p' "$ROOT/skills/metrics/SKILL.md")" "harness-impa
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" 'impact.sh" notify' "SessionStart carries the impact hint"
 assert_contains "$IMPACT_SKILL_CONTENT" "ab.sh estimate" "harness-impact shows the A/B size first"
 assert_contains "$IMPACT_SKILL_CONTENT" "실행 전에 확인을 받는다" "harness-impact asks before spending on A/B runs"
+assert_contains "$IMPACT_SKILL_CONTENT" "no_baseline_digests" "harness-impact handles missing pre-install digests"
+assert_contains "$IMPACT_SKILL_CONTENT" "digest.sh baseline" "harness-impact estimates the pre-install digest"
+assert_contains "$IMPACT_SKILL_CONTENT" "baseline --root" "harness-impact estimates for the project root"
+assert_contains "$IMPACT_SKILL_CONTENT" "--yes" "harness-impact runs the baseline digest explicitly"
+assert_contains "$IMPACT_SKILL_CONTENT" "확인을 받은 뒤에만" "harness-impact runs the baseline digest only after confirmation"
 # plugin eval이 A/B 과제를 트리거 케이스로 잘못 읽지 않게 prompt.md를 두지 않는다.
 assert_eq "0" "$(find "$ROOT/evals/ab" -name prompt.md | wc -l | tr -d ' ')" "A/B tasks are not plugin eval cases"
 for c in ko-show-effect ko-before-after ko-report ko-ab-request en-impact ko-token-usage ko-improve-harness; do
