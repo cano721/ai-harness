@@ -12,7 +12,7 @@ CLAUDE_EVENT="$EXTRACT_DATA/events/claude-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.j
 CODEX_EVENT="$EXTRACT_DATA/events/codex-${CODEX_FILE_SID}.jsonl"
 assert_file "$CLAUDE_EVENT"
 assert_file "$CODEX_EVENT"
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
 assert_eq "service" "$(jq -r 'select(.kind=="session") | .project' "$CLAUDE_EVENT")" "Claude project normalization"
 assert_eq "claude-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CLAUDE_EVENT")" "synthetic model exclusion"
 assert_eq "40" "$(jq -r 'select(.kind=="session") | .cache_write' "$CLAUDE_EVENT")" "Claude cache write"
@@ -92,6 +92,8 @@ bash_doc_line() { # $1=tool name, $2=input json
   bash_doc_line Bash '{"command":"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"}'
   bash_doc_line Bash '{"command":"cat notes.txt > .ai-harness/docs/b.md"}'
   bash_doc_line Bash '{"command":"sed -i '"'"'s/a/b/'"'"' .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -E -i.bak '"'"'s/a/b/'"'"' .ai-harness/docs/domain.md"}'
   bash_doc_line Bash '{"command":"cat .ai-harness/docs/한글문서.md"}'
   bash_doc_line Bash '{"command":"cat src/FooCLAUDE.md"}'
 } >"$BASH_DOC_FIXTURE"
@@ -99,6 +101,35 @@ HARNESS_METRICS_DIR="$EXTRACT_DATA" "$ROOT/scripts/extract-claude.sh" "$BASH_DOC
 assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/docs/한글문서.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=2 AGENTS.md=1" \
   "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$EXTRACT_DATA/events/claude-ffffffff-1111-2222-3333-aaaaaaaaaaaa.jsonl" | sort | paste -sd " " -)" \
   "Claude doc_read counts harness docs read through Bash read commands, not searches, redirects, heredocs or sed -i"
+# Codex doc_read는 셸 명령의 읽기 동사 구간만 센다(#139). apply_patch·검색·리다이렉트·heredoc 쓰기 대상은
+# 도구 입력에 .ai-harness/ 경로가 보여도 읽음이 아니다. shell 배열(bash -lc)·exec_command·브리지 exec(이스케이프된 \n·\")를 모두 본다.
+CODEX_DOC_DIR="$TEST_TMP/codex-doc/2026/07/31"
+CODEX_DOC_FIXTURE="$CODEX_DOC_DIR/rollout-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+mkdir -p "$CODEX_DOC_DIR"
+codex_doc_call() { # $1=function_call name, $2=arguments(JSON 문자열을 다시 JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"function_call","name":"%s","arguments":%s}}\n' "$1" "$2"
+}
+codex_doc_exec() { # $1=브리지 exec input(JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"custom_tool_call","name":"exec","input":%s}}\n' "$1"
+}
+{
+  printf '%s\n' '{"type":"session_meta","timestamp":"2026-07-31T00:00:00Z","payload":{"id":"dddddddd-2222-3333-4444-eeeeeeeeeeee","cwd":"/tmp/service","timestamp":"2026-07-31T00:00:00Z"}}'
+  codex_doc_call shell "$(jq -cn '{command:["bash","-lc","cat .ai-harness/workflows/implement-feature.md"]} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -n '"'"'1,40p'"'"' .ai-harness/docs/testing.md"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cd repo\nhead -20 \".ai-harness/workflows/fix-bug.md\""} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"rg approval .ai-harness/workflows/"} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cat <<EOF > .ai-harness/docs/heredoc.md\nbody\nEOF"} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/docs/sed.md"} | tojson')"
+  codex_doc_call apply_patch "$(jq -cn '{input:"*** Begin Patch\n*** Update File: .ai-harness/docs/domain.md\n*** End Patch"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.apply_patch(" + ("*** Begin Patch\n*** Update File: .ai-harness/docs/architecture.md\n*** End Patch" | tojson) + ");"')"
+} >"$CODEX_DOC_FIXTURE"
+HARNESS_METRICS_DIR="$TEST_TMP/codex-doc-extract" "$ROOT/scripts/extract-codex.sh" "$CODEX_DOC_FIXTURE"
+CODEX_DOC_EVENT="$TEST_TMP/codex-doc-extract/events/codex-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CODEX_DOC_EVENT")" "Codex event version"
+assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=1" \
+  "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$CODEX_DOC_EVENT" | sort | paste -sd " " -)" \
+  "Codex doc_read counts shell read commands only, not apply_patch, rg, redirects, heredocs or sed -i"
 assert_eq "bbbbbbbb-1111-2222-3333-cccccccccccc" "$(jq -r 'select(.kind=="session") | .sid' "$CODEX_EVENT")" "Codex real session id"
 assert_eq "acme-agent" "$(jq -r 'select(.kind=="session") | .project' "$CODEX_EVENT")" "Codex project normalization"
 assert_eq "gpt-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CODEX_EVENT")" "Codex model"
@@ -585,7 +616,7 @@ HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
   "$ROOT/scripts/backfill.sh" >/dev/null
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
 BACKFILL_AGAIN="$(HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
