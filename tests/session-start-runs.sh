@@ -50,12 +50,44 @@ done
 assert_contains "$(jq -r '.systemMessage // empty' <<<"$SR_OUT")" "auto-update" "the existing systemMessage stays next to the run notice"
 pass "session start tells the model about an unfinished run started in another worktree"
 
-# A3: 끝난 실행은 알리지 않는다.
-sr_state r-165 '{"status":"done"}'
+# A3: 끝난 실행(done·abandoned·polish fix_list — 러너 exit 0·보드 완료와 같은 묶음)은 알리지 않는다.
+# 사람이 원인을 보고 이어야 하는 멈춤(incomplete·user_decision·invariant_violation)은 알린다.
+for st in "done" abandoned fix_list; do
+  sr_state r-165 "{\"status\":\"$st\"}"
+  sr_run "{\"cwd\":\"$SR_MAIN\"}"
+  assert_eq "0" "$SR_RC" "session start exits 0 with only a $st run"
+  assert_eq "" "$(sr_ctx)" "a $st run is not announced"
+done
+for st in incomplete user_decision invariant_violation; do
+  sr_state r-165 "{\"status\":\"$st\"}"
+  sr_run "{\"cwd\":\"$SR_MAIN\"}"
+  assert_contains "$(sr_ctx)" "status $st" "a $st run is announced"
+done
+pass "session start skips finished runs and keeps runs a person must continue"
+
+# A3b: issue-auto 무인 실행(policy.unattended)은 같은 저장소여도 알리지 않는다 — 이슈 큐가 이어 간다.
+sr_state r-165 '{"policy":{"unattended":true}}'
 sr_run "{\"cwd\":\"$SR_MAIN\"}"
-assert_eq "0" "$SR_RC" "session start exits 0 with only finished runs"
-assert_eq "" "$(sr_ctx)" "a done run is not announced"
-pass "session start skips finished runs"
+assert_eq "" "$(sr_ctx)" "an unattended issue-auto run is not announced"
+sr_state r-165 '{"policy":{"unattended":false}}'
+sr_run "{\"cwd\":\"$SR_MAIN\"}"
+assert_contains "$(sr_ctx)" "run r-165" "an attended run with a policy is announced"
+pass "session start skips unattended issue-auto runs"
+
+# A3c: 러너가 살아 있는 running 실행은 resume이 아니라 wait로 안내한다. 러너가 죽은 running은 stale로 resume을 안내한다.
+sr_lstart="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$)"
+sr_state r-165 "$(jq -cn --argjson p $$ --arg l "$sr_lstart" '{status:"running", node:"deliver", process:{pid:$p, lstart:$l}}')"
+sr_run "{\"cwd\":\"$SR_MAIN\"}"
+ctx="$(sr_ctx)"
+assert_contains "$ctx" "실행 중" "a live running run is described as running"
+assert_contains "$ctx" "wait --run r-165 --repo $SR_WT" "a live running run points to wait"
+[[ "$ctx" != *"resume --run"* ]] || fail "a live running run does not suggest resume (actual=$ctx)"
+sr_state r-165 '{"status":"running","node":"deliver","process":{"pid":999999,"lstart":"Thu Jan  1 00:00:00 1970"}}'
+sr_run "{\"cwd\":\"$SR_MAIN\"}"
+ctx="$(sr_ctx)"
+assert_contains "$ctx" "status stale" "a running run whose runner is gone is stale"
+assert_contains "$ctx" "resume --run r-165" "a stale run points to resume"
+pass "session start points a live run to wait and a stale run to resume"
 
 # A4: 마지막 활동이 7일보다 오래면 알리지 않는다. 오래전에 시작했어도 최근 history가 있으면 알린다.
 sr_state r-165 "{\"started_at\":\"$SR_8D\",\"history\":[{\"from\":\"brief\",\"to\":\"approval\",\"at\":\"$SR_8D\"}]}"
@@ -95,6 +127,11 @@ jq -n --arg repo "$SR_MAIN" --arg t "$SR_NOW" '{run_id:"r-legacy", workflow:"bug
 sr_run "{\"cwd\":\"$SR_MAIN\"}"
 assert_contains "$(sr_ctx)" "run r-legacy" "an old state without identifiers is found by its repo path"
 assert_contains "$(sr_ctx)" "남은 finding 0개" "an empty finding list counts zero"
+# 식별자가 있는 실행은 .repo가 같아도 식별자로만 판단한다(문서와 같은 규칙).
+jq -n --arg repo "$SR_MAIN" --arg t "$SR_NOW" '{run_id:"r-moved", workflow:"feature", repo:$repo, node:"review", status:"stopped", started_at:$t,
+  git_common_dir:"/nonexistent/other/.git", origin:"https://example.com/acme/other.git", findings:[]}' >"$SR_RUNS/svc-0000/r-legacy/state.json"
+sr_run "{\"cwd\":\"$SR_MAIN\"}"
+assert_eq "" "$(sr_ctx)" "a run with other identifiers is not matched by its repo path"
 pass "session start matches runs by common git dir, origin, or the old repo path"
 
 # A7: 무인 세션·git 저장소 밖·실행 루트 없음은 조용히 0으로 끝난다. 깨진 state가 섞여도 세션을 막지 않는다.
