@@ -1165,6 +1165,14 @@ issue_acceptance_gap() { # brief-json
     | if length == 0 then "" else "issue acceptance criteria with no verbatim acceptance_map entry: " + join("; ") end' "$STATE"
 }
 
+# checks·final_checks 중 bash -c로 그대로 실행할 명령 한 줄이 아닌 항목(없으면 빈 값, #376). 백틱(감싼 항목·legacy 명령 치환),
+# 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
+check_format_gap() { # brief-json
+  jq -r '[(.checks // [])[], (.final_checks // [])[] | strings
+      | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r]") or (sub("^\\s+"; "") | test("^([-*] |#)")))]
+    | if length == 0 then "" else "check commands that are not a single shell command line: " + join("; ") end' "$1"
+}
+
 root_cause_gap() { # brief-json
   jq -r 'def blank: test("\\S") | not;
     def outside: test("^\\s*저장소 밖");
@@ -1827,7 +1835,7 @@ is_narrow_regression() {
 }
 
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다
-  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes
+  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 줄을 jq 한 번에 얻는다(#640). 끝의 x는 명령 치환이 지우는 마지막 줄바꿈을 지킨다.
@@ -1870,12 +1878,20 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     start="$SECONDS"
     run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$RUN/$label.check$i.log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
-    results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}]"
+    results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}"
     result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$RUN/$label.check$i.log")")
+    # 명령 없음(exit 127)은 대개 백틱·설명이 섞인 항목이다(#376). command·tail은 그대로 둬 check_signature의 같은 실패 판정을 바꾸지 않는다.
+    hint=""
+    if ((rc == 127)); then
+      hint="$CHECK_127_HINT"
+      results+=" + {hint:\$rs_h$i}"
+      result_args+=(--arg "rs_h$i" "$hint")
+    fi
+    results+="]"
     after="$(worktree_tree 2>/dev/null || true)"
     if ((rc != 0)); then
       failed=1
-      log "check failed: $cmd (exit $rc, ${seconds}s)"
+      log "check failed: $cmd (exit $rc, ${seconds}s)${hint:+; $hint}"
     else
       log "check passed: $cmd (${seconds}s)"
       # 통과 기록은 끝에서 last_checks와 한 번에 쓴다. 명령은 중복을 뺐으므로 이 반복 안의 재사용 판정에는 영향이 없다.
@@ -3371,6 +3387,9 @@ RENDER_TARGET_RULE="Render target: .ai-harness/docs/ui.md declares per screen th
 FULL_REGRESSION_RULE="Tests while you work: run only the tests for the areas your Red/Green steps target. Do not run the full regression suite yourself; the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
 # checks가 테스트 실행기의 병렬 옵션에 드라이버가 넘기는 동시 실행 수를 쓰게 한다(#513).
 TEST_JOBS_RULE="The driver decides the test runner's concurrency and exports it as \$HM_TEST_JOBS to every check. When the runner reads HM_TEST_JOBS itself (as a tests/run.sh does when -j is absent), leave its parallelism option out of checks and final_checks; otherwise pass it \"\${HM_TEST_JOBS:-2}\" (for example -n, --workers, --parallel), never a literal number."
+# checks 항목이 bash -c로 그대로 실행되는 명령 한 줄이게 한다(#376). 백틱은 명령 치환이 되어 exit 127 같은 거짓 실패를 낸다.
+CHECK_127_HINT="검사 명령 형식 확인: command not found — check that the item is one shell command line with no backticks, descriptions, or comments"
+CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
@@ -3392,6 +3411,7 @@ brief_prompt() {
     role="You are the brief node of the bug-fix graph. Do not edit any file.
 Write a Bug Fix Brief in Markdown: observed and expected behavior, impact, the reproduction evidence below, the cause hypothesis and what would prove it wrong, the regression verification the project test policy calls for (a regression test, or equivalent evidence when the policy allows it), and the smallest change scope.
 Put the exact shell commands that must pass before the fix is done in checks and final_checks; the regression check goes in checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
@@ -3409,6 +3429,7 @@ $(cat "$RUN/reproduce.out")"
     role="You are the brief node of the feature-delivery graph. Do not edit any file.
 Write an Implementation Brief in Markdown: scope, out of scope, observable acceptance cases, expected change areas, and verification.
 Put the exact shell commands that must pass before the feature is done in checks and final_checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
@@ -3768,7 +3789,8 @@ release_plan_prompt() { # latest-version
 The release ships origin/$(state .policy.release.source) into $(state .policy.release.base) as the tag $(state .policy.release.tag_prefix)<version>. The latest tag on origin is $(if [[ -n "$1" ]]; then printf '%s%s' "$(state .policy.release.tag_prefix)" "$1"; else printf 'none'; fi). $fixed
 The driver itself cuts $(state .policy.release.branch_prefix)<version> from origin/$(state .policy.release.source), runs the prepare command ($(state '.policy.release.prepare_cmd // "" | if . == "" then "none" else . end')), commits it, and opens the release pull request; the personal delivery level is $(state .release.stage), so the run $(case "$(state .release.stage)" in (pr) printf 'stops at the pull request' ;; (merge) printf 'merges it with a merge commit, tags it with notes, runs the record commands, and reports the main to develop fast-forward' ;; (*) printf 'merges it with a merge commit, tags it with notes, checks the deployment, runs the record commands, and reports the main to develop fast-forward' ;; esac).
 Write the release plan in brief as Markdown: the version and why, what the release contains (the CHANGELOG Unreleased section or pending changelog fragment files such as changelog.d/, or the commits since the latest tag), and anything a person should check before approving.
-Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both after the release commit and again whenever the release branch catches up with the source branch. All commands run from the repository root with bash -c." "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
+Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both after the release commit and again whenever the release branch catches up with the source branch. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE" "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
 approval is auto: no person reads this plan before the release branch is cut, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one and record it in decisions as {question, choice, rationale}.
 Put in needs_human only what a person alone can decide, such as a version that breaks the documented rule. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
 EOT
@@ -3776,7 +3798,7 @@ else printf 'Put anything the person must decide in open_questions.\n'; fi)" "Re
 $(state .request)" "$(if [[ "$(state '.feedback // ""')" != "" ]]; then printf '\nPrevious plan:\n%s\n\nRevise it with this feedback from the person:\n%s\n' "$(<"$RUN/brief.md")" "$(state .feedback)"; fi)"
 }
 release_plan() {
-  local label out tags latest version problem
+  local label out tags latest version problem format
   label="plan-$(state '.history | length')"
   if ! tags="$(release_tags 2>"$RUN/tags.err")"; then
     release_fail plan plan_invalid "cannot read the tags on origin: $(head -c 200 "$RUN/tags.err")"
@@ -3792,6 +3814,8 @@ release_plan() {
   version="$(state '.release.version // ""')"
   [[ -n "$version" && "$(state '.release.version_source // ""')" == flag ]] || version="$(jq -r .version "$out")"
   problem="$(release_version_problem "$version" "$tags")"
+  format="$(check_format_gap "$out")"
+  [[ -z "$format" ]] || problem="${problem:+$problem; }$format"
   state_set '.release.version = $v | .release.version_source = (.release.version_source // "plan")
     | .release.tag = (.policy.release.tag_prefix + $v) | .release.branch = (.policy.release.branch_prefix + $v)
     | .release.latest_tag = (if $l == "" then null else .policy.release.tag_prefix + $l end)' --arg v "$version" --arg l "$latest"
@@ -4381,6 +4405,16 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
             state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
               --arg f "[runner] the brief was rejected: $gap. Copy each issue acceptance criterion verbatim as the criterion of one entry; do not split or reword it; add extra entries for sub-parts if needed."
+            log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
+            continue
+          fi
+          finish incomplete "the brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
+        fi
+        # checks가 셸 명령 한 줄이 아니면(#376) 승인 전에 같은 방식으로 다시 요청한다. 명령 문자열을 조용히 고치지 않는다.
+        if gap="$(check_format_gap "$brief")" && [[ -n "$gap" ]]; then
+          if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
+            state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
+              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments."
             log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
             continue
           fi

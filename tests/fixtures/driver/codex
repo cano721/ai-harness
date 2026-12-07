@@ -53,6 +53,8 @@ printf '%s %s schema=%s%s%s\n' "$node" "$sandbox" "${schema:+yes}" "${net:+ net=
 cd "$dir"
 scenario="${FAKE_SCENARIO:-ok}"
 check="${FAKE_CHECK:-true}"
+# FAKE_CHECK_REWRITE: 러너가 Brief를 다시 요청하면(Revise it with this feedback) 검증 명령을 이 값으로 고친다(#376).
+[[ -n "${FAKE_CHECK_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && check="$FAKE_CHECK_REWRITE"
 case "$prompt" in *"Revise it with this feedback"*) printf '%s\n' "$prompt" >"$FAKE_LOG.revise" ;; esac
 printf '%s\n' "$prompt" >"$FAKE_LOG.$node.prompt"
 # approval auto면 러너가 decisions·needs_human 스키마를 준다. 기본 응답은 받은 스키마를 따른다.
