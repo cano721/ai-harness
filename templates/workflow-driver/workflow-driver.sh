@@ -1834,30 +1834,28 @@ is_narrow_regression() {
   ((narrow && !expect_jobs))
 }
 
-run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다
-  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes hint
+run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
+  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
-  # 상태에 통과 기록이 있는지와 중복을 뺀 명령 줄을 jq 한 번에 얻는다(#640). 끝의 x는 명령 치환이 지우는 마지막 줄바꿈을 지킨다.
-  lines="$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0),
-    ($rc_source | reduce .[] as \$command ([]; if index(\$command) then . else . + [\$command] end) | .[])" "$STATE" && printf x)"
-  has_passes="${lines%%$'\n'*}"
-  lines="${lines#*$'\n'}"
-  lines="${lines%x}"
+  # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
+  eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
+    | ($rc_source | reduce .[] as \$command ([]; if index(\$command) then . else . + [\$command] end)) as \$c
+    | \"has_passes=\" + (\$p | tostring) + \" cmds_json=\" + (\$c | tojson | @sh) + \" cmds=(\" + (\$c | map(@sh) | join(\" \")) + \")\"" "$STATE")"
   # guard 실행(#710): 허용 목록 밖 검사 명령은 사람이 직접 승인한 Brief에서만 돌린다. 정책 승인·승인 없음이면 하나도 돌리지 않고 사람에게 넘긴다.
   if [[ "$GUARD_JSON" != null ]]; then
     local gaps
-    gaps="$(guard_check_gaps "$(printf '%s' "$lines" | jq -Rsc 'split("\n") | map(select(length > 0))')")"
+    gaps="$(guard_check_gaps "$cmds_json")"
     if [[ -n "$gaps" ]] && ! jq -e '.approval.source // "" | IN("terminal", "claude-transcript", "codex-transcript")' "$STATE" >/dev/null; then
       finish user_decision "check commands fall outside the guard allow list, so the driver ran none of them: $(printf '%s' "$gaps" | paste -sd ';' - | sed 's/;/ ; /g'). A person must review them (revise the checks, or approve the brief in a terminal)"
     fi
   fi
-  while IFS= read -r cmd; do
+  for cmd in ${cmds[@]+"${cmds[@]}"}; do
     if is_full_regression "$cmd"; then full="$cmd"; break; fi
-  done <<<"$lines"
+  done
   resolve_check_jobs
   tree=""
-  while IFS= read -r cmd; do
+  for cmd in ${cmds[@]+"${cmds[@]}"}; do
     i=$((i + 1))
     # 결과 항목은 끝에서 jq 한 번으로 만든다(#640). 항목마다 인자 이름에 순번을 붙인다.
     if [[ -n "$full" ]] && is_narrow_regression "$cmd"; then
@@ -1901,7 +1899,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       fi
     fi
     tree="$after"
-  done < <(printf '%s' "$lines")
+  done
   if [[ -n "$results" ]]; then
     jq -n "[]$results" "${result_args[@]}" >"$RUN/$label.checks.json"
   else
@@ -5375,13 +5373,16 @@ case "$CMD" in
     elif [[ -n "${CODEX_THREAD_ID:-}" ]]; then lb_rt=codex lb_sid="$CODEX_THREAD_ID"
     elif [[ -t 0 && -t 1 ]]; then lb_human=1
     fi
+    # --check 하나는 줄바꿈이 들어 있어도 원소 하나로 남긴다(#549). run_checks가 원소 하나를 bash -c 한 번으로 돌린다.
+    cli_checks_json='[]'
+    ((${#CLI_CHECKS[@]} == 0)) || cli_checks_json="$(jq -nc '$ARGS.positional' --args "${CLI_CHECKS[@]}")"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
       --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" --argjson guard "$GUARD_JSON" \
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
       --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" --argjson issue "$ISSUE_STATE" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
-      --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
+      --argjson cli "$cli_checks_json" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
@@ -5392,7 +5393,7 @@ case "$CMD" in
           + (if $guard == null then {} else {guard:$guard} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
-        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
+        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
         | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}
         | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE"

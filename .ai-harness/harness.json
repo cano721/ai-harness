@@ -20,53 +20,53 @@
   "harness_version": "0.117.0",
   "managed_files": {
     ".ai-harness/workflows/feature-delivery-graph.json": {
-      "content_sha256": "75bf659caff406c8a71537cbce3851ecaf111c895d1ae0b478fb53f998ac5b52",
-      "template_version": "0.108.0"
+      "content_sha256": "901c7a5cbfbac48451b162fdbf3f59b1f1a65af54ac1f18b605a4139d37a0dcc",
+      "template_version": "0.117.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "2d509f70dcafd9497e180fa49eb938518d12d893d263ccf20d60d3c796075c9b",
-      "template_version": "0.108.0"
+      "content_sha256": "c51203e005390e1ff2388c444516d72581fc054ced9efe471f68c68fbaa28019",
+      "template_version": "0.117.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
       "content_sha256": "425b37945a1a45744705e1ec3f832c0f3271e58539c8599e9f6081391e3f56d3",
       "template_version": "0.117.0"
     },
     ".ai-harness/workflows/bug-fix-graph.json": {
-      "content_sha256": "383058e7017d9679de9bc57a8a9d2f9ad769022c4a3398d0eaa7397005d55018",
-      "template_version": "0.108.0"
+      "content_sha256": "77978207fdfb136e2d51f6c08c128c52bef658ed5c5fa5125e0a7d3d1f6e1e13",
+      "template_version": "0.117.0"
     },
     ".ai-harness/workflows/review-graph.json": {
-      "content_sha256": "a34068c8f3b66aedcc9a78f953b9103ba9742cd9a16e91b01dbb572985af8781",
-      "template_version": "0.108.0"
+      "content_sha256": "b8ca24aa0939800f41987e4aa70dfea9c0c3aeb9d3e7f43b2db4637e55f9c3e8",
+      "template_version": "0.117.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "8fe9be09002b9570de6af372b09f3f652a59603d76fde14f9aa6c1a06ba076c3",
-      "template_version": "0.108.0",
+      "content_sha256": "f48b429f237e47e3f7b23ecaacec250f652c4eb30ed7bb8f97fcc15404b3c207",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "280b3bee5b0c587d53275356fb1a20e8d992e589080c9479a6d092beef2c1d9c",
-      "template_version": "0.108.0",
+      "content_sha256": "d1753ff5cfc732c61769974c9d356399cc9d3201e32ad3e1614bec3781a82cd3",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "8f1c425043df5bd2efc111871392220b62405bb00530fb648236b0054f960f12",
-      "template_version": "0.108.0",
+      "content_sha256": "18309c7157176835adc72e55f720b0de062beac2e2d9b93060282b01c7d07759",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "77fd868a65754735fc3222f5cbfa10c0d54acb50c9c690da50ef9c60afb3079a",
-      "template_version": "0.108.0",
+      "content_sha256": "12f734c9d4f9725aee7c684586b8f3e90a10229e686468d2f67ae3d530a7bdf3",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "175680fe5472f561b66795b5b6779cc8f561b62a1d452038b81afcddd72d4899",
-      "template_version": "0.108.0",
+      "content_sha256": "9abb556539076c7127a1554d21cc626d5bfc3a0a35bf9804519bf74fadbb00e2",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "5f5f961148084fc9f16b82d7787072118ba15f9841b9cfcfac44b906660077e4",
-      "template_version": "0.108.0",
+      "content_sha256": "1d21cd6f00da6db3b43a40e7272ed51ecd2640f0a3b3cd158fc5cbfe13946d99",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".ai-harness/workflows/investigate-graph.json": {
@@ -74,13 +74,13 @@
       "template_version": "0.117.0"
     },
     ".agents/skills/investigate/SKILL.md": {
-      "content_sha256": "83b5bce7d5f6e9f5fa0d223304e0e74a95261d652ab4d2473a44dd6f93698fbe",
-      "template_version": "0.108.0",
+      "content_sha256": "1659e662225d95774309f01eba340f0f42b6c2898844a0975c93e725e99d6833",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/investigate.md": {
-      "content_sha256": "729b22cf4cd826a7430a3aeb9a30b3a53a5e1a27a758c075b2df0ee14eec4402",
-      "template_version": "0.108.0",
+      "content_sha256": "2fdba03d3f1441f6460e6a5fd2a429171efaaf7b1ded20c7e1420ba988857b5b",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".ai-harness/workflows/ui-review-graph.json": {
@@ -152,17 +152,17 @@
       "template_version": "0.117.0"
     },
     ".ai-harness/workflows/design-polish-graph.json": {
-      "content_sha256": "86c4557bee11fc11c3cad49f58958988fce359ed5903acec40dfa8903063fbfc",
-      "template_version": "0.108.0"
+      "content_sha256": "392f7da1563159553e13f50c071a9ec4786b5a65401f9962d1946404d92c4222",
+      "template_version": "0.117.0"
     },
     ".agents/skills/design-polish/SKILL.md": {
-      "content_sha256": "271fa238e2b0832b26c1c037dd0b54b3dea817357c348eaabbbf77b570acdbe7",
-      "template_version": "0.108.0",
+      "content_sha256": "f28e685e61f4503e5e4cb50b187d14ba1396bffd1d11ad5605ffc848d727e08c",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/design-polish.md": {
-      "content_sha256": "a260c62c5317f9a69a0d89952fcc016bfea9a82fd1f8bf0c04bdeeb6b8189e2c",
-      "template_version": "0.108.0",
+      "content_sha256": "a73e0a51ddca0b80df17e7274eb753b3cdf3dc96bd2e513db1cce32a786f1e8c",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".ai-harness/workflows/release-graph.json": {
@@ -170,13 +170,13 @@
       "template_version": "0.117.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "8f7c7804b59ac73c283db254a5428899e6f1f811e94a689af27d4429d2a777a5",
-      "template_version": "0.108.0",
+      "content_sha256": "1bdb21ab1174263ff79cf396e8c041d891fd1927c129026a9871b8bc8d7948fc",
+      "template_version": "0.117.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
-      "content_sha256": "625fddd090c893af5ac5c66e156f5ae806fb604cce6fc337f11e7b03eb9d65bb",
-      "template_version": "0.108.0",
+      "content_sha256": "74a2ba89849ed9b98db54fb632da37f3cc4a4a7d2b0b473e4d0322c7ea1e9f65",
+      "template_version": "0.117.0",
       "renderer": 1
     }
   },
