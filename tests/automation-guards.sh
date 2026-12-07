@@ -383,8 +383,32 @@ allow	grep -rn "mysql -e 'select * from information_schema.views'" docs/
 allow	echo "mysql -u dev -e select * from information_schema.triggers"
 allow	git log --oneline --grep "information_schema.triggers"
 allow	cd /tmp && mysql -u dev -e "select 1" && echo 'information_schema.views'
+deny	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers)"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a'"
+allow	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema='a'"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema = table_schema"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema in (select schema_name from information_schema.schemata)"
+allow	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers where trigger_schema='a')"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.triggers where trigger_schema = %s', (db,))"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c, information_schema.tables t where table_schema='a'"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema = c.table_schema"
+allow	mysql -u dev -e "select table_name from information_schema.tables where table_schema = schema() and table_name = 'a'"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.views where table_schema = %(db)s', {'db': 'a'})"
+allow	python3 -c "import mysql.connector; c.execute('select * from information_schema.views where table_schema in (?, ?)')"
 CASES
-assert_eq "31" "$GUARD_CASES" "db scan guard case count"
+assert_eq "43" "$GUARD_CASES" "db scan guard case count"
+# 긴 heredoc도 본문을 통째로 떼어 내 상한 아래에서는 짧은 시간 안에 판정한다.
+DB_PAD="$(printf 'select 1 as pad;\n%.0s' $(seq 1 3000))"
+DB_LONG="mysql -u dev <<'SQL'"$'\n'"$DB_PAD"$'\n'"select table_name from information_schema.views;"$'\n'"SQL"
+[[ ${#DB_LONG} -gt 50000 && ${#DB_LONG} -le 65536 ]] || fail "db scan guard long input size (actual=${#DB_LONG})"
+DB_START=$SECONDS
+assert_eq "deny" "$(db_guard_verdict "$DB_LONG")" "db scan guard judges a 50KB heredoc"
+(( SECONDS - DB_START <= 3 )) || fail "db scan guard 50KB heredoc took $((SECONDS - DB_START))s"
+# 상한(65536바이트)을 넘는 명령은 검사하지 않고 통과한다(명시적 fail-open).
+DB_HUGE="$DB_LONG"$'\n'"$DB_PAD"
+DB_HUGE_OUT="$(run_db_guard "$DB_HUGE")"; DB_HUGE_RC=$?
+assert_eq "0|" "$DB_HUGE_RC|$DB_HUGE_OUT" "db scan guard passes commands over the size cap"
+assert_contains "$(cat "$ROOT/docs/guards-and-data.md")" "config에서 \`HM_DB_SCAN_GUARD=1\`이면 env \`=0\`으로 끌 수 없" "db scan guard docs explain config precedence"
 assert_eq "deny" "$(db_guard_verdict $'mysql -u dev <<\'SQL\'\nselect table_name from information_schema.views;\nSQL')" "db scan guard reads heredoc SQL fed to a client"
 assert_eq "allow" "$(db_guard_verdict $'cat > notes.md <<\'EOF\'\nmysql -e "select * from information_schema.views"\nEOF')" "db scan guard ignores heredoc documents"
 assert_eq "allow" "$(db_guard_verdict $'git commit -m "$(cat <<\'EOF\'\ndocs: guard\n\nmysql -e "select * from information_schema.views"\nEOF\n)"')" "db scan guard ignores commit message heredocs"
