@@ -792,6 +792,43 @@ if grep -q '"Bash(git \*)"' <(sed -n '/if \[\[ "$scope" == "project" \]\]; then/
 fi
 pass "unattended inputs cannot escape into code execution or outside the managed block"
 
+# 무인 harvest 작업 디렉터리는 독립 clone이어야 한다(#277): `git worktree add`로 만들면 .git이 원본 .git/worktrees를 가리키는 파일이라
+# macOS TCC 보호 폴더에서 launchd 에이전트의 git이 실패한다. stub이 작업 디렉터리 안에서 .git 형태와 원본 worktree 등록을 기록한다.
+CLONE_DATA="$TEST_TMP/auto-clone-data"
+CLONE_OUT="$TEST_TMP/auto-clone-stub.out"
+CLONE_STUB="$TEST_TMP/auto-clone-stub.sh"
+cat >"$CLONE_STUB" <<'STUB'
+#!/usr/bin/env bash
+dotgit=file; [[ -d .git ]] && dotgit=dir
+gitdir="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+common="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+listed="$(git -C "$CLONE_ORIGIN" worktree list | wc -l | tr -d ' ')"
+printf '%s|%s|%s|%s|%s\n' "$dotgit" "$gitdir" "$common" "$listed" "$(pwd -P)" >"$CLONE_OUT"
+STUB
+chmod +x "$CLONE_STUB"
+HARNESS_METRICS_DIR="$CLONE_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_CMD="$CLONE_STUB" \
+  CLONE_ORIGIN="$AUTO_REPO" CLONE_OUT="$CLONE_OUT" \
+  "$ROOT/scripts/harvest-auto.sh" trigger "$(auto_status auto-svc b-clone)" "$AUTO_REPO" claude
+assert_file "$CLONE_OUT"
+IFS='|' read -r CLONE_DOTGIT CLONE_GITDIR CLONE_COMMON CLONE_LISTED CLONE_DIR <"$CLONE_OUT"
+assert_contains "$CLONE_DIR" "/auto-worktrees/p-auto-svc-" "the clone keeps the work directory naming"
+assert_eq "dir" "$CLONE_DOTGIT" "the work directory .git is a directory, not a worktree link file"
+assert_eq "$CLONE_DIR/.git" "$CLONE_COMMON" "the git common dir lives inside the work directory"
+assert_eq "$CLONE_DIR/.git" "$CLONE_GITDIR" "the git dir lives inside the work directory"
+AUTO_REPO_GIT_REAL="$(cd "$AUTO_REPO/.git" && pwd -P)"
+[[ "$CLONE_COMMON" != "$AUTO_REPO_GIT_REAL"/* && "$CLONE_COMMON" != "$AUTO_REPO_GIT_REAL" ]] || fail "the work directory must not share the original .git: $CLONE_COMMON"
+assert_eq "1" "$CLONE_LISTED" "the original repository has no worktree registered while the agent runs"
+CLONE_AFTER="$(git -C "$AUTO_REPO" worktree list)"
+assert_eq "0" "$(grep -c -e 'auto-worktrees' -e 'p-auto-svc-' <<<"$CLONE_AFTER" || true)" "no auto work tree stays registered after the run"
+[[ ! -d "$CLONE_DIR" ]] || fail "the work directory is removed after the run: $CLONE_DIR"
+pass "unattended harvest runs in an independent clone, not a linked worktree"
+
+# make_work_dir는 scripts/lib.sh 한 곳에 두고 harvest-auto도 그것을 쓴다(#277) — 복사본이 갈라지지 않게.
+assert_eq "$ROOT/scripts/lib.sh" "$(grep -l '^make_work_dir() {' "$ROOT"/scripts/*.sh | tr '\n' ' ' | sed 's/ $//')" "make_work_dir is defined only in scripts/lib.sh"
+assert_contains "$(<"$ROOT/scripts/harvest-auto.sh")" 'make_work_dir "' "harvest-auto builds its work directory with make_work_dir"
+assert_eq "0" "$(grep -c 'worktree add' "$ROOT/scripts/harvest-auto.sh" || true)" "harvest-auto no longer adds a linked worktree"
+pass "make_work_dir is shared from scripts/lib.sh"
+
 # LLM 정리 baseline: 설치 전 N일 세션을 한 번 정리한다. 추정은 LLM을 부르지 않고, 일일 상한과 따로 센다.
 BL_DATA="$TEST_TMP/baseline-data"
 HARNESS_METRICS_DIR="$BL_DATA" "$ROOT/scripts/extract-claude.sh" "$CLAUDE_FIXTURE" "user_exit"

@@ -564,13 +564,24 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
   esac
 }
 
-# 기준 브랜치 최신 커밋에서 detached worktree를 만든다.
+# 기준 브랜치 최신 커밋을 checkout한 독립 clone(lib.sh make_work_dir)을 만든다.
+# linked worktree는 .git이 원본 .git/worktrees/를 가리켜, launchd 셸이 보호 폴더 아래 원본을 못 읽으면 git이 깨진다(#272·#277).
 make_work_tree() { # $1=repo_root $2=project $3=base → 경로 출력
   local repo_root="$1" dir=""
   dir="$WORK_TREES_DIR/$(short_key "$2")-$(date +%s)"
   mkdir -p "${dir%/*}"
-  git -C "$repo_root" worktree add -q --detach "$dir" "$3" >/dev/null 2>&1 || return 1
+  if ! make_work_dir "$repo_root" "$3" "$dir" >/dev/null 2>&1; then
+    remove_work_tree "$dir"
+    return 1
+  fi
   printf '%s\n' "$dir"
+}
+
+remove_work_tree() { # 작업 디렉토리(WORK_TREES_DIR/*) 안만 지운다
+  case "$1" in
+    "$WORK_TREES_DIR"/*) [[ "$1" != *..* && -d "$1" ]] && find "$1" -depth -delete 2>/dev/null ;;
+  esac
+  return 0
 }
 
 last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 review-history 레코드
@@ -594,7 +605,7 @@ prune_logs() {
 
 command_run() {
   local project="$1" batch_id="$2" repo_root="$3" agent="$4" scope="${5:-project}"
-  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref=""
+  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref="" clone_dir=""
   local artifact="" component="harvest_auto" ran_agent=1 head_sha=""
   [[ "$scope" == "sync" ]] && component="sync_auto"
   mkdir -p "$LOG_DIR"
@@ -618,7 +629,7 @@ command_run() {
     --arg agent "$agent" --arg repo "$repo_root" --arg log "$log_file" --arg scope "$scope" \
     '{at:$at,event:"started",project:$project,batch:$batch,scope:$scope,agent:$agent,repo:$repo,log:$log}')"
 
-  # headless 편집은 cwd 안에서만 허용되므로, 작업용 worktree를 만들어 그 안에서 에이전트를 띄운다.
+  # headless 편집은 cwd 안에서만 허용되므로, 작업용 독립 clone을 만들어 그 안에서 에이전트를 띄운다.
   # 사용자 체크아웃은 구조적으로 건드릴 수 없다.
   if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
     base_ref="$(hm_resolve_base "$repo_root")"
@@ -670,9 +681,8 @@ command_run() {
       head_sha="$(git -C "$work_dir" rev-parse HEAD 2>/dev/null || true)"
     fi
     if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
-      # 이번 worktree만 정리한다. 저장소 전체 prune은 잠시 분리된 사용자 worktree 메타까지 지울 수 있다.
-      git -C "$repo_root" worktree remove --force "$work_dir" >/dev/null 2>&1 \
-        || find "$work_dir" -depth -delete 2>/dev/null || true
+      # 독립 clone이라 head 커밋 객체가 원본 저장소에 없다 — 자동 병합 판정(enqueue --objects)이 읽은 뒤에 지운다.
+      clone_dir="$work_dir"
     fi
   fi
 
@@ -745,13 +755,17 @@ command_run() {
   # 자동 병합(opt-in): 조건이 맞는 PR만 대기열에 넣고, 병합은 sweep이 원격 CI를 확인한 뒤 한다.
   local pr_url="$artifact"
   [[ -n "$pr_url" ]] || pr_url="$(jq -r '.review.artifact // empty' <<<"$review" 2>/dev/null)"
+  local -a am_cmd=("$DIR/auto-merge.sh")
+  [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a am_cmd <<<"$HM_AUTO_MERGE_CMD"
   if [[ ( "$scope" == "sync" || "$scope" == "project" ) && "$pr_url" == https://* && -n "$head_sha" ]] && (( exit_code == 0 )); then
     case "$result" in
       improved|partial)
-        "$DIR/auto-merge.sh" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
-          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" >/dev/null 2>&1 || true ;;
+        "${am_cmd[@]}" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
+          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" \
+          ${clone_dir:+--objects "$clone_dir"} >/dev/null 2>&1 || true ;;
     esac
   fi
+  [[ -z "$clone_dir" ]] || remove_work_tree "$clone_dir"
   if (( exit_code == 0 )); then
     "$DIR/health.sh" success "$component" >/dev/null 2>&1 || true
   else

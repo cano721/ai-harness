@@ -464,7 +464,7 @@ command_enqueue() {
     skip "$project" "$scope" "$pr" "${verdict:-check_failed}"
     return 0
   fi
-  if [[ "$scope" == project ]] && ! independent_review "$repo" "$base" "$head"; then
+  if [[ "$scope" == project ]] && ! independent_review "${objects:-$repo}" "$base" "$head"; then
     skip "$project" "$scope" "$pr" "independent_review_failed"
     return 0
   fi
