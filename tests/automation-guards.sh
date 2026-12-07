@@ -248,6 +248,13 @@ jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '{timestamp:$t,type:"event_m
 assert_eq "active" "$(idle_check)" "a fresh Codex rollout line counts as activity"
 jq -cn '{timestamp:"2000-01-01T00:00:00.000Z",type:"event_msg"}' >"$TEST_TMP/tick-codex/2999/01/01/rollout-x.jsonl"
 assert_eq "idle" "$(idle_check)" "a Codex rollout touched recently but last stamped long ago is idle"
+# 기본(HM_IDLE_MINUTES 없음)은 사용자 활동을 기다리지 않는다: 방금 활동한 세션이 있어도 LLM 단계가 돈다.
+jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '{type:"user",timestamp:$t}' >"$TICK_CLAUDE/active.jsonl"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+: >"$TICK_DATA/harvest-auto/runs.jsonl"
+run_tick_worker HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
+  HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub-active.out"
+assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "LLM steps run while the user is active by default"
 pass "hook-driven schedule with idle and usage gates"
 
 # 규칙 품질: 보이지 않는 문자·비밀값 거부, 총량 상한, 효과 수치 판정(세션 시작 시각 기준).

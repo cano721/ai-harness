@@ -827,12 +827,21 @@ jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/he
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
 run_due 24
 assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill reruns after interval"
+# 분 단위 주기 HM_AUTO_INTERVAL_MINUTES가 예전 시간 단위보다 앞선다.
+jq '.components.backfill.last_attempt_at = "'"$(date -u -v-15M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '15 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"'"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
+mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+run_due 24
+assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "legacy hour interval still holds without the minute setting"
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "the minute interval wins over the legacy hour interval"
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill not repeated inside the minute interval"
 mkdir -p "$DUE_DATA/.backfill-due.lock"
 printf '%s\n' "$$" >"$DUE_DATA/.backfill-due.lock/pid"
 jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
 run_due 24
-assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
+assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
 find "$DUE_DATA/.backfill-due.lock" -depth -delete
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" "backfill-due.sh" "SessionStart schedules backfill"
 pass "scheduled background backfill"

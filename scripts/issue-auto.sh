@@ -22,7 +22,7 @@
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
-# 실행은 한 번에 하나(autofix·harvest와 같은 running.lock)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
+# 실행은 한 번에 하나(이슈 감시 전용 running.lock — autofix·harvest와 따로 돈다)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
 # HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
@@ -38,8 +38,8 @@ TICK_LOCK="$IA_DIR/.tick.lock"
 RUNS_FILE="$IA_DIR/runs.jsonl"
 LOG_DIR="$IA_DIR/logs"
 PENDING_DIR="$IA_DIR/pending"
-# 무인 에이전트는 한 번에 하나다 — 자동 harvest·sync·autofix와 같은 lock을 쓴다.
-RUN_LOCK="$HM_DATA_DIR/harvest-auto/running.lock"
+# 이슈 감시 런은 한 번에 하나다. lock은 이슈 감시 전용이라 자동 harvest·sync·autofix와 따로 돈다.
+RUN_LOCK="$IA_DIR/running.lock"
 WORK_TREES_DIR="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
 case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees" ;; esac
 RUNNER_REL=".ai-harness/workflows/workflow-driver.sh"
@@ -756,7 +756,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
   state_update '.last_tick = $now' || true
 }
 
-# 동기화만(LLM 없음): backfill-due가 유휴 게이트 밖에서 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
+# 동기화만(LLM 없음): backfill-due가 한도 휴지와 상관없이 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
 command_sync() {
   tick_begin || return 0
   sync_records "$TICK_ROWS"

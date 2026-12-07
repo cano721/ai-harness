@@ -171,17 +171,27 @@ assert_eq 1 "$(ia_starts)" "one runner per round"
 assert_contains "$(cat "$IA_STUB/runner.log")" "start --issue 41 " "oldest first"
 assert_eq queued "$(ia_rec 42 .status)" "second stays queued"
 assert_eq '["harness:queued"]' "$(ia_labels 42)" "second labelled queued"
-mkdir -p "$IA_DATA/harvest-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 ia run >/dev/null 2>&1
-assert_eq 1 "$(ia_starts)" "shared running.lock blocks the start"
+assert_eq 1 "$(ia_starts)" "the issue-auto running.lock blocks the start"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy"' "busy recorded"
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 ia_conf 'HM_ISSUE_AUTO_DAILY_MAX=1'
 ia run >/dev/null 2>&1
 assert_eq 1 "$(ia_starts)" "daily max keeps the next issue queued"
 assert_eq queued "$(ia_rec 42 .status)" "still queued at the daily max"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"daily_max"' "daily max recorded"
 pass "issue-auto runs one at a time within the daily max"
+
+# A9b. 무인 실행 lock은 종류별이다 — harvest·sync·autofix가 돌고 있어도 이슈 감시는 기다리지 않는다.
+ia_reset
+ia_issue 44 alice "" "$ACC"
+mkdir -p "$IA_DATA/harvest-auto/running.lock" "$IA_DATA/autofix/running.lock"
+printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"; printf '%s\n' "$$" >"$IA_DATA/autofix/running.lock/pid"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "harvest and autofix runs do not block an issue run"
+rm -rf "$IA_DATA/harvest-auto/running.lock" "$IA_DATA/autofix/running.lock"
+pass "issue-auto has its own run lock"
 
 # A10. 비용 합계가 예산을 넘으면 stop --run, failed와 예산 사유 코멘트. unlimited면 멈추지 않는다.
 ia_reset
@@ -308,9 +318,9 @@ if grep -vE '^issue list ' "$IA_STUB/gh.log"; then fail "candidates must only li
 cmp -s "$TEST_TMP/state-before.json" "$IA_DATA/issue-auto/state.json" || fail "candidates must not change state"
 assert_eq '[]' "$(ia_labels 101)" "candidates writes no labels"
 ia_issue 103 alice "" "$ACC"
-mkdir -p "$IA_DATA/harvest-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 ia run >/dev/null 2>&1
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 st="$(ia status)"
 assert_eq 'true|acme#101' "$(jq -r '[.config.on, .queue[0].key] | map(tostring) | join("|")' <<<"$st")" "status shows config and queue"
 assert_eq "2026-11-02T00:00:00Z" "$(jq -r .cursors.acme <<<"$st")" "status shows cursors"
@@ -484,8 +494,8 @@ cmp -s "$TEST_TMP/ans-state" "$IA_DATA/issue-auto/state.json" || fail "refused a
 cmp -s "$TEST_TMP/ans-runs" "$IA_DATA/issue-auto/runs.jsonl" || fail "refused answers leave the run log as it was"
 [[ -z "$(find "$IA_DATA/issue-auto" -name 'decide-*.args' 2>/dev/null)" ]] || fail "refused answers write no answer file"
 # lock busy: 답 인자 파일과 기록만 남기고 다음 tick이 잇는다.
-mkdir -p "$IA_DATA/harvest-auto/running.lock"
-printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"
+printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 resumes0="$(grep -c '^resume ' "$IA_STUB/runner.log" || true)"
 rc=0; out="$(ia answer --run "$rid" --decide D1=a --decided-by board 2>&1)" || rc=$?
 assert_eq 0 "$rc" "a valid answer is accepted ($out)"
@@ -499,7 +509,7 @@ assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy"
 assert_eq "$resumes0" "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "no resume while the lock is busy"
 rc=0; ia answer --run "$rid" --decide D1=B --decided-by board >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "a second answer while one is pending is refused"
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 ia run >/dev/null 2>&1
 assert_eq "resume --run $rid --repo $clone --decide D1=A --decided-by board" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "the next tick resumes with the board answer"
 assert_eq needs-decision "$(ia_rec 131 .status)" "the run waits again for the remaining decision"

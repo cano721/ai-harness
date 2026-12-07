@@ -201,7 +201,7 @@ assert_contains "$AF_ARGS" '"Read(~/.claude/settings.json)"' "agent cannot read 
 assert_contains "$AF_ARGS" "--settings \"\$scrub\"" "monitor credentials are blanked in the agent env"
 assert_contains "$AF_ARGS" '--no-session-persistence' "unattended autofix keeps no transcript"
 assert_contains "$(<"$ROOT/scripts/backfill-due.sh")" 'autofix-auto.sh" sweep' "backfill-due runs the autofix sweep"
-assert_contains "$(<"$ROOT/scripts/autofix-auto.sh")" 'harvest-auto/running.lock' "autofix shares the unattended-run lock"
+assert_contains "$(<"$ROOT/scripts/autofix-auto.sh")" 'RUN_LOCK="$AF_DIR/running.lock"' "autofix has its own run lock"
 pass "autofix tracks manual PRs and runs with a restricted agent"
 
 finish_tests
