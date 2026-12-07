@@ -2,7 +2,8 @@
 """UX 라이팅 규칙 문서(.ai-harness/docs/ux-writing.md)로 화면 문구를 결정적으로 검사한다.
 
 스크립트는 기계가 틀리지 않는 것만 본다: 용어집·금지 표현의 문자열 일치와, 문서가 정한 종결 어미
-(해요체/합니다체)와 다른 문장. 버튼이 동작을 드러내는지, 사용자 관점인지 같은 맥락 판단은
+(해요체/합니다체)와 다른 문장. 포매터가 여러 줄로 나눈 JSX 텍스트는 하나의 문구로 묶어 시작 줄로 보고한다.
+버튼이 동작을 드러내는지, 사용자 관점인지 같은 맥락 판단은
 ux-writing-audit 스킬의 LLM 검토 몫이다(#293). 같은 입력이면 같은 결과를 낸다.
 
   check   --text TEXT | --file PATH | --diff [BASE] | --diff-file PATH   위반 표 출력
@@ -40,6 +41,11 @@ UI_EXTS = {
     ".properties", ".strings", ".xml", ".kt", ".java", ".swift", ".dart", ".erb", ".jinja",
     ".j2", ".hbs", ".php", ".jsp", ".ftl", ".mustache", ".arb", ".po",
 }
+# 태그 사이에 텍스트를 두는 마크업. .ts는 JSX가 없고 제네릭 <>만 오탐한다.
+JSX_MULTILINE_EXTS = {".tsx", ".jsx", ".js", ".vue", ".svelte", ".html", ".htm"}
+JSX_EXPR_COMMENT = re.compile(r"\{\s*/\*.*?\*/\s*\}")
+JSX_EXPR = re.compile(r"\{[^{}]*\}")
+JSX_PLACEHOLDER = "\x00"
 SKIP_DIRS = ("node_modules/", "dist/", "build/", ".next/", "vendor/", "coverage/", ".git/")
 SKIP_PARTS = ("test", "spec", "__tests__", "fixture", "mock", "stories")
 
@@ -148,12 +154,13 @@ def segments(line, ext):
             return [decoded.strip()] if LETTER.search(decoded) else []
     if ext in TEXT_EXTS or ext == ".textblock":
         return [stripped]
-    found = []
+    found = [stripped] if ext == ".jsxtext" else []
     if ext in (".java", ".kt"):
         found.extend(re.findall(r'"""(.*?)"""', line))
-    for m in QUOTED.finditer(line):
-        found.append(next(g for g in m.groups() if g is not None))
-    found.extend(m.group(1) for m in JSX_TEXT.finditer(line))
+    if ext != ".jsxtext":
+        for m in QUOTED.finditer(line):
+            found.append(next(g for g in m.groups() if g is not None))
+        found.extend(m.group(1) for m in JSX_TEXT.finditer(line))
     out = []
     for seg in found:
         seg = seg.strip()
@@ -165,6 +172,113 @@ def segments(line, ext):
             continue
         out.append(seg)
     return out
+
+
+# JSX 여는 태그. 식별자 바로 뒤의 '<'(useState<string>)는 제네릭이고, '/>'는 자기 닫힘이다.
+JSX_OPEN_TAG = re.compile(r"(?<![\w$.])<[A-Za-z][\w.:-]*(?:\s[^<>]*)?(?<![/=-])>")
+JSX_RUN_END = re.compile(r"[^<>]*<(?:/|[A-Za-z])")
+
+
+def jsx_run_start(line):
+    """줄이 JSX 여는 태그(와 그 뒤 텍스트)로 끝나면 텍스트 시작 위치, 아니면 -1."""
+    last = None
+    for m in JSX_OPEN_TAG.finditer(line):
+        last = m
+    if last is None or "<" in line[last.end():] or ">" in line[last.end():]:
+        return -1
+    return last.end()
+
+
+def jsx_expr_mask(text, depth):
+    """{표현식} 안의 글자만 남기고 나머지는 공백으로 바꾼다. (가린 줄, 끝 깊이)를 낸다."""
+    out = []
+    for ch in text:
+        if ch == "{":
+            depth += 1
+        out.append(ch if depth > 0 else " ")
+        if ch == "}" and depth > 0:
+            depth -= 1
+    return "".join(out), depth
+
+
+def jsx_text_runs(lines, ext):
+    """포매터가 여러 줄로 나눈 태그 사이 텍스트를 (시작 줄, 끝 줄, 문구, 중간 줄 표현식)으로 낸다.
+
+    시작 줄은 JSX 여는 태그(<Tag ...>)로 끝나거나 그 뒤에 텍스트만 있고, 중간 줄에는 '<'·'>'가 없고,
+    끝 줄은 '</'나 '<Tag' 앞에 '<'·'>' 없는 텍스트만 둔다.
+    {/* */} 주석은 지우고 다른 {표현식}은 {…}로 바꾼다. 짝이 맞지 않는 중괄호가 남거나
+    줄 단위 제외 규칙(DEV_ONLY 등)에 걸리면 문구가 아니다 — 그 줄들은 줄 단위 검사로 남는다.
+    중간 줄 표현식({줄 번호: 표현식 밖을 공백으로 가린 줄})은 {…}로 감춘 문자열 리터럴을 줄 단위로 검사하는 데 쓴다.
+    """
+    if ext not in JSX_MULTILINE_EXTS:
+        return
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        begin = jsx_run_start(line)
+        if begin < 0 or is_comment(line.strip(), ext):
+            i += 1
+            continue
+        k = i + 1
+        while k < len(lines) and "<" not in lines[k] and ">" not in lines[k]:
+            k += 1
+        if k >= len(lines):
+            return
+        if JSX_RUN_END.match(lines[k]):
+            parts = [line[begin:], *lines[i + 1:k], lines[k][:lines[k].find("<")]]
+            text = JSX_EXPR_COMMENT.sub(" ", " ".join(p.strip() for p in parts if p.strip()))
+            while True:
+                replaced = JSX_EXPR.sub(JSX_PLACEHOLDER, text)
+                if replaced == text:
+                    break
+                text = replaced
+            text = re.sub(r"\s+", " ", text).strip()
+            if text and "{" not in text and "}" not in text:
+                text = text.replace(JSX_PLACEHOLDER, "{…}")
+                if segments(text, ".jsxtext"):
+                    depth = jsx_expr_mask(line[begin:], 0)[1]
+                    exprs = {}
+                    for n in range(i + 1, k):
+                        exprs[n + 1], depth = jsx_expr_mask(lines[n], depth)
+                    yield i + 1, k + 1, text, exprs
+        i = k
+
+
+def merge_jsx_runs(entries, root):
+    """줄 entries에 여러 줄 JSX 문구를 시작 줄 위치로 한 번씩 넣고, 그 문구의 중간 줄은 {표현식} 안만 남긴다.
+
+    문구의 줄 범위에 entries 줄이 하나라도 있으면 문구 전체를 본다(--file·diff·untracked 공통).
+    시작·끝 줄은 같은 줄의 속성 문자열을 위해 남긴다.
+    """
+    numbers = {}
+    for where, ext, _ in entries:
+        if ext in JSX_MULTILINE_EXTS:
+            rel, _, number = where.rpartition(":")
+            numbers.setdefault(rel, set()).add(int(number))
+    runs = {}
+    for rel, touched in numbers.items():
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+                source = fh.read().splitlines()
+        except OSError:
+            continue
+        ext = os.path.splitext(rel)[1].lower()
+        runs[rel] = [run for run in jsx_text_runs(source, ext) if any(run[0] <= n <= run[1] for n in touched)]
+    if not any(runs.values()):
+        return entries
+    merged = []
+    emitted = set()
+    for entry in entries:
+        rel, _, number = entry[0].rpartition(":")
+        for start, end, text, exprs in runs.get(rel, []) if entry[1] in JSX_MULTILINE_EXTS else []:
+            if start <= int(number) <= end:
+                if (rel, start) not in emitted:
+                    emitted.add((rel, start))
+                    merged.append((f"{rel}:{start}", ".jsxtext", text))
+                if int(number) in exprs:
+                    entry = (entry[0], entry[1], exprs[int(number)])
+        merged.append(entry)
+    return merged
 
 
 def sentence_style(sentence):
@@ -381,7 +495,7 @@ def cmd_check(args):
         return 3
     rules = parse_doc(doc)
     findings = []
-    entries = list(iter_lines(args, root, os.path.relpath(doc, root), rules["excludes"]))
+    entries = merge_jsx_runs(list(iter_lines(args, root, os.path.relpath(doc, root), rules["excludes"])), root)
     logical = []
     block = []
     block_where = None
@@ -484,8 +598,15 @@ def cmd_extract(args):
                 lines = fh.read().splitlines()
         except OSError:
             continue
+        runs = {}
+        exprs = {}
+        for start, _, text, run_exprs in jsx_text_runs(lines, ext):
+            runs[start] = text
+            exprs.update(run_exprs)
         for i, line in enumerate(lines, 1):
-            for seg in segments(line, ext):
+            found = segments(runs[i], ".jsxtext") if i in runs else []
+            found += segments(exprs.get(i, line), ext)
+            for seg in found:
                 if not HANGUL.search(seg):
                     continue
                 where = f"{rel}:{i}"
