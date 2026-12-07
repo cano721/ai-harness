@@ -226,6 +226,22 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   printf '%s\n' "$link"
 }
 
+# 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
+# impact.sh compare와 digest.sh baseline이 같은 설치일을 쓰게 하는 단일 출처다.
+hm_install_date() { # $1=root $2=at
+  local root="$1" at="${2:-}" d="" re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
+  if [[ -f "$root/.ai-harness/harness.json" ]]; then
+    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tharness.json\n' "$d"; return 0; fi
+  fi
+  if [[ -n "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)" ]]; then
+    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
+  fi
+  return 1
+}
+
 # 프로젝트 이름 → 파일시스템 안전 키. prefix가 '.', '..' 같은 인자의 경로 탈출을 막는다.
 hm_project_key() {
   printf 'p-%s\n' "$(printf '%s' "$1" | jq -sRr '@uri')"

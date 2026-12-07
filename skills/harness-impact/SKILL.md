@@ -50,7 +50,7 @@ $ROOT/scripts/impact.sh compare [--root <dir>] [--at <date>] [--window <N>] >"$O
   - 토큰 총량이나 절약 시간은 헤드라인에 쓰지 않는다. 하네스는 문서를 읽게 해 토큰을 늘릴 수 있고, 절약 시간은 이 데이터로 잴 수 없다.
   - 나빠진 지표를 숨기지 않는다. 좋아진 것이 없으면 그대로 말한다.
   - `warnings`에 `before_missing`이 있으면 전후 비교 대신 최근 상태를 말한다(예: "최근 작업 16개 모두 하네스 문서를 읽고 시작했어요").
-  - `assessment.metrics.<지표>.comparable`이 false인 지표는 증감으로 쓰지 않는다("0 → 15로 늘었다" 금지). 설치 전 정리된 세션이 없으면(`no_baseline_digests`) 설치 전을 재지 않은 것이다. 그때는 `assessment.trends`의 설치 후 추세(줄고 있음·비슷함·늘고 있음·데이터 부족)로 말한다.
+  - `assessment.metrics.<지표>.comparable`이 false인 지표는 증감으로 쓰지 않는다("0 → 15로 늘었다" 금지). 설치 전 정리된 세션이 없으면(`no_baseline_digests`) 설치 전을 재지 않은 것이다. 그때는 `assessment.trends`의 설치 후 추세(줄고 있음·비슷함·늘고 있음·데이터 부족)로 말하고, 아래 "설치 전 세션 정리" 절로 설치 전 구간을 채울지 묻는다.
 - 교정이 양쪽 다 없으면 `groups`는 빈 배열로 두고 다른 지표로 헤드라인을 쓴다.
 
 리포트 구성(템플릿 고정, 생성 때 외부 스킬을 부르지 않는다): 판정 한 줄 → 핵심 카드 3개(같은 지적·프로젝트 사실을 몰라 생긴 문제·막은 위험) → 개선별 성과 → 막은 위험(가드 종류·도구·대상) → 주간 추이 → 상세(보조 지표 표·교정 목록·자동 규칙·도입 현황) → 신뢰도. 신뢰도 경고는 해당 숫자 옆에도 칩으로 붙는다.
@@ -81,6 +81,26 @@ render는 이번 하이라이트(개선별 매칭)를 compare의 `today`와 함�
 | `model_shift` | 두 구간의 주 모델이 다름 — 턴·토큰 차이에 모델 영향이 섞인다. 개선별 판정은 같은 시기 비교라 영향이 작다(단 근거 batch는 문제로 뽑힌 표본) |
 | `gap` | 최근 구간이 설치일보다 뒤에서 시작 — 그 사이는 주간 추이로 본다 |
 | `short_window` | 비교 구간이 7일 미만 (설치 직후이거나 `--window`가 짧음) |
+
+## 설치 전 세션 정리 (`no_baseline_digests`)
+
+`assessment.metrics.*`의 이유가 `no_baseline_digests`이면 설치 전 세션이 LLM으로 정리되지 않아 교정·`missing_context`를 전후로 비교할 수 없다. 설치 전 transcript가 남아 있으면 한 번에 정리해 채울 수 있다.
+
+1. 추정만 먼저 실행한다. LLM을 부르지 않는다.
+```bash
+$ROOT/scripts/digest.sh baseline --root <프로젝트 루트> [--at <date>]
+```
+첫 줄 JSON의 `targets`(정리 대상 세션 수)·`planned`(이번에 정리할 수)·`max`(상한, 기본 `HM_DIGEST_BASELINE_MAX`=50)·`est_max_usd`(비용 상한 = 세션 수 × 세션당 `HM_DIGEST_BUDGET_USD`)·`transcript_missing`(transcript가 이미 지워져 정리할 수 없는 세션 수)을 사용자에게 보여준다. `targets`가 0이면 멈추고 그 이유(이미 정리됨 `already_digested`, transcript 없음)를 말한다.
+2. **실행 전에 확인을 받는다**. 사용자 확인을 받은 뒤에만 `--yes`를 붙여 실행한다. 확인 없이 `--yes`로 실행하지 않는다.
+```bash
+$ROOT/scripts/digest.sh baseline --root <프로젝트 루트> [--at <date>] --yes   # 마지막 줄: 정리 X, 실패 Y
+```
+3. 끝나면 2단계 compare를 다시 돌려 리포트를 만든다.
+
+함께 알린다:
+- `claude -p`로 정리하므로 `claude` CLI가 필요하다. 없으면 실행하지 않는다.
+- transcript 보관 기간(Claude 기본 30일)이 지나면 설치 전 세션을 다시 정리할 수 없으니, 할 거면 빨리 하는 게 좋다.
+- 이 실행은 매일 도는 정리(`HM_DIGEST_DAILY_MAX`)와 별도 상한(`--max`)을 쓰고 그날 일일 상한을 줄이지 않는다. `HM_DIGEST`가 꺼져 있어도 이 명령은 동작한다. 이미 정리한 세션은 다시 정리하지 않는다.
 
 ## A/B 실험 (`--ab` 또는 "하네스 없이 돌리면 얼마나 달라?" 같은 원인 확인 요청)
 
