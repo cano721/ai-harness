@@ -23,8 +23,8 @@ assert_eq "1" "$(jq -sr '[.[] | select(.event=="started" and .project=="_global"
 # 무인 실행은 transcript를 남기지 않는다 — 사용자 활동 판정과 수집에 섞이지 않게.
 # shellcheck disable=SC2016  # 스크립트 원문의 literal 변수 참조를 검사
 assert_eq "2" "$(grep -c -- '--plugin-dir "$plugin_root" --no-session-persistence' "$ROOT/scripts/harvest-auto.sh")" "unattended claude runs keep no transcript"
-# 무인 실행이 도는 동안 정기 실행은 LLM 단계를 건너뛴다.
-assert_contains "$(<"$ROOT/scripts/backfill-due.sh")" "run_in_flight && { SKIP_REASON=run_in_flight; return 1; }" "scheduled LLM steps skip while an unattended run is in flight"
+# 무인 실행 lock은 종류별이다 — 정기 실행은 한 종류가 돌고 있어도 LLM 단계를 건너뛰지 않고, 각 sweep이 자기 lock을 본다.
+if grep -q 'run_in_flight' "$ROOT/scripts/backfill-due.sh"; then fail "scheduled LLM steps must not skip on another kind's run lock"; fi
 pass "auto sync chains runs within the daily cap"
 
 finish_tests

@@ -13,7 +13,7 @@
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
 # 큐 기록 없이 pr-open·needs-review 라벨만 남은 GitHub 이슈(수동 러너)도 병합된 PR 본문의 Closes #N으로 찾아 done + 닫기 한다.
-# PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 유휴 게이트 밖에서 매 회차 부른다.
+# PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 한도 휴지와 상관없이 매 회차 부른다.
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈와, 결정 질문 없이 멈춘 needs-decision(러너 exit 20·승인 대기)이 다시 큐에 들어가
@@ -22,7 +22,7 @@
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
-# 실행은 한 번에 하나(autofix·harvest와 같은 running.lock)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
+# 실행은 한 번에 하나(이슈 감시 전용 running.lock — autofix·harvest와 따로 돈다)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
 # HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
@@ -38,8 +38,8 @@ TICK_LOCK="$IA_DIR/.tick.lock"
 RUNS_FILE="$IA_DIR/runs.jsonl"
 LOG_DIR="$IA_DIR/logs"
 PENDING_DIR="$IA_DIR/pending"
-# 무인 에이전트는 한 번에 하나다 — 자동 harvest·sync·autofix와 같은 lock을 쓴다.
-RUN_LOCK="$HM_DATA_DIR/harvest-auto/running.lock"
+# 이슈 감시 런은 한 번에 하나다. lock은 이슈 감시 전용이라 자동 harvest·sync·autofix와 따로 돈다.
+RUN_LOCK="$IA_DIR/running.lock"
 WORK_TREES_DIR="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
 case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees" ;; esac
 RUNNER_REL=".ai-harness/workflows/workflow-driver.sh"
@@ -756,7 +756,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
   state_update '.last_tick = $now' || true
 }
 
-# 동기화만(LLM 없음): backfill-due가 유휴 게이트 밖에서 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
+# 동기화만(LLM 없음): backfill-due가 한도 휴지와 상관없이 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
 command_sync() {
   tick_begin || return 0
   sync_records "$TICK_ROWS"

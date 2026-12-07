@@ -547,7 +547,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   SCHED_PLIST="$SCHED_AGENTS/com.ai-harness.backfill.plist"
   assert_file "$SCHED_PLIST"
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$SCHED_PLIST" >/dev/null || fail "plist lint"; fi
-  assert_contains "$(<"$SCHED_PLIST")" "<key>StartInterval</key><integer>3600</integer>" "hourly check"
+  assert_contains "$(<"$SCHED_PLIST")" "<key>StartInterval</key><integer>600</integer>" "ten-minute check"
   assert_contains "$(<"$SCHED_PLIST")" "<key>AbandonProcessGroup</key><true/>" "detached harvest worker survives the job"
   assert_contains "$(<"$SCHED_PLIST")" "$SCHED_DATA/bin/run-due.sh" "plist points at the stable shim"
   assert_eq "due 0.31.0" "$(HARNESS_METRICS_DIR="$SCHED_DATA" HM_PLUGIN_SEARCH_HOME="$SCHED_HOME" /bin/bash "$SCHED_DATA/bin/run-due.sh" | tail -n 1)" "shim runs the newest installed plugin"

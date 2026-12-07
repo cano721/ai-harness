@@ -4362,7 +4362,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   }
   const HSTAGES = [['off', '끔'], ['run', '자동 실행'], ['merge', '자동 실행 + 병합']];
   const HDESC = {
-    harvest: ['자동 개선', '쉬는 동안 쌓인 세션 기록으로 하네스 규칙 개선안을 찾아 draft PR을 엽니다.', '병합까지 켜면 독립 검토를 통과하고 변경 크기 한도 안인 PR만, CI 통과·사람 활동 없음을 확인한 뒤 병합합니다.'],
+    harvest: ['자동 개선', '쌓인 세션 기록으로 하네스 규칙 개선안을 찾아 draft PR을 엽니다.', '병합까지 켜면 독립 검토를 통과하고 변경 크기 한도 안인 PR만, CI 통과·사람 활동 없음을 확인한 뒤 병합합니다.'],
     sync: ['자동 동기화', '플러그인이 새 버전이면 하네스 생성물을 최신 템플릿으로 맞추는 draft PR을 엽니다.', '병합까지 켜면 템플릿을 그대로 복사한 파일과 하네스 설정 파일만 바뀐 PR을, CI 통과·사람 활동 없음을 확인한 뒤 병합합니다.'],
   };
   const setIdleExit = (minutes) => saveSetting('/settings/idle-exit', { minutes }, () => {

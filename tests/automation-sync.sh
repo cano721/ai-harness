@@ -14,6 +14,19 @@ assert_eq "$SYNC_REPO_REAL|sync-svc|origin/develop|0.1.0|$SYNC_PLUGIN" \
 # 버전은 harness가 실제로 들어 있는 기준 브랜치에서 읽는다 — 사용자 체크아웃이 어디에 있든.
 git -C "$SYNC_REPO" checkout -q master
 assert_eq "0.1.0" "$(sync_cmd outdated --root "$SYNC_REPO" | jq -r '.version')" "version comes from the base branch, not the checkout"
+# --fetch는 저장소마다 HM_SYNC_FETCH_TTL_MINUTES(기본 60분) 안에 한 번만 fetch한다(정기 실행이 10분마다라도).
+FETCH_BIN="$TEST_TMP/fetch-bin"; mkdir -p "$FETCH_BIN"
+REAL_GIT="$(command -v git)"
+printf '#!/bin/bash\n[[ " $* " == *" fetch "* ]] && echo fetch >>"%s"\nexec "%s" "$@"\n' "$TEST_TMP/fetch.log" "$REAL_GIT" >"$FETCH_BIN/git"
+chmod +x "$FETCH_BIN/git"
+fetches() { wc -l <"$TEST_TMP/fetch.log" 2>/dev/null | tr -d ' ' || echo 0; }
+PATH="$FETCH_BIN:$PATH" sync_cmd outdated --fetch --root "$SYNC_REPO" >/dev/null
+first="$(fetches)"
+PATH="$FETCH_BIN:$PATH" sync_cmd outdated --fetch --root "$SYNC_REPO" >/dev/null
+assert_eq "$first" "$(fetches)" "a second --fetch inside the TTL does not fetch again"
+PATH="$FETCH_BIN:$PATH" HM_SYNC_FETCH_TTL_MINUTES=0 sync_cmd outdated --fetch --root "$SYNC_REPO" >/dev/null
+[[ "$(fetches)" -gt "$first" ]] || fail "a zero TTL fetches every time"
+[[ "$first" -ge 1 ]] || fail "the first --fetch fetches"
 git -C "$SYNC_REPO" checkout -q develop
 
 # 루트를 주지 않으면 수집된 세션 기록의 작업 경로에서 찾는다. 같은 저장소의 worktree는 하나로 접는다.
