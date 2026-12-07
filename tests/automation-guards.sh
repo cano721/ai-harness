@@ -219,7 +219,7 @@ run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0
 assert_eq "success" "$(jq -r '.components.backfill.last_result' "$TICK_DATA/health.json")" "collection runs even while the user is active"
 assert_not_file "$TICK_DATA/harvest-auto/runs.jsonl"
 assert_eq "skipped:never_idle" "$(jq -r '"\(.llm):\(.reason)"' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log says why LLM steps did not run"
-jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
 mkdir -p "$TICK_DATA/harvest-auto"
 jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",result:"failed",reason:"usage_limit"}' >"$TICK_DATA/harvest-auto/runs.jsonl"
 # 열린 세션은 쉬는 동안에도 시각 없는 줄(last-prompt·cost-state)을 덧붙인다. 파일 수정 시각이 아니라 마지막 기록 시각으로 판정한다.
@@ -231,11 +231,15 @@ jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",proje
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0
 assert_eq "1" "$(wc -l <"$TICK_DATA/harvest-auto/runs.jsonl" | tr -d ' ')" "LLM steps rest right after a usage limit"
 assert_eq "skipped:usage_backoff" "$(jq -r '"\(.llm):\(.reason)"' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log names the usage backoff"
-jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
 : >"$TICK_DATA/harvest-auto/runs.jsonl"
+# 다른 종류(autofix·이슈 감시)의 실행 lock이 잡혀 있어도 harvest sweep은 돈다.
+mkdir -p "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
+printf '%s\n' "$$" >"$TICK_DATA/autofix/running.lock/pid"; printf '%s\n' "$$" >"$TICK_DATA/issue-auto/running.lock/pid"
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
   HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub.out"
 assert_eq "_global" "$(cut -d'|' -f1 "$TEST_TMP/tick-stub.out")" "a session file touched only by untimestamped lines counts as idle, so LLM steps run"
+rm -rf "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
 assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log records the run"
 assert_eq "true" "$(jq -r '.started_at <= .at' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log keeps when the round started"
 idle_check() { # → active|idle (HM_IDLE_MINUTES=20 기준, 위 tick 디렉터리)
@@ -250,11 +254,25 @@ jq -cn '{timestamp:"2000-01-01T00:00:00.000Z",type:"event_msg"}' >"$TEST_TMP/tic
 assert_eq "idle" "$(idle_check)" "a Codex rollout touched recently but last stamped long ago is idle"
 # 기본(HM_IDLE_MINUTES 없음)은 사용자 활동을 기다리지 않는다: 방금 활동한 세션이 있어도 LLM 단계가 돈다.
 jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '{type:"user",timestamp:$t}' >"$TICK_CLAUDE/active.jsonl"
-jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
 : >"$TICK_DATA/harvest-auto/runs.jsonl"
 run_tick_worker HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
   HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub-active.out"
 assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "LLM steps run while the user is active by default"
+# 사용량 한도 휴지는 종류를 가리지 않는다: autofix·이슈 감시가 한도로 끝나도 모든 LLM 단계가 쉰다.
+backoff_check() { HARNESS_METRICS_DIR="$TICK_DATA" bash -c 'source "$1"; hm_in_usage_backoff 5 && echo rest || echo go' _ "$ROOT/scripts/lib.sh"; }
+: >"$TICK_DATA/harvest-auto/runs.jsonl"
+assert_eq "go" "$(backoff_check)" "no usage limit, no backoff"
+for kind in autofix issue-auto; do
+  mkdir -p "$TICK_DATA/$kind"
+  jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"usage_limit"}' >"$TICK_DATA/$kind/runs.jsonl"
+  assert_eq "rest" "$(backoff_check)" "a usage limit in $kind rests every kind"
+  rm -f "$TICK_DATA/$kind/runs.jsonl"
+done
+mkdir -p "$TICK_DATA/issue-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"auth_expired"}' >"$TICK_DATA/issue-auto/runs.jsonl"
+assert_eq "expired" "$(HARNESS_METRICS_DIR="$TICK_DATA" bash -c 'source "$1"; hm_auth_expired_since 2000-01-01T00:00:00Z && echo expired || echo ok' _ "$ROOT/scripts/lib.sh")" "an issue run that hit an expired login stops the rest of the round"
+rm -f "$TICK_DATA/issue-auto/runs.jsonl"
 pass "hook-driven schedule with idle and usage gates"
 
 # 규칙 품질: 보이지 않는 문자·비밀값 거부, 총량 상한, 효과 수치 판정(세션 시작 시각 기준).

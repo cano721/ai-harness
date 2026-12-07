@@ -127,14 +127,46 @@ hm_recently_active() { # $1=minutes
   return 1
 }
 
+# 정기 실행 주기(분). HM_AUTO_INTERVAL_MINUTES(기본 10)가 있으면 그 값, 없고 예전 HM_BACKFILL_INTERVAL_HOURS가 있으면 그 시간.
+# 0이면 정기 실행을 끈다. 앞자리 0(08)은 10진수로 읽는다.
+hm_dec() { [[ "${1:-}" =~ ^[0-9]{1,6}$ ]] && printf '%s\n' "$((10#$1))"; }
+hm_auto_interval_minutes() {
+  local v=""
+  if [[ -n "${HM_AUTO_INTERVAL_MINUTES:-}" ]]; then v="$(hm_dec "$HM_AUTO_INTERVAL_MINUTES")"
+  elif [[ -n "${HM_BACKFILL_INTERVAL_HOURS:-}" ]]; then v="$(hm_dec "$HM_BACKFILL_INTERVAL_HOURS")"; [[ -z "$v" ]] || v=$(( v * 60 ))
+  fi
+  printf '%s\n' "${v:-10}"
+}
+# 세션 수집(backfill) 주기(분): 전체 transcript를 훑어 무거우므로 LLM 단계보다 길게 둔다.
+# HM_COLLECT_INTERVAL_MINUTES(기본 60). 예전 HM_BACKFILL_INTERVAL_HOURS만 있으면 그 시간(예전 동작). 정기 주기보다 짧지 않다.
+hm_collect_interval_minutes() {
+  local v="" tick=""
+  tick="$(hm_auto_interval_minutes)"
+  if [[ -n "${HM_COLLECT_INTERVAL_MINUTES:-}" ]]; then v="$(hm_dec "$HM_COLLECT_INTERVAL_MINUTES")"
+  elif [[ -z "${HM_AUTO_INTERVAL_MINUTES:-}" && -n "${HM_BACKFILL_INTERVAL_HOURS:-}" ]]; then v="$tick"
+  fi
+  v="${v:-60}"
+  (( v >= tick )) || v="$tick"
+  printf '%s\n' "$v"
+}
+
+# 무인 실행 종류별 실행 기록(harvest·sync / autofix / 이슈 감시). 종류마다 lock은 따로지만 사용량 한도·로그인은 같이 쓴다.
+hm_unattended_runs_files() {
+  printf '%s\n' "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl" "$HM_DATA_DIR/issue-auto/runs.jsonl"
+}
+
 # 사용량 한도에 막힌 직후($1시간)에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
+# 어느 종류의 무인 실행이 한도로 끝났든 모든 종류가 쉰다(한도는 계정 하나다).
 hm_in_usage_backoff() { # $1=hours
-  local hours="${1:-5}" runs="$HM_DATA_DIR/harvest-auto/runs.jsonl" since=""
+  local hours="${1:-5}" since="" f=""
   [[ "$hours" =~ ^[0-9]+$ ]] || hours=5
   (( hours > 0 )) || return 1
-  [[ -f "$runs" ]] || return 1
   since="$(date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$hours hours ago" +%Y-%m-%dT%H:%M:%SZ)"
-  jq -Rn -e --arg since "$since" '[inputs | fromjson? | select(.event=="finished" and .reason=="usage_limit" and .at >= $since)] | length > 0' "$runs" >/dev/null 2>&1
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event=="finished" and .reason=="usage_limit" and (.at // "") >= $since)] | length > 0' "$f" >/dev/null 2>&1 && return 0
+  done < <(hm_unattended_runs_files)
+  return 1
 }
 
 # 무인 실행 로그의 실패 이유(usage_limit·auth_expired·api_error·agent_error, 실패가 아니면 빈 값). 분류는 fail-reason.jq 하나다.
@@ -143,16 +175,16 @@ hm_log_fail_reason() { # $1=log
   jq -Rrn -L "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" 'include "fail-reason"; log_fail_reason' "$1" 2>/dev/null || true
 }
 
-# 무인 실행(harvest·sync·autofix)이 $1 이후 로그인 만료(auth_expired)로 끝난 적이 있으면 참.
+# 무인 실행(harvest·sync·autofix·이슈 감시)이 $1 이후 로그인 만료(auth_expired)로 끝난 적이 있으면 참.
 # 같은 회차의 남은 LLM 실행은 같은 이유로 실패하므로 띄우지 않는다(#315).
 hm_auth_expired_since() { # $1=ISO 시각
   local since="${1:-}" f=""
   [[ -n "$since" ]] || return 1
-  for f in "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl"; do
+  while IFS= read -r f; do
     [[ -f "$f" ]] || continue
     jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event == "finished" and .reason == "auth_expired" and (.at // "") >= $since)] | length > 0' \
       "$f" >/dev/null 2>&1 && return 0
-  done
+  done < <(hm_unattended_runs_files)
   return 1
 }
 

@@ -183,7 +183,7 @@ command_install() {
   write_shim "$SHIM" backfill-due.sh "${LOG_FILE##*/}"
   write_plist "$PLIST" "$LABEL" "$SHIM" "$CHECK_SECONDS" "$LOG_FILE" "    <key>HM_BACKFILL_FOREGROUND</key><string>1</string>"
   load_agent "$LABEL" "$PLIST"
-  echo "설치: $PLIST ($(( CHECK_SECONDS / 60 ))분마다 확인, 실행 주기 ${HM_AUTO_INTERVAL_MINUTES:-10}분, 로그 $LOG_FILE)"
+  echo "설치: $PLIST ($(( CHECK_SECONDS / 60 ))분마다 확인, 실행 주기 $(hm_auto_interval_minutes)분·수집 $(hm_collect_interval_minutes)분, 로그 $LOG_FILE)"
   if [[ -n "$af_minutes" ]]; then
     sync_autofix_agent "$af_minutes" true
   elif [[ -f "$AF_PLIST" || -f "$AF_SHIM" ]]; then

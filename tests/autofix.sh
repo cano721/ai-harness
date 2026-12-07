@@ -201,6 +201,7 @@ assert_contains "$AF_ARGS" '"Read(~/.claude/settings.json)"' "agent cannot read 
 assert_contains "$AF_ARGS" "--settings \"\$scrub\"" "monitor credentials are blanked in the agent env"
 assert_contains "$AF_ARGS" '--no-session-persistence' "unattended autofix keeps no transcript"
 assert_contains "$(<"$ROOT/scripts/backfill-due.sh")" 'autofix-auto.sh" sweep' "backfill-due runs the autofix sweep"
+# shellcheck disable=SC2016  # 스크립트 원문의 literal 변수 참조를 검사
 assert_contains "$(<"$ROOT/scripts/autofix-auto.sh")" 'RUN_LOCK="$AF_DIR/running.lock"' "autofix has its own run lock"
 pass "autofix tracks manual PRs and runs with a restricted agent"
 

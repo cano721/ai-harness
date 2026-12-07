@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 수집·정리·자동 harvest의 단일 진입점. 에이전트 hook(SessionStart, 응답마다 Stop → tick.sh)이 부른다 —
 # OS 스케줄러에 기대지 않아 macOS·Linux·Windows(WSL)와 Claude Code·Codex에서 똑같이 돈다.
-# 마지막 backfill이 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위로
-# backfill → (LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정 → 이슈 감시 큐) → 릴리스 정보 갱신을 한 번에 돈다.
+# 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위로
+# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → (LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정 → 이슈 감시 큐)
+# → 릴리스 정보 갱신을 한 번에 돈다.
 # LLM 단계는 사용자 활동과 상관없이 돈다(사용량 한도 직후엔 휴지). HM_IDLE_MINUTES를 두면 쉬는 동안만 돈다.
 # 무인 실행 lock은 종류별(harvest·sync / autofix / 이슈 감시)이라, 한 종류가 돌고 있어도 다른 종류는 띄운다.
 # 여러 호출이 겹쳐도 주기 판정과 lock을 공유하므로 한 번만 돈다.
@@ -11,26 +12,28 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
 
-# 주기(분). 예전 HM_BACKFILL_INTERVAL_HOURS(시간)는 HM_AUTO_INTERVAL_MINUTES가 없을 때만 읽는다 — 0이면 끈다.
-if [[ -n "${HM_AUTO_INTERVAL_MINUTES:-}" ]]; then
-  INTERVAL_MINUTES="$HM_AUTO_INTERVAL_MINUTES"
-  [[ "$INTERVAL_MINUTES" =~ ^[0-9]+$ ]] || INTERVAL_MINUTES=10
-elif [[ -n "${HM_BACKFILL_INTERVAL_HOURS:-}" ]]; then
-  INTERVAL_MINUTES=10
-  [[ "$HM_BACKFILL_INTERVAL_HOURS" =~ ^[0-9]+$ ]] && INTERVAL_MINUTES=$(( HM_BACKFILL_INTERVAL_HOURS * 60 ))
-else
-  INTERVAL_MINUTES=10
-fi
+# 주기(분, lib의 hm_auto_interval_minutes): 예전 HM_BACKFILL_INTERVAL_HOURS(시간)는 새 값이 없을 때만 읽는다 — 0이면 끈다.
+INTERVAL_MINUTES="$(hm_auto_interval_minutes)"
 (( INTERVAL_MINUTES > 0 )) || exit 0
+COLLECT_MINUTES="$(hm_collect_interval_minutes)"
 LOCK_DIR="$HM_DATA_DIR/.backfill-due.lock"
+# 회차 시작 시각(epoch). 없으면(이전 버전) 마지막 backfill 시각으로 판정한다.
+TICK_FILE="$HM_DATA_DIR/.auto-tick-at"
 
-last_attempt="$(jq -r '.components.backfill.last_attempt_at // empty' "$HM_DATA_DIR/health.json" 2>/dev/null || true)"
-if [[ -n "$last_attempt" ]]; then
-  last_epoch="$(iso_to_epoch "$last_attempt")"
-  if [[ "$last_epoch" =~ ^[0-9]+$ ]] && (( $(date +%s) - last_epoch < INTERVAL_MINUTES * 60 )); then
-    exit 0
-  fi
-fi
+# $1 시각(epoch)에서 $2분이 지났으면 참. launchd가 주기와 같은 간격으로 깨워도 밀리지 않게 30초 여유를 둔다.
+elapsed_min() { # $1=epoch $2=minutes
+  [[ "$1" =~ ^[0-9]+$ ]] || return 0
+  (( $(date +%s) - $1 >= $2 * 60 - 30 ))
+}
+backfill_epoch() {
+  local at=""
+  at="$(jq -r '.components.backfill.last_attempt_at // empty' "$HM_DATA_DIR/health.json" 2>/dev/null || true)"
+  [[ -n "$at" ]] && iso_to_epoch "$at"
+}
+
+last_tick="$(sed -n '1p' "$TICK_FILE" 2>/dev/null)"
+[[ -n "$last_tick" ]] || last_tick="$(backfill_epoch)"
+elapsed_min "$last_tick" "$INTERVAL_MINUTES" || exit 0
 
 # 쉬는 동안만 돌리려면 HM_IDLE_MINUTES(분)를 둔다. 기본 0 = 사용자 활동을 기다리지 않는다.
 IDLE_MINUTES="${HM_IDLE_MINUTES:-0}"; [[ "$IDLE_MINUTES" =~ ^[0-9]+$ ]] || IDLE_MINUTES=0
@@ -72,7 +75,11 @@ schedule_log() { # $1=llm(ran|skipped|off) [$2=reason]
 if [[ "${1:-}" == "--worker" ]]; then
   hm_acquire_lock "$LOCK_DIR" 1 || exit 0
   trap 'hm_release_lock "$LOCK_DIR"' EXIT
-  nice -n 10 "$DIR/backfill.sh" >/dev/null 2>&1 || true
+  date +%s >"$TICK_FILE" 2>/dev/null || true
+  # 수집은 transcript 전체를 훑어 무거우므로 수집 주기가 됐을 때만 한다.
+  if elapsed_min "$(backfill_epoch)" "$COLLECT_MINUTES"; then
+    nice -n 10 "$DIR/backfill.sh" >/dev/null 2>&1 || true
+  fi
   # LLM 단계는 새로 회수된 세션까지 반영된 뒤 돈다.
   if [[ "${HM_DIGEST:-0}" != "1" && "${HM_HARVEST_AUTO:-0}" != "1" && "${HM_SYNC_AUTO:-0}" != "1" && "${HM_AUTOFIX_AUTO:-0}" != "1" && "${HM_ISSUE_AUTO:-0}" != "1" ]]; then
     schedule_log off

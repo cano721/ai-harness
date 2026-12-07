@@ -825,23 +825,43 @@ run_due 24
 assert_eq "1" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill not repeated inside interval"
 jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+rm -f "$DUE_DATA/.auto-tick-at"
 run_due 24
 assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill reruns after interval"
-# 분 단위 주기 HM_AUTO_INTERVAL_MINUTES가 예전 시간 단위보다 앞선다.
-jq '.components.backfill.last_attempt_at = "'"$(date -u -v-15M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '15 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"'"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
-mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+# 분 단위 주기 HM_AUTO_INTERVAL_MINUTES가 예전 시간 단위보다 앞서고, 수집(backfill)은 HM_COLLECT_INTERVAL_MINUTES마다만 한다.
+ago() { date -u -v-"$1"M +%s 2>/dev/null || date -u -d "$1 minutes ago" +%s; }
+ago_iso() { date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$1 minutes ago" +%Y-%m-%dT%H:%M:%SZ; }
+set_due() { # $1=마지막 회차(분 전) $2=마지막 수집(분 전)
+  ago "$1" >"$DUE_DATA/.auto-tick-at"
+  jq --arg at "$(ago_iso "$2")" '.components.backfill.last_attempt_at = $at' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
+  mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+}
+due_count() { jq -r '.components.backfill.success_count' "$DUE_DATA/health.json"; }
+set_due 15 15
 run_due 24
-assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "legacy hour interval still holds without the minute setting"
+assert_eq "2" "$(due_count)" "legacy hour interval still holds without the minute setting"
+set_due 15 15
 HM_AUTO_INTERVAL_MINUTES=10 run_due 24
-assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "the minute interval wins over the legacy hour interval"
+assert_eq "2" "$(due_count)" "a round inside the collect interval skips the heavy backfill"
+assert_eq "1" "$(( $(date +%s) - $(cat "$DUE_DATA/.auto-tick-at") < 60 ))" "the round still ran and stamped its start"
+set_due 15 65
 HM_AUTO_INTERVAL_MINUTES=10 run_due 24
-assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill not repeated inside the minute interval"
+assert_eq "3" "$(due_count)" "the minute interval wins over the legacy hour interval and collects once the collect interval passed"
+set_due 5 65
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "3" "$(due_count)" "no round inside the minute interval"
+set_due 15 65
+HM_AUTO_INTERVAL_MINUTES=0 run_due 24
+assert_eq "3" "$(due_count)" "a zero minute interval turns the schedule off"
+HM_AUTO_INTERVAL_MINUTES=010 HM_COLLECT_INTERVAL_MINUTES=010 run_due 24
+assert_eq "4" "$(due_count)" "leading zeros read as decimal"
+rm -f "$DUE_DATA/.auto-tick-at"
 mkdir -p "$DUE_DATA/.backfill-due.lock"
 printf '%s\n' "$$" >"$DUE_DATA/.backfill-due.lock/pid"
 jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
 run_due 24
-assert_eq "3" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
+assert_eq "4" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
 find "$DUE_DATA/.backfill-due.lock" -depth -delete
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" "backfill-due.sh" "SessionStart schedules backfill"
 pass "scheduled background backfill"
