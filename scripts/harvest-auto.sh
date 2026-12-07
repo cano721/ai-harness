@@ -761,13 +761,13 @@ command_run() {
 
   # 다음 실행을 이어서 띄운다 — sweep과 같은 순서(harvest batch → sync)라 그 사이 생긴 harvest가 먼저다.
   # 주기 단위인 전역 분석은 끼우지 않는다(정기 sweep에서만).
-  # 동시 실행은 여전히 1개지만, sweep 주기(기본 6시간)마다 1건씩 기다리지 않는다.
-  # 사용량 한도로 끝났거나, 한도 휴지 중이거나, 사용자가 다시 작업 중이면 잇지 않고 다음 sweep(유휴 대기 포함)에 넘긴다.
+  # harvest·sync 동시 실행은 여전히 1개지만, sweep 주기마다 1건씩 기다리지 않는다.
+  # 사용량 한도로 끝났거나, 한도 휴지 중이거나, HM_IDLE_MINUTES를 뒀는데 사용자가 다시 작업 중이면 잇지 않고 다음 sweep에 넘긴다.
   # 로그인 만료로 끝났으면 남은 저장소도 같은 이유로 실패하므로 잇지 않는다(#315). 다음 sweep이 다시 한 건으로 확인한다.
   if [[ "$fail_reason" != "usage_limit" && "$fail_reason" != "auth_expired" ]]; then
     trap - EXIT
     hm_release_lock "$RUN_LOCK"
-    if ! hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}" && ! hm_recently_active "${HM_IDLE_MINUTES:-20}"; then
+    if ! hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}" && ! hm_recently_active "${HM_IDLE_MINUTES:-0}"; then
       command_sweep --chain
     fi
   fi

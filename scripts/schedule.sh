@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# macOS launchd로 backfill-due.sh를 매시간 확인 실행한다. 세션을 새로 열지 않아도(긴 세션 하나만 켜 둬도)
-# 수집·정리·자동 harvest가 HM_BACKFILL_INTERVAL_HOURS 주기로 돈다. SessionStart 경로와 주기·lock을 공유한다.
+# macOS launchd로 backfill-due.sh를 10분마다 확인 실행한다. 세션을 열지 않아도(에이전트를 쓰지 않아도)
+# 수집·정리·자동 harvest·자동 수정·이슈 감시가 HM_AUTO_INTERVAL_MINUTES(기본 10분) 주기로 돈다. SessionStart·Stop 경로와 주기·lock을 공유한다.
 # HM_AUTOFIX_INTERVAL_MINUTES가 있으면 /autofix sweep만 그 분 주기로 부르는 LaunchAgent를 따로 둔다(backfill 주기와 별개).
 # Claude 계정 자동 전환(#738)을 켜면 board/account_switch.py를 5분마다 부르는 LaunchAgent를 따로 둔다(보드 창과 무관하게 돈다).
 set -euo pipefail
@@ -25,11 +25,13 @@ AS_SHIM="$BIN_DIR/run-account-switch.sh"
 AS_LOG_FILE="$HM_DATA_DIR/logs/launchd-account-switch.log"
 AS_SETTINGS="$HM_DATA_DIR/account-switch.json"
 AS_INTERVAL_SECONDS=300
+# backfill 에이전트가 깨어나는 간격(초). 실제 실행 여부는 backfill-due.sh가 HM_AUTO_INTERVAL_MINUTES로 판정한다.
+CHECK_SECONDS=600
 
 usage() {
   cat >&2 <<'EOF'
 usage: schedule.sh install | install-autofix | install-account-switch | uninstall | status | run
-  install    shim과 LaunchAgent를 만들고 등록한다 (매시간 확인, 실제 실행 주기는 HM_BACKFILL_INTERVAL_HOURS)
+  install    shim과 LaunchAgent를 만들고 등록한다 (10분마다 확인, 실제 실행 주기는 HM_AUTO_INTERVAL_MINUTES)
              HM_AUTOFIX_INTERVAL_MINUTES가 있으면 /autofix sweep 전용 LaunchAgent도 그 분 주기로 등록하고, 없으면 내린다
   install-autofix  autofix sweep 전용 LaunchAgent만 HM_AUTOFIX_INTERVAL_MINUTES에 맞춰 등록·해제한다
              (backfill은 그대로, 등록 즉시 실행하지 않음 — 보드 설정 변경용)
@@ -174,14 +176,14 @@ command_install() {
   af_minutes="$(autofix_interval)" || exit 2
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "launchd는 macOS 전용입니다. 다른 OS에서는 SessionStart 경로가 같은 주기로 돌고, 필요하면 cron에 다음을 등록하세요:" >&2
-    echo "  0 * * * * HM_BACKFILL_FOREGROUND=1 $DIR/backfill-due.sh" >&2
+    echo "  */10 * * * * HM_BACKFILL_FOREGROUND=1 $DIR/backfill-due.sh" >&2
     autofix_cron_hint "$af_minutes"
     exit 3
   fi
   write_shim "$SHIM" backfill-due.sh "${LOG_FILE##*/}"
-  write_plist "$PLIST" "$LABEL" "$SHIM" 3600 "$LOG_FILE" "    <key>HM_BACKFILL_FOREGROUND</key><string>1</string>"
+  write_plist "$PLIST" "$LABEL" "$SHIM" "$CHECK_SECONDS" "$LOG_FILE" "    <key>HM_BACKFILL_FOREGROUND</key><string>1</string>"
   load_agent "$LABEL" "$PLIST"
-  echo "설치: $PLIST (매시간 확인, 실행 주기 ${HM_BACKFILL_INTERVAL_HOURS:-6}시간, 로그 $LOG_FILE)"
+  echo "설치: $PLIST ($(( CHECK_SECONDS / 60 ))분마다 확인, 실행 주기 $(hm_auto_interval_minutes)분·수집 $(hm_collect_interval_minutes)분, 로그 $LOG_FILE)"
   if [[ -n "$af_minutes" ]]; then
     sync_autofix_agent "$af_minutes" true
   elif [[ -f "$AF_PLIST" || -f "$AF_SHIM" ]]; then

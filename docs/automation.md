@@ -10,16 +10,17 @@
 
 | 시점 | hook | 하는 일 | 하지 않는 일 |
 |---|---|---|---|
-| 응답이 끝날 때마다 | `Stop` → `scripts/tick.sh` → `scripts/backfill-due.sh` | 마지막 backfill이 6시간(`HM_BACKFILL_INTERVAL_HOURS`) 넘었는지만 확인(수 ms). 넘었으면 세션과 분리된 저우선순위 작업으로 backfill → (사용자가 쉬는 동안) LLM 정리·자동 harvest sweep → 릴리스 정보 갱신 | 세션을 막는 작업 |
+| 응답이 끝날 때마다 | `Stop` → `scripts/tick.sh` → `scripts/backfill-due.sh` | 마지막 회차가 10분(`HM_AUTO_INTERVAL_MINUTES`) 넘었는지만 확인(수 ms). 넘었으면 세션과 분리된 저우선순위 작업으로 backfill(수집, `HM_COLLECT_INTERVAL_MINUTES` 기본 60분마다) → LLM 정리·자동 harvest sweep·자동 수정·이슈 감시 → 릴리스 정보 갱신 | 세션을 막는 작업 |
 | 세션 시작 | `SessionStart` → `scripts/session-start.sh` | 캐시된 릴리스 정보로 analysis batch·새 버전·버전 스큐·저장소 하네스 버전 차이·자동 적용 내역을 알림 (네트워크 조회 없음). 같은 `backfill-due.sh` 확인 | `/harvest` 실행, 플러그인 설치·업데이트 |
 
 수집은 세션 종료 hook에도, OS 스케줄러에도 기대지 않습니다. 종료 hook은 터미널·탭을 그냥 닫으면 실행되지 않아 실측 43%를 놓쳤고, launchd·cron·작업 스케줄러는 OS마다 따로 설치해야 합니다. 대신 Claude Code·Codex 공통 hook(세션 시작과 응답마다)이 주기를 확인하고, transcript 전체를 훑는 backfill이 유일한 수집 경로입니다. 며칠 이어지는 세션 하나만 켜 둬도 응답마다 확인하므로 주기대로 돕니다. 세션이 전혀 없으면 새로 쌓일 기록도 없습니다.
 
-- **LLM 단계는 쉬는 동안만**: 수집은 바로 하고, LLM 정리·자동 harvest는 최근 `HM_IDLE_MINUTES`(20)분간 Claude·Codex 기록에 시각이 찍힌 줄(대화·도구 호출)이 남지 않을 때까지 최대 `HM_IDLE_WAIT_HOURS`(4)시간 기다렸다가 돕니다. 열린 세션이 덧붙이는 시각 없는 줄(`last-prompt`·`cost-state`)은 활동으로 보지 않습니다. 작업과 사용량 한도가 겹치지 않게 하기 위해서입니다. 회차마다 돌았는지·넘긴 이유는 `~/.ai-harness/logs/schedule.jsonl`에 남습니다
-- **사용량 한도 휴지**: 자동 harvest가 사용량 한도로 실패한 뒤 `HM_LLM_BACKOFF_HOURS`(5)시간은 LLM 단계를 쉽니다
+- **사용자 활동과 무관**: 수집과 LLM 단계(정리·자동 harvest·자동 수정·이슈 감시)는 사용자가 작업 중이어도 주기대로 돕니다. 무인 실행도 사용자와 같은 사용량 한도를 쓰므로, 쉬는 동안만 돌리려면 `HM_IDLE_MINUTES=<분>`을 두세요 — 그러면 최근 그 시간 동안 Claude·Codex 기록에 시각이 찍힌 줄(대화·도구 호출)이 남지 않을 때까지 최대 `HM_IDLE_WAIT_HOURS`(4)시간 기다렸다가 돕니다(열린 세션이 덧붙이는 시각 없는 줄 `last-prompt`·`cost-state`는 활동으로 보지 않음). 회차마다 돌았는지·넘긴 이유는 `~/.ai-harness/logs/schedule.jsonl`에 남습니다
+- **종류별 실행 칸**: 무인 실행 lock은 자동 harvest·sync(`harvest-auto/running.lock`), 자동 수정(`autofix/running.lock`), 이슈 감시(`issue-auto/running.lock`)로 나뉩니다. 종류마다 한 번에 하나씩 돌고, 한 종류가 돌고 있어도 다른 종류는 기다리지 않습니다 — 최대 세 실행이 동시에 사용량 한도를 나눠 씁니다
+- **사용량 한도 휴지**: 무인 실행(자동 harvest·sync·자동 수정·이슈 감시 중 어느 것이든)이 사용량 한도로 실패한 뒤 `HM_LLM_BACKOFF_HOURS`(5)시간은 LLM 단계를 쉽니다
 - **로그인 만료**: 무인 실행이 로그인 만료(`auth_expired`)로 실패하면 실패 횟수에 넣지 않고 같은 회차의 남은 LLM 실행을 멈춥니다. 보드 카드 한 장과 세션 시작 안내로 `claude auth login`(또는 무인 실행용 `claude setup-token` + `CLAUDE_CODE_OAUTH_TOKEN`)을 알리고, 다음 실행이 정상으로 돌면 사라집니다
 
-`scripts/collect.sh`는 세션 1개를 즉시 수집하는 수동 진입점으로 남아 있습니다. 세션을 거의 열지 않는데도 정해진 시각에 돌리고 싶다면 OS 스케줄러에 `HM_BACKFILL_FOREGROUND=1 <플러그인>/scripts/backfill-due.sh`를 등록할 수 있고, macOS는 `scripts/schedule.sh install`(선택 사항)이 이를 대신합니다.
+`scripts/collect.sh`는 세션 1개를 즉시 수집하는 수동 진입점으로 남아 있습니다. 세션을 거의 열지 않는데도 정해진 시각에 돌리고 싶다면 OS 스케줄러(예: 10분마다)에 `HM_BACKFILL_FOREGROUND=1 <플러그인>/scripts/backfill-due.sh`를 등록할 수 있고, macOS는 `scripts/schedule.sh install`(선택 사항)이 이를 대신합니다.
 
 ### 언제 `/harvest`를 안내하나
 
@@ -103,7 +104,7 @@ scripts/harvest-queue.sh mark-reviewed --project <프로젝트> \
 
 - **대상**: 수집된 세션 기록의 작업 경로(workspace 루트면 멤버까지)에서 찾은 하네스 저장소. 같은 저장소의 worktree는 원본 하나로 접고, 버전은 사용자 체크아웃이 아니라 하네스가 들어 있는 기준 브랜치에서 읽습니다
 - **적용 범위**: `add`와 수정되지 않은(`unchanged`) 관리 생성물 `refresh`만. 승인 필요·보호 파일(AGENTS.md·docs·워크플로 본문)·삭제·계약 drift는 고치지 않고 PR 본문의 "사람 확인 필요" 표로 넘깁니다. workspace 루트(매니페스트·라우팅 AGENTS.md)는 대상이 아니며 알림만 합니다
-- **비용**: 적용할 관리 생성물이 없으면 에이전트를 띄우지 않고 `no-change`로 끝냅니다(LLM 비용 0). 저장소·플러그인 버전 조합당 1회, 하루 `HM_SYNC_AUTO_DAILY_MAX`회(기본 6, 자동 harvest와 별도), 실행 lock·시간 제한·실행당 예산·실패 3회 포기·사용량 한도 휴지는 자동 harvest와 공유합니다. 동시에는 하나만 돌고 sweep에서는 harvest가 먼저입니다. 실행이 끝나면 같은 worker가 sweep과 같은 순서(harvest batch → sync)로 다음 실행을 이어서 띄워 상한까지 처리합니다 — 사용량 한도로 끝났거나 한도 휴지 중이거나 사용자가 다시 작업 중(`HM_IDLE_MINUTES`)이면 멈추고 다음 sweep이 이어받습니다. 무인 실행이 도는 동안의 정기 실행은 LLM 단계를 건너뜁니다
+- **비용**: 적용할 관리 생성물이 없으면 에이전트를 띄우지 않고 `no-change`로 끝냅니다(LLM 비용 0). 저장소·플러그인 버전 조합당 1회, 하루 `HM_SYNC_AUTO_DAILY_MAX`회(기본 6, 자동 harvest와 별도), 실행 lock·시간 제한·실행당 예산·실패 3회 포기·사용량 한도 휴지는 자동 harvest와 공유합니다. 동시에는 하나만 돌고 sweep에서는 harvest가 먼저입니다. 실행이 끝나면 같은 worker가 sweep과 같은 순서(harvest batch → sync)로 다음 실행을 이어서 띄워 상한까지 처리합니다 — 사용량 한도로 끝났거나 한도 휴지 중이거나 `HM_IDLE_MINUTES`를 뒀는데 사용자가 다시 작업 중이면 멈추고 다음 sweep이 이어받습니다. harvest·sync 실행이 도는 동안 정기 실행의 harvest·sync sweep은 건너뛰지만, 자동 수정·이슈 감시는 각자의 lock으로 돕니다
 - **에이전트**: Claude Code만. Codex 샌드박스는 `.git`이 읽기 전용이라 브랜치·PR까지 갈 수 없어 `needs_claude`로 건너뜁니다
 - **옛 PR 정리**: 새 sync PR이 열리면 같은 저장소의 이전 버전 sync PR(자동 sync 기록에 남은 PR과, 세션에서 직접 연 것을 포함해 브랜치 이름이 `harness-sync-<버전>`으로 끝나는 열린 PR) 중 아무도 손대지 않은(코멘트·리뷰·승인 0) 열린 PR을 "새 버전 PR로 대체" 코멘트와 함께 닫습니다(`runs.jsonl`에 `event:"superseded"`). 사람이 리뷰 중인 옛 sync PR이 있으면 새 sync를 띄우지 않고 `sync_pr_in_review`로 건너뜁니다 — 같은 파일을 고치는 두 PR은 함께 병합할 수 없습니다. PR 상태를 읽지 못하면 `sync_pr_status_unknown`으로 기다립니다. 건너뜀 기록의 `detail`에는 종료 코드와 HTTP 코드 또는 curl 오류 한 줄만 남기고(stderr 원문·토큰은 남기지 않음), 보드는 HTTP 401/403이면 로그인·권한 확인을, 429·5xx·네트워크 오류면 일시 장애(다음 정기 실행에서 다시 확인)로 안내합니다. 같은 저장소가 그 뒤 다시 실행되면 건너뜀 카드를 내립니다(Bitbucket 자격증명은 셸 환경변수 → `~/.claude/settings.json`의 `env` 순으로 찾고, 끝내 없으면 `sync_pr_no_credentials`). 같은 저장소의 PR만 닫고, 새 PR이 열려 있음을 확인한 뒤에만 닫습니다. 한계: "손댐"은 코멘트·리뷰·승인으로만 봅니다(사람이 브랜치에 push만 한 PR은 닫힐 수 있고, Bitbucket은 봇 코멘트를 구분하지 못해 사람 활동으로 셉니다)
 - **기록**: `~/.ai-harness/harvest-auto/runs.jsonl`에 `scope:"sync"`로 남고(`harvest-auto.sh runs`), 저장소별 마지막 시도는 `~/.ai-harness/sync-auto/<프로젝트>.json`(플러그인 버전·결과)입니다
@@ -153,11 +154,11 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 ## 모니터링 기반 자동 수정 (opt-in)
 
-모니터링 도구에 쌓인 운영 에러를 골라 고치고, **고친 뒤 그 에러가 더 나오지 않는 것까지** 확인합니다. 저장소마다 `/autofix setup`으로 `monitor` 설정을 두고(자격증명은 넣지 않습니다), `~/.ai-harness/config`에 `HM_AUTOFIX_AUTO=1`과 대상 저장소 목록 `HM_AUTOFIX_REPOS="<project_id>,…"`를 두면 정기 실행(`backfill-due.sh`, 사용자가 쉬는 동안)이 돕니다. setup이 이 무인 실행 설정(켜기·대상·주기·상한)까지 물어 `scripts/autofix-auto.sh configure`로 써 줍니다. 목록에 없는 저장소는 `monitor` 설정이 있어도 무인 실행하지 않습니다 — 클론만 한 저장소가 자기 설정으로 자격증명을 쓰거나 명령을 실행하게 두지 않기 위해서입니다.
+모니터링 도구에 쌓인 운영 에러를 골라 고치고, **고친 뒤 그 에러가 더 나오지 않는 것까지** 확인합니다. 저장소마다 `/autofix setup`으로 `monitor` 설정을 두고(자격증명은 넣지 않습니다), `~/.ai-harness/config`에 `HM_AUTOFIX_AUTO=1`과 대상 저장소 목록 `HM_AUTOFIX_REPOS="<project_id>,…"`를 두면 정기 실행(`backfill-due.sh`)이 돕니다. setup이 이 무인 실행 설정(켜기·대상·주기·상한)까지 물어 `scripts/autofix-auto.sh configure`로 써 줍니다. 목록에 없는 저장소는 `monitor` 설정이 있어도 무인 실행하지 않습니다 — 클론만 한 저장소가 자기 설정으로 자격증명을 쓰거나 명령을 실행하게 두지 않기 위해서입니다.
 
 `monitor` 설정은 기본으로 개인 로컬 파일 `~/.ai-harness/autofix/monitors/<project_id>.json`(내용이 곧 `monitor` 객체)에 둡니다. 켜기·상태가 로컬이므로 설정도 팀 저장소에 커밋할 필요가 없고, 공유 설정을 여러 사람이 각자 켜서 같은 에러로 PR이 중복되는 일도 없습니다. 팀이 공유해야 하면 `.ai-harness/harness.json`의 `monitor`(기준 브랜치에 커밋된 값)에 둘 수 있고, 둘 다 있으면 로컬 파일이 이깁니다. 로컬 파일이 잘못됐으면 manifest로 넘어가지 않고 거부하며, provider별 제한(아래)은 두 위치에 똑같이 적용됩니다.
 
-**주기**: 기본은 정기 실행 주기(`HM_BACKFILL_INTERVAL_HOURS`, 기본 6시간)에 같이 돕니다. `HM_AUTOFIX_INTERVAL_MINUTES=<분>`을 두고 `scripts/schedule.sh install`을 돌리면 sweep만 그 분 주기로 부르는 LaunchAgent(`com.ai-harness.autofix`)를 따로 등록합니다(macOS가 아니면 cron 줄을 안내). 이 경로는 유휴 대기 없이 돌지만 사용량 한도 직후 휴지와 하루 상한은 지키고, 정기 실행 경로와 겹치면 늦게 온 sweep은 건너뜁니다. 값을 지우고 다시 install하면 전용 LaunchAgent를 내립니다.
+**주기**: 기본은 정기 실행 주기(`HM_AUTO_INTERVAL_MINUTES`, 기본 10분)에 같이 돕니다. `HM_AUTOFIX_INTERVAL_MINUTES=<분>`을 두고 `scripts/schedule.sh install`을 돌리면 sweep만 그 분 주기로 부르는 LaunchAgent(`com.ai-harness.autofix`)를 따로 등록합니다(macOS가 아니면 cron 줄을 안내). 이 경로도 유휴 대기 없이 돌고 사용량 한도 직후 휴지와 하루 상한은 지키고, 정기 실행 경로와 겹치면 늦게 온 sweep은 건너뜁니다. 값을 지우고 다시 install하면 전용 LaunchAgent를 내립니다.
 
 ```json
 "monitor": { "provider": "sentry", "org": "acme", "project": "api", "environment": "production",
@@ -213,8 +214,9 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`) / `needs-review`+사유 코멘트 |
 | 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
-| exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume` 안내 코멘트(clone은 이어 가기용으로 남김) |
+| exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume`·`harness:retry` 안내 코멘트(clone은 이어 가기용으로 남김) |
 | exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김) |
+| `needs-decision`(결정 질문 없음: exit 20·승인 대기)에 `harness:retry`+갱신 | `queued`(사유 `retry`) — 남은 clone을 지우고 최신 기준 브랜치의 새 clone·새 런으로 시작(옛 런은 resume하지 않음). 열린 결정 질문(`waiting_decision`·`decision_rejected`)은 retry로 버리지 않고 `needs-decision` 유지 |
 | 결정 답 resume이 exit 2(알 수 없는 id·아직 묻지 않은 결정·반영된 답) | `needs-decision` 유지, `decision_rejected` 기록 |
 | 러너가 `skipped:`(수용 기준 없음) | `needs-info`+코멘트 |
 | exit 2·30·40, 시간 상한, 예산 초과, PR 없는 exit 0, clone·fetch 실패 | `failed`+사유 코멘트, 자동 재시도 없음 |
@@ -222,15 +224,15 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 상태 라벨 이름은 이슈 소스 설정의 `state_labels`(`{<상태>: <라벨>}`)로 바꿀 수 있습니다. 지정하지 않은 상태는 `harness:<상태>`이고, 어댑터는 상태를 바꿀 때 8개 상태 각각의 매핑 이름과 `harness:<상태>` 이름을 모두 뗍니다(매핑을 바꾼 뒤에도 옛 라벨이 남지 않게). 큐는 두 이름을 모두 상태로 읽습니다.
 
-`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
+`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈와 결정 질문 없이 멈춘 `needs-decision` 이슈(러너 exit 20·승인 대기)가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
 
 - **결정 답(`/harness`, #716)**: 회차마다 러너 런·작업 clone이 남은 `needs-decision` 기록의 새 코멘트를 어댑터 `comments --since <커서>`로 읽습니다. 허용 작성자(`HM_ISSUE_AUTO_AUTHORS`, 코멘트의 `author_id`로 비교)의 `/harness D1 A`(→ `--decide D1=A`)·`/harness D2 <자유 서술>`(→ `D2=<글>`)·`/harness all recommended`(→ `all=recommended`) 줄을 모아(한 코멘트에 여러 줄 가능) 같은 lock으로 `workflow-driver.sh resume --run <id> --repo <clone> --decide … --decided-by issue:<author_id>`를 띄웁니다. 인자는 기록 디렉토리의 파일로 넘기고, 기록은 `working`으로 두되 라벨은 러너가 바꿉니다(모든 결정이 확정됐을 때만 `working`). 허용되지 않은 작성자의 `/harness` 코멘트는 쓰지 않고 `decision_comment_ignored`(author_id·코멘트 id)로 남깁니다. 기록의 `decision_cursor`(마지막 코멘트 시각과 그 시각의 코멘트 id들)로 같은 코멘트를 다시 처리하지 않고, lock 때문에 못 띄운 답은 다음 회차에 같은 인자로 띄웁니다. 새 코멘트가 없으면 resume을 부르지 않습니다 — 시간이 지났다고 이어 가거나 기본값을 확정하지 않습니다. 이어 가기는 하루 시작 수에 세지 않습니다(`resumed` 기록).
 - **제외 라벨(`exclude_labels`)**: [이슈 소스 설정](configuration.md#issue-source)의 `exclude_labels`(키가 없으면 `in-progress`·`in-review`·`blocked`·`needs-human`, `[]`이면 끔)가 붙은 이슈는 허용 작성자·`harness:auto`여도 큐에 넣지 않고 처리 기록에 `ignored`(`excluded_label:<첫 일치 라벨>`)를 남깁니다. 처리 기록이 진행 상태인 이슈는 큐 자신이 붙인 상태 라벨(매핑 이름·`harness:<상태>`)을 근거로 보지 않습니다 — `state_labels`로 `working`을 `in-progress`로 바꿔도 처리 중인 이슈가 제외되지 않습니다. 시작 전(`queued`) 기록에 다른 제외 라벨이 붙으면 큐에서 빼고(라벨은 건드리지 않음), 이미 시작한 런은 끊지 않습니다. 큐에서 빠진 이슈에 남은 `harness:queued`(또는 매핑 이름)는 상태로 읽지 않으므로, 제외 라벨을 떼면 queued 라벨을 손으로 떼지 않아도 다음 tick에 다시 판정해 큐에 넣습니다.
 - **우선순위(`priority_labels`)**: 키가 없으면 `["priority:high"]`, 앞일수록 먼저입니다. 판정 때 가장 앞선 일치 라벨의 순번을 `queued` 기록에 `priority_rank`·`priority_label`로 남기고(라벨을 바꾸면 갱신), 실행할 이슈를 `[순번, 들어온 시각]` 순으로 고릅니다. 같은 순위 안은 들어온 순서(FIFO)입니다. `[]`이면 우선순위 없이 들어온 순서입니다.
 - **선행 대기**: 어댑터가 이슈 객체에 `depends_on`을 싣습니다 — GitHub는 본문의 `Depends on #N`·`Blocked by #N`(대소문자 무관, 여러 개, 같은 저장소 번호), Jira는 이슈 링크 중 "is blocked by"인 이슈 키, command 출처는 없음. 큐는 대상 이슈(`queued`)의 `depends_on`만 기록하고, 실행할 이슈를 고를 때마다 어댑터 `status <참조>`로 선행을 확인합니다. 열린 선행이 있으면 `queued`에 둔 채 `waiting_on`·`wait_reason:"waiting_on:<참조>"`를 남기고 다음 후보를 띄웁니다. 선행을 읽지 못하면(권한·삭제·없는 번호) 진행하지 않고 `wait_reason:"dependency_unreadable:<참조>"`를 남깁니다. 대기 사유가 바뀔 때만 `waiting` 이벤트를 남기고, 선행이 모두 닫히면 다음 tick에 대기 필드를 지우고 한도 검사를 거쳐 시작합니다.
 - **설정 형식 오류**: 라벨 설정이 틀리면 어댑터가 모든 동작을 exit 4로 멈추고, 큐는 그 저장소를 판정·시작하지 않고 `source_error`(`reason:"invalid_config"`, `error`: 어댑터 메시지)를 남깁니다.
-- **커서·중복 방지**: 출처별 커서(`state.json`의 `cursors`, UTC `YYYY-MM-DDTHH:MM:SSZ`)를 페이지의 최대 `updated`로 옮기고, 경계의 같은 시각 이슈는 처리 기록(`issues[<project>#<id>]`의 상태·마지막으로 본 갱신 시각·런 ID·PR)으로 거릅니다. 같은 초의 이슈만으로 100건이 꽉 차면 커서를 옮기지 않고 `cursor_stalled`를 남깁니다. 첫 실행은 커서를 지금으로 잡습니다 — 켜기 전의 이슈는 `harness:auto`·`harness:retry`가 붙어 갱신될 때 잡힙니다. 진행 상태(`queued`·`working`·`pr-open`·`needs-review`·`needs-decision`)이거나 기록상 진행 중 런·열린 PR이 있는 이슈는 시작하지 않습니다.
-- **상한**: 동시 실행 1(자동 harvest·sync·autofix와 같은 `running.lock`, 이슈에는 `harness:working`), 하루 시작 `HM_ISSUE_AUTO_DAILY_MAX`(5, `unlimited`=1000), 시간 `HM_ISSUE_AUTO_TIMEOUT_MIN`(120분, 넘으면 `workflow-driver.sh stop --run`). 하루 상한·실행 중 lock·사용량 한도 휴지·같은 회차 로그인 만료에 걸리면 시작하지 않고 `queued`로 남깁니다.
+- **커서·중복 방지**: 출처별 커서(`state.json`의 `cursors`, UTC `YYYY-MM-DDTHH:MM:SSZ`)를 페이지의 최대 `updated`로 옮기고, 경계의 같은 시각 이슈는 처리 기록(`issues[<project>#<id>]`의 상태·마지막으로 본 갱신 시각·런 ID·PR)으로 거릅니다. 같은 초의 이슈만으로 100건이 꽉 차면 커서를 옮기지 않고 `cursor_stalled`를 남깁니다. 첫 실행은 커서를 지금으로 잡습니다 — 켜기 전의 이슈는 `harness:auto`·`harness:retry`가 붙어 갱신될 때 잡힙니다. 진행 상태(`queued`·`working`·`pr-open`·`needs-review`·`needs-decision`; 결정 질문 없는 `needs-decision`은 `harness:retry`로 예외)이거나 기록상 진행 중 런·열린 PR이 있는 이슈는 시작하지 않습니다.
+- **상한**: 동시 실행 1(이슈 감시 전용 `issue-auto/running.lock` — 자동 harvest·sync·autofix와 따로 돎, 이슈에는 `harness:working`), 하루 시작 `HM_ISSUE_AUTO_DAILY_MAX`(5, `unlimited`=1000), 시간 `HM_ISSUE_AUTO_TIMEOUT_MIN`(120분, 넘으면 `workflow-driver.sh stop --run`). 하루 상한·실행 중 lock·사용량 한도 휴지·같은 회차 로그인 만료에 걸리면 시작하지 않고 `queued`로 남깁니다.
 - **예산**: 러너에는 예산 옵션이 없어, worker가 폴링 때마다 러너 실행 폴더의 노드 로그(stream-json `result` 이벤트의 `total_cost_usd`) 합계를 보고 `HM_ISSUE_AUTO_BUDGET_USD`($10)를 넘으면 `stop --run`으로 멈춘 뒤 `failed`+예산 사유 코멘트를 남깁니다. **codex 런타임은 비용 정보를 내지 않아 시간 상한만 적용됩니다.** `unlimited`면 감시하지 않습니다.
 - **보안 경계**: 대상 판정은 후보의 메타데이터(작성자·라벨)만 씁니다. 대상이 아닌 이슈는 본문을 쓰지 않고 fetch·라벨·코멘트·러너 호출 없이 처리 기록에 `ignored`(사유)만 남깁니다. 본문은 러너가 데이터 블록으로 읽고 그 안의 지시를 따르지 않습니다. `harness:auto`는 그 라벨을 붙일 수 있는 저장소 권한(GitHub triage 이상)을 허용으로 보고, 누가 붙였는지 타임라인은 확인하지 않습니다 — Jira는 라벨 편집 권한이 넓으니 그 경우 허용 작성자 목록을 쓰세요. 허용 작성자는 바뀌지 않는 식별자로 비교합니다: GitHub는 login, Jira는 보고자 `accountId`(표시 이름은 사용자가 바꿀 수 있고 고유하지 않아 쓰지 않습니다), command 출처는 이슈 객체의 `author_id`(없으면 허용 작성자로 판정하지 않음). 무인 러너는 병합하지 않습니다. 감시는 폴링이며 웹훅은 쓰지 않습니다.
 - **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`을, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).

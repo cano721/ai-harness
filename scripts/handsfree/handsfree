@@ -2,6 +2,7 @@
 """handsfree start | stop | status | setup | hooks | statusline | unhook | ui | log | check <wav...>"""
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -52,18 +53,19 @@ def _under_account_local(command):
 
 
 def write_shims():
-    os.makedirs(os.path.dirname(SPEAK_SHIM), exist_ok=True)
-    speak = os.path.join(HERE, "speak.py")
-    status = os.path.join(HERE, "statusline.sh")
+    common.ensure_private_dir(os.path.dirname(SPEAK_SHIM))
+    # 설치 경로에 따옴표·$·백틱이 있어도 셸이 해석하지 않게 한 단어로 감싼다.
+    speak = shlex.quote(os.path.join(HERE, "speak.py"))
+    status = shlex.quote(os.path.join(HERE, "statusline.sh"))
     shims = {
         # 지금 설치본이 없으면(업데이트 직후 start 전) 아무것도 하지 않는다. 훅이 세션을 붙잡지 않게.
-        SPEAK_SHIM: '#!/bin/sh\nif [ -f "%s" ]; then exec python3 "%s" "$@"; fi\ncat >/dev/null\nexit 0\n' % (speak, speak),
-        STATUS_SHIM: '#!/bin/sh\nif [ -f "%s" ]; then exec bash "%s" "$@"; fi\ncat >/dev/null\n' % (status, status),
+        SPEAK_SHIM: '#!/bin/sh\nif [ -f %s ]; then exec python3 %s "$@"; fi\ncat >/dev/null\nexit 0\n' % (speak, speak),
+        STATUS_SHIM: '#!/bin/sh\nif [ -f %s ]; then exec bash %s "$@"; fi\ncat >/dev/null\n' % (status, status),
     }
     for path, body in shims.items():
-        with open(path, "w", encoding="utf-8") as f:
+        with common.open_private(path, "w", encoding="utf-8") as f:
             f.write(body)
-        os.chmod(path, 0o755)
+        os.chmod(path, 0o700)
 
 
 def missing():
@@ -87,7 +89,7 @@ def build_whisper():
     subprocess.check_call(["cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
                            "-DWHISPER_BUILD_TESTS=OFF", "-DWHISPER_SDL2=OFF"], cwd=source)
     subprocess.check_call(["cmake", "--build", "build", "-j", "8", "--target", "whisper-server"], cwd=source)
-    os.makedirs(common.BIN_DIR, exist_ok=True)
+    common.ensure_private_dir(common.BIN_DIR)
     shutil.copy(os.path.join(source, "build", "bin", "whisper-server"), common.BIN_DIR)
 
 
@@ -223,8 +225,8 @@ def statusline():
     if any(m in str(current.get("command", "")) for m in STATUS_MARKS) or _under_account_local(current.get("command")):
         print("상태 표시줄 이미 설정됨 (%s)" % SETTINGS)
         return
-    os.makedirs(common.HOME_DIR, exist_ok=True)
-    with open(os.path.join(common.HOME_DIR, "statusline.orig"), "w", encoding="utf-8") as f:
+    common.ensure_private_dir(common.HOME_DIR)
+    with common.open_private(os.path.join(common.HOME_DIR, "statusline.orig"), "w", encoding="utf-8") as f:
         f.write(current.get("command", ""))
     backup()
     settings["statusLine"] = dict(current, type="command", command=wrapper)

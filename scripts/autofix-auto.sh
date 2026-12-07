@@ -19,8 +19,8 @@ source "$DIR/lib.sh"
 AF_DIR="$HM_DATA_DIR/autofix"
 RUNS_FILE="$AF_DIR/runs.jsonl"
 LOG_DIR="$AF_DIR/logs"
-# 무인 에이전트는 한 번에 하나다 — 자동 harvest·sync와 같은 lock을 쓴다.
-RUN_LOCK="$HM_DATA_DIR/harvest-auto/running.lock"
+# 자동 수정 실행은 한 번에 하나다. lock은 autofix 전용이라 자동 harvest·sync·이슈 감시와 따로 돈다.
+RUN_LOCK="$AF_DIR/running.lock"
 SWEEP_LOCK="$AF_DIR/.sweep.lock"
 WORK_TREES_DIR="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
 case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees" ;; esac
@@ -417,7 +417,7 @@ started_today() {
 }
 lock_busy() { [[ -d "$RUN_LOCK" ]] && kill -0 "$(sed -n '1p' "$RUN_LOCK/pid" 2>/dev/null || echo x)" 2>/dev/null; }
 
-# sweep은 backfill 경로(HM_BACKFILL_INTERVAL_HOURS)와 전용 주기(HM_AUTOFIX_INTERVAL_MINUTES) 양쪽에서 불린다.
+# sweep은 backfill 경로(HM_AUTO_INTERVAL_MINUTES)와 전용 주기(HM_AUTOFIX_INTERVAL_MINUTES) 양쪽에서 불린다.
 # 겹치면 늦게 온 쪽은 넘긴다 — 검증의 상태 전이(재발 기록 등)가 두 번 일어나지 않게.
 command_sweep() {
   [[ "${HM_AUTOFIX_AUTO:-0}" == "1" && -z "${HM_HARVEST_RUNNING:-}" ]] || return 0
