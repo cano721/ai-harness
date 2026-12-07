@@ -119,7 +119,39 @@ for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-
 done
 assert_contains "$(<"$ROOT/docs/workflows.md")" "workflow-driver.sh wait" "docs/workflows.md lists the wait command"
 assert_contains "$(<"$ROOT/docs/workflows.md")" "124" "docs/workflows.md lists the wait timeout code"
+for w in SIGTTIN /dev/tty GIT_TERMINAL_PROMPT=0; do
+  assert_contains "$(<"$ROOT/docs/workflows.md")" "$w" "docs/workflows.md names $w for checks that open the terminal (#507)"
+done
 cmp -s "$ROOT/templates/workflow-driver/workflow-driver.sh" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the installed runner copy matches the template"
 pass "adapters and delegation guide tell agents to use stop, not pattern kill, and to wait with wait"
+
+# 6. 러너가 자기 그룹의 리더(pgid == pid)면 stop이 그 그룹과 노드 자식 그룹을 끄고, 띄운 쪽 셸은 살아남는다(#507).
+# set -m 서브셸에서 단순 명령(env … bash 러너)을 백그라운드 job으로 띄워야 그 pid가 그룹 리더가 된다 — 함수로 띄우면 러너가 그 서브셸의 자식이 된다.
+new_driver_repo leader
+use_repo leader
+touch "$FAKE_LOG.hold"
+mkdir -p "$DRIVER_TMP/data"
+(
+  set -m
+  env HM_APPROVAL='' HM_APPROVAL_REPOS='' HM_RUNTIME='' HM_RUNTIME_REPOS='' HM_TARGET_CI='' HM_TARGET_CI_REPOS='' HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs" \
+    CLAUDE_CONFIG_DIR="$DRIVER_TMP/claude" CODEX_HOME="$DRIVER_TMP/codex" FAKE_LOG="$FAKE_LOG" FAKE_SCENARIO="$FAKE_SCENARIO" FAKE_DRIVER="$DRIVER" FAKE_CHECK=true \
+    PATH="$ROOT/tests/fixtures/driver:$PATH" bash "$DRIVER" start --runtime codex --request "add feature" --repo "$DRIVER_REPO" >/dev/null 2>&1 </dev/null &
+)
+L_CHILD=""
+for _ in $(seq 1 50); do
+  L_CHILD="$(run_state '.process.child_pgid // ""' 2>/dev/null || true)"
+  [[ -z "$L_CHILD" ]] || break
+  sleep 0.2
+done
+[[ -n "$L_CHILD" ]] || fail "the group-leader runner did not record its node process group within 10s"
+L_PID="$(run_state .process.pid)" L_PGID="$(run_state .process.pgid)"
+assert_eq "$L_PID" "$L_PGID" "the runner started as a set -m job leads its own process group"
+driver stop
+assert_eq "0:stopped" "$DRIVER_RC:$(run_state .status)" "stop of a group-leader runner exits 0 ($DRIVER_OUT)"
+! kill -0 -- "-$L_PGID" 2>/dev/null || fail "the runner's own process group is gone"
+! kill -0 -- "-$L_CHILD" 2>/dev/null || fail "the node process group is gone"
+kill -0 $$ 2>/dev/null || fail "the shell that started the set -m subshell is alive"
+rm -f "$FAKE_LOG.hold"
+pass "stop ends a runner that leads its own process group, with its node group, and leaves the caller alive"
 
 finish_tests

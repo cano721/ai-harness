@@ -1846,7 +1846,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     fi
     rc=0
     start="$SECONDS"
-    run_in_group in_repo env HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$RUN/$label.check$i.log" 2>&1 </dev/null || rc=$?
+    run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$RUN/$label.check$i.log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
     results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}]"
     result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$RUN/$label.check$i.log")")
@@ -2777,8 +2777,7 @@ merge() {
     fi
     pending_try=$((pending_try + 1))
     wait_note merge "mergeable=pending ($pending_try/$pending_max) — the host has not finished checking for conflicts on $url; asking again in ${pending_wait}s"
-    sleep "$pending_wait"
-    fp_invalidate
+    run_in_group sleep "$pending_wait"
   done
   printf '%s\n' "$facts" >"$RUN/merge-facts.json"
   # 병합할 PR은 publish가 보고한 URL이다. 이 저장소·이 실행이 push한 브랜치·시작 때 정한 기준 브랜치의 PR인지 확인한다.
@@ -2900,7 +2899,7 @@ merge() {
     facts="$(pr_facts "$url" 2>/dev/null || printf '{}')"
     IFS=$'\037' read -r f_state f_commit f_merged_at <<<"$(json_fields '(.state // ""), (.merge_commit // ""), .merged_at' "$facts")"
     [[ "$f_state" == MERGED && -n "$f_commit" ]] && break
-    ((i == 5)) || { wait_note merge "host to report the merge (state=${f_state:-unknown})"; sleep "${HM_MERGE_POLL_SECONDS:-5}"; }
+    ((i == 5)) || { wait_note merge "host to report the merge (state=${f_state:-unknown})"; run_in_group sleep "${HM_MERGE_POLL_SECONDS:-5}"; }
     fp_invalidate
   done
   [[ "$f_state" == MERGED && -n "$f_commit" ]] \
@@ -3245,14 +3244,14 @@ post_merge_verify() {
       deploy|smoke)
         cmd="$(jq -r --arg s "$step" 'if $s == "deploy" then .policy.merge.deploy_check_cmd else .policy.merge.smoke_cmd end' "$STATE")"
         rc=0
-        fp_invalidate
-        (cd "$REPO" && HM_MERGE_COMMIT="$commit" HM_BASE_BRANCH="$base" HM_PR_URL="$(state .publish.pr_url)" bash -c "$cmd") \
+        # 명령과 재시도 대기를 노드 자식 그룹으로 돌려 stop이 함께 끄게 한다(#507).
+        run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_MERGE_COMMIT="$commit" HM_BASE_BRANCH="$base" HM_PR_URL="$(state .publish.pr_url)" bash -c "$cmd" \
           >"$RUN/post-merge-$step.log" 2>&1 </dev/null || rc=$?
         if ((rc != 0)) && [[ "$step" == smoke ]]; then
           # 배포 직후의 일시 실패와 실제 실패를 가르려 한 번만 다시 본다.
-          sleep "${HM_SMOKE_RETRY_SECONDS:-30}"
+          run_in_group sleep "${HM_SMOKE_RETRY_SECONDS:-30}"
           rc=0
-          (cd "$REPO" && HM_MERGE_COMMIT="$commit" HM_BASE_BRANCH="$base" HM_PR_URL="$(state .publish.pr_url)" bash -c "$cmd") \
+          run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_MERGE_COMMIT="$commit" HM_BASE_BRANCH="$base" HM_PR_URL="$(state .publish.pr_url)" bash -c "$cmd" \
             >"$RUN/post-merge-$step.log" 2>&1 </dev/null || rc=$?
         fi
         state_set '.post_merge[$s] = {status: (if $rc == 0 then "passed" else "failed" end), command: $c, exit: $rc, tail: $tail, at: $t}' \
@@ -3679,10 +3678,10 @@ release_version_problem() { # version tags → stdout: 문제(없으면 빈 값)
   return 0
 }
 # 릴리스 확장점 명령(prepare·notes·verify·record)을 저장소 루트에서 같은 환경변수로 실행한다.
+# 노드 자식 그룹으로 돌려 stop이 함께 끄게 한다(#507).
 release_run() { # command
-  fp_invalidate
-  (cd "$REPO" && HM_RELEASE_VERSION="$(state .release.version)" HM_RELEASE_TAG="$(state .release.tag)" \
-    HM_MERGE_COMMIT="$(state '.merge.commit // ""')" HM_BASE_BRANCH="$(state .policy.release.base)" bash -c "$1") </dev/null
+  run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_RELEASE_VERSION="$(state .release.version)" HM_RELEASE_TAG="$(state .release.tag)" \
+    HM_MERGE_COMMIT="$(state '.merge.commit // ""')" HM_BASE_BRANCH="$(state .policy.release.base)" bash -c "$1" </dev/null
 }
 # 릴리스는 코드를 고치지 않는다. 실패는 이유를 남기고 그래프의 user_decision 전이로 보낸다.
 release_fail() { # node outcome reason
