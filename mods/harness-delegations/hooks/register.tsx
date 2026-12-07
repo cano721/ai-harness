@@ -23,7 +23,9 @@ const WAIT = /wait-delegation\.sh/
 // wait-delegation.sh 와 같은 판정 문구 — 바꾸면 두 곳을 함께 바꾼다.
 const ASK = /Enter to (select|confirm)|Esc to cancel|to navigate|trust this folder|Do you want to|Would you like to|Allow (command|this)|Press enter to (confirm|approve)|\(y\/n\)|❯ *(1\.|Yes|No)( |,|$)/i
 const ASK_TAIL = /(\?|할까요|될까요|주세요|승인)\s*$/
-const BUSY = /esc to interrupt|[0-9]+ shells?( still running)?|still running|monitor/i
+const BUSY = /esc to interrupt/i
+const BACKGROUND = /[0-9]+ shells?( still running)?|still running|monitor/i
+const DONE_AT = /done [0-9]{1,2}:[0-9]{2}/
 
 const ORDER: Record<DelegationState, number> = { asking: 0, stalled: 1, done: 2, idle: 3, running: 4, exited: 5, gone: 6 }
 const ICON: Record<DelegationState, string> = { running: '▶', asking: '?', done: '✓', idle: '⏸', stalled: '⚠', exited: '✕', gone: '✕' }
@@ -54,6 +56,9 @@ export function classify(lines: string[], status: string, idleMs: number): Deleg
   const tail12 = text.slice(-12)
   if (text.slice(-6).some(l => BUSY.test(l))) return idleMs >= STALL_MS ? 'stalled' : 'running'
   if (idleMs < ASK_IDLE_MS) return 'running'
+  // 턴이 끝나고(done H:MM) 백그라운드 셸·monitor만 남은 화면은 일하는 중이 아니라 정체다(#408).
+  const tail6 = text.slice(-6)
+  if (tail6.some(l => DONE_AT.test(l)) && tail6.some(l => BACKGROUND.test(l))) return 'stalled'
   if (tail12.some(l => ASK.test(l)) || ASK_TAIL.test(contentLines(text).slice(-6).join('\n'))) return 'asking'
   return prOf(text) ? 'done' : 'idle'
 }

@@ -15,12 +15,13 @@ usage: wait-delegation.sh --done <file> [--terminal <handle>] [options]
   --done <file>        멤버 세션이 끝날 때 쓰는 완료 파일
   --terminal <handle>  멤버 세션의 Orca 터미널 handle (전체 ID, term_<uuid>)
   --interval <s>       확인 간격 초 (기본 30)
-  --input-idle <s>     입력 대기 화면이 이만큼 그대로면 awaiting_input (기본 120)
+  --input-idle <s>     입력 대기 화면이 이만큼 그대로면 awaiting_input (기본 120). 턴이 끝나고(done H:MM)
+                       백그라운드 셸·monitor만 남은 화면도 이만큼 그대로면 stalled
   --stall <s>          화면이 이만큼 그대로면 stalled (기본 600)
   --timeout <s>        이만큼 지나면 timeout, 0이면 무제한 (기본 0)
   --lines <n>          끝날 때 찍는 마지막 화면 줄 수 (기본 15)
   --close              완료 뒤 멤버 탭을 닫는다(--terminal 필요). 완료 파일이 미확인(PLACEHOLDER·진행 중·미확인·pending)
-                       이거나 user_decision이면, 화면이 일하는 중(esc to interrupt·shell·monitor)이거나 질문 중이면 닫지 않는다
+                       이거나 user_decision이면, 화면이 일하는 중(esc to interrupt)이거나 질문 중이면 닫지 않는다
   --close-wait <s>     닫기 전 일하는 화면이 입력 대기로 돌아오길 기다리는 상한 초 (기본 300)
 
 첫 줄은 'reason=<done|awaiting_input|stalled|exited|terminal_unavailable|timeout>'.
@@ -90,9 +91,18 @@ awaiting_input() {
   grep -Eq '(\?|할까요|될까요|주세요|승인)[[:space:]]*$' <<<"$tail_text"
 }
 
-# 일하는 중인 화면: 턴 진행(esc to interrupt)이나 백그라운드 작업(shell·monitor)이 상태 줄에 있다.
+status_tail() { grep -v '^[[:space:]]*$' <<<"$screen" | tail -n 6 || true; }
+# 일하는 중인 화면: 턴 진행(esc to interrupt)이 상태 줄에 있다. 백그라운드 셸·monitor는 턴이 끝나도 남으므로
+# 바쁨으로 보지 않는다 — 셸 개수만 보고 바쁨으로 읽으면 dev 서버를 남긴 멤버가 stall·close 를 못 탄다(#408).
 busy() {
-  grep -Eqi 'esc to interrupt|[0-9]+ shells?( still running)?|still running|monitor' <<<"$(grep -v '^[[:space:]]*$' <<<"$screen" | tail -n 6 || true)"
+  grep -Eqi 'esc to interrupt' <<<"$(status_tail)"
+}
+# 턴은 끝났고(done H:MM) 끝나지 않는 백그라운드 작업만 남은 화면. 입력을 기다리는 것도 일하는 것도 아니다.
+background_only() {
+  local t
+  busy && return 1
+  t="$(status_tail)"
+  grep -Eq 'done [0-9]{1,2}:[0-9]{2}' <<<"$t" && grep -Eqi '[0-9]+ shells?( still running)?|still running|monitor' <<<"$t"
 }
 still_listed() { orca terminal list --json 2>/dev/null | grep -qF "$terminal"; }
 
@@ -136,6 +146,7 @@ while :; do
       [[ "$h" == "$last_hash" ]] || { last_hash="$h"; changed_at="$now"; }
       idle=$((now - changed_at))
       if [[ $idle -ge $input_idle ]] && awaiting_input; then finish awaiting_input 10; fi
+      if [[ $idle -ge $input_idle ]] && background_only; then finish stalled 11; fi
       [[ $idle -ge $stall ]] && finish stalled 11
     else
       # 일시적인 실패는 넘기고, 이어지면 handle 이 낡았거나 터미널이 없어진 것으로 본다.
