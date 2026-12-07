@@ -72,6 +72,73 @@ RW_RC=0; "$ROOT/scripts/rework.sh" --repo "$RW_REPO" --judgments "$TEST_TMP/no-s
 assert_eq "2" "$RW_RC" "a missing judgments file is a usage error"
 pass "rework judgments"
 
+# 재작업 기본 제외 (#212): 번호가 0으로만 된 자리표시 키 PR과, 같은 소스 브랜치를 다른 base에 다시 머지한 PR은 집계에서 빠지고 건수만 excluded에 남는다.
+assert_eq '{"placeholder_key":1,"same_branch_remerge":0}' "$(jq -c '.excluded' <<<"$RW")" "an excluded placeholder key still counts as placeholder"
+RW2_REMOTE="$TEST_TMP/rework2-remote.git"
+RW2_REPO="$TEST_TMP/rework2-repo"
+git init -q --bare "$RW2_REMOTE"
+git init -q -b develop "$RW2_REPO"
+rw2_commit() { # file author epoch
+  printf '%s\n' "$1" >>"$RW2_REPO/$1"
+  git -C "$RW2_REPO" add "$1"
+  GIT_AUTHOR_NAME="$2" GIT_AUTHOR_EMAIL="$2@example.com" GIT_AUTHOR_DATE="@$3" \
+    GIT_COMMITTER_NAME="$2" GIT_COMMITTER_EMAIL="$2@example.com" GIT_COMMITTER_DATE="@$3" \
+    git -C "$RW2_REPO" commit -q -m "$1"
+}
+rw2_merge() { # branch subject epoch — 현재 브랜치에 머지한다
+  GIT_AUTHOR_NAME=bot GIT_AUTHOR_EMAIL=bot@example.com GIT_AUTHOR_DATE="@$3" \
+    GIT_COMMITTER_NAME=bot GIT_COMMITTER_EMAIL=bot@example.com GIT_COMMITTER_DATE="@$3" \
+    git -C "$RW2_REPO" merge -q --no-ff "$1" -m "$2"
+}
+rw2_pr() { # base branch pr file start merged — branch에서 커밋 하나를 만들고 base에 Bitbucket 형식으로 머지한다
+  git -C "$RW2_REPO" switch -q "$2" 2>/dev/null || git -C "$RW2_REPO" switch -q -c "$2"
+  rw2_commit "$4" me "$5"
+  git -C "$RW2_REPO" switch -q "$1"
+  rw2_merge "$2" "Merged in $2 (pull request #$3)" "$6"
+}
+rw2_commit base me "$T0"
+# ABC-0000 두 PR: 두 번째가 첫 머지 뒤에 시작하지만 자리표시 키라 둘 다 빠진다.
+rw2_pr develop feature/ABC-0000 11 p1 $((T0 + DAY / 2)) $((T0 + DAY))
+rw2_pr develop feature/ABC-0000-b 12 p2 $((T0 + 2 * DAY)) $((T0 + 3 * DAY))
+# feature/ABC-1: develop에 #13으로 머지한 뒤, 커밋을 더해 release에 #14로 다시 머지 → #14는 묶여 빠진다.
+rw2_pr develop feature/ABC-1 13 a1 $((T0 + 3 * DAY + 100)) $((T0 + 4 * DAY))
+git -C "$RW2_REPO" branch release develop
+rw2_pr release feature/ABC-1 14 a2 $((T0 + 5 * DAY)) $((T0 + 5 * DAY + 3600))
+# 대조군: ABC-2를 머지한 뒤 다른 브랜치로 시작한 후속 PR은 재작업이다.
+rw2_pr develop feature/ABC-2 15 b1 $((T0 + 6 * DAY)) $((T0 + 6 * DAY + 3600))
+rw2_pr develop feature/ABC-2-fix 16 b2 $((T0 + 7 * DAY)) $((T0 + 7 * DAY + 3600))
+# GitHub 형식: me/feature/ABC-3을 develop에 #17, 커밋을 더해 release에 #18로 다시 머지.
+git -C "$RW2_REPO" switch -q -c feature/ABC-3; rw2_commit c1 me $((T0 + 8 * DAY)); git -C "$RW2_REPO" switch -q develop
+rw2_merge feature/ABC-3 "Merge pull request #17 from me/feature/ABC-3" $((T0 + 8 * DAY + 3600))
+git -C "$RW2_REPO" switch -q feature/ABC-3; rw2_commit c2 me $((T0 + 9 * DAY)); git -C "$RW2_REPO" switch -q release
+rw2_merge feature/ABC-3 "Merge pull request #18 from me/feature/ABC-3" $((T0 + 9 * DAY + 3600))
+git -C "$RW2_REPO" switch -q develop
+git -C "$RW2_REPO" remote add origin "$RW2_REMOTE"
+git -C "$RW2_REPO" push -q origin develop release
+git -C "$RW2_REPO" fetch -q origin
+RW2="$("$ROOT/scripts/rework.sh" --repo "$RW2_REPO" --author '^me@' --now $((T0 + 40 * DAY)))"
+# 남는 PR은 #13·#15·#16·#17 넷. 자리표시 키 #11·#12와 재머지 #14·#18은 분모에도 없다.
+assert_eq "4|4" "$(jq -r '"\(.merged_prs)|\(.settled_prs)"' <<<"$RW2")" "placeholder keys and same-branch re-merges leave the merged PRs"
+assert_eq "15:16" "$(jq -r '[.rework[] | "\(.pr):\(.followups[0].pr)"] | join(",")' <<<"$RW2")" "only a follow-up from another branch is rework"
+assert_eq "25" "$(jq -r '.rework_ratio' <<<"$RW2")" "rework ratio drops both exclusions"
+assert_eq '{"placeholder_key":2,"same_branch_remerge":2}' "$(jq -c '.excluded' <<<"$RW2")" "excluded counts placeholder PRs and same-branch re-merges"
+# 기간·author 범위: 원본이 기간 밖이면 그 재머지도 세지 않는다.
+RW2_LATE="$("$ROOT/scripts/rework.sh" --repo "$RW2_REPO" --author '^me@' --since "$(date -u -r $((T0 + 5 * DAY)) +%Y-%m-%d 2>/dev/null || date -u -d @$((T0 + 5 * DAY)) +%Y-%m-%d)" --now $((T0 + 40 * DAY)))"
+assert_eq '{"placeholder_key":0,"same_branch_remerge":1}' "$(jq -c '.excluded' <<<"$RW2_LATE")" "excluded counts only PRs in the period"
+assert_eq '{"placeholder_key":0,"same_branch_remerge":0}' "$("$ROOT/scripts/rework.sh" --repo "$RW2_REPO" --author '^nobody@' --now $((T0 + 40 * DAY)) | jq -c '.excluded')" \
+  "excluded is always present and follows --author"
+pass "rework skips placeholder keys and same-branch re-merges"
+
+# impact compare는 rework.sh 출력을 그대로 싣는다 — after 구간의 재작업 비율과 제외 건수가 두 제외를 반영한다.
+mkdir -p "$TEST_TMP/rework2-data"
+RW2_AT="$(date -u -r "$T0" +%Y-%m-%d 2>/dev/null || date -u -d "@$T0" +%Y-%m-%d)"
+RW2_TODAY="$(date -u -r $((T0 + 29 * DAY)) +%Y-%m-%d 2>/dev/null || date -u -d @$((T0 + 29 * DAY)) +%Y-%m-%d)"
+RW2_IMPACT="$(HARNESS_METRICS_DIR="$TEST_TMP/rework2-data" "$ROOT/scripts/impact.sh" compare --root "$RW2_REPO" --at "$RW2_AT" --today "$RW2_TODAY" --author '^me@')"
+assert_eq "25|2|2|true" \
+  "$(jq -r '.rework | "\(.after.rework_ratio)|\(.after.excluded.placeholder_key)|\(.after.excluded.same_branch_remerge)|\(.before | has("excluded"))"' <<<"$RW2_IMPACT")" \
+  "impact compare reflects the rework exclusions"
+pass "impact carries rework exclusions"
+
 # harness-impact: 설치일 기준 전후 비교. 설치일은 harness.json initialized → AGENTS.md 첫 커밋 → --at 순으로 정한다. (#197)
 IMPACT_DATA="$TEST_TMP/impact-data"
 IMPACT_REPO="$TEST_TMP/impact-repo"

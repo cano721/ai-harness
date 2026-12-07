@@ -859,7 +859,7 @@ app.append(el("p", { class: "lead" }, "턴·시간·토큰은 작업 크기와 �
   app.append(el("div", { class: "card scroll" }, el("table", {},
     el("thead", {}, el("tr", {}, el("th", {}, "지표"), el("th", {}, "설치 전"), el("th", {}, "최근"), el("th", {}, "변화"))),
     el("tbody", {}, body))));
-  if (DATA.rework) app.append(el("p", { class: "expected" }, "재작업은 머지 뒤 같은 이슈 키로 다시 연 PR이에요. 이슈 하나를 단계별 PR로 나누거나 자리표시 키(NJ-00000 같은)를 쓰는 팀에서는 재작업이 아닌 PR이 섞여 높게 나와요."));
+  if (DATA.rework) app.append(el("p", { class: "expected" }, "재작업은 머지 뒤 같은 이슈 키로 다시 연 PR이에요. 자리표시 키(번호가 0으로만 된 키)와 같은 브랜치를 다른 곳에 다시 머지한 PR은 이미 뺐어요. 이슈 하나를 단계별 PR로 나누는 팀에서는 머지 뒤에 시작한 분할 PR이 섞여 높게 나올 수 있어요."));
 }
 
 const hasGroups = HIGHLIGHTS && (HIGHLIGHTS.groups || []).length;
