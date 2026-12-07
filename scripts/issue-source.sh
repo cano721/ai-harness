@@ -75,7 +75,7 @@ def since_ok($since; f): $since == null or ((f | iso_epoch) as $e | $e != null a
 def uniq_keep: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
 # 본문의 같은 저장소 선행 참조: `Depends on #N`·`Blocked by #N`(대소문자 무관, 여러 개) → ["#N", ...]
 def md_depends: [match("\\b(?:depends\\s+on|blocked\\s+by)\\s+#([0-9]+)\\b"; "gi") | "#" + .captures[0].string] | uniq_keep;
-# Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 목록 항목. 체크박스 표시는 뗀다.
+# Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 글머리·번호 목록 항목. 체크박스 표시는 뗀다.
 def md_acceptance:
   (split("\n") | map(sub("\r$"; ""))) as $l
   | ([range(0; $l | length) | select($l[.] | test("^#{1,3}\\s*(수용 기준|acceptance( criteria)?)\\s*:?\\s*$"; "i"))] | first) as $s
@@ -83,7 +83,7 @@ def md_acceptance:
       reduce $l[($s + 1):][] as $x ({stop: false, items: []};
         if .stop then .
         elif ($x | test("^#{1,6}\\s")) then .stop = true
-        elif ($x | test("^\\s*[-*]\\s+")) then .items += [$x | sub("^\\s*[-*]\\s+(\\[[ xX]\\]\\s+)?"; "") | strip]
+        elif ($x | test("^\\s*([-*]|[0-9]+[.)])\\s+")) then .items += [$x | sub("^\\s*([-*]|[0-9]+[.)])\\s+(\\[[ xX]\\]\\s+)?"; "") | strip]
         else . end)
       | .items | map(select(length > 0))
     end;
