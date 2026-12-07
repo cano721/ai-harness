@@ -605,7 +605,7 @@ prune_logs() {
 
 command_run() {
   local project="$1" batch_id="$2" repo_root="$3" agent="$4" scope="${5:-project}"
-  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref=""
+  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref="" clone_dir=""
   local artifact="" component="harvest_auto" ran_agent=1 head_sha=""
   [[ "$scope" == "sync" ]] && component="sync_auto"
   mkdir -p "$LOG_DIR"
@@ -629,7 +629,7 @@ command_run() {
     --arg agent "$agent" --arg repo "$repo_root" --arg log "$log_file" --arg scope "$scope" \
     '{at:$at,event:"started",project:$project,batch:$batch,scope:$scope,agent:$agent,repo:$repo,log:$log}')"
 
-  # headless 편집은 cwd 안에서만 허용되므로, 작업용 worktree를 만들어 그 안에서 에이전트를 띄운다.
+  # headless 편집은 cwd 안에서만 허용되므로, 작업용 독립 clone을 만들어 그 안에서 에이전트를 띄운다.
   # 사용자 체크아웃은 구조적으로 건드릴 수 없다.
   if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
     base_ref="$(hm_resolve_base "$repo_root")"
@@ -681,8 +681,8 @@ command_run() {
       head_sha="$(git -C "$work_dir" rev-parse HEAD 2>/dev/null || true)"
     fi
     if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
-      # 독립 clone이라 원본 worktree 메타가 없다 — 작업 디렉토리만 지운다.
-      remove_work_tree "$work_dir"
+      # 독립 clone이라 head 커밋 객체가 원본 저장소에 없다 — 자동 병합 판정(enqueue --objects)이 읽은 뒤에 지운다.
+      clone_dir="$work_dir"
     fi
   fi
 
@@ -755,13 +755,17 @@ command_run() {
   # 자동 병합(opt-in): 조건이 맞는 PR만 대기열에 넣고, 병합은 sweep이 원격 CI를 확인한 뒤 한다.
   local pr_url="$artifact"
   [[ -n "$pr_url" ]] || pr_url="$(jq -r '.review.artifact // empty' <<<"$review" 2>/dev/null)"
+  local -a am_cmd=("$DIR/auto-merge.sh")
+  [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a am_cmd <<<"$HM_AUTO_MERGE_CMD"
   if [[ ( "$scope" == "sync" || "$scope" == "project" ) && "$pr_url" == https://* && -n "$head_sha" ]] && (( exit_code == 0 )); then
     case "$result" in
       improved|partial)
-        "$DIR/auto-merge.sh" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
-          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" >/dev/null 2>&1 || true ;;
+        "${am_cmd[@]}" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
+          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" \
+          ${clone_dir:+--objects "$clone_dir"} >/dev/null 2>&1 || true ;;
     esac
   fi
+  [[ -z "$clone_dir" ]] || remove_work_tree "$clone_dir"
   if (( exit_code == 0 )); then
     "$DIR/health.sh" success "$component" >/dev/null 2>&1 || true
   else

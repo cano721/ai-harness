@@ -150,4 +150,32 @@ assert_eq "0" "$(git -C "$SYNC_REPO" worktree list | grep -c auto-worktrees || t
 [[ ! -d "$SYNC_CLONE_DIR" ]] || fail "the sync work directory is removed after the run: $SYNC_CLONE_DIR"
 pass "unattended sync runs in an independent clone, not a linked worktree"
 
+# 자동 병합 판정은 작업 clone이 남아 있을 때 그 clone의 객체(--objects)로 한다 — head 커밋은 원본 저장소에 없다(#277 리뷰).
+AMH_STUB="$TEST_TMP/amh-stub"; mkdir -p "$AMH_STUB"
+cat >"$AMH_STUB/auto-merge" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$AMH_LOG"
+prev=""; for a in "$@"; do [[ "$prev" != --objects ]] || git -C "$a" rev-parse HEAD >>"$AMH_LOG.head" 2>/dev/null; prev="$a"; done
+STUB
+chmod +x "$AMH_STUB/auto-merge"
+cat >"$AMH_STUB/agent" <<'STUB'
+#!/usr/bin/env bash
+git commit -q --allow-empty -m "sync stub" >/dev/null 2>&1
+echo '{"type":"result","total_cost_usd":0.1,"result":"done\nAI_HARNESS_SYNC_RESULT outcome=improved artifact=https://example.com/pr/77"}'
+STUB
+chmod +x "$AMH_STUB/agent"
+sync_prime
+jq -cn '{plugin:"0.0.1",result:"partial",fails:0}' >"$SYNC_DATA/sync-auto/p-sync-svc.json"
+AMH_LOG="$TEST_TMP/amh.log" HM_AUTO_MERGE_CMD="$AMH_STUB/auto-merge" HM_SYNC_AUTO=1 HM_SYNC_AUTO_DAILY_MAX=99 \
+  HARNESS_METRICS_DIR="$SYNC_DATA" HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_CMD="$AMH_STUB/agent" HM_HARVEST_AUTO_AGENT=claude \
+  HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/chain-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/chain-codex" HM_HARVEST_GLOBAL_DAYS=0 \
+  "$ROOT/scripts/harvest-auto.sh" sweep >/dev/null 2>&1
+assert_contains "$(cat "$TEST_TMP/amh.log" 2>/dev/null)" "--scope sync" "the sync run hands its PR to the merge gate"
+assert_contains "$(cat "$TEST_TMP/amh.log" 2>/dev/null)" "--objects " "the merge gate reads the work clone's objects"
+head_logged="$(sed -n '1p' "$TEST_TMP/amh.log.head" 2>/dev/null)"
+[[ -n "$head_logged" ]] || fail "the work clone still exists while the merge gate reads it"
+assert_contains "$(cat "$TEST_TMP/amh.log")" "--head $head_logged" "the gate gets the clone's head commit"
+if git -C "$SYNC_REPO" cat-file -e "$head_logged^{commit}" 2>/dev/null; then fail "the head commit exists only in the work clone"; fi
+pass "auto sync passes the work clone to the merge gate before removing it"
+
 finish_tests
