@@ -26,6 +26,7 @@ OUT="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/reports/.work"; mkdir -p "$OUT" &
 $ROOT/scripts/impact.sh compare [--root <dir>] [--at <date>] [--window <N>] >"$OUT/data.json"
 ```
 셸 변수는 다음 호출로 이어지지 않는다. 출력된 `$OUT`의 실제 경로를 기억해 이후 단계(파일 쓰기 도구 포함)에 그대로 쓴다.
+`--control`을 붙이면 같은 "후" 기간에 하네스가 없는 다른 프로젝트의 세션을 대조군으로 모아 모델별 교정·작업 시간 차이를 `control`에 덧붙인다(대조군 20세션 미만이면 `control.warning: "low_sample"`이고 차이는 없다).
 `rework` 인자가 있으면 `--author "$(git config user.email)"`를 붙인다(이메일 대신 이름 패턴이 필요하면 사용자에게 묻는다). exit 3은 설치일을 못 찾은 것 — 사용자에게 설치일을 물어 `--at`으로 다시 실행한다.
 
 3. **패턴 맞추기 → 하이라이트 JSON**: 집계 스크립트가 할 수 없는 의미 판단 두 가지를 여기서 한다.
