@@ -81,7 +81,7 @@ git -C "$DRIVER_REPO" add -A && git -C "$DRIVER_REPO" commit -qm "old graph"
 merge_config "$MP_BASIC"
 cp "$MR_DATA/config" "$DRIVER_TMP/data/config"
 DRIVER_DATA_OVERRIDE="$MR_DATA" HARNESS_METRICS_DIR="$MR_DATA" driver start --runtime codex --request "add feature"
-assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep -c '^gh ' "$FAKE_LOG" || true)" "a project graph without the merge node never merges"
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep '^gh ' "$FAKE_LOG" | grep -vc '^gh pr ' || true)" "a project graph without the merge node never merges"
 assert_contains "$DRIVER_OUT" "the project graph has no merge node" "the outcome asks for a harness sync"
 rm -f "$MR_DATA/config"
 unset FAKE_PROTECTION

@@ -12,7 +12,8 @@ new_driver_repo bug_pr
 with_policy pr-only auto
 driver start --workflow bug-fix --runtime codex --request "total ignores tax"
 assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(run_state '.checkpoints | length')" "an auto-approved pr-only bug fix checkpoints regression and fix, then opens a PR"
-assert_contains "$(git -C "$DRIVER_REPO" log --format=%s)" "wip(fix-bug): regression" "bug-fix checkpoints name the workflow"
+assert_contains "$(git -C "$DRIVER_REPO" reflog --format=%gs)" "wip(fix-bug): regression" "bug-fix checkpoints name the workflow"
+assert_eq "feat: add feature" "$(git -C "$DRIVER_REPO" log --format=%s "$(run_state .start_head)..HEAD")" "publish squashes the bug-fix checkpoints into one commit"
 new_driver_repo bug_legacy_verify
 mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 jq 'del(.transitions[] | select(.from == "verify" and .when == "required_checks_fail"))' "$BUG_FIX_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai-harness/workflows/bug-fix-graph.json"

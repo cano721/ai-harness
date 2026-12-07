@@ -186,7 +186,7 @@ case "$node:$scenario" in
   re_review:rv_always_blocks) jq -n '{summary:"x", blocking_findings:["still missing"], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   re_review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   brief:auto_questions) jq -n --arg c "$check" '{brief:"# Brief", checks:[$c], open_questions:["which plan tier?"]}' >"$out" ;;
-  brief:auto_decisions) jq -n --arg c "$check" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c], acceptance_map:$m,
+  brief:auto_decisions|brief:pub_claude) jq -n --arg c "$check" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c], acceptance_map:$m,
     decisions:[{question:"which plan tier?", choice:"free tier only", rationale:"smallest scope that meets the request"}], needs_human:[]}' >"$out" ;;
   brief:auto_needs_human) jq -n --arg c "$check" --argjson m "$covered" '{brief:"# Brief", checks:[$c], acceptance_map:$m,
     decisions:[{question:"which plan tier?", choice:"free tier only", rationale:"smallest scope"}], needs_human:["drop the legacy plans table?"]}' >"$out" ;;
@@ -291,31 +291,33 @@ case "$node:$scenario" in
     git merge -q --no-ff --no-commit origin/develop
     git rm -qf changelog.d/777-other.md
     echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
+  # 러너 publish(#309): deliver가 origin/develop을 병합한다(커밋은 러너 체크포인트가 한다) — 체크포인트 범위에 병합 커밋이 섞인다.
+  deliver:pub_merge_range) git fetch -q origin develop; git merge -q --no-ff --no-commit origin/develop; echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
-  publish:publish_unpushed) git add -A; git commit -qm "feat: add feature" || true; jq -n '{summary:"x", branch:"main", pr_url:""}' >"$out" ;;
-  # 되돌림 검사(#601): stale_reset은 #594처럼 새 origin/develop 위로, stale_safe는 merge-base 위로 wip를 합쳐 커밋한다.
-  publish:stale_reset|publish:stale_safe)
-    git checkout -q -b feat/add-feature
-    git fetch -q origin
-    if [[ "$scenario" == stale_reset ]]; then git reset -q --soft origin/develop; else git reset -q --soft "$(git merge-base HEAD origin/develop)"; fi
-    git commit -qm "feat: add feature"
-    git push -q -u origin HEAD 2>/dev/null
-    jq -n '{summary:"opened", branch:"feat/add-feature", pr_url:"https://example.test/pr/7"}' >"$out" ;;
-  # rvd_tree: 검토 뒤 파일을 하나 더 바꿔 커밋한다(커밋 트리 ≠ 검토한 트리).
+  # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
+  #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다.
+  #   이슈 런이면 GitHub는 제목·커밋 끝 (#N)과 본문 Closes #N, Jira는 키를 넣는다.
+  #   rvd_tree: 세션 도중 검토하지 않은 파일이 생긴다(커밋 트리 ≠ 검토한 트리). pub_ref_lock: 작업 브랜치 ref 잠금 파일이 생긴다(git 메타데이터 쓰기 실패).
   publish:*)
     [[ "$scenario" != rvd_tree ]] || echo unreviewed >unreviewed.txt
-    [[ "$(git rev-parse --abbrev-ref HEAD)" == feat/add-feature ]] || git checkout -q -b feat/add-feature
-    git add -A
-    git commit -qm "feat: add feature" || true
-    git push -q -u origin HEAD 2>/dev/null
-    case "$scenario" in
-      dl_bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
-      merge_*|pm_*|dl_*|wtc_*|rvd_*) url="https://github.com/acme/app/pull/7" ;;
-      bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
-      *) url="https://example.test/pr/7" ;;
-    esac
-    jq -n --arg u "$url" '{summary:"opened", branch:"feat/add-feature", pr_url:$u}' >"$out" ;;
+    if [[ "$scenario" == pub_ref_lock ]]; then
+      common="$(git rev-parse --path-format=absolute --git-common-dir)"
+      mkdir -p "$common/refs/heads/feat" && touch "$common/refs/heads/feat/add-feature.lock"
+    fi
+    pb="${FAKE_PUBLISH_BRANCH:-feat/add-feature}"
+    pfx="$(sed -n 's/^- branch must start with \([^ ]*\) .*/\1/p' <<<"$prompt" | head -n 1)"
+    [[ -z "$pfx" || -n "${FAKE_PUBLISH_BRANCH:-}" ]] || pb="${pfx}add-feature"
+    iss="$(sed -n 's/^- This run works on issue \([^:]*\):.*/\1/p' <<<"$prompt" | head -n 1)"
+    subj="feat: add feature" body="Adds feature.txt."
+    if [[ "$iss" == "#"* ]]; then subj="feat: add feature ($iss)"; body="Adds feature.txt."$'\n\n'"Closes $iss"
+    elif [[ -n "$iss" ]]; then subj="feat: $iss add feature"; body="$iss: adds feature.txt."; fi
+    if [[ -n "${FAKE_PUBLISH_OUT:-}" ]]; then
+      printf '%s\n' "$FAKE_PUBLISH_OUT" >"$out"
+    else
+      jq -n --arg b "$pb" --arg s "$subj" --arg body "$body" \
+        '{summary:"pull request text", branch:$b, title:$s, body:$body, commit_message:($s + "\n\nAdds feature.txt."), milestone:""}' >"$out"
+    fi ;;
   remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
     if [[ -f "$FAKE_LOG.ci_failed" ]]; then
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
