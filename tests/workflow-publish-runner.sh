@@ -113,11 +113,12 @@ pass "AC6: runtime claude publishes through the same runner path with the decisi
 # AC8: base 브랜치 이름이나 guard 접두어 밖 이름은 push 없이 publish_failed다.
 pr_repo pub_base_name
 PB_DEVELOP="$(remote_ref develop)"
+PB_BRANCH="$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD)"
 FAKE_PUBLISH_BRANCH=develop driver start --runtime codex --request "add feature"
 assert_eq "20:publish_failed" "$DRIVER_RC:$(last_outcome)" "a base branch name fails publish"
 assert_contains "$(run_state '.findings | join(";")')" "publish returned the base branch develop" "the reason names the base branch"
 assert_eq "$PB_DEVELOP" "$(remote_ref develop)" "the remote base is untouched"
-assert_eq "main" "$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD)" "no branch was created"
+assert_eq "$PB_BRANCH" "$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD)" "no branch was created"
 pr_repo pub_bad_name
 FAKE_PUBLISH_BRANCH='feat/bad..name' driver start --runtime codex --request "add feature"
 assert_eq "20:publish_failed" "$DRIVER_RC:$(last_outcome)" "an invalid branch name fails publish"
