@@ -31,6 +31,8 @@
 #     review는 원 요청의 완료 조건과도 대조해 빠진 조건을 blocking으로 낸다.
 #     bug-fix Brief는 impact·defensive_fix·data_origin·origin_action·followups를 더 내고(#729), 빈 영향·출처 없는 방어 수정 등은
 #     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
+#     원인 위치 cause_location(production|tests, #699)도 필수다. tests로 적었고 regression 노드의 변경이 모두 tests/** 안이면
+#     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
 #     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 지우고 "already past deliver"와 exit 2로 알린다. 그 확인 뒤에 지난 요청은
@@ -1189,6 +1191,7 @@ root_cause_gap() { # brief-json
     elif .defensive_fix and ((.data_origin | outside) | not) and .origin_action == "none"
       then "a defensive fix with an origin in this repository has origin_action none; fix the origin (fix_origin) or record followups (followup)"
     elif .origin_action == "followup" and (.followups | length) == 0 then "origin_action is followup but followups is empty"
+    elif (.cause_location | IN("production", "tests") | not) then "cause_location is not production or tests"
     else "" end' "$1"
 }
 
@@ -3429,6 +3432,7 @@ defensive_fix: true when the fix defends against bad data — filtering out null
 data_origin: \"\" when defensive_fix is false. When it is true, name where the bad value is produced — file:line in this repository, or \"저장소 밖: <evidence>\" — and why the value is wrong there. Write \"저장소 밖\" only with evidence that the producing code is not in this repository (the searches you ran and found nothing); without that evidence, keep looking in the repository.
 origin_action: for a defensive fix whose origin is in this repository, either fix_origin (fix the origin too, with a regression test that reproduces it) or followup (say in the brief why the origin cannot be fixed now and list followups). none only when the fix is not defensive or the origin is outside the repository.
 followups: [{title, location, reason}] for work left for later, such as the unfixed origin; [] otherwise. They are reported, never filed in an issue tracker.
+cause_location: tests only when the cause is in the tests themselves (tests/**), so the regression node's test change alone removes it and no production code change is needed; production otherwise.
 The driver rejects a brief whose impact is empty, a defensive fix without data_origin, \"저장소 밖\" without evidence after the colon, a defensive fix with an in-repository origin and origin_action none, or origin_action followup without followups, and asks for it again."
 
 # brief 노드가 state_vars로 한 번에 읽어 둔 bp_*(request·approval·feedback·revised·start_head)를 쓴다(#640).
@@ -4401,6 +4405,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             "\n\n## 데이터 출처\n\n" + (if .defensive_fix != true then "방어 수정 아님"
               else (.data_origin // "") + "\n\n처리: " + ({fix_origin: "출처도 함께 고친다", followup: "후속 항목으로 남긴다", none: "없음"}[.origin_action // "none"] // .origin_action) end)
             + "\n\n## 영향\n\n" + (.impact // "")
+            + "\n\n## 원인 위치\n\n" + ({production: "제품 코드", tests: "테스트(tests/**) — 제품 코드 변경 없음"}[.cause_location // ""] // (.cause_location // "" | tostring))
             + "\n\n## 후속 조치\n\n" + (if (.followups // [] | length) == 0 then "없음"
               else (.followups | map("- \(.title) — \(.location): \(.reason)") | join("\n")) end)
           else "" end
@@ -4568,6 +4573,9 @@ $(brief_context)"
         go deliver ""
         ;;
       regression)
+        # regression이 바꾼 경로(#699): 미추적 파일을 포함한 트리끼리 비교해 체크포인트 커밋 여부와 상관없이 같다.
+        local rg_before rg_paths
+        rg_before="$(worktree_tree)"
         run_node regression regression "$CONTEXT
 
 You are the regression node of the bug-fix graph. Establish the regression verification the approved brief names, following the project test policy: add or change tests (or the equivalent verification the policy allows), not production code. When the policy expects a failing test first, run it, confirm it fails for the reported reason, and say so. Delegate test work to the project's test role when the workflow says so.
@@ -4575,8 +4583,9 @@ Do not commit, push, create a PR, or change scope; the driver commits checkpoint
 Return a concise summary of the regression evidence and the commands you ran.
 
 $(brief_context)"
+        rg_paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$rg_before" "$(worktree_tree)")"
         checkpoint regression
-        go regression ""
+        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0)))' --arg rg_p "$rg_paths"
         ;;
       fix)
         local before_fix denied
@@ -4613,11 +4622,14 @@ $(brief_context)"
           go fix ""
           continue
         fi
+        local fx_cause fx_gap
+        fx_cause="$(jq -r '.cause_location // "production"' "$RUN/brief.json" 2>/dev/null || true)"
         fp_now
         before_fix="$FP"
         run_node fix fix "$CONTEXT
 
-You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.
+You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.$([[ "$fx_cause" != tests ]] || printf '%s' "
+The approved brief puts the cause in the tests: when the regression node's change already removed it, you do not need to change production code. Do not weaken the regression verification.")
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
 $FULL_REGRESSION_RULE
 Return a concise summary of the cause, the changed areas, and the commands you ran.
@@ -4627,7 +4639,18 @@ $(brief_context)"
         if [[ "$FP" == "$before_fix" ]]; then
           denied="$(session_denials fix)"
           [[ -z "$denied" ]] || finish incomplete "fix changed nothing because the session was denied: $denied. Allow those paths (or move the repository out of a protected folder) and run resume"
-          finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause"
+          # 원인이 테스트라고 승인됐고 regression이 tests/** 안만 바꿨으면 원인은 이미 고쳐졌다(#699). 그 밖은 우회로라 지금처럼 멈춘다.
+          fx_gap="$(state '(.regression_paths // []) as $p
+            | if $p | length == 0 then "regression changed nothing"
+              elif any($p[]; startswith("tests/") | not) then "regression changed paths outside tests/**: " + ([$p[] | select(startswith("tests/") | not)] | .[:20] | join(", "))
+              else "" end')"
+          if [[ "$fx_cause" == tests && -z "$fx_gap" ]]; then
+            log "fix skipped: cause fixed in regression ($(state '.regression_paths | join(", ")'))"
+            go fix "" '.fix_skipped = "cause fixed in regression"'
+            continue
+          fi
+          [[ "$fx_cause" == tests ]] || fx_gap="the brief does not put the cause in tests"
+          finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause ($fx_gap)"
         fi
         checkpoint fix
         go fix ""
@@ -5495,9 +5518,10 @@ EOF
 fi
 # bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 낸다(#729). 다른 워크플로의 스키마는 그대로다.
 if [[ "$WORKFLOW" == bug-fix ]]; then
-  jq '.required += ["impact", "defensive_fix", "data_origin", "origin_action", "followups"]
+  jq '.required += ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
     | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
       origin_action: {type: "string", enum: ["fix_origin", "followup", "none"]},
+      cause_location: {type: "string", enum: ["production", "tests"]},
       followups: {type: "array", items: {type: "object", additionalProperties: false, required: ["title", "location", "reason"],
         properties: {title: {type: "string"}, location: {type: "string"}, reason: {type: "string"}}}}}' \
     "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"

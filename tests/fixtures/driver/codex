@@ -158,8 +158,10 @@ case "$node:$scenario" in
     jq -n --arg s "$slug" '{outcome:"code_fix_needed", slug:$s, summary:"total ignores tax when the discount is zero",
       report:"# Investigation: total ignores tax\nroot cause: tax is skipped when the discount is zero", comment:"원인: 할인이 0일 때 세금을 빼먹는다"}' >"$out" ;;
   regression:bug_noop) printf 'nothing\n' >"$out" ;;
+  # #699: bug_tests_outside는 원인이 테스트라면서 tests/** 밖도 바꾼다. bug_tests_*의 fix는 아무것도 바꾸지 않는다.
+  regression:bug_tests_outside) mkdir -p tests; echo 'expect 110' >tests/total.test; echo v0 >feature.txt; printf 'regression test added\n' >"$out" ;;
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
-  fix:bug_noop|fix:bug_fix_noop) printf 'nothing\n' >"$out" ;;
+  fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
   scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[], target:"local"}' >"$out" ;;
@@ -414,6 +416,6 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   over="${FAKE_BUG_BRIEF:-}"
   [[ -n "$over" ]] || over='{}'
   [[ -n "${FAKE_BUG_BRIEF_ONCE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over='{}'
-  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[]} + . + $o' \
+  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi
