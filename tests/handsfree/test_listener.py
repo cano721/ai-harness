@@ -550,5 +550,45 @@ class MicStallTest(Harness):
         self.assertIn("→ 마이크 입력이 돌아왔습니다", self.logged)
 
 
+class UtteranceWav(unittest.TestCase):
+    """받아쓴 녹음(utterance.wav)은 debug_samples 를 켰을 때만 남긴다(#511)."""
+
+    def setUp(self):
+        self.real_transcribe = listener.transcribe
+        self.samples = os.path.join(common.HOME_DIR, "samples")
+        common.ensure_private_dir(common.HOME_DIR)
+        for path in (listener.WAV,):
+            if os.path.exists(path):
+                os.remove(path)
+        if os.path.isdir(self.samples):
+            for name in os.listdir(self.samples):
+                os.remove(os.path.join(self.samples, name))
+            os.rmdir(self.samples)
+
+    def tearDown(self):
+        listener.transcribe = self.real_transcribe
+
+    def test_wav_is_removed_without_debug_samples(self):
+        listener.transcribe = lambda path, cfg: "안녕"
+        self.assertEqual(listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 0}), "안녕")
+        self.assertFalse(os.path.exists(listener.WAV))
+        self.assertFalse(os.path.exists(self.samples))
+
+    def test_wav_and_sample_are_kept_with_debug_samples(self):
+        listener.transcribe = lambda path, cfg: "안녕"
+        self.assertEqual(listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 1}), "안녕")
+        self.assertTrue(os.path.exists(listener.WAV))
+        kept = sorted(os.path.splitext(name)[1] for name in os.listdir(self.samples))
+        self.assertEqual(kept, [".txt", ".wav"])
+
+    def test_wav_is_removed_when_transcribe_fails(self):
+        def broken(path, cfg):
+            raise OSError("whisper down")
+        listener.transcribe = broken
+        with self.assertRaises(OSError):
+            listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 0})
+        self.assertFalse(os.path.exists(listener.WAV))
+
+
 if __name__ == "__main__":
     unittest.main()

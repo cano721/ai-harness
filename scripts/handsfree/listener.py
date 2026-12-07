@@ -228,6 +228,21 @@ def transcribe(path, cfg):
         return " ".join(json.loads(res.read().decode("utf-8")).get("text", "").split())
 
 
+def transcribe_utterance(sound, cfg):
+    """녹음을 받아쓴다. debug_samples 를 켜지 않았으면 받아쓴 녹음을 남기지 않는다(실패해도)."""
+    save_wav(WAV, sound)
+    try:
+        text = transcribe(WAV, cfg)
+        keep_sample(text, cfg)
+        return text
+    finally:
+        if int(cfg.get("debug_samples", 0)) <= 0:
+            try:
+                os.remove(WAV)
+            except FileNotFoundError:
+                pass
+
+
 def keep_sample(text, cfg):
     """인식이 안 될 때 원인을 보려고 최근 녹음 몇 개만 남긴다. debug_samples 가 0 이면 남기지 않는다."""
     count = int(cfg.get("debug_samples", 0))
@@ -910,13 +925,11 @@ def main():
             # 말소리 없이 탁 하는 소리만 잡힌 짧은 구간은 받아쓰면 엉뚱한 문장이 나온다.
             if seconds < float(cfg.get("pre_roll_sec", 0.5)) + float(cfg["silence_sec"]) + 0.25:
                 continue
-            save_wav(WAV, sound)
             mem["phase"] = "transcribing"
             heard_at = time.time()
-            text = transcribe(WAV, cfg)
+            text = transcribe_utterance(sound, cfg)
             written_at = time.time()
             failures = 0
-            keep_sample(text, cfg)
             if not text:
                 continue
             cfg = common.load_config()
