@@ -13,7 +13,7 @@
   waitperm <id> <초>        /status.json으로 그 항목의 권한 요청이 보일 때까지 기다린 초(못 보면 null)와
                             첫 목록에 이미 실려 있었는지(first)
 """
-import http.client, json, queue, sys, threading, time, urllib.request
+import http.client, json, os, queue, sys, threading, time, urllib.request
 from urllib.parse import urlparse, quote
 
 BASE, TOKEN, CMD = sys.argv[1:4]
@@ -81,7 +81,7 @@ if CMD == "roundtrip":
     t0 = time.time()
     ok = post("/action", {"id": iid, "action": "send", "text": text}).get("ok")
     hit, at = wait_event(events, lambda i: i.get("id") == iid and i.get("state") == "review"
-                         and expect in (i.get("detail") or ""), 60)
+                         and expect in (i.get("detail") or ""), float(os.environ.get("BR_ROUNDTRIP_WAIT") or 60))
     print(json.dumps({"ok": ok, "seconds": round(at - t0, 3) if hit else None}))
 elif CMD == "send":
     print(json.dumps(post("/action", {"id": ARGS[0], "action": "send", "text": ARGS[1]})))

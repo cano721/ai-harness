@@ -2098,12 +2098,31 @@ workspace_root() {
   done
 }
 
+# 대화의 cwd가 러너 저장소와 같은 git common-dir을 쓰는 체크아웃(다른 worktree·그 하위 폴더)인지 본다(#643).
+# 없는 경로·git이 아닌 폴더·다른 저장소는 받지 않는다. cwd별 결과는 문자열 변수에 캐시한다(bash 3.2: 연관 배열 없음).
+APPROVAL_COMMON_DIR="" APPROVAL_CWD_CACHE=""
+same_repo_cwd() { # cwd
+  local c="$1" d nl=$'\n' tab=$'\t'
+  case "$APPROVAL_CWD_CACHE" in
+    *"$nl$c${tab}y$nl"*) return 0 ;;
+    *"$nl$c${tab}n$nl"*) return 1 ;;
+  esac
+  [[ -n "$APPROVAL_COMMON_DIR" ]] || APPROVAL_COMMON_DIR="$(d="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && cd "$d" && pwd -P || true)"
+  d=""
+  [[ -n "$c" && -d "$c" ]] && d="$(d="$(git -C "$c" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && cd "$d" && pwd -P || true)"
+  if [[ -n "$d" && "$d" == "$APPROVAL_COMMON_DIR" ]]; then
+    APPROVAL_CWD_CACHE="${APPROVAL_CWD_CACHE:-$nl}$c${tab}y$nl"; return 0
+  fi
+  APPROVAL_CWD_CACHE="${APPROVAL_CWD_CACHE:-$nl}$c${tab}n$nl"; return 1
+}
+
 # 사용자가 직접 입력한 메시지만 본다: Claude는 type=user의 문자열 content(isMeta 제외, origin이 있으면 human만), Codex는 event_msg user_message.
-# 도구 결과·모델 메시지·드라이버가 띄운 세션의 프롬프트·다른 세션이 보낸 메시지는 걸리지 않는다.
+# 대화의 cwd는 러너 저장소(하위 폴더 포함)이거나 같은 git common-dir을 쓰는 다른 worktree여야 한다(same_repo_cwd, #643).
+# 도구 결과·모델 메시지·드라이버가 띄운 세션의 프롬프트·다른 세션이 보낸 메시지·다른 저장소의 대화는 걸리지 않는다.
 # workspace가 인계한 멤버 실행이면 사용자가 workspace 대화에서 멤버 이름을 붙여 친 "승인 <멤버>"도 받는다 —
 # 이름이 없으면 여러 멤버가 기다릴 때 어느 Brief를 승인했는지 알 수 없다. (#331)
 transcript_approval() {
-  local since="$1" marker="$RUN/brief.json" f cwd ws name ws_re
+  local since="$1" marker="$RUN/brief.json" f cwd ws name ws_re hits evidence
   local re='^[[:space:]]*(승인|approve|approved)([[:space:][:punct:]]|$)'
   # 끝의 / 는 심볼릭 링크 폴더(Orca 프로필의 projects → ~/.claude/projects) 안으로 find 가 들어가게 한다.
   local claude_root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" codex_root="${CODEX_HOME:-$HOME/.codex}/sessions"
@@ -2112,16 +2131,23 @@ transcript_approval() {
   ws_re="^[[:space:]]*(승인|approve|approved)[[:space:]]+${name}([[:space:][:punct:]]|$)"
   if [[ -d "$claude_root" ]]; then
     while IFS= read -r -d '' f; do
-      jq -c --arg repo "$REPO" --arg ws "$ws" --arg since "$since" --arg re "$re" --arg wsre "$ws_re" '
+      # 한 줄에 "<판정>\t<증거 JSON>"을 낸다. 러너 저장소·workspace에서 친 승인은 ok로 바로 받고,
+      # 그 밖의 승인 후보는 절대 경로 cwd를 내 셸(same_repo_cwd)이 다시 판정한다 — jq는 파일당 한 번만 부른다.
+      hits="$(jq -r --arg repo "$REPO" --arg ws "$ws" --arg since "$since" --arg re "$re" --arg wsre "$ws_re" '
         select(.type == "user" and (.isMeta | not) and ((.message.content | type) == "string")
           and ((.origin.kind // "human") == "human")
-          and ((.timestamp // "")[:19] > $since)
-          and ((.cwd // "") as $c
-            | (($c == $repo or ($c | startswith($repo + "/")) or ("/private" + $c) == $repo)
-                and (.message.content | ascii_downcase | test($re)))
-              or ($ws != "" and ($c == $ws or ("/private" + $c) == $ws)
-                and (.message.content | ascii_downcase | test($wsre)))))
-        | {source:"claude-transcript", at:.timestamp, text:(.message.content[:200])}' "$f" 2>/dev/null | head -n 1
+          and ((.timestamp // "")[:19] > $since))
+        | (.cwd // "") as $c
+        | (.message.content | ascii_downcase) as $m
+        | ({source:"claude-transcript", at:.timestamp, text:(.message.content[:200])} | tojson) as $e
+        | if ($c == $repo or ($c | startswith($repo + "/")) or ("/private" + $c) == $repo) and ($m | test($re)) then "ok\t" + $e
+          elif $ws != "" and ($c == $ws or ("/private" + $c) == $ws) and ($m | test($wsre)) then "ok\t" + $e
+          elif ($c | startswith("/")) and ($c | test("[\t\n]") | not) and ($m | test($re)) then $c + "\t" + $e
+          else empty end' "$f" 2>/dev/null || true)"
+      while IFS=$'\t' read -r cwd evidence; do
+        [[ -n "$evidence" ]] || continue
+        if [[ "$cwd" == ok ]] || same_repo_cwd "$cwd"; then printf '%s\n' "$evidence"; break; fi
+      done <<<"$hits"
     done < <(find "$claude_root/" -name '*.jsonl' -newer "$marker" -print0 2>/dev/null)
   fi
   if [[ -d "$codex_root" ]]; then
@@ -2129,6 +2155,7 @@ transcript_approval() {
       cwd="$(jq -r 'select(.type == "session_meta") | .payload.cwd // empty' "$f" 2>/dev/null | head -n 1)"
       if [[ "$cwd" == "$REPO" || "$cwd" == "$REPO"/* || "/private$cwd" == "$REPO" ]]; then :
       elif [[ -n "$ws" && ( "$cwd" == "$ws" || "/private$cwd" == "$ws" ) ]]; then cwd=workspace
+      elif same_repo_cwd "$cwd"; then :
       else continue; fi
       jq -c --arg since "$since" --arg re "$([[ "$cwd" == workspace ]] && printf '%s' "$ws_re" || printf '%s' "$re")" '
         select(.type == "event_msg" and .payload.type == "user_message"

@@ -59,6 +59,7 @@
 - **신호**: medium 이상 finding 수가 큐의 `insights`가, 그중 `correction`이 `corrections`가 됩니다. 기본으로 여러 세션에 걸쳐 3건이면 batch를 만듭니다(`HM_HARVEST_INSIGHT_THRESHOLD`, `HM_HARVEST_INSIGHT_SESSION_THRESHOLD`)
 - **사용**: `/harvest`가 `digest.sh show`로 batch 세션의 findings를 받아, 2개 이상 세션에서 반복되는 것만 개선 근거로 씁니다
 - 정리 세션은 `HM_INTERNAL_SESSION=1`·`--no-session-persistence`로 실행돼 수집·알림 대상이 아닙니다. 기록은 `~/.ai-harness/digests/`
+- **설치 전 일괄 정리**: `digest.sh baseline [--root <dir>] [--project <id>] [--at YYYY-MM-DD] [--days 30] [--max N] [--yes]`는 설치일 전 N일(기본 30) 세션을 한 번 정리해 `/harness-impact`의 설치 전 비교 근거(`no_baseline_digests`)를 채웁니다. 설치일은 `impact.sh compare`와 같은 순서로 정합니다. `--yes` 없이는 대상 세션 수·비용 상한(세션 수 × `HM_DIGEST_BUDGET_USD`)·transcript가 지워진 세션 수만 내고 LLM을 부르지 않습니다. 상한은 `--max`(기본 `HM_DIGEST_BASELINE_MAX`=50)이고 하루 상한(`HM_DIGEST_DAILY_MAX`)을 쓰지 않으며, `HM_DIGEST`가 꺼져 있어도 동작합니다. transcript 보관 기간(기본 30일)이 지나면 다시 만들 수 없습니다
 
 <a id="auto-harvest"></a>
 

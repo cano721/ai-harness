@@ -3,9 +3,9 @@
 # 공용: 데이터 디렉토리·설정 결정. 스크립트는 플러그인에, 데이터는 홈에.
 # 도구 중립 경로 — Claude/Codex 어느 쪽 사용자든 자기 도구 폴더 밖(~/.ai-harness)에 쌓인다.
 umask 077
-# v3 adds detailed Codex activity extraction; stale v2 Codex events must be
-# re-extracted during backfill so their coverage metadata is refreshed.
-HM_EVENT_VERSION=3
+# v4 정정: Claude·Codex doc_read가 셸 명령의 읽기 동사 구간만 센다(scripts/doc-read.jq, #139).
+# backfill이 .v가 다른 기존 이벤트를 다시 추출해 부풀려진 doc_read를 고친다.
+HM_EVENT_VERSION=4
 HM_DATA_DIR="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}"
 HM_CLAUDE_PROJECTS_DIR="${HARNESS_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 # 구 경로 자동 마이그레이션 (구버전 순서대로)
@@ -224,6 +224,22 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   mkdir -p "${link%/*}"
   ln -sfn "$1" "$link"
   printf '%s\n' "$link"
+}
+
+# 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
+# impact.sh compare와 digest.sh baseline이 같은 설치일을 쓰게 하는 단일 출처다.
+hm_install_date() { # $1=root $2=at
+  local root="$1" at="${2:-}" d="" re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
+  if [[ -f "$root/.ai-harness/harness.json" ]]; then
+    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tharness.json\n' "$d"; return 0; fi
+  fi
+  if [[ -n "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)" ]]; then
+    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
+  fi
+  return 1
 }
 
 # 프로젝트 이름 → 파일시스템 안전 키. prefix가 '.', '..' 같은 인자의 경로 탈출을 막는다.

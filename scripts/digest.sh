@@ -13,6 +13,7 @@ DAILY_MAX="${HM_DIGEST_DAILY_MAX:-20}"; [[ "$DAILY_MAX" =~ ^[0-9]+$ ]] || DAILY_
 MIN_TURNS="${HM_DIGEST_MIN_TURNS:-3}"; [[ "$MIN_TURNS" =~ ^[0-9]+$ ]] || MIN_TURNS=3
 LOOKBACK_DAYS="${HM_DIGEST_LOOKBACK_DAYS:-14}"; [[ "$LOOKBACK_DAYS" =~ ^[0-9]+$ ]] || LOOKBACK_DAYS=14
 BUDGET_USD="${HM_DIGEST_BUDGET_USD:-0.2}"
+BASELINE_MAX="${HM_DIGEST_BASELINE_MAX:-50}"; [[ "$BASELINE_MAX" =~ ^[0-9]+$ ]] || BASELINE_MAX=50
 INPUT_MAX_CHARS=40000
 mkdir -p "$DIGEST_DIR"
 
@@ -22,6 +23,8 @@ usage:
   digest.sh run                     # 정리 대상 세션을 최근 순으로 HM_DIGEST_DAILY_MAX까지 처리
   digest.sh one <event-file>        # 세션 1개 정리
   digest.sh show --project <name>   # 현재 analysis batch(없으면 대기 세션)의 findings
+  digest.sh baseline [--root <dir>] [--project <id>] [--at YYYY-MM-DD] [--days N] [--max N] [--yes]
+                                    # 설치 전 N일(기본 30) 세션의 정리 대상·비용 상한을 내고, --yes면 --max까지 정리
 EOF
   exit 2
 }
@@ -113,8 +116,8 @@ run_model() { # stdin=입력 → structured_output JSON
     | jq -c 'select(.is_error != true) | {findings:(.structured_output.findings // []), cost_usd:(.total_cost_usd // null)}'
 }
 
-command_one() { # $1=event_file
-  local ev="$1" session="" src="" transcript="" input="" out="" dest="" tmp=""
+command_one() { # $1=event_file [$2=mode]
+  local ev="$1" mode="${2:-}" session="" src="" transcript="" input="" out="" dest="" tmp=""
   session="$(jq -c 'select(.kind=="session")' "$ev" 2>/dev/null | head -n 1)"
   [[ -n "$session" ]] || return 1
   src="$(jq -r '.src' <<<"$session")"
@@ -125,7 +128,8 @@ command_one() { # $1=event_file
   out="$(printf '%s' "$input" | run_model)" || out=""
   if [[ -z "$out" ]] || ! jq -e '.findings | type == "array"' <<<"$out" >/dev/null 2>&1; then
     # 실패도 기록한다 — 하루 상한에 포함되고, 같은 세션을 24시간 안에 다시 고르지 않는다.
-    jq -cn --arg at "$(now_iso)" --arg event "${ev##*/}" '{at:$at,event:$event,failed:true}' >>"$RUNS_FILE"
+    jq -cn --arg at "$(now_iso)" --arg event "${ev##*/}" --arg mode "$mode" \
+      '{at:$at,event:$event,failed:true} + (if $mode == "" then {} else {mode:$mode} end)' >>"$RUNS_FILE"
     return 1
   fi
   dest="$(digest_path "$ev")"
@@ -136,25 +140,48 @@ command_one() { # $1=event_file
     findings:($out.findings | map(.summary |= (redact | .[0:200]) | .evidence |= (redact | .[0:240])
       | .harness_fix |= (redact | .[0:200])))
   }' >"$tmp" && mv "$tmp" "$dest"
-  jq -cn --arg at "$(now_iso)" --arg event "${ev##*/}" --argjson out "$out" \
-    '{at:$at,event:$event,findings:($out.findings|length),cost_usd:$out.cost_usd}' >>"$RUNS_FILE"
+  jq -cn --arg at "$(now_iso)" --arg event "${ev##*/}" --argjson out "$out" --arg mode "$mode" \
+    '{at:$at,event:$event,findings:($out.findings|length),cost_usd:$out.cost_usd}
+      + (if $mode == "" then {} else {mode:$mode} end)' >>"$RUNS_FILE"
   # 큐의 insights 신호를 갱신한다.
   "$DIR/harvest-queue.sh" record "$ev" >/dev/null 2>&1 || true
 }
 
+# baseline 줄은 세지 않는다 — 설치 전 일괄 정리는 자기 상한(--max)만 쓰고 예약 run의 하루 상한을 먹지 않는다.
 done_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
-  jq -s --arg day "$(date -u +%Y-%m-%d)" '[.[] | select(.at | startswith($day))] | length' "$RUNS_FILE" 2>/dev/null || printf '0\n'
+  jq -s --arg day "$(date -u +%Y-%m-%d)" '[.[] | select((.at | startswith($day)) and .mode != "baseline")] | length' \
+    "$RUNS_FILE" 2>/dev/null || printf '0\n'
+}
+
+# 최근 24시간 안에 실패한 이벤트 파일 이름 목록(JSON). 같은 세션이 매번 상한을 먹지 않게 다시 고르지 않는다.
+recent_failures() {
+  [[ -f "$RUNS_FILE" ]] || { printf '[]\n'; return; }
+  jq -sc --arg since "$(days_ago_iso 1)" '[.[] | select(.failed == true and .at >= $since) | .event] | unique' \
+    "$RUNS_FILE" 2>/dev/null || printf '[]\n'
+}
+
+settle_iso() { date -u -v-30M +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%S; }
+
+# 이미 정리됐나: 같은 ended의 digest가 v2이거나 findings가 있다.
+# v1 중 findings가 빈 것은 입력 없이 만든 것일 수 있어(hm_run_with_timeout 표준입력 유실) 다시 정리한다.
+is_digested() { # $1=event_file $2=ended
+  local dest=""
+  dest="$(digest_path "$1")"
+  [[ -f "$dest" ]] && jq -e --arg ended "$2" \
+    '.ended == $ended and ((.v // 1) >= 2 or (.findings | length) > 0)' "$dest" >/dev/null 2>&1
+}
+
+failed_recently() { # $1=event_file $2=recent_failures JSON
+  jq -e --arg e "${1##*/}" 'index($e) != null' <<<"$2" >/dev/null 2>&1
 }
 
 # 정리 대상: 내부 세션 아님, 턴 수 충분, 끝난 지 30분 이상, 최근 N일, digest 없음 또는 세션이 재개됨.
 due_events() {
-  local cutoff="" settle="" ev="" recent_failures="[]"
+  local cutoff="" settle="" ev="" failures="[]"
   cutoff="$(days_ago_iso "$LOOKBACK_DAYS")"
-  # 최근 24시간 안에 실패한 세션은 건너뛴다 — 같은 세션이 매번 상한을 먹지 않게.
-  [[ -f "$RUNS_FILE" ]] && recent_failures="$(jq -sc --arg since "$(days_ago_iso 1)" \
-    '[.[] | select(.failed == true and .at >= $since) | .event] | unique' "$RUNS_FILE" 2>/dev/null || printf '[]')"
-  settle="$(date -u -v-30M +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%S)"
+  failures="$(recent_failures)"
+  settle="$(settle_iso)"
   shopt -s nullglob
   for ev in "$HM_DATA_DIR"/events/*.jsonl; do
     jq -c --arg cutoff "$cutoff" --arg settle "$settle" --argjson min "$MIN_TURNS" --arg ev "$ev" '
@@ -164,14 +191,8 @@ due_events() {
   done | jq -sr --arg dir "$DIGEST_DIR" '
       sort_by(.ended) | reverse | .[] | [.ev, .ended] | @tsv' \
     | while IFS=$'\t' read -r ev ended; do
-        local dest
-        dest="$(digest_path "$ev")"
-        # v1 중 findings가 빈 것은 입력 없이 만든 것일 수 있어(hm_run_with_timeout 표준입력 유실) 다시 정리한다.
-        if [[ -f "$dest" ]] && jq -e --arg ended "$ended" \
-            '.ended == $ended and ((.v // 1) >= 2 or (.findings | length) > 0)' "$dest" >/dev/null 2>&1; then
-          continue
-        fi
-        jq -e --arg e "${ev##*/}" 'index($e) != null' <<<"$recent_failures" >/dev/null 2>&1 && continue
+        is_digested "$ev" "$ended" && continue
+        failed_recently "$ev" "$failures" && continue
         printf '%s\n' "$ev"
       done
   shopt -u nullglob
@@ -207,11 +228,99 @@ command_show() { # --project P
   done < <("$DIR/harvest-queue.sh" events --project "$2" 2>/dev/null)
 }
 
+need_value() { (($# >= 2)) || usage; }
+
+# 설치 전 [설치일 - N일, 설치일) 구간 세션을 한 번 정리한다. 사용자가 확인한 뒤 부르는 일회성 명령이라
+# HM_DIGEST·하루 상한·LOOKBACK과 무관하고 health에 기록하지 않는다. --yes 없이는 추정만 내고 모델을 부르지 않는다.
+command_baseline() {
+  local root="" project="" at="" days=30 max="$BASELINE_MAX" yes=0 installed="" inst="" since="" until=""
+  while (($#)); do
+    case "$1" in
+      --root) need_value "$@"; root="$2"; shift 2 ;;
+      --project) need_value "$@"; project="$2"; shift 2 ;;
+      --at) need_value "$@"; at="$2"; shift 2 ;;
+      --days) need_value "$@"; days="$2"; shift 2 ;;
+      --max) need_value "$@"; max="$2"; shift 2 ;;
+      --yes) yes=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  [[ "$days" =~ ^[1-9][0-9]*$ ]] || { echo "잘못된 --days: $days (양의 정수)" >&2; exit 2; }
+  [[ "$max" =~ ^[0-9]+$ ]] || { echo "잘못된 --max: $max (0 이상의 정수)" >&2; exit 2; }
+  if [[ -n "$at" ]] && { [[ ! "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+      || ! jq -en --arg d "$at" '$d + "T00:00:00Z" | fromdateiso8601' >/dev/null 2>&1; }; then
+    echo "잘못된 --at: $at (YYYY-MM-DD)" >&2; exit 2
+  fi
+  if [[ -z "$root" ]]; then
+    root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
+    [[ -n "$root" ]] || root="$PWD"
+  fi
+  if [[ -z "$project" && -f "$root/.ai-harness/harness.json" ]]; then
+    project="$(jq -r '.project_id // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
+  fi
+  [[ -n "$project" ]] || project="$(project_id_for_cwd "$root")"
+  installed="$(hm_install_date "$root" "$at")" || {
+    echo "설치일을 찾지 못함: $root 에 .ai-harness/harness.json(initialized)·AGENTS.md 커밋이 없음. --at YYYY-MM-DD 로 지정" >&2
+    exit 3
+  }
+  inst="${installed%%$'\t'*}"
+  since="$(jq -rn --arg d "$inst" --argjson n "$days" '$d + "T00:00:00Z" | fromdateiso8601 - $n * 86400 | todate')" \
+    || { echo "잘못된 설치일: $inst" >&2; exit 3; }
+  until="${inst}T00:00:00Z"
+
+  local settle="" failures="" ev="" ended="" transcript="" already=0 missing=0 targets=()
+  settle="$(settle_iso)"
+  failures="$(recent_failures)"
+  shopt -s nullglob
+  while IFS=$'\t' read -r ev ended transcript; do
+    [[ -n "$ev" ]] || continue
+    if is_digested "$ev" "$ended"; then already=$((already + 1)); continue; fi
+    failed_recently "$ev" "$failures" && continue
+    if [[ -z "$transcript" || ! -f "$transcript" ]]; then missing=$((missing + 1)); continue; fi
+    targets+=("$ev")
+  done < <(for ev in "$HM_DATA_DIR"/events/*.jsonl; do
+      jq -c --arg since "$since" --arg until "$until" --arg settle "$settle" --arg project "$project" \
+        --argjson min "$MIN_TURNS" --arg ev "$ev" '
+        select(.kind=="session" and .project == $project and ((.internal // false) | not) and (.turns // 0) >= $min
+          and (.ended // "") >= $since and (.ended // "") < $until and (.ended // "") < $settle)
+        | {ev:$ev, ended:.ended, transcript:(.transcript // "")}' "$ev" 2>/dev/null
+    done | jq -sr 'sort_by(.ended) | reverse | .[] | [.ev, .ended, .transcript] | @tsv')
+  shopt -u nullglob
+
+  local count=${#targets[@]} planned=0 estimate=""
+  planned=$(( count < max ? count : max ))
+  estimate="$(jq -cn --arg project "$project" --arg inst "$inst" --arg since "${since:0:10}" --argjson days "$days" \
+    --argjson targets "$count" --argjson planned "$planned" --argjson max "$max" --argjson already "$already" \
+    --argjson missing "$missing" --arg model "$MODEL" --arg budget "$BUDGET_USD" '
+    ($budget | tonumber? // null) as $b
+    | {mode:"baseline", project:$project, installed:$inst, since:$since, until:$inst, days:$days,
+       targets:$targets, planned:$planned, max:$max, already_digested:$already, transcript_missing:$missing,
+       model:$model, budget_usd_per_session:$b,
+       est_max_usd:(if $b == null then null else ($planned * $b * 10000 | round) / 10000 end)}')"
+  printf '%s\n' "$estimate"
+  {
+    printf 'digest baseline: 설치 전 %s일 대상 %s개 중 %s개 정리 예정, 비용 상한 약 $%s (세션당 $%s)' \
+      "$days" "$count" "$planned" "$(jq -r '.est_max_usd // "?"' <<<"$estimate")" "$BUDGET_USD"
+    (( missing > 0 )) && printf ', transcript가 지워져 정리할 수 없는 세션 %s개' "$missing"
+    (( yes )) || printf '. 실행하려면 --yes'
+    printf '\n'
+  } >&2
+  (( yes )) || return 0
+
+  local ok=0 fail=0 i=0
+  while (( i < planned )); do
+    if command_one "${targets[$i]}" baseline; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
+    i=$((i + 1))
+  done
+  echo "digest baseline 완료: 정리 $ok, 실패 $fail"
+}
+
 command="${1:-}"
 shift || true
 case "$command" in
   run) command_run ;;
   one) [[ -f "${1:-}" ]] || usage; command_one "$1" ;;
   show) command_show "$@" ;;
+  baseline) command_baseline "$@" ;;
   *) usage ;;
 esac

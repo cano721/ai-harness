@@ -199,7 +199,7 @@ Codex는 상위 폴더의 `.agents/skills`를 독립 저장소 안에서 발견�
 
 | 항목 | 변경 |
 |---|---|
-| 워크플로 읽기 | Bash `cat/sed/head/tail/nl/awk`로 `.ai-harness/workflows/*.md`를 읽은 것도 `doc_read`로 기록 |
+| 워크플로 읽기 | Bash `cat/sed/head/tail/nl/awk`로 `.ai-harness/workflows/*.md`를 읽은 것도 `doc_read`로 기록. Codex도 같은 읽기 판정(`scripts/doc-read.jq`: 셸 명령의 읽기 동사 구간만, sed in-place·리다이렉트·heredoc·apply_patch·검색 제외) |
 | 디스패치 진입 | BRIEF → 워크플로 체인을 `workflow` 이벤트로 기록 |
 | 토큰 | `message.id` 기준 중복 제거 후 합산 |
 | 단계 실행 | 서브에이전트 meta(agentType·description)로 세션별 실행 단계 집계 |
