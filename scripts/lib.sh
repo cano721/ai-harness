@@ -344,6 +344,33 @@ hm_release_lock() {
   find "$1" -depth -delete 2>/dev/null || true
 }
 
+# 에이전트 작업 디렉토리: 기준 커밋을 checkout한 독립 저장소(로컬 clone, 같은 디스크면 객체는 하드링크).
+# git worktree는 .git이 원본 저장소의 .git/worktrees/를 가리키는데, launchd가 띄운 claude의 셸은 macOS 보호 폴더
+# (~/Desktop·~/Documents 등) 접근이 막혀 그 경로를 못 읽는다 — git 명령 전체가 "not a git repository"로 실패한다(#272).
+make_work_dir() { # $1=repo $2=base(origin/<branch> 또는 HEAD) $3=work_dir
+  local repo="$1" base="$2" dir="$3" sha="" url="" ref="" key="" value=""
+  sha="$(git -C "$repo" rev-parse --verify --quiet "$base^{commit}")" || return 1
+  git clone -q --no-checkout "$repo" "$dir" || return 1
+  # clone의 origin/*는 원본의 로컬 브랜치다. 실제 원격 주소와 기준 브랜치만 원본과 같게 맞춘다.
+  # origin/HEAD는 원본의 현재 브랜치를 가리키는 symref라 --no-deref로 symref 자체를 지운다(가리키는 ref를 지우지 않는다).
+  while IFS= read -r ref; do [[ -z "$ref" ]] || git -C "$dir" update-ref --no-deref -d "$ref"; done <<<"$(git -C "$dir" for-each-ref --format='%(refname)' refs/remotes/origin/)"
+  if url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)"; then
+    git -C "$dir" remote set-url origin "$url"
+  else
+    git -C "$dir" remote remove origin
+  fi
+  # 러너는 merge_policy.base가 없으면 origin/HEAD로 기준 브랜치(병합·리뷰 diff·sync_base)를 정한다 — autofix의 기준과 같게 둔다.
+  if [[ "$base" == origin/* ]]; then
+    git -C "$dir" update-ref "refs/remotes/$base" "$sha"
+    git -C "$dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/$base"
+  fi
+  # 저장소에만 둔 커밋 신원(user.name·user.email 등)은 clone에 따라오지 않는다.
+  while read -r key value; do
+    [[ -z "$key" ]] || git -C "$dir" config "$key" "$value"
+  done <<<"$(git -C "$repo" config --local --get-regexp '^user\.' 2>/dev/null)"
+  git -C "$dir" checkout -q --detach "$sha"
+}
+
 # Codex는 실행 환경에 따라 CODEX_HOME과 ~/.codex 양쪽에 세션을 둘 수 있다.
 # 테스트/특수 환경은 HARNESS_CODEX_SESSIONS_DIR로 단일 루트를 명시한다.
 codex_session_roots() {

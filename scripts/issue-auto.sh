@@ -883,26 +883,6 @@ usage_reason() { # $1=로그 $2=실행 디렉토리
   done
 }
 
-# 에이전트 작업 디렉토리: 기준 커밋을 checkout한 독립 저장소(autofix make_work_dir와 같은 규칙, launchd 보호 폴더 문제 #272를 피한다).
-make_work_dir() { # $1=repo $2=base(origin/<branch> 또는 HEAD) $3=work_dir
-  local repo="$1" base="$2" dir="$3" sha="" url="" ref="" key="" value=""
-  sha="$(git -C "$repo" rev-parse --verify --quiet "$base^{commit}")" || return 1
-  git clone -q --no-checkout "$repo" "$dir" || return 1
-  while IFS= read -r ref; do [[ -z "$ref" ]] || git -C "$dir" update-ref --no-deref -d "$ref"; done <<<"$(git -C "$dir" for-each-ref --format='%(refname)' refs/remotes/origin/)"
-  if url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)"; then
-    git -C "$dir" remote set-url origin "$url"
-  else
-    git -C "$dir" remote remove origin
-  fi
-  if [[ "$base" == origin/* ]]; then
-    git -C "$dir" update-ref "refs/remotes/$base" "$sha"
-    git -C "$dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/$base"
-  fi
-  while read -r key value; do
-    [[ -z "$key" ]] || git -C "$dir" config "$key" "$value"
-  done <<<"$(git -C "$repo" config --local --get-regexp '^user\.' 2>/dev/null)"
-  git -C "$dir" checkout -q --detach "$sha"
-}
 remove_clone() { # 작업 디렉토리(WORK_TREES_DIR/issue-*) 안만 지운다
   case "$1" in
     "$WORK_TREES_DIR"/issue-*) [[ "$1" != *..* && -d "$1" ]] && find "$1" -depth -delete 2>/dev/null ;;

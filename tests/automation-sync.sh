@@ -128,4 +128,26 @@ assert_contains "$(printf '{"cwd":"%s"}' "$SYNC_REPO" | HARNESS_METRICS_DIR="$SY
 git -C "$SYNC_REPO" checkout -q develop
 pass "harness version notice and opt-in auto sync"
 
+# 무인 sync도 같은 command_run 경로라 작업 디렉터리가 독립 clone이어야 한다(#277): .git이 원본 .git/worktrees를 가리키는 파일이면
+# macOS TCC 보호 폴더에서 launchd 에이전트의 git이 실패한다. 이 블록 전용 데이터·stub으로 기존 마커·상한과 섞이지 않게 한다.
+SYNC_CLONE_OUT="$TEST_TMP/sync-clone-stub.out"
+SYNC_CLONE_STUB="$TEST_TMP/sync-clone-stub.sh"
+cat >"$SYNC_CLONE_STUB" <<'STUB'
+#!/usr/bin/env bash
+dotgit=file; [[ -d .git ]] && dotgit=dir
+listed="$(git -C "$SYNC_CLONE_ORIGIN" worktree list | grep -c auto-worktrees || true)"
+printf '%s|%s|%s\n' "$dotgit" "$listed" "$(pwd -P)" >"$SYNC_CLONE_OUT"
+STUB
+chmod +x "$SYNC_CLONE_STUB"
+HARNESS_METRICS_DIR="$TEST_TMP/sync-clone-data" HM_HARVEST_AUTO_CMD="$SYNC_CLONE_STUB" SYNC_CLONE_ORIGIN="$SYNC_REPO" SYNC_CLONE_OUT="$SYNC_CLONE_OUT" \
+  "$ROOT/scripts/harvest-auto.sh" run sync-svc "sync-clone" "$SYNC_REPO" claude sync
+assert_file "$SYNC_CLONE_OUT"
+IFS='|' read -r SYNC_CLONE_DOTGIT SYNC_CLONE_LISTED SYNC_CLONE_DIR <"$SYNC_CLONE_OUT"
+assert_contains "$SYNC_CLONE_DIR" "/auto-worktrees/" "the sync clone is created under the work directory root"
+assert_eq "dir" "$SYNC_CLONE_DOTGIT" "the sync work directory .git is a directory, not a worktree link file"
+assert_eq "0" "$SYNC_CLONE_LISTED" "the original repository has no auto worktree registered while the sync agent runs"
+assert_eq "0" "$(git -C "$SYNC_REPO" worktree list | grep -c auto-worktrees || true)" "no auto worktree stays registered after the sync run"
+[[ ! -d "$SYNC_CLONE_DIR" ]] || fail "the sync work directory is removed after the run: $SYNC_CLONE_DIR"
+pass "unattended sync runs in an independent clone, not a linked worktree"
+
 finish_tests

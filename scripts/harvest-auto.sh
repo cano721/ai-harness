@@ -564,13 +564,24 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
   esac
 }
 
-# 기준 브랜치 최신 커밋에서 detached worktree를 만든다.
+# 기준 브랜치 최신 커밋을 checkout한 독립 clone(lib.sh make_work_dir)을 만든다.
+# linked worktree는 .git이 원본 .git/worktrees/를 가리켜, launchd 셸이 보호 폴더 아래 원본을 못 읽으면 git이 깨진다(#272·#277).
 make_work_tree() { # $1=repo_root $2=project $3=base → 경로 출력
   local repo_root="$1" dir=""
   dir="$WORK_TREES_DIR/$(short_key "$2")-$(date +%s)"
   mkdir -p "${dir%/*}"
-  git -C "$repo_root" worktree add -q --detach "$dir" "$3" >/dev/null 2>&1 || return 1
+  if ! make_work_dir "$repo_root" "$3" "$dir" >/dev/null 2>&1; then
+    remove_work_tree "$dir"
+    return 1
+  fi
   printf '%s\n' "$dir"
+}
+
+remove_work_tree() { # 작업 디렉토리(WORK_TREES_DIR/*) 안만 지운다
+  case "$1" in
+    "$WORK_TREES_DIR"/*) [[ "$1" != *..* && -d "$1" ]] && find "$1" -depth -delete 2>/dev/null ;;
+  esac
+  return 0
 }
 
 last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 review-history 레코드
@@ -670,9 +681,8 @@ command_run() {
       head_sha="$(git -C "$work_dir" rev-parse HEAD 2>/dev/null || true)"
     fi
     if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
-      # 이번 worktree만 정리한다. 저장소 전체 prune은 잠시 분리된 사용자 worktree 메타까지 지울 수 있다.
-      git -C "$repo_root" worktree remove --force "$work_dir" >/dev/null 2>&1 \
-        || find "$work_dir" -depth -delete 2>/dev/null || true
+      # 독립 clone이라 원본 worktree 메타가 없다 — 작업 디렉토리만 지운다.
+      remove_work_tree "$work_dir"
     fi
   fi
 
