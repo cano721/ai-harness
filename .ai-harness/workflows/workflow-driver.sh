@@ -33,6 +33,9 @@
 #     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
+#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 지우고 "already past deliver"와 exit 2로 알린다. 그 확인 뒤에 지난 요청은
+#     러너가 review에 들어설 때 지우고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
+#     kill -0만으로 살아 있다고 본다. 멈춘 런의 revise는 반영되지 못하고 남은 요청을 새 피드백 앞에 합친다(#505).
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
 #   - git: harness.json의 git_policy가 pr-only·direct면 쓰기 노드 뒤 로컬 체크포인트 커밋을 남기고, publish 노드가
@@ -304,6 +307,16 @@ runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된
   if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
     && [[ "$(proc_lstart "$pid")" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
+}
+# revise 전용(#505): ps가 시작 시각을 주지 못하는 환경(샌드박스)에서는 kill -0만으로 살아 있다고 본다. 죽었다고 보면 revise의
+# 즉시 경로가 살아 있는 러너의 상태를 덮는다. 시작 시각이 읽히는데 기록과 다르면(PID 재사용) runner_alive처럼 없다고 본다.
+# stop·wait·resume은 runner_alive를 그대로 쓴다 — ps가 계속 비면 wait가 끝나지 않고 stop이 재사용된 PID를 끌 수 있다.
+runner_maybe_alive() { # [pid lstart — 방금 상태에서 읽은 값]
+  local pid l
+  if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  l="$(proc_lstart "$pid")"
+  [[ -z "$l" || "$l" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
 }
 file_mtime() { # file → epoch 초(GNU stat -c %Y, BSD stat -f %m). 없으면 1
   local m
@@ -1196,6 +1209,15 @@ take_revise_request() {
   state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$req"
   rm -f "$req"
   log "revise requested during $(state .node); returning to the brief"
+}
+
+# deliver가 세션 뒤 요청을 확인한 다음에 쓰인 revise 요청은 아무도 읽지 않는다. review에 들어설 때 지우고 알린다(#505).
+# 파일이 없으면 jq를 부르지 않는다.
+warn_late_revise_request() {
+  local req="$RUN/revise-request.json"
+  [[ -f "$req" ]] || return 0
+  log "a revise request arrived after deliver ended and was not applied: $(jq -r '.feedback | strings' "$req" 2>/dev/null || true)"
+  rm -f "$req"
 }
 
 # 작업 트리 전체(미추적 포함, .gitignore 제외)를 트리 객체로. 리뷰한 내용과 publish가 커밋한 내용을 비교한다.
@@ -4574,6 +4596,7 @@ $(brief_context)"
         fi
         ;;
       review)
+        warn_late_revise_request
         if [[ "$WORKFLOW" == polish ]]; then
           # 측정한 트리에서만 검토한다. 측정 뒤 바뀐 파일은 검사·측정을 받지 않았다 — 거부하고 verify부터 다시 돈다.
           if ! tree_unchanged_since measured_tree; then
@@ -5351,7 +5374,10 @@ case "$CMD" in
       printf 'run %s is already running (pid %s); stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.pid)" "$RUN_ID" >&2
       exit 2
     fi
-    if [[ "$CMD" != status ]] && ! runner_alive "$run_pid" "$run_lstart" && child_alive "$run_child_pgid" "$run_child_lstart"; then
+    # revise는 ps가 시작 시각을 주지 못해도 kill -0이 성공하면 러너가 살아 있다고 본다(#505).
+    if [[ "$CMD" == revise ]] && runner_maybe_alive "$run_pid" "$run_lstart"; then
+      :
+    elif [[ "$CMD" != status ]] && ! runner_alive "$run_pid" "$run_lstart" && child_alive "$run_child_pgid" "$run_child_lstart"; then
       printf 'run %s: the runner is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.child_pgid)" "$RUN_ID" >&2
       exit 2
     fi
@@ -5687,9 +5713,17 @@ case "$CMD" in
     fi
     [[ -z "$SELECT" || -z "$FEEDBACK" ]] || { printf -- '--select and --feedback are separate revisions; run one, then the other\n' >&2; exit 2; }
     # 러너가 그 노드를 실행 중이면 멈추지 않는다. 상태는 러너만 쓰므로 요청 파일만 남기고, 러너가 세션이 끝난 뒤 받는다.
-    if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_alive; then
+    if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_maybe_alive; then
       jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" '{feedback: $f, at: $t}' >"$RUN/revise-request.json.$$"
       mv "$RUN/revise-request.json.$$" "$RUN/revise-request.json"
+      # 요청을 쓰는 사이 러너가 이 노드를 지났으면 요청을 읽을 곳이 없다. 접수된 것처럼 0으로 끝내지 않는다(#505).
+      now_node="" now_status=""
+      state_vars 'now_node=.node' 'now_status=.status'
+      if [[ "$now_node" != "$node" || "$now_status" != running ]]; then
+        rm -f "$RUN/revise-request.json"
+        printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
+        exit 2
+      fi
       log "the runner (pid $(state .process.pid)) is in $node; when the current $node session ends it returns to the brief with this feedback. Nothing was stopped"
       exit 0
     fi
@@ -5700,11 +5734,23 @@ case "$CMD" in
       unknown="$(jq -r --argjson s "$sel" '[$s[] as $i | select([.items[].id] | index($i) | not) | $i] | join(", ")' "$RUN/diagnose.out")"
       [[ -z "$unknown" ]] || { printf 'not in the fix list: %s (ids: %s)\n' "$unknown" "$(jq -r '[.items[].id] | join(", ")' "$RUN/diagnose.out")" >&2; exit 2; }
       [[ "$sel" != "[]" ]] || { printf -- '--select needs at least one id from the fix list\n' >&2; exit 2; }
+      rm -f "$RUN/revise-request.json"
       polish_brief "$sel"
       state_set '.status = "waiting_approval"'
       print_brief
       log "selection changed to $(jq -r 'join(", ")' <<<"$sel"); waiting for approval: run $RUN_ID"
       exit "$(status_exit_code waiting_approval)"
+    fi
+    # 남아 있는 요청 파일은 접수하고도 반영하지 못한 피드백이다. 새 피드백 앞에 합치고 지워, 다음 deliver 진입이 옛 피드백으로
+    # Brief에 다시 돌아가지 않게 한다(#505).
+    if [[ -f "$RUN/revise-request.json" ]]; then
+      if stale_feedback="$(jq -er '.feedback | strings' "$RUN/revise-request.json" 2>/dev/null)"; then
+        FEEDBACK="$stale_feedback"$'\n\n'"$FEEDBACK"
+        log "merged a revise request that was left unapplied into this feedback"
+      else
+        log "ignored a malformed revise request"
+      fi
+      rm -f "$RUN/revise-request.json"
     fi
     state_set '.feedback = $f | .brief_rewrites = 0' --arg f "$FEEDBACK"
     go "$node" "$revise_edge"
