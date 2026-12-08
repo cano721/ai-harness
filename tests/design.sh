@@ -457,6 +457,14 @@ assert_contains "$UX_DIFF_OUT" "| src/Staged.tsx:1 | 잡포스팅 검색 | 공�
 printf '%s\n' '## 문체' '- 종결 어미: 합니다체' >"$UX_ROOT/formal.md"
 set +e; UX_FORMAL_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc formal.md --text '저장했어요')"; set -e
 assert_contains "$UX_FORMAL_OUT" "합니다체로 통일" "합니다체 document flags 해요체 sentences"
+# 조사로 시작하는 금지 표현은 앞말에 붙어 나와도 잡고, --text 를 여러 번 주면 모두 검사한다.
+printf '%s\n' '## 금지 표현' '- 에 대한' '- 를 통해' '- 뿐만 아니라' >"$UX_ROOT/particle.md"
+set +e; UX_PARTICLE_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc particle.md \
+  --text '결과에 대한 안내' --text '안내를 통해 확인해요' --text '이것뿐만 아니라 저것도요' --text '대한민국 지도')"; set -e
+assert_contains "$UX_PARTICLE_OUT" "| text:1 | 결과에 대한 안내 |" "a forbidden phrase starting with a particle is found after the word it attaches to"
+assert_contains "$UX_PARTICLE_OUT" "| text:2 | 안내를 통해 확인해요 |" "every --text is checked, not only the last"
+assert_contains "$UX_PARTICLE_OUT" "| text:3 | 이것뿐만 아니라 저것도요 |" "뿐만 아니라 after a noun is found"
+assert_contains "$UX_PARTICLE_OUT" "결정적 위반 3건" "a word that only contains the letters (대한민국) is not a finding"
 UX_EXTRACT_OUT="$(python3 "$UX_LINT" extract --root "$UX_ROOT")"
 assert_contains "$UX_EXTRACT_OUT" "해요체 문장" "extract reports the ending style split for the builder"
 assert_contains "$UX_EXTRACT_OUT" "a.tsx:" "extract lists copy with its location"
