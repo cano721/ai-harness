@@ -49,8 +49,10 @@ HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저�
 HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_LINES=   # issue PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_REVIEW_BUDGET_USD= # 독립 리뷰 1회 비용 상한(USD). 비면 상한 없음(기본), 숫자면 그 값
+HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC= # 독립 리뷰 시간 제한(초). 비면 600 + diff 100줄당 30
 HM_HARVEST_GLOBAL_DAYS=7         # 전역 지침 분석 주기(일). 0이면 끔
-HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 실행 1회 비용 상한 (Claude)
+HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 harvest·sync 1회 비용 상한 (Claude). unlimited면 상한 없음
 HM_APPROVAL=human               # 승인 게이트: human|auto (기본 human). auto는 모든 저장소에 적용 — 신뢰하는 저장소만 아래 줄로 켜기를 권장
 HM_APPROVAL_REPOS=               # 저장소별 승인 모드(<project_id>=human|auto, 쉼표 구분). 전체 설정보다 우선
 HM_RUNTIME=                      # 러너 노드 세션의 기본 CLI: claude|codex. 비면 자동 선택(부른 CLI > integrations > 설치된 유일한 CLI). 고른 CLI가 없으면 러너가 멈춤

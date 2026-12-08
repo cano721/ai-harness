@@ -20,8 +20,13 @@ case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$
 MAX_FAILS="${HM_HARVEST_AUTO_MAX_FAILS:-3}"; [[ "$MAX_FAILS" =~ ^[1-9][0-9]*$ ]] || MAX_FAILS=3
 DAILY_MAX="${HM_HARVEST_AUTO_DAILY_MAX:-2}"
 [[ "$DAILY_MAX" =~ ^[0-9]+$ ]] || DAILY_MAX=2
+# 실행당 예산(harvest·sync 공용): 'unlimited'면 비워 --max-budget-usd를 넘기지 않는다(#916). 그 밖의 틀린 값은 기본 5.
 BUDGET_USD="${HM_HARVEST_AUTO_BUDGET_USD:-5}"
-[[ "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || BUDGET_USD=5
+if [[ "$BUDGET_USD" == unlimited ]]; then
+  BUDGET_USD=""
+elif [[ ! "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  BUDGET_USD=5
+fi
 LOG_KEEP=50
 SYNC_DIR="$HM_DATA_DIR/sync-auto"
 SYNC_DAILY_MAX="${HM_SYNC_AUTO_DAILY_MAX:-6}"
@@ -517,7 +522,8 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
       scripts_dir="$(hm_auto_plugin_link "$plugin_root")/scripts"
       # 이벤트·큐(데이터 디렉토리)와 transcript는 작업 worktree 밖이라, 열어 주지 않으면 읽기가 거부돼
       # 건수만 보고 판단하게 된다(실측: 사내 저장소 3곳).
-      local read_dirs=(--add-dir "$HM_DATA_DIR" --add-dir "$HM_CLAUDE_PROJECTS_DIR" --add-dir "$plugin_root") codex_root=""
+      local read_dirs=(--add-dir "$HM_DATA_DIR" --add-dir "$HM_CLAUDE_PROJECTS_DIR" --add-dir "$plugin_root") codex_root="" budget=()
+      [[ -z "$BUDGET_USD" ]] || budget=(--max-budget-usd "$BUDGET_USD")
       # 읽기 위해 연 디렉토리는 쓰지 못하게 한다. 데이터 디렉토리의 config·shim은 이후 실행이 source·실행하므로
       # 여기를 고칠 수 있으면 transcript 속 지시가 샌드박스 밖 코드 실행으로 이어진다.
       local deny_args=(--disallowedTools "Edit(/$HM_DATA_DIR/**)" "Write(/$HM_DATA_DIR/**)"
@@ -546,7 +552,7 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
           "Bash(git ls-remote*)"
           "Bash(jq *)" "Bash(head *)" "Bash(tail *)" "Bash($scripts_dir/*)"
           "${deny_args[@]}"
-          --max-budget-usd "$BUDGET_USD"
+          ${budget[@]+"${budget[@]}"}
           --output-format stream-json --verbose)
       else
         # 개인 지침은 auto-apply.sh로만 바꾼다: 편집 도구를 금지하고, 미리 허용한 것 외에는 묻지 않고 거부한다.
@@ -557,7 +563,7 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
           --allowedTools "Read" "Grep" "Glob" "Agent"
           "Bash(jq *)" "Bash(head *)" "Bash(tail *)" "Bash($scripts_dir/*)"
           --disallowedTools "Edit" "Write" "MultiEdit" "NotebookEdit" "Bash(git *)"
-          --max-budget-usd "$BUDGET_USD"
+          ${budget[@]+"${budget[@]}"}
           --output-format stream-json --verbose)
       fi
       ;;
