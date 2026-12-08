@@ -14,6 +14,7 @@ AS_LOG="$AS_T/orca-calls.log"
 AS_MODEL="$AS_T/accounts-model.json"
 AS_SCREENS="$AS_T/screens"
 AS_SESS="$AS_T/sessions.json"
+AS_KEYLOG="$AS_T/orca-sends.log"
 AS_AGENTS_OUT="$AS_T/claude-agents.json"
 AS_AGENTS_RC="$AS_T/claude-agents.rc"
 AS_CLAUDE_ENV="$AS_T/claude-env.log"
@@ -22,6 +23,7 @@ AS_HIST="$AS_DATA/account-switch/history.jsonl"
 AS_CFG="$AS_DATA/account-switch.json"
 mkdir -p "$AS_BIN" "$AS_DATA" "$AS_SCREENS" "$AS_T/agents"
 : >"$AS_LOG"
+: >"$AS_KEYLOG"
 echo '[]' >"$AS_SESS"
 
 # 가짜 orca: 계정 모델($AS_MODEL: {active, reading, accounts:[{id, email, label?, home, needsSignIn?,
@@ -29,10 +31,14 @@ echo '[]' >"$AS_SESS"
 # (sessionResetsAt·weeklyResetsAt은 창의 resetsAt, updatedAt은 rateLimits 객체의 updatedAt, extra는 rateLimits에 그대로 더할 창·객체 — #819)
 # 실제 `orca account list --json` 구조(result.claude.accounts·activeAccountId, rateLimits.claude(+readingAccount)·inactiveClaudeAccounts)로 낸다.
 # rateLimits.claude의 값은 활성 계정 것이고 주인 표시는 reading이다. select는 기록하고 활성 계정을 옮긴다(사용량 위치도 함께 옮겨진다).
-# terminal send는 기록, read는 화면 fixture.
+# terminal send는 기록, read는 화면 fixture. send는 두 곳에 남긴다(#919).
+#  - $AS_LOG: 문구 전송만 `terminal send <핸들> <문구>`로(키 입력 \x1b[B·\x1b[A·\r은 여기 없음).
+#  - $AS_KEYLOG: 모든 전송을 `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|none>`로 —
+#    dialog·cursor는 전송 시점의 화면(계정 확인 창이 떠 있는지, ❯ 줄이 `and continue` 줄인지)이다.
+# 화면 반응: send를 받으면 $screens/<핸들>.on-<kind>.json이 있으면 그 파일로 현재 화면(<핸들>.json)을 교체하고 지운다(한 번만).
 cat >"$AS_BIN/orca" <<EOF
 #!/usr/bin/env bash
-log="$AS_LOG"; model="$AS_MODEL"; screens="$AS_SCREENS"
+log="$AS_LOG"; keylog="$AS_KEYLOG"; model="$AS_MODEL"; screens="$AS_SCREENS"
 EOF
 cat >>"$AS_BIN/orca" <<'EOF'
 arg() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { printf '%s' "$2"; return; }; shift; done; }
@@ -57,7 +63,21 @@ case "$1 $2" in
     jq --arg id "$id" '.active = $id | .reading = null' "$model" >"$model.tmp" && mv "$model.tmp" "$model"
     echo '{"ok":true,"result":{}}' ;;
   "terminal send")
-    echo "terminal send $(arg --terminal "$@") $(arg --text "$@")" >>"$log"
+    h="$(arg --terminal "$@")"; t="$(arg --text "$@")"; en=0; dlg=0; cur=none; scr="$screens/$h.json"
+    for a in "$@"; do [[ "$a" == --enter ]] && en=1; done
+    if [[ -f "$scr" ]]; then
+      jq -e '[.result.terminal.tail[]? | select(contains("This session belongs to another account"))] | length > 0' "$scr" >/dev/null && dlg=1
+      cur="$(jq -r '[.result.terminal.tail[]? | select(test("^\\s*❯"))] | (.[0] // "") | if . == "" then "none" elif endswith("and continue") then "copy" else "exit" end' "$scr")"
+    fi
+    case "$t" in
+      $'\r') k=cr ;;
+      $'\x1b[B') k=down ;;
+      $'\x1b[A') k=up ;;
+      $'\x1b'*) k=other ;;
+      *) k=text; echo "terminal send $h $t" >>"$log" ;;
+    esac
+    echo "$h kind=$k enter=$en dialog=$dlg cursor=$cur" >>"$keylog"
+    if [[ -f "$screens/$h.on-$k.json" ]]; then mv "$screens/$h.on-$k.json" "$scr"; fi
     echo '{"ok":true,"result":{}}' ;;
   "terminal read")
     h="$(arg --terminal "$@")"
@@ -117,7 +137,7 @@ as_run() {
 # $1=claude agents 출력 [$2=종료 코드]
 as_agents() { printf '%s\n' "$1" >"$AS_AGENTS_OUT"; echo "${2:-0}" >"$AS_AGENTS_RC"; }
 as_reset() {
-  rm -rf "$AS_DATA/account-switch" "$AS_CFG"; : >"$AS_LOG"; echo '[]' >"$AS_SESS"; : >"$AS_CLAUDE_ENV"; as_agents '[]'
+  rm -rf "$AS_DATA/account-switch" "$AS_CFG"; : >"$AS_LOG"; : >"$AS_KEYLOG"; echo '[]' >"$AS_SESS"; : >"$AS_CLAUDE_ENV"; as_agents '[]'
 }
 as_selects() { grep -c '^account select' "$AS_LOG" || true; }
 as_sends() { grep -c '^terminal send' "$AS_LOG" || true; }
@@ -249,6 +269,153 @@ as_run || fail "runner run"
 assert_eq "1" "$(as_sends)" "the resume goes once the prompt is back"
 assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 31)" "the restarted session is resumed"
 pass "A7b resume waits for the prompt line and records missing targets"
+
+# #919 계정 확인 창(`This session belongs to another account`): 전환 뒤 재개를 보내면 Claude Code가 이 창을 띄운다.
+# 메뉴 기본은 `Exit Claude Code`라 Enter를 그냥 보내면 세션이 끝난다. 같은 조직이면 `Copy to … and continue`를 골라 이어 가고,
+# 다른 조직·조직을 모르면 키를 하나도 보내지 않는다. 가짜 orca는 send마다 화면을 <핸들>.on-<kind>.json으로 바꾼다.
+AS_ORG_A="00000000-0000-4000-8000-0000000000aa"
+AS_ORG_B="00000000-0000-4000-8000-0000000000bb"
+AS_DLG_MSG="This session belongs to another account"
+# $1=파일 $2=exit(커서가 Exit) | copy(커서가 Copy) | prompt(빈 프롬프트)
+as_scr() {
+  case "$2" in
+    exit) jq -cn --arg m "$AS_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","❯ 1. Exit Claude Code","  2. Copy to b@example.com and continue"]}}}' >"$1" ;;
+    copy) jq -cn --arg m "$AS_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","  1. Exit Claude Code","❯ 2. Copy to b@example.com and continue"]}}}' >"$1" ;;
+    *) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["  done.","❯ "]}}}' >"$1" ;;
+  esac
+}
+# $1=a 계정 조직 $2=b 계정 조직(빈 문자열이면 organizationUuid 없음)
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_orgs() {
+  as_model --arg a "$1" --arg b "$2" '(if $a != "" then .accounts[0].organizationUuid = $a else . end) | (if $b != "" then .accounts[1].organizationUuid = $b else . end)'
+}
+# 세션 $1이 전환 때 일하던 상태에서 전환(a→b)하고, 전환 뒤 쉬는 세션으로 바꿔 둔다. $2·$3=조직
+as_dlg_switch() {
+  as_reset
+  as_accounts a 95 10 10
+  as_settings true 0 false true
+  as_orgs "$2" "$3"
+  as_session "$1" "$AS_BUSY" | jq -s . >"$AS_SESS"
+  as_run || fail "runner run"
+  as_session "$1" | jq -s . >"$AS_SESS"
+}
+as_kind_count() { grep -c " kind=$1 " "$AS_KEYLOG" || true; }
+# 창이 보이는 화면에서 보낸 --enter·문구, 또는 커서가 Copy 줄이 아닌 화면에서 보낸 \r의 수
+as_dialog_violations() { grep 'dialog=1' "$AS_KEYLOG" | grep -cE 'enter=1|kind=text|kind=cr .*cursor=(exit|none)' || true; }
+as_hist_count() { jq -s --arg k "$1" '[.[] | select(.kind == $k)] | length' "$AS_HIST"; }
+as_skip_why() { jq -r --arg t "$1" 'select(.kind == "resume_skip" and (.terminal | endswith($t))) | .reason' "$AS_HIST"; }
+AS_WHY_ORG="다른 조직 계정의 대화라 복사 확인 창을 그대로 둠"
+AS_WHY_FAIL="복사 확인 창을 처리하지 못함"
+
+# A7c: 같은 조직 — 재개 문구를 보낸 뒤 확인 창이 뜨면 Copy 줄로 옮기고 확인한 다음 문구를 한 번 더 보낸다. 창이 있는 화면에는 Enter·문구를 보내지 않는다.
+as_dlg_switch 41 "$AS_ORG_A" "$AS_ORG_A"
+AS_H41="$(as_handle 41)"
+as_scr "$AS_SCREENS/$AS_H41.on-text.json" exit
+as_scr "$AS_SCREENS/$AS_H41.on-down.json" copy
+as_scr "$AS_SCREENS/$AS_H41.on-cr.json" prompt
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "1" "$(as_kind_count down)" "A7c the cursor moves to the Copy line once"
+assert_eq "1" "$(as_kind_count cr)" "A7c one confirm key is sent"
+assert_eq "0" "$(as_dialog_violations)" "A7c nothing but the confirm on the Copy line is sent over the dialog"
+assert_eq "2" "$(as_sends)" "A7c the resume text goes before the dialog and again after it"
+assert_eq "$AS_H41" "$(jq -r '.resume.sent[]' "$AS_STATE")" "A7c the session is sent"
+assert_eq "1" "$(as_hist_count resume)" "A7c one resume in history"
+assert_eq "0" "$(as_hist_count resume_skip)" "A7c no skip in history"
+pass "A7c same organization accepts the copy dialog and resends"
+
+# A7d: 같은 조직, 보내기 전부터 창이 떠 있음 — 창에는 문구를 보내지 않고 선택한 뒤 문구를 한 번 보낸다.
+as_dlg_switch 42 "$AS_ORG_A" "$AS_ORG_A"
+AS_H42="$(as_handle 42)"
+as_scr "$AS_SCREENS/$AS_H42.json" exit
+as_scr "$AS_SCREENS/$AS_H42.on-down.json" copy
+as_scr "$AS_SCREENS/$AS_H42.on-cr.json" prompt
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "" "$(as_skip_why 42)" "A7d the dialog is not read as typed text"
+assert_eq "1" "$(as_kind_count down)" "A7d the cursor moves to the Copy line once"
+assert_eq "1" "$(as_kind_count cr)" "A7d one confirm key is sent"
+assert_eq "0" "$(as_dialog_violations)" "A7d nothing but the confirm on the Copy line is sent over the dialog"
+assert_eq "1" "$(as_sends)" "A7d the resume text goes once after the dialog is gone"
+assert_eq "$AS_H42" "$(jq -r '.resume.sent[]' "$AS_STATE")" "A7d the session is sent"
+pass "A7d same organization with a dialog already up"
+
+# A7e: 다른 조직이거나 조직을 모르면 창을 그대로 두고 키를 하나도 보내지 않는다. 사유는 세션당 한 번.
+for AS_CASE in "다른 조직:$AS_ORG_A:$AS_ORG_B:43" "조직 모름:$AS_ORG_A::44" "둘 다 모름:::45"; do
+  IFS=: read -r AS_NAME AS_OA AS_OB AS_N <<<"$AS_CASE"
+  as_dlg_switch "$AS_N" "$AS_OA" "$AS_OB"
+  as_scr "$AS_SCREENS/$(as_handle "$AS_N").json" exit
+  for _ in 1 2 3; do as_run || fail "runner run"; done
+  assert_eq "0" "$(wc -l <"$AS_KEYLOG" | tr -d ' ')" "A7e $AS_NAME: no key and no text is sent"
+  assert_eq "0" "$(as_sends)" "A7e $AS_NAME: no resume text"
+  assert_eq "$AS_WHY_ORG" "$(as_skip_why "$AS_N")" "A7e $AS_NAME: one skip with the organization reason"
+  assert_eq "0" "$(jq '.resume.sent | length' "$AS_STATE")" "A7e $AS_NAME: not marked sent"
+done
+pass "A7e other or unknown organization leaves the dialog alone"
+
+# A7f: 선택했는데도 창이 남으면 sent가 아니고 사유를 한 번 남긴다. 다음 실행에서 창이 사라지면 문구를 보내고,
+# 전환 1시간이 지났으면 아무것도 보내지 않는다.
+as_dlg_switch 46 "$AS_ORG_A" "$AS_ORG_A"
+AS_H46="$(as_handle 46)"
+as_scr "$AS_SCREENS/$AS_H46.json" exit
+as_scr "$AS_SCREENS/$AS_H46.on-down.json" copy
+as_run || fail "runner run"
+assert_eq "0" "$(as_dialog_violations)" "A7f nothing but the confirm on the Copy line is sent over the dialog"
+assert_eq "0" "$(as_sends)" "A7f no resume text while the dialog stays"
+assert_eq "0" "$(jq '.resume.sent | length' "$AS_STATE")" "A7f not marked sent"
+as_run || fail "runner run"
+as_run || fail "runner run"
+assert_eq "0" "$(as_dialog_violations)" "A7f retries do not send over the dialog"
+assert_eq "$AS_WHY_FAIL" "$(as_skip_why 46)" "A7f one skip with the failure reason"
+AS_SENDS_BEFORE="$(wc -l <"$AS_KEYLOG" | tr -d ' ')"
+jq --argjson t "$(( $(date +%s) - 7200 ))" '.last_switch_at = $t' "$AS_STATE" >"$AS_STATE.tmp" && mv "$AS_STATE.tmp" "$AS_STATE"
+as_scr "$AS_SCREENS/$AS_H46.json" prompt
+as_run || fail "runner run"
+assert_eq "$AS_SENDS_BEFORE" "$(wc -l <"$AS_KEYLOG" | tr -d ' ')" "A7f nothing is sent after the resume window"
+assert_eq "0" "$(as_sends)" "A7f no resume text after the resume window"
+jq --argjson t "$(date +%s)" '.last_switch_at = $t' "$AS_STATE" >"$AS_STATE.tmp" && mv "$AS_STATE.tmp" "$AS_STATE"
+as_run || fail "runner run"
+assert_eq "1" "$(as_sends)" "A7f the resume text goes once the dialog is gone"
+assert_eq "$AS_H46" "$(jq -r '.resume.sent[]' "$AS_STATE")" "A7f the session is sent"
+assert_eq "0" "$(as_dialog_violations)" "A7f no key over a dialog at any point"
+pass "A7f a dialog that stays is retried within the window"
+
+# A7g: 순수 함수·호스트 경계 — parse_list의 org, account_dialog(tail), 창 화면에서 draft는 None, 세션 account_dialog 판정.
+as_scr "$AS_SCREENS/$(as_handle 51).json" exit
+as_scr "$AS_SCREENS/$(as_handle 52).json" prompt
+AS_G="$(env PATH="$AS_BIN:$PATH" python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_host_orca as o
+def t(name, fn):
+    try:
+        print("%s=%s" % (name, fn()))
+    except Exception as e:
+        print("%s=ERR:%s" % (name, type(e).__name__))
+def acc(**kw):
+    return dict({"id": "i", "email": "a@example.com"}, **kw)
+res = {"ok": True, "result": {"claude": {"accounts": [
+    acc(id="1", organizationUuid="00000000-0000-4000-8000-0000000000aa"), acc(id="2", organizationUuid=""),
+    acc(id="3"), acc(id="4", organizationUuid=None), acc(id="5", organizationUuid=7)]}}}
+t("org", lambda: ",".join(str(a["org"]) for a in o.parse_list(res)["accounts"]))
+M = "This session belongs to another account"
+exit_ = [M, "", "❯ 1. Exit Claude Code", "  2. Copy to b@example.com and continue"]
+copy_ = [M, "", "  1. Exit Claude Code", "❯ 2. Copy to b@example.com and continue"]
+t("dlg_exit", lambda: bool(o.account_dialog(exit_)))
+t("dlg_copy", lambda: bool(o.account_dialog(copy_)))
+t("dlg_prompt", lambda: o.account_dialog(["  done.", "❯ "]))
+t("dlg_no_menu", lambda: o.account_dialog([M, "", "❯ 1. Exit Claude Code"]))
+t("dlg_no_msg", lambda: o.account_dialog(["❯ 1. Exit Claude Code", "  2. Copy to b@example.com and continue"]))
+exe = sys.argv[2]
+s = o.OrcaSessions(exe)
+t("draft_dialog", lambda: s.draft(sys.argv[3]))
+t("draft_prompt", lambda: repr(s.draft(sys.argv[4])))
+t("sess_dialog", lambda: s.account_dialog(sys.argv[3]))
+t("sess_prompt", lambda: s.account_dialog(sys.argv[4]))
+t("sess_unreadable", lambda: o.OrcaSessions("/nonexistent/orca").account_dialog(sys.argv[3]))
+' "$ROOT/scripts/board" "$AS_BIN/orca" "$(as_handle 51)" "$(as_handle 52)" 2>&1)"
+assert_eq "org=00000000-0000-4000-8000-0000000000aa,None,None,None,None" "$(grep '^org=' <<<"$AS_G")" "A7g parse_list carries a non-empty organizationUuid, else None"
+assert_eq "dlg_exit=True dlg_copy=True dlg_prompt=None dlg_no_menu=None dlg_no_msg=None" "$(grep '^dlg_' <<<"$AS_G" | tr '\n' ' ' | sed 's/ $//')" "A7g account_dialog tells the dialog from other screens"
+assert_eq "draft_dialog=None draft_prompt='' sess_dialog=True sess_prompt=False sess_unreadable=None" "$(grep -E '^(draft|sess)_' <<<"$AS_G" | tr '\n' ' ' | sed 's/ $//')" "A7g draft ignores the dialog and the session check answers True/False/None"
+pass "A7g organization parsing and dialog detection"
 
 # A8: `claude agents --json`에 busy 세션이 있고 미루기가 켜져 있으면(보드 세션 파일은 비어 있어도) 30분 안에는 select 0번,
 # 미루기 시작을 30분 전으로 돌리면 1번.

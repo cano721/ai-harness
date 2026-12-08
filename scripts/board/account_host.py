@@ -7,6 +7,7 @@
 
 - AccountProvider: 계정 목록·사용량 조회(`usage`)와 계정 선택(`select`).
 - SessionController: 끊긴 세션 재개(`resume`) — 세션 항목에 호스트 참조(`host_ref`)를 붙이고, 재개 지시를 보내고, 입력창 글을 읽는다.
+  재개 대상 화면에 '다른 계정 세션' 확인 창이 뜨면 알아보고, 같은 조직일 때 복사 후 계속을 고른다(#919, 기본 구현은 창 없음).
 - 구현은 할 수 있는 일을 `capabilities`로 스스로 밝힌다. 화면·setup은 describe()의 결과로만 가른다.
 """
 import importlib
@@ -54,8 +55,20 @@ class SessionController:
         return False
 
     def draft(self, ref):
-        """입력창에 쓰던 글(없으면 ""), 읽지 못하면 None."""
+        """입력창에 쓰던 글(없으면 ""), 읽지 못하면 None. 계정 확인 창이 보이면 None."""
         return None
+
+    def account_dialog(self, ref):
+        """'다른 계정 세션' 확인 창이 떠 있으면 True, 없으면 False, 읽지 못하면 None."""
+        return False
+
+    def dialog_after_send(self, ref):
+        """send_resume 직후 확인 창이 뜨는지 잠깐 지켜본다 — 뜨면 True, 아니면 False, 읽지 못하면 None."""
+        return False
+
+    def accept_account_copy(self, ref):
+        """확인 창에서 '복사 후 계속'을 고르고 창이 닫혔으면 True. 커서를 확인하지 못하면 Enter를 보내지 않고 False."""
+        return False
 
 
 class Host:
