@@ -34,7 +34,7 @@ AM_SYNC_OK="$(am_commit sync)"
 assert_eq "ok" "$(am_check --scope sync --head "$AM_SYNC_OK")" "a copy-only sync PR passes"
 assert_eq "partial_sync" "$(am_check --scope sync --head "$AM_SYNC_OK" --result partial)" "partial sync needs its own opt-in"
 AM_REVIEW='{"review":{"first_pass":"pass","expected":"재발 0"}}'
-# 저장소 조정값은 기준 브랜치 manifest에서만 읽고, 플러그인 상한을 넘지 못한다.
+# 저장소 조정값은 기준 브랜치 manifest에서만 읽는다. 크기 상한은 기본으로 없고, 적힌 값만 상한이 된다(#903).
 am_base_with() { # name jq-filter → origin/<name>: develop에 manifest 조정값을 바꾼 기준 브랜치
   git -C "$AM_REPO" checkout -q -B "$1" develop && am_manifest "$2" && git -C "$AM_REPO" commit -q -am "$1"
   git -C "$AM_REPO" update-ref "refs/remotes/origin/$1" "$1"
@@ -52,16 +52,21 @@ assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base o
 am_base_with lines-60 '.auto_merge.harvest_max_lines = 60'
 am_on lines-60 h-60 && seq 1 60 >>"$AM_REPO/AGENTS.md"
 AM_H60="$(am_commit h60)"
-assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$AM_H60" --review "$AM_REVIEW")" "the repo can raise the harvest line cap"
+assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$AM_H60" --review "$AM_REVIEW")" "a PR within the repo line cap passes"
+am_on lines-60 h-61 && seq 1 61 >>"$AM_REPO/AGENTS.md"
+assert_eq "too_many_lines:61" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$(am_commit h61)" --review "$AM_REVIEW")" "a repo line cap is enforced"
 am_base_with lines-999 '.auto_merge.harvest_max_lines = 999'
 am_on lines-999 h-999 && seq 1 101 >>"$AM_REPO/AGENTS.md"
-assert_eq "too_many_lines:101" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-999 --scope project --head "$(am_commit h999)" --review "$AM_REVIEW")" "the plugin cap still applies"
+assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-999 --scope project --head "$(am_commit h999)" --review "$AM_REVIEW")" "no plugin ceiling lowers a repo value"
 am_base_with files-big '.auto_merge.harvest_max_files = 1e20'
 am_on files-big h-files && for f in a b c d e f; do printf 'x\n' >"$AM_REPO/.ai-harness/docs/$f.md"; done
-assert_eq "too_many_files:6" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/files-big --scope project --head "$(am_commit hfiles)" --review "$AM_REVIEW")" "a huge cap is clamped to the plugin cap"
-am_base_with lines-bad '.auto_merge.harvest_max_lines = "999"'
+assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/files-big --scope project --head "$(am_commit hfiles)" --review "$AM_REVIEW")" "a huge repo value does not overflow"
+am_base_with files-2 '.auto_merge.harvest_max_files = 2'
+am_on files-2 h-files3 && for f in a b c; do printf 'x\n' >"$AM_REPO/.ai-harness/docs/$f.md"; done
+assert_eq "too_many_files:3" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/files-2 --scope project --head "$(am_commit hfiles3)" --review "$AM_REVIEW")" "a repo file cap is enforced"
+am_base_with lines-bad '.auto_merge.harvest_max_lines = "1"'
 am_on lines-bad h-bad && seq 1 41 >>"$AM_REPO/AGENTS.md"
-assert_eq "too_many_lines:41" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-bad --scope project --head "$(am_commit hbad)" --review "$AM_REVIEW")" "a non-number value falls back to the default"
+assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-bad --scope project --head "$(am_commit hbad)" --review "$AM_REVIEW")" "a non-number repo value is ignored"
 # 조정값은 사용자 설정 HM_AUTO_MERGE_*로도 정한다. 저장소 값이 함께 있으면 안전한 쪽(작은 상한·엄격한 불리언)을 쓴다.
 assert_eq "ok" "$(HM_AUTO_MERGE_SYNC_PARTIAL=1 am_check --scope sync --head "$AM_SYNC_OK" --result partial)" "the user setting allows partial sync without a repo setting"
 am_base_with partial-off '.auto_merge.sync_partial = false'
@@ -75,11 +80,16 @@ assert_eq "partial_sync" "$(HM_AUTO_MERGE_SYNC_PARTIAL=1 "$ROOT/scripts/auto-mer
 assert_eq "partial_sync" "$(HM_AUTO_MERGE_SYNC_PARTIAL=0 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/partial-on --scope sync --head "$AM_PARTIAL" --result partial)" "a user who refuses partial sync stays strict"
 am_branch h-u60 && seq 1 60 >>"$AM_REPO/AGENTS.md"
 AM_HU60="$(am_commit hu60)"
-assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=60 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "the user setting raises the harvest line cap"
+assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=60 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a PR within the user line cap passes"
+assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=59 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a user line cap is enforced"
 assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=50 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$AM_H60" --review "$AM_REVIEW")" "with both set the smaller cap wins"
 am_branch h-u999 && seq 1 101 >>"$AM_REPO/AGENTS.md"
-assert_eq "too_many_lines:101" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=999 am_check --scope project --head "$(am_commit hu999)" --review "$AM_REVIEW")" "the plugin cap applies to the user setting"
-assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=abc am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a bad user value falls back to the default"
+assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=999 am_check --scope project --head "$(am_commit hu999)" --review "$AM_REVIEW")" "no plugin ceiling lowers a user value"
+assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=abc am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a bad user value is ignored"
+assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=00000059 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a user value with leading zeros is read as decimal"
+assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=99999999999999999999 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a huge user value does not overflow"
+assert_eq "too_many_lines:61" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=99999999999999999999 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$(git -C "$AM_REPO" rev-parse h-61)" --review "$AM_REVIEW")" "a huge user value still yields to a smaller repo cap"
+assert_eq "too_many_lines:61" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=abc "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$(git -C "$AM_REPO" rev-parse h-61)" --review "$AM_REVIEW")" "a bad user value leaves the repo cap in force"
 am_sync_head s-bytes
 printf '# edited\n' >>"$AM_REPO/$AM_RUNNER"
 am_manifest ".managed_files[\"$AM_RUNNER\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_RUNNER")\""
@@ -189,10 +199,10 @@ mkdir -p "$AM_REPO/.ai-harness/workflows" && printf '{}\n' >"$AM_REPO/.ai-harnes
 assert_eq "non_doc_file:.ai-harness/workflows/review-graph.json" "$(am_hcheck "$(am_commit graph)")" "a harvest PR touching a graph is refused"
 am_branch h-many
 for f in a b c d; do printf 'x\n' >"$AM_REPO/.ai-harness/docs/$f.md"; done
-assert_eq "too_many_files:4" "$(am_hcheck "$(am_commit many)")" "file count cap"
+assert_eq "ok" "$(am_hcheck "$(am_commit many)")" "no default file count cap"
 am_branch h-long
-seq 1 41 >>"$AM_REPO/AGENTS.md"
-assert_eq "too_many_lines:41" "$(am_hcheck "$(am_commit long)")" "line count cap"
+seq 1 500 >>"$AM_REPO/AGENTS.md"
+assert_eq "ok" "$(am_hcheck "$(am_commit long)")" "no default line count cap"
 # 대기열: 전역 opt-in·기준 브랜치의 저장소 설정·같은 저장소 PR·독립 검토를 모두 통과해야 들어간다.
 AM_DATA="$TEST_TMP/am-data"
 cat >"$TEST_TMP/am-review" <<'STUB'
@@ -393,24 +403,33 @@ assert_eq "acceptance_missing" "$(am_icheck "$AM_ISSUE_OK" '{"status":"done","cr
 assert_eq "acceptance_run_failed" "$(am_icheck "$AM_ISSUE_OK" '{"status":"failed","criteria":[{"c":"x","met":true}]}')" "a run that did not finish"
 assert_eq "acceptance_unmet:1" "$(am_icheck "$AM_ISSUE_OK" '{"status":"done","criteria":[{"c":"x","met":true},{"c":"y","met":false}]}')" "an unmet criterion"
 assert_eq "result_runner_exit_1" "$(am_icheck "$AM_ISSUE_OK" "$AM_ACC" runner_exit_1)" "a runner that did not exit 0"
-# 크기: 기본 10파일·300줄, 사용자 값이 작으면 그 값, 큰 값은 상한 30·1000, 저장소 값과 함께면 작은 값.
+# 크기(#903): 기본은 상한 없음. 사용자·저장소 값이 적혀 있으면 그 값이 상한이고, 둘 다면 작은 값. 플러그인 최대값은 없다.
 am_branch i-files && mkdir -p "$AM_REPO/src" && for n in 1 2 3 4 5 6 7 8 9 10 11; do printf 'x\n' >"$AM_REPO/src/f$n.js"; done
 AM_I_FILES="$(am_commit ifiles)"
-assert_eq "too_many_files:11" "$(am_icheck "$AM_I_FILES")" "default file cap is 10"
-assert_eq "too_many_files:11" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=5 am_icheck "$AM_I_FILES")" "a lower user file cap wins"
-assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=11 am_icheck "$AM_I_FILES")" "the user can raise the file cap"
+assert_eq "ok" "$(am_icheck "$AM_I_FILES")" "no default file cap"
+assert_eq "too_many_files:11" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=5 am_icheck "$AM_I_FILES")" "a user file cap is enforced"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=11 am_icheck "$AM_I_FILES")" "a PR within the user file cap passes"
 am_branch i-files31 && mkdir -p "$AM_REPO/src" && for n in $(seq 1 31); do printf 'x\n' >"$AM_REPO/src/g$n.js"; done
-assert_eq "too_many_files:31" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=99 am_icheck "$(am_commit ifiles31)")" "the file cap is clamped to 30"
+AM_I_FILES31="$(am_commit ifiles31)"
+assert_eq "ok" "$(am_icheck "$AM_I_FILES31")" "31 files pass without a cap"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=99 am_icheck "$AM_I_FILES31")" "no plugin ceiling lowers the user file cap"
 am_branch i-lines && mkdir -p "$AM_REPO/src" && seq 1 301 >"$AM_REPO/src/long.js"
 AM_I_LINES="$(am_commit ilines)"
-assert_eq "too_many_lines:301" "$(am_icheck "$AM_I_LINES")" "default line cap is 300"
-assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=400 am_icheck "$AM_I_LINES")" "the user can raise the line cap"
-assert_eq "too_many_lines:301" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=100 am_icheck "$AM_I_LINES")" "a lower user line cap wins"
+assert_eq "ok" "$(am_icheck "$AM_I_LINES")" "no default line cap"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=400 am_icheck "$AM_I_LINES")" "a PR within the user line cap passes"
+assert_eq "too_many_lines:301" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=100 am_icheck "$AM_I_LINES")" "a user line cap is enforced"
 am_branch i-lines1001 && mkdir -p "$AM_REPO/src" && seq 1 1001 >"$AM_REPO/src/long.js"
-assert_eq "too_many_lines:1001" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=5000 am_icheck "$(am_commit ilines1001)")" "the line cap is clamped to 1000"
+AM_I_LINES1001="$(am_commit ilines1001)"
+assert_eq "ok" "$(am_icheck "$AM_I_LINES1001")" "1001 lines pass without a cap"
+assert_eq "ok" "$(HM_AUTO_MERGE_ISSUE_MAX_LINES=5000 am_icheck "$AM_I_LINES1001")" "no plugin ceiling lowers the user line cap"
 am_base_with issue-cap '.auto_merge.issue_max_files = 5'
 am_on issue-cap i-cap && mkdir -p "$AM_REPO/src" && for n in 1 2 3 4 5 6; do printf 'x\n' >"$AM_REPO/src/c$n.js"; done
-assert_eq "too_many_files:6" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=8 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-cap --scope issue --head "$(am_commit icap)" --acceptance "$AM_ACC")" "with a repo value the smaller cap wins"
+AM_I_CAP="$(am_commit icap)"
+assert_eq "too_many_files:6" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-cap --scope issue --head "$AM_I_CAP" --acceptance "$AM_ACC")" "a repo file cap is enforced"
+assert_eq "too_many_files:6" "$(HM_AUTO_MERGE_ISSUE_MAX_FILES=8 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-cap --scope issue --head "$AM_I_CAP" --acceptance "$AM_ACC")" "with a repo value the smaller cap wins"
+am_base_with issue-lines '.auto_merge.issue_max_lines = 50'
+am_on issue-lines i-cap-lines && mkdir -p "$AM_REPO/src" && seq 1 51 >"$AM_REPO/src/long.js"
+assert_eq "too_many_lines:51" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-lines --scope issue --head "$(am_commit icaplines)" --acceptance "$AM_ACC")" "a repo line cap is enforced"
 # 금지 경로: 버전·릴리스·CI·훅·하네스 정책·보안 이름
 for AM_P in .claude-plugin/plugin.json release.json CHANGELOG.md .github/workflows/x.yml hooks/x.sh scripts/foo-guard.sh CODEOWNERS .env docs/CODEOWNERS; do
   am_branch "i-prot-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
@@ -482,6 +501,11 @@ am_state 104 "$AM_OBJ_HEAD"
 HM_HARVEST_AUTO_MERGE=1 HM_SYNC_AUTO_MERGE=1 am sweep
 assert_eq "auto_merge_skipped|opted_out" "$(am_runs 'last | "\(.event)|\(.reason)"')" "an issue PR waiting while off is dropped"
 assert_eq "" "$(cat "$AM_PR_LOG")" "no merge while the issue scope is off"
+# 크기 상한이 없어도 리뷰가 읽을 수 없는 큰 diff(2000줄 초과)는 fail-closed로 사람에게 넘긴다(#903).
+git -C "$AM_OBJ" checkout -q -B huge origin/develop
+mkdir -p "$AM_OBJ/src" && seq 1 2100 >"$AM_OBJ/src/huge.js"
+git -C "$AM_OBJ" add -A && git -C "$AM_OBJ" commit -q -m huge
+assert_eq "auto_merge_skipped independent_review_error:diff_too_large" "$(AM_I_HEAD="$(git -C "$AM_OBJ" rev-parse HEAD)" am_ion https://github.com/acme/am/pull/105)" "a diff too large to review is not queued"
 pass "issue scope queues only after the independent review"
 
 # AM-I5: 호스트 조건은 같은 코드다. 같은 가짜 호스트 상태에 project·issue 결과가 같다.
@@ -567,5 +591,34 @@ chmod +x "$TEST_TMP/am-claude-bin/claude"
 assert_eq "auto_merge_skipped independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such"
 assert_eq "$AM_PEND0" "$(am_pending)" "no review error queues the PR"
 pass "independent review keeps its verdict body and tells errors from fails"
+
+# AM-R1(#903): 크기 상한이 없으므로 문서(project) 리뷰도 diff를 자르지 않고 전부 읽히며, 2000줄을 넘으면 리뷰 없이 탈락한다.
+# 프롬프트는 claude -p 인자가 아니라 stdin으로 넘긴다(Linux 인자 길이 한도 E2BIG 회피).
+AM_DATA="$TEST_TMP/am-review-size"
+mkdir -p "$TEST_TMP/am-claude-rec"
+cat >"$TEST_TMP/am-claude-rec/claude" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$AM_CLAUDE_ARGS"
+cat >"$AM_CLAUDE_STDIN"
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' "$AM_CLAUDE_STDIN" | head -n 1 | cut -d' ' -f2)"
+jq -cn --arg r "AUTO_MERGE_REVIEW $token pass" '{type:"result",subtype:"success",result:$r}'
+STUB
+chmod +x "$TEST_TMP/am-claude-rec/claude"
+export AM_CLAUDE_ARGS="$TEST_TMP/am-claude-args" AM_CLAUDE_STDIN="$TEST_TMP/am-claude-stdin"
+am_hrev() { # head pr → stdout. 실제 claude 경로(가짜 claude를 PATH 앞에)
+  PATH="$TEST_TMP/am-claude-rec:$PATH" HM_HARVEST_AUTO_MERGE=1 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$TEST_TMP/am-pr" HM_AUTO_MERGE_REVIEW_CMD="" \
+    "$ROOT/scripts/auto-merge.sh" enqueue --project am-svc --scope project --repo "$AM_REPO" --base origin/develop --head "$1" --pr "$2" \
+    --since "$AM_SINCE" --review "$AM_REVIEW"
+}
+am_branch h-rev600 && seq -f 'doc-line-%g' 1 600 >>"$AM_REPO/AGENTS.md"
+assert_eq "auto_merge_queued" "$(am_hrev "$(am_commit rev600)" https://github.com/acme/am/pull/401)" "a 600-line doc PR passing review is queued"
+assert_contains "$(cat "$AM_CLAUDE_STDIN")" "doc-line-600" "the docs review reads the whole diff, not the first 400 lines"
+assert_eq "-p" "$(head -n 1 "$AM_CLAUDE_ARGS")" "claude runs in print mode"
+grep -q 'AUTO_MERGE_REVIEW' "$AM_CLAUDE_ARGS" && fail "the prompt must go through stdin, not an argument"
+rm -f "$AM_CLAUDE_STDIN"
+am_branch h-rev2100 && seq -f 'doc-line-%g' 1 2100 >>"$AM_REPO/AGENTS.md"
+assert_eq "auto_merge_skipped independent_review_error:diff_too_large" "$(am_hrev "$(am_commit rev2100)" https://github.com/acme/am/pull/402)" "a docs diff too large to review is not queued"
+assert_not_file "$AM_CLAUDE_STDIN" "no review runs on a diff over the limit"
+pass "docs review reads the whole diff over stdin and refuses diffs over the limit"
 
 finish_tests

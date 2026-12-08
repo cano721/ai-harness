@@ -10,7 +10,8 @@
         { "id": "skills/harness-update", "since": "0.16.0", "run": "global", "title": "플러그인 업데이트", "summary": "최신 버전을 확인하고, 요청할 때만 플러그인을 업데이트합니다.", "ask": "하네스 최신 버전 확인해줘" },
         { "id": "skills/board", "since": "0.63.0", "title": "하네스 보드", "summary": "작업 세션·하네스 동작·효과·설정을 이 화면 하나에서 보고 답합니다.", "ask": "보드 열어줘", "view": "list" },
         { "id": "skills/handsfree", "since": "0.93.0", "run": "global", "title": "핸즈프리 음성 입력", "summary": "손을 쓰지 않고 \"헤이 클로드, ~\"로 Orca 세션에 지시하고 승인 창에 답합니다. 받아쓰기는 기기 안에서 합니다(macOS·Orca).", "ask": "핸즈프리 켜줘" },
-        { "id": "skills/handsfree-ui", "since": "0.93.0", "run": "global", "title": "핸즈프리 상태 화면", "summary": "방금 들은 말과 결과, 세션별 상태, 마이크 음량을 보고 호출어·별명·단축 명령·소리를 설정합니다.", "ask": "핸즈프리 화면 열어줘" }
+        { "id": "skills/handsfree-ui", "since": "0.93.0", "run": "global", "title": "핸즈프리 상태 화면", "summary": "방금 들은 말과 결과, 세션별 상태, 마이크 음량을 보고 호출어·별명·단축 명령·소리를 설정합니다.", "ask": "핸즈프리 화면 열어줘" },
+        { "id": "skills/system-cleanup", "since": "0.119.0", "run": "global", "title": "개발 PC 메모리·디스크 정리", "summary": "혼자 남은 개발 서버·쉬는 빌드 데몬·다 쓴 워크트리처럼 잃을 게 없는 것만 확인을 받아 정리하고, 켜 두면 하루 한 번 자동 정리하며 메모리·디스크가 모자라면 알립니다.", "ask": "디스크 정리해줘" }
       ]
     },
     {

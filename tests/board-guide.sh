@@ -154,7 +154,7 @@ for g in raw["groups"]:
 by = {i["id"]: i.get("run") for g in raw["groups"] for i in g["items"] if not i["id"].startswith(("catalog/", "agents/", "templates/"))}
 want = {
   "skills/setup": "global", "skills/harness-update": "global", "skills/metrics": "global", "skills/board": None,
-  "skills/handsfree": "global", "skills/handsfree-ui": "global", "skills/web-qa": "global", "skills/qa": "global",
+  "skills/handsfree": "global", "skills/handsfree-ui": "global", "skills/web-qa": "global", "skills/qa": "global", "skills/system-cleanup": "global",
   "skills/harvest": "harness", "skills/harness-impact": "harness", "skills/issue": "harness",
   "skills/policy-lookup": "harness", "skills/policy-code-check": "harness", "skills/dev-request": "harness",
   "skills/plan-start": "harness", "skills/policy-sync": "harness", "skills/testcase-write": "harness", "skills/decision-needed": "harness",

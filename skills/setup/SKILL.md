@@ -251,14 +251,14 @@ $ROOT/scripts/setup.sh team list
 | `HM_SYNC_AUTO` | `0` | 하네스가 플러그인보다 뒤처진 저장소에 `/harness-init --sync`를 백그라운드로 돌려 draft PR을 만든다 |
 | `HM_SYNC_AUTO_MERGE` | `0` | 자동 sync PR 중 기계적으로 검증되는 것(템플릿 그대로 복사한 생성물·`harness.json`만 바뀜, CI 통과, 사람 활동 없음)을 병합한다. `HM_SYNC_AUTO=1`과 함께 쓴다 |
 | `HM_HARVEST_AUTO_MERGE` | `0` | 자동 harvest PR 중 작은 문서 변경이고 worker가 띄운 독립 검토를 통과한 것을 병합한다(검토 1회 LLM 비용). `HM_HARVEST_AUTO=1`과 함께 쓴다 |
-| `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·크기 상한(파일 10·300줄)·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
+| `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
 | `HM_DB_SCAN_GUARD` | `0` | 스키마 조건 없는 information_schema 조회를 Bash 실행 전에 막는다 |
 
 자세한 동작은 해당 docs 문서(`docs/automation.md`의 자동 harvest·자동 sync·자동 병합 절, `docs/guards-and-data.md`의 DB 스캔 가드 절)를 가리킨다. 백그라운드 실행 옵션은 draft PR까지만 하고, 병합은 자동 병합 옵션을 켠 경우에만 한다는 점을 함께 알린다.
 
 자동 병합 옵션을 고르면 세 가지를 더 알린다.
 - 이 설정만으로 동작한다. 저장소 `harness.json`에 허용 스위치를 넣는 팀 PR은 필요 없다(예전 `auto_merge.sync`·`harvest`는 읽지 않는다). 내용 조건과 병합 직전 호스트 조건(사람 활동 없음·CI 통과·head 고정)은 그대로 확인한다.
-- 조정값은 같은 파일의 `HM_AUTO_MERGE_METHOD`(`squash`·`merge`·`default`)·`HM_AUTO_MERGE_SYNC_PARTIAL`·`HM_AUTO_MERGE_REQUIRE_CI`·`HM_AUTO_MERGE_WAIT_HOURS`·`HM_AUTO_MERGE_HARVEST_MAX_FILES`·`HM_AUTO_MERGE_HARVEST_MAX_LINES`·`HM_AUTO_MERGE_ISSUE_MAX_FILES`·`HM_AUTO_MERGE_ISSUE_MAX_LINES`(issue PR 상한, 최대 30·1000)로 바꿀 수 있다. 묻지 않고 기본값을 두며, 사용자가 원할 때만 적는다. 저장소 기준 브랜치에 같은 키(`auto_merge.<key>`)가 있으면 안전한 쪽을 쓴다(`docs/automation.md` 자동 병합 절, `#auto-merge`).
+- 조정값은 같은 파일의 `HM_AUTO_MERGE_METHOD`(`squash`·`merge`·`default`)·`HM_AUTO_MERGE_SYNC_PARTIAL`·`HM_AUTO_MERGE_REQUIRE_CI`·`HM_AUTO_MERGE_WAIT_HOURS`·`HM_AUTO_MERGE_HARVEST_MAX_FILES`·`HM_AUTO_MERGE_HARVEST_MAX_LINES`·`HM_AUTO_MERGE_ISSUE_MAX_FILES`·`HM_AUTO_MERGE_ISSUE_MAX_LINES`(크기 상한, 기본 없음 — 적었을 때만 건다)로 바꿀 수 있다. 묻지 않고 기본값을 두며, 사용자가 원할 때만 적는다. 저장소 기준 브랜치에 같은 키(`auto_merge.<key>`)가 있으면 안전한 쪽을 쓴다(`docs/automation.md` 자동 병합 절, `#auto-merge`).
 - 처음에는 sync만 켜고 지켜본 뒤 넓히기를 권한다. harvest 자동 병합은 팀 에이전트 지침을 사람 검토 없이 바꾸므로 sync가 안정적으로 돈 뒤에 고려한다.
 
 ### 8-0. 워크플로 승인 모드 (선택)

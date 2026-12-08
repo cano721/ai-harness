@@ -1,0 +1,4 @@
+interface:
+  display_name: "System Cleanup"
+  short_description: "Check memory, swap, and disk on a dev machine and clean leftover dev servers, idle build daemons, finished git worktrees, and large caches."
+  default_prompt: "Use $system-cleanup to report memory and disk state and clean what is safe as asked: $ARGUMENTS"
