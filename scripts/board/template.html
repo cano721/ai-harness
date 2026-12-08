@@ -4664,7 +4664,99 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     rows.append(settingRow('set-x-enabled', '자동 전환', ['지원하는 세션 호스트가 없어 켤 수 없습니다.'], [seg], false));
     const slRow = statuslineAccountRow(); if (slRow) rows.append(slRow);
     sec.append(rows);
-    return [sec, ...localSection()];
+    return [sec, ...pinSection(), ...localSection()];
+  }
+  // ---- 폴더별 계정 고정 (이슈 913) ----
+  // 켜기·끄기는 고르면 바로 저장(서버가 shim·셸 rc 블록을 설치·제거)하고, 규칙은 pdraft에 고쳐 [저장]으로 한 번에 보낸다.
+  // 상태는 탭을 열 때와 저장 뒤에만 읽는다 — 서버가 새 셸로 claude 이름을 확인하므로 4초 폴링에 넣지 않는다.
+  let pdata = null, perr = null, pdraft = null, pErr = null, pmsg = null;
+  async function loadPin() {
+    if (!SERVER) return;
+    try { const r = await fetch('/settings/account-pin?t=' + encodeURIComponent(TOKEN)); if (!r.ok) throw new Error(`HTTP ${r.status}`); pdata = await r.json(); perr = null; } catch (e) { perr = e.message; }
+    if (view === 'settings' && stab === 'personal') renderAll();
+  }
+  const pSaved = () => (pdata.rules || []).map((r) => ({ path: r.path, account: r.account }));
+  async function savePin(b, enabled, rules) {
+    if (b && b.getAttribute('aria-busy') === 'true') return;
+    if (b) busy(b, '저장하는 중');
+    let res; try { res = await post('/settings/account-pin', { enabled, rules }); } catch (e) { res = { ok: false, message: '저장하지 못했습니다. 보드 서버에 닿지 못했습니다.' }; }
+    if (b && b.isConnected) unbusy(b);
+    toast(res.message, !!res.ok);
+    pErr = res.ok ? null : (res.field ? res : null);
+    pmsg = res.install ? { ok: !!res.ok, text: res.install.output || '' } : (res.ok ? pmsg : null);
+    if (res.ok && rules === pdraft.rules) pdraft = null;
+    await loadPin();
+  }
+  const P_STATUS = {
+    ok: ['success', '풀림'],
+    missing: ['attention', '계정을 찾지 못함'],
+    needs_sign_in: ['attention', '다시 로그인 필요'],
+    unknown: ['attention', '계정 목록을 읽지 못함'],
+  };
+  function pinRuleRow(r, i) {
+    const saved = (pdata.rules || []).find((s) => s.path === r.path && s.account === r.account);
+    const descs = [];
+    if (saved) descs.push(descLine(saved.status === 'ok' ? `이 폴더 아래에서 ${saved.account} 계정으로 실행합니다.` : '이 규칙은 건너뛰고 기본 계정으로 실행합니다.'));
+    else descs.push(descLine('저장하지 않은 규칙입니다.'));
+    const errOf = (field) => pErr && pErr.index === i && pErr.field === field;
+    const inp = el('input', 'ds-input'); inp.type = 'text'; inp.id = `set-ap-path-${i}`; inp.value = r.path; inp.placeholder = '예: /Users/me/work/acme'; inp.setAttribute('aria-label', `규칙 ${i + 1} 폴더 경로`);
+    inp.addEventListener('input', () => { r.path = inp.value; });
+    const sel = el('select', 'ds-input b-select'); sel.id = `set-ap-acct-${i}`; sel.setAttribute('aria-label', `규칙 ${i + 1} 계정`);
+    const names = (pdata.accounts || []).map((a) => a.name);
+    const opts = [['', '계정 고르기'], ...names.map((n) => [n, n])];
+    if (r.account && !names.includes(r.account)) opts.push([r.account, `${r.account} (찾지 못함)`]);
+    for (const [v, t] of opts) { const o = el('option', null, t); o.value = v; if (v === r.account) o.selected = true; sel.append(o); }
+    sel.onchange = () => { r.account = sel.value; };
+    const rm = btn('삭제', 'ds-btn--sm ds-btn--ghost', () => { pdraft.rules.splice(i, 1); pErr = null; renderAll(); }); rm.setAttribute('aria-label', `규칙 ${i + 1} 삭제`);
+    let err = null;
+    if (pErr && pErr.index === i) {
+      err = el('p', 'ds-field__error'); err.id = `set-ap-err-${i}`; err.append(icon('danger'), el('span', null, pErr.message));
+      const t = errOf('account') ? sel : inp; t.setAttribute('aria-invalid', 'true'); t.setAttribute('aria-describedby', err.id);
+    }
+    const ctl = [inp, sel, rm, err];
+    if (saved) { const [st, word] = P_STATUS[saved.status] || P_STATUS.unknown; const b = el('span', 'ds-badge'); b.dataset.status = st; b.append(icon(st), word); ctl.unshift(b); }
+    return settingRow(`set-ap-rule-${i}`, `규칙 ${i + 1}`, descs, ctl, false);
+  }
+  // 성공이면 마지막 줄만, 실패면 원인('오류:' 줄)과 마지막 줄(되돌림 안내)을 함께 보인다
+  function pinMsgLines(text, ok) {
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    const last = lines.slice(-1);
+    if (ok) return last;
+    const causes = lines.filter((l) => l.startsWith('오류:') && l !== last[0]);
+    return causes.concat(last);
+  }
+  function pinSection() {
+    if (!SERVER) return [];
+    const sec = el('section', 'ds-stack'); sec.setAttribute('aria-labelledby', 'set-ap-head');
+    const h = el('h2', 'ds-label b-sechead', '폴더별 계정 고정'); h.id = 'set-ap-head'; sec.append(h);
+    sec.append(el('p', 'ds-caption', '고른 폴더 아래(그 저장소의 worktree 포함)에서 새로 띄우는 claude를 정한 계정으로 실행합니다. 자동 전환이 고른 계정보다 우선하고, CLAUDE_CONFIG_DIR를 직접 준 실행은 바꾸지 않습니다. 여러 규칙이 걸리면 가장 긴 폴더가 이깁니다.'));
+    if (!pdata) {
+      if (perr) sec.append(errorBox('폴더별 계정 고정 상태를 불러오지 못했습니다', `보드 서버가 상태를 읽지 못했습니다(${perr}).`, () => loadPin()));
+      else { sec.append(...loading('폴더별 계정 고정 상태를 불러오는 중')); loadPin(); }
+      return [sec];
+    }
+    const P = pdata;
+    if (!P.supported) { sec.append(notice('info', '계정 제공자가 없어 쓸 수 없습니다. Orca를 쓰거나 아래 자체 계정 제공자에서 계정을 등록하면 쓸 수 있습니다.')); return [sec]; }
+    if (!pdraft) pdraft = { rules: pSaved() };
+    if (P.accounts_error) sec.append(notice('danger', P.accounts_error));
+    if (P.shell_warning) sec.append(notice('attention', `새 셸에서 claude가 고정 연결이 아닌 다른 것으로 풀립니다(${P.shell_warning}). 셸 함수·alias가 앞서 있으면 고정이 반영되지 않습니다. 그 함수·alias를 지우거나 이 연결로 옮기십시오.`));
+    const rows = el('div', 'ds-rows');
+    const tdesc = [P.enabled ? (P.installed ? '켜짐. claude 실행 연결과 셸 PATH 설정이 설치돼 있습니다. 새 터미널부터 적용됩니다.' : '켜짐으로 저장됐지만 claude 실행 연결이 없습니다. 끄고 다시 켜십시오.')
+      : '꺼짐. 켜면 claude 실행 연결(PATH)과 셸 rc 설정을 설치합니다. 끄면 둘 다 지우고 규칙 목록은 남깁니다. 기본값 끔.'];
+    if (pmsg && pmsg.text) pinMsgLines(pmsg.text, pmsg.ok).forEach((t) => tdesc.push(descLine(t, pmsg.ok ? 'success' : 'danger')));
+    const seg = segment('set-ap-enabled', [[false, '끔'], [true, '켬']], !!P.enabled, (k) => savePin(null, k === true || k === 'true', pSaved()));
+    rows.append(settingRow('set-ap-enabled', '폴더별 계정 고정', tdesc, [seg], !!P.enabled));
+    sec.append(rows);
+    const list = el('section', 'ds-stack'); const lh = el('h3', 'ds-label b-sechead', '규칙'); lh.append(count(pdraft.rules.length, null, '개')); list.append(lh);
+    if (pdraft.rules.length) { const rr = el('div', 'ds-rows'); pdraft.rules.forEach((r, i) => rr.append(pinRuleRow(r, i))); list.append(rr); }
+    else list.append(empty('고정한 폴더가 없습니다.', '[규칙 추가]로 폴더와 계정을 고르고 저장하십시오. 규칙이 없으면 claude 실행은 지금과 같습니다.'));
+    if (pErr && pErr.index == null) list.append(notice('danger', `규칙을 저장하지 못했습니다. ${pErr.message}`));
+    sec.append(list);
+    const add = btn('규칙 추가', 'ds-btn--sm', () => { pdraft.rules.push({ path: '', account: '' }); renderAll(); const f = $(`set-ap-path-${pdraft.rules.length - 1}`); if (f) f.focus(); });
+    add.id = 'set-ap-add';
+    const save = btn('저장', 'ds-btn--primary'); save.id = 'set-ap-save'; save.onclick = () => savePin(save, !!P.enabled, pdraft.rules);
+    const bar = el('div', 'ds-cluster'); bar.append(add, save); sec.append(bar);
+    return [sec];
   }
   // ---- 자체 계정 제공자 (이슈 780): Orca가 감지되지 않을 때만 보인다 ----
   // 설치·제거(셸 rc·settings 수정)는 사용자가 터미널에서 명령으로 한다. 보드는 설치 상태와 명령 안내, 계정 등록·해제만 한다.
@@ -4725,7 +4817,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (b.isConnected) unbusy(b);
     toast(res.message, !!res.ok);
     if (res.ok) { lname = ''; lshare = false; lnameErr = null; } else lnameErr = res.field === 'name' ? res.message : null;
-    await Promise.all([loadLocal(), loadAccount(true)]);
+    await Promise.all([loadLocal(), loadAccount(true), loadPin()]);
   }
   function localRemoveAsk(a, b) {
     if (lremove || $('aldlg').open) return;
@@ -4743,7 +4835,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if ($('aldlg').returnValue !== 'ok') { back(); return; }
     let res; try { res = await post('/settings/account-local/unregister', { name: a.name }); } catch (e) { res = { ok: false, message: '해제하지 못했습니다. 보드 서버에 닿지 못했습니다.' }; }
     toast(res.message, !!res.ok);
-    await Promise.all([loadLocal(), loadAccount(true)]);
+    await Promise.all([loadLocal(), loadAccount(true), loadPin()]);
     back();
   });
   function renderAccountSettings() {
@@ -4779,6 +4871,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     out.push(sec);
     const st = el('div', 'ds-stack'); st.id = 'x-status'; st.append(...accountStatus());
     out.push(st);
+    out.push(...pinSection());
     out.push(...localSection());
     return out;
   }
