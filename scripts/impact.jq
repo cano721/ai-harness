@@ -2,10 +2,13 @@
 # 인자: $project $root $inst(설치일) $src(출처) $bs(전 시작) $asince(후 시작) $au(후 끝, 미포함) $len(구간 일수) $today
 #       $digests[0] {파일이름: {c: 교정, m: 프로젝트 사실 모름(missing_context), f: 모든 finding}}
 #       $history[0] harvest 리뷰 이력 · $applied[0] 자동 적용 규칙 · $rb/$ra 재작업(JSON|null)
+#       $control[0] 대조군 세션 cwd [{cwd, root}] (--control일 때만, 아니면 null → control 키를 내지 않는다)
 # 지표별 비교 가능성·설치 후 추세는 impact-assess.jq가 정한다(-L scripts). 저장소 상태는 판정이 붙은 뒤 evidence가 더한다.
 include "impact-assess";
 
 def active_min_turns: 5;
+# 대조군 차이를 낼 최소 세션 수(전체·모델별).
+def control_min_sessions: 20;
 # 개선별 재발 후보: 한쪽 목록 상한, 반영 전 근거가 batch 기록에 없을 때 볼 날 수.
 def candidate_cap: 300;
 def baseline_days: 30;
@@ -39,8 +42,24 @@ def harness_use:
     and $D[._f] != null))) as $PD
 | def evsum($s; $k): [($EV[$s.sid] // [])[] | select(.kind == $k) | (.n // 1)] | add // 0;
   # 세션이 가장 많이 언급한 이슈 키를 그 세션의 작업으로 본다(여러 키를 스친 세션을 중복으로 세지 않게).
-  def task_key($s): [($EV[$s.sid] // [])[] | select(.kind == "jira_issue" and (.target // "") != "")]
+  def task_key_in($evm; $s): [($evm[$s.sid] // [])[] | select(.kind == "jira_issue" and (.target // "") != "")]
     | if length == 0 then null else (sort_by(-(.n // 1), .target) | .[0].target) end;
+  def task_key($s): task_key_in($EV; $s);
+  def session_minutes: try ((((.ended | secs) - (.started | secs)) / 60) | round) catch null;
+  def task_hours_median_in($P; $evm):
+    $P | map(. as $s | task_key_in($evm; $s) as $k | select($k != null) | $s + {_task: $k}) | group_by(._task)
+    | map(map(try (((.ended | secs) - (.started | secs)) / 3600) catch null | numbers) | add // null)
+    | median | if . == null then null else round2 end;
+  # 대조군 비교 지표: period()와 같은 정의의 교정·작업 시간.
+  def control_metrics($P; $evm):
+    ($P | map(select((.turns // 0) >= active_min_turns))) as $A
+    | ($P | map(select($D[._f] != null))) as $DG
+    | {sessions: ($P | length),
+       active_sessions: ($A | length),
+       minutes_median: ($A | map(select(.started and .ended) | session_minutes) | median),
+       task_hours_median: task_hours_median_in($P; $evm),
+       digested_sessions: ($DG | length),
+       corrections_per_session: per([$DG[] | $D[._f].c | length] | add // 0; $DG | length)};
   def period($since; $until):
     ($S | map(select(day_of >= $since and day_of < $until))) as $P
     | ($P | map(select((.turns // 0) >= active_min_turns))) as $A
@@ -52,8 +71,7 @@ def harness_use:
         sessions: ($P | length),
         active_sessions: ($A | length),
         turns_median: ($A | map(.turns) | median),
-        minutes_median: ($A | map(select(.started and .ended)
-          | try ((((.ended | secs) - (.started | secs)) / 60) | round) catch null) | median),
+        minutes_median: ($A | map(select(.started and .ended) | session_minutes) | median),
         tok_out_median: ($A | map(.tok_out) | median),
         ctx_peak_median: ($A | map(.ctx_peak) | median),
         errors_per_session: per([$ER[] | evsum(.; "error")] | add // 0; $ER | length),
@@ -79,6 +97,31 @@ def harness_use:
             task_sessions_median: (map(.sessions) | median),
             task_turns_median: (map(.turns) | median),
             task_hours_median: (map(.hours) | median | if . == null then null else round2 end)});
+  def control_group:
+    ($control[0] | map({(.cwd): .root}) | add // {}) as $CR
+    | ($all | map(select(.kind == "session" and ((.internal // false) | not) and .project != $project
+        and $CR[.cwd // ""] != null and (day_of >= $asince) and (day_of < $au)))) as $CS
+    | ($CS | map({(.sid): true}) | add // {}) as $csid
+    | ($all | map(select(.kind != "session" and $csid[.sid // ""] == true)) | group_by(.sid)
+       | map({(.[0].sid): .}) | add // {}) as $EVC
+    | ($S | map(select(day_of >= $asince and day_of < $au))) as $TS
+    | ($CS | length) as $n
+    | def by_model($m): map(select((.model // "unknown") == $m));
+      def dif($k; $t; $c): if $t[$k] == null or $c[$k] == null then null else ($t[$k] - $c[$k] | round2) end;
+      {since: $asince, until: $au, threshold: control_min_sessions,
+       sessions: $n, projects: ([$CS[] | $CR[.cwd]] | unique | length),
+       warning: (if $n < control_min_sessions then "low_sample" else null end),
+       models: ([($TS + $CS)[] | .model // "unknown"] | unique
+         | map(. as $m
+           | control_metrics($TS | by_model($m); $EV) as $t
+           | control_metrics($CS | by_model($m); $EVC) as $c
+           | {($m): ({target: $t, control: $c,
+                      diff: (if $n < control_min_sessions or $c.sessions < control_min_sessions then null
+                             else {minutes_median: dif("minutes_median"; $t; $c),
+                                   task_hours_median: dif("task_hours_median"; $t; $c),
+                                   corrections_per_session: dif("corrections_per_session"; $t; $c)} end)}
+                     + (if $n >= control_min_sessions and $c.sessions < control_min_sessions then {warning: "low_sample"} else {} end))})
+         | add // {})};
   # 에이전트가 묶을 목록. 상한을 넘으면 truncated로 알린다(묶음 수치를 센 값처럼 쓰지 않게).
   def findings_in($since; $until; $key):
     [$S[] | select(day_of >= $since and day_of < $until) | day_of as $d | ($D[._f][$key] // [])[]
@@ -179,3 +222,4 @@ def harness_use:
             and ($before.models | top_model) != ($after.models | top_model) then "model_shift" else empty end) ]
     )
   } | . + {assessment: assess}
+| if $control[0] == null then . else . + {control: control_group} end

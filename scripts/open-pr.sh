@@ -13,8 +13,10 @@ usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <
        open-pr.sh --decline <PR URL> [--comment <text>]   # PR을 병합 없이 닫는다(GitHub close, Bitbucket decline)
        open-pr.sh --list-open [<저장소 URL>]   # 열린 PR을 {url, head(브랜치 이름)} 한 줄씩. URL이 없으면 현재 저장소 origin
        open-pr.sh --merge <PR URL> --head <sha> [--method squash|merge|default]   # draft를 풀고 head가 같을 때만 병합
-         --status는 head·base(대상 브랜치)·created(UTC, 초까지)·draft·ci(success|pending|failure|none)·mergeable(mergeable|conflicting|unknown)도 낸다
+         --status는 head·base(대상 브랜치)·created(UTC, 초까지)·draft·ci(success|pending|failure|none)·mergeable(mergeable|conflicting|unknown)·behind(기준 브랜치에 뒤처져 병합이 막힘, GitHub만)도 낸다
          --merge 종료 코드: 6 head가 바뀜 · 7 병합됐지만 병합된 head가 다름 · 8 실패 뒤 draft로 되돌리지 못함 · 5 그 밖의 실패
+       open-pr.sh --update-branch <PR URL>   # 기준 브랜치를 PR 브랜치로 병합해 갱신한다(GitHub만)
+         종료 코드: 9 충돌 · 3 지원하지 않는 호스트 · 5 그 밖의 실패
 env:   Bitbucket은 ATLASSIAN_USER + BITBUCKET_API_TOKEN (Basic Auth)
        HM_OPEN_PR_DRY_RUN=1 이면 요청만 출력하고 보내지 않는다
 EOF
@@ -22,6 +24,7 @@ EOF
 }
 
 title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"; draft=true
+update_url=""
 while (( $# > 0 )); do
   case "$1" in
     --check) check=1; shift ;;
@@ -29,6 +32,7 @@ while (( $# > 0 )); do
     --status) status_url="${2:-}"; shift 2 ;;
     --decline) decline_url="${2:-}"; shift 2 ;;
     --merge) merge_url="${2:-}"; shift 2 ;;
+    --update-branch) update_url="${2:-}"; shift 2 ;;
     --method) method="${2:-}"; shift 2 ;;
     --comment) comment="${2:-}"; shift 2 ;;
     --title) title="${2:-}"; shift 2 ;;
@@ -39,7 +43,7 @@ while (( $# > 0 )); do
     *) usage ;;
   esac
 done
-(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
+(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
   || [[ -n "$title" && -f "$body_file" ]] || usage
 case "$method" in squash|merge|default) ;; *) usage ;; esac
 
@@ -56,6 +60,27 @@ bb_curl() {
   printf 'user = "%s:%s"\n' "$ATLASSIAN_USER" "$BITBUCKET_API_TOKEN" \
     | curl -sS --max-time 30 -K - -w '\n%{http_code}' "$@"
 }
+
+# PR 브랜치를 기준 브랜치에 맞춰 갱신한다(병합 커밋, 이력은 다시 쓰지 않는다) — 자동 병합이 뒤처진 PR을 다시 판정하기 전에 부른다.
+# Bitbucket Cloud API에는 같은 동작이 없어 지원하지 않는다(3).
+if [[ -n "$update_url" ]]; then
+  case "$update_url" in
+    https://github.com/*/pull/[0-9]*)
+      if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
+        jq -cn --arg url "$update_url" '{provider:"github",update_branch:$url}'
+        exit 0
+      fi
+      if ! err="$(gh pr update-branch "$update_url" 2>&1 >/dev/null)"; then
+        printf '%s\n' "$err" >&2
+        case "$(printf '%s' "$err" | tr '[:upper:]' '[:lower:]')" in *conflict*) exit 9 ;; esac
+        exit 5
+      fi
+      ;;
+    *) echo "브랜치 갱신을 지원하지 않는 PR URL: $update_url" >&2; exit 3 ;;
+  esac
+  printf 'updated %s\n' "$update_url"
+  exit 0
+fi
 
 # PR URL만으로 닫는다 — 자동 sync가 새 버전 PR로 대체한 옛 PR을 정리할 때 쓴다.
 if [[ -n "$decline_url" ]]; then
@@ -174,6 +199,8 @@ if [[ -n "$status_url" ]]; then
             activity: ([(.comments // [])[], (.reviews // [])[] | .author.login? // "" | select(test("\\[bot\\]$|^github-actions$") | not)] | length),
             head: (.headRefOid // null), base: (.baseRefName // null), draft: (.isDraft // false), created: ((.createdAt // "")[0:19]),
             mergeable: ((.mergeable // "UNKNOWN") | ascii_downcase),
+            # 브랜치 보호가 최신 브랜치를 요구하는데 기준 브랜치에 뒤처졌다 — 자동 병합이 --update-branch로 갱신한다.
+            behind: ((.mergeStateStatus // "") == "BEHIND"),
             # 아직 생기지 않은 필수 검사는 rollup에 없다. 브랜치 보호가 막고 있으면(BLOCKED) 통과로 보지 않는다.
             ci: ((.statusCheckRollup // []) as $c | (.mergeStateStatus // "") as $ms
               | if ($c | length) == 0 then (if $ms == "BLOCKED" then "pending" else "none" end)
@@ -213,7 +240,7 @@ if [[ -n "$status_url" ]]; then
       jq -c --argjson ci "$ci_json" '{state: (if .state == "MERGED" then "merged" elif .state == "OPEN" then "open" else "closed" end),
         merged_at: (if .state == "MERGED" then .updated_on else null end), merge_commit: (.merge_commit.hash? // null),
         activity: ((.comment_count // 0) + ([.participants[]? | select(.approved == true or (.state // null) != null)] | length)),
-        head: (.source.commit.hash // null), base: (.destination.branch.name // null), draft: (.draft // false), mergeable: "unknown",
+        head: (.source.commit.hash // null), base: (.destination.branch.name // null), draft: (.draft // false), mergeable: "unknown", behind: false,
         created: ((.created_on // "")[0:19]),
         ci: (($ci.values // []) as $c
           | if ($c | length) == 0 then "none"

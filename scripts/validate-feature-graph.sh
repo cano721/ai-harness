@@ -63,6 +63,19 @@ if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then
   }
 fi
 
+# design_options는 선택 노드다(#882). 있으면 brief에서만 들어오는 읽기 노드이고 approval·user_decision으로만 나간다 — 승인 전 쓰기 노드가 없다.
+if jq -e '(.nodes | has("design_options")) or any(.transitions[]; .from == "design_options" or .to == "design_options")' "$graph_path" >/dev/null; then
+  has_transition brief design_options new_screen
+  has_transition design_options approval design_options_drawn
+  has_transition design_options user_decision design_options_unverified
+  jq -e '.nodes.design_options.write == false and .nodes.design_options.browser == true
+    and ([.transitions[] | select(.to == "design_options") | .from] | unique == ["brief"])
+    and ([.transitions[] | select(.from == "design_options") | .to] | unique == ["approval", "user_decision"])' "$graph_path" >/dev/null || {
+    printf 'invalid design_options node\n' >&2
+    exit 1
+  }
+fi
+
 # merge는 선택 노드다(개인 자동화 단계 merge·deploy). 있으면 원격 CI 통과 뒤에만 닿고, 병합 후 검증을 건너뛰는 경로가 없어야 한다.
 if jq -e '.nodes | has("merge")' "$graph_path" >/dev/null; then
   has_transition remote_ci merge remote_ci_passed_and_merge_policy

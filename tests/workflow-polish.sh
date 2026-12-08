@@ -32,8 +32,7 @@ assert_eq "2" "$DRIVER_RC" "an id outside the fix list is refused"
 driver revise --select "P2, p1"
 assert_eq "10:P1,P2" "$DRIVER_RC:$(run_state '.selected | join(",")')" "revise --select changes the selection without a model call"
 assert_eq "2" "$(wc -l <"$FAKE_LOG" | tr -d ' ')" "selecting items runs no session"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an approved polish that passes the review is done"
 assert_eq "fix;measure;review" "$(sed -n '3,5p' "$FAKE_LOG" | cut -d' ' -f1 | paste -sd ';' -)" "fix is followed by a new measure and the review"
 assert_eq "fix workspace-write schema=" "$(sed -n 3p "$FAKE_LOG")" "only fix writes"
@@ -61,8 +60,7 @@ assert_contains "$DRIVER_OUT" "/ai-harness:design-system-builder" "it points to 
 # 기준선보다 나빠진 축이 있으면 audit 총점이 기준을 넘어도 통과가 아니다. 한도(3)까지 고치고 사람에게 넘긴다.
 new_driver_repo polish_axis_drop
 driver start --workflow polish --runtime codex --request "다듬어줘"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .node)" "a polish that keeps lowering an axis ends with a person"
 assert_eq "3" "$(grep -c '^fix ' "$FAKE_LOG")" "fix runs at most limits.max_repair_attempts times"
 assert_contains "$(run_state '.findings | join(";")')" "axis E fell below the baseline: 15 -> 12" "the driver, not the reviewer, compares each axis with the baseline"

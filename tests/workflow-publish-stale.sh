@@ -33,29 +33,19 @@ develop_advance() { # file content [file content]... → 다른 사람이 원격
 }
 remote_branch() { git --git-dir "$DRIVER_TMP/remote-$FAKE_SCENARIO.git" rev-parse -q --verify refs/heads/feat/add-feature 2>/dev/null || true; }
 
-# A1: #594 재현 — publish 세션이 develop 진전을 fetch한 뒤 git reset --soft origin/develop로 wip를 합쳐 commit·push한다.
-# 트리는 리뷰한 트리와 같고 start_head는 새 develop의 조상이라 예전 판정은 통과했다. 이제 되돌림과 fork 이동으로 막힌다.
-stale_repo stale_reset
+# A1: #594는 publish 세션이 새 origin/develop 위로 git reset --soft해 base를 되돌린 것이다. 이제 세션은 git을 만지지 않고(#309)
+# 러너가 start_head(= fork 지점) 위로만 체크포인트를 합친다. develop이 앞서 나가도 fork 지점은 그대로고 아무것도 되돌리지 않는다.
+stale_repo stale_squash
+SQ_FORK="$(git -C "$DRIVER_REPO" rev-parse HEAD)"
 develop_advance shared.txt v2 changelog.d/999-other.md "- other"
 driver start --runtime codex --request "add feature"
-assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "publish that soft-reset onto a newer develop goes to a person"
-assert_eq "publish_failed" "$(run_state '.history | last | .outcome')" "the publish node fails"
-FINDINGS="$(run_state '.findings | join("\n")')"
-assert_contains "$FINDINGS" "reverts origin/develop change: shared.txt" "the stale blob revert is named with its path"
-assert_contains "$FINDINGS" "deletes changelog fragment added on origin/develop for an issue this branch does not handle: changelog.d/999-other.md" "the deleted fragment of another issue is named"
-assert_contains "$FINDINGS" "publish moved the branch onto a different point of origin/develop" "the fork point move is named"
-assert_eq "changelog.d/999-other.md,shared.txt" "$(run_state '[.publish.revert_check.findings[].path] | sort | join(",")')" "the file list stays in .publish.revert_check"
-# shellcheck disable=SC2016  # 안내 문구의 $(...)를 문자 그대로 찾는다
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" 'git reset --soft $(git merge-base HEAD origin/develop)' "the publish prompt tells the session how to squash safely"
-pass "publish catches a soft reset onto a newer base (#594)"
-
-# A2: wip를 merge-base 위로 합치면 그대로 통과한다.
-stale_repo stale_safe
-develop_advance shared.txt v2 changelog.d/999-other.md "- other"
-driver start --runtime codex --request "add feature"
-assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "squashing onto the merge-base publishes"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the runner squashes onto the fork point and publishes"
+assert_eq "$SQ_FORK" "$(git -C "$DRIVER_REPO" rev-parse HEAD^)" "the squashed commit sits on start_head, not on the newer develop"
+assert_eq "$SQ_FORK" "$(git -C "$DRIVER_REPO" merge-base HEAD origin/develop)" "the fork point is unchanged"
+assert_eq "feat: add feature" "$(git -C "$DRIVER_REPO" log --format=%s "$SQ_FORK..HEAD")" "the checkpoint became one commit"
 assert_eq "develop:0" "$(run_state '"\(.publish.revert_check.base):\(.publish.revert_check.findings | length)"')" "the clean check is recorded"
-pass "a squash onto the merge-base passes"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(remote_branch)" "the work branch is pushed"
+pass "the runner squashes checkpoints onto the fork point, never onto a newer base (#594)"
 
 # A3: develop만 앞서 있고 브랜치가 아무것도 되돌리지 않으면 오탐이 없다.
 stale_repo stale_moved

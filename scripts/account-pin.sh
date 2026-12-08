@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# 폴더별 Claude 계정 고정(#913)의 설치·제거. 규칙 저장과 캐시는 board/account_pin.py(보드 하네스 설정 > 개인)가 한다.
+#   install    PATH shim($DATA/account-pin/bin/claude)을 쓰고 셸 rc에 표식 블록을 덧붙여 그 폴더를 PATH 앞에 둔다.
+#              규칙 설정을 켬(enabled=true)으로 두고 캐시(account-pin/homes.tsv)를 다시 쓴다.
+#   uninstall  rc 블록만 정확히 지우고 shim·캐시를 지운다. 규칙 목록은 꺼짐(enabled=false)으로 남겨 다시 켤 때 쓴다.
+#   status     shim·rc 블록 설치 여부와 경고.
+#   refresh    설치된 shim만 지금 설치 경로로 다시 쓴다(session-start가 부른다).
+# shim 규칙(실행마다 외부 CLI는 git만, 캐시에 규칙이 있을 때만 부른다):
+#   1. CLAUDE_CONFIG_DIR가 비어 있지 않고 ORCA_CLAUDE_INJECTED_CONFIG_DIR·HM_ACCOUNT_LOCAL_INJECTED(account-local shim이 넣은 값)와
+#      모두 다르면 사용자가 직접 준 값이다 — 그대로 실행한다.
+#   2. 지금 폴더(pwd -P)와, git 저장소 안이면 원본 저장소 기준 경로(git-common-dir의 부모 + show-prefix)가 캐시의 규칙 폴더 p와
+#      같거나 p/ 아래면 걸린다. 가장 긴 p가 이기고, 그 계정 폴더가 있으면 CLAUDE_CONFIG_DIR로 넣는다.
+#   3. 안 걸리면 지금과 같다: 주입값은 그대로, account-local shim이 설치돼 있으면 그 current.json 규칙, 그 밖에는 손대지 않는다.
+# 실제 claude는 PATH에서 pin·account-local shim 폴더(와 그 폴더를 가리키는 링크)를 건너뛰어 찾는다.
+# 테스트 이음매: HM_ACCOUNT_PIN_RC(rc 파일), HM_ACCOUNT_PIN_SHELL(`type claude`를 확인할 셸, 기본 $SHELL), HARNESS_METRICS_DIR(데이터 폴더).
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SELF="$ROOT/scripts/account-pin.sh"
+PY="$ROOT/scripts/board/account_pin.py"
+DATA="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}"
+AP="$DATA/account-pin"
+AL="$DATA/account-local"
+BIN="$AP/bin"
+CLAUDE_SHIM="$BIN/claude"
+RC_STATE="$AP/rc.state"
+SHIM_TAG="ai-harness account-pin claude shim"
+RC_BEGIN="# >>> ai-harness account-pin >>>"
+RC_END="# <<< ai-harness account-pin <<<"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: account-pin.sh <install|uninstall|status|refresh>
+  install    폴더별 계정 고정 shim과 PATH 설정을 설치하고 켠다
+  uninstall  shim·PATH 설정·캐시를 지우고 끈다(규칙 목록은 남긴다)
+  status     설치 상태를 보인다
+  refresh    설치된 shim을 지금 플러그인 경로로 다시 쓴다
+EOF
+  exit 2
+}
+
+sq() { # 문자열 → sh 작은따옴표 인용
+  local q="'" b="\\"
+  printf "'%s'" "${1//$q/$q$b$q$q}"
+}
+
+rc_file() {
+  if [[ -n "${HM_ACCOUNT_PIN_RC:-}" ]]; then printf '%s' "$HM_ACCOUNT_PIN_RC"; return; fi
+  case "${SHELL##*/}" in
+    zsh) printf '%s/.zshrc' "${ZDOTDIR:-$HOME}" ;;
+    bash) printf '%s/.bashrc' "$HOME" ;;
+    *) printf '%s/.profile' "$HOME" ;;
+  esac
+}
+
+# shellcheck disable=SC2016  # $PATH는 rc를 읽는 셸이 펼친다
+rc_block() { printf '%s\nexport PATH=%s":$PATH"\n%s\n' "$RC_BEGIN" "$(sq "$BIN")" "$RC_END"; }
+
+# ---- PATH shim ----
+write_claude_shim() {
+  mkdir -p "$BIN"
+  {
+    printf '#!/bin/sh\n# %s (#913) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
+    printf 'AP=%s\nAL=%s\n' "$(sq "$AP")" "$(sq "$AL")"
+    cat <<'SH'
+self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
+pin_dir=$(cd "$AP/bin" 2>/dev/null && pwd -P)
+al_dir=$(cd "$AL/bin" 2>/dev/null && pwd -P)
+skip() { [ -n "$1" ] && { [ "$1" = "$self_dir" ] || [ "$1" = "$pin_dir" ] || [ "$1" = "$al_dir" ]; }; }
+real=""
+oldifs=$IFS; IFS=:; set -f
+for d in $PATH; do
+  [ -n "$d" ] || d=.
+  pd=$(cd "$d" 2>/dev/null && pwd -P) || continue
+  skip "$pd" && continue
+  c="$pd/claude"
+  [ -f "$c" ] && [ -x "$c" ] || continue
+  if [ -L "$c" ]; then
+    t=$(readlink "$c")
+    case "$t" in /*) ;; *) t="$pd/$t" ;; esac
+    td=$(cd "$(dirname "$t")" 2>/dev/null && pwd -P)
+    skip "$td" && continue
+  fi
+  real=$c; break
+done
+IFS=$oldifs; set +f
+if [ -z "$real" ]; then
+  echo "claude: 실제 claude 실행 파일을 PATH에서 찾지 못했습니다 (ai-harness account-pin shim)" >&2
+  exit 127
+fi
+cfg=${CLAUDE_CONFIG_DIR:-}
+if [ -n "$cfg" ] && [ "$cfg" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ] && [ "$cfg" != "${HM_ACCOUNT_LOCAL_INJECTED:-}" ]; then
+  exec "$real" "$@"
+fi
+if [ -s "$AP/homes.tsv" ]; then
+  c1=$(pwd -P)
+  c2=""
+  if command -v git >/dev/null 2>&1 && g=$(git rev-parse --git-common-dir --show-prefix 2>/dev/null); then
+    common=$(printf '%s\n' "$g" | sed -n 1p)
+    prefix=$(printf '%s\n' "$g" | sed -n 2p)
+    top=$(cd "$common/.." 2>/dev/null && pwd -P) && c2="$top/$prefix" && c2=${c2%/}
+  fi
+  tab=$(printf '\t')
+  best=""; home=""
+  while IFS=$tab read -r p h; do
+    [ -n "$p" ] && [ -n "$h" ] || continue
+    hit=""
+    for c in "$c1" "$c2"; do
+      [ -n "$c" ] || continue
+      case "$c" in "$p"|"$p"/*) hit=1 ;; esac
+    done
+    [ -n "$hit" ] || continue
+    if [ "${#p}" -gt "${#best}" ]; then best=$p; home=$h; fi
+  done <"$AP/homes.tsv"
+  if [ -n "$home" ] && [ -d "$home" ]; then
+    CLAUDE_CONFIG_DIR=$home
+    export CLAUDE_CONFIG_DIR
+    exec "$real" "$@"
+  fi
+fi
+if [ -z "$cfg" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f "$AL/bin/claude" ] && [ -f "$AL/current.json" ]; then
+  id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([a-z0-9._-]*\)".*/\1/p' "$AL/current.json" | head -n 1)
+  if [ -n "$id" ] && [ -d "$AL/homes/$id" ]; then
+    CLAUDE_CONFIG_DIR="$AL/homes/$id"
+    HM_ACCOUNT_LOCAL_INJECTED=$CLAUDE_CONFIG_DIR
+    export CLAUDE_CONFIG_DIR HM_ACCOUNT_LOCAL_INJECTED
+  fi
+fi
+exec "$real" "$@"
+SH
+  } >"$CLAUDE_SHIM.tmp"
+  chmod 755 "$CLAUDE_SHIM.tmp"
+  mv "$CLAUDE_SHIM.tmp" "$CLAUDE_SHIM"
+}
+
+# ---- rc 블록 ----
+rc_has_block() { [[ -f "$1" ]] && grep -qxF "$RC_BEGIN" "$1"; }
+
+rc_install() {
+  local rc sep=0 created=0
+  rc="$(rc_file)"
+  if rc_has_block "$rc"; then
+    printf 'PATH 설정 이미 있음: %s\n' "$rc"
+    return 0
+  fi
+  if [[ ! -e "$rc" ]]; then
+    created=1
+    mkdir -p "$(dirname "$rc")" 2>/dev/null || true
+  elif [[ -s "$rc" && "$(tail -c 1 "$rc" | od -An -c | tr -d ' ')" != '\n' ]]; then
+    sep=1
+  fi
+  local nl=""
+  [[ "$sep" == 0 ]] || nl=$'\n'
+  # 단순 명령으로 쓴다 — bash 3.2는 { … } >>rc 리다이렉션이 실패해도(읽기 전용 rc·링크) 0을 돌려준다
+  if ! printf '%s%s\n' "$nl" "$(rc_block)" 2>/dev/null >>"$rc"; then
+    printf '오류: 셸 설정 파일에 PATH 설정을 쓰지 못했습니다(쓰기 권한 확인): %s\n' "$rc" >&2
+    return 1
+  fi
+  printf '%s\n%s\n%s\n' "$rc" "$sep" "$created" >"$RC_STATE"
+  printf 'PATH 설정 추가: %s (새 터미널부터 적용)\n' "$rc"
+}
+
+rc_uninstall() {
+  local rc sep=0 created=0
+  rc="$(rc_file)"
+  if [[ -f "$RC_STATE" ]]; then
+    rc="$(sed -n 1p "$RC_STATE")"
+    sep="$(sed -n 2p "$RC_STATE")"
+    created="$(sed -n 3p "$RC_STATE")"
+  fi
+  if rc_has_block "$rc"; then
+    python3 -I - "$rc" "$sep" "$created" "$(rc_block)" <<'PY'
+import os, re, sys
+path, sep, created, block = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1", (sys.argv[4] + "\n").encode()
+with open(path, "rb") as f:
+    data = f.read()
+exact = (b"\n" if sep else b"") + block
+if data.endswith(exact):
+    data = data[: len(data) - len(exact)]
+else:
+    data = re.sub(rb"(?m)^# >>> ai-harness account-pin >>>\n(?:.*\n)*?# <<< ai-harness account-pin <<<\n?", b"", data, count=1)
+if created and not data:
+    os.unlink(path)
+else:
+    with open(path, "r+b") as f:  # 제자리에 쓴다 — rc가 dotfiles 저장소로 가는 링크여도 링크를 지키고 권한도 그대로다
+        f.write(data)
+        f.truncate()
+PY
+    printf 'PATH 설정 지움: %s\n' "$rc"
+  fi
+  rm -f "$RC_STATE"
+}
+
+claude_check() { # 새 셸의 claude가 이 shim으로 풀리는지 — 아니면 경고만(사용자 함수·alias·다른 shim은 건드리지 않는다)
+  local sh="${HM_ACCOUNT_PIN_SHELL:-${SHELL:-}}" out
+  [[ -n "$sh" ]] || return 0
+  out="$("$sh" -ic 'type claude' </dev/null 2>/dev/null || true)"
+  case "$out" in
+    *"$CLAUDE_SHIM"*) return 0 ;;
+  esac
+  printf '경고: 새 셸에서 claude가 폴더별 계정 고정이 아닌 다른 것으로 풀립니다(%s). 셸 함수·alias·다른 claude shim이 앞서 있으면 고정이 반영되지 않습니다. 그 설정은 건드리지 않았습니다\n' \
+    "$(printf '%s' "${out:-찾지 못함}" | head -n 1)" >&2
+}
+
+set_enabled() { # 규칙 설정의 enabled를 바꾸고 캐시를 다시 쓴다. 실패해도 설치·제거는 이어 간다
+  python3 -I "$PY" "$1" >/dev/null 2>&1 || printf '경고: 규칙 설정을 %s(으)로 바꾸지 못했습니다\n' "$1" >&2
+}
+
+cmd_install() {
+  mkdir -p "$AP"
+  write_claude_shim
+  printf 'claude 폴더별 계정 고정 설치: %s\n' "$CLAUDE_SHIM"
+  if ! rc_install; then
+    rm -f "$CLAUDE_SHIM"
+    rmdir "$BIN" 2>/dev/null || true
+    printf '설치를 되돌렸습니다: claude 실행 연결을 지웠습니다\n' >&2
+    exit 1
+  fi
+  set_enabled enable
+  claude_check
+}
+
+cmd_uninstall() {
+  rc_uninstall
+  rm -f "$CLAUDE_SHIM" "$AP/homes.tsv"
+  rmdir "$BIN" 2>/dev/null || true
+  [[ ! -f "$DATA/account-pin.json" ]] || set_enabled disable
+  printf 'claude 폴더별 계정 고정 제거. 규칙 목록은 그대로 둡니다: %s\n' "$DATA/account-pin.json"
+}
+
+cmd_status() {
+  local rc
+  rc="$(rc_file)"
+  [[ ! -f "$RC_STATE" ]] || rc="$(sed -n 1p "$RC_STATE")"
+  if [[ -f "$CLAUDE_SHIM" ]]; then printf 'claude 폴더별 계정 고정: 설치됨 (%s)\n' "$CLAUDE_SHIM"; else printf 'claude 폴더별 계정 고정: 없음\n'; fi
+  if rc_has_block "$rc"; then printf 'PATH 설정: 있음 (%s)\n' "$rc"; else printf 'PATH 설정: 없음 (%s)\n' "$rc"; fi
+  [[ ! -f "$CLAUDE_SHIM" ]] || claude_check
+}
+
+case "${1:-}" in
+  install) cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  status) cmd_status ;;
+  refresh) [[ ! -f "$CLAUDE_SHIM" ]] || write_claude_shim ;;
+  *) usage ;;
+esac

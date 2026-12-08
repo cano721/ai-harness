@@ -23,6 +23,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
 - 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
+- 폴더별 계정 고정(#913, account_pin.py): 실행마다 이미 읽은 계정 목록으로 고정 캐시를 다시 쓰고, 세션 cwd(원본 저장소 기준 경로 포함)가
+  켜진 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
@@ -41,6 +43,8 @@ import session_state  # noqa: E402
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
 RESUME_WINDOW = 60 * 60    # 전환 뒤 이 시간 안에만 재개를 보낸다 — 한참 뒤 쉬게 된 세션은 전환과 무관하다
 RESUME_TEXT = "이어서 진행해 주세요"
+WHY_OTHER_ORG = "다른 조직 계정의 대화라 복사 확인 창을 그대로 둠"
+WHY_DIALOG_FAILED = "복사 확인 창을 처리하지 못함"
 NO_TARGET = ("옮길 보조 계정이 없음", "옮길 다음 보조 계정이 없음")  # 전환이 필요한데 옮길 곳이 없는 decide 사유 — 이력에 한 번 남긴다
 HISTORY_KEEP = 200
 PCT_KEYS = ("switch_at", "secondary_max", "return_below")
@@ -394,11 +398,18 @@ def busy_agents(homes, default_home=None):
     return busy if ok else None
 
 
-def resume_skip_reason(item, managed_homes, other_homes, controller):
-    """재개를 보내지 않을 이유, 보내도 되면 None."""
+def _pinned_reason(item, managed_homes, other_homes):
     cfg_dir = _real(item.get("config_dir")) if item.get("config_dir") else None
     if cfg_dir and (cfg_dir in other_homes or ("/claude-profiles/" in cfg_dir and cfg_dir not in managed_homes)):
         return "다른 계정으로 고정된 세션"
+    return None
+
+
+def resume_skip_reason(item, managed_homes, other_homes, controller):
+    """재개를 보내지 않을 이유, 보내도 되면 None."""
+    pinned = _pinned_reason(item, managed_homes, other_homes)
+    if pinned:
+        return pinned
     level = session_state.close_level(item)
     if level == "busy":
         return "작업 중인 세션"
@@ -409,6 +420,26 @@ def resume_skip_reason(item, managed_homes, other_homes, controller):
         return "입력 줄을 읽지 못함"
     if draft:
         return "입력창에 쓰던 글이 있는 세션"
+    return None
+
+
+def _pins(accounts, d):
+    """켜진 폴더별 계정 고정(#913) 중 계정 폴더까지 풀린 규칙. 설정이 없거나 꺼져 있으면 []."""
+    import account_pin  # account_pin이 이 모듈을 가져오므로 순환을 피해 여기서 가져온다
+    cfg = account_pin.load(d)
+    if not cfg["enabled"]:
+        return []
+    return [r for r in account_pin.resolve(cfg, accounts) if r["status"] == "ok"]
+
+
+def pinned_reason(item, pins):
+    """세션 cwd가 고정 규칙에 걸리고 config_dir가 그 규칙의 계정 폴더면 재개하지 않을 이유, 아니면 None."""
+    if not pins or not item.get("config_dir"):
+        return None
+    import account_pin
+    rule = account_pin.match(pins, account_pin.candidates(item.get("cwd")))
+    if rule and _real(item["config_dir"]) == rule["home"]:
+        return "폴더에 고정된 계정 세션"
     return None
 
 
@@ -440,6 +471,43 @@ def _managed(cfg, accounts):
     return [a for a in (find_account(accounts, n) for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]) if a]
 
 
+def _same_org(rs):
+    a, b = rs.get("from_org"), rs.get("to_org")
+    return isinstance(a, str) and bool(a) and a == b
+
+
+def _through_dialog(controller, ref, rs):
+    """확인 창이 뜬 세션 — 같은 조직이면 '복사 후 계속'을 고르고 재개를 다시 보낸다. 보냈으면 None, 아니면 사유(#919).
+    조직이 다르거나 모르면 키를 하나도 보내지 않는다."""
+    if not _same_org(rs):
+        return WHY_OTHER_ORG
+    if not controller.accept_account_copy(ref):
+        return WHY_DIALOG_FAILED
+    if not controller.send_resume(ref, RESUME_TEXT):
+        return "보내지 못함"
+    if controller.dialog_after_send(ref):
+        return WHY_DIALOG_FAILED
+    return None
+
+
+def _try_resume(item, ref, rs, managed_homes, other_homes, controller):
+    """세션 하나에 재개를 보낸다. 보냈으면 None, 아니면 사유. 확인 창은 busy·입력 줄 검사보다 먼저 본다 —
+    창의 메뉴 커서를 입력 줄로 읽거나 창에 Enter를 보내면 기본 항목(Exit)이 골라진다."""
+    why = _pinned_reason(item, managed_homes, other_homes)
+    if why:
+        return why
+    if controller.account_dialog(ref):
+        return _through_dialog(controller, ref, rs)
+    why = resume_skip_reason(item, managed_homes, other_homes, controller)
+    if why:
+        return why
+    if not controller.send_resume(ref, RESUME_TEXT):
+        return "보내지 못함"
+    if controller.dialog_after_send(ref):
+        return _through_dialog(controller, ref, rs)
+    return None
+
+
 def resume(cfg, st, controller, accounts, sessions, d, now):
     sid = st.get("switch_id")
     at = st.get("last_switch_at")
@@ -452,6 +520,7 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
     rs.setdefault("skipped", {})
     managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
     other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
+    pins = _pins(accounts, d)
     seen = set()
     for item in sessions:
         if not _resumable(item, controller):
@@ -460,19 +529,14 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
         seen.add(ref)
         if ref not in rs["targets"] or ref in rs["sent"]:
             continue
-        why = resume_skip_reason(item, managed_homes, other_homes, controller)
-        if why:
-            if rs["skipped"].get(ref) != why:
-                rs["skipped"][ref] = why
-                record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
-            continue
-        if controller.send_resume(ref, RESUME_TEXT):
+        why = pinned_reason(item, pins) or _try_resume(item, ref, rs, managed_homes, other_homes, controller)
+        if why is None:
             rs["sent"].append(ref)
             rs["skipped"].pop(ref, None)
             record({"kind": "resume", "switch_id": sid, "terminal": ref}, d)
-        elif rs["skipped"].get(ref) != "보내지 못함":
-            rs["skipped"][ref] = "보내지 못함"
-            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "보내지 못함"}, d)
+        elif rs["skipped"].get(ref) != why:
+            rs["skipped"][ref] = why
+            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
     # 호스트가 세션을 다시 띄우며 참조가 바뀌었거나 세션이 사라진 대상 — 조용히 넘기지 않고 전환마다 한 번 남긴다(#818).
     for ref in rs["targets"]:
         if ref not in seen and ref not in rs["sent"] and ref not in rs["skipped"]:
@@ -547,6 +611,11 @@ def _run_locked(cfg, host, d, now):
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    try:
+        import account_pin
+        account_pin.refresh_cache(accounts, d)
+    except Exception:  # 고정 캐시를 쓰지 못해도 전환은 이어 간다
+        pass
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     note_manual(accounts, active, st, d, now)
@@ -576,7 +645,8 @@ def _run_locked(cfg, host, d, now):
             if primary and target["id"] == primary["id"]:
                 st["primary_resets_at"] = None
             st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
-                            "sent": [], "skipped": {}}
+                            "sent": [], "skipped": {},
+                            "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
                     "to": display(target["name"], target), "reason": why}, d)

@@ -555,4 +555,78 @@ for c in ko-show-effect ko-before-after ko-report ko-ab-request en-impact ko-tok
 done
 pass "harness-impact plugin skill"
 
+# compare --control (#871): 같은 데이터 폴더에서 하네스가 없는 다른 프로젝트의 세션을 대조군으로 모아
+# 대상의 "후" 기간과 같은 날짜 범위에서 모델별 지표 차이를 낸다. 대조군 경로는 내지 않고 수만 낸다.
+CTL_PROJ="$TEST_TMP/ctl-projects"
+mkdir -p "$CTL_PROJ/h/.ai-harness" "$CTL_PROJ/c1" "$CTL_PROJ/c2" "$CTL_PROJ/x1" "$CTL_PROJ/x2/.ai-harness"
+printf '%s\n' '{"project_id":"hsvc","level":"standard","initialized":"2026-10-01"}' >"$CTL_PROJ/h/.ai-harness/harness.json"
+printf '# AGENTS.md\n\nRun make test before committing.\n' >"$CTL_PROJ/c2/AGENTS.md"
+printf '# AGENTS.md\n\nRead .ai-harness/docs/code-conventions.md first.\n' >"$CTL_PROJ/x1/AGENTS.md"
+printf '%s\n' '{"project_id":"acme-x2","initialized":"2026-09-01"}' >"$CTL_PROJ/x2/.ai-harness/harness.json"
+ctl_session() { # data sid project cwd date turns minutes model [extra-json]
+  local data="$1" sid="$2" project="$3" cwd="$4" d="$5" turns="$6" min="$7" model="$8" extra="${9:-}"
+  [[ -n "$extra" ]] || extra='{}'
+  mkdir -p "$data/events"
+  jq -cn --arg sid "$sid" --arg p "$project" --arg cwd "$cwd" --arg d "$d" --argjson t "$turns" --argjson min "$min" \
+    --arg m "$model" --argjson x "$extra" '{v:3, src:"claude", sid:$sid, project:$p, kind:"session", cwd:$cwd,
+      started:($d+"T01:00:00Z"), ended:(($d+"T01:00:00Z" | fromdateiso8601) + $min * 60 | todate), turns:$t, model:$m} + $x' \
+    >"$data/events/claude-$sid.jsonl"
+}
+ctl_target() { # data — 대상 H: 후 기간 opus 3(60분)·sonnet 1(45분)
+  local i
+  for i in 1 2 3; do ctl_session "$1" "h$i" hsvc "$CTL_PROJ/h" "2026-10-1$i" 8 60 claude-opus-5-5; done
+  ctl_session "$1" h4 hsvc "$CTL_PROJ/h" 2026-10-14 8 45 claude-sonnet-5-5
+}
+CTL_DATA="$TEST_TMP/impact-ctl-data"
+ctl_target "$CTL_DATA"
+seed_correction_digest "$CTL_DATA" "$CTL_DATA/events/claude-h1.jsonl" 2
+# 대조군 opus 20(C1 12·C2 8, 30분)과 sonnet 3.
+for i in $(seq 1 12); do ctl_session "$CTL_DATA" "c1o$i" acme-c1 "$CTL_PROJ/c1" 2026-10-05 6 30 claude-opus-5-5; done
+for i in $(seq 1 8); do ctl_session "$CTL_DATA" "c2o$i" acme-c2 "$CTL_PROJ/c2" 2026-10-20 6 30 claude-opus-5-5; done
+for i in 1 2 3; do ctl_session "$CTL_DATA" "c2s$i" acme-c2 "$CTL_PROJ/c2" 2026-10-21 6 20 claude-sonnet-5-5; done
+seed_correction_digest "$CTL_DATA" "$CTL_DATA/events/claude-c1o1.jsonl" 1
+# 제외: 하네스 AGENTS.md(X1)·harness.json(X2)·대상 루트·기간 밖·없는 cwd·빈 cwd·internal.
+ctl_session "$CTL_DATA" x1a acme-x1 "$CTL_PROJ/x1" 2026-10-06 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" x2a acme-x2 "$CTL_PROJ/x2" 2026-10-06 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" hold hsvc-old "$CTL_PROJ/h" 2026-10-06 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" c1old acme-c1 "$CTL_PROJ/c1" 2026-09-15 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" gone acme-gone "$CTL_PROJ/no-such" 2026-10-06 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" nocwd acme-nocwd "" 2026-10-06 6 30 claude-opus-5-5
+ctl_session "$CTL_DATA" c1int acme-c1 "$CTL_PROJ/c1" 2026-10-06 6 30 claude-opus-5-5 '{"internal":true}'
+
+CTL_JSON="$(HARNESS_METRICS_DIR="$CTL_DATA" "$ROOT/scripts/impact.sh" compare --root "$CTL_PROJ/h" --control --today 2026-10-30)"
+assert_eq "true" "$(jq -r '.control.since == .periods.after.since and .control.until == .periods.after.until' <<<"$CTL_JSON")" \
+  "control uses the target's after period"
+assert_eq "23 2 null 20" "$(jq -r '.control | "\(.sessions) \(.projects) \(.warning) \(.threshold)"' <<<"$CTL_JSON")" \
+  "control counts only non-harness projects' in-period sessions"
+assert_eq "30 60 30" "$(jq -r '.control.models["claude-opus-5-5"] | "\(.diff.minutes_median) \(.target.minutes_median) \(.control.minutes_median)"' <<<"$CTL_JSON")" \
+  "control diff is target minus control per model"
+assert_eq "1" "$(jq -r '.control.models["claude-opus-5-5"].diff.corrections_per_session' <<<"$CTL_JSON")" \
+  "control diff covers corrections per digested session"
+assert_eq "null low_sample 3 1" "$(jq -r '.control.models["claude-sonnet-5-5"] | "\(.diff) \(.warning) \(.control.sessions) \(.target.sessions)"' <<<"$CTL_JSON")" \
+  "a model with too few control sessions has no diff"
+case "$CTL_JSON" in *"$CTL_PROJ"/c*) fail "control output must not carry other project paths" ;; esac
+pass "impact compare --control collects a no-harness control group"
+
+# 대조군 전체가 기준 미만이면 표본 부족을 적고 차이를 내지 않는다.
+CTL_LOW="$TEST_TMP/impact-ctl-low"
+ctl_target "$CTL_LOW"
+for i in $(seq 1 5); do ctl_session "$CTL_LOW" "c1o$i" acme-c1 "$CTL_PROJ/c1" 2026-10-05 6 30 claude-opus-5-5; done
+CTL_LOW_JSON="$(HARNESS_METRICS_DIR="$CTL_LOW" "$ROOT/scripts/impact.sh" compare --root "$CTL_PROJ/h" --control --today 2026-10-30)"
+assert_eq "low_sample 5 1 true" "$(jq -r '.control | "\(.warning) \(.sessions) \(.projects) \([.models[].diff] | all(. == null))"' <<<"$CTL_LOW_JSON")" \
+  "a small control group warns and leaves every diff out"
+pass "impact compare --control warns on a small control group"
+
+# --control이 없으면 출력은 그대로다. 플래그는 값을 받지 않고, 모르는 인자는 여전히 exit 2.
+CTL_PLAIN="$(HARNESS_METRICS_DIR="$CTL_DATA" "$ROOT/scripts/impact.sh" compare --root "$CTL_PROJ/h" --today 2026-10-30)"
+assert_eq "false" "$(jq -r 'has("control")' <<<"$CTL_PLAIN")" "compare without --control has no control key"
+assert_eq "false" "$(jq -r 'has("control")' <<<"$IMPACT_JSON")" "the existing compare output has no control key"
+assert_eq "$(jq -S 'del(.generated_at)' <<<"$CTL_PLAIN")" "$(jq -S 'del(.control, .generated_at)' <<<"$CTL_JSON")" \
+  "--control only appends the control key"
+CTL_RC=0; HARNESS_METRICS_DIR="$CTL_DATA" "$ROOT/scripts/impact.sh" compare --root "$CTL_PROJ/h" --control --bogus >/dev/null 2>&1 || CTL_RC=$?
+assert_eq "2" "$CTL_RC" "compare still rejects unknown arguments"
+assert_contains "$(sed -n '2,14p' "$ROOT/scripts/impact.sh")" "--control" "impact usage documents --control"
+assert_contains "$IMPACT_SKILL_CONTENT" "--control" "harness-impact mentions --control"
+pass "impact compare without --control is unchanged"
+
 finish_tests
