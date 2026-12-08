@@ -8,6 +8,19 @@
 
 ## Unreleased
 
+## v0.120.0 (2026-12-08)
+### 새 기능
+
+- feature 러너: Brief가 새 화면으로 판단하면 시안 2~3개를 실행 디렉터리(`design-options/`)에 HTML·캡처로 그리고, 사람이 띄운 실행은 결정 대기(`resume --decide DESIGN=<KEY>`)로 시안을 고르며, 무인 실행은 추천 시안으로 진행하고 PR 본문에 이유와 고르지 않은 시안 캡처를 남긴다 (#882)
+- `stats.sh --export <file>`로 기간 집계를 경로·문구·세션 id 없이 JSON 한 파일로 내보내고, `stats.sh --import <file>...`로 여러 사람의 파일을 합쳐 팀 단위 리포트를 볼 수 있습니다. 형식이 다르거나 깨진 파일은 경고 후 건너뜁니다. (#883)
+- ga: 서비스 계정 키가 없으면 gcloud 개인 로그인(Application Default Credentials)으로 GA를 조회한다. `gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform`로 로그인하면 되고, 어느 인증도 없으면 두 방법을 안내하고 exit 2로 끝난다. #884
+- `scripts/framework-traps.sh --root <dir>`가 Spring 설정에서 기본 트랜잭션 매니저로 등록된 `ChainedTransactionManager`(`@Primary` 또는 빈 이름 `transactionManager`)를 찾아 함정 id와 설정 파일 경로를 JSON으로 낸다. 함정 정의는 `scripts/framework-traps/<id>.json` 한 파일씩이다 (#885)
+- **macOS에서 러너가 도는 동안 노트북을 덮어도 잠들지 않게 할 수 있다** — `/ai-harness:setup`의 keep-awake를 고르면 러너가 하나라도 도는 동안 `pmset -a disablesleep 1`을 걸고, 러너가 모두 끝나거나 배터리 20% 미만·과열이면 자동으로 되돌리며, 재부팅 뒤 로그인하면 남은 설정을 정리합니다. sudoers에는 `pmset -a disablesleep 0|1` 두 명령만 허용하고 제거는 `setup.sh keep-awake remove`입니다. 고르지 않으면 아무것도 설치되지 않으며 Linux·Windows는 지원하지 않습니다. (#888)
+
+### 동작 변경
+
+- 그래프 러너: 승인 전에 Bash를 쓰는 노드(bug-fix 재현, review 검사, polish 측정 등)가 돈 실행은 대화의 "승인"을 받지 않고 터미널 `approve`로만 승인한다. 안내 문구가 이유를 알린다. #894
+
 ## v0.119.0 (2026-12-08)
 ### 업데이트 후 해야 할 일
 
