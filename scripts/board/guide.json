@@ -127,5 +127,81 @@
         { "id": "agents/harvest-reviewer", "since": "0.47.0", "title": "개선안 검토 에이전트", "summary": "자동 개선이 확정한 개선안을 반영 전에 독립적으로 검토합니다. 자동 개선 안에서만 씁니다." }
       ]
     }
+  ],
+  "tips": [
+    {
+      "id": "auto-pr",
+      "title": "자동으로 올라온 PR 처리",
+      "lines": [
+        "sync PR(브랜치 `harness-sync-<버전>`)은 최신 버전 하나만 봅니다. 아무도 손대지 않은 옛 sync PR은 새 PR이 열릴 때 자동으로 닫힙니다.",
+        "사람이 리뷰 중인 옛 sync PR이 있으면 새 sync는 `sync_pr_in_review`로 건너뜁니다. 옛 PR을 병합하거나 닫아야 다음 버전이 올라옵니다.",
+        "harvest PR은 본문의 `## 독립 검토` 절을 보고 판단합니다. 기준 브랜치에 이미 반영됐거나 충돌하면 닫습니다.",
+        "검증을 통과하는 PR만 자동으로 병합하려면 하네스 설정에서 `HM_SYNC_AUTO_MERGE`·`HM_HARVEST_AUTO_MERGE`를 켭니다."
+      ],
+      "links": [
+        {
+          "label": "자동 sync",
+          "doc": "docs/automation.md#auto-sync"
+        },
+        {
+          "label": "자동 harvest",
+          "doc": "docs/automation.md#auto-harvest"
+        },
+        {
+          "label": "자동 병합",
+          "doc": "docs/automation.md#auto-merge"
+        }
+      ]
+    },
+    {
+      "id": "issue-auto",
+      "title": "이슈 감시 큐(issue-auto) 쓰기",
+      "lines": [
+        "큐에 넣으려면 이슈에 `harness:auto`를 붙입니다. 허용 작성자의 이슈는 라벨 없이도 들어갑니다.",
+        "빼려면 `harness:skip`이나 제외 라벨(기본 `in-progress`·`in-review`·`blocked`·`needs-human`)을 붙입니다.",
+        "다시 돌리려면 `harness:retry`를 붙입니다. 한 번 재판정되면 이 라벨은 떨어집니다.",
+        "상태 라벨은 `harness:queued`→`working`→`pr-open`→`needs-review`→`done`, 막히면 `needs-decision`·`needs-info`·`failed`입니다. Jira는 접두어가 `harness-`입니다.",
+        "`needs-decision`이면 허용 작성자가 코멘트 `/harness D1 A`로 답합니다. `needs-info`면 본문에 `## 수용 기준`을 적고 `harness:retry`를 붙입니다."
+      ],
+      "links": [
+        {
+          "label": "이슈 감시 큐",
+          "doc": "docs/automation.md#issue-auto"
+        },
+        {
+          "label": "이슈 소스 설정",
+          "doc": "docs/configuration.md#issue-source"
+        }
+      ]
+    },
+    {
+      "id": "stuck",
+      "title": "막혔을 때",
+      "lines": [
+        "러너가 멈추면 `workflow-driver.sh status`로 노드와 사유를 보고, 원인을 고친 뒤 `resume`으로 잇습니다(10 승인 대기·20 사람 판단·30 미완료).",
+        "실행 중인 런을 멈출 때는 `workflow-driver.sh stop --run <id>`만 씁니다.",
+        "sync PR이 충돌하면 그 PR을 닫고 저장소에서 `/ai-harness:harness-init --sync`로 직접 맞춥니다.",
+        "`[PR delivery guard]`에 막히면 커밋한 뒤 `/review`로 잇거나, 하네스 설정에서 그 저장소의 단계를 `pr`로 바꿉니다.",
+        "DB 스캔 가드에 막히면 information_schema 조회에 스키마 조건(`table_schema = '<스키마>'`)을 붙입니다."
+      ],
+      "links": [
+        {
+          "label": "러너",
+          "doc": "docs/workflows.md#feature-driver"
+        },
+        {
+          "label": "직접 sync",
+          "doc": "docs/workflows.md#project-sync"
+        },
+        {
+          "label": "PR delivery guard",
+          "doc": "docs/guards-and-data.md#pr-delivery-guard"
+        },
+        {
+          "label": "DB 스캔 가드",
+          "doc": "docs/guards-and-data.md#db-scan-guard"
+        }
+      ]
+    }
   ]
 }

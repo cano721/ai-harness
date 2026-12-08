@@ -14,7 +14,7 @@ sys.path.insert(0, sys.argv[1] + "/scripts/board")
 import guide
 root = sys.argv[1]
 cov = guide.coverage(root)
-assert cov == {"unlisted": [], "stale": []}, cov
+assert cov == {"unlisted": [], "stale": [], "tips": []}, cov
 st = guide.state(root)
 assert st["ok"] is True
 items = {i["id"]: i for g in st["groups"] for i in g["items"]}
@@ -42,7 +42,7 @@ import sys
 sys.path.insert(0, sys.argv[1] + "/scripts/board")
 import guide
 root, gpath = sys.argv[2], sys.argv[2] + "/guide.json"
-assert guide.coverage(root, gpath) == {"unlisted": ["skills/newbie"], "stale": ["skills/gone"]}, guide.coverage(root, gpath)
+assert guide.coverage(root, gpath) == {"unlisted": ["skills/newbie"], "stale": ["skills/gone"], "tips": []}, guide.coverage(root, gpath)
 st = guide.state(root, gpath)
 ids = [i["id"] for g in st["groups"] for i in g["items"]]
 assert ids == ["skills/known", "skills/newbie"], ids
@@ -497,5 +497,66 @@ BVER_MD="$(sed -n '/^  function mdInline(/,/^  }/p' "$ROOT/scripts/board/templat
 [[ "$BVER_MD" != *innerHTML* ]] || fail "inline markdown must not use innerHTML"
 assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "바뀐 것" "board skill documents the version notes"
 pass "harness board guide: version notes since the seen version, confirm, sidebar badge, new-feature badges (#439)"
+
+# 운영 팁(#893): guide.json의 tips가 자동 PR 처리·이슈 감시 큐·막혔을 때 대처를 3~5줄로 보이고 docs 절로 잇는다.
+# coverage()가 줄 수·줄 길이·docs/ 링크·앵커 실재를 검사하고, 깨진 팁은 state()에서 빠진다.
+python3 -I -B -c '
+import json, os, re, sys
+sys.path.insert(0, sys.argv[1] + "/scripts/board")
+import guide
+root = sys.argv[1]
+st = guide.state(root)
+tips = st["tips"]
+assert [t["id"] for t in tips] == ["auto-pr", "issue-auto", "stuck"], [t["id"] for t in tips]
+for t in tips:
+    assert t["title"], t
+    assert 3 <= len(t["lines"]) <= 5, t
+    assert all(l.strip() and len(l) <= 140 for l in t["lines"]), t
+    assert t["links"], t
+    for l in t["links"]:
+        assert l["label"] and l["href"].startswith("https://github.com/cano721/ai-harness/blob/main/docs/"), l
+        doc, _, anchor = l["href"][len(guide.DOCS_BASE):].partition("#")
+        assert anchor, l
+        assert ("<a id=\"%s\">" % anchor) in open(os.path.join(root, doc), encoding="utf-8").read(), l
+text = "\n".join(l for t in tips for l in t["lines"])
+for word in ("harness:auto", "harness:skip", "harness:retry", "/harness D1 A", "## 수용 기준", "harness-", "resume", "status", "harness-sync-"):
+    assert word in text, word
+raw = json.load(open(root + "/scripts/board/guide.json", encoding="utf-8"))
+assert all(l["doc"].startswith("docs/") for t in raw["tips"] for l in t["links"]), raw["tips"]
+' "$ROOT" || fail "guide tips cover auto PRs, the issue queue and getting unstuck, 3-5 lines each, linked to existing docs anchors"
+BTIPS_ROOT="$TEST_TMP/tips-root"
+mkdir -p "$BTIPS_ROOT/docs"
+printf '# 자동화\n\n<a id="auto-sync"></a>\n## 자동 sync\n' >"$BTIPS_ROOT/docs/automation.md"
+printf 'readme\n' >"$BTIPS_ROOT/README.md"
+jq -n '{groups:[], tips:[
+  {id:"ok", title:"정상", lines:["하나","둘","셋"], links:[{label:"자동 sync", doc:"docs/automation.md#auto-sync"}]},
+  {id:"short", title:"두 줄", lines:["하나","둘"], links:[{label:"자동 sync", doc:"docs/automation.md#auto-sync"}]},
+  {id:"noanchor", title:"없는 앵커", lines:["하나","둘","셋"], links:[{label:"없음", doc:"docs/automation.md#missing"}]},
+  {id:"outside", title:"docs 밖", lines:["하나","둘","셋"], links:[{label:"README", doc:"README.md"}]}]}' >"$BTIPS_ROOT/guide.json"
+python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts/board")
+import guide
+root, gpath = sys.argv[2], sys.argv[2] + "/guide.json"
+probs = guide.coverage(root, gpath)["tips"]
+for tid in ("short", "noanchor", "outside"):
+    assert [p for p in probs if p.startswith(tid + ":")], (tid, probs)
+assert not [p for p in probs if p.startswith("ok:")], probs
+assert [t["id"] for t in guide.state(root, gpath)["tips"]] == ["ok"], guide.state(root, gpath)["tips"]
+assert guide.state(root, gpath)["tips"][0]["links"] == [{"label": "자동 sync", "href": guide.DOCS_BASE + "docs/automation.md#auto-sync"}]
+' "$ROOT" "$BTIPS_ROOT" || fail "broken tips (two lines, missing anchor, link outside docs/) are reported by coverage and left out of state"
+BGUIDE_PORT="$(free_port)"
+BTIPS_URL="$(bguide_sh open | jq -r '.url')"
+BTIPS_JSON="$(curl -s "http://127.0.0.1:$BGUIDE_PORT/guide?t=${BTIPS_URL#*t=}")"
+assert_eq "auto-pr issue-auto stuck" "$(jq -r '[.tips[].id] | join(" ")' <<<"$BTIPS_JSON")" "the guide endpoint serves the tips in order"
+assert_eq "true" "$(jq -r '[.tips[].links[].href | startswith("https://github.com/") and contains("#")] | all' <<<"$BTIPS_JSON")" "tip links are GitHub docs URLs with an anchor"
+assert_eq "true" "$(bguide_sh stop | jq -r '.stopped')" "tips board stops"
+BTIPS_FN="$(sed -n '/---- 하네스 안내 ----/,/---- 레퍼런스 보드 ----/p' "$ROOT/scripts/board/template.html")"
+assert_contains "$BTIPS_FN" "function guideTips(" "the guide renders the tips section"
+assert_contains "$BTIPS_FN" "guideFlow(), guideTips()" "tips come right after the flow"
+assert_contains "$BTIPS_FN" "id = 'guide-tips'" "the tips section has its own heading id"
+assert_contains "$BTIPS_FN" "textLink(" "tip links open the docs in a new window"
+assert_contains "$(<"$ROOT/docs/board.md")" "운영 팁" "board docs mention the tips"
+pass "harness board guide: operation tips for auto PRs, the issue queue and getting unstuck, checked against docs anchors (#893)"
 
 finish_tests
