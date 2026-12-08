@@ -23,6 +23,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
 - 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
+- 폴더별 계정 고정(#913, account_pin.py): 실행마다 이미 읽은 계정 목록으로 고정 캐시를 다시 쓰고, 세션 cwd(원본 저장소 기준 경로 포함)가
+  켜진 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
@@ -421,6 +423,26 @@ def resume_skip_reason(item, managed_homes, other_homes, controller):
     return None
 
 
+def _pins(accounts, d):
+    """켜진 폴더별 계정 고정(#913) 중 계정 폴더까지 풀린 규칙. 설정이 없거나 꺼져 있으면 []."""
+    import account_pin  # account_pin이 이 모듈을 가져오므로 순환을 피해 여기서 가져온다
+    cfg = account_pin.load(d)
+    if not cfg["enabled"]:
+        return []
+    return [r for r in account_pin.resolve(cfg, accounts) if r["status"] == "ok"]
+
+
+def pinned_reason(item, pins):
+    """세션 cwd가 고정 규칙에 걸리고 config_dir가 그 규칙의 계정 폴더면 재개하지 않을 이유, 아니면 None."""
+    if not pins or not item.get("config_dir"):
+        return None
+    import account_pin
+    rule = account_pin.match(pins, account_pin.candidates(item.get("cwd")))
+    if rule and _real(item["config_dir"]) == rule["home"]:
+        return "폴더에 고정된 계정 세션"
+    return None
+
+
 def _busy(sessions):
     return [i for i in sessions if i.get("live") and session_state.close_level(i) == "busy"]
 
@@ -498,6 +520,7 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
     rs.setdefault("skipped", {})
     managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
     other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
+    pins = _pins(accounts, d)
     seen = set()
     for item in sessions:
         if not _resumable(item, controller):
@@ -506,7 +529,7 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
         seen.add(ref)
         if ref not in rs["targets"] or ref in rs["sent"]:
             continue
-        why = _try_resume(item, ref, rs, managed_homes, other_homes, controller)
+        why = pinned_reason(item, pins) or _try_resume(item, ref, rs, managed_homes, other_homes, controller)
         if why is None:
             rs["sent"].append(ref)
             rs["skipped"].pop(ref, None)
@@ -588,6 +611,11 @@ def _run_locked(cfg, host, d, now):
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    try:
+        import account_pin
+        account_pin.refresh_cache(accounts, d)
+    except Exception:  # 고정 캐시를 쓰지 못해도 전환은 이어 간다
+        pass
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     note_manual(accounts, active, st, d, now)
