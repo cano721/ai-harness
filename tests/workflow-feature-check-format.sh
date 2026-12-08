@@ -105,4 +105,18 @@ grep -q "check failed: false (exit 1" "$(run_dir)/progress.log" || fail "the exi
 assert_eq "0" "$(jq -s '[.[][] | select(has("hint"))] | length' "$(run_dir)"/*.checks.json)" "checks.json has no hint for exit 1"
 pass "an exit 127 check leaves a format hint in the log and checks.json, exit 1 does not (#376)"
 
+# 8. 여러 줄 --check 하나는 줄마다가 아니라 통째로 bash -c 한 번에 돈다(#549). 줄 단위로 돌리면 if·fi가 갈라져 exit 2로 실패한다.
+CF_ML_COUNT="$TEST_TMP/cf-multiline.count"
+CF_ML_CHECK="if true; then
+  echo once >>'$CF_ML_COUNT'
+fi"
+start_and_approve cf_multiline --check "$CF_ML_CHECK"
+assert_eq "$(jq -cn --arg c "$CF_ML_CHECK" '[$c]')" "$(run_state '.cli_checks | tojson')" "the multi-line --check stays one cli_checks entry"
+assert_eq "1" "$(wc -l <"$CF_ML_COUNT" | tr -d ' ')" "the multi-line check ran exactly once"
+CF_ML_RAN="$(jq -s -c --arg c "$CF_ML_CHECK" '[.[][] | select(.command == $c and (.reused | not) and (.skipped | not)) | .exit]' "$(run_dir)"/*.checks.json)"
+assert_eq "[0]" "$CF_ML_RAN" "checks.json has one entry with the whole multi-line command and exit 0"
+assert_eq "0" "$(jq -s '[.[][] | select(.exit == 2)] | length' "$(run_dir)"/*.checks.json)" "no line of the check ran on its own"
+[[ "$(brief_history)" != *repair* ]] || fail "the run went to repair: $(brief_history)"
+pass "a multi-line --check runs once as a whole and is recorded as written (#549)"
+
 finish_tests
