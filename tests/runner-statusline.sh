@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 회귀 테스트 — 조율 세션 상태 표시줄 러너 요약(#810): scripts/runner-statusline.sh on|off|status|render|refresh,
-# 원래 상태 표시줄 보존, handsfree 상태 표시줄과 공존(handsfree CLI를 실제로 부른다), refreshInterval, session-start의 shim 갱신.
+# 원래 상태 표시줄 보존, handsfree 상태 표시줄과 공존(handsfree CLI를 실제로 부른다), refreshInterval, session-start의 shim 갱신,
+# 지금 세션의 Claude 계정 칸(#912).
 # 실행: bash tests/run.sh runner-statusline
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -13,16 +14,20 @@ SHIM="$RS_DATA/runner-statusline/bin/statusline"
 ORIG="$RS_DATA/runner-statusline/statusline.orig"
 HF_SHIM="$RS_DATA/handsfree/bin/statusline"
 HF_ORIG="$RS_DATA/handsfree/statusline.orig"
-mkdir -p "$RS_DATA"
+RS_HOME="$TEST_TMP/home"
+mkdir -p "$RS_DATA" "$RS_HOME"
+# 상태 표시줄을 그리는 호출은 HOME을 fixture로, CLAUDE_CONFIG_DIR·HM_STATUSLINE_ACCOUNT를 비운다 —
+# 개발자의 실제 ~/.claude.json 계정이 출력에 새거나 정확 비교 단언을 깨지 않게(#912).
+rs_env() { env -u CLAUDE_CONFIG_DIR -u HM_STATUSLINE_ACCOUNT HOME="$RS_HOME" HM_DATA_DIR="$RS_DATA" "$@"; }
 
 rs() { # [args...] → RS_RC, RS_OUT, RS_ERR (스크립트 경로는 RS_SCRIPT로 바꿀 수 있다)
   RS_RC=0
-  RS_OUT="$(HM_DATA_DIR="$RS_DATA" HARNESS_CLAUDE_SETTINGS="$RS_SETTINGS" bash "${RS_SCRIPT:-$RS}" "$@" 2>"$TEST_TMP/rs.err")" || RS_RC=$?
+  RS_OUT="$(rs_env HARNESS_CLAUDE_SETTINGS="$RS_SETTINGS" bash "${RS_SCRIPT:-$RS}" "$@" 2>"$TEST_TMP/rs.err")" || RS_RC=$?
   RS_ERR="$(<"$TEST_TMP/rs.err")"
 }
 hf() { HM_DATA_DIR="$RS_DATA" HANDSFREE_CLAUDE_SETTINGS="$RS_SETTINGS" python3 "$ROOT/scripts/handsfree/handsfree" "$@" >/dev/null; }
 show() { # command → Claude Code가 상태 표시줄 명령을 부르듯 stdin JSON을 넘겨 실행한 출력
-  printf '{}' | HM_DATA_DIR="$RS_DATA" HM_FEATURE_RUNS_DIR="$RS_RUNS" sh -c "$1"
+  printf '{}' | rs_env HM_FEATURE_RUNS_DIR="$RS_RUNS" sh -c "$1"
 }
 cmd_now() { jq -r '.statusLine.command // ""' "$RS_SETTINGS"; }
 base_settings() { jq -n '{model:"x", statusLine:{type:"command", command:"echo base-line", padding:1}}' >"$RS_SETTINGS"; }
@@ -33,7 +38,7 @@ add_run() { # 승인 대기 런 하나를 runs 루트에 만든다
   printf '12:00:00 step\n' >"$RS_RUNS/repo-00000000/r7/progress.log"
   python3 -I -c 'import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))' "$RS_RUNS/repo-00000000/r7/progress.log"
 }
-summary() { HM_FEATURE_RUNS_DIR="$RS_RUNS" bash "$ROOT/templates/workflow-driver/workflow-driver.sh" ps --line; }
+summary() { rs_env HM_FEATURE_RUNS_DIR="$RS_RUNS" bash "$ROOT/templates/workflow-driver/workflow-driver.sh" ps --line; }
 
 # S1(A9·A15). on은 원래 명령을 보관하고 shim으로 바꾸며 다른 키를 지킨다. 런이 없으면 원래 줄만, 있으면 요약 | 원래 줄.
 base_settings
@@ -156,5 +161,117 @@ rs refresh
 assert_not_file "$SHIM" "refresh writes no shim when the summary is off"
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" 'runner-statusline.sh" refresh' "session start refreshes an existing shim"
 pass "the shim survives a missing plugin path and refresh follows the current path"
+
+# ---- 계정 칸(#912): render는 "러너 요약 | 계정 | 원래 출력", 빈 칸은 뺀다 ----
+RS_CFG="$TEST_TMP/cfg"
+mkdir -p "$RS_CFG"
+acct() { jq -n --arg e "$2" '{oauthAccount:{emailAddress:$e}}' >"$1/.claude.json"; } # 폴더 이메일
+render() { # [VAR=값...] → RS_RC·RS_OUT·RS_ERR. shim처럼 stdin {}로 render를 부른다(셸은 RS_BASH로 바꿀 수 있다)
+  RS_RC=0
+  RS_OUT="$(printf '{}' | rs_env HM_FEATURE_RUNS_DIR="$RS_RUNS" "$@" "${RS_BASH:-bash}" "$RS" render 2>"$TEST_TMP/rs.err")" || RS_RC=$?
+  RS_ERR="$(<"$TEST_TMP/rs.err")"
+}
+mentions() { # 문자열 이메일 → 출현 수
+  local s="$1" n=0
+  while [[ "$s" == *"$2"* ]]; do n=$((n + 1)); s="${s#*"$2"}"; done
+  printf '%s' "$n"
+}
+rm -rf "$RS_DATA/runner-statusline" "$RS_RUNS"
+base_settings
+rs on
+
+# S8(A1·A2). shim이 켜져 있고 설정이 없으면 CLAUDE_CONFIG_DIR의 .claude.json 계정 이메일이 원래 줄 앞에 한 번 붙는다.
+# CLAUDE_CONFIG_DIR가 없으면 홈의 .claude.json(~/.claude/.claude.json이 아니다)을 읽는다.
+acct "$RS_CFG" user@example.com
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "0" "$RS_RC" "render exits 0 ($RS_ERR)"
+assert_eq "user@example.com | base-line" "$RS_OUT" "the account sits before the original line"
+assert_eq "1" "$(mentions "$RS_OUT" user@example.com)" "the account shows once"
+acct "$RS_HOME" other@example.com
+mkdir -p "$RS_HOME/.claude"
+acct "$RS_HOME/.claude" wrong@example.com
+render
+assert_eq "other@example.com | base-line" "$RS_OUT" "without CLAUDE_CONFIG_DIR the home .claude.json account shows"
+rm -rf "$RS_HOME/.claude.json" "$RS_HOME/.claude"
+pass "S8 render shows the session account from CLAUDE_CONFIG_DIR or the home .claude.json"
+
+# S9(A3·A6). 계정을 읽지 못하면(파일 없음·oauthAccount 없음·emailAddress null·깨진 JSON·디렉터리) 계정 기능 이전 출력과 바이트가 같고
+# 종료 0, stderr는 비어 있다.
+add_run
+RS_SUMMARY="$(summary)"
+for fx in none no-oauth null-email broken dir; do
+  rm -rf "${RS_CFG:?}/.claude.json"
+  case "$fx" in
+    no-oauth) printf '{"userID":"x"}' >"$RS_CFG/.claude.json" ;;
+    null-email) printf '{"oauthAccount":{"emailAddress":null}}' >"$RS_CFG/.claude.json" ;;
+    broken) printf '{oops' >"$RS_CFG/.claude.json" ;;
+    dir) mkdir "$RS_CFG/.claude.json" ;;
+  esac
+  render CLAUDE_CONFIG_DIR="$RS_CFG"
+  assert_eq "0||$RS_SUMMARY | base-line" "$RS_RC|$RS_ERR|$RS_OUT" "$fx: with a run the output is unchanged"
+  rm -rf "$RS_RUNS"
+  render CLAUDE_CONFIG_DIR="$RS_CFG"
+  assert_eq "0||base-line" "$RS_RC|$RS_ERR|$RS_OUT" "$fx: without a run the output is unchanged"
+  add_run
+done
+rm -rf "${RS_CFG:?}/.claude.json" "$RS_RUNS"
+pass "S9 an unreadable account leaves the output as before without errors"
+
+# S10(A4). 원래 출력에 같은 이메일이 있으면 계정 칸을 빼 두 번 나오지 않는다.
+acct "$RS_CFG" user@example.com
+printf 'echo "acct user@example.com"' >"$ORIG"
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "acct user@example.com" "$RS_OUT" "the original line already names the account"
+assert_eq "1" "$(mentions "$RS_OUT" user@example.com)" "the account is not repeated"
+printf 'echo base-line' >"$ORIG"
+pass "S10 the account is not repeated when the original line has it"
+
+# S11(A5). HM_STATUSLINE_ACCOUNT=0이면 계정 칸이 없다: ~/.ai-harness/config(export·따옴표 허용) 또는 환경변수. config가 환경변수보다 먼저다.
+for line in 'HM_STATUSLINE_ACCOUNT=0' 'export HM_STATUSLINE_ACCOUNT="0"' "HM_STATUSLINE_ACCOUNT='0'  # off"; do
+  printf '%s\n' "$line" >"$RS_DATA/config"
+  render CLAUDE_CONFIG_DIR="$RS_CFG"
+  assert_eq "base-line" "$RS_OUT" "config '$line' hides the account"
+done
+printf 'HM_STATUSLINE_ACCOUNT=0\nHM_STATUSLINE_ACCOUNT=1\n' >"$RS_DATA/config"
+render CLAUDE_CONFIG_DIR="$RS_CFG" HM_STATUSLINE_ACCOUNT=0
+assert_eq "user@example.com | base-line" "$RS_OUT" "the last config line wins over the environment"
+rm -f "$RS_DATA/config"
+render CLAUDE_CONFIG_DIR="$RS_CFG" HM_STATUSLINE_ACCOUNT=0
+assert_eq "base-line" "$RS_OUT" "the environment HM_STATUSLINE_ACCOUNT=0 hides the account"
+pass "S11 HM_STATUSLINE_ACCOUNT=0 turns the account off"
+
+# S12(A7). 순서는 러너 요약 | 계정 | 원래 출력. 빈 칸은 빼고 구분자를 겹치거나 앞뒤에 붙이지 않는다.
+add_run
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "$RS_SUMMARY | user@example.com | base-line" "$RS_OUT" "summary, account, original line"
+: >"$ORIG"
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "$RS_SUMMARY | user@example.com" "$RS_OUT" "without an original line: summary | account"
+rm -rf "$RS_RUNS"
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "user@example.com" "$RS_OUT" "only the account"
+printf 'echo base-line' >"$ORIG"
+pass "S12 render orders summary, account, original line and drops empty parts"
+
+# S13(A8). 통과 모드(disabled)는 요약 없이 원래 줄만이라 계정 칸도 내지 않는다.
+add_run
+: >"$RS_DATA/runner-statusline/disabled"
+render CLAUDE_CONFIG_DIR="$RS_CFG"
+assert_eq "base-line" "$RS_OUT" "pass-through prints only the original line"
+rm -f "$RS_DATA/runner-statusline/disabled"
+rm -rf "$RS_RUNS"
+pass "S13 pass-through mode shows no account"
+
+# S14(A9). macOS /bin/bash 3.2로도 같은 출력, stderr 없음.
+if [[ -x /bin/bash ]] && [[ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" == 3 ]]; then
+  RS_BASH=/bin/bash render CLAUDE_CONFIG_DIR="$RS_CFG"
+  assert_eq "0||user@example.com | base-line" "$RS_RC|$RS_ERR|$RS_OUT" "bash 3.2 renders the account"
+  printf 'HM_STATUSLINE_ACCOUNT="0"\n' >"$RS_DATA/config"
+  RS_BASH=/bin/bash render CLAUDE_CONFIG_DIR="$RS_CFG"
+  assert_eq "0||base-line" "$RS_RC|$RS_ERR|$RS_OUT" "bash 3.2 reads the config switch"
+  rm -f "$RS_DATA/config"
+  pass "S14 render works on bash 3.2"
+fi
+rs off
 
 finish_tests

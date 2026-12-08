@@ -392,6 +392,7 @@ bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status
 
 - `on`은 지금 `statusLine.command`를 `~/.ai-harness/runner-statusline/statusline.orig`에 보관하고 고정 경로 shim으로 바꾼다. 다른 키는 그대로 두고, `refreshInterval`이 없으면 30초를 넣는다(`off`는 자기가 넣은 값만 지운다). 플러그인을 업데이트해도 SessionStart가 shim을 지금 설치 경로로 다시 쓴다.
 - `off`는 원래 명령으로 되돌린다. 원래 상태 표시줄이 없었으면 `statusLine`을 지운다.
+- 켜 두면 요약과 원래 줄 사이에 지금 세션의 Claude 계정 이메일(`${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`) 칸이 붙는다 — `러너 요약 | 계정 | 원래 출력`. 원래 줄에 같은 이메일이 있으면 붙이지 않고, `~/.ai-harness/config`의 `HM_STATUSLINE_ACCOUNT=0`으로 끈다.
 - handsfree 상태 표시줄(`handsfree statusline`)·계정 사용량 기록기(`account-local.sh install`, 8-6)와 같이 쓸 수 있다. 어느 순서로 켜고 꺼도 서로의 원본을 덮지 않는다 — 그 래퍼 아래에 끼어 있을 때 `off`하면 그 래퍼의 원본에서만 빠진다. 정체를 모르는 다른 래퍼가 위에 있으면 `off`는 settings를 건드리지 않고 요약만 끈다(통과 모드). 그 래퍼를 먼저 해제한 뒤 다시 `off`한다.
 
 ### 8-6. Claude 계정 자동 전환 안내

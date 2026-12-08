@@ -41,8 +41,9 @@ driver resume --decide DESIGN=C
 assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "after the answer the brief is rewritten and waits for approval"
 assert_contains "$(<"$FAKE_LOG.revise")" "DESIGN 새 화면 시안 선택 → C (분할 화면" "the rewrite follows the chosen option"
 assert_eq "1" "$(grep -c '^design_options ' "$FAKE_LOG")" "the options already drawn are not drawn again"
-say_in_claude "승인"
-driver resume
+# 시안 노드는 캡처 때문에 Bash를 받아 승인 전에 돈다(#894) — 이 실행은 터미널 approve만 받는다.
+assert_eq "design_options" "$(run_state .pre_approval_bash.node)" "the pre-approval design_options node marks the run terminal-only"
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the approved run finishes"
 DO_PROMPT="$(<"$FAKE_LOG.deliver.prompt")"
 assert_contains "$DO_PROMPT" "Build the chosen design option C — 분할 화면 (HTML $DO_RUN/design-options/C.html, capture $DO_RUN/design-options/C.png); do not build the other options." "deliver builds the chosen option"

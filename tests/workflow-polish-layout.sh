@@ -18,8 +18,7 @@ new_driver_repo polish_layout_band
 driver start --workflow polish --runtime codex --request "다듬어줘"
 assert_contains "$(<"$FAKE_LOG.diagnose.prompt")" "target board · 1280 · light: empty-band — 335px band" "diagnose gets the baseline layout issue as evidence"
 assert_contains "$(<"$FAKE_LOG.diagnose.prompt")" "Every layout check issue above is a major item" "a layout issue is a major item"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .node)" "a target screen that keeps its empty band never passes, even when the audit and the review pass"
 assert_contains "$(run_state '.findings | join(";")')" "layout (target board · 1280 · light): empty-band" "the driver blocks the pass on the layout issue"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "Look at each capture first for empty bands" "the reviewer looks for bands, overflow, and clipping first"

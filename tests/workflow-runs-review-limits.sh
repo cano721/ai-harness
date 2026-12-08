@@ -19,16 +19,13 @@ jq '.limits.max_repair_attempts = 2' "$REVIEW_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
 echo change >"$DRIVER_REPO/feature.txt"
 driver start --workflow review --runtime codex --request "review my uncommitted change"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "10" "$DRIVER_RC" "a finding the person has not seen asks again before it is repaired"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "20:user_decision:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "re-review stops at the graph's repair limit"
 FAKE_CHECK="test -f $DRIVER_TMP/rv_verify_fail.seen || { touch $DRIVER_TMP/rv_verify_fail.seen; false; }"
 review_run rv_verify_fail
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a failed check after repair goes back to repair"
 FAKE_CHECK=false
 new_driver_repo rv_verify_limit
@@ -37,18 +34,15 @@ jq '.limits.max_repair_attempts = 1' "$REVIEW_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
 echo change >"$DRIVER_REPO/feature.txt"
 driver start --workflow review --runtime codex --request "review my uncommitted change"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "20:user_decision:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "checks that keep failing reach the repair limit and go to a person"
 unset FAKE_CHECK
 review_run rv_new_finding
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "10:re_review" "$DRIVER_RC:$(run_state .node)" "a new finding outside the approved repair scope asks again"
 assert_contains "$DRIVER_OUT" "auth flow must be redesigned" "the person sees the new finding before it is repaired"
 assert_eq "1" "$(grep -c '^repair ' "$FAKE_LOG")" "nothing repairs the new finding before the person agrees"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "after the second agreement the new finding is repaired and re-reviewed"
 review_run rv_ui
 assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .ui_review.status)" "a review of a screen change verifies the rendered screen"
