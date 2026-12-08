@@ -86,6 +86,9 @@ assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=50 "$ROOT/scrip
 am_branch h-u999 && seq 1 101 >>"$AM_REPO/AGENTS.md"
 assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=999 am_check --scope project --head "$(am_commit hu999)" --review "$AM_REVIEW")" "no plugin ceiling lowers a user value"
 assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=abc am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a bad user value is ignored"
+assert_eq "too_many_lines:60" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=00000059 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a user value with leading zeros is read as decimal"
+assert_eq "ok" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=99999999999999999999 am_check --scope project --head "$AM_HU60" --review "$AM_REVIEW")" "a huge user value does not overflow"
+assert_eq "too_many_lines:61" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=99999999999999999999 "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$(git -C "$AM_REPO" rev-parse h-61)" --review "$AM_REVIEW")" "a huge user value still yields to a smaller repo cap"
 assert_eq "too_many_lines:61" "$(HM_AUTO_MERGE_HARVEST_MAX_LINES=abc "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/lines-60 --scope project --head "$(git -C "$AM_REPO" rev-parse h-61)" --review "$AM_REVIEW")" "a bad user value leaves the repo cap in force"
 am_sync_head s-bytes
 printf '# edited\n' >>"$AM_REPO/$AM_RUNNER"
@@ -588,5 +591,34 @@ chmod +x "$TEST_TMP/am-claude-bin/claude"
 assert_eq "auto_merge_skipped independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such"
 assert_eq "$AM_PEND0" "$(am_pending)" "no review error queues the PR"
 pass "independent review keeps its verdict body and tells errors from fails"
+
+# AM-R1(#903): 크기 상한이 없으므로 문서(project) 리뷰도 diff를 자르지 않고 전부 읽히며, 2000줄을 넘으면 리뷰 없이 탈락한다.
+# 프롬프트는 claude -p 인자가 아니라 stdin으로 넘긴다(Linux 인자 길이 한도 E2BIG 회피).
+AM_DATA="$TEST_TMP/am-review-size"
+mkdir -p "$TEST_TMP/am-claude-rec"
+cat >"$TEST_TMP/am-claude-rec/claude" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$AM_CLAUDE_ARGS"
+cat >"$AM_CLAUDE_STDIN"
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' "$AM_CLAUDE_STDIN" | head -n 1 | cut -d' ' -f2)"
+jq -cn --arg r "AUTO_MERGE_REVIEW $token pass" '{type:"result",subtype:"success",result:$r}'
+STUB
+chmod +x "$TEST_TMP/am-claude-rec/claude"
+export AM_CLAUDE_ARGS="$TEST_TMP/am-claude-args" AM_CLAUDE_STDIN="$TEST_TMP/am-claude-stdin"
+am_hrev() { # head pr → stdout. 실제 claude 경로(가짜 claude를 PATH 앞에)
+  PATH="$TEST_TMP/am-claude-rec:$PATH" HM_HARVEST_AUTO_MERGE=1 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$TEST_TMP/am-pr" HM_AUTO_MERGE_REVIEW_CMD="" \
+    "$ROOT/scripts/auto-merge.sh" enqueue --project am-svc --scope project --repo "$AM_REPO" --base origin/develop --head "$1" --pr "$2" \
+    --since "$AM_SINCE" --review "$AM_REVIEW"
+}
+am_branch h-rev600 && seq -f 'doc-line-%g' 1 600 >>"$AM_REPO/AGENTS.md"
+assert_eq "auto_merge_queued" "$(am_hrev "$(am_commit rev600)" https://github.com/acme/am/pull/401)" "a 600-line doc PR passing review is queued"
+assert_contains "$(cat "$AM_CLAUDE_STDIN")" "doc-line-600" "the docs review reads the whole diff, not the first 400 lines"
+assert_eq "-p" "$(head -n 1 "$AM_CLAUDE_ARGS")" "claude runs in print mode"
+grep -q 'AUTO_MERGE_REVIEW' "$AM_CLAUDE_ARGS" && fail "the prompt must go through stdin, not an argument"
+rm -f "$AM_CLAUDE_STDIN"
+am_branch h-rev2100 && seq -f 'doc-line-%g' 1 2100 >>"$AM_REPO/AGENTS.md"
+assert_eq "auto_merge_skipped independent_review_error:diff_too_large" "$(am_hrev "$(am_commit rev2100)" https://github.com/acme/am/pull/402)" "a docs diff too large to review is not queued"
+assert_not_file "$AM_CLAUDE_STDIN" "no review runs on a diff over the limit"
+pass "docs review reads the whole diff over stdin and refuses diffs over the limit"
 
 finish_tests
