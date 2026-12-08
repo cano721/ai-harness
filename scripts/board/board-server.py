@@ -59,6 +59,10 @@ GET  /settings/account-local?t=...  하네스 설정 > 개인(#780): 자체 계�
                                  (로그인 여부·로그인 안내 명령·폴더). 설치 자체는 하지 않는다(account_local.state)
 POST /settings/account-local/register {t, name, share_history}  계정 폴더를 만들고 목록에 넣는다. 이름 오류 400·중복 409
 POST /settings/account-local/unregister {t, name}  목록에서만 뺀다(폴더는 지우지 않음). 없는 계정 404
+GET  /settings/account-pin?t=...  하네스 설정 > 개인(#913): 폴더별 계정 고정 지원 여부(계정 제공자)·켜짐·shim 설치 여부·규칙별 상태
+                                 (ok·missing·needs_sign_in·unknown)·고를 계정·새 셸의 claude가 shim이 아니면 그 경고. 캐시가 바뀌었으면 다시 씀
+POST /settings/account-pin {t, enabled, rules}  규칙 검사(있는 절대 폴더·중복 없음, 틀리면 400 {field, index, message}) → 저장 → 캐시 →
+                                 켬이면 account-pin.sh install, 끔이면 uninstall(규칙은 남김). 계정 제공자가 없으면 409(쓰지 않음)
 POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
                                  검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
                                  맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
@@ -86,6 +90,7 @@ import agenda as hagenda  # noqa: E402
 import account_switch as haccount  # noqa: E402
 import account_host as hacchost  # noqa: E402
 import account_local as haccountlocal  # noqa: E402
+import account_pin as haccountpin  # noqa: E402
 import session_state as hsession  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
@@ -2826,6 +2831,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, haccount.view(DATA))
         if u.path == "/settings/account-local":
             return self._send(200, haccountlocal.state(DATA))
+        if u.path == "/settings/account-pin":
+            return self._send(200, haccountpin.view(DATA))
         if u.path == "/repos":
             return self._send(200, known_repos())
         if u.path == "/impact":
@@ -3021,6 +3028,11 @@ class Handler(BaseHTTPRequestHandler):
             code, res = account_switch_save(req)
             log({"action": "account_switch", "ok": res["ok"], "enabled": (res.get("settings") or {}).get("enabled"),
                  "field": res.get("field"), "schedule_rc": (res.get("schedule") or {}).get("install_rc")})
+            return self._send(code, res)
+        if path == "/settings/account-pin":
+            code, res = haccountpin.save_request(req, DATA)
+            log({"action": "account_pin", "ok": res["ok"], "enabled": req.get("enabled") is True, "field": res.get("field"),
+                 "install_rc": (res.get("install") or {}).get("rc")})
             return self._send(code, res)
         if path in ("/settings/account-local/register", "/settings/account-local/unregister"):
             code, res = account_local_action(path, req)

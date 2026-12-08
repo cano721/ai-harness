@@ -69,6 +69,10 @@ fi
 if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-local/bin" ]]; then
   bash "$ROOT/scripts/account-local.sh" refresh >/dev/null 2>&1 || true
 fi
+# 폴더별 계정 고정(#913)을 켠 사용자만: 같은 이유로 고정 shim을 지금 설치 경로로 다시 쓴다.
+if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/bin" ]]; then
+  bash "$ROOT/scripts/account-pin.sh" refresh >/dev/null 2>&1 || true
+fi
 
 # 미완료 러너 실행(#165): run 디렉터리 키가 저장소 경로라 다른 worktree에서 시작한 실행은 이 체크아웃에서 보이지 않는다.
 # 같은 저장소(git common-dir 또는 origin, 두 식별자가 없는 옛 state만 .repo 경로)의 끝나지 않은 실행 중 7일 안에 활동한 것 하나를

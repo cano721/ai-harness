@@ -11,7 +11,9 @@
 #              CLAUDE_CONFIG_DIR가 등록된 계정 폴더일 때 usage/<id>.json(600)에 기록하고, 같은 파일을 원래 명령의 stdin으로 넘긴다.
 #              원래 명령의 출력은 캡처하지 않고 그대로 흘린다(바이트 동일). 원래 명령이 없으면 아무것도 출력하지 않는다.
 # shim 규칙: CLAUDE_CONFIG_DIR가 이미 있거나 ORCA_TERMINAL_HANDLE가 있으면(Orca 터미널), 또는 현재 계정 파일·폴더가 없으면 손대지 않고
-# 실제 claude를 exec한다. 그 밖에는 CLAUDE_CONFIG_DIR=<현재 계정 폴더>를 넣고 exec한다. 실제 claude는 PATH에서 shim 폴더와 shim 자신을 건너뛰어 찾는다.
+# 실제 claude를 exec한다. 그 밖에는 CLAUDE_CONFIG_DIR=<현재 계정 폴더>와 그 값을 HM_ACCOUNT_LOCAL_INJECTED로 넣고 exec한다.
+# 폴더별 계정 고정(#913, account-pin.sh)의 shim이 있으면 맨 앞에서 그 shim으로 넘긴다 — PATH 순서와 상관없이 고정 판정이 먼저 돈다.
+# 실제 claude는 PATH에서 shim 폴더·shim 자신·고정 shim 폴더를 건너뛰어 찾는다.
 # 테스트 이음매: HM_ACCOUNT_LOCAL_RC(rc 파일), HM_ACCOUNT_LOCAL_SHELL(설치 뒤 `type claude`를 확인할 셸, 기본 $SHELL),
 # HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json), HARNESS_METRICS_DIR(데이터 폴더).
 set -euo pipefail
@@ -73,10 +75,12 @@ write_claude_shim() {
   mkdir -p "$BIN"
   {
     printf '#!/bin/sh\n# %s (#780) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
-    printf 'AL=%s\n' "$(sq "$AL")"
+    printf 'AL=%s\nPIN=%s\n' "$(sq "$AL")" "$(sq "$DATA/account-pin/bin/claude")"
     cat <<'SH'
+if [ -f "$PIN" ] && [ -x "$PIN" ]; then exec "$PIN" "$@"; fi
 self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
 bin_dir=$(cd "$AL/bin" 2>/dev/null && pwd -P)
+pin_dir=$(cd "$(dirname "$PIN")" 2>/dev/null && pwd -P)
 real=""
 oldifs=$IFS; IFS=:; set -f
 for d in $PATH; do
@@ -84,6 +88,7 @@ for d in $PATH; do
   pd=$(cd "$d" 2>/dev/null && pwd -P) || continue
   [ "$pd" = "$self_dir" ] && continue
   [ "$pd" = "$bin_dir" ] && continue
+  [ -n "$pin_dir" ] && [ "$pd" = "$pin_dir" ] && continue
   c="$pd/claude"
   [ -f "$c" ] && [ -x "$c" ] || continue
   if [ -L "$c" ]; then
@@ -92,6 +97,7 @@ for d in $PATH; do
     td=$(cd "$(dirname "$t")" 2>/dev/null && pwd -P)
     [ "$td" = "$self_dir" ] && continue
     [ "$td" = "$bin_dir" ] && continue
+    [ -n "$pin_dir" ] && [ "$td" = "$pin_dir" ] && continue
   fi
   real=$c; break
 done
@@ -104,7 +110,8 @@ if [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f
   id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([a-z0-9._-]*\)".*/\1/p' "$AL/current.json" | head -n 1)
   if [ -n "$id" ] && [ -d "$AL/homes/$id" ]; then
     CLAUDE_CONFIG_DIR="$AL/homes/$id"
-    export CLAUDE_CONFIG_DIR
+    HM_ACCOUNT_LOCAL_INJECTED=$CLAUDE_CONFIG_DIR
+    export CLAUDE_CONFIG_DIR HM_ACCOUNT_LOCAL_INJECTED
   fi
 fi
 exec "$real" "$@"
