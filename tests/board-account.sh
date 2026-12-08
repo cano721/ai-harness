@@ -828,11 +828,37 @@ assert_eq "2" "$AS_RC" "an unknown subcommand is a usage error"
 assert_contains "$(as_run nope 2>&1 || true)" "detect|homes" "usage lists homes"
 pass "H1 homes lists the configured account folders read-only"
 
+# B1(#912): GET /settings/account-switch의 statusline은 상태 표시줄 shim 상태(꺼짐·켜짐·통과 모드)와 config의
+# HM_STATUSLINE_ACCOUNT(0이면 계정 끔), 켜는 명령을 낸다. 읽기만 한다.
+as_sl() { curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN" | jq -r '.statusline | "\(.installed)|\(.mode)|\(.account)|\(.config_key)"'; }
+AS_SL_DIR="$AS_DATA/runner-statusline"
+rm -rf "$AS_SL_DIR"; rm -f "$AS_DATA/config"
+assert_eq "false|off|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "without the shim the statusline is off"
+assert_contains "$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN" | jq -r '.statusline.on_command')" "scripts/runner-statusline.sh on" "the view carries the on command"
+mkdir -p "$AS_SL_DIR/bin"; : >"$AS_SL_DIR/bin/statusline"; printf 'echo base' >"$AS_SL_DIR/statusline.orig"
+assert_eq "true|on|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "with the shim the statusline is on"
+: >"$AS_SL_DIR/disabled"
+assert_eq "true|passthrough|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "the disabled marker means pass-through"
+rm -f "$AS_SL_DIR/disabled"
+printf 'export HM_STATUSLINE_ACCOUNT="0"\n' >"$AS_DATA/config"
+assert_eq "true|on|false|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "config HM_STATUSLINE_ACCOUNT=0 turns the account off"
+printf 'HM_STATUSLINE_ACCOUNT=1\n' >"$AS_DATA/config"
+assert_eq "true|on|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "config 1 keeps the account on"
+rm -rf "$AS_SL_DIR"; rm -f "$AS_DATA/config"
+pass "B1 the account view reports the statusline account state"
+
+# B2(#912): 개인 탭의 '상태 표시줄에 지금 계정 보이기' 행과 꺼짐 안내 문구.
+AS_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$AS_TPL" "set-x-statusline" "the template has the statusline row id"
+assert_contains "$AS_TPL" "상태 표시줄에 지금 계정 보이기" "the template names the statusline row"
+assert_contains "$AS_TPL" "상태 표시줄 shim(runner-statusline.sh)이 꺼져 있어 보이지 않습니다" "the template explains the shim is off"
+pass "B2 the personal tab has the statusline account row"
+
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
   "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" "$ROOT/changelog.d/819-account-switch-rules.md" "$ROOT/docs/privacy.md" \
-  "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" >/dev/null || fail "identifier scan passes"
+  "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" "$ROOT/scripts/runner-statusline.sh" "$ROOT/tests/runner-statusline.sh" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
 finish_tests
