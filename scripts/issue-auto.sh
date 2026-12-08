@@ -484,9 +484,32 @@ merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=sta
   "${cmd[@]}" enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
     --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
 }
-merge_gate_text() { # $1=reason
+merge_gate_text() { # $1=reason [$2=PR — 독립 리뷰 탈락이면 지적 요약을 붙인다]
+  local summary=""
+  [[ -z "${2:-}" ]] || summary="$(gate_review_summary "$2")"
   printf '%s\n' "ai-harness 이슈 감시 큐: 자동 병합 조건 미충족: $1" "" \
     "PR은 열려 있습니다. 사람이 리뷰한 뒤 병합하세요(자동 병합 대기열에 넣지 않았습니다)."
+  [[ -n "$summary" ]] || return 0
+  printf '%s\n' "" "독립 리뷰 지적(요약, 전문은 auto-merge 기록의 review_file):" "" '```text' "$summary" '```'
+}
+# 이 PR의 가장 최근 관문 탈락 기록에 독립 리뷰 지적 요약이 있으면 낸다(#869). 요약은 LLM이 쓴 비신뢰 입력이고 공개 코멘트로 나간다.
+# 가리기는 여기(코멘트 출력 시점)에서만 한다 — 로컬 리뷰 파일·runs.jsonl은 원문 그대로 둔다.
+# 이슈 clone 경로는 떼어 저장소 상대 경로로 남기고, 다른 절대경로·file URL·Windows 경로는 <로컬 경로>, 토큰 형태는 <비밀 가림>,
+# 현재 사용자 이름은 <사용자>로 바꾼다. 멘션(@)·이슈 참조(#숫자)는 폭 없는 공백으로 끊고 백틱은 '로 바꾼다(펜스는 merge_gate_text).
+gate_review_summary() { # $1=pr
+  [[ -f "$AM_RUNS_FILE" ]] || return 0
+  jq -Rrn --arg pr "$1" --arg wt "${WORK_TREES_DIR%/}/" --arg home "${HOME:-}" --arg user "${USER:-}" -f /dev/stdin "$AM_RUNS_FILE" 2>/dev/null <<'JQ'
+def lit: gsub("(?<c>[^A-Za-z0-9_])"; "\\\(.c)");
+[inputs | fromjson? | objects | select(.artifact == $pr and .scope == "issue"
+  and ((.event // "") | IN("auto_merge_queued", "auto_merged", "auto_merge_skipped")))] | last // empty
+| select(.event == "auto_merge_skipped") | .review_summary // empty | tostring | .[:1500]
+| split($wt) | join("\u0001") | gsub("\u0001[^/\\s]+/?"; "")
+| gsub("(gh[pousr]_\\w+|github_pat_\\w+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16}|Bearer\\s+\\S+|xox[abpr]-\\S+)"; "<비밀 가림>")
+| (if ($home | length) > 1 then split($home) | join("\u0002") else . end)
+| gsub("(file://\\S*|\\b[A-Za-z]:\\\\\\S*|\u0002\\S*|(?<![\\w.~/:-])~/\\S*|(?<![\\w.~/:-])/[^\\s/]+/\\S*)"; "<로컬 경로>")
+| (if ($user | length) > 1 then gsub("(?<![\\w.-])" + ($user | lit) + "(?![\\w.-])"; "<사용자>") else . end)
+| gsub("@"; "@\u200b") | gsub("#(?<n>[0-9])"; "#\u200b\(.n)") | gsub("`"; "'")
+JQ
 }
 # auto-merge runs 기록 중 이 PR·issue scope의 가장 최근 판정·병합 기록: event·reason·merge_commit(\037 구분 — 빈 칸을 지킨다)
 gate_event() { # $1=pr
@@ -503,7 +526,7 @@ pr_merge_commit() { # $1=PR URL
 }
 gate_to_review() { # $1=key $2=project $3=id $4=repo $5=pr $6=reason
   set_label "$2" "$4" "$1" "$3" needs-review
-  post_comment "$2" "$4" "$1" "$3" "$(merge_gate_text "$6")"
+  post_comment "$2" "$4" "$1" "$3" "$(merge_gate_text "$6" "$5")"
   rec_set "$1" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r}' --arg r "$6" || true
   log_event "$2" merge_gate_skipped "$1" "$(jq -cn --arg u "$5" --arg r "$6" '{pr:$u, reason:$r}')"
 }
@@ -1116,7 +1139,7 @@ command_worker() {
         set_label "$project" "$repo" "$key" "$id" pr-open
       else
         set_label "$project" "$repo" "$key" "$id" needs-review
-        [[ -z "$gate" ]] || post_comment "$project" "$repo" "$key" "$id" "$(merge_gate_text "$gate_reason")"
+        [[ -z "$gate" ]] || post_comment "$project" "$repo" "$key" "$id" "$(merge_gate_text "$gate_reason" "$pr")"
       fi
       ;;
     done)
