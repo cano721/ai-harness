@@ -26,7 +26,7 @@ merge_run merge_ci_none "$MP_BASIC"
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "require remote_ci needs a passed remote CI, not 'no CI'"
 # 무인 실행은 병합하지 않는다.
 HM_INTERNAL_SESSION=1 merge_run merge_unattended "$MP_BASIC"
-assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep -c '^gh ' "$FAKE_LOG" || true)" "an unattended run never merges"
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep '^gh ' "$FAKE_LOG" | grep -vc '^gh pr ' || true)" "an unattended run never merges"
 assert_contains "$DRIVER_OUT" "merge: not done — unattended run" "the outcome says the merge was left to a person"
 # PR 호스트를 읽을 수 없는 URL이면 병합하지 않는다.
 merge_run ok_unknown_host "$MP_BASIC"

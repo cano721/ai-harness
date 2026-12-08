@@ -26,9 +26,8 @@ assert_contains "$DRIVER_OUT" "feature.txt: missing case" "the person sees the f
 assert_contains "$DRIVER_OUT" "수리하지 않으면 여기서 끝난다" "the person can keep the review without a repair"
 driver resume
 assert_eq "10:1" "$DRIVER_RC:$(grep -c '^inspect ' "$FAKE_LOG")" "resume without approval keeps waiting and does not review again"
-say_in_claude "승인"
-driver resume
-assert_eq "0:done:1:claude-transcript" "$DRIVER_RC:$(run_state .status):$(run_state .attempts):$(run_state .approval.source)" "an approved repair goes through verify and re-review to done"
+driver_tty_approve
+assert_eq "0:done:1:terminal" "$DRIVER_RC:$(run_state .status):$(run_state .attempts):$(run_state .approval.source)" "a terminal-approved repair goes through verify and re-review to done"
 # 리뷰 노드는 데이터 조회가 있는 변경에서 대량 조회의 "건수 상한 × 행 크기"를 근거로 적는다. 조회가 없는 변경(프론트 등)에는 적용하지 않는다. (#499)
 for node in inspect re_review; do
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "row-count bound × row size" "$node checks bulk reads by row-count bound × row size"

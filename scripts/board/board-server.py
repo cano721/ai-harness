@@ -54,7 +54,9 @@ POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검
                                  danger 필드를 켜거나 항목을 더하는데 confirm:true가 없으면 409 needs_confirm. 기록에 설정값은 남기지 않음
 GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 지원 여부(account_switch: {supported, host,
                                  capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
-                                 (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다
+                                 (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다.
+                                 statusline(#912): 상태 표시줄 계정 칸 안내 {installed, mode: on|off|passthrough, account,
+                                 on_command, config_key} — runner-statusline 폴더와 config의 HM_STATUSLINE_ACCOUNT만 읽는다
 GET  /settings/account-local?t=...  하네스 설정 > 개인(#780): 자체 계정 제공자 설치 상태(shim·기록기)·설치 명령·등록 계정
                                  (로그인 여부·로그인 안내 명령·폴더). 설치 자체는 하지 않는다(account_local.state)
 POST /settings/account-local/register {t, name, share_history}  계정 폴더를 만들고 목록에 넣는다. 이름 오류 400·중복 409
@@ -75,7 +77,7 @@ POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 �
 127.0.0.1에만 묶고, 실행마다 새 URL 토큰·Origin·Host(DNS rebinding)를 검사한다. 권한 훅 엔드포인트는 별도 토큰을 쓴다.
 상태 파일은 플러그인 경로가 아니라 $HARNESS_METRICS_DIR/board/에 둔다 — 플러그인이 업데이트돼도 그대로 이어 쓴다.
 """
-import atexit, base64, errno, fcntl, glob, hashlib, json, os, pty, re, secrets, select, shutil, signal, struct, subprocess, sys, termios, threading, time, unicodedata, webbrowser
+import atexit, base64, errno, fcntl, glob, hashlib, json, os, pty, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, termios, threading, time, unicodedata, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1601,6 +1603,29 @@ def settings_state():
             "idle_exit": idle_exit_state(cfg)}
 
 
+STATUSLINE_ACCOUNT_KEY = "HM_STATUSLINE_ACCOUNT"
+
+
+def statusline_state(d=None):
+    """개인 탭의 '상태 표시줄에 지금 계정 보이기' 안내(#912). runner-statusline.sh status와 같은 판정이고, 읽기 실패는 기본값."""
+    d = d or DATA
+    sl = os.path.join(d, "runner-statusline")
+    installed = os.path.isfile(os.path.join(sl, "bin", "statusline")) or os.path.isfile(os.path.join(sl, "statusline.orig"))
+    mode = "passthrough" if os.path.exists(os.path.join(sl, "disabled")) else "on" if installed else "off"
+    value = None
+    try:
+        with open(os.path.join(d, "config"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = hsettings._LINE.match(line.rstrip("\n"))
+                if m and m.group(1) == STATUSLINE_ACCOUNT_KEY:
+                    value = hsettings._value(m.group(2))
+    except OSError:
+        pass
+    script = os.path.join(os.path.dirname(DIR), "runner-statusline.sh")
+    return {"installed": installed, "mode": mode, "account": value != "0",
+            "on_command": "bash %s on" % shlex.quote(script), "config_key": STATUSLINE_ACCOUNT_KEY}
+
+
 def account_switch_save(req):
     """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켬 → 끔이면 보조 계정에서 기본 계정으로 되돌림(#819)
     → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제. (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
@@ -2828,7 +2853,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/settings/skills":
             return self._send(200, skills_state())
         if u.path == "/settings/account-switch":
-            return self._send(200, haccount.view(DATA))
+            return self._send(200, {**haccount.view(DATA), "statusline": statusline_state()})
         if u.path == "/settings/account-local":
             return self._send(200, haccountlocal.state(DATA))
         if u.path == "/settings/account-pin":

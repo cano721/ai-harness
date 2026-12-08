@@ -154,6 +154,8 @@ class C:
     def valid_ref(self, r): return True
     def draft(self, r): return ""
     def send_resume(self, r, t): sent.append(r); return True
+    def account_dialog(self, r): return False
+    def dialog_after_send(self, r): return False
 now = time.time()
 st = {"switch_id": "x", "last_switch_at": now, "resume": {"switch_id": "x", "targets": ["term_in", "term_out"]}}
 cfg = {"primary": "a@example.com", "secondaries": ["b@example.com"]}

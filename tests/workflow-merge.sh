@@ -20,7 +20,9 @@ assert_contains "$(<"$FAKE_LOG")" "gh api repos/acme/app" "the merge method is r
 assert_eq "remote_ci,merge,post_merge_verify" "$(run_state '[.history[] | select(.from | IN("remote_ci", "merge", "post_merge_verify")) | .from] | join(",")')" "merge follows remote CI and is verified after"
 assert_eq "1111111111111111111111111111111111111111:alice:passed" "$(run_state '"\(.merge.commit):\(.merge.approvals | join(",")):\(.post_merge.target_ci.status)"')" "the merge commit and the approvers are recorded"
 assert_contains "$DRIVER_OUT" "merged: 111111111111 (squash); after merge: target_ci passed" "done reports the merge and the post-merge checks"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Never merge (under merge the driver merges later" "the publish node still never merges by itself"
+# publish 세션은 PR 텍스트만 내고(#309) 러너의 publish는 PR을 열기만 한다. 병합은 merge 노드 한 번뿐이다.
+assert_eq "1" "$(grep -c '^gh merge ' "$FAKE_LOG")" "the publish node still never merges by itself"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Do not run git, gh, or any command" "the publish session is told not to run git or gh"
 # 승인이 아직 없으면 병합하지 않고 기다리며, resume이 다시 본다.
 merge_run merge_wait "$MP_BASIC"
 assert_eq "30:incomplete:merge" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "missing human approval waits at merge"

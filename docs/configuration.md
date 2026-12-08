@@ -49,8 +49,10 @@ HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저�
 HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_LINES=   # issue PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_REVIEW_BUDGET_USD= # 독립 리뷰 1회 비용 상한(USD). 비면 상한 없음(기본), 숫자면 그 값
+HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC= # 독립 리뷰 시간 제한(초). 비면 600 + diff 100줄당 30
 HM_HARVEST_GLOBAL_DAYS=7         # 전역 지침 분석 주기(일). 0이면 끔
-HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 실행 1회 비용 상한 (Claude)
+HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 harvest·sync 1회 비용 상한 (Claude). unlimited면 상한 없음
 HM_APPROVAL=human               # 승인 게이트: human|auto (기본 human). auto는 모든 저장소에 적용 — 신뢰하는 저장소만 아래 줄로 켜기를 권장
 HM_APPROVAL_REPOS=               # 저장소별 승인 모드(<project_id>=human|auto, 쉼표 구분). 전체 설정보다 우선
 HM_RUNTIME=                      # 러너 노드 세션의 기본 CLI: claude|codex. 비면 자동 선택(부른 CLI > integrations > 설치된 유일한 CLI). 고른 CLI가 없으면 러너가 멈춤
@@ -117,6 +119,7 @@ HM_TEAM_RULES_REFRESH_HOURS=24   # git 원본을 백그라운드로 다시 받�
 HM_TEAM_RULES_HINT=1             # 0이면 팀 규칙 갱신·미적용 원본 안내를 띄우지 않음
 HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안내(프로젝트당 한 번)를 띄우지 않음
 HM_IMPACT_HINT_DAYS=30
+# HM_STATUSLINE_ACCOUNT=0        # 러너 요약 상태 표시줄(runner-statusline.sh on)에 지금 세션의 Claude 계정 이메일 칸을 붙이지 않음. 기본 1(붙임)
 ```
 
 <a id="keep-awake"></a>
@@ -157,7 +160,7 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
 | 최소 유지 시간(분) | 마지막 전환 뒤 이 시간 안에는 어느 방향으로도 바꾸지 않습니다. 사람이 직접 바꾼 것도 포함합니다. 복귀 임계값 근처에서 사용량이 오르내려도 전환이 반복되지 않습니다 |
 | 사용량 유효 시간(분) | 마지막 갱신(`updatedAt`) 뒤 이 시간이 지난 사용량은 "알 수 없음"으로 봅니다. 비우면 30분입니다. 5~1440. 켤 때 필수가 아니고, 이 키가 없는 기존 설정도 그대로 씁니다 |
 | 작업 중이면 전환 미루기 | 턴이 도는 세션이 있으면 전환을 미룹니다. 처음 미룬 뒤 30분(고정)이 지나면 더 기다리지 않고 바꿉니다. 턴이 도는지는 아래 "바쁜 세션 판단"을 따릅니다 |
-| 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다 |
+| 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다. 보내기 전이나 보낸 뒤 Claude Code의 "다른 계정 세션" 확인 창(`This session belongs to another account`)이 뜨면, 전환 전·후 계정의 조직(`organizationUuid`)이 같을 때만 `Copy to … and continue`를 골라 창이 닫힌 것을 확인하고 다시 보냅니다. 조직이 다르거나 모르면 키를 보내지 않고 창을 그대로 둔 채 이유를 남기며, 처리하지 못한 세션은 1시간 안의 다음 실행에서 다시 봅니다 |
 
 - 사용자가 Orca 상태줄에서 손으로 계정을 바꾸면 실행기가 다음 실행(5분 안)에 지난 실행과 다른 계정을 보고 직접 전환으로 기록하고(이력 '직접 전환'), 그때부터 최소 유지 시간 동안 덮어쓰지 않습니다. 설치 후 첫 실행은 기록만 하고 직접 전환으로 보지 않습니다. 직접 전환에는 재개를 보내지 않습니다. 현재 계정이 기본·보조 계정 어느 쪽도 아니면 실행기는 계정을 바꾸지 않습니다.
 - 설정은 `~/.ai-harness/account-switch.json`(권한 600)에 둡니다. 계정은 Orca의 ID가 아니라 이메일(없으면 라벨)로 저장하고 실행할 때마다 현재 ID를 다시 찾으므로, 계정을 다시 등록해 ID가 바뀌어도 설정이 유효합니다. 찾지 못한 계정은 건너뛰고 화면과 이력에 알립니다.
@@ -167,6 +170,7 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
 - 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
 - **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다.
+- **상태 표시줄에 지금 계정 보이기(#912)**: 러너 요약 상태 표시줄(`bash <플러그인>/scripts/runner-statusline.sh on`, setup 8-5b)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. 계정은 `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`의 `oauthAccount.emailAddress`에서 읽으므로 계정 폴더를 바꿔 띄운 세션은 그 계정이 보입니다. 순서는 `러너 요약 | 계정 | 원래 출력`(예: `▶ #7 deliver 4m · 1m 전 | user@example.com | <원래 상태 표시줄>`)이고 빈 칸은 빼며, 원래 출력에 같은 이메일이 이미 있으면 계정 칸을 붙이지 않습니다. 파일이나 계정 필드가 없으면 계정 칸 없이 예전과 같은 줄을 냅니다. 통과 모드(정체를 모르는 래퍼 위에서 `off`한 상태)에서는 요약처럼 계정도 내지 않습니다. 끄려면 `~/.ai-harness/config`에 `HM_STATUSLINE_ACCOUNT=0`을 넣습니다(config에 없으면 같은 이름의 환경변수, 기본 1). 보드 하네스 설정 > 개인의 '상태 표시줄에 지금 계정 보이기' 행이 지금 상태와 켜는 명령을 보입니다.
 
 <a id="account-local"></a>
 

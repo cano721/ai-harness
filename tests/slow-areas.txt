@@ -27,6 +27,7 @@ board
 workflow-merge-sync-outside
 workflow-runs-runtime
 automation-chain-cap
+workflow-publish-runner
 workflow-runs-delivery
 workflow-publish-ci
 workflow-runs-baseline

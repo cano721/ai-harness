@@ -38,8 +38,7 @@ assert_contains "$(<"$FAKE_LOG.research.prompt")" ".ai-harness/workflows/product
 pass "plan runs intake, research, prd and waits for a person at prd_approval"
 
 # 승인 → 프로토타입 → 정책 반영 뒤 정책 확정 게이트에서 다시 멈춘다. 페르소나 검증은 요청하지 않아 건너뛴다.
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "10:policy_approval" "$DRIVER_RC:$(run_state .node)" "plan stops again at policy_approval"
 assert_eq "research>prd>prd_approval>prototype>policy_apply>policy_approval" "$(plan_history)" "persona_review is skipped when not requested"
 assert_contains "$(run_state '[.history[] | .outcome] | join(",")')" "persona_review_skipped" "the skip edge is persona_review_skipped"
@@ -50,8 +49,7 @@ assert_contains "$DRIVER_OUT" "policies/checkout.md" "policy gate shows the chan
 pass "approval at prd_approval runs prototype and policy_apply, then waits at policy_approval"
 
 # 승인 → 스토리 → done. 실행 동안 커밋은 하나도 생기지 않고, done이 바뀐 파일을 보인다.
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "plan reaches done"
 assert_eq "research>prd>prd_approval>prototype>policy_apply>policy_approval>story>done" "$(plan_history)" "story runs after policy_approval"
 assert_contains "$(<"$FAKE_LOG.story.prompt")" "Use the dev-request skill" "story uses the dev-request skill"
@@ -77,8 +75,7 @@ pass "revise at a plan gate returns to the draft node"
 # 요청이 페르소나 검증을 원하면 reviewer 역할로 persona_review를 지난다.
 plan_repo plan_persona
 driver start --workflow plan --runtime codex --request "checkout coupon, persona review"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_contains "$(plan_history)" "prototype>persona_review>policy_apply" "persona_review runs when requested"
 assert_contains "$(<"$FAKE_LOG.persona_review.prompt")" "reviewer" "persona_review runs as the reviewer role"
 assert_contains "$(<"$FAKE_LOG")" "persona_review read-only" "persona_review is read-only"
@@ -98,10 +95,8 @@ plan_node_skills() { # json — product.node_skills를 manifest에 넣고 커밋
 }
 plan_to_done() { # 두 게이트를 승인해 done까지 간다
   driver start --workflow plan --runtime codex --request "checkout coupon"
-  say_in_claude "승인"
-  driver resume
-  say_in_claude "승인"
-  driver resume
+  driver_tty_approve
+  driver_tty_approve
   assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "plan reaches done with node_skills"
 }
 plan_repo plan_node_skills
