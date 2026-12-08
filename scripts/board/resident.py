@@ -382,9 +382,12 @@ class Residents:
                 if err:
                     return {"ok": False, "message": err}
                 s.prev_pid = None
+            # busy를 쓰기 전에 둔다: 세션이 즉답하면 reader가 _write 직후 idle로 바꾸므로, 뒤에 두면 그 값을 덮는다
+            before = (s.state, s.at, s.closed, s.interrupted)
+            s.state, s.at, s.closed, s.interrupted = "busy", utc(), False, False
             if not self._write(s, text):
+                s.state, s.at, s.closed, s.interrupted = before
                 return {"ok": False, "message": "세션에 쓰지 못함 — 세션이 끝났을 수 있음"}
-        s.state, s.at, s.closed, s.interrupted = "busy", utc(), False, False
         self._save()
         self.notify()
         return {"ok": True, "message": "보냄 — 같은 세션이 바로 이어서 받음"}

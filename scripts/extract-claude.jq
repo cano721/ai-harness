@@ -1,6 +1,7 @@
 # Claude Code transcript(.jsonl) → 압축 이벤트 스트림
 # 사용: jq -c -R -n --argjson event_version .. --arg sid .. --arg project .. -f extract-claude.jq transcript
 include "redact";
+include "doc-read";
 def utext:
   .message.content
   | if type=="string" then .
@@ -19,21 +20,10 @@ def result_tokens: (result_text | utf8bytelength / 4 | floor);
 
 # 하네스 문서 읽기로 볼 경로 (정규화된 대상 목록).
 # 워크플로 본문은 Read보다 Bash(cat/sed/head)로 더 자주 읽힌다 — 실측 워크플로를 읽은 세션의 절반이 Bash로만 읽었다.
-# 읽기 명령으로 시작하는 구간의 경로만 센다. grep(검색)·리다이렉트·heredoc·sed -i(쓰기)는 읽음이 아니다 —
-# `cat > doc.md <<EOF`나 `sed -i … workflow.md`를 읽음으로 세면 워크플로 경유가 부풀려진다.
+# Bash 명령의 읽기 판정은 scripts/doc-read.jq(Codex 어댑터와 공용)를 쓴다.
 def doc_paths:
-  [ ( select(.name=="Read") | .input.file_path // empty | select(type=="string") ),
-    ( select(.name=="Bash") | .input.command // empty | select(type=="string")
-      | splits("&&|\\|\\||[;|\\n]") | sub("^\\s+"; "")
-      | select(test("^(cat|sed|head|tail|nl|awk|less|more|bat)\\s"))
-      | select(test("^sed\\s+(-[A-Za-z]*i|--in-place)") | not)
-      | gsub("(>>?|<<-?)\\s*['\"]?[^\\s'\"]+['\"]?"; " ")
-      | match("[^\\s'\"<>]*(\\.ai-harness/[^\\s'\"<>|;&]+|AGENTS\\.md|CLAUDE\\.md)"; "g").string )
-  ]
-  | map(select(test("\\.ai-harness/|(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$"))
-      | if test("\\.ai-harness/") then ".ai-harness/" + (split(".ai-harness/")[1])
-        elif endswith("AGENTS.md") then "AGENTS.md"
-        else "CLAUDE.md" end);
+  [ ( select(.name=="Read") | .input.file_path // empty | select(type=="string") | harness_doc_target ),
+    ( select(.name=="Bash") | .input.command // empty | select(type=="string") | doc_paths_from_command[] ) ];
 
 # 오류 발췌: 같은 실패가 여러 세션에 반복되는지 /harvest가 판단할 수 있게 본문 앞부분을 남긴다.
 # 비밀값은 scripts/redact.jq로 가린다(Codex 어댑터·LLM 정리와 공용).

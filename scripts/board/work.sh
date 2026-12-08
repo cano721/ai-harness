@@ -115,6 +115,9 @@ done <<<"$cfg_dirs"
 wait
 # 폴더 순서대로 항목에 config_dir(기본 폴더는 null)을 달고, sessionId가 같으면 pid 있는 쪽(없으면 먼저 나온 쪽)만 남긴다.
 agents='[]'
+# 폴더마다 로그인한 계정 이메일(#915): {"<config_dir, 기본 폴더는 \"\">": 이메일|null}. 기본 폴더는 CLAUDE_CONFIG_DIR 없이
+# 실행되므로 전역 설정 파일을 읽는다. 읽지 못한 폴더는 맵에 남기지 않아 항목에서 null이 된다.
+acc='{}'
 i=0
 while [ "$i" -lt "$n" ]; do
   i=$((i + 1))
@@ -123,6 +126,10 @@ while [ "$i" -lt "$n" ]; do
   if [ "$d" = "@default" ]; then cfg_json=null; else cfg_json=$(jq -Rn --arg d "$d" '$d'); fi
   got=$(<"$WORK_TMP/agents.$i")
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$got" || continue
+  if [ "$d" = "@default" ]; then acc_key="" acc_file="${HARNESS_CLAUDE_JSON:-$HOME/.claude.json}"; else acc_key=$d acc_file="$d/.claude.json"; fi
+  if acc_new=$(jq -cn --argjson m "$acc" --arg k "$acc_key" '(try input catch null) as $c
+      | $m + {($k): ((try $c.oauthAccount.emailAddress catch null) | if type == "string" then . else null end)}' "$acc_file" 2>/dev/null) \
+    && [ -n "$acc_new" ]; then acc=$acc_new; fi
   if [ "$AGENTS_SECS" -gt 0 ] && [ ! -f "$WORK_TMP/hit.$i" ] && mkdir -p "$AGENTS_CACHE" 2>/dev/null && chmod 700 "$AGENTS_CACHE" 2>/dev/null; then
     slot="$AGENTS_CACHE/$(printf '%s' "$d" | cksum | tr -d ' \t')"
     { cp "$WORK_TMP/agents.$i" "$slot.json.$$" && chmod 600 "$slot.json.$$" && mv -f "$slot.json.$$" "$slot.json" \
@@ -230,7 +237,7 @@ fi
 
 # 바뀐 transcript는 새로 뽑은 결과(cache에 있음)를, 키가 없던 것은 이번 결과(new)를 쓴다
 jq --slurpfile c "$WORK_TMP/cache" --slurpfile new "$WORK_TMP/new" --slurpfile cur "$WORK_TMP/cur.json" \
-  --argjson now "$now_ms" --argjson hours "$DONE_HOURS" '
+  --argjson now "$now_ms" --argjson hours "$DONE_HOURS" --argjson acc "$acc" '
   def clip($n): if . == null then null else gsub("\\s+"; " ") | if length > $n then .[0:$n] + "…" else . end end;
   ($cur[0] | map({(.sid): .path}) | add // {}) as $paths
   | (($new | map({(.path): .}) | add // {}) + ($c[0] // {})) as $parsed
@@ -264,6 +271,7 @@ jq --slurpfile c "$WORK_TMP/cache" --slurpfile new "$WORK_TMP/new" --slurpfile c
        reply_tail: ($s.reply_tail // null),
        agent: "claude", sid: .sessionId, short_id: (.id // .sessionId[0:8]), pid, cwd: (.cwd // $s.cwd),
        config_dir: (.config_dir // null),
+       account: ($acc[.config_dir // ""] // null),
        transcript: (if $path == "" then null else $path end),
        live: (.pid != null), status: .status, bg_state: .state,
        link: null, log: null, cmd: (if .kind == "background" then "claude attach \(.id // .sessionId[0:8])" else null end),

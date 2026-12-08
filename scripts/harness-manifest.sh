@@ -7,19 +7,21 @@ set -euo pipefail
 #     덮어쓰기, 둘 다 선택·비어 있지 않은 문자열)} — kind:"product"에서만, 켠 가드는 필요한 필드가 있어야 한다
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
 #   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768),
+#     ux_writing {rules} — UX 라이팅 규칙 문서 위치(#445, rules 규칙은 design_system.rules와 같다),
 #     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
+# ux-writing은 rules 한 줄을 같은 형식으로 낸다(필드가 없으면 무출력, 기본값 적용은 소비처 몫). 경고 규칙도 같다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
-# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system은 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing은 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|ux-writing> --root <project-root> [--path <relative-path>]\n' "$0" >&2
   exit 2
 }
 
@@ -29,6 +31,14 @@ usage() {
 FACTS_JQ='
 def nonempty: type == "string" and length > 0;
 def relpath: nonempty and (startswith("/") | not) and (split("/") | any(. == "..") | not);
+def rules_violations($field; $linked):
+  if (.rules | type) == "string" and (.rules | startswith("product_repo:")) then
+    (if $linked then empty
+     else "\($field): product_repo: prefix allowed only in a code repository with product_repo" end),
+    (if (.rules | ltrimstr("product_repo:") | relpath) then empty
+     else "\($field): invalid path \(.rules | tojson) (non-empty relative path, no leading / or .. segment)" end)
+  elif (.rules | relpath) then empty
+  else "\($field): invalid path \(.rules | tojson) (non-empty relative path or product_repo:<path>)" end;
 def violations:
   if type != "object" then ["(root): must be a JSON object"] else
   (if has("kind") then .kind else "code" end) as $kind
@@ -102,15 +112,7 @@ def violations:
          else
            ($kind == "code" and has("product_repo")) as $linked
            | .design_system
-           | (if has("rules") then
-               (if (.rules | type) == "string" and (.rules | startswith("product_repo:")) then
-                 (if $linked then empty
-                  else "design_system.rules: product_repo: prefix allowed only in a code repository with product_repo" end),
-                 (if (.rules | ltrimstr("product_repo:") | relpath) then empty
-                  else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path, no leading / or .. segment)" end)
-                elif (.rules | relpath) then empty
-                else "design_system.rules: invalid path \(.rules | tojson) (non-empty relative path or product_repo:<path>)" end)
-              else empty end),
+           | (if has("rules") then rules_violations("design_system.rules"; $linked) else empty end),
              (if has("package") and (.package | nonempty | not)
                then "design_system.package: must be a non-empty string" else empty end),
              (if has("tokens") then
@@ -120,6 +122,13 @@ def violations:
                 elif (.tokens | type) == "string" and (.tokens | relpath) and (.tokens | startswith("product_repo:") | not) then empty
                 else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
               else empty end)
+         end)
+       else empty end),
+      (if has("ux_writing") then
+        (if (.ux_writing | type) != "object" or (.ux_writing | has("rules") | not)
+          then "ux_writing: must be an object with rules"
+         else ($kind == "code" and has("product_repo")) as $linked
+           | .ux_writing | rules_violations("ux_writing.rules"; $linked)
          end)
        else empty end),
       (if has("entrypoints") then
@@ -171,7 +180,7 @@ warn_missing_product_repo() { # product_path
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo|design-system) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system|ux-writing) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -248,6 +257,16 @@ case "$command_name" in
         (if has("tokens") then (.tokens | if type == "array" then .[] else . end | "tokens\t\(.)") else empty end)' "$manifest"
     if jq -e '(.design_system.rules // "") | startswith("product_repo:")' "$manifest" >/dev/null; then
       warn_missing_product_repo "$(jq -r '.product_repo.path' "$manifest")"
+    fi
+    ;;
+  ux-writing)
+    ux_rules="$(jq -r '.ux_writing.rules // empty' "$manifest")"
+    [[ -n "$ux_rules" ]] || exit 0
+    if [[ "$ux_rules" == product_repo:* ]]; then
+      printf 'rules\tproduct_repo\t%s\n' "${ux_rules#product_repo:}"
+      warn_missing_product_repo "$(jq -r '.product_repo.path' "$manifest")"
+    else
+      printf 'rules\trepo\t%s\n' "$ux_rules"
     fi
     ;;
 esac

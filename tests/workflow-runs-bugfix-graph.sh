@@ -12,14 +12,14 @@ new_driver_repo bug_pr
 with_policy pr-only auto
 driver start --workflow bug-fix --runtime codex --request "total ignores tax"
 assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(run_state '.checkpoints | length')" "an auto-approved pr-only bug fix checkpoints regression and fix, then opens a PR"
-assert_contains "$(git -C "$DRIVER_REPO" log --format=%s)" "wip(fix-bug): regression" "bug-fix checkpoints name the workflow"
+assert_contains "$(git -C "$DRIVER_REPO" reflog --format=%gs)" "wip(fix-bug): regression" "bug-fix checkpoints name the workflow"
+assert_eq "feat: add feature" "$(git -C "$DRIVER_REPO" log --format=%s "$(run_state .start_head)..HEAD")" "publish squashes the bug-fix checkpoints into one commit"
 new_driver_repo bug_legacy_verify
 mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 jq 'del(.transitions[] | select(.from == "verify" and .when == "required_checks_fail"))' "$BUG_FIX_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai-harness/workflows/bug-fix-graph.json"
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
 FAKE_CHECK=false driver start --workflow bug-fix --runtime codex --request "total ignores tax"
-say_in_claude "승인"
-FAKE_CHECK=false driver resume
+FAKE_CHECK=false driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a graph without the verify failure edge hands a failed check to a person"
 assert_contains "$DRIVER_OUT" "no verify -> repair edge" "that outcome says how to fix it"
 # 실행의 워크플로는 상태가 정한다. 다른 워크플로로 이어 가지 않는다.

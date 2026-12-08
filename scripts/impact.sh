@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 하네스 도입 효과 (읽기 전용 집계 + 리포트).
-#   impact.sh compare [--root <dir>] [--project <id>] [--at YYYY-MM-DD] [--window <days>] [--today YYYY-MM-DD] [--author <pattern>]
+#   impact.sh compare [--root <dir>] [--project <id>] [--at YYYY-MM-DD] [--window <days>] [--today YYYY-MM-DD] [--author <pattern>] [--control]
 #       최근 window일(후)과 설치일 직전 같은 길이(전)를 비교한 JSON을 낸다.
 #       설치일: --at → <root>/.ai-harness/harness.json initialized → AGENTS.md 첫 커밋 날짜. 셋 다 없으면 exit 3.
+#       --control: 같은 "후" 기간의 하네스 없는 다른 프로젝트 세션을 대조군으로 모아 모델별 차이를 control에 덧붙인다.
 #   impact.sh render --data <json> [--highlights <json>] [--ab <json>] [--out <html>]
 #       compare JSON과 (에이전트가 교정을 묶은) 하이라이트 JSON을 오프라인 HTML 한 파일로 만든다. 경로를 출력한다.
 #       --data와 하이라이트를 함께 받으면 그 매칭을 프로젝트별로 보관한다(highlights_path). 보드가 같은 판정을 다시 낸다.
@@ -17,28 +18,13 @@ ROOT_DIR="$(cd "$DIR/.." && pwd)"
 source "$DIR/lib.sh" || { [[ "${1:-}" == "notify" ]] && exit 0; exit 1; }
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
 valid_date() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; }
 
 git_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || true; }
-
-# 설치일과 그 출처를 "date<TAB>source"로 낸다.
-install_date() { # $1=root $2=--at
-  local root="$1" at="$2" d=""
-  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
-  if [[ -f "$root/.ai-harness/harness.json" ]]; then
-    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
-    if valid_date "$d"; then printf '%s\tharness.json\n' "$d"; return 0; fi
-  fi
-  if [[ -n "$(git_root "$root")" ]]; then
-    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
-    if valid_date "$d"; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
-  fi
-  return 1
-}
 
 prev_day() { jq -rn --arg d "$1" '$d + "T00:00:00Z" | fromdateiso8601 - 86400 | todate[0:10]'; }
 
@@ -65,6 +51,32 @@ keep_highlights() { # hl_json data_file — 매칭을 그 compare의 --today와 
   fi
 }
 
+# 하네스가 없는 프로젝트 루트인가: harness.json도, .ai-harness/를 가리키는 AGENTS.md도 없다.
+no_harness_root() {
+  [[ ! -f "$1/.ai-harness/harness.json" ]] || return 1
+  if [[ -f "$1/AGENTS.md" ]] && grep -q '\.ai-harness/' "$1/AGENTS.md" 2>/dev/null; then return 1; fi
+  return 0
+}
+
+# 대조군으로 볼 세션 cwd: [{cwd, root}]. jq는 파일시스템을 못 보므로 cwd마다 한 번씩 여기서 판정한다.
+control_json() { # events project root since until
+  local cwds="" cwd="" croot="" target="" rows=""
+  target="$(cd "$3" 2>/dev/null && pwd -P)" || target="$3"
+  cwds="$(jq -r --arg p "$2" --arg s "$4" --arg u "$5" '
+    select(.kind == "session" and ((.internal // false) | not) and .project != $p)
+    | ((.ended // .started // "")[0:10]) as $d | select($d >= $s and $d < $u)
+    | .cwd // empty | strings | select(. != "")' "$1" | sort -u)"
+  while IFS= read -r cwd; do
+    [[ -n "$cwd" && -d "$cwd" ]] || continue
+    croot="$(git_root "$cwd")"
+    [[ -n "$croot" ]] || croot="$cwd"
+    [[ "$(cd "$croot" && pwd -P)" != "$target" ]] || continue
+    no_harness_root "$croot" || continue
+    rows+="$cwd"$'\t'"$croot"$'\n'
+  done <<<"$cwds"
+  jq -cRn '[inputs | select(. != "") | split("\t") | {cwd: .[0], root: .[1]}]' <<<"$rows"
+}
+
 # 명령마다 임시 디렉토리 하나를 쓰고, 종료 때 한 trap으로 지운다(함수마다 trap을 걸면 앞의 것을 덮는다).
 IMPACT_TMP=""
 impact_tmp() {
@@ -74,7 +86,7 @@ impact_tmp() {
 }
 
 command_compare() {
-  local root="" project="" at="" window=30 today="" author="" installed="" inst_date="" inst_src=""
+  local root="" project="" at="" window=30 today="" author="" control=0 installed="" inst_date="" inst_src=""
   while (($#)); do
     case "$1" in
       --root) root="${2:-}"; need_value "$@"; shift 2 ;;
@@ -83,6 +95,7 @@ command_compare() {
       --window) window="${2:-}"; need_value "$@"; shift 2 ;;
       --today) today="${2:-}"; need_value "$@"; shift 2 ;;
       --author) author="${2:-}"; need_value "$@"; shift 2 ;;
+      --control) control=1; shift ;;
       *) usage ;;
     esac
   done
@@ -99,7 +112,7 @@ command_compare() {
     project="$(jq -r '.project_id // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
   fi
   [[ -n "$project" ]] || project="$(project_id_for_cwd "$root")"
-  installed="$(install_date "$root" "$at")" || {
+  installed="$(hm_install_date "$root" "$at")" || {
     echo "설치일을 찾지 못함: $root 에 .ai-harness/harness.json(initialized)·AGENTS.md 커밋이 없음. --at YYYY-MM-DD 로 지정" >&2
     exit 3
   }
@@ -164,11 +177,17 @@ command_compare() {
     rework_after="$(rework_json "$root" "$author" "$after_since" "$(prev_day "$after_until")")"
   fi
 
+  if ((control)); then
+    control_json "$tmp/events.jsonl" "$project" "$root" "$after_since" "$after_until" >"$tmp/control.json"
+  else
+    printf 'null\n' >"$tmp/control.json"
+  fi
+
   jq -n \
     --arg project "$project" --arg root "$root" --arg inst "$inst_date" --arg src "$inst_src" \
     --arg bs "$before_since" --arg asince "$after_since" --arg au "$after_until" --argjson len "$len" --arg today "$today" \
     --slurpfile digests "$tmp/digests.json" --slurpfile history "$tmp/history.json" --slurpfile applied "$tmp/applied.json" \
-    --argjson rb "$rework_before" --argjson ra "$rework_after" \
+    --slurpfile control "$tmp/control.json" --argjson rb "$rework_before" --argjson ra "$rework_after" \
     -L "$DIR" -f "$DIR/impact.jq" "$tmp/events.jsonl"
 }
 

@@ -46,8 +46,8 @@ dep_since() { # $1=그룹 이름, 나머지=파일 → 현재 내용이 처음 �
   printf '%s\n' "$newest"
 }
 queue_dep_mt="$(dep_since queue "$DIR/harvest-queue.sh" "$DIR/lib.sh")"
-claude_dep_mt="$(dep_since extract-claude "$DIR/extract-claude.sh" "$DIR/extract-claude.jq" "$DIR/redact.jq" "$DIR/lib.sh")"
-codex_dep_mt="$(dep_since extract-codex "$DIR/extract-codex.sh" "$DIR/redact.jq" "$DIR/lib.sh")"
+claude_dep_mt="$(dep_since extract-claude "$DIR/extract-claude.sh" "$DIR/extract-claude.jq" "$DIR/doc-read.jq" "$DIR/redact.jq" "$DIR/lib.sh")"
+codex_dep_mt="$(dep_since extract-codex "$DIR/extract-codex.sh" "$DIR/doc-read.jq" "$DIR/redact.jq" "$DIR/lib.sh")"
 
 enqueue_is_fresh() { # $1=event
   local stamp="$STAMP_DIR/${1##*/}" stamp_mt="" ev_mt=""

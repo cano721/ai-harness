@@ -12,7 +12,7 @@ CLAUDE_EVENT="$EXTRACT_DATA/events/claude-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.j
 CODEX_EVENT="$EXTRACT_DATA/events/codex-${CODEX_FILE_SID}.jsonl"
 assert_file "$CLAUDE_EVENT"
 assert_file "$CODEX_EVENT"
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
 assert_eq "service" "$(jq -r 'select(.kind=="session") | .project' "$CLAUDE_EVENT")" "Claude project normalization"
 assert_eq "claude-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CLAUDE_EVENT")" "synthetic model exclusion"
 assert_eq "40" "$(jq -r 'select(.kind=="session") | .cache_write' "$CLAUDE_EVENT")" "Claude cache write"
@@ -92,6 +92,8 @@ bash_doc_line() { # $1=tool name, $2=input json
   bash_doc_line Bash '{"command":"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"}'
   bash_doc_line Bash '{"command":"cat notes.txt > .ai-harness/docs/b.md"}'
   bash_doc_line Bash '{"command":"sed -i '"'"'s/a/b/'"'"' .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -E -i.bak '"'"'s/a/b/'"'"' .ai-harness/docs/domain.md"}'
   bash_doc_line Bash '{"command":"cat .ai-harness/docs/한글문서.md"}'
   bash_doc_line Bash '{"command":"cat src/FooCLAUDE.md"}'
 } >"$BASH_DOC_FIXTURE"
@@ -99,6 +101,35 @@ HARNESS_METRICS_DIR="$EXTRACT_DATA" "$ROOT/scripts/extract-claude.sh" "$BASH_DOC
 assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/docs/한글문서.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=2 AGENTS.md=1" \
   "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$EXTRACT_DATA/events/claude-ffffffff-1111-2222-3333-aaaaaaaaaaaa.jsonl" | sort | paste -sd " " -)" \
   "Claude doc_read counts harness docs read through Bash read commands, not searches, redirects, heredocs or sed -i"
+# Codex doc_read는 셸 명령의 읽기 동사 구간만 센다(#139). apply_patch·검색·리다이렉트·heredoc 쓰기 대상은
+# 도구 입력에 .ai-harness/ 경로가 보여도 읽음이 아니다. shell 배열(bash -lc)·exec_command·브리지 exec(이스케이프된 \n·\")를 모두 본다.
+CODEX_DOC_DIR="$TEST_TMP/codex-doc/2026/07/31"
+CODEX_DOC_FIXTURE="$CODEX_DOC_DIR/rollout-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+mkdir -p "$CODEX_DOC_DIR"
+codex_doc_call() { # $1=function_call name, $2=arguments(JSON 문자열을 다시 JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"function_call","name":"%s","arguments":%s}}\n' "$1" "$2"
+}
+codex_doc_exec() { # $1=브리지 exec input(JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"custom_tool_call","name":"exec","input":%s}}\n' "$1"
+}
+{
+  printf '%s\n' '{"type":"session_meta","timestamp":"2026-07-31T00:00:00Z","payload":{"id":"dddddddd-2222-3333-4444-eeeeeeeeeeee","cwd":"/tmp/service","timestamp":"2026-07-31T00:00:00Z"}}'
+  codex_doc_call shell "$(jq -cn '{command:["bash","-lc","cat .ai-harness/workflows/implement-feature.md"]} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -n '"'"'1,40p'"'"' .ai-harness/docs/testing.md"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cd repo\nhead -20 \".ai-harness/workflows/fix-bug.md\""} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"rg approval .ai-harness/workflows/"} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cat <<EOF > .ai-harness/docs/heredoc.md\nbody\nEOF"} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/docs/sed.md"} | tojson')"
+  codex_doc_call apply_patch "$(jq -cn '{input:"*** Begin Patch\n*** Update File: .ai-harness/docs/domain.md\n*** End Patch"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.apply_patch(" + ("*** Begin Patch\n*** Update File: .ai-harness/docs/architecture.md\n*** End Patch" | tojson) + ");"')"
+} >"$CODEX_DOC_FIXTURE"
+HARNESS_METRICS_DIR="$TEST_TMP/codex-doc-extract" "$ROOT/scripts/extract-codex.sh" "$CODEX_DOC_FIXTURE"
+CODEX_DOC_EVENT="$TEST_TMP/codex-doc-extract/events/codex-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CODEX_DOC_EVENT")" "Codex event version"
+assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=1" \
+  "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$CODEX_DOC_EVENT" | sort | paste -sd " " -)" \
+  "Codex doc_read counts shell read commands only, not apply_patch, rg, redirects, heredocs or sed -i"
 assert_eq "bbbbbbbb-1111-2222-3333-cccccccccccc" "$(jq -r 'select(.kind=="session") | .sid' "$CODEX_EVENT")" "Codex real session id"
 assert_eq "acme-agent" "$(jq -r 'select(.kind=="session") | .project' "$CODEX_EVENT")" "Codex project normalization"
 assert_eq "gpt-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CODEX_EVENT")" "Codex model"
@@ -585,7 +616,7 @@ HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
   "$ROOT/scripts/backfill.sh" >/dev/null
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
 BACKFILL_AGAIN="$(HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
@@ -932,5 +963,141 @@ RATIO_RUNNER_STATS="$(HARNESS_METRICS_DIR="$RATIO_RUNNER_DATA" "$ROOT/scripts/st
 assert_eq "$RATIO_BASE_N" "$(interactive_row "$RATIO_RUNNER_STATS")" "adding runner runs does not change the interactive active session count"
 assert_contains "$RATIO_RUNNER_STATS" "| 러너 실행 (노드 세션) | 1 (2) |" "added runner run shows up in the runner row"
 pass "runner runs leave the interactive count unchanged"
+
+# 팀 집계(#883, scripts/stats-export.jq·scripts/stats-lib.jq·scripts/stats.jq): 사람마다 export한 파일을 import로 합친다. fixture에 경로·문구·세션 id를 일부러 심는다.
+EXPORT_DIR="$TEST_TMP/team-export"
+EXPORT_A="$EXPORT_DIR/data-a"
+EXPORT_B="$EXPORT_DIR/data-b"
+mkdir -p "$EXPORT_A/events" "$EXPORT_B/events"
+EXPORT_COV='["workflow","doc_read","persona","file_edit","bash_cmd","guard_block","error_sample","guard_sample","correction_mark","jira_issue"]'
+export_session() { # data sid project turns tok_in tok_out runner-json [events-json...]
+  local data="$1" sid="$2" project="$3" turns="$4" tin="$5" tout="$6" runner="$7"; shift 7
+  {
+    jq -cn --arg sid "$sid" --arg p "$project" --argjson t "$turns" --argjson i "$tin" --argjson o "$tout" \
+      --argjson r "$runner" --argjson cov "$EXPORT_COV" \
+      '{v:3, src:"claude", sid:$sid, project:$p, kind:"session", started:"2026-10-10T00:00:00Z",
+        ended:"2026-10-10T01:00:00Z", turns:$t, tok_in:$i, tok_out:$o, model:"acme-model",
+        cwd:"/tmp/acme-secret-path/repo", transcript:"/tmp/acme-secret-path/t.jsonl", coverage:$cov}
+       + (if $r == null then {} else {runner:$r} end)'
+    for ev in "$@"; do
+      jq -cn --arg sid "$sid" --arg p "$project" --argjson e "$ev" '{v:3, src:"claude", sid:$sid, project:$p, n:1} + $e'
+    done
+  } >"$data/events/claude-$sid.jsonl"
+}
+SID_A1="11111111-2222-4333-8444-aaaaaaaaaaa1"
+SID_A2="11111111-2222-4333-8444-aaaaaaaaaaa2"
+SID_B1="11111111-2222-4333-8444-bbbbbbbbbbb1"
+SID_B2="11111111-2222-4333-8444-bbbbbbbbbbb2"
+EXPORT_RUN_ID="20261010T000000Z-4242"
+# shellcheck disable=SC2016  # bash_cmd fixture의 literal 변수 참조
+export_session "$EXPORT_A" "$SID_A1" svc 6 100 10 null \
+  '{"kind":"workflow","target":"implement-feature"}' '{"kind":"persona","target":"developer"}' \
+  '{"kind":"workflow","target":"{acme.recommend-timeout:1s} ACME_SECRET_PHRASE"}' \
+  '{"kind":"mcp_tool","target":"FIGMA_API_TOKEN, ACME_SECRET_PHRASE"}' \
+  '{"kind":"guard_block","target":"Direct edit guard","n":2}' \
+  '{"kind":"file_edit","target":"/tmp/acme-secret-path/src/App.java"}' \
+  '{"kind":"doc_read","target":".ai-harness/workflows/implement-feature.md"}' \
+  '{"kind":"doc_read","target":"/tmp/acme-secret-path/README.md"}' \
+  '{"kind":"bash_cmd","target":"/tmp/acme-secret-path/bin/run.sh"}' \
+  '{"kind":"bash_cmd","target":"R=/tmp/acme-secret-path/repo"}' \
+  '{"kind":"bash_cmd","target":"BOARD_URL=\"http://127.0.0.1:9/?t=ACME_SECRET_PHRASE\""}' \
+  '{"kind":"bash_cmd","target":"\"/tmp/acme-secret-path/x\""}' \
+  '{"kind":"bash_cmd","target":"$HOME/acme-secret-path/tool"}' \
+  '{"kind":"bash_cmd","target":".venv/bin/pip"}' \
+  '{"kind":"bash_cmd","target":"https://acme-secret-path.example/"}' \
+  '{"kind":"bash_cmd","target":"$(acme-secret-path)"}' \
+  '{"kind":"bash_cmd","target":"git"}' \
+  '{"kind":"error_sample","target":"ACME_SECRET_PHRASE failed at /tmp/acme-secret-path"}' \
+  '{"kind":"guard_sample","target":"ACME_SECRET_PHRASE blocked"}' \
+  '{"kind":"correction_mark","target":"아니 그거 말고 ACME_UTTERANCE"}' \
+  '{"kind":"jira_issue","target":"ACME-1234"}'
+export_session "$EXPORT_A" "$SID_A2" svc 4 50 5 "{\"workflow\":\"fix-bug\",\"run\":\"$EXPORT_RUN_ID\"}" \
+  '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+export_session "$EXPORT_B" "$SID_B1" svc 7 20 2 null \
+  '{"kind":"workflow","target":"implement-feature"}' '{"kind":"persona","target":"developer"}' \
+  '{"kind":"guard_block","target":"Direct edit guard"}'
+export_session "$EXPORT_B" "$SID_B2" web 3 30 3 null '{"kind":"persona","target":"explorer"}'
+EXPORT_A_FILE="$EXPORT_DIR/a.json"
+EXPORT_B_FILE="$EXPORT_DIR/b.json"
+EXPORT_OUT="$(HARNESS_METRICS_DIR="$EXPORT_A" "$ROOT/scripts/stats.sh" --export "$EXPORT_A_FILE")" \
+  || fail "stats --export exits 0"
+assert_contains "$EXPORT_OUT" "export: $EXPORT_A_FILE (세션 2)" "stats --export reports the file and session count"
+jq -e '.format=="ai-harness-stats-export" and .format_version==1 and (.records|type=="array")' "$EXPORT_A_FILE" >/dev/null \
+  || fail "export file declares its format and version"
+for secret in "$SID_A1" "$SID_A2" "$EXPORT_RUN_ID" acme-secret-path ACME_SECRET_PHRASE ACME_UTTERANCE ACME-1234 acme-model; do
+  if grep -q "$secret" "$EXPORT_A_FILE"; then fail "export file drops $secret"; fi
+done
+assert_eq '*.java true' "$(jq -r '.records[] | select(.kind=="file_edit") | "\(.target) \(.code)"' "$EXPORT_A_FILE")" \
+  "file_edit keeps only the extension pattern and the code flag"
+assert_eq '<assign> <assign> ? ? git pip run.sh tool x' \
+  "$(jq -r '[.records[] | select(.kind=="bash_cmd") | .target] | sort | join(" ")' "$EXPORT_A_FILE")" \
+  "bash_cmd targets keep only assignment marks, basenames and plain command names"
+assert_eq 'false' "$(jq '[.records[] | select(.kind=="session") | .coverage[]] | any(. == "error_sample" or . == "jira_issue")' "$EXPORT_A_FILE")" \
+  "dropped kinds leave session coverage"
+assert_eq '? ? implement-feature' \
+  "$(jq -r '[.records[] | select(.kind=="workflow" or .kind=="mcp_tool") | .target] | sort | join(" ")' "$EXPORT_A_FILE")" \
+  "name targets that are not name-shaped become ?"
+assert_eq '0' "$(jq '[.records[] | select(.kind=="guard_block" and has("target"))] | length' "$EXPORT_A_FILE")" \
+  "signal events keep only their counts"
+pass "stats export de-identifies sessions and events"
+
+# 홈 디렉터리에서 연 세션은 project가 홈 basename·OS 사용자명이 된다 — 사용자 식별자라 고정 표기로 바꾼다.
+EXPORT_H="$EXPORT_DIR/data-home"
+mkdir -p "$EXPORT_H/events"
+export_session "$EXPORT_H" "$SID_A1" acme-home-user 1 1 1 null
+export_session "$EXPORT_H" "$SID_A2" acme-os-user 1 1 1 null
+HOME_OUT="$(HOME="$EXPORT_DIR/acme-home-user" USER=acme-os-user HARNESS_METRICS_DIR="$EXPORT_H" \
+  "$ROOT/scripts/stats.sh" --export "$EXPORT_DIR/home.json")" || fail "home-session export exits 0"
+assert_contains "$HOME_OUT" "(세션 2)" "home-session export keeps both sessions"
+for secret in acme-home-user acme-os-user; do
+  if grep -q "$secret" "$EXPORT_DIR/home.json"; then fail "export file drops user name $secret"; fi
+done
+assert_eq '(home) (home)' "$(jq -r '[.records[] | select(.kind=="session") | .project] | join(" ")' "$EXPORT_DIR/home.json")" \
+  "home-directory projects become (home)"
+pass "stats export hides home-directory user names"
+
+# 여러 export를 합친 리포트: 로컬 데이터(HARNESS_METRICS_DIR)는 읽지 않고, 파일 수를 적는다.
+HARNESS_METRICS_DIR="$EXPORT_B" "$ROOT/scripts/stats.sh" --export "$EXPORT_B_FILE" >/dev/null || fail "second export exits 0"
+IMPORT_STATS="$(HARNESS_METRICS_DIR="$EXPORT_A" "$ROOT/scripts/stats.sh" --import "$EXPORT_A_FILE" "$EXPORT_B_FILE")" \
+  || fail "stats --import exits 0"
+assert_contains "$IMPORT_STATS" "합친 export: 2개 파일(2명분)" "import report states how many files it merged"
+assert_contains "$IMPORT_STATS" "| svc | 3 | 17 | 170 | 17 | 0 | 0 | 0/0/0 |" "import sums svc sessions across files"
+assert_contains "$IMPORT_STATS" "| web | 1 | 3 | 30 | 3 |" "import keeps the other project row"
+assert_contains "$IMPORT_STATS" "| developer | 2 |" "import sums persona delegations"
+assert_contains "$IMPORT_STATS" "| implement-feature | 2 |" "import sums workflow counts"
+assert_contains "$IMPORT_STATS" "| guard_block | 3 | 4/4 |" "import sums guard_block signals"
+assert_contains "${IMPORT_STATS#*## 반복 오류}" "수집 미지원" "excluded error samples show as unsupported"
+assert_contains "$(HARNESS_METRICS_DIR="$EXPORT_A" "$ROOT/scripts/stats.sh" --import "$EXPORT_A_FILE" "$EXPORT_B_FILE" --project web)" \
+  "| web | 1 | 3 |" "import applies --project to imported records"
+pass "stats import merges exports into one report"
+
+# 깨진 파일·형식 버전이 다른 파일은 그 파일만 건너뛰고 경고한다.
+printf 'not json {\n' >"$EXPORT_DIR/broken.json"
+jq '.format_version=2' "$EXPORT_A_FILE" >"$EXPORT_DIR/v2.json"
+IMPORT_PARTIAL="$("$ROOT/scripts/stats.sh" --import "$EXPORT_A_FILE" "$EXPORT_DIR/broken.json" "$EXPORT_DIR/v2.json" 2>"$EXPORT_DIR/partial.err")" \
+  || fail "import with skipped files still exits 0"
+assert_contains "$(cat "$EXPORT_DIR/partial.err")" "경고: $EXPORT_DIR/broken.json 건너뜀" "broken file is warned and skipped"
+assert_contains "$(cat "$EXPORT_DIR/partial.err")" "경고: $EXPORT_DIR/v2.json 건너뜀" "other format version is warned and skipped"
+assert_contains "$IMPORT_PARTIAL" "합친 export: 1개 파일(1명분)" "only the valid file is counted"
+assert_contains "$IMPORT_PARTIAL" "| svc | 2 | 10 | 150 | 15 |" "totals come from the valid file only"
+pass "stats import skips broken or other-version files"
+
+# 유효한 파일이 하나도 없으면 리포트 없이 exit 1.
+if IMPORT_NONE="$("$ROOT/scripts/stats.sh" --import "$EXPORT_DIR/broken.json" 2>&1)"; then
+  fail "import without a valid file exits 1"
+fi
+assert_contains "$IMPORT_NONE" "합칠 export 파일 없음" "import without a valid file says so"
+pass "stats import without valid files fails"
+
+# 옵션 충돌·인자 누락은 exit 1.
+for args in "--export $EXPORT_DIR/x.json --import $EXPORT_A_FILE" "--import $EXPORT_A_FILE --analysis-batch --project svc" \
+  "--export $EXPORT_DIR/x.json --analysis-batch --project svc" "--export" "--import"; do
+  # shellcheck disable=SC2086  # 인자 목록을 단어로 나눠 넘긴다
+  if HARNESS_METRICS_DIR="$EXPORT_A" "$ROOT/scripts/stats.sh" $args >/dev/null 2>&1; then
+    fail "stats rejects: $args"
+  fi
+done
+assert_not_file "$EXPORT_DIR/x.json"
+pass "stats export/import option conflicts"
 
 finish_tests

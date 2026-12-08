@@ -232,6 +232,7 @@ while IFS= read -r d; do
   # 플래그와 워크스페이스 지정을 건너뛰고 첫 실제 토큰만 스크립트명으로 본다.
   # `yarn web test:ci`처럼 루트 별칭 스크립트(web → yarn workspace ...)를 거치면 둘째 토큰이 워크스페이스 스크립트다.
   # gradle과 같이 둘째 토큰은 missing 해소에만 쓴다.
+  # 이름은 [A-Za-z0-9:_-]까지 — 식별자 뒤 한글 조사(workspaces로)를 이름에 넣지 않는다.
   while IFS=$'\t' read -r pos t; do
     [[ -n "$t" ]] || continue
     if [[ "$pos" == 1 ]]; then
@@ -245,6 +246,8 @@ while IFS= read -r d; do
                  while (i <= NF) {
                    t = $i
                    if (t ~ /^-/) { if (t == "--filter" || t == "-F") { i++ } ; i++ ; continue }
+                   sub(/[^A-Za-z0-9:_-].*/, "", t)
+                   if (t == "") break
                    if (t == "run") { i++ ; continue }
                    # exec·dlx 뒤는 패키지 바이너리(tsc·vitest)다 — 스크립트가 아니다.
                    if (t == "exec" || t == "dlx") break

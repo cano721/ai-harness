@@ -3,9 +3,9 @@
 # 공용: 데이터 디렉토리·설정 결정. 스크립트는 플러그인에, 데이터는 홈에.
 # 도구 중립 경로 — Claude/Codex 어느 쪽 사용자든 자기 도구 폴더 밖(~/.ai-harness)에 쌓인다.
 umask 077
-# v3 adds detailed Codex activity extraction; stale v2 Codex events must be
-# re-extracted during backfill so their coverage metadata is refreshed.
-HM_EVENT_VERSION=3
+# v4 정정: Claude·Codex doc_read가 셸 명령의 읽기 동사 구간만 센다(scripts/doc-read.jq, #139).
+# backfill이 .v가 다른 기존 이벤트를 다시 추출해 부풀려진 doc_read를 고친다.
+HM_EVENT_VERSION=4
 HM_DATA_DIR="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}"
 HM_CLAUDE_PROJECTS_DIR="${HARNESS_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 # 구 경로 자동 마이그레이션 (구버전 순서대로)
@@ -226,6 +226,22 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   printf '%s\n' "$link"
 }
 
+# 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
+# impact.sh compare와 digest.sh baseline이 같은 설치일을 쓰게 하는 단일 출처다.
+hm_install_date() { # $1=root $2=at
+  local root="$1" at="${2:-}" d="" re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
+  if [[ -f "$root/.ai-harness/harness.json" ]]; then
+    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tharness.json\n' "$d"; return 0; fi
+  fi
+  if [[ -n "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)" ]]; then
+    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
+  fi
+  return 1
+}
+
 # 프로젝트 이름 → 파일시스템 안전 키. prefix가 '.', '..' 같은 인자의 경로 탈출을 막는다.
 hm_project_key() {
   printf 'p-%s\n' "$(printf '%s' "$1" | jq -sRr '@uri')"
@@ -342,6 +358,33 @@ hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
 
 hm_release_lock() {
   find "$1" -depth -delete 2>/dev/null || true
+}
+
+# 에이전트 작업 디렉토리: 기준 커밋을 checkout한 독립 저장소(로컬 clone, 같은 디스크면 객체는 하드링크).
+# git worktree는 .git이 원본 저장소의 .git/worktrees/를 가리키는데, launchd가 띄운 claude의 셸은 macOS 보호 폴더
+# (~/Desktop·~/Documents 등) 접근이 막혀 그 경로를 못 읽는다 — git 명령 전체가 "not a git repository"로 실패한다(#272).
+make_work_dir() { # $1=repo $2=base(origin/<branch> 또는 HEAD) $3=work_dir
+  local repo="$1" base="$2" dir="$3" sha="" url="" ref="" key="" value=""
+  sha="$(git -C "$repo" rev-parse --verify --quiet "$base^{commit}")" || return 1
+  git clone -q --no-checkout "$repo" "$dir" || return 1
+  # clone의 origin/*는 원본의 로컬 브랜치다. 실제 원격 주소와 기준 브랜치만 원본과 같게 맞춘다.
+  # origin/HEAD는 원본의 현재 브랜치를 가리키는 symref라 --no-deref로 symref 자체를 지운다(가리키는 ref를 지우지 않는다).
+  while IFS= read -r ref; do [[ -z "$ref" ]] || git -C "$dir" update-ref --no-deref -d "$ref"; done <<<"$(git -C "$dir" for-each-ref --format='%(refname)' refs/remotes/origin/)"
+  if url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)"; then
+    git -C "$dir" remote set-url origin "$url"
+  else
+    git -C "$dir" remote remove origin
+  fi
+  # 러너는 merge_policy.base가 없으면 origin/HEAD로 기준 브랜치(병합·리뷰 diff·sync_base)를 정한다 — autofix의 기준과 같게 둔다.
+  if [[ "$base" == origin/* ]]; then
+    git -C "$dir" update-ref "refs/remotes/$base" "$sha"
+    git -C "$dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/$base"
+  fi
+  # 저장소에만 둔 커밋 신원(user.name·user.email 등)은 clone에 따라오지 않는다.
+  while read -r key value; do
+    [[ -z "$key" ]] || git -C "$dir" config "$key" "$value"
+  done <<<"$(git -C "$repo" config --local --get-regexp '^user\.' 2>/dev/null)"
+  git -C "$dir" checkout -q --detach "$sha"
 }
 
 # Codex는 실행 환경에 따라 CODEX_HOME과 ~/.codex 양쪽에 세션을 둘 수 있다.

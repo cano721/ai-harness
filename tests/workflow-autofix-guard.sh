@@ -12,10 +12,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-merge.sh"
 # autofix-auto.sh guard_json과 같은 모양의 권한 경계. ./scripts/ci.sh*·true는 HM_AUTOFIX_BASH_ALLOW로 더한 프로젝트 명령이다
 # (true는 가짜 Brief의 기본 검사 명령 FAKE_CHECK).
 GUARD_FILE="$DRIVER_TMP/guard.json"
-jq -n '{allow: ["Read", "Grep", "Glob", "Edit", "Write", "Agent", "Bash(./gradlew *)", "Bash(npm test*)", "Bash(./scripts/ci.sh*)", "Bash(true)",
+# pr_tool은 가짜 open-pr(tests/fixtures/driver/open-pr.sh)다 — 러너 publish(#309)가 그것으로 PR을 조회·생성한다.
+jq -n --arg tool "$ROOT/tests/fixtures/driver/open-pr.sh" '{allow: ["Read", "Grep", "Glob", "Edit", "Write", "Agent", "Bash(./gradlew *)", "Bash(npm test*)", "Bash(./scripts/ci.sh*)", "Bash(true)",
     "Bash(git status*)", "Bash(git commit *)", "Bash(git push origin fix/*)", "Bash(jq *)", "Bash(gh pr checks *)"],
   disallow: ["Edit(//data/**)", "Write(//data/**)", "Read(~/.ssh/**)", "Write(//runs/**)", "Bash(gh * --repo*)", "Bash(gh * -R*)"],
-  unset_env: ["SENTRY_AUTH_TOKEN", "DD_API_KEY"], settings: {env: {SENTRY_AUTH_TOKEN: "", DD_API_KEY: ""}}, branch_prefix: "fix/", pr_tool: "/plugin/scripts/open-pr.sh"}' >"$GUARD_FILE"
+  unset_env: ["SENTRY_AUTH_TOKEN", "DD_API_KEY"], settings: {env: {SENTRY_AUTH_TOKEN: "", DD_API_KEY: ""}}, branch_prefix: "fix/", pr_tool: $tool}' >"$GUARD_FILE"
 export FAKE_CLAUDE_ARGS_LOG="$DRIVER_TMP/claude-args.jsonl" SENTRY_AUTH_TOKEN=monitor-secret
 calls() { jq -c --arg n "$1" 'select(.node == $n)' "$FAKE_CLAUDE_ARGS_LOG"; }
 has_arg() { jq -e --arg a "$2" '.args | index($a) != null' <<<"$1" >/dev/null; }
@@ -50,8 +51,7 @@ has_arg "$AG_TRIAGE" "--allowedTools" && fail "a read-only node keeps its read-o
 has_arg "$AG_TRIAGE" "--disallowedTools" || fail "a read-only node of a guarded run denies credential and data paths"
 has_arg "$AG_TRIAGE" "Read(~/.ssh/**)" || fail "a read-only node of a guarded run cannot read credential files"
 assert_eq "<unset>|1" "$(jq -r '"\(.sentry)|\(.internal)"' <<<"$AG_TRIAGE")" "every node session of a guarded run drops the secret"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the guarded run finishes after approval"
 guarded "$(calls fix | head -n 1)" "fix after resume (write node)"
 guarded "$(calls regression | head -n 1)" "regression after resume (write node)"
@@ -124,11 +124,15 @@ DRIVER_DATA_OVERRIDE="$MR_DATA" HARNESS_METRICS_DIR="$MR_DATA" driver start --ru
 assert_eq "0:done:false" "$DRIVER_RC:$(run_state .status):$(run_state .policy.unattended)" "a guarded run at delivery level merge finishes"
 assert_contains "$(<"$FAKE_LOG")" "gh merge https://github.com/acme/app/pull/7" "the merge node merges the guarded run's PR"
 assert_eq "1111111111111111111111111111111111111111" "$(run_state .merge.commit)" "the merge commit is recorded"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "The work branch name must start with fix/" "the publish node is told the fix/ branch prefix"
-# guard는 curl 같은 명령을 막으므로 /bitbucket 같은 PR 도구가 돌지 않는다. publish는 guard의 pr_tool로 PR을 연다.
-# 러너 merge 노드는 draft PR을 병합하지 않는다(not_draft). open-pr.sh는 기본이 draft라 --ready로 열게 한다.
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Open the pull request with /plugin/scripts/open-pr.sh --ready --base" "the publish node is told to open a ready (not draft) PR with the guard's PR tool"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "Never call /plugin/scripts/open-pr.sh --merge" "the publish node is told not to merge with the PR tool"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "branch must start with fix/" "the publish node is told the fix/ branch prefix"
+assert_eq "fix/add-feature" "$(run_state .publish.branch)" "the runner pushes the fix/ branch"
+# guard는 curl 같은 명령을 막으므로 /bitbucket 같은 PR 도구가 돌지 않는다. 러너 publish(#309)가 guard의 pr_tool로 PR을 찾고 연다.
+# 러너 merge 노드는 draft PR을 병합하지 않는다(not_draft). open-pr.sh는 기본이 draft라 --ready로 연다.
+assert_contains "$(<"$FAKE_LOG")" "open-pr --list-open" "the runner looks for an open PR with the guard's PR tool"
+assert_contains "$(<"$FAKE_LOG")" "open-pr --ready --base main --title feat: add feature --body-file " "the runner opens a ready (not draft) PR with the guard's PR tool"
+grep -q '^open-pr --merge\|^open-pr --decline' "$FAKE_LOG" && fail "the runner never merges or declines with the PR tool"
+GP_CALL="$(calls publish | tail -n 1)"
+assert_eq "Read,Grep,Glob" "$(after_flag "$GP_CALL" --tools)" "the guarded publish session only reads"
 pass "A8: a guarded run is not unattended and merges at delivery level merge"
 
 # A8: autofix 작업 디렉토리(make_work_dir clone)에서 실제 러너를 시작한다. 원본 저장소가 기준이 아닌 브랜치에 있어도
@@ -143,7 +147,7 @@ git -C "$DRIVER_REPO" fetch -q origin
 git -C "$DRIVER_REPO" remote set-head origin develop
 git -C "$DRIVER_REPO" checkout -q -b feature/elsewhere
 GC_SRC="$DRIVER_REPO"
-eval "$(sed -n '/^make_work_dir() {/,/^}/p' "$ROOT/scripts/autofix-auto.sh")"
+eval "$(sed -n '/^make_work_dir() {/,/^}/p' "$ROOT/scripts/lib.sh")"
 make_work_dir "$GC_SRC" origin/develop "$DRIVER_TMP/autofix-guard_clone" || fail "make_work_dir builds the clone"
 DRIVER_REPO="$(cd "$DRIVER_TMP/autofix-guard_clone" && pwd -P)"
 assert_eq "origin/develop" "$(git -C "$DRIVER_REPO" symbolic-ref --short refs/remotes/origin/HEAD)" "the clone's origin/HEAD points at the autofix base"
@@ -206,8 +210,7 @@ pass "#729 AC2: invalid root-cause briefs are rejected; a valid one renders data
 # #729 AC3: bug-fix review는 출처 처리 없는 방어 수정을 blocking으로 본다.
 new_driver_repo rc_review
 driver start --workflow bug-fix --runtime claude --request "total ignores tax"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the bug-fix run finishes"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "A defensive fix alone" "the review prompt names the defensive-fix rule"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "origin_action fix_origin and the diff does not change the origin" "the review prompt blocks a fix_origin brief without an origin change"

@@ -29,6 +29,8 @@ $ROOT/scripts/backfill.sh
 $ROOT/scripts/health.sh status
 $ROOT/scripts/stats.sh --days <N> [--project <P>]
 ```
+**팀 단위 집계** (사용자가 팀·여러 사람 합산을 물었을 때): 사람마다 `stats.sh [기간·--project] --export <file>`로 집계 대상을 JSON 한 파일로 내보내고, 모은 파일을 `stats.sh [기간·--project] --import <file>...`로 합친다. import는 로컬 데이터를 읽지 않고 같은 리포트에 `합친 export: N개 파일(N명분)` 줄을 붙인다. 형식이 다르거나 깨진 파일은 stderr 경고 후 건너뛰고, 유효한 파일이 없으면 exit 1. 파일 전달 수단은 사용자가 고른다. export는 화이트리스트로 비식별화한다 — 세션 id·run id는 파일 안 순번(`s1`·`r1`), project는 정규화 이름(홈 디렉터리 basename·OS 사용자명과 같으면 `(home)`), 워크플로·페르소나·MCP 이름은 이름 형태가 아니면 `?`, 편집 파일은 `*.<ext>`, Bash 명령 경로는 이름만, docs 읽힘은 `.ai-harness/` 문서만 남고, 경로·모델·오류/가드 발췌·교정 발화·Jira 이슈 키는 빠진다. 그래서 팀 리포트의 반복 오류·Jira 절은 "수집 미지원"으로 나온다.
+
 `all`이면 `--days` 생략. 추세 언급을 위해 직전 동일 기간과 비교하고 싶으면 `--days 2N` 결과와 차분. 특정 날짜 구간은 `--since YYYY-MM-DD [--until YYYY-MM-DD]`(until 날짜 미포함). 하네스 설치 전후 비교 요청이면 `harness-impact`로 넘긴다.
 
 프로젝트가 지정됐으면 과거 event cache도 누적량 판정에 포함하고 준비 상태를 확인한다.
@@ -54,7 +56,7 @@ $ROOT/scripts/rework.sh --repo <저장소> [--repo <저장소>]... --author <이
   --since <YYYY-MM-DD> --until <YYYY-MM-DD> [--window 7] [--exclude-key <설정용 키>]
 ```
 
-정의: 기간 안에 머지된 PR(작성자 커밋 포함) 중, 머지 뒤 window일 안에 **같은 이슈 키로 새 PR 작업이 시작된** 비율. 시작 시각은 후속 PR이 들여온 가장 이른 커밋이라 원본 머지 전에 시작한 분할 PR은 세지 않는다. window가 아직 끝나지 않은 PR은 `pending_prs`로 분모에서 빠진다 — 이번 주 값이 비어 보이면 기간을 window만큼 앞당겨 다시 잰다. 원격 브랜치(`git fetch`)만 보므로 먼저 fetch하고, 머지되지 않은 후속 PR은 세지 못한다(과소 추정)는 점을 함께 쓴다.
+정의: 기간 안에 머지된 PR(작성자 커밋 포함) 중, 머지 뒤 window일 안에 **같은 이슈 키로 새 PR 작업이 시작된** 비율. 시작 시각은 후속 PR이 들여온 가장 이른 커밋이라 원본 머지 전에 시작한 분할 PR은 세지 않는다. window가 아직 끝나지 않은 PR은 `pending_prs`로 분모에서 빠진다 — 이번 주 값이 비어 보이면 기간을 window만큼 앞당겨 다시 잰다. 원격 브랜치(`git fetch`)만 보므로 먼저 fetch하고, 머지되지 않은 후속 PR은 세지 못한다(과소 추정)는 점을 함께 쓴다. 기본으로 두 가지를 집계에서 뺀다 — 번호가 0으로만 된 자리표시 키(예: `ABC-0000`)의 PR(`--exclude-key`에 넣지 않아도 빠진다)과, 같은 소스 브랜치를 다른 base(hotfix·release)에 다시 머지한 PR(처음 머지만 남긴다). 뺀 건수는 결과의 `excluded.placeholder_key`·`excluded.same_branch_remerge`(merged_prs와 같은 기간·author 범위)이고, 재작업 비율을 보고할 때 0이 아니면 함께 쓴다.
 
 같은 이슈 키의 후속이 모두 결함 수정은 아니다. 결과의 `rework[].title`·`followups[].title`(머지 커밋 본문 첫 줄)을 보고 사람이 판정한 TSV를 `--judgments <파일>`로 넘기면 보정값을 함께 낸다. 한 줄에 `repo<TAB>원본PR<TAB>후속PR<TAB>verdict<TAB>메모`, `repo`는 `by_repo`의 이름, verdict는 `defect`(앞선 PR 결함 수정)·`scope`(합의로 늘어난 범위)·`preexisting`(기존 코드 결함)·`planned`(계획된 단계 분할) 중 하나다. `#` 주석과 빈 줄은 건너뛰고, 그 밖의 verdict는 usage 오류(exit 2)다. 결과에 `judged_rework_prs`(defect이거나 판정 없는 후속이 있는 재작업)·`judged_ratio`(settled 기준)·`unjudged`(판정 없는 후속)가 붙고 `rework_ratio`는 그대로다. 판정 없는 후속은 재작업으로 남으므로, 보정값을 보고할 때 `unjudged`가 비어 있지 않으면 그 수를 함께 쓴다.
 

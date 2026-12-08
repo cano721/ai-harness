@@ -27,6 +27,7 @@ HM_HARVEST_AUTO=0                # 1이면 batch 생성 시 /harvest를 백그�
 HM_MEMBER_GUARD=1                # 저장소 밖 세션의 다른 하네스 저장소 코드 편집: 1=사용자 확인, block=차단, 0=끔
 HM_DIGEST=0                      # 1이면 일일 backfill 뒤 최근 세션을 LLM으로 정리
 HM_DIGEST_DAILY_MAX=20
+HM_DIGEST_BASELINE_MAX=50        # digest.sh baseline(설치 전 일괄 정리) 한 번에 정리할 세션 상한. 일일 상한과 별도
 HM_HARVEST_INSIGHT_THRESHOLD=3
 HM_HARVEST_INSIGHT_SESSION_THRESHOLD=2
 HM_HARVEST_AUTO_DAILY_MAX=2      # 하루 자동 실행 상한
@@ -44,12 +45,14 @@ HM_AUTO_MERGE_METHOD=            # squash|merge|default. 비면 저장소 auto_m
 HM_AUTO_MERGE_SYNC_PARTIAL=      # 1이면 일부 적용 sync PR도 병합(저장소 sync_partial:false면 끔)
 HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장소 require_ci:true면 요구). 실패한 CI는 항상 막음
 HM_AUTO_MERGE_WAIT_HOURS=        # CI·상태 확인 대기(기본 72, 최대 336)
-HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 3, 최대 5, 저장소 값이 있으면 작은 쪽)
-HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(기본 40, 최대 100, 저장소 값이 있으면 작은 쪽)
-HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 10, 최대 30, 저장소 값이 있으면 작은 쪽)
-HM_AUTO_MERGE_ISSUE_MAX_LINES=   # issue PR 줄 상한(추가+삭제, 기본 300, 최대 1000, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_ISSUE_MAX_LINES=   # issue PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
+HM_AUTO_MERGE_REVIEW_BUDGET_USD= # 독립 리뷰 1회 비용 상한(USD). 비면 상한 없음(기본), 숫자면 그 값
+HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC= # 독립 리뷰 시간 제한(초). 비면 600 + diff 100줄당 30
 HM_HARVEST_GLOBAL_DAYS=7         # 전역 지침 분석 주기(일). 0이면 끔
-HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 실행 1회 비용 상한 (Claude)
+HM_HARVEST_AUTO_BUDGET_USD=5     # 자동 harvest·sync 1회 비용 상한 (Claude). unlimited면 상한 없음
 HM_APPROVAL=human               # 승인 게이트: human|auto (기본 human). auto는 모든 저장소에 적용 — 신뢰하는 저장소만 아래 줄로 켜기를 권장
 HM_APPROVAL_REPOS=               # 저장소별 승인 모드(<project_id>=human|auto, 쉼표 구분). 전체 설정보다 우선
 HM_RUNTIME=                      # 러너 노드 세션의 기본 CLI: claude|codex. 비면 자동 선택(부른 CLI > integrations > 설치된 유일한 CLI). 고른 CLI가 없으면 러너가 멈춤
@@ -116,7 +119,28 @@ HM_TEAM_RULES_REFRESH_HOURS=24   # git 원본을 백그라운드로 다시 받�
 HM_TEAM_RULES_HINT=1             # 0이면 팀 규칙 갱신·미적용 원본 안내를 띄우지 않음
 HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안내(프로젝트당 한 번)를 띄우지 않음
 HM_IMPACT_HINT_DAYS=30
+# HM_STATUSLINE_ACCOUNT=0        # 러너 요약 상태 표시줄(runner-statusline.sh on)에 지금 세션의 Claude 계정 이메일 칸을 붙이지 않음. 기본 1(붙임)
 ```
+
+<a id="keep-awake"></a>
+
+## 덮어도 계속 돌리기 keep-awake (macOS, 선택)
+
+러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
+
+```bash
+bash <plugin>/scripts/setup.sh keep-awake install   # 설치
+bash <plugin>/scripts/setup.sh keep-awake status    # 상태 JSON
+bash <plugin>/scripts/setup.sh keep-awake remove    # 제거
+```
+
+- **왜 pmset인가**: `caffeinate`는 열린 덮개에서의 유휴 잠자기만 막고, 덮개를 닫을 때의 잠자기(외부 모니터 없이)는 막지 못합니다. 이것은 root 권한이 필요한 `pmset -a disablesleep 1`로만 막을 수 있습니다.
+- **허용 범위**: `install`이 `/etc/sudoers.d/ai-harness-keep-awake`에 `/usr/bin/pmset -a disablesleep 0`과 `/usr/bin/pmset -a disablesleep 1` 두 명령만 비밀번호 없이 허용하는 규칙을 둡니다. `visudo -cf`로 먼저 검증하고 통과할 때만 0440 root:wheel로 설치합니다. 첫 줄 `# ai-harness:managed keep-awake`가 표식이며, 표식 없는 같은 이름 파일은 건드리지 않습니다.
+- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`, 모두 끝나면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다.
+- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌아도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리합니다.
+- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다. sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
+- **제거**: `setup.sh keep-awake remove`가 켜 둔 설정을 되돌리고 LaunchAgent와 표식 있는 sudoers 조각을 지웁니다.
+- 고르지 않으면 sudoers·LaunchAgent·`pmset` 호출이 전혀 생기지 않습니다. Linux·Windows는 지원하지 않는다는 안내만 냅니다.
 
 <a id="account-switch"></a>
 
@@ -131,21 +155,22 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
 | 자동 전환 | 켜면 LaunchAgent `com.ai-harness.account-switch`가 5분마다 실행기(`scripts/board/account_switch.py`)를 부릅니다. 끄면 등록을 내립니다. 보드 창을 닫아도 돕니다. 켜져 있던 것을 끌 때 지금 계정이 보조 계정이면 기본 계정으로 되돌립니다(기본 계정에 다시 로그인해야 하거나 찾지 못하면 그대로 두고 저장 결과 메시지로 알립니다. 설정은 그대로 저장됩니다) |
 | 기본 계정·보조 계정 | `orca account list`의 계정에서 고릅니다. 보조 계정은 위·아래 버튼으로 순서를 정합니다 |
 | 전환 임계값(%) | 기본 계정 사용량이 이 값 이상이면 보조 계정으로 바꿉니다 |
-| 보조 계정 사용 임계값(%) | 사용량이 이 값 미만인 보조 계정만 고릅니다. 쓰던 보조 계정이 이 값에 닿으면 다음 보조 계정으로 넘어갑니다. 다른 보조 계정도 모두 찼으면 기본 계정 사용량이 전환 임계값 미만일 때 기본 계정으로 돌아가고, 그것도 아니면 그대로 둡니다 |
+| 보조 계정 사용 임계값(%) | 사용량이 이 값 미만인 보조 계정을 먼저 고릅니다. 쓰던 보조 계정이 이 값에 닿으면 다음 보조 계정으로 넘어갑니다. 다른 보조 계정도 모두 찼으면 기본 계정 사용량이 전환 임계값 미만일 때 기본 계정으로 돌아갑니다. 사용량을 모르는 보조 계정은 마지막 순위입니다: 사용량을 알고 여유 있는 계정이 없을 때만 다시 로그인할 필요가 없는 첫 계정으로 옮깁니다. 그래도 옮길 곳이 없으면 그대로 두고 이력에 '건너뜀'을 한 번 남깁니다(같은 상태가 이어지면 다시 남기지 않습니다) |
 | 기본 계정 복귀 임계값(%) | 보조 계정을 쓰는 동안 기본 계정 사용량이 이 값 미만이면 기본 계정으로 돌아갑니다. 전환 임계값보다 작아야 저장됩니다 |
 | 최소 유지 시간(분) | 마지막 전환 뒤 이 시간 안에는 어느 방향으로도 바꾸지 않습니다. 사람이 직접 바꾼 것도 포함합니다. 복귀 임계값 근처에서 사용량이 오르내려도 전환이 반복되지 않습니다 |
 | 사용량 유효 시간(분) | 마지막 갱신(`updatedAt`) 뒤 이 시간이 지난 사용량은 "알 수 없음"으로 봅니다. 비우면 30분입니다. 5~1440. 켤 때 필수가 아니고, 이 키가 없는 기존 설정도 그대로 씁니다 |
 | 작업 중이면 전환 미루기 | 턴이 도는 세션이 있으면 전환을 미룹니다. 처음 미룬 뒤 30분(고정)이 지나면 더 기다리지 않고 바꿉니다. 턴이 도는지는 아래 "바쁜 세션 판단"을 따릅니다 |
-| 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다 |
+| 전환 뒤 끊긴 세션 재개 | 실행기가 바꾼 전환 한 번에, 전환 직전에 턴이 돌던(전환으로 끊긴) Orca 터미널 세션에만 세션마다 많아야 한 번 "이어서 진행해 주세요"를 보냅니다. 전환한 다음 실행부터 1시간 안에 보내고, 전환 전에 이미 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않습니다. 작업 중인 세션, 선택 대화상자·답을 기다리는 세션, 입력창에 쓰던 글이 있는 세션, 전환 대상이 아닌 계정으로 고정된 세션은 건너뛰고 이력에 이유를 남깁니다. 보내기 전이나 보낸 뒤 Claude Code의 "다른 계정 세션" 확인 창(`This session belongs to another account`)이 뜨면, 전환 전·후 계정의 조직(`organizationUuid`)이 같을 때만 `Copy to … and continue`를 골라 창이 닫힌 것을 확인하고 다시 보냅니다. 조직이 다르거나 모르면 키를 보내지 않고 창을 그대로 둔 채 이유를 남기며, 처리하지 못한 세션은 1시간 안의 다음 실행에서 다시 봅니다 |
 
 - 사용자가 Orca 상태줄에서 손으로 계정을 바꾸면 실행기가 다음 실행(5분 안)에 지난 실행과 다른 계정을 보고 직접 전환으로 기록하고(이력 '직접 전환'), 그때부터 최소 유지 시간 동안 덮어쓰지 않습니다. 설치 후 첫 실행은 기록만 하고 직접 전환으로 보지 않습니다. 직접 전환에는 재개를 보내지 않습니다. 현재 계정이 기본·보조 계정 어느 쪽도 아니면 실행기는 계정을 바꾸지 않습니다.
 - 설정은 `~/.ai-harness/account-switch.json`(권한 600)에 둡니다. 계정은 Orca의 ID가 아니라 이메일(없으면 라벨)로 저장하고 실행할 때마다 현재 ID를 다시 찾으므로, 계정을 다시 등록해 ID가 바뀌어도 설정이 유효합니다. 찾지 못한 계정은 건너뛰고 화면과 이력에 알립니다.
 - 상태와 이력은 `~/.ai-harness/account-switch/`(`state.json`·`history.jsonl`)에 둡니다. 화면은 최근 10건을 보입니다.
-- **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 사용률(`usedPercent`)이 있는 창 — 세션(5시간)·주간과 모델별 주간 한도(`fableWeekly` 등) — 중 큰 값입니다. 창이 없거나 `ok`가 아니면(한도 초과·조회 실패 등), 또는 갱신 시각(`updatedAt`)이 사용량 유효 시간보다 오래됐으면 "알 수 없음"으로 보고, 그 계정 때문에는 전환하지 않습니다(옮길 곳으로도 고르지 않습니다). `updatedAt`이 없는 응답은 값을 그대로 믿습니다. 예외는 기본 계정입니다: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(사용량을 정한 창의 `resetsAt`, 응답에 없으면 기본 계정 사용량을 마지막으로 알았을 때의 리셋 시각)이 지났을 때 기본 계정으로 돌아갑니다. 리셋 시각을 하나도 모르면 돌아가지 않습니다. 시각은 ISO 8601 문자열과 epoch 숫자를 모두 받습니다. 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
+- **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 사용률(`usedPercent`)이 있는 창 — 세션(5시간)·주간과 모델별 주간 한도(`fableWeekly` 등) — 중 큰 값입니다. 창이 없거나 `ok`가 아니면(한도 초과·조회 실패 등), 또는 갱신 시각(`updatedAt`)이 사용량 유효 시간보다 오래됐으면 "알 수 없음"으로 보고, 그 계정 때문에는 전환하지 않습니다. 옮길 곳으로는 사용량을 알고 여유 있는 계정이 없을 때만, 다시 로그인할 필요가 없는 사용량 모름 보조 계정을 고릅니다. `updatedAt`이 없는 응답은 값을 그대로 믿습니다. 예외는 기본 계정입니다: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(사용량을 정한 창의 `resetsAt`, 응답에 없으면 기본 계정 사용량을 마지막으로 알았을 때의 리셋 시각)이 지났을 때 기본 계정으로 돌아갑니다. 리셋 시각을 하나도 모르면 돌아가지 않습니다. 시각은 ISO 8601 문자열과 epoch 숫자를 모두 받습니다. 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
 - **바쁜 세션 판단**: 미루기와 재개 대상은 `claude agents --json`의 `status`(`busy`면 턴이 도는 중)로 봅니다. 상속한 환경(`CLAUDE_CONFIG_DIR`)으로 한 번, 기본·보조 계정의 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부릅니다. 이 판단은 세션 호스트와 무관합니다. 명령이 없거나 모두 실패하면 보드가 보는 세션 상태로 판단합니다. 재개는 호스트 터미널에 보내야 하므로 Orca 터미널에 붙은 세션 중 보드 세션 상태가 작업 중이거나 `claude agents`의 busy 항목과 pid·세션 id가 맞는 세션만 대상입니다.
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
 - 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
 - **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다.
+- **상태 표시줄에 지금 계정 보이기(#912)**: 러너 요약 상태 표시줄(`bash <플러그인>/scripts/runner-statusline.sh on`, setup 8-5b)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. 계정은 `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`의 `oauthAccount.emailAddress`에서 읽으므로 계정 폴더를 바꿔 띄운 세션은 그 계정이 보입니다. 순서는 `러너 요약 | 계정 | 원래 출력`(예: `▶ #7 deliver 4m · 1m 전 | user@example.com | <원래 상태 표시줄>`)이고 빈 칸은 빼며, 원래 출력에 같은 이메일이 이미 있으면 계정 칸을 붙이지 않습니다. 파일이나 계정 필드가 없으면 계정 칸 없이 예전과 같은 줄을 냅니다. 통과 모드(정체를 모르는 래퍼 위에서 `off`한 상태)에서는 요약처럼 계정도 내지 않습니다. 끄려면 `~/.ai-harness/config`에 `HM_STATUSLINE_ACCOUNT=0`을 넣습니다(config에 없으면 같은 이름의 환경변수, 기본 1). 보드 하네스 설정 > 개인의 '상태 표시줄에 지금 계정 보이기' 행이 지금 상태와 켜는 명령을 보입니다.
 
 <a id="account-local"></a>
 
@@ -187,6 +212,9 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 // 두 종류 공통(선택): 디자인 시스템 위치
 "design_system": { "rules": "product_repo:design-system/rules.md", "package": "@acme/ui", "tokens": ["src/tokens.css"] }
 
+// 두 종류 공통(선택): UX 라이팅 규칙 문서 위치
+"ux_writing": { "rules": "product_repo:ux-writing/b2b.md" }
+
 // 두 종류 공통(선택): Claude 진입점 위치
 "entrypoints": { "claude": "none" }
 ```
@@ -199,6 +227,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 | `product` | `kind:"product"`만 | 기획 저장소 설정(#766): `policy_glob`(필수), `template`·`issue_key`(ERE)·`branch_rule`·`doc_protection`(`{branches, owners}`)·`guards`(`template-check`·`commit-issue-key`·`protected-push`의 부분집합, 생략은 `[]` — 모두 꺼짐). 켠 가드는 필요한 필드(`template`·`issue_key`·`doc_protection.branches`·`owners`)가 있어야 합니다. `node_skills`(#798, `{policy_apply, story}`, 둘 다 선택)는 기획 그래프의 `policy_apply`(기본 `policy-sync`)·`story`(기본 `dev-request`) 노드가 쓸 스킬 이름을 바꿉니다. 그래프 러너가 실행할 때 반영하고, 형식이 틀린 값은 러너가 무시하고 `harness-manifest.sh validate`가 알립니다. 이 필드는 러너가 실행할 때 노드 프롬프트에 적용되고, 그래프 파일(`product-plan-graph.json`)에는 기본값(`policy_apply=policy-sync`, `story=dev-request`)이 그대로 남습니다 |
 | `product_repo` | 코드 저장소만 | `path`·`policy_glob`은 빈 문자열이 아닌 문자열로 필수, `branch`는 생략하면 `"same-as-code"`(현재 유일한 값) |
 | `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
+| `ux_writing` | 모두 | UX 라이팅 규칙 문서 위치(#445). `rules`가 꼭 있는 객체이고, `rules` 규칙은 `design_system.rules`와 같습니다 — 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), 빈 값·앞의 `/`·`..` 세그먼트는 쓸 수 없습니다. 생략하면 `.ai-harness/docs/ux-writing.md`입니다 |
 | `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
@@ -206,7 +235,9 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 - **기획 저장소 연결 읽기**: `scripts/harness-manifest.sh product-repo --root <저장소>`는 `product_repo`가 있으면 `path`(적힌 값 그대로)·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않습니다(exit 0). 상대 `path`는 저장소 루트 기준입니다. 그 경로가 이 PC에 없거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다.
 - **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소가 이 PC에 없으면 `product-repo`와 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
 - **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
-- `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
+- **UX 라이팅 규칙 위치 읽기**: `scripts/harness-manifest.sh ux-writing --root <저장소>`는 `ux_writing`이 있으면 `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>` 한 줄을 내고, 없으면 아무것도 내지 않습니다(exit 0, 기본 경로는 소비처가 정합니다). 기획 저장소가 이 PC에 없을 때의 경고는 `design-system`과 같습니다.
+- **UX 라이팅 규칙을 읽는 순서**: `scripts/ux-writing-lint.py check`는 `--doc`을 주면 그 경로만 씁니다. 없으면 `ux_writing.rules` → 기본 `.ai-harness/docs/ux-writing.md` 순서입니다. `product_repo:` 문서는 기획 저장소의 같은 이름 브랜치(없으면 `HEAD`)에서 `git -C <product> show <ref>:<경로>`로 읽기만 합니다. 기획 저장소가 이 PC에 없으면 로컬 기본 경로 문서로 판정하고, 그것도 없으면 미채점(exit 3)입니다. 기획 저장소는 있는데 그 ref에 문서가 없어도 미채점입니다. 기획 저장소 정본과 로컬 기본 경로 복사본이 함께 있으면 공통 절(`말투`·`문체`·`원칙`·`용어집`·`금지 표현`)이 다를 때 stderr에 경고 한 줄을 내고, 판정은 정본으로 합니다. `ux-writing-audit`·`ux-writing-builder`도 같은 순서를 따르고, builder는 기획 저장소 정본을 쓰는 코드 저장소에 문서나 복사본을 만들지 않고 변경안을 기획 저장소로 인계합니다. 기획 저장소 한 곳에 서비스별 문서(예: `ux-writing/b2b.md`·`ux-writing/b2c.md`)를 두고 코드 저장소마다 하나를 고를 수 있습니다. manifest의 `ux_writing`이 잘못되면 린터는 위반 줄을 stderr에 내고 exit 2입니다.
+- `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`·`ux_writing`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
 - **진입점 위치(`entrypoints`)**: 저장소의 `.claude-plugin/plugin.json` `commands`가 `.claude/commands`(또는 `.claude` 전체)를 플러그인으로 내보내면 `/harness-init`이 그 사실(`scripts/existing-assets.sh scan`의 `plugin_exports_claude_commands`)을 보고 진입점 위치를 묻습니다 — `.claude/commands`에 만들면 하네스 진입점이 플러그인 명령으로 함께 배포됩니다. "진입점 없음"을 고르면 manifest에 `"entrypoints": {"claude": "none"}`을 씁니다. 감지되지 않으면 묻지 않고 필드도 쓰지 않습니다. `"none"`이면:
   - `.claude/commands/*` 진입점을 만들지 않고, sync(`harness-sync-state.sh plan`)도 그 경로를 생성·갱신·drift(`approval_required`) 대상으로 보지 않습니다. 이전에 관리하던 진입점은 `orphaned`에 사유 `entrypoints_disabled`로 올라 사용자 확인 뒤 지우고 `forget`(또는 `exclude`)합니다.
   - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.

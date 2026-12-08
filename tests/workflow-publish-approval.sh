@@ -63,12 +63,13 @@ driver status --workflow feature --run "$(run_state .run_id)"
 assert_contains "$DRIVER_OUT" "approval human (legacy)" "a run without a recorded approval source shows legacy"
 [[ "$DRIVER_OUT" != *"(default)"* ]] || fail "a legacy run is not shown as using the default approval"
 
-new_driver_repo publish_unpushed
+# 러너가 push·PR을 해도(#309) 결과는 git·호스트 상태로 판정한다: PR 생성이 URL을 내지 않으면 pr-only는 끝나지 않는다.
+new_driver_repo pub_no_url
 with_policy pr-only auto
 driver start --runtime codex --request "add feature"
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a publish the runner cannot verify goes to a person"
-assert_contains "$(run_state '.findings | join(";")')" "HEAD is not pushed to its upstream" "publish is judged by git state, not the session report"
 assert_contains "$(run_state '.findings | join(";")')" "pr_url is empty" "pr-only without a PR is not done"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_REPO" rev-parse '@{upstream}')" "the runner pushed the work branch before opening the PR"
 pass "approval mode resolution and unverifiable publish go to a person"
 
 finish_tests
