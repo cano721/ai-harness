@@ -92,7 +92,7 @@ $ROOT/scripts/setup.sh update
 
 설치한 스킬마다 `list`의 `env[]`를 본다. `found:null`이고 `required:true`인 키를 하나씩 처리한다. 이미 있는 키도 6단계 연결 확인에서 실패하면 같은 절차로 다시 넣는다.
 
-1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
+1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키 또는 개인 로그인](#ga-서비스-계정-키-또는-개인-로그인), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
 2. **저장 대상** — 2단계에서 고른 도구: Claude Code는 `~/.claude/settings.json`의 `env`, Codex는 `~/.ai-harness/secrets.env`(권한 600).
 3. **비밀 아닌 값**(`secret:false` — base URL·이메일·조직 slug·사이트): 대화로 받아 바로 저장한다.
    ```bash
@@ -128,9 +128,22 @@ Jira 키 세 개(`JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`)는 �
 
 `register.py`는 Claude `settings.json`에 저장하고 `secrets.env`가 있으면 그곳에도 저장한다. `~/.claude`가 없으면(Codex만 사용) `secrets.env`를 만들어 저장한다. 스킬 스크립트는 두 파일을 모두 직접 읽는다. 저장소 종류·경로 규칙은 7단계 사용자 규칙(`key_source`)에 남긴다.
 
-### GA 서비스 계정 키
+### GA 서비스 계정 키 또는 개인 로그인
 
-GA는 토큰이 아니라 서비스 계정 JSON **키 파일**을 쓴다. 경로는 비밀이 아니지만 파일 내용은 비밀이다 — 파일을 Read·`cat`으로 열거나 내용을 대화에 옮기지 않는다.
+GA는 토큰이 아니라 서비스 계정 JSON **키 파일**이나 **gcloud 개인 로그인(Application Default Credentials)**을 쓴다. 어느 쪽인지 먼저 묻는다 — 조직 서비스 계정을 만들 권한이 없거나 혼자 볼 때는 개인 로그인이 간단하다. `GA_KEY_FILE`이 설정돼 있으면 키가 먼저 쓰이고, 둘 다 없으면 `check`가 `no credentials`로 두 방법을 안내한다. 경로는 비밀이 아니지만 키·ADC 파일 내용은 비밀이다 — 파일을 Read·`cat`으로 열거나 내용을 대화에 옮기지 않는다.
+
+**개인 로그인(gcloud ADC)** — `GA_KEY_FILE`은 넣지 않는다. 사용자가 별도 터미널에서 실행한다(브라우저 로그인이 열린다. 이 세션의 Bash로 대신 실행하지 않는다):
+
+```bash
+gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform
+gcloud auth application-default set-quota-project <프로젝트>
+```
+
+1. `<프로젝트>`는 Google Analytics Data API를 사용 설정한 GCP 프로젝트다(API 및 서비스 → 라이브러리에서 사용 설정). 본인에게 그 프로젝트의 `serviceusage.services.use` 권한이 있어야 한다.
+2. GA 관리 → 속성 액세스 관리에 로그인한 본인 구글 계정이 **뷰어** 이상으로 있어야 한다.
+3. 아래 3번(속성 ID)을 저장하고 6단계 연결 확인을 한다. 성공하면 `as`가 `gcloud ADC (user)`로 나온다. `--scopes`를 빼고 로그인했으면 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`가 나오니 같은 명령으로 다시 로그인한다.
+
+**서비스 계정 키**:
 
 1. 발급 안내(`issue.steps` ①~④)를 보여 준다. 조직 공용 서비스 계정이 있으면 관리자에게 키를 받는다. ③ Data API 사용 설정과 ④ GA 속성에 서비스 계정 이메일을 **뷰어**로 추가하는 단계를 빼먹기 쉬우니 짚는다.
 2. 내려받은 파일 경로를 대화로 받아 저장한다. `set`이 서비스 계정 키 형식만 확인하고(내용은 출력하지 않음) `~/.ai-harness/keys/ga.json`(600, 폴더 700)으로 복사한 뒤 그 경로를 `GA_KEY_FILE`로 저장한다:

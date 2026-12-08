@@ -799,6 +799,7 @@ lf_check_one() { # alias → {alias, ok, as} | {alias, ok, error, hint}
     '{alias:$a, ok:$ok} + (if $ok then {as:$who} else {error:$err, hint:$hint} end)'
 }
 # GA(#639): 키 파일 존재·권한은 여기서, 서명·토큰·속성 metadata 조회는 카탈로그의 ga.py check가 한다(같은 설정 파일을 읽는다).
+# GA_KEY_FILE이 비어 있으면 gcloud 개인 로그인(ADC) 확인과 '인증 없음' 판정도 ga.py가 한다(#884).
 # 별칭(#655): 규칙은 ga.py aliases()와 같다. GA_PROPERTY_ID는 default, GA_PROPERTY_<S>는 <S>를 소문자·'-'로 바꾼 이름. 값이 빈 키는 건너뛴다.
 ga_aliases() { # → default 먼저, 나머지는 정렬해 한 줄에 하나
   local n rest ga_found=""
@@ -865,9 +866,14 @@ check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
   fi
   case "$1:$2" in
     langfuse:"key command failed") printf 'LANGFUSE_*_KEY_CMD 명령이 실패했거나 키 한 줄을 출력하지 않음 — 별도 터미널에서 그 명령을 직접 실행해 로그인·권한(SSM이면 ssm:GetParameter·kms:Decrypt)을 확인한다' ;;
-    ga:*SERVICE_DISABLED*) printf '키를 만든 GCP 프로젝트에서 Google Analytics Data API가 사용 설정되지 않음 — API 및 서비스 → 라이브러리에서 사용 설정하고 몇 분 뒤 다시 확인한다' ;;
-    ga:"HTTP 403"*) printf '서비스 계정이 이 GA 속성에 없음 — GA 관리 → 속성 액세스 관리에 서비스 계정 이메일을 뷰어로 추가한다 (속성 ID가 맞는지도 확인)' ;;
+    ga:*SERVICE_DISABLED*) printf '키를 만든(개인 로그인이면 quota project의) GCP 프로젝트에서 Google Analytics Data API가 사용 설정되지 않음 — API 및 서비스 → 라이브러리에서 사용 설정하고 몇 분 뒤 다시 확인한다' ;;
+    ga:*ACCESS_TOKEN_SCOPE_INSUFFICIENT*) printf '개인 로그인에 analytics.readonly scope가 없음 — gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform 로 --scopes를 붙여 다시 로그인한다' ;;
+    ga:"HTTP 403"*) printf '서비스 계정이나 로그인한 구글 계정이 이 GA 속성에 없음 — GA 관리 → 속성 액세스 관리에 서비스 계정 이메일(또는 로그인한 구글 계정)을 뷰어로 추가한다 (속성 ID가 맞는지도 확인)' ;;
     ga:"HTTP 404"* | ga:"HTTP 400"* | ga:"bad property"*) printf '속성 ID가 틀림 — GA 관리 → 속성 세부정보의 숫자 속성 ID를 GA_PROPERTY_ID로 set한다 (G-XXXX 측정 ID 아님)' ;;
+    ga:"no credentials"*) printf 'GA 인증이 없음 — (a) 서비스 계정 JSON 키: set --tool <도구> GA_KEY_FILE <내려받은 JSON 경로>, 또는 (b) 개인 구글 계정 로그인: gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform' ;;
+    ga:"adc token request failed"*) printf 'gcloud 개인 로그인 토큰이 만료·폐기됨 — gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform 로 다시 로그인한다' ;;
+    ga:"bad adc file") printf 'gcloud ADC 파일 형식을 쓸 수 없음(authorized_user·service_account만 지원) — gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform 로 다시 로그인한다' ;;
+    ga:"adc file not found") printf 'GOOGLE_APPLICATION_CREDENTIALS 경로에 파일이 없음 — 경로를 고치거나 지우고 gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform 로 로그인한다' ;;
     ga:"token request failed"*) printf '키가 폐기됐거나 컴퓨터 시계가 어긋남 — 새 JSON 키를 받아 set --tool <도구> GA_KEY_FILE <경로>로 다시 저장한다' ;;
     ga:"key file not found") printf 'GA_KEY_FILE 경로에 파일이 없음 — set --tool <도구> GA_KEY_FILE <내려받은 JSON 경로>로 다시 저장한다' ;;
     ga:"key file permissions") printf '키 파일을 다른 사용자가 읽을 수 있음 — chmod 600 <GA_KEY_FILE 경로>' ;;
@@ -922,10 +928,10 @@ command_check() {
       ;;
     ga) # 키 파일은 모든 속성이 같이 쓰므로 한 번만 먼저 보고, 통과하면 기본 속성과 별칭마다 확인한다(#655).
       local kf mode alias
-      kf="$(resolve_value GA_KEY_FILE)"
+      kf="$(resolve_value GA_KEY_FILE || true)"
       kf="$(expand_home "$kf")"
-      if [[ ! -f "$kf" ]]; then ok=false; err="key file not found"
-      elif mode="$(filemode "$kf")" && [[ ! "$mode" =~ 00$ ]]; then ok=false; err="key file permissions"
+      if [[ -n "$kf" && ! -f "$kf" ]]; then ok=false; err="key file not found"
+      elif [[ -n "$kf" ]] && mode="$(filemode "$kf")" && [[ ! "$mode" =~ 00$ ]]; then ok=false; err="key file permissions"
       else
         projects='[]'
         while IFS= read -r alias; do
