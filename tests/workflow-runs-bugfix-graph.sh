@@ -18,8 +18,7 @@ mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 jq 'del(.transitions[] | select(.from == "verify" and .when == "required_checks_fail"))' "$BUG_FIX_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai-harness/workflows/bug-fix-graph.json"
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
 FAKE_CHECK=false driver start --workflow bug-fix --runtime codex --request "total ignores tax"
-say_in_claude "승인"
-FAKE_CHECK=false driver resume
+FAKE_CHECK=false driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a graph without the verify failure edge hands a failed check to a person"
 assert_contains "$DRIVER_OUT" "no verify -> repair edge" "that outcome says how to fix it"
 # 실행의 워크플로는 상태가 정한다. 다른 워크플로로 이어 가지 않는다.

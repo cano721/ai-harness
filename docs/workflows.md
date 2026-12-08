@@ -86,7 +86,7 @@ stateDiagram-v2
 
 | 도구 | 실행 방식 |
 |---|---|
-| 그래프 러너 (Codex·Claude 공통) | 러너가 있으면 진입점이 대화 안에서 `start` → `revise` → 사용자가 `승인` 입력 → `resume`으로 그래프를 실행합니다(`HM_APPROVAL=auto`면 `start` 한 번으로 PR까지). 기능 개발·버그 수정·변경 검토가 같은 러너와 같은 게이트를 씁니다. 아래 [그래프 러너](#feature-driver)를 보세요. |
+| 그래프 러너 (Codex·Claude 공통) | 러너가 있으면 진입점이 대화 안에서 `start` → `revise` → 사용자가 `승인` 입력 → `resume`으로 그래프를 실행합니다(`HM_APPROVAL=auto`면 `start` 한 번으로 PR까지). 승인 전에 Bash를 쓰는 노드가 돈 실행(bug-fix 재현·review 검사·polish 측정·plan PRD 초안 등)은 대화의 `승인`을 받지 않고 터미널 `approve`로만 승인합니다(아래 [터미널 전용 승인](#terminal-only-approval)). 기능 개발·버그 수정·변경 검토가 같은 러너와 같은 게이트를 씁니다. 아래 [그래프 러너](#feature-driver)를 보세요. |
 | 러너가 없을 때 | skill/command와 역할 agent(또는 단일 세션의 단계 경계)가 현재 세션에서 같은 그래프 계약을 따릅니다. |
 
 예전에 Claude용으로 생성하던 Dynamic Workflow 사본(`.claude/workflows/*.js`)은 러너와 다른 게이트로 같은 그래프를 실행해 더 만들지 않습니다. `/harness-init --sync`가 정리 대상(`retired`)으로 안내합니다.
@@ -115,6 +115,9 @@ Brief·검증 명령을 보여 줌  ◀──────────           
 ```
 
 `HM_APPROVAL=auto`면 approval에서 멈추지 않고(Brief의 `needs_human`이 있거나 완료 조건 대응표가 비면 멈춤) `start` 한 번이 publish까지 갑니다.
+
+<a id="terminal-only-approval"></a>
+**터미널 전용 승인(#894)**: 대화의 `승인`은 대화 기록 파일(`$CLAUDE_CONFIG_DIR/projects/**/*.jsonl`, `$CODEX_HOME/sessions`)에서 읽습니다. 승인 전에 Bash가 열리는 노드(그래프에서 `write`이거나 `commands`·`network`·`browser`가 true인 노드 — bug-fix `reproduce`, review `inspect`, polish `measure`, plan `prd` 등)는 OS 샌드박스 없이 돌아 이 파일에 "승인"을 꾸며 쓸 수 있습니다. 그래서 러너는 그런 노드를 현재 Brief·게이트 승인 전에 띄울 때 실행 상태에 `.pre_approval_bash = {node, at}`를 남기고(노드 이름이 아니라 그래프의 도구 열로 판정, 한 번 남으면 지우지 않음), 표시가 있는 실행의 Brief 승인·수리 동의(review)·plan 게이트·workspace 멤버 승인(`승인 <멤버>`)에서 대화 기록을 읽지 않습니다. 이때 안내는 `이 실행은 터미널에서 approve로만 승인할 수 있다: 승인 전에 Bash를 쓰는 노드(<node>)가 돌아 대화 기록을 바꿀 수 있었다`로 바뀌고, 대기 중에 `resume`하면 `대화에 입력한 "승인"은 무시했다 (터미널에서 approve)`를 함께 냅니다. 사람이 자기 터미널에서 `approve`를 실행해 `y`로 답하면(`.approval.source = "terminal"`) 그 터미널에서 실행이 이어집니다. 터미널이 없는 `approve`는 이유를 알리고 10으로 끝납니다. `HM_APPROVAL=auto`의 정책 승인은 그대로이고, 승인 전에 Bash 노드가 없는 실행(feature의 discover·brief)은 지금처럼 대화 기록 승인을 받습니다.
 
 deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --feedback "<빠진 점>"`으로 Brief로 돌아갑니다(그래프의 `deliver → brief` `brief_revised` 엣지). 러너가 deliver를 실행 중이면 러너를 멈추지 않고 실행 디렉터리에 `revise-request.json`만 남기고 0으로 끝나며, 러너는 그 deliver 세션이 끝나면 review로 가지 않고 Brief로 돌아갑니다. 요청 파일을 쓰는 사이 러너가 deliver를 이미 지났으면 `revise`는 요청을 지우고 `already past deliver` 메시지와 함께 2로 끝납니다 — 그 요청은 반영되지 않았습니다. 그 확인 뒤에 deliver가 끝나 반영되지 못한 요청은 러너가 review에 들어설 때 지우고 `progress.log`에 `was not applied` 경고를 피드백과 함께 남깁니다. `ps`로 러너의 시작 시각을 읽지 못하는 환경(샌드박스)에서는 프로세스가 살아 있으면 실행 중인 러너로 보고 상태를 덮지 않습니다. 러너가 멈춰 있으면 바로 Brief를 다시 만듭니다. 이때 반영되지 못하고 남은 `revise-request.json`이 있으면 그 피드백을 새 피드백 앞에 합치고 파일을 지워, 다음 deliver에서 옛 피드백으로 Brief에 다시 돌아가지 않습니다. deliver가 만든 변경은 되돌리지 않고 남기며(git_policy가 허용하면 체크포인트), 새 Brief는 그 변경을 보고 다시 승인을 받아야 쓰기 노드로 갑니다.
 
@@ -347,7 +350,7 @@ stateDiagram-v2
 [기획 그래프 계약](../templates/product-plan/references/product-plan-graph.json)은 `.ai-harness/workflows/product-plan-graph.json`으로 복사됩니다. 그래프 러너가 `start --workflow plan --request "<요청>"`(별칭 `product-plan`)로 실행합니다. 러너 계약:
 
 - 노드 프롬프트에는 워크플로 본문 `.ai-harness/workflows/product-plan.md`, AGENTS.md의 `저장 위치 결정 순서`·`찾는 순서`·`이름 규칙`을 따르라는 지시, 노드의 `role`·`skill`이 들어갑니다. 저장 위치가 그 규칙으로 정해지지 않으면 추측하지 않고 출력에 적습니다.
-- `prd_approval`·`policy_approval`은 승인 모드(`HM_APPROVAL=auto` 포함)와 상관없이 **늘 멈춥니다**(exit 10). 게이트는 이 실행이 지금까지 바꾼 파일과 초안 노드 요약을 `status`에 보이고, 기존과 같이 대화에 "승인" 뒤 `resume`(터미널이면 `approve`)으로 잇습니다. 거절은 `revise --feedback "<바꿀 점>"` — 피드백을 가지고 그 게이트의 초안 노드(`prd`·`policy_apply`)로 돌아가 다시 게이트에서 멈춥니다.
+- `prd_approval`·`policy_approval`은 승인 모드(`HM_APPROVAL=auto` 포함)와 상관없이 **늘 멈춥니다**(exit 10). 게이트는 이 실행이 지금까지 바꾼 파일과 초안 노드 요약을 `status`에 보이고, 터미널 `approve`로 잇습니다 — 쓰기 노드인 `prd`가 첫 게이트 전에 돌므로 [터미널 전용 승인](#terminal-only-approval)이 적용되어 대화의 "승인"은 받지 않습니다. 거절은 `revise --feedback "<바꿀 점>"` — 피드백을 가지고 그 게이트의 초안 노드(`prd`·`policy_apply`)로 돌아가 다시 게이트에서 멈춥니다.
 - 쓰기 노드는 앞 게이트가 확정된 뒤에만 돕니다(`prd`는 요청이 곧 허락, `prototype`·`policy_apply`는 PRD 확정 뒤, `story`는 정책 확정 뒤). 읽기 노드(intake·research·persona_review)가 작업 트리를 바꾸면 멈춥니다.
 - 페르소나 검증은 intake가 요청에서 원한다고 판정할 때만 돕니다. 아니면 `persona_review_skipped`로 정책 반영에 갑니다.
 - review·investigate처럼 **커밋·push·PR을 하지 않습니다**. 시작 때 깨끗한 트리·작업 브랜치를 요구하지 않고, `done`이 이 실행이 바꾼 파일 목록(상태 `.plan.changed_files`)을 냅니다. 커밋은 사람이 저장소 규칙대로 합니다.
