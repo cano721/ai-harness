@@ -233,12 +233,14 @@ command_render() {
     fi
   fi
   # 데이터 속 '<'를 <로 바꿔 </script>·<!-- 가 페이지 구조를 깨지 못하게 한다.
-  jq -rn --rawfile t "$ROOT_DIR/skills/harness-impact/report-template.html" \
+  jq -rn -L "$DIR" --rawfile t "$ROOT_DIR/skills/harness-impact/report-template.html" \
     --slurpfile d "$data_file" --argjson h "$hl_json" --slurpfile ab "$ab_file" '
+    include "impact-evidence";
     def safe: tojson | gsub("<"; "\\u003c");
     $t | split("/*__IMPACT_DATA__*/null") | join(($d[0] // null) | safe)
        | split("/*__IMPACT_HIGHLIGHTS__*/null") | join($h | safe)
-       | split("/*__IMPACT_AB__*/null") | join(($ab[0] // null) | safe)' >"$out"
+       | split("/*__IMPACT_AB__*/null") | join(($ab[0] // null) | safe)
+       | split("/*__IMPACT_CONTROL__*/null") | join(($d[0] // {}) | control_view | safe)' >"$out"
   printf '%s\n' "$out"
 }
 

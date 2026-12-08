@@ -454,6 +454,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12px; }
 const DATA = /*__IMPACT_DATA__*/null;
 const HIGHLIGHTS = /*__IMPACT_HIGHLIGHTS__*/null;
 const AB = /*__IMPACT_AB__*/null;
+const CONTROL = /*__IMPACT_CONTROL__*/null;
 
 const app = document.getElementById("app");
 function el(tag, attrs, ...kids) {
@@ -860,6 +861,20 @@ app.append(el("p", { class: "lead" }, "턴·시간·토큰은 작업 크기와 �
     el("thead", {}, el("tr", {}, el("th", {}, "지표"), el("th", {}, "설치 전"), el("th", {}, "최근"), el("th", {}, "변화"))),
     el("tbody", {}, body))));
   if (DATA.rework) app.append(el("p", { class: "expected" }, "재작업은 머지 뒤 같은 이슈 키로 다시 연 PR이에요. 자리표시 키(번호가 0으로만 된 키)와 같은 브랜치를 다른 곳에 다시 머지한 PR은 이미 뺐어요. 이슈 하나를 단계별 PR로 나누는 팀에서는 머지 뒤에 시작한 분할 PR이 섞여 높게 나올 수 있어요."));
+  // 대조군(impact.sh compare --control): 작업 종류가 달라 보조 지표다. 차이에 좋고 나쁨을 칠하지 않는다.
+  if (CONTROL && CONTROL.rows) {
+    app.append(el("h3", { style: "margin: 24px 0 8px; font-size: 14px" }, "대조군과 비교 (보조 지표)"));
+    app.append(el("p", { class: "lead" }, "하네스가 없는 다른 프로젝트 " + CONTROL.projects + "곳의 세션 " + CONTROL.sessions + "개를 같은 최근 기간(" + CONTROL.since + "~" + CONTROL.until + ", 끝 날짜 미포함)으로 모았어요. 작업 종류가 달라 하네스 효과가 아니라 보조 지표로만 보세요."));
+    const sign = v => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + fmt(Math.abs(v));
+    app.append(el("div", { class: "card scroll" }, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "지표"), el("th", {}, "이 프로젝트"), el("th", {}, "대조군"), el("th", {}, "차이"))),
+      el("tbody", {}, CONTROL.rows.map(r => el("tr", {},
+        el("td", {}, r.label, chips([r.low_sample ? "low_sample" : null])),
+        el("td", { class: "num" }, fmt(r.target)), el("td", { class: "num" }, fmt(r.control)),
+        el("td", { class: "flat" }, r.low_sample ? "–" : sign(r.diff))))))));
+  } else if (CONTROL && CONTROL.warning) {
+    app.append(el("p", { class: "expected" }, CONTROL.warning));
+  }
 }
 
 const hasGroups = HIGHLIGHTS && (HIGHLIGHTS.groups || []).length;
