@@ -81,6 +81,7 @@ flowchart LR
 | `/board` | 세션·자동 실행·개인 설정을 한 화면에서 보는 [Harness Board](docs/board.md#board)를 엽니다. |
 | `/handsfree` | "헤이 클로드"로 시작한 말로 Claude Code 세션을 조작합니다(macOS·Orca). |
 | `/handsfree-ui` | 핸즈프리 상태 화면을 열어 들은 말과 설정을 보고 바꿉니다. |
+| `/system-cleanup` | 개발 PC 메모리·디스크를 점검하고 혼자 남은 개발 서버·쉬는 빌드 데몬·다 쓴 워크트리처럼 잃을 게 없는 것만 정리합니다. |
 | `/setup` | [기본 스킬 카탈로그](docs/skills.md#skill-catalog) 설치, 접속 정보 점검, 자동화 옵션을 안내합니다. |
 | `/diagram` | 구조·흐름·시퀀스를 타입 검증된 인터랙티브 HTML 다이어그램으로 만듭니다. |
 | `/landing-page` | 랜딩·소개 같은 마케팅 페이지를 만들거나 시안을 코드로 옮깁니다. |
