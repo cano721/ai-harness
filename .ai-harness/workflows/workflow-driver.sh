@@ -600,6 +600,22 @@ plugin_root() {
   printf '%s' "$found"
 }
 
+# design-screen 스킬(#881): 프로젝트 → 사용자 전역(Codex·Claude) → 플러그인 순으로 처음 찾은 SKILL.md 경로. 없으면 1.
+# 프로젝트 안 스킬은 저장소 기준 상대 경로로 낸다. 플러그인 위치는 앞에서 못 찾았을 때만 구한다.
+DESIGN_SCREEN_GUIDE="follow the design-screen skill procedure"
+design_screen_skill() {
+  local f root
+  for f in .agents/skills/design-screen/SKILL.md .claude/skills/design-screen/SKILL.md; do
+    [[ -f "$REPO/$f" ]] && { printf '%s' "$f"; return 0; }
+  done
+  for f in "${HM_CODEX_SKILLS_DIR:-$HOME/.agents/skills}/design-screen/SKILL.md" "${HM_CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}/design-screen/SKILL.md"; do
+    [[ -f "$f" ]] && { printf '%s' "$f"; return 0; }
+  done
+  root="$(plugin_root)"
+  [[ -n "$root" && -f "$root/skills/design-screen/SKILL.md" ]] || return 1
+  printf '%s' "$root/skills/design-screen/SKILL.md"
+}
+
 # 이슈 입력(#714): 이슈 소스 어댑터(scripts/issue-source.sh, #713)를 재구현하지 않고 플러그인에서 찾아 저장소 안에서 부른다.
 issue_adapter() { # action args... → 어댑터 stdout·종료 코드. 어댑터를 못 찾으면 2
   local src
@@ -3418,6 +3434,8 @@ LAYOUT_PROBE="$RUN/layout-probe.js"
 LAYOUT_PROBE_ID="layout-probe/1"
 
 UI_SCENARIO_RULE="If the change alters what users see or operate (markup, styles, server-rendered templates, user-facing text, or the behavior of buttons, links, disclosures, forms, and dialogs), put one entry per scenario in ui_scenarios: the user role, entry -> key action -> success check -> return, the states to see (default and collapsed, empty, error, permission), the viewports and themes the project supports, and the mockup source (file, frame, or node) when a mockup exists. Follow the analysis step of the project ui-review skill (.agents/skills/ui-review or .claude/skills/ui-review) when it exists. Leave ui_scenarios empty for changes users cannot see."
+# 화면 변경 Brief의 디자인 절(#881): ui_scenarios가 있을 때만 채운다. 개념은 design-screen 스킬 2절(Siblings·Design system mapping·gap)과 같다.
+DESIGN_RULE="design: when ui_scenarios is not empty, fill design the way the design-screen skill briefs a screen (siblings, design system mapping, gaps). design.direction: the design direction, naming the sibling screens to match and the design system source it follows. design.reuse: the existing components, tokens, and sibling screens to reuse, one entry each with its path. design.new: only what has no existing counterpart and must be created, one entry each with the reason. When ui_scenarios is empty, leave design.direction an empty string and design.reuse and design.new empty."
 
 # 대량 조회 메모리(#499): 판정·집계만 하는 다건 조회가 대형 본문 컬럼까지 읽거나 상한이 없어 운영 OOM이 난다. 리뷰 노드가 데이터 조회가 있는 변경에서만 본다.
 BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes server-side code that reads from a database or another data store (an ORM or query layer, SQL, a repository or DAO method); skip it for changes without such data access, such as front-end code. On paths that read many rows in one run or request (batch jobs, sweeps, scheduled jobs, bulk or internal batch APIs), look for a multi-row query with no bound (no limit, chunk, or keyset paging); a query that only decides or aggregates but loads whole rows or entities with large columns (LONGTEXT, MEDIUMTEXT, TEXT, LOB/BLOB/CLOB, large JSON) instead of only the columns it needs; a collection fetch join combined with paging (JPA/Hibernate, for example, then pages in memory); and, on such decide-or-aggregate read paths, a caller's per-request count that does not match the receiving API's bound. An existing query counts when this change alters its call path, call conditions, or row count: do not leave it out because its definition is outside the diff when its caller is inside it. Open the column definitions of every entity or table the query loads, including those pulled in by fetch joins or association loading and those in other modules, to size the row. For each, estimate the memory as row-count bound × row size and write the estimate in the finding. It is blocking when the estimate puts availability at risk (out of memory, a stalled job); a bounded query that already reads only the columns it needs is not a finding, and neither is a caller/receiver count mismatch on a write path or when the receiving query reads only the small columns it needs."
@@ -3486,7 +3504,8 @@ $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
-$BEHIND_BASE_RULE"
+$BEHIND_BASE_RULE
+$DESIGN_RULE"
     inputs="Request:
 $bp_request
 
@@ -4438,7 +4457,12 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             + if (.covered_by | test("\\S")) then .covered_by elif (.out_of_scope_reason | test("\\S")) then "범위 밖: " + .out_of_scope_reason else "(대응 없음)" end)
             | join("\n")) else "" end
           + if (.ui_scenarios // [] | length) > 0
-          then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end' "$brief" >"$RUN/brief.md"
+          then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end
+          + (.design // {} | if ((.direction // "") | test("\\S")) or (.reuse // [] | length) > 0 or (.new // [] | length) > 0
+            then "\n\n## 디자인\n\n방향: " + (if ((.direction // "") | test("\\S")) then .direction else "없음" end)
+              + "\n\n재사용할 컴포넌트·토큰:\n" + (if (.reuse // [] | length) > 0 then (.reuse | map("- " + .) | join("\n")) else "없음" end)
+              + "\n\n새로 만들 것:\n" + (if (.new // [] | length) > 0 then (.new | map("- " + .) | join("\n")) else "없음" end)
+            else "" end)' "$brief" >"$RUN/brief.md"
         # 사람이 답한 결정은 '결정 기록' 절로 승인 대상(brief_hash)에 들어가고 publish가 PR 본문으로 옮긴다.
         if [[ -f "$RUN/decisions.json" ]]; then
           { printf '%s' "$(<"$RUN/brief.md")"; decisions_record; printf '\n'; } >"$RUN/brief.md.tmp" && mv "$RUN/brief.md.tmp" "$RUN/brief.md"
@@ -4564,14 +4588,19 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         fi
         ;;
       deliver)
-        local before dl_checks dl_commits
+        local before dl_checks dl_commits dl_ui dl_design=""
         # 다른 세션의 revise 요청(revise-request.json)은 세션 전후에 받는다. 세션을 중간에 끊지 않는다.
         if take_revise_request; then
           go deliver brief_revised
           continue
         fi
-        # 프롬프트의 검증 명령과 체크포인트 정책을 jq 한 번에 읽는다(#640). 둘 다 승인 뒤에는 바뀌지 않는다.
-        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)'
+        # 프롬프트의 검증 명령·체크포인트 정책·화면 변경 여부를 jq 한 번에 읽는다(#640). 모두 승인 뒤에는 바뀌지 않는다.
+        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)'
+        # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
+        if [[ "$dl_ui" -gt 0 ]] && dl_design="$(design_screen_skill)"; then
+          dl_design="
+This change alters screens: $DESIGN_SCREEN_GUIDE ($dl_design). Read the design system and the sibling screens first (.ai-harness/docs/ui.md and the manifest design_system), reuse existing tokens and components, and create only what the brief's design section lists under new."
+        fi
         fp_now
         before="$FP"
         run_node deliver deliver "$CONTEXT
@@ -4579,7 +4608,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
 You are the deliver node. Implement the approved Implementation Brief below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
-$FULL_REGRESSION_RULE
+$FULL_REGRESSION_RULE$dl_design
 Return a concise summary of changed areas and the commands you ran.
 
 $(brief_context)"
@@ -5513,8 +5542,10 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","decisions","needs_human","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","decisions","needs_human","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
+   "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "decisions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["question","choice","rationale"],
@@ -5527,8 +5558,10 @@ if [[ "$run_approval" == auto ]]; then
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","open_questions","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","open_questions","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
+   "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "open_questions":{"type":"array","items":{"type":"string"}},
@@ -5538,18 +5571,18 @@ else
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
 fi
-# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 낸다(#729). 다른 워크플로의 스키마는 그대로다.
+# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 내고, feature 전용 디자인 절(design, #881)은 뺀다(#729). 다른 워크플로의 스키마는 그대로다.
 if [[ "$WORKFLOW" == bug-fix ]]; then
-  jq '.required += ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
-    | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
+  jq '.required = (.required - ["design"]) + ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
+    | del(.properties.design) | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
       origin_action: {type: "string", enum: ["fix_origin", "followup", "none"]},
       cause_location: {type: "string", enum: ["production", "tests"]},
       followups: {type: "array", items: {type: "object", additionalProperties: false, required: ["title", "location", "reason"],
         properties: {title: {type: "string"}, location: {type: "string"}, reason: {type: "string"}}}}}' \
     "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"
 fi
-# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
-[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
+# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
+[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision"],
