@@ -62,7 +62,7 @@ class Repo(object):
         sh(TMP, "git", "init", "-q", "--bare", self.remote)
         sh(TMP, "git", "clone", "-q", self.remote, self.main)
         with open(os.path.join(self.main, ".gitignore"), "w") as f:
-            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\ntmp/\nbin/\n.pytest_cache/\n")
+            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\ntmp/\nbin/\nout/\nlogs/\nobj/\n.pytest_cache/\n")
         self.write(self.main, "a.txt", "1\n2\n3\n")
         sh(self.main, "git", "add", "-A")
         sh(self.main, "git", "commit", "-qm", "init")
@@ -110,6 +110,10 @@ class WorktreeJudgement(unittest.TestCase):
         cls.scratch = r.worktree("scratch")
         r.write(cls.scratch, "tmp/plan.md", "memo\n")  # 이름은 흔해도 직접 만든 무시 파일일 수 있다
         r.write(cls.scratch, "bin/run-local.sh", "echo\n")
+        for d in ("out", "logs", "obj"):
+            w = r.worktree("scratch-" + d)
+            r.write(w, d + "/mine.txt", "x\n")
+            setattr(cls, "scratch_" + d, w)
         cls.hidden = r.worktree("hidden")
         sh(cls.hidden, "git", "config", "status.showUntrackedFiles", "no")  # 새 파일을 숨기는 사용자 설정
         r.write(cls.hidden, "new.txt", "not committed\n")
@@ -162,6 +166,9 @@ class WorktreeJudgement(unittest.TestCase):
         self.assertEqual(c["level"], "manual", c["reason"])
         self.assertIn("tmp/", c["reason"])
         self.assertIn("bin/", c["reason"])
+        for d in ("out", "logs", "obj"):
+            c = self.cands[getattr(self, "scratch_" + d)]
+            self.assertEqual(c["level"], "manual", (d, c["reason"]))
 
     def test_regen_extra_config(self):
         C.REGEN_EXTRA = C.pattern([r"(^|/)notes/"])
@@ -359,6 +366,26 @@ class ProcessSelection(unittest.TestCase):
         self.assertEqual(sorted(got), [46])
         self.assertEqual(self.pick(procs, unit=lambda pid: None), {})  # 서비스 조회 실패면 이번 회차는 아무것도 안 끈다
 
+    def test_unreadable_cgroup_is_a_failed_lookup(self):
+        def opener(err):
+            def f(*a, **k):
+                raise err
+            return f
+        import builtins
+        saved_os, saved_open = C.OS, builtins.open
+        C.OS = "Linux"
+        try:
+            builtins.open = opener(PermissionError(13, "denied"))
+            self.assertIsNone(C.service_unit(12345))
+            builtins.open = opener(FileNotFoundError(2, "gone"))
+            self.assertEqual(C.service_unit(12345), "")
+        finally:
+            C.OS, builtins.open = saved_os, saved_open
+
+    def test_java_module_equals_form(self):
+        self.assertEqual(C.head("/usr/bin/java --module=com.acme/com.acme.Main vite"), "/usr/bin/java com.acme/com.acme.Main vite")
+        self.assertEqual(C.head("/usr/bin/java --source 21 /x/App.java"), "/usr/bin/java /x/App.java")
+
     def test_linux_service_unit_comes_from_cgroup(self):
         self.assertEqual(C.unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/vite.service\n"),
                          "vite.service")
@@ -434,6 +461,19 @@ class CachePathGuard(unittest.TestCase):
         self.assertEqual([c["label"] for c in got], ["big (~/big)"])
 
 
+    def test_case_variant_of_home_is_unsafe_on_case_insensitive_disks(self):
+        variant = HOME[:-1] + HOME[-1].swapcase()
+        if not os.path.isdir(variant):
+            self.skipTest("대소문자를 가리는 파일 시스템")
+        self.assertTrue(C.unsafe_cache_path(variant))
+        self.assertTrue(C.unsafe_cache_path(os.path.dirname(variant).upper()))
+
+    def test_running_maven_build_keeps_its_cache(self):
+        mvn = ("/usr/bin/java -classpath /opt/maven/boot/plexus-classworlds.jar -Dmaven.home=/opt/maven "
+               "org.codehaus.plexus.classworlds.launcher.Launcher install")
+        self.assertTrue(C.cache_busy([r"\bmvn\b", "maven", r"\bidea\b"], [proc(90, mvn)]))
+
+
 class GitTooOld(unittest.TestCase):
     def test_squash_check_is_skipped_with_one_warning(self):
         warned = []
@@ -503,6 +543,31 @@ class Trial(unittest.TestCase):
             self.assertEqual(C.load_config()["process_mode"], "auto")
         finally:
             os.remove(C.CONFIG)
+
+    def test_decline_never_overwrites_a_broken_config(self):
+        with open(C.CONFIG, "w") as f:
+            f.write("{broken")
+        try:
+            with Stub(warn=lambda m: None):
+                self.assertFalse(C.record_decline())
+            with open(C.CONFIG) as f:
+                self.assertEqual(f.read(), "{broken")
+        finally:
+            os.remove(C.CONFIG)
+        with open(C.CONFIG, "w") as f:
+            json.dump({"interval_min": 30}, f)
+        try:
+            self.assertTrue(C.record_decline())
+            with open(C.CONFIG) as f:
+                self.assertEqual(json.load(f), {"interval_min": 30, "schedule_declined": True})
+        finally:
+            os.remove(C.CONFIG)
+
+    def test_preview_tells_trial_from_user_dry_run(self):
+        c = {"kind": "worktree", "level": "auto"}
+        self.assertIn("시험 기간", C.preview_result(c, config(worktree_mode="dry-run", worktree_dry_run_until=time.time() + 60), True))
+        self.assertIn("dry-run 설정", C.preview_result(c, config(worktree_mode="dry-run", worktree_dry_run_until=None), True))
+        self.assertEqual(C.preview_result(c, config(worktree_mode="dry-run"), False), "할 일")
 
     def test_report_says_whether_the_user_was_asked(self):
         off = lambda args, timeout=60: ""

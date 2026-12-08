@@ -868,7 +868,8 @@ def daemon_target(cmd):
 
 # 값을 하나 더 받는 java 옵션 — 이 값(클래스패스 등)은 실행 대상이 아니다
 JAVA_ARG_OPTS = {"-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path",
-                 "--add-modules", "--limit-modules", "--add-opens", "--add-exports", "--add-reads", "--patch-module"}
+                 "--add-modules", "--limit-modules", "--add-opens", "--add-exports", "--add-reads", "--patch-module",
+                 "--source", "--enable-native-access", "-d", "--describe-module"}
 
 
 def java_head(toks):
@@ -879,6 +880,8 @@ def java_head(toks):
         t = toks[i]
         if t in ("-jar", "-m", "--module") and i + 1 < len(toks):
             return " ".join([toks[0], toks[i + 1]] + toks[i + 2:i + 6])
+        if t.startswith("--module="):
+            return " ".join([toks[0], t.split("=", 1)[1]] + toks[i + 1:i + 5])
         if t in JAVA_ARG_OPTS:
             i += 2
             continue
@@ -933,8 +936,10 @@ def service_unit(pid):
         try:
             with open("/proc/%d/cgroup" % pid) as f:
                 return unit_from_cgroup(f.read())
+        except (FileNotFoundError, ProcessLookupError):
+            return ""  # 이미 끝난 프로세스
         except OSError:
-            return ""
+            return None  # hidepid 등으로 못 읽음 — 서비스인지 모른다
     return ""
 
 
@@ -1084,7 +1089,7 @@ def git(path, *args):
 # 다시 만들 수 있는 무시 파일 — 이것만 남은 워크트리는 지워도 잃는 게 없다.
 # tmp·bin·out·logs·obj 처럼 직접 만든 파일이 들어 있기도 한 흔한 이름은 넣지 않는다(필요하면 설정 regen_extra).
 # 캐시는 도구가 만드는 점(.)으로 시작하는 이름만(.cache·.pytest_cache·.eslintcache 등).
-REGEN = re.compile(r"(^|/)(node_modules|build|dist|out|target|\.gradle|\.next|\.nuxt|\.turbo|coverage|"
+REGEN = re.compile(r"(^|/)(node_modules|build|dist|target|\.gradle|\.next|\.nuxt|\.turbo|coverage|"
                    r"\.yarn/(install-state\.gz|unplugged|build-state\.yml)|\.pnp\.(c?js|loader\.mjs)|__pycache__|"
                    r"\.venv|venv|\.DS_Store|\.tsbuild|storybook-static|"
                    r"\.[^/]*cache[^/]*)(/|$)|\.(log|pyc|class|iml|tsbuildinfo)$|"
@@ -1277,6 +1282,8 @@ def worktree_candidates(cfg, only=None):
                           "reason": "git worktree lock 으로 잠김", "path": path})
         else:
             todo.append((path, repo, branch))
+    if todo:
+        write_tree_supported()  # 스레드 밖에서 한 번 — 경고가 스레드 수만큼 찍히지 않게
     # 크기 재기(du)와 git 조회가 대부분 디스크 대기라 여러 개를 같이 돌린다
     with ThreadPoolExecutor(max_workers=max(1, int(cfg["scan_workers"]))) as ex:
         landed_pat = pattern(cfg.get("landed_branch_patterns"))  # 스레드마다 다시 만들면 잘못된 패턴 경고가 워크트리 수만큼 찍힌다
@@ -1287,10 +1294,28 @@ def worktree_candidates(cfg, only=None):
 # ---------- 후보: 캐시·앱 ----------
 
 def unsafe_cache_path(path):
-    """비우면 안 되는 곳: 루트(드라이브), 홈, 홈을 품은 상위 폴더. 설정 caches 를 잘못 적어도 홈을 비우지 않게."""
+    """비우면 안 되는 곳: 루트(드라이브), 홈, 홈을 품은 상위 폴더. 설정 caches 를 잘못 적어도 홈을 비우지 않게.
+    macOS·윈도우 디스크는 대소문자를 가리지 않아 문자열이 아니라 같은 폴더인지(장치·inode)로 비교한다."""
     path = os.path.realpath(path)
     home = os.path.realpath(HOME)
-    return os.path.dirname(path) == path or path == home or home.startswith(path.rstrip(os.sep) + os.sep)
+    if os.path.dirname(path) == path or path == home or home.startswith(path.rstrip(os.sep) + os.sep):
+        return True
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    d = home
+    while True:
+        try:
+            h = os.stat(d)
+            if (h.st_dev, h.st_ino) == (st.st_dev, st.st_ino):
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
 
 
 def cache_candidates(cfg, only=None):
@@ -1370,6 +1395,15 @@ def _force_remove(func, path, exc):
         raise exc[1]
 
 
+def busy_target(cmd):
+    """캐시를 쓰는 중인지 볼 때 맞출 곳. java 는 명령줄 전체 — mvn 은 메인 클래스가 plexus Launcher 라
+    maven 이라는 이름이 클래스패스·-Dmaven.home 에만 있다. 끄는 대상 고르기(head)와 달리 여기선 넓게 맞는 쪽이 안전하다."""
+    toks = cmd.split()
+    if toks and re.split(r"[\\/]", toks[0])[-1].lower().startswith("java"):
+        return cmd
+    return head(cmd)
+
+
 def cache_busy(busy_patterns, procs):
     """그 캐시를 쓰는 도구(빌드·설치·IDE)가 떠 있는지. 하나라도 있으면 그 캐시는 미룬다."""
     pat = pattern(busy_patterns)
@@ -1377,7 +1411,7 @@ def cache_busy(busy_patterns, procs):
         return ""
     me = os.getpid()
     for p in procs:
-        if p["pid"] != me and pat.search(head(p["cmd"])):
+        if p["pid"] != me and pat.search(busy_target(p["cmd"])):
             return _short(p["cmd"])[:40]
     return ""
 
@@ -1505,7 +1539,10 @@ def preview_result(c, cfg, trial):
     if c["level"] == "keep":
         return "건너뜀: " + c["reason"]
     mode = cfg["worktree_mode"] if c["kind"] in ("worktree", "prune") else cfg["process_mode"] if c["kind"] in ("orphan", "daemon") else "auto"
-    return "시험 기간이라 기록만" if trial and mode != "auto" else "할 일"
+    if not trial or mode == "auto":
+        return "할 일"
+    until = cfg.get(("worktree" if c["kind"] in ("worktree", "prune") else "process") + "_dry_run_until")
+    return "기록만 (시험 기간)" if until else "기록만 (dry-run 설정)"
 
 
 def over_threshold(st, cfg):
@@ -1605,6 +1642,9 @@ def install(cfg):
     os.makedirs(STATE_DIR, exist_ok=True)
     sync_scheduled(force=True)
     user = read_user_config()
+    if user is None:
+        print("실패: 설정 파일을 읽지 못해 등록하지 않았습니다(덮어쓰지 않음) — %s 를 고친 뒤 다시" % CONFIG)
+        return
     before = dict(user)
     user = start_trial(user)
     if user != before:
@@ -1682,12 +1722,26 @@ def install(cfg):
 
 
 def read_user_config():
+    """사용자 설정 원본. 파일이 없으면 {}, 있는데 못 읽으면 None — 덮어써서 사용자 설정을 날리지 않게."""
+    if not os.path.exists(CONFIG):
+        return {}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             user = json.load(f)
-        return user if isinstance(user, dict) else {}
+        return user if isinstance(user, dict) else None
     except Exception:
-        return {}
+        return None
+
+
+def record_decline():
+    """자동 실행을 켜지 않기로 한 것을 남긴다 — 스킬이 다시 묻지 않게."""
+    user = read_user_config()
+    if user is None:
+        warn("설정 파일을 읽지 못해 \"켜지 않음\"을 기록하지 않았습니다: %s" % CONFIG)
+        return False
+    user["schedule_declined"] = True
+    save_json(CONFIG, user)
+    return True
 
 
 def start_trial(user):
@@ -1747,9 +1801,7 @@ def uninstall():
             subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True)
     if os.path.exists(SCHEDULED):
         os.remove(SCHEDULED)
-    user = read_user_config()
-    user["schedule_declined"] = True  # 스킬이 다시 켤지 묻지 않게
-    save_json(CONFIG, user)
+    record_decline()
     print("예약 실행 해제")
 
 
@@ -1864,14 +1916,20 @@ def report(cfg, days=7):
 
     # 2. 자동 실행
     p("## 자동 실행")
-    p("- 예약: " + scheduled_state(cfg))
+    sched = scheduled_state(cfg)
+    sched_on = sched.startswith("켜짐")
+    p("- 예약: " + sched)
     p("- 마지막 점검: %s · 마지막 정리: %s" % (_md(state.get("checked_at")), _md(state.get("last_cleanup_at"))))
     if state.get("last_cleanup"):
         p("- 다음 정리: %s 이후 첫 점검 때" % time.strftime(
             "%m-%d %H:%M", time.localtime(state["last_cleanup"] + cfg["cleanup_every_hours"] * 3600)))
     for k, what, verb in (("process", "프로세스", "끄지"), ("worktree", "워크트리", "지우지")):
         until = cfg.get(k + "_dry_run_until")
-        if cfg[k + "_mode"] != "auto":
+        if not sched_on:
+            continue
+        if cfg[k + "_mode"] != "auto" and not until:
+            p("- %s: dry-run 설정 — %s 않고 \"했을 것\"만 기록" % (what, verb))
+        elif cfg[k + "_mode"] != "auto":
             p("- %s: 시험 기간%s — %s 않고 \"했을 것\"만 기록" % (
                 what, (" (%s 까지)" % time.strftime("%m-%d", time.localtime(until))) if until else "", verb))
         else:
