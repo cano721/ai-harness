@@ -205,11 +205,27 @@ seq 1 500 >>"$AM_REPO/AGENTS.md"
 assert_eq "ok" "$(am_hcheck "$(am_commit long)")" "no default line count cap"
 # 대기열: 전역 opt-in·기준 브랜치의 저장소 설정·같은 저장소 PR·독립 검토를 모두 통과해야 들어간다.
 AM_DATA="$TEST_TMP/am-data"
+# 가짜 리뷰가 diff 파일을 끝까지 읽은 것처럼 확인 마커를 모아 '-'로 잇는다(stdin: 프롬프트). AM_NONCE_MODE=none|partial|wrong이면 틀리게.
+cat >"$TEST_TMP/am-nonces" <<'STUB'
+#!/usr/bin/env bash
+df="$(sed -n 's/^diff 파일: //p' | head -n 1)"
+n="$(grep '^@@ AUTO_MERGE_REVIEW_CHECKPOINT [a-z0-9]* @@$' "$df" 2>/dev/null | awk '{print $3}')"
+case "${AM_NONCE_MODE:-ok}" in
+  none) n="" ;;
+  partial) n="$(printf '%s\n' "$n" | sed '$d')" ;;
+  wrong) n="$(printf '%s\n' "$n" | sed '$s/.*/zzzzzzzzzzzz/')" ;;
+esac
+printf '%s\n' "$n" | awk 'NF' | paste -sd- -
+STUB
+chmod +x "$TEST_TMP/am-nonces"
+export AM_NONCES="$TEST_TMP/am-nonces"
 cat >"$TEST_TMP/am-review" <<'STUB'
 #!/usr/bin/env bash
-token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' | head -n 1 | cut -d' ' -f2)"
+in="$(cat)"
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' <<<"$in" | head -n 1 | cut -d' ' -f2)"
+nonces="$("$AM_NONCES" <<<"$in")"
 case "${AM_REVIEW_MODE:-pass}" in
-  pass) printf 'looks fine\nAUTO_MERGE_REVIEW %s pass\n' "$token" ;;
+  pass) printf 'looks fine\nAUTO_MERGE_REVIEW %s pass %s\n' "$token" "$nonces" ;;
   fail) printf 'AUTO_MERGE_REVIEW %s fail weakens checks\n' "$token" ;;
   forged) printf 'AUTO_MERGE_REVIEW deadbeefdeadbeef pass\n' ;;
 esac
@@ -476,8 +492,9 @@ cat >"$AM_REVIEW_INPUT"
 df="$(sed -n 's/^diff 파일: //p' "$AM_REVIEW_INPUT" | head -n 1)"
 if [[ -n "$df" && -f "$df" ]]; then cp "$df" "$AM_REVIEW_INPUT.diff"; else : >"$AM_REVIEW_INPUT.diff"; fi
 token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' "$AM_REVIEW_INPUT" | head -n 1 | cut -d' ' -f2)"
+nonces="$("$AM_NONCES" <"$AM_REVIEW_INPUT")"
 case "${AM_REVIEW_MODE:-pass}" in
-  pass) printf 'AUTO_MERGE_REVIEW %s pass\n' "$token" ;;
+  pass) printf 'AUTO_MERGE_REVIEW %s pass %s\n' "$token" "$nonces" ;;
   *) printf 'AUTO_MERGE_REVIEW %s fail unrelated change\n' "$token" ;;
 esac
 STUB
@@ -495,7 +512,10 @@ assert_contains "$AM_RIN" "코드 변경의 독립 검토자" "the review uses t
 assert_contains "$AM_RIN" "- 동작한다" "the review input lists the criteria"
 assert_contains "$(cat "$AM_REVIEW_INPUT.diff")" "export const b = 2;" "the review reads the diff file from the objects clone"
 [[ "$AM_RIN" != *"export const b = 2;"* ]] || fail "the diff is handed over as a file, not pasted into the prompt"
-assert_contains "$AM_RIN" "- src/b.js (+1/-0)" "the prompt lists the changed files with their line counts"
+assert_contains "$(cat "$AM_REVIEW_INPUT.diff")" "# - src/b.js (+1/-0)" "the diff file header lists the changed files with their line counts"
+[[ "$AM_RIN" != *"src/b.js"* ]] || fail "changed paths stay out of the prompt"
+assert_contains "$AM_RIN" "AUTO_MERGE_REVIEW_CHECKPOINT" "the prompt asks for the checkpoint markers"
+[[ "$(cat "$AM_REVIEW_INPUT.diff")" != *"$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' <<<"$AM_RIN" | head -n 1 | cut -d' ' -f2)"* ]] || fail "the token never goes into the diff file"
 assert_contains "$AM_RIN" "다 읽지 못했으면 판정 줄을 쓰지 않는다" "the prompt asks for no verdict unless the whole diff was read"
 [[ "$AM_RIN" =~ AUTO_MERGE_REVIEW\ [a-z0-9]{16}\ pass ]] || fail "the review input carries this run's token"
 assert_eq "auto_merge_queued" "$(am_ion https://github.com/acme/am/pull/104)" "a passing issue PR is queued"
@@ -509,10 +529,21 @@ assert_eq "" "$(cat "$AM_PR_LOG")" "no merge while the issue scope is off"
 # 큰 diff(2000줄 초과)도 줄 수로 탈락시키지 않는다 — 리뷰가 diff 파일을 끝까지 읽고 판정한다(#916).
 git -C "$AM_OBJ" checkout -q -B huge origin/develop
 mkdir -p "$AM_OBJ/src" && seq -f 'huge-line-%g' 1 2100 >"$AM_OBJ/src/huge.js"
+awk 'BEGIN { s = ""; for (i = 0; i < 4000; i++) s = s "y"; print "long-" s "-tail" }' >"$AM_OBJ/src/long.js"
 git -C "$AM_OBJ" add -A && git -C "$AM_OBJ" commit -q -m huge
 assert_eq "auto_merge_queued" "$(AM_I_HEAD="$(git -C "$AM_OBJ" rev-parse HEAD)" am_ion https://github.com/acme/am/pull/105)" "a diff over 2000 lines is reviewed and queued"
 assert_contains "$(cat "$AM_REVIEW_INPUT.diff")" "+huge-line-2100" "the review gets the whole diff, not a truncated one"
-assert_contains "$(cat "$AM_REVIEW_INPUT")" "- src/huge.js (+2100/-0)" "the big file is listed with its line count"
+assert_contains "$(cat "$AM_REVIEW_INPUT.diff")" "# - src/huge.js (+2100/-0)" "the big file is listed with its line count"
+assert_eq "3" "$(grep -c '^@@ AUTO_MERGE_REVIEW_CHECKPOINT [a-z0-9]\{12\} @@$' "$AM_REVIEW_INPUT.diff")" "a checkpoint about every 1000 lines and at the end"
+assert_eq "@@ AUTO_MERGE_REVIEW_CHECKPOINT" "$(tail -n 1 "$AM_REVIEW_INPUT.diff" | cut -d' ' -f1-2)" "the diff file ends with a checkpoint"
+assert_eq "0" "$(awk 'length($0) > 1510' "$AM_REVIEW_INPUT.diff" | wc -l | tr -d ' ')" "long lines are wrapped for the Read tool"
+assert_contains "$(cat "$AM_REVIEW_INPUT.diff")" "-tail" "the wrapped long line keeps its end"
+grep -q '^» ' "$AM_REVIEW_INPUT.diff" || fail "wrapped pieces start with the continuation mark"
+# 마커가 없거나 빠지거나 틀린 pass는 끝까지 읽었다는 증명이 없어 판정 못 함(no_verdict)이다.
+AM_HUGE="$(git -C "$AM_OBJ" rev-parse HEAD)"
+assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=none AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/106)" "a pass without checkpoints is no verdict"
+assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=partial AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/107)" "a pass missing a checkpoint is no verdict"
+assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=wrong AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/108)" "a pass with a wrong checkpoint is no verdict"
 rm -f "$AM_DATA"/auto-merge/pending/*.json
 pass "issue scope queues only after the independent review"
 
@@ -613,7 +644,8 @@ df="$(sed -n 's/^diff 파일: //p' "$AM_CLAUDE_STDIN" | head -n 1)"
 printf '%s\n' "$df" >"$AM_CLAUDE_DIFF.path"
 if [[ -n "$df" && -f "$df" ]]; then cp "$df" "$AM_CLAUDE_DIFF"; else : >"$AM_CLAUDE_DIFF"; fi
 token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' "$AM_CLAUDE_STDIN" | head -n 1 | cut -d' ' -f2)"
-jq -cn --arg r "AUTO_MERGE_REVIEW $token pass" '{type:"result",subtype:"success",result:$r}'
+nonces="$("$AM_NONCES" <"$AM_CLAUDE_STDIN")"
+jq -cn --arg r "AUTO_MERGE_REVIEW $token pass $nonces" '{type:"result",subtype:"success",result:$r}'
 STUB
 chmod +x "$TEST_TMP/am-claude-rec/claude"
 export AM_CLAUDE_ARGS="$TEST_TMP/am-claude-args" AM_CLAUDE_STDIN="$TEST_TMP/am-claude-stdin" AM_CLAUDE_DIFF="$TEST_TMP/am-claude-diff"
@@ -629,7 +661,7 @@ AM_H600="$(am_commit rev600)"
 assert_eq "auto_merge_queued" "$(unset HM_AUTO_MERGE_REVIEW_BUDGET_USD HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC; am_hrev "$AM_H600" https://github.com/acme/am/pull/401)" "a 600-line doc PR passing review is queued"
 assert_contains "$(cat "$AM_CLAUDE_DIFF")" "+doc-line-600" "the docs review reads the whole diff from the diff file"
 [[ "$(cat "$AM_CLAUDE_STDIN")" != *"doc-line-"* ]] || fail "the diff goes in a file, not the prompt"
-assert_contains "$(cat "$AM_CLAUDE_STDIN")" "- AGENTS.md (+600/-0)" "the docs prompt lists the changed files with their line counts"
+assert_contains "$(cat "$AM_CLAUDE_DIFF")" "# - AGENTS.md (+600/-0)" "the docs diff file lists the changed files with their line counts"
 assert_contains "$(cat "$AM_CLAUDE_STDIN")" "하네스 문서 변경의 독립 검토자" "the docs prompt contract stays"
 AM_DF="$(cat "$AM_CLAUDE_DIFF.path")"
 assert_eq "$(dirname "$AM_DF")" "$(am_arg_after --add-dir)" "the review may read the diff file's directory"
@@ -664,6 +696,9 @@ git -C "$AMU/remote" add -A && git -C "$AMU/remote" commit -q -m base
 git -C "$AMU/remote" update-ref refs/remotes/origin/develop develop
 git clone -q "$AMU/remote" "$AMU/obj" 2>/dev/null
 git -C "$AMU/obj" config user.email test@example.com && git -C "$AMU/obj" config user.name test
+# 갱신용 저장소는 https·ssh·git@ 원격만 받는다. 테스트는 GitHub URL을 로컬 원격으로 바꿔(insteadOf) 쓴다.
+git -C "$AMU/obj" remote set-url origin https://github.com/acme/am-objects.git
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$AMU/remote.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/acme/am-objects.git
 amu_advance() { # 기준 브랜치에 다른 PR이 병합된 것처럼 커밋을 더하고 objects clone이 새 base를 본다
   git -C "$AMU/remote" checkout -q develop
   printf '%s\n' "$1" >"$AMU/remote/other-$1.txt"
@@ -671,12 +706,14 @@ amu_advance() { # 기준 브랜치에 다른 PR이 병합된 것처럼 커밋을
   git -C "$AMU/remote" update-ref refs/remotes/origin/develop develop
   git -C "$AMU/obj" fetch -q origin
 }
-amu_pr() { # id → origin/develop에서 딴 PR 브랜치를 원격에 올리고 head를 찍는다
+amu_pr() { # id [파일] → origin/develop에서 딴 PR 브랜치를 원격에 올리고 호스트 상태에 그 head를 적은 뒤 head를 찍는다
+  local f="${2:-src/f$1.js}"
   git -C "$AMU/obj" checkout -q -B "pr-$1" origin/develop
-  mkdir -p "$AMU/obj/src" && printf 'export const v%s = 1;\n' "$1" >"$AMU/obj/src/f$1.js"
+  mkdir -p "$AMU/obj/$(dirname "$f")" && printf 'export const v%s = 1;\n' "$1" >"$AMU/obj/$f"
   git -C "$AMU/obj" add -A && git -C "$AMU/obj" commit -q -m "pr $1"
   git -C "$AMU/obj" push -q origin "pr-$1" 2>/dev/null
   printf 'pr-%s\n' "$1" >"$AMU/state/$1.branch"
+  jq -n --arg h "$(git -C "$AMU/obj" rev-parse HEAD)" '{state:"open",head:$h,base:"develop",created:"2026-11-03T00:05:00",activity:0,mergeable:"mergeable",ci:"success",draft:true,behind:false}' >"$AMU/state/$1.json"
   git -C "$AMU/obj" rev-parse HEAD
 }
 mkdir -p "$AMU/state"
@@ -690,7 +727,13 @@ case "$1" in
     id="${2##*/}"; printf '%s\n' "$2" >>"$st/update.log"
     rc="$(cat "$st/update-rc" 2>/dev/null || echo 0)"; [[ "$rc" == 0 ]] || exit "$rc"
     br="$(cat "$st/$id.branch")"
-    git -C "$AMU_REMOTE" checkout -q "$br" && git -C "$AMU_REMOTE" merge -q --no-edit develop >/dev/null 2>&1 || exit 5
+    if [[ -f "$st/update-rewrite" ]]; then
+      # 갱신 사이에 누가 브랜치를 바꿔 썼다: 기존 head가 조상이 아닌 새 head
+      git -C "$AMU_REMOTE" checkout -q -B "$br" develop && printf 'rewritten\n' >"$AMU_REMOTE/rewritten.txt" \
+        && git -C "$AMU_REMOTE" add -A && git -C "$AMU_REMOTE" commit -q -m rewritten || exit 5
+    else
+      git -C "$AMU_REMOTE" checkout -q "$br" && git -C "$AMU_REMOTE" merge -q --no-edit develop >/dev/null 2>&1 || exit 5
+    fi
     head="$(git -C "$AMU_REMOTE" rev-parse HEAD)"
     git -C "$AMU_REMOTE" checkout -q develop
     jq -n --arg h "$head" '{state:"open",head:$h,base:"develop",created:"2026-11-03T00:05:00",activity:0,mergeable:"mergeable",ci:"success",draft:true}' >"$st/$id.json"
@@ -713,8 +756,9 @@ esac
 STUB
 chmod +x "$AMU/pr"
 export AMU_STATE="$AMU/state" AMU_REMOTE="$AMU/remote"
+mkdir -p "$AMU/tmp"
 amu_enqueue() { # id head [scope] → stdout 마지막 줄
-  HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
+  TMPDIR="$AMU/tmp" HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
     HM_AUTO_MERGE_REVIEW_CMD="$TEST_TMP/am-review-issue" "$ROOT/scripts/auto-merge.sh" enqueue --project am-svc --scope issue \
     --repo "$AMU/remote" --objects "$AMU/obj" --base origin/develop --head "$2" --pr "https://github.com/acme/am/pull/$1" \
     --since "$AM_SINCE" --result improved --acceptance "$AM_ACC" | tail -n 1
@@ -749,16 +793,39 @@ amu_advance a3
 : >"$AMU/state/keep-moving"
 assert_eq "auto_merge_skipped head_not_on_base:update_limit" "$(amu_enqueue 503 "$AMU_H3")" "endless base movement stops at the update limit"
 assert_eq "5" "$(amu_updates 503)" "at most five updates per PR"
+git -C "$AMU/obj" fetch -q origin
 assert_eq "auto_merge_skipped head_not_on_base:update_limit" "$(amu_enqueue 503 "$(jq -r '.head' "$AMU/state/503.json")")" "the limit holds across enqueue calls"
 assert_eq "5" "$(amu_updates 503)" "no update after the limit"
 rm -f "$AMU/state/keep-moving"
+# 갱신 전 확인: 호스트의 head가 판정한 head가 아니면(다른 PR·다른 head) 갱신하지 않는다.
+AMU_H8="$(amu_pr 508)"
+amu_advance a8
+jq --arg h "$AMU_H1" '.head = $h' "$AMU/state/508.json" >"$AMU/p.json" && mv "$AMU/p.json" "$AMU/state/508.json"
+assert_eq "auto_merge_skipped head_moved" "$(amu_enqueue 508 "$AMU_H8")" "a PR whose host head differs is not updated"
+assert_eq "0" "$(amu_updates 508)" "no update for a different head"
+jq '.base = "main"' "$AMU/state/508.json" | jq --arg h "$AMU_H8" '.head = $h' >"$AMU/p.json" && mv "$AMU/p.json" "$AMU/state/508.json"
+assert_eq "auto_merge_skipped pr_base_mismatch" "$(amu_enqueue 508 "$AMU_H8")" "a PR targeting another branch is not updated"
+jq --arg h "$AMU_H8" '.base = "develop" | .head = $h | .created = "2026-11-02T00:00:00"' "$AMU/state/508.json" >"$AMU/p.json" && mv "$AMU/p.json" "$AMU/state/508.json"
+assert_eq "auto_merge_skipped pr_not_from_this_run" "$(amu_enqueue 508 "$AMU_H8")" "an older PR is not updated"
+assert_eq "0" "$(amu_updates 508)" "none of these PRs is updated"
+# 어차피 거부될 PR(보호 경로)은 갱신하지 않는다.
+AMU_H9="$(amu_pr 509 .github/workflows/x.yml)"
+amu_advance a9
+assert_eq "auto_merge_skipped protected_path:.github/workflows/x.yml" "$(amu_enqueue 509 "$AMU_H9")" "a PR that would be refused anyway is not updated"
+assert_eq "0" "$(amu_updates 509)" "no update for a protected path PR"
+# 갱신 뒤 기존 head가 새 head의 조상이 아니면 그 사이 브랜치가 바뀐 것이다.
+AMU_H10="$(amu_pr 510)"
+amu_advance a10
+: >"$AMU/state/update-rewrite"
+assert_eq "auto_merge_skipped head_not_on_base:head_moved" "$(amu_enqueue 510 "$AMU_H10")" "a rewritten branch after the update goes to a person"
+rm -f "$AMU/state/update-rewrite"
 pass "a PR behind the base is updated on the host and judged again"
 
 # AM-U2(#916): 대기열에서 CI를 기다리는 사이 다른 PR이 병합돼 뒤처진 PR도 사람 없이 수렴한다. 호스트가 BEHIND라 하거나
 # 병합이 거절된 뒤 BEHIND가 되면 sweep이 브랜치를 갱신하고 새 head로 다시 판정해 대기열 head를 바꾼다(그 회차에는 병합하지 않고
 # 새 head의 CI를 기다린다). PR 변경분 지문이 리뷰한 것과 같으면 리뷰를 재사용하고, 다르면 다시 리뷰한다.
 amu_sweep() {
-  HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
+  TMPDIR="$AMU/tmp" HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
     HM_AUTO_MERGE_REVIEW_CMD="$TEST_TMP/am-review-issue" "$ROOT/scripts/auto-merge.sh" sweep
 }
 amu_status() { # id head behind
@@ -820,7 +887,9 @@ printf '9\n' >"$AMU/state/update-rc"
 amu_sweep
 rm -f "$AMU/state/update-rc"
 assert_eq "auto_merge_skipped|head_not_on_base:conflict" "$(am_runs '[.[] | select(.artifact | endswith("/506"))] | last | "\(.event)|\(.reason)"')" "an update conflict in sweep goes to a person"
+assert_eq "" "$(ls -A "$AMU/tmp")" "temporary review and update directories are removed"
 pass "a queued PR that falls behind is updated and judged again in sweep"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 # 요청 형태(dry-run): GitHub는 gh pr update-branch, 그 밖의 호스트는 지원하지 않음(종료 코드 3).
 assert_eq "github|https://github.com/acme/svc/pull/3" "$(HM_OPEN_PR_DRY_RUN=1 "$ROOT/scripts/open-pr.sh" --update-branch https://github.com/acme/svc/pull/3 | jq -r '"\(.provider)|\(.update_branch)"')" "GitHub update-branch request"
 AMU_RC=0; HM_OPEN_PR_DRY_RUN=1 "$ROOT/scripts/open-pr.sh" --update-branch https://bitbucket.org/ws/r/pull-requests/4 >/dev/null 2>&1 || AMU_RC=$?
