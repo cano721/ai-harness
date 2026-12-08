@@ -544,6 +544,7 @@ assert_eq "auto_merge_skipped independent_review_failed" "$(am_irev https://gith
 AM_RF="$(am_runs 'last | .review_file // ""')"
 [[ -n "$AM_RF" && -f "$AM_RF" ]] || fail "the skip record points at the saved review body (got '$AM_RF')"
 assert_contains "$AM_RF" "$AM_DATA/auto-merge/reviews/" "the review body lives under the auto-merge data dir"
+assert_contains "$AM_RF" "-${AM_OBJ_HEAD:0:12}.md" "the review file name carries the head so a re-review keeps the old evidence"
 assert_contains "$(cat "$AM_RF")" "tests/a.sh: 단언을 지웠다" "the review body keeps the findings"
 assert_contains "$(cat "$AM_RF")" "https://github.com/acme/am/pull/301" "the review body names the PR"
 AM_RS="$(am_runs 'last | .review_summary // ""')"

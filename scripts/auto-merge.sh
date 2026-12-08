@@ -419,7 +419,8 @@ review_gate() { # project scope pr head repo base [docs|issue] [acceptance]
     *) result="error:$REVIEW_ERR" reason="independent_review_error:$REVIEW_ERR" ;;
   esac
   mkdir -p "$REVIEWS_DIR"
-  file="$REVIEWS_DIR/$(pr_key "$pr").md"
+  # head마다 따로 남겨 같은 PR을 다시 검토해도 앞 판정 증거가 남는다. 로컬 파일·runs.jsonl은 가리지 않는다(공개 코멘트는 issue-auto가 가린다).
+  file="$REVIEWS_DIR/$(pr_key "$pr")-${head:0:12}.md"
   printf '# 독립 리뷰 판정\n\n- PR: %s\n- head: %s\n- 결과: %s\n- 시각: %s\n\n%s\n' "$pr" "$head" "$result" "$(now_iso)" "$REVIEW_OUT" >"$file"
   (( rc != 0 )) || return 0
   # 지적 요약: fail 판정 줄의 이유와 그 앞 본문 끝 몇 줄. 이슈 코멘트로 나가므로 길이를 제한한다.
