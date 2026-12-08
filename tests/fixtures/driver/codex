@@ -250,6 +250,13 @@ case "$node:$scenario" in
     {criterion:"CSV 버튼이 목록 위에 보인다", covered_by:"", out_of_scope_reason:""},
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
     {criterion:"큰 목록은 백그라운드로 만든다", covered_by:"", out_of_scope_reason:"후속 이슈에서 다룬다"}]}' >"$out" ;;
+  # 디자인 절(#881): 화면이 바뀌는 Brief가 design(방향·재사용·새로 만들 것)을 채운다. 받은 스키마(auto·human)를 따른다.
+  brief:ui_design*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
+    ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (데스크톱, 라이트)"],
+    design:{direction:"승인 목록 이웃 화면(src/pages/approvals.html)과 docs/design-system.md 표 패턴을 따른다",
+      reuse:["src/components/table.css — 목록 표", "--color-danger 토큰 — 반려 버튼"],
+      new:["반려 사유 입력 패널 — 기존에 사유 입력 컴포넌트가 없다"]}}
+    + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
   brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
   brief:*)
