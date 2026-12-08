@@ -159,11 +159,11 @@
       "summary": "Google Analytics 4 사용자·세션·이벤트·전환·실시간 지표를 Data API로 조회 (읽기 전용, Python 스크립트)",
       "env": [
         {
-          "any": ["GA_KEY_FILE"], "required": true, "file": "keys/ga.json",
-          "note": "서비스 계정 JSON 키 경로 — 경로는 비밀이 아니고 파일 내용이 비밀. set이 파일을 keys/ga.json(0600)으로 복사해 그 경로를 저장한다 — 원본은 확인 뒤 사용자가 지운다",
+          "any": ["GA_KEY_FILE"], "required": false, "file": "keys/ga.json",
+          "note": "서비스 계정 JSON 키 경로 — 경로는 비밀이 아니고 파일 내용이 비밀. set이 파일을 keys/ga.json(0600)으로 복사해 그 경로를 저장한다 — 원본은 확인 뒤 사용자가 지운다. 서비스 계정 대신 gcloud 개인 로그인도 된다: gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform (키가 설정돼 있으면 키가 먼저)",
           "issue": {
             "url": "https://console.cloud.google.com/iam-admin/serviceaccounts",
-            "steps": "① GCP 콘솔 → IAM 및 관리자 → 서비스 계정 → 서비스 계정 만들기(역할은 주지 않아도 된다). ② 그 계정 → 키 → 키 추가 → 새 키 만들기 → JSON(파일이 내려받아진다). ③ 같은 GCP 프로젝트의 API 및 서비스 → 라이브러리에서 Google Analytics Data API를 사용 설정. ④ GA 관리 → 속성 액세스 관리 → + → 서비스 계정 이메일(…@….iam.gserviceaccount.com)을 뷰어로 추가. 조직 공용 서비스 계정이 있으면 관리자에게 키를 받는다.",
+            "steps": "① GCP 콘솔 → IAM 및 관리자 → 서비스 계정 → 서비스 계정 만들기(역할은 주지 않아도 된다). ② 그 계정 → 키 → 키 추가 → 새 키 만들기 → JSON(파일이 내려받아진다). ③ 같은 GCP 프로젝트의 API 및 서비스 → 라이브러리에서 Google Analytics Data API를 사용 설정. ④ GA 관리 → 속성 액세스 관리 → + → 서비스 계정 이메일(…@….iam.gserviceaccount.com)을 뷰어로 추가. 조직 공용 서비스 계정이 있으면 관리자에게 키를 받는다. 서비스 계정 대신 gcloud 개인 로그인도 된다: gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform → gcloud auth application-default set-quota-project <Data API를 사용 설정한 프로젝트> → GA 속성에 본인 구글 계정을 뷰어로 추가(이때는 GA_KEY_FILE을 넣지 않는다).",
             "scopes": "analytics.readonly (GA 속성 역할은 뷰어면 충분)"
           }
         },

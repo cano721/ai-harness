@@ -404,6 +404,66 @@ hmf_invalid '{"entrypoints":{"codex":"none"}}' 'entrypoints: unknown integration
 assert_contains "$CONFIG_DOC" '| `entrypoints`' "configuration.md field table has entrypoints row"
 pass "entrypoints manifest field is validated"
 
+# T14(#445) ux_writing.rules: UX 라이팅 규칙 문서 위치. ux-writing은 design-system과 같은 rules 줄을 내고, 필드가 없으면 조용하다.
+hmf_ux_writing() { # root
+  hmf_code=0
+  "$HMF" ux-writing --root "$1" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+hmf_ux_writing "$LEGACY_ROOT"
+assert_eq 0 "$hmf_code" "ux-writing exit without the field"
+assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "ux-writing prints nothing without the field"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "ux-writing warns nothing without the field"
+UXW_ROOT="$(hmf_project uxw-repo '{"ux_writing":{"rules":"docs/copy.md"}}')"
+"$HMF" validate --root "$UXW_ROOT" || fail "repo-relative ux_writing.rules validates"
+hmf_ux_writing "$UXW_ROOT"
+assert_eq 0 "$hmf_code" "ux-writing exit with a repo path"
+assert_eq "$(printf 'rules\trepo\tdocs/copy.md')" "$(cat "$TEST_TMP/hmf.out")" "ux-writing repo rules line"
+UXW_PR_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux-writing/b2b.md"}}'
+UXW_PR_ROOT="$(hmf_project uxw-linked/acme "$UXW_PR_JSON")"
+mkdir -p "$TEST_TMP/uxw-linked/acme-product"
+git -C "$TEST_TMP/uxw-linked/acme-product" init -q
+hmf_ux_writing "$UXW_PR_ROOT"
+assert_eq 0 "$hmf_code" "ux-writing exit with product_repo rules"
+assert_eq "$(printf 'rules\tproduct_repo\tux-writing/b2b.md')" "$(cat "$TEST_TMP/hmf.out")" "ux-writing product_repo rules line"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "ux-writing: existing product repo prints no warning"
+pass "ux-writing prints the rules location line"
+
+# T15(#445) 기획 저장소가 이 PC에 없으면 같은 출력에 기존 경고 한 줄, exit 0.
+UXW_PR_MISSING_ROOT="$(hmf_project uxw-missing/acme "$UXW_PR_JSON")"
+hmf_ux_writing "$UXW_PR_MISSING_ROOT"
+assert_eq 0 "$hmf_code" "ux-writing exit with missing product repo"
+assert_eq "$(printf 'rules\tproduct_repo\tux-writing/b2b.md')" "$(cat "$TEST_TMP/hmf.out")" "ux-writing: missing product repo keeps stdout"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path: ../acme-product is not a git repository on this machine" "ux-writing: missing product repo warns"
+assert_eq 1 "$(wc -l <"$TEST_TMP/hmf.err" | tr -d ' ')" "ux-writing: missing product repo warns once"
+pass "ux-writing warns and continues without the product repo"
+
+# T16(#445) ux_writing 형식 위반은 exit 1과 필드명이 든 stderr. 규칙은 design_system.rules와 같다.
+hmf_invalid '{"ux_writing":{"rules":""}}' ux_writing.rules "ux rules empty"
+hmf_invalid '{"ux_writing":{"rules":"/abs.md"}}' ux_writing.rules "ux rules absolute"
+hmf_invalid '{"ux_writing":{"rules":"a/../b.md"}}' ux_writing.rules "ux rules dotdot"
+hmf_invalid '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"ux_writing":{"rules":"product_repo:"}}' ux_writing.rules "ux rules empty product_repo path"
+hmf_invalid '{"ux_writing":{"rules":"product_repo:x.md"}}' ux_writing.rules "ux rules prefix without product_repo"
+hmf_invalid '{"kind":"product","ux_writing":{"rules":"product_repo:x.md"}}' ux_writing.rules "ux rules prefix on product kind"
+hmf_invalid '{"ux_writing":"docs/copy.md"}' ux_writing "ux_writing string"
+hmf_invalid '{"ux_writing":{}}' ux_writing "ux_writing without rules"
+UXW_BAD_ROOT="$(hmf_project uxw-bad '{"ux_writing":{}}')"
+hmf_ux_writing "$UXW_BAD_ROOT"
+assert_eq 1 "$hmf_code" "ux-writing on invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: ux_writing" "ux-writing names the violation"
+code=0; "$HMF" ux-writing >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "ux-writing without --root"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "ux-writing" "usage lists ux-writing"
+UXW_PRODUCT_ROOT="$(hmf_project uxw-product '{"kind":"product","ux_writing":{"rules":"ux-writing/b2c.md"}}')"
+"$HMF" validate --root "$UXW_PRODUCT_ROOT" || fail "product kind accepts plain ux_writing.rules"
+pass "invalid ux_writing exits 1 and names the field"
+
+# T17(#445) 문서 계약: ux_writing 필드.
+assert_contains "$CONFIG_DOC" 'ux_writing' "configuration.md documents ux_writing"
+assert_contains "$CONFIG_DOC" 'harness-manifest.sh ux-writing' "configuration.md documents the ux-writing command"
+assert_contains "$WORKFLOWS_DOC" "\`ux_writing\`" "workflows.md field table has ux_writing row"
+assert_contains "$SKILL_DOC" ux_writing "harness-init SKILL.md documents ux_writing"
+pass "docs describe the ux_writing manifest field"
+
 # #549 이 저장소 .ai-harness/harness.json의 managed_files 기록 hash가 실제 파일과 같다. 생성물만 고치고 hash를 다시 기록하지 않으면
 # harness-sync-state status가 modified로 보고 다음 sync가 사용자가 고친 파일로 오인한다.
 MH_FILES="$(jq -r '.managed_files // {} | keys[]' "$ROOT/.ai-harness/harness.json")"

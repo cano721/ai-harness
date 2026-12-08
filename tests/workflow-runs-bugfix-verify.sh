@@ -14,13 +14,12 @@ printf "node_modules/antd/lib/input/Input.d.ts(3,5): error TS1005: ',' expected.
 
 # 버그 수정·변경 검토도 같은 러너가 실행한다. (#154)
 run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
-bug_run() { # scenario [start args...] → 승인 뒤 resume까지
+bug_run() { # scenario [start args...] → 터미널 approve(승인 전 reproduce가 Bash를 써서 대화 승인은 받지 않는다, #894)까지
   new_driver_repo "$1"
   shift
   driver start --workflow bug-fix --runtime codex --request "total ignores tax" "$@"
   [[ "$DRIVER_RC" == 10 ]] || return 0
-  say_in_claude "승인"
-  driver resume
+  driver_tty_approve
 }
 FAKE_CHECK="grep -q fixed feature.txt" bug_run bug_fixcheck
 assert_eq "0:done:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a failing verify goes to repair, then verify and review again"
@@ -40,5 +39,33 @@ bug_run ui_bug
 assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .ui_review.status)" "a bug fix that changes a screen goes through ui_review"
 assert_file "$(run_state .ui_review.evidence_dir)/default.png"
 pass "resume compares the saved baseline before any agent runs (bug-fix verify, no-op, and screen)"
+
+# #699: 원인이 테스트 단언 자체면 regression 노드가 이미 고쳤으므로 fix가 아무것도 바꾸지 않아도 verify로 간다.
+# Brief가 cause_location을 tests로 적고 regression 변경이 모두 tests/** 안일 때만 허용한다(우회로 방지).
+FAKE_BUG_BRIEF='{"cause_location":"tests"}' bug_run bug_tests_cause
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a test-caused bug whose fix changes nothing still finishes"
+assert_eq "cause fixed in regression" "$(run_state '.fix_skipped // ""')" "the state says why fix was skipped"
+assert_contains "$(<"$(run_dir)/progress.log")" "fix skipped: cause fixed in regression" "progress.log says why fix was skipped"
+assert_contains "$(run_state '[.history[] | .from + ">" + .to] | join(",")')" "fix>verify" "the skipped fix still goes to verify"
+grep -q '^review ' "$FAKE_LOG" || fail "the skipped fix goes through review"
+assert_eq '["tests/total.test"]' "$(run_state '.regression_paths | tojson')" "the regression node's changed paths are recorded"
+assert_contains "$(<"$(run_dir)/brief.md")" "## 원인 위치" "brief.md shows the cause location for approval"
+assert_contains "$(<"$(run_dir)/brief.md")" "테스트(tests/**) — 제품 코드 변경 없음" "brief.md names the test cause"
+# Brief가 원인을 제품 코드로 두면(기본값) regression이 tests만 바꿨어도 지금처럼 incomplete다.
+bug_run bug_fix_noop
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a production-caused bug without a fix change is not done"
+assert_contains "$(run_state .message)" "fix changed nothing" "the stop keeps the no-change reason"
+assert_eq "" "$(run_state '.fix_skipped // ""')" "a production-caused bug does not skip fix"
+# regression이 tests/** 밖도 바꿨으면 원인이 테스트라고 적었어도 incomplete다.
+FAKE_BUG_BRIEF='{"cause_location":"tests"}' bug_run bug_tests_outside
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a regression change outside tests/** does not skip fix"
+assert_contains "$(run_state .message)" "fix changed nothing" "the stop keeps the no-change reason"
+assert_contains "$(run_state .message)" "feature.txt" "the stop names the path outside tests/**"
+# enum 밖의 원인 위치는 승인 전에 거부하고 다시 요청한다.
+new_driver_repo bug_tests_badloc
+FAKE_BUG_BRIEF='{"cause_location":"elsewhere"}' FAKE_BUG_BRIEF_ONCE=1 driver start --workflow bug-fix --runtime codex --request "total ignores tax"
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a rewritten brief with a valid cause location waits for approval"
+assert_contains "$(<"$FAKE_LOG.revise")" "cause_location is not production or tests" "the request again says why"
+pass "#699: fix may change nothing only when the brief puts the cause in tests and regression changed only tests/**"
 
 finish_tests

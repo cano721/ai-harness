@@ -29,6 +29,8 @@ $ROOT/scripts/backfill.sh
 $ROOT/scripts/health.sh status
 $ROOT/scripts/stats.sh --days <N> [--project <P>]
 ```
+**팀 단위 집계** (사용자가 팀·여러 사람 합산을 물었을 때): 사람마다 `stats.sh [기간·--project] --export <file>`로 집계 대상을 JSON 한 파일로 내보내고, 모은 파일을 `stats.sh [기간·--project] --import <file>...`로 합친다. import는 로컬 데이터를 읽지 않고 같은 리포트에 `합친 export: N개 파일(N명분)` 줄을 붙인다. 형식이 다르거나 깨진 파일은 stderr 경고 후 건너뛰고, 유효한 파일이 없으면 exit 1. 파일 전달 수단은 사용자가 고른다. export는 화이트리스트로 비식별화한다 — 세션 id·run id는 파일 안 순번(`s1`·`r1`), project는 정규화 이름(홈 디렉터리 basename·OS 사용자명과 같으면 `(home)`), 워크플로·페르소나·MCP 이름은 이름 형태가 아니면 `?`, 편집 파일은 `*.<ext>`, Bash 명령 경로는 이름만, docs 읽힘은 `.ai-harness/` 문서만 남고, 경로·모델·오류/가드 발췌·교정 발화·Jira 이슈 키는 빠진다. 그래서 팀 리포트의 반복 오류·Jira 절은 "수집 미지원"으로 나온다.
+
 `all`이면 `--days` 생략. 추세 언급을 위해 직전 동일 기간과 비교하고 싶으면 `--days 2N` 결과와 차분. 특정 날짜 구간은 `--since YYYY-MM-DD [--until YYYY-MM-DD]`(until 날짜 미포함). 하네스 설치 전후 비교 요청이면 `harness-impact`로 넘긴다.
 
 프로젝트가 지정됐으면 과거 event cache도 누적량 판정에 포함하고 준비 상태를 확인한다.

@@ -8,13 +8,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 
 new_driver_repo polish_layout_sibling
 driver start --workflow polish --runtime codex --request "다듬어줘"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a sibling screen's layout issue that was already in the baseline is not a regression of this change"
 new_driver_repo polish_layout_sibling_new
 driver start --workflow polish --runtime codex --request "다듬어줘"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .node)" "a layout issue the fix brought to a sibling screen blocks the pass"
 assert_contains "$(run_state '.findings | join(";")')" "layout (sibling settings · 1280 · light): clipped" "the sibling regression is named"
 new_driver_repo polish_layout_missing

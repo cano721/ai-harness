@@ -8,14 +8,17 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
-  Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
+  Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환
+  근거로 쓰지 않고, 옮길 곳으로는 사용량을 알고 여유 있는 계정이 없을 때만 로그인된 보조 계정을 마지막 순위로 고른다(#905).
+  전환이 필요한데 옮길 계정이 없으면 이력에 skip을 같은 상태마다 한 번 남긴다.
 - 전환 규칙의 빈틈(#819): 기본 계정 사용량을 모르면 리셋 시각이 지났을 때 복귀, 보조 계정이 모두 차면 전환 임계값 미만인 기본 계정으로
   복귀, 사람이 직접 바꾼 계정도 최소 유지 시간 적용(state의 active_seen과 다르면 감지), 사용량 유효 시간(stale_after_minutes, 기본 30분)을
   넘긴 사용량은 모름, 보드에서 켬 → 끔으로 저장하면 보조 계정에서 기본 계정으로 되돌림(revert_on_disable).
 - 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
 - 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록·지난 실행의 활성 계정 ID
-  active_seen·직접 전환 감지 시각 manual_switch_at·기본 계정의 마지막 리셋 시각 primary_resets_at)·history.jsonl.
+  active_seen·직접 전환 감지 시각 manual_switch_at·기본 계정의 마지막 리셋 시각 primary_resets_at·옮길 곳 없음을 남긴 상태
+  no_target)·history.jsonl.
   이력에는 이메일 대신 라벨, 라벨이 없으면 local part를 가린 이메일만 남긴다. 이력의 terminal 키는 호스트 참조(host_ref)다.
 - 설정 파일이 없거나 꺼져 있거나 기본 계정이 없으면 계정을 선택하지 않는다.
 - 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
@@ -38,6 +41,9 @@ import session_state  # noqa: E402
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
 RESUME_WINDOW = 60 * 60    # 전환 뒤 이 시간 안에만 재개를 보낸다 — 한참 뒤 쉬게 된 세션은 전환과 무관하다
 RESUME_TEXT = "이어서 진행해 주세요"
+WHY_OTHER_ORG = "다른 조직 계정의 대화라 복사 확인 창을 그대로 둠"
+WHY_DIALOG_FAILED = "복사 확인 창을 처리하지 못함"
+NO_TARGET = ("옮길 보조 계정이 없음", "옮길 다음 보조 계정이 없음")  # 전환이 필요한데 옮길 곳이 없는 decide 사유 — 이력에 한 번 남긴다
 HISTORY_KEEP = 200
 PCT_KEYS = ("switch_at", "secondary_max", "return_below")
 MAX_HOLD_MINUTES = 1440
@@ -257,8 +263,9 @@ def _known(a):
 
 
 def decide(cfg, accounts, active_id, st, now):
-    """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는(None·stale) 계정은 전환 근거로도, 옮길 곳으로도 쓰지 않는다.
-    예외는 기본 계정 하나: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
+    """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는(None·stale) 계정은 전환 근거로 쓰지 않는다. 옮길 곳은 사용량을 알고
+    여유 있는 보조 계정 → (보조 계정 소진 시) 전환 임계값 미만인 기본 계정 → 로그인된 사용량 모름 보조 계정 순으로 고른다(#905).
+    다시 로그인해야 하는 계정과 사용량을 알고 임계값 이상인 계정으로는 옮기지 않는다. 기본 계정 복귀의 예외: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
     지났을 때 돌아간다(#819 규칙 1). 최소 유지 시간은 실행기의 전환과 사람이 직접 바꾼 시각 중 늦은 쪽부터 잰다(규칙 3)."""
     primary = find_account(accounts, cfg.get("primary"))
     secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a]
@@ -272,13 +279,19 @@ def decide(cfg, accounts, active_id, st, now):
     def usable(a):
         return _known(a) and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
 
+    def fallback(a):
+        return not a["needs_sign_in"] and not _known(a)
+
     if active_id == primary["id"]:
         if not _known(primary) or primary["usage"] < cfg["switch_at"]:
             return None, "기본 계정 사용량이 전환 임계값 미만이거나 알 수 없음"
         for a in secs:
             if usable(a):
                 return a, "기본 계정 사용량이 전환 임계값 이상"
-        return None, "옮길 보조 계정이 없음"
+        for a in secs:
+            if fallback(a):
+                return a, "기본 계정 사용량이 전환 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+        return None, NO_TARGET[0]
     idx = next((i for i, a in enumerate(secs) if a["id"] == active_id), None)
     if idx is None:
         return None, "현재 계정이 기본·보조 계정이 아님"
@@ -297,7 +310,10 @@ def decide(cfg, accounts, active_id, st, now):
                 return a, "보조 계정 사용량이 보조 사용 임계값 이상"
         if _known(primary) and not primary["needs_sign_in"] and primary["usage"] < cfg["switch_at"]:
             return primary, "보조 계정이 모두 소진, 기본 계정 사용량이 전환 임계값 미만"
-        return None, "옮길 다음 보조 계정이 없음"
+        for a in secs[idx + 1:] + secs[:idx]:
+            if fallback(a):
+                return a, "보조 계정 사용량이 보조 사용 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+        return None, NO_TARGET[1]
     return None, "전환 조건 아님"
 
 
@@ -380,11 +396,18 @@ def busy_agents(homes, default_home=None):
     return busy if ok else None
 
 
-def resume_skip_reason(item, managed_homes, other_homes, controller):
-    """재개를 보내지 않을 이유, 보내도 되면 None."""
+def _pinned_reason(item, managed_homes, other_homes):
     cfg_dir = _real(item.get("config_dir")) if item.get("config_dir") else None
     if cfg_dir and (cfg_dir in other_homes or ("/claude-profiles/" in cfg_dir and cfg_dir not in managed_homes)):
         return "다른 계정으로 고정된 세션"
+    return None
+
+
+def resume_skip_reason(item, managed_homes, other_homes, controller):
+    """재개를 보내지 않을 이유, 보내도 되면 None."""
+    pinned = _pinned_reason(item, managed_homes, other_homes)
+    if pinned:
+        return pinned
     level = session_state.close_level(item)
     if level == "busy":
         return "작업 중인 세션"
@@ -426,6 +449,43 @@ def _managed(cfg, accounts):
     return [a for a in (find_account(accounts, n) for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]) if a]
 
 
+def _same_org(rs):
+    a, b = rs.get("from_org"), rs.get("to_org")
+    return isinstance(a, str) and bool(a) and a == b
+
+
+def _through_dialog(controller, ref, rs):
+    """확인 창이 뜬 세션 — 같은 조직이면 '복사 후 계속'을 고르고 재개를 다시 보낸다. 보냈으면 None, 아니면 사유(#919).
+    조직이 다르거나 모르면 키를 하나도 보내지 않는다."""
+    if not _same_org(rs):
+        return WHY_OTHER_ORG
+    if not controller.accept_account_copy(ref):
+        return WHY_DIALOG_FAILED
+    if not controller.send_resume(ref, RESUME_TEXT):
+        return "보내지 못함"
+    if controller.dialog_after_send(ref):
+        return WHY_DIALOG_FAILED
+    return None
+
+
+def _try_resume(item, ref, rs, managed_homes, other_homes, controller):
+    """세션 하나에 재개를 보낸다. 보냈으면 None, 아니면 사유. 확인 창은 busy·입력 줄 검사보다 먼저 본다 —
+    창의 메뉴 커서를 입력 줄로 읽거나 창에 Enter를 보내면 기본 항목(Exit)이 골라진다."""
+    why = _pinned_reason(item, managed_homes, other_homes)
+    if why:
+        return why
+    if controller.account_dialog(ref):
+        return _through_dialog(controller, ref, rs)
+    why = resume_skip_reason(item, managed_homes, other_homes, controller)
+    if why:
+        return why
+    if not controller.send_resume(ref, RESUME_TEXT):
+        return "보내지 못함"
+    if controller.dialog_after_send(ref):
+        return _through_dialog(controller, ref, rs)
+    return None
+
+
 def resume(cfg, st, controller, accounts, sessions, d, now):
     sid = st.get("switch_id")
     at = st.get("last_switch_at")
@@ -446,19 +506,14 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
         seen.add(ref)
         if ref not in rs["targets"] or ref in rs["sent"]:
             continue
-        why = resume_skip_reason(item, managed_homes, other_homes, controller)
-        if why:
-            if rs["skipped"].get(ref) != why:
-                rs["skipped"][ref] = why
-                record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
-            continue
-        if controller.send_resume(ref, RESUME_TEXT):
+        why = _try_resume(item, ref, rs, managed_homes, other_homes, controller)
+        if why is None:
             rs["sent"].append(ref)
             rs["skipped"].pop(ref, None)
             record({"kind": "resume", "switch_id": sid, "terminal": ref}, d)
-        elif rs["skipped"].get(ref) != "보내지 못함":
-            rs["skipped"][ref] = "보내지 못함"
-            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "보내지 못함"}, d)
+        elif rs["skipped"].get(ref) != why:
+            rs["skipped"][ref] = why
+            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
     # 호스트가 세션을 다시 띄우며 참조가 바뀌었거나 세션이 사라진 대상 — 조용히 넘기지 않고 전환마다 한 번 남긴다(#818).
     for ref in rs["targets"]:
         if ref not in seen and ref not in rs["sent"] and ref not in rs["skipped"]:
@@ -562,14 +617,23 @@ def _run_locked(cfg, host, d, now):
             if primary and target["id"] == primary["id"]:
                 st["primary_resets_at"] = None
             st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
-                            "sent": [], "skipped": {}}
+                            "sent": [], "skipped": {},
+                            "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
                     "to": display(target["name"], target), "reason": why}, d)
+            st["no_target"] = None
         else:
             record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패"}, d)
     else:
         st["defer_since"] = None
+        if why in NO_TARGET:
+            key = f"{active}|{why}"
+            if st.get("no_target") != key:
+                record({"kind": "skip", "reason": why}, d)
+                st["no_target"] = key
+        elif why != "최소 유지 시간 안":
+            st["no_target"] = None
     if cfg["resume"] and controller and st.get("switch_id") and not switched:
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)

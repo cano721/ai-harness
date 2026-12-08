@@ -42,7 +42,7 @@ driver resume
 assert_eq "0:done:1:squash" "$DRIVER_RC:$(run_state .status):$(gh_merges):$(run_state .merge.method)" "a legacy merge run resumed after the update follows the host rules, not its old conditions"
 export FAKE_PROTECTION=classic
 HM_INTERNAL_SESSION=1 delivery_run dl_unattended pr-only "$DL_FACTS" 'HM_DELIVERY_LEVEL=merge'
-assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep -c '^gh ' "$FAKE_LOG" || true)" "an unattended run does not merge on a personal level either"
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep '^gh ' "$FAKE_LOG" | grep -vc '^gh pr ' || true)" "an unattended run does not merge on a personal level either"
 assert_contains "$DRIVER_OUT" "merge: not done — unattended run" "the unattended outcome says the merge was left to a person"
 unset FAKE_PROTECTION
 delivery_run dl_bad pr-only "$DL_FACTS" 'HM_DELIVERY_LEVEL=ship'

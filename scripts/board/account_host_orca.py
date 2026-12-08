@@ -1,7 +1,8 @@
 """계정 자동 전환(#738)의 Orca 구현 — `orca account`·`orca terminal` 출력 모양에 기대는 코드는 여기뿐이다.
 
 - 감지: session_state.orca_path()(ORCA_CLI_COMMAND가 없는 경로를 가리키면 없음).
-- 계정: `orca account list --json`의 result.claude.accounts[](id·email·label·needsSignIn·home)와 result.claude.activeAccountId.
+- 계정: `orca account list --json`의 result.claude.accounts[](id·email·label·needsSignIn·home·organizationUuid)와
+  result.claude.activeAccountId. organizationUuid는 계정 항목의 org(비어 있지 않은 문자열이 아니면 None)로 싣는다(#919).
   `--agent claude`를 붙이면 Orca가 rateLimits 없이(실측: 빈 출력) 답하므로 목록 조회에는 붙이지 않는다. Claude 계정은
   result.claude·rateLimits.claude로 명시해 읽으므로 다른 에이전트 계정이 섞이지 않는다. 선택은 `--agent claude`를 붙인다.
 - 사용량: 활성 계정은 rateLimits.claude(주인은 usageMetadata.readingAccount.accountId, 비면 activeAccountId),
@@ -11,6 +12,9 @@
   updatedAt이 list(stale_after=초)보다 오래되면 usage_stale=true·usage=None. 시각은 ISO 8601과 epoch 초·밀리초를 모두 받는다.
 - 세션: 보드 세션 항목의 pid 환경변수에서 Orca 터미널 핸들(term_…)을 읽어 host_ref로 붙이고, `terminal send`로 재개 지시를,
   `terminal read --screen`으로 입력창 글을 읽는다.
+- 계정 확인 창(#919): Claude Code는 다른 계정이 만든 세션에 메시지를 보내면 `This session belongs to another account` 창을 띄우고
+  기본 선택이 `Exit Claude Code`다. 화면에서 이 문구와 `and continue`로 끝나는 메뉴 줄을 함께 보면 창으로 본다.
+  고를 때는 화살표 이스케이프를 `--enter` 없이 보내 커서를 옮기고, 커서가 그 줄에 온 것을 다시 읽어 확인한 뒤에만 `\r`을 보낸다.
 """
 import json
 import re
@@ -24,6 +28,12 @@ import session_state
 NAME = "orca"
 HANDLE = re.compile(r"term_[0-9a-f-]{36}")
 PROMPT_CHARS = ("❯", ">")
+DIALOG_TEXT = "This session belongs to another account"
+DIALOG_ACCEPT_SUFFIX = "and continue"
+KEY_DOWN, KEY_UP, KEY_ENTER = "\x1b[B", "\x1b[A", "\r"
+SETTLE_FIRST = 0.3      # 보낸 뒤 첫 화면을 읽기 전 대기(초) — 창이 그려질 틈
+SETTLE_STEP = 0.4       # 이후 다시 읽는 간격(초)
+SETTLE_TOTAL = 2.0      # 보낸 뒤 확인에 쓰는 합계(초)
 
 
 def _run(exe, args, timeout=20):
@@ -92,6 +102,40 @@ def usage_of(rate, now=None, stale_after=None):
     return {"usage": usage, "resets_at": resets_at, "updated_at": updated_at, "stale": stale}
 
 
+def _line(ln):
+    return ln.strip().strip("│").strip()
+
+
+def account_dialog(tail):
+    """화면 tail(줄 목록) → 계정 확인 창이면 {cursor, accept}(❯ 줄·`and continue` 줄의 인덱스, 커서를 못 찾으면 cursor=None),
+    아니면 None. 순수 함수. 마지막 확인 문구 뒤에 `and continue`로 끝나는 줄이 있어야 창으로 본다."""
+    lines = [_line(ln) if isinstance(ln, str) else "" for ln in tail or []]
+    msg = max((i for i, ln in enumerate(lines) if DIALOG_TEXT in ln), default=None)
+    if msg is None:
+        return None
+    accept = next((i for i in range(msg + 1, len(lines)) if lines[i].endswith(DIALOG_ACCEPT_SUFFIX)), None)
+    if accept is None:
+        return None
+    cursor = next((i for i in range(msg + 1, len(lines)) if lines[i].startswith("❯")), None)
+    return {"cursor": cursor, "accept": accept}
+
+
+def prompt_text(term):
+    """`terminal read` 결과의 terminal 객체 → 입력창 글(빈 프롬프트면 ""), 프롬프트 줄이 없거나 확인 창이면 None."""
+    tail = [ln for ln in term.get("tail") or [] if isinstance(ln, str)]
+    if account_dialog(tail):
+        return None
+    draft = term.get("draft")
+    if isinstance(draft, str) and draft.strip():
+        return draft.strip()
+    for line in reversed(tail):
+        s = _line(line)
+        for ch in PROMPT_CHARS:
+            if s.startswith(ch):
+                return s[len(ch):].strip()
+    return None
+
+
 def parse_list(res, now=None, stale_after=None):
     """`orca account list --json` 응답 → {accounts, active} 또는 None. 계정 항목에 usage_resets_at(epoch)·usage_at(ISO)·usage_stale를 더한다."""
     if not _ok(res):
@@ -124,7 +168,9 @@ def parse_list(res, now=None, stale_after=None):
                          "usage": u.get("usage"), "usage_resets_at": u.get("resets_at"),
                          "usage_at": _iso(u["updated_at"]) if u.get("updated_at") is not None else None,
                          "usage_stale": u.get("stale") is True, "needs_sign_in": a.get("needsSignIn") is True,
-                         "home": a.get("home") if isinstance(a.get("home"), str) and a.get("home") else None})
+                         "home": a.get("home") if isinstance(a.get("home"), str) and a.get("home") else None,
+                         "org": a.get("organizationUuid") if isinstance(a.get("organizationUuid"), str)
+                         and a.get("organizationUuid").strip() else None})
     return {"accounts": accounts, "active": active}
 
 
@@ -164,22 +210,80 @@ class OrcaSessions(account_host.SessionController):
         """보드 send_to_terminal과 같은 인자로 붙여넣고 Enter."""
         return _ok(_run(self.exe, ["terminal", "send", "--terminal", ref, "--text", text, "--enter", "--json"]))
 
-    def draft(self, ref):
-        """화면의 마지막 프롬프트 줄(❯·>) 뒤 글자, 또는 Orca가 주는 draft. 읽지 못하거나 프롬프트 줄이 없으면 None —
-        다시 뜨는 중인 화면에 Enter를 보내지 않는다(#818)."""
+    def _screen(self, ref):
+        """화면의 terminal 객체, 읽지 못하면 None."""
         res = _run(self.exe, ["terminal", "read", "--terminal", ref, "--screen", "--json"])
         if not _ok(res):
             return None
-        term = _dict(_dict(res.get("result")).get("terminal"))
-        draft = term.get("draft")
-        if isinstance(draft, str) and draft.strip():
-            return draft.strip()
-        for line in reversed([ln for ln in term.get("tail") or [] if isinstance(ln, str)]):
-            s = line.strip().strip("│").strip()
-            for ch in PROMPT_CHARS:
-                if s.startswith(ch):
-                    return s[len(ch):].strip()
-        return None
+        return _dict(_dict(res.get("result")).get("terminal"))
+
+    def _dialog(self, ref):
+        """(읽었는지, account_dialog 결과)."""
+        term = self._screen(ref)
+        if term is None:
+            return False, None
+        return True, account_dialog(term.get("tail"))
+
+    def _key(self, ref, key):
+        return _ok(_run(self.exe, ["terminal", "send", "--terminal", ref, "--text", key, "--json"]))
+
+    def draft(self, ref):
+        """화면의 마지막 프롬프트 줄(❯·>) 뒤 글자, 또는 Orca가 주는 draft. 읽지 못하거나 프롬프트 줄이 없으면 None —
+        다시 뜨는 중인 화면에 Enter를 보내지 않는다(#818). 계정 확인 창이 보이면 메뉴 커서를 프롬프트로 읽지 않고 None(#919)."""
+        term = self._screen(ref)
+        return None if term is None else prompt_text(term)
+
+    def account_dialog(self, ref):
+        read, dlg = self._dialog(ref)
+        return bool(dlg) if read else None
+
+    def dialog_after_send(self, ref):
+        """재개를 보낸 뒤 확인 창이 뜨는지 합계 SETTLE_TOTAL초 안에서 몇 번 읽는다. 창이 보이면 True,
+        빈 프롬프트가 보이거나 끝내 창이 없으면 False, 한 번도 읽지 못하면 None."""
+        time.sleep(SETTLE_FIRST)
+        waited, read_any = SETTLE_FIRST, False
+        while True:
+            term = self._screen(ref)
+            if term is not None:
+                read_any = True
+                if account_dialog(term.get("tail")):
+                    return True
+                if prompt_text(term) == "":
+                    return False
+            if waited >= SETTLE_TOTAL:
+                return False if read_any else None
+            time.sleep(SETTLE_STEP)
+            waited += SETTLE_STEP
+
+    def _settle(self, ref, done):
+        """화면을 SETTLE_TOTAL초 안에서 다시 읽어 done(account_dialog 결과)이 참이 되면 True."""
+        waited = 0.0
+        while True:
+            read, dlg = self._dialog(ref)
+            if read and done(dlg):
+                return True
+            if waited >= SETTLE_TOTAL:
+                return False
+            time.sleep(SETTLE_STEP)
+            waited += SETTLE_STEP
+
+    def accept_account_copy(self, ref):
+        read, dlg = self._dialog(ref)
+        if not read:
+            return False
+        if not dlg:
+            return True
+        if dlg["cursor"] is None:
+            return False
+        step = dlg["accept"] - dlg["cursor"]
+        for _ in range(abs(step)):
+            if not self._key(ref, KEY_DOWN if step > 0 else KEY_UP):
+                return False
+        if not self._settle(ref, lambda d: bool(d) and d["cursor"] == d["accept"]):
+            return False
+        if not self._key(ref, KEY_ENTER):
+            return False
+        return self._settle(ref, lambda d: d is None)
 
 
 def detect():

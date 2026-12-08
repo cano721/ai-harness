@@ -14,7 +14,9 @@ assert_eq "0:done:passed:1" "$DRIVER_RC:$(run_state .status):$(run_state .remote
 assert_contains "$(<"$FAKE_LOG.repair.prompt")" "remote CI failed: test (ubuntu): expected 12:00:00.123456" "repair receives the failing remote check and its log lines"
 assert_contains "$(run_state '[.history[].outcome] | join(",")')" "remote_ci_failed" "the failure follows the declared remote_ci -> repair edge"
 assert_eq "2" "$(grep -c '^publish ' "$FAKE_LOG")" "the repaired commit is published again"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "push to it and return its URL instead of opening another" "a repeated publish reuses the open PR"
+# 재publish는 러너가 열린 PR을 찾아 그 URL을 쓴다(#309): PR 생성은 처음 한 번뿐이고, 고친 커밋은 일반 push로 같은 브랜치에 오른다.
+assert_eq "2:1" "$(grep -c '^gh pr list ' "$FAKE_LOG"):$(grep -c '^gh pr create ' "$FAKE_LOG")" "a repeated publish reuses the open PR"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_TMP/remote-ci_fail_once.git" rev-parse feat/add-feature)" "the repaired commit is pushed to the same branch"
 assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_TMP/remote-ci_fail_once.git" rev-parse feat/add-feature)" "the repair is pushed with a normal push"
 new_driver_repo ci_always_fail
 with_policy pr-only auto

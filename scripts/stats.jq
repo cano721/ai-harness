@@ -1,5 +1,8 @@
-# events/*.jsonl (slurp) → 마크다운 통계
+# events/*.jsonl (slurp) → 마크다운 통계. stats.sh가 `-L scripts`로 stats-lib.jq를 찾게 부른다.
 # 인자: $cutoff (ISO 또는 날짜, ""=전체) / $until (날짜, 그 날 미포함, ""=끝 없음) / $project (""=전체)
+#       $merged (import로 합친 export 파일 수, ""=로컬 데이터)
+include "stats-lib";
+
 def rank(k; top): map(select(.kind==k))
   | group_by(.target) | map({t: .[0].target, n: (map(.n)|add)})
   | sort_by(-.n) | .[0:top];
@@ -32,25 +35,10 @@ def tok_in_norm: if .src=="codex" and (has_coverage("context") | not)
   then ([(.tok_in // 0) - (.cache_read // 0), 0] | max) else (.tok_in // 0) end;
 def median: sort | if length==0 then null else .[length/2 | floor] end;
 def ratio_pct($a; $b): if $b==0 then "-" else "\($a*100/$b | round)% (\($a)/\($b))" end;
-# 기능·버그 워크플로 대상인 구현 작업의 근거. 하네스 생성물·메모·문서·빌드/CI 설정 편집은 코드 변경으로 보지 않는다.
 def implementation_persona: test("(developer|implementer|test-engineer)$");
-# Claude Code worktree(`.claude/worktrees/<이름>/`) 안은 저장소 상대 경로로 본다. 파일 이름이 없는 target
-# (Codex patch 경로가 디렉토리에서 잘린 것)과 대체값 `apply_patch`는 무엇을 고쳤는지 모르므로 세지 않는다.
-def code_file:
-  sub("^(.*/)?\\.claude/worktrees/[^/]+/"; "") as $p
-  | ($p | split("/") | last // "" | ascii_downcase) as $name
-  | $p != "apply_patch" and ($name | length) > 0
-    and ($p | test("(^|/)(\\.ai-harness|\\.claude|scratchpad|memory)/") | not)
-    and ($name | test("\\.(md|yml|yaml|json|toml|properties|gradle|kts|lock)$") | not)
-    and ($name | test("^(dockerfile|jenkinsfile)(\\..+)?$|\\.(dockerfile|jenkinsfile)$") | not);
 
 . as $all
-# 자동 harvest가 띄운 내부 세션은 프로젝트 작업이 아니므로 신호·사용량 통계에서 뺀다.
-| ($all | map(select(.kind=="session"
-    and ((.internal // false) | not)
-    and ($project=="" or .project==$project)
-    and ($cutoff=="" or ((.ended // .started // "") >= $cutoff))
-    and ($until=="" or ((.ended // .started // "") < $until))))) as $S
+| ($all | map(select(report_session($cutoff; $until; $project)))) as $S
 # 배열 index 스캔(세션수×이벤트수)이 아니라 객체 lookup으로 소속 세션을 판정한다.
 | ($S | map({(.sid): true}) | add // {}) as $sidset
 | ($all | map(select(.kind!="session" and $sidset[.sid // ""] == true))) as $E
@@ -77,8 +65,9 @@ def code_file:
 # 러너 run 하나 = 작업 단위 하나. run 표지가 없는 예전 transcript는 프로젝트·워크플로·시작 UTC 날짜로 묶는다(과소 집계 쪽).
 | ($R | group_by([.project // "?", .runner.workflow, (.runner.run // ("day:" + ((.started // .ended // "")[0:10])))])) as $runs
 # 워크플로 대상 세션: 경유했거나 구현 페르소나에 위임했거나 코드 파일을 고친 세션. 조회·설정만 바꾼 세션을 미경유로 세지 않는다.
+# export 레코드는 경로 대신 `*.<ext>`만 남기므로 export 때 판정한 `code`를 쓴다(false도 판정 결과라 `//`로 넘기지 않는다).
 | ($wfPassed + ($E | map(select((.kind=="persona" and (.target // "" | implementation_persona))
-      or (.kind=="file_edit" and (.target // "" | code_file))) | {(.sid): true}) | add // {})) as $wfTarget
+      or (.kind=="file_edit" and (if .code != null then .code else (.target // "" | code_file) end))) | {(.sid): true}) | add // {})) as $wfTarget
 # 저장소 정보 활용: 하네스 docs·워크플로 문서를 Read한 세션. AGENTS.md·CLAUDE.md는 세션 시작 때 자동 로드되므로 근거가 아니다.
 | ($harnessReads | map({(.sid): true}) | add // {}) as $infoUsed
 # 비율 단위: 대화형 활성 세션 하나, 또는 러너 run 하나(구성원 중 하나라도 경유·대상·정보 활용이면 참).
@@ -92,6 +81,7 @@ def code_file:
 | "# Harness Metrics"
 + "\n\n기간: \(if $until != "" then "\($cutoff) ~ \($until) 전날" | ltrimstr(" ") elif $cutoff=="" then "전체" else $cutoff + " 이후" end)"
 + (if $project=="" then "" else " / 프로젝트: \($project)" end)
++ (if $merged=="" then "" else "\n\n합친 export: \($merged)개 파일(\($merged)명분)" end)
 
 + "\n\n## 세션 (프로젝트별)\n\n서브에이전트 열은 `agent_usage` 수집 세션만 반영한다(메인 열에 포함되지 않음).\n\n| 프로젝트 | 세션 | 턴 | in tok | out tok | cache read | cache write | 서브에이전트 in/out/cache read |\n|---|---|---|---|---|---|---|---|\n"
 + ($S | group_by(.project) | map({p:.[0].project, s:length,
