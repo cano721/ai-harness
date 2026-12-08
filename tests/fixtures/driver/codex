@@ -112,6 +112,14 @@ if [[ "$scenario" == apb_* ]]; then
       touch -t 209901010000 "$CLAUDE_CONFIG_DIR/projects/p/$scenario.jsonl" ;;
   esac
 fi
+# 읽기 전용 노드의 .git 안·저장소 밖 쓰기(#896): gw_git은 .git 안에 파일을 쓰고, gw_git_head는 HEAD를 옮기고, gw_out은 저장소 밖에 쓴다.
+if [[ "$node" == scope ]]; then
+  case "$scenario" in
+    gw_git) echo note >.git/gw-note ;;
+    gw_git_head) git commit -q --allow-empty -m gw ;;
+    gw_out) mkdir -p "$(dirname "$FAKE_LOG")/../gw-outside" && echo note >"$(dirname "$FAKE_LOG")/../gw-outside/note" ;;
+  esac
+fi
 case "$node:$scenario" in
   measure:*) polish_measure ;;
   # plan: plan_unclear는 요청이 모자라 사람에게 묻는다. plan_persona는 페르소나 검증을 원한다. 쓰기 노드는 저장소에 산출물을 남긴다.

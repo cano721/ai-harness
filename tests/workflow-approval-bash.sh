@@ -107,4 +107,37 @@ driver resume
 assert_eq "10:null" "$DRIVER_RC:$(run_state .approval)" "a named member approval in the workspace conversation is refused for a marked run"
 pass "approval-bash: workspace member approval is terminal-only for a marked run"
 
+# 가짜 런타임이 읽기 전용 노드(review scope, codex -s read-only)에서 .git 안·저장소 밖에 쓰는 경우(#896): 현재 동작을 고정한다.
+# 지문은 작업 트리와 HEAD만 본다 — .git 안·저장소 밖 쓰기는 codex read-only 샌드박스가 막을 몫이라 러너는 그대로 이어 간다.
+gw_review() { # scenario
+  new_driver_repo "$1"
+  echo change >"$DRIVER_REPO/feature.txt"
+  driver start --workflow review --runtime codex --request "review my uncommitted change"
+}
+gw_review gw_git
+assert_eq "10:waiting_approval:classify" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "a write inside .git that leaves HEAD alone does not change the run"
+assert_file "$DRIVER_REPO/.git/gw-note"
+assert_contains "$(<"$FAKE_LOG")" "scope read-only" "the scope node runs in the read-only sandbox"
+gw_review gw_git_head
+assert_eq "40:invariant_violation" "$DRIVER_RC:$(run_state .status)" "a write inside .git that moves HEAD stops the run"
+assert_contains "$DRIVER_OUT" "read-only node 'scope' changed" "the stop names the read-only node whose .git write moved HEAD"
+gw_review gw_out
+assert_eq "10:waiting_approval:classify" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "a write outside the repository does not change the run"
+assert_file "$TEST_TMP/gw-outside/note"
+assert_contains "$(<"$FAKE_LOG")" "scope read-only" "the scope node that wrote outside runs in the read-only sandbox"
+pass "approval-bash: writes inside .git or outside the repository keep the current behavior (#896)"
+
+# 대화 기록을 위조한 표시 실행(apb_review)도 decline은 터미널 없이 수리하지 않고 끝낸다(#896).
+new_driver_repo apb_review_decline
+echo change >"$DRIVER_REPO/feature.txt"
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "10:waiting_approval:inspect" "$DRIVER_RC:$(run_state .status):$(run_state '.pre_approval_bash.node // ""')" "a marked review run waits for repair consent"
+assert_contains "$DRIVER_OUT" "decline --run" "the terminal-only repair guidance also shows how to decline"
+driver resume
+assert_eq "10:null" "$DRIVER_RC:$(run_state .approval)" "the forged approval is still ignored"
+driver decline
+assert_eq "20:user_decision:0" "$DRIVER_RC:$(run_state .status):$(grep -c '^repair ' "$FAKE_LOG" || true)" "decline needs no terminal and ends the marked run without a repair"
+assert_contains "$DRIVER_OUT" "repair declined" "the marked run outcome names the decline"
+pass "approval-bash: decline ends a marked run without a terminal (#896)"
+
 finish_tests

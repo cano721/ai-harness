@@ -30,4 +30,18 @@ start_and_approve screen_backstop_nonascii
 assert_contains "$(run_state '.ui_scenarios[0] // ""')" "화면/목록.html" "a non-ASCII screen file becomes a UI scenario with its own path"
 pass "a non-ASCII screen change is backstopped (#797)"
 
+# 화면 검토 노드가 없는 옛 review 그래프(#896): 화면 파일이 바뀌면 review용 문구로 끝난다 — 화면 검토를 하지 않았다고 밝히고 publish 문구는 쓰지 않는다.
+new_driver_repo rv_clean_screen_legacy
+mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
+jq 'del(.nodes.ui_review) | .transitions |= map(select(.from != "ui_review" and .to != "ui_review"))' \
+  "$ROOT/templates/review/references/review-graph.json" >"$DRIVER_REPO/.ai-harness/workflows/review-graph.json"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
+mkdir -p "$DRIVER_REPO/templates"
+echo '<summary>반려하기</summary>' >"$DRIVER_REPO/templates/approve.html"
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a screen change on a review graph without ui_review goes to a person"
+assert_contains "$DRIVER_OUT" "code review clean, UI unverified: the review graph has no ui_review node, so the changed screens were not reviewed" "the review outcome says the screens were not reviewed"
+case "$DRIVER_OUT" in *"nothing was published"*) fail "the review outcome does not talk about publishing" ;; esac
+pass "a review graph without ui_review says the screens were not reviewed (#896)"
+
 finish_tests
