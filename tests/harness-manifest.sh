@@ -464,4 +464,16 @@ assert_contains "$WORKFLOWS_DOC" "\`ux_writing\`" "workflows.md field table has 
 assert_contains "$SKILL_DOC" ux_writing "harness-init SKILL.md documents ux_writing"
 pass "docs describe the ux_writing manifest field"
 
+# #549 이 저장소 .ai-harness/harness.json의 managed_files 기록 hash가 실제 파일과 같다. 생성물만 고치고 hash를 다시 기록하지 않으면
+# harness-sync-state status가 modified로 보고 다음 sync가 사용자가 고친 파일로 오인한다.
+MH_FILES="$(jq -r '.managed_files // {} | keys[]' "$ROOT/.ai-harness/harness.json")"
+[[ -n "$MH_FILES" ]] || fail "harness.json lists managed_files"
+while IFS= read -r MH_PATH; do
+  [[ -f "$ROOT/$MH_PATH" ]] || fail "managed file is missing: $MH_PATH"
+  MH_SUM="$({ shasum -a 256 "$ROOT/$MH_PATH" 2>/dev/null || sha256sum "$ROOT/$MH_PATH"; } | awk '{print $1}')"
+  MH_REC="$(jq -r --arg p "$MH_PATH" '.managed_files[$p].content_sha256' "$ROOT/.ai-harness/harness.json")"
+  [[ "$MH_SUM" == "$MH_REC" ]] || fail "managed file hash differs from harness.json: $MH_PATH (recorded=$MH_REC actual=$MH_SUM) — re-record with harness-sync-state.sh record --keep-version --file $MH_PATH"
+done <<<"$MH_FILES"
+pass "every managed file in this repository matches its recorded content_sha256 (#549)"
+
 finish_tests

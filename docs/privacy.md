@@ -53,6 +53,14 @@ Orca 없이 자체 계정 제공자(`scripts/account-local.sh install`)를 쓰�
 | `~/.ai-harness/account-local/usage/<이름>.json` | 상태 표시줄 기록기가 남긴 사용량: 5시간·주간 창별 사용률(%)과 리셋 시각, 기록 시각만. 등록한 계정 폴더에서 뜬 세션일 때만 계정 폴더별로 덮어씁니다(권한 600). 상태 표시줄 입력의 다른 내용(모델·작업 폴더·세션 id 등)은 남기지 않습니다 |
 | `~/.ai-harness/account-local/statusline.orig` | 설치 전 상태 표시줄 명령(제거 때 되돌리는 용도) |
 
+폴더별 계정 고정(`scripts/account-pin.sh install`, 보드 하네스 설정 > 개인)을 쓰면 아래도 이 PC에만 둡니다. 외부로 보내지 않습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `~/.ai-harness/account-pin.json` | 켜기 여부, 규칙(폴더 실경로와 계정 이메일, 없으면 라벨). 계정 ID는 저장하지 않습니다(권한 600) |
+| `~/.ai-harness/account-pin/homes.tsv` | shim이 읽는 캐시: 풀린 규칙의 폴더와 계정 폴더 경로(권한 600). 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/rc.state` | 덧붙인 셸 rc 경로와 구분 개행·새로 만든 rc 여부(제거 때 되돌리는 용도) |
+
 ## 보내는 곳
 
 - 중개 서버가 없습니다. 보드는 구글 API와 사용자의 Jira 사이트(`JIRA_BASE_URL`)에 이 PC에서 바로 요청하고, 구글 토큰 교환도 이 PC에서 합니다.
