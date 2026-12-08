@@ -709,7 +709,7 @@ assert_eq 2 "$uxl_rc" "an invalid ux_writing exits 2"
 assert_contains "$uxl_err" "harness.json: ux_writing.rules" "an invalid ux_writing prints the violation"
 pass "ux-writing lint keeps the default without ux_writing, --doc wins, invalid manifest exits 2 (#445)"
 
-# product_repo: 정본은 기획 저장소의 같은 이름 브랜치(없으면 HEAD)에서 읽기만 하고, 그 ref에 문서가 없으면 미채점이다.
+# product_repo: 정본은 기획 저장소의 같은 이름 브랜치(없으면 기본 브랜치)에서 읽기만 하고, 그 ref에 문서가 없으면 미채점이다.
 UXL_PR="$TEST_TMP/uxl-pr"
 UXL_PR_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux-writing/b2b.md"}}'
 mkdir -p "$UXL_PR/acme-product"
@@ -735,6 +735,28 @@ uxl_check "$UXL_PR/acme-nodoc" '로그인'
 assert_eq 3 "$uxl_rc" "a missing canonical document is not scored"
 assert_contains "$uxl_out" "미채점" "missing canonical document message"
 assert_contains "$uxl_out" "product_repo:ux-writing/none.md" "missing canonical document names the product_repo path"
+# 기획 저장소 체크아웃 상태와 무관하게 읽는다: 같은 이름 브랜치는 origin 쪽이 먼저, 없으면 origin/HEAD(기본 브랜치).
+UXL_SRC="$UXL_PR/remote-src"
+mkdir -p "$UXL_SRC"
+git -C "$UXL_SRC" init -q
+git -C "$UXL_SRC" symbolic-ref HEAD refs/heads/main
+uxl_doc "$UXL_SRC/ux-writing/b2b.md" '로그인 → 원격기본' 합니다체
+uxl_commit "$UXL_SRC"
+git clone -q "$UXL_SRC" "$UXL_PR/cloned-product"
+git -C "$UXL_PR/cloned-product" checkout -q -b scratch
+uxl_doc "$UXL_PR/cloned-product/ux-writing/b2b.md" '로그인 → 로컬작업' 합니다체
+uxl_commit "$UXL_PR/cloned-product"
+uxl_manifest "$UXL_PR/acme2" '{"product_repo":{"path":"../cloned-product","policy_glob":"p/**"},"ux_writing":{"rules":"product_repo:ux-writing/b2b.md"}}'
+git -C "$UXL_PR/acme2" init -q
+git -C "$UXL_PR/acme2" symbolic-ref HEAD refs/heads/feat/x
+uxl_check "$UXL_PR/acme2" '로그인'
+assert_contains "$uxl_out" "금지 표현: '로그인' → '원격기본'" "without a same-named branch the product default branch (origin/HEAD) is read, not the local checkout"
+git -C "$UXL_SRC" checkout -q -b feat/x
+uxl_doc "$UXL_SRC/ux-writing/b2b.md" '로그인 → 원격같은이름' 합니다체
+uxl_commit "$UXL_SRC"
+git -C "$UXL_PR/cloned-product" fetch -q origin
+uxl_check "$UXL_PR/acme2" '로그인'
+assert_contains "$uxl_out" "금지 표현: '로그인' → '원격같은이름'" "a same-named branch on origin is read without a local branch"
 pass "ux-writing lint reads the product_repo canonical document read-only (#445)"
 
 # 기획 저장소가 이 PC에 없으면 manifest 경고 한 줄 뒤 로컬 기본 경로로 판정하고, 그것도 없으면 미채점(exit 3)이다.

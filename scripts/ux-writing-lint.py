@@ -13,7 +13,8 @@ ux-writing-audit 스킬의 LLM 검토 몫이다(#293). 같은 입력이면 같�
 ux_writing.rules를 harness-manifest.sh ux-writing으로 읽고(검증·경고 규칙의 단일 출처), 그 키가 없으면(manifest가 없거나
 JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
   - 저장소 상대 경로: <root>/<경로>.
-  - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(없으면 HEAD)를 git show로 읽기만 한다.
+  - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를
+    git show로 읽기만 한다.
     기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
     로컬 기본 경로에 복사본도 있으면 공통 절(말투·문체·원칙·용어집·금지 표현)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
 
@@ -538,12 +539,13 @@ def product_doc(root, product_path, rel):
     product = product_path if os.path.isabs(product_path) else os.path.join(root, product_path)
     if not os.path.isdir(product) or not git_ok(product, "rev-parse", "--git-dir"):
         return False, None
-    ref = "HEAD"
+    # 기획 저장소의 체크아웃·pull 상태에 따라 정본이 달라지지 않게 origin 쪽을 먼저 본다(policy-lookup과 같은 기본 브랜치).
     branch = subprocess.run(["git", "-C", root, "symbolic-ref", "--short", "-q", "HEAD"],
                             capture_output=True, text=True, timeout=30)
-    name = branch.stdout.strip()
-    if branch.returncode == 0 and name and git_ok(product, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):
-        ref = f"refs/heads/{name}"
+    name = branch.stdout.strip() if branch.returncode == 0 else ""
+    candidates = [f"refs/remotes/origin/{name}", f"refs/heads/{name}"] if name else []
+    candidates += ["refs/remotes/origin/HEAD", "HEAD"]
+    ref = next(c for c in candidates if git_ok(product, "rev-parse", "--verify", "-q", f"{c}^{{commit}}"))
     res = subprocess.run(["git", "-C", product, "show", f"{ref}:{rel}"],
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     return True, (res.stdout if res.returncode == 0 else None)
