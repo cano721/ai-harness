@@ -1141,4 +1141,96 @@ GU_B2="$(gu_queue record "$(gu_event gu-s2)" | jq -r '.batch_id')"
 assert_eq "2" "$(gu_queue give-up --project gu-svc 2>/dev/null; echo $?)" "give-up without a batch id is a usage error"
 pass "harvest-queue give-up releases only the named batch"
 
+# 러너 런 표(#870): runs/*/*/state.json을 워크플로별로 집계한다.
+RUNS_DATA="$TEST_TMP/runs-data"
+mkdir -p "$RUNS_DATA/events"
+jq -cn '{v:3, src:"claude", sid:"s1", project:"acme", kind:"session",
+  started:"2026-11-01T01:00:00Z", ended:"2026-11-01T02:00:00Z", turns:6, coverage:["workflow"]}' >"$RUNS_DATA/events/claude-s1.jsonl"
+write_run_state() { # data_dir run workflow status started_at remote_ci_status history_json
+  mkdir -p "$1/runs/acme-aaaaaaaa/$2"
+  jq -n --arg id "$2" --arg wf "$3" --arg st "$4" --arg t "$5" --arg rci "$6" --argjson h "$7" \
+    '{run_id:$id, workflow:$wf, repo:"/tmp/acme", status:$st, started_at:$t, history:$h}
+     + (if $rci == "" then {} else {remote_ci:{status:$rci}} end)' >"$1/runs/acme-aaaaaaaa/$2/state.json"
+}
+seed_runner_runs() { # data_dir r1_remote_ci_status
+  write_run_state "$1" r1 feature "done" 2026-11-02T00:00:00Z "$2" '[
+    {"from":"review","outcome":"blocking_findings","to":"repair"},
+    {"from":"repair","outcome":"repaired","to":"review"},
+    {"from":"review","outcome":"no_blocking_findings","to":"publish"},
+    {"from":"publish","outcome":"pushed","to":"remote_ci"},
+    {"from":"remote_ci","outcome":"remote_ci_passed_or_not_required","to":"done"}]'
+  write_run_state "$1" r2 feature user_decision 2026-11-03T00:00:00Z failed '[
+    {"from":"review","outcome":"blocking_findings","to":"repair"},
+    {"from":"repair","outcome":"repaired","to":"review"},
+    {"from":"review","outcome":"blocking_findings","to":"repair"},
+    {"from":"repair","outcome":"repaired","to":"publish"},
+    {"from":"publish","outcome":"pushed","to":"remote_ci"},
+    {"from":"remote_ci","outcome":"remote_ci_failed","to":"repair"}]'
+  write_run_state "$1" r3 bug-fix running 2026-11-04T00:00:00Z "" '[
+    {"from":"review","outcome":"no_blocking_findings","to":"publish"}]'
+}
+RUNS_FEATURE_ROW="| feature | 2 | 50% (1/2) | 50% (1/2) | 0% (0/2) | 0% (0/2) | 3 | 50% (1/2) | 100% (2/2) |"
+RUNS_BUGFIX_ROW="| bug-fix | 1 | 0% (0/1) | 0% (0/1) | 100% (1/1) | 0% (0/1) | 0 | - | 0% (0/1) |"
+seed_runner_runs "$RUNS_DATA" passed
+RUNS_STATS="$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" 2>"$TEST_TMP/runs.err")" || fail "stats with runner runs exits 0"
+assert_contains "$RUNS_STATS" "## 러너 런" "stats adds a runner run section"
+assert_contains "$RUNS_STATS" "| 워크플로 | 런 | done | user_decision | 진행 중 | 기타 | repair 중앙값 | 첫 remote_ci 통과 | review 첫 라운드 blocking |" "runner run table header"
+assert_contains "$RUNS_STATS" "$RUNS_FEATURE_ROW" "feature row: status ratios, upper median repair, first remote_ci, first review blocking"
+assert_contains "$RUNS_STATS" "$RUNS_BUGFIX_ROW" "bug-fix row: running counts as in progress, no remote_ci shows -"
+assert_contains "$RUNS_STATS" "| 전체 | 3 |" "runner run total row"
+assert_eq "" "$(cat "$TEST_TMP/runs.err")" "runner run section writes nothing to stderr"
+assert_eq "1" "$(printf '%s\n' "$RUNS_STATS" | grep -c '^## 러너 런$')" "runner run section appears once"
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --project acme)" "| 전체 | 3 |" "--project keeps runs whose repo basename matches"
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --project other)" "러너 런 없음" "--project drops runs of other repos"
+pass "stats runner run table"
+
+RUNS_NR_DATA="$TEST_TMP/runs-nr-data"
+mkdir -p "$RUNS_NR_DATA"
+cp -R "$RUNS_DATA/events" "$RUNS_NR_DATA/"
+seed_runner_runs "$RUNS_NR_DATA" not_required
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_NR_DATA" "$ROOT/scripts/stats.sh")" \
+  "| feature | 2 | 50% (1/2) | 50% (1/2) | 0% (0/2) | 0% (0/2) | 3 | 0% (0/1) |" "not_required remote_ci leaves the first remote_ci denominator"
+pass "stats runner runs exclude not_required remote_ci"
+
+RUNS_OLD_DATA="$TEST_TMP/runs-old-data"
+mkdir -p "$RUNS_OLD_DATA"
+cp -R "$RUNS_DATA/events" "$RUNS_OLD_DATA/"
+seed_runner_runs "$RUNS_OLD_DATA" passed
+write_run_state "$RUNS_OLD_DATA" r0 feature "done" 2020-01-01T00:00:00Z passed '[]'
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_OLD_DATA" "$ROOT/scripts/stats.sh")" "| 전체 | 4 |" "without a period every run counts"
+RUNS_OLD_STATS="$(HARNESS_METRICS_DIR="$RUNS_OLD_DATA" "$ROOT/scripts/stats.sh" --since 2026-01-01)"
+assert_contains "$RUNS_OLD_STATS" "$RUNS_FEATURE_ROW" "--since drops runs started before the period"
+assert_contains "$RUNS_OLD_STATS" "| 전체 | 3 |" "--since keeps the total inside the period"
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_OLD_DATA" "$ROOT/scripts/stats.sh" --until 2026-01-01)" "| 전체 | 1 |" "--until keeps runs started before the end"
+pass "stats runner runs follow the period"
+
+RUNS_EMPTY_DATA="$TEST_TMP/runs-empty-data"
+mkdir -p "$RUNS_EMPTY_DATA"
+cp -R "$RUNS_DATA/events" "$RUNS_EMPTY_DATA/"
+RUNS_EMPTY_STATS="$(HARNESS_METRICS_DIR="$RUNS_EMPTY_DATA" "$ROOT/scripts/stats.sh" 2>"$TEST_TMP/runs-empty.err")" || fail "stats without runs dir exits 0"
+assert_contains "$RUNS_EMPTY_STATS" "## 러너 런" "runner section is present without runs dir"
+assert_contains "$RUNS_EMPTY_STATS" "러너 런 없음" "missing runs dir says no runner runs"
+assert_eq "" "$(cat "$TEST_TMP/runs-empty.err")" "missing runs dir writes nothing to stderr"
+mkdir -p "$RUNS_EMPTY_DATA/runs"
+RUNS_EMPTY_STATS="$(HARNESS_METRICS_DIR="$RUNS_EMPTY_DATA" "$ROOT/scripts/stats.sh" 2>"$TEST_TMP/runs-empty.err")" || fail "stats with empty runs dir exits 0"
+assert_contains "$RUNS_EMPTY_STATS" "러너 런 없음" "empty runs dir says no runner runs"
+assert_eq "" "$(cat "$TEST_TMP/runs-empty.err")" "empty runs dir writes nothing to stderr"
+pass "stats without runner runs"
+
+RUNS_BROKEN_DATA="$TEST_TMP/runs-broken-data"
+mkdir -p "$RUNS_BROKEN_DATA/runs/acme-aaaaaaaa/r9"
+cp -R "$RUNS_DATA/events" "$RUNS_BROKEN_DATA/"
+seed_runner_runs "$RUNS_BROKEN_DATA" passed
+printf '{' >"$RUNS_BROKEN_DATA/runs/acme-aaaaaaaa/r9/state.json"
+RUNS_BROKEN_STATS="$(HARNESS_METRICS_DIR="$RUNS_BROKEN_DATA" "$ROOT/scripts/stats.sh" 2>"$TEST_TMP/runs-broken.err")" || fail "stats with a broken state.json exits 0"
+assert_contains "$RUNS_BROKEN_STATS" "$RUNS_FEATURE_ROW" "broken state.json is skipped (feature row)"
+assert_contains "$RUNS_BROKEN_STATS" "| 전체 | 3 |" "broken state.json is skipped (total)"
+assert_eq "" "$(cat "$TEST_TMP/runs-broken.err")" "broken state.json writes nothing to stderr"
+pass "stats skips broken runner state"
+
+HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --export "$TEST_TMP/runs-export.json" >/dev/null || fail "export with runner runs exits 0"
+RUNS_IMPORT_STATS="$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --import "$TEST_TMP/runs-export.json")" || fail "import with runner runs exits 0"
+case "$RUNS_IMPORT_STATS" in *"## 러너 런"*) fail "import report has no runner run section" ;; esac
+pass "stats import leaves out runner runs"
+
 finish_tests

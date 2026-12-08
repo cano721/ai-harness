@@ -102,3 +102,15 @@ fi
 
 jq -s -r -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" --arg merged "" \
   -f "$DIR/stats.jq" "${files[@]}"
+
+# 그래프 러너 런 결과는 보드와 같은 runs/<러너>/<실행>/state.json에서 읽는다. 깨진 파일은 조용히 건너뛴다.
+run_states=""
+for state_file in "$HM_DATA_DIR"/runs/*/*/state.json; do
+  [[ -f "$state_file" ]] || continue
+  run_folder="$(basename "$(dirname "$(dirname "$state_file")")")"
+  # macOS 기본 jq 1.6은 잘린 JSON에도 exit 0이라 `jq empty`로 거를 수 없다 — 파싱 오류를 jq 안에서 잡는다.
+  run_states+="$(jq -nc --arg f "$run_folder" 'try ([inputs] | select(length==1 and (.[0] | type)=="object") | .[0] + {_folder: $f})
+    catch empty' "$state_file" 2>/dev/null || true)"$'\n'
+done
+printf '%s' "$run_states" | jq -s -r -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" \
+  -f "$DIR/stats-runs.jq"
