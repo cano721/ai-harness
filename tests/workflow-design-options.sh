@@ -66,7 +66,7 @@ assert_contains "$DO_MD" "$(printf '고르지 않은 시안 캡처:\n- %s/design
 assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "Build the chosen design option B — 카드 목록 (HTML $DO_RUN/design-options/B.html, capture $DO_RUN/design-options/B.png)" "deliver builds the recommended option"
 assert_eq "B:recommended" "$(run_state '"\(.design_choice.key):\(.design_choice.source)"')" "the recommended option is recorded as chosen"
 DO_PUB="$(<"$FAKE_LOG.publish.prompt")"
-assert_contains "$DO_PUB" "If the brief has a \"디자인 시안\" section" "publish copies the design options section"
+assert_contains "$DO_PUB" "\"디자인 시안\" sections unchanged" "the driver appends the design options section to the PR body"
 assert_contains "$DO_PUB" "선택: B (무인 실행이라 추천 시안을 채택) — $DO_REASON" "publish sees the choice and its reason"
 assert_contains "$DO_PUB" "$DO_RUN/design-options/A.png" "publish sees the captures not chosen"
 pass "AC3: an unattended run adopts the recommended option and leaves the reason and the other captures for the PR body"

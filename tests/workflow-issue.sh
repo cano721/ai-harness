@@ -152,9 +152,12 @@ assert_contains "$DRIVER_OUT" "skipped: issue 43 has no acceptance criteria (una
 pass "issue without acceptance criteria: unattended run skips without a run"
 
 # C1·C2·D1: publish까지 간 런은 PR·커밋에 이슈 참조를 넣으라는 지시를 받고, PR 뒤 pr-open, 끝나면 대조 코멘트를 한 번 단다.
+# 모델이 이슈 참조를 빠뜨린 PR 텍스트를 낸다(#309): 러너가 PR 본문에 Closes #42를 붙이고, 커밋에 참조가 없는 것은 기록한다.
 issue_repo is_gh_done
 issue_driver start --runtime codex --issue 42
+export FAKE_PUBLISH_OUT='{"summary":"x","branch":"feat/42-add-feature","title":"feat: add feature","body":"Adds feature.txt.","commit_message":"feat: add feature","milestone":""}'
 approve_and_resume
+unset FAKE_PUBLISH_OUT
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the issue run reaches done ($DRIVER_OUT)"
 IS_PUB="$(<"$FAKE_LOG.publish.prompt")"
 assert_contains "$IS_PUB" "Closes #42" "publish is told to close the issue in the PR body"
@@ -164,6 +167,8 @@ assert_contains "$IS_LOG" "issue edit 42 --add-label harness:working" "the issue
 assert_contains "$IS_LOG" "issue edit 42 --add-label harness:pr-open" "the issue is marked pr-open after the PR"
 [[ "$IS_LOG" == *"harness:working"*"harness:pr-open"* ]] || fail "working comes before pr-open ($IS_LOG)"
 assert_eq true "$(run_state .issue.reference_missing)" "commits without the issue reference are recorded"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "Closes #42" "the runner puts Closes #42 in the PR body the model left it out of"
+assert_eq "feat/42-add-feature" "$(run_state .publish.branch)" "the runner pushes the branch the model named"
 assert_eq 1 "$(grep -c '^issue comment 42 --body-file' "$IS_GH_LOG")" "one result comment on the issue"
 IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
 IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"

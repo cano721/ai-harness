@@ -1491,16 +1491,12 @@ guard_check_gaps() { # commands-json → 허용 목록 밖 명령(한 줄에 하
       | "^" + (gsub("(?<x>[.^$+?()\\[\\]{}|\\\\])"; "\\\(.x)") | gsub("\\*"; ".*")) + "$"] as $re
     | $c[] | select(test("[;&|<>`$()\\n\\r]") or (. as $cmd | any($re[]; . as $r | $cmd | test($r)) | not))' <<<"$GUARD_JSON"
 }
-# pr_tool이 있으면 PR도 그 도구로 연다: guard는 curl 같은 명령을 막아 /bitbucket 같은 PR 도구가 돌지 않는다(GitHub 밖 호스트).
-guard_publish_rule() { # guard 실행의 publish 지시: push 허용 목록이 이 접두어의 브랜치만 받는다
+# guard 실행의 publish 지시(#309): 러너가 push·PR을 하고 이 접두어 밖 브랜치 이름은 거부한다. PR은 러너가 guard pr_tool로 연다.
+guard_publish_rule() {
   [[ "$GUARD_JSON" != null ]] || return 0
-  local prefix tool
+  local prefix
   prefix="$(jq -r '.branch_prefix' <<<"$GUARD_JSON")"
-  tool="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
-  printf '\n- The work branch name must start with %s (for example %s<short-summary>); this run may push only branches under %s.' "$prefix" "$prefix" "$prefix"
-  [[ -n "$tool" ]] || return 0
-  printf '\n- This run denies commands outside its allow list, so PR tools that call curl or other CLIs (such as /bitbucket) do not work here. Open the pull request with %s --ready --base %s --title "<title>" --body-file <file> (it handles GitHub and Bitbucket; --ready opens it as ready for review, because the merge node never merges a draft, and the allow list accepts only --ready for opening); write the body file outside the repository (for example under /tmp), because an untracked file left in the repository fails publish. Find an already open PR for this branch with %s --list-open. Never call %s --merge or --decline.' \
-    "$tool" "${RV_BASE:-<base>}" "$tool" "$tool"
+  printf '\n- branch must start with %s (for example %s<short-summary>); the driver refuses any other name.' "$prefix" "$prefix"
 }
 claude_session() { # label args... — 세션 출력은 도구 호출 줄과 result만 남긴다(stream_progress)
   local label="$1" envp=(env)
@@ -1736,6 +1732,8 @@ run_agent() {
   # 화면 검증(browser)은 앱 서버를 띄우고 브라우저를 조종해야 하므로 네트워크 노드처럼 명령과 로컬 네트워크를 연다.
   # 재현·리뷰(commands)는 테스트·명령을 실행해야 하므로 명령만 연다. 둘 다 쓰기는 지문 비교가 막는다.
   read -r writable browser network commands reads_run <<<"$(node_attrs "$node")"
+  # 기능 publish(#309)는 PR 텍스트만 낸다. 그래프의 write·network와 상관없이 쓰기·명령·네트워크 없이 띄운다.
+  [[ -z "$PUBLISH_READ_ONLY" ]] || writable=false browser=false network=false commands=false
   # 런타임은 start가 처음 쓴 뒤 바뀌지 않는다. 이 프로세스가 시작할 때 읽어 둔 값을 쓴다(#640).
   runtime="${RUN_RUNTIME:-$(state .runtime)}"
   # 같은 label을 다시 쓰는 노드(publish 재실행·resume)가 이전 결과를 이번 결과로 읽지 않게 한다.
@@ -2508,7 +2506,172 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
   RV_ARGS=(--arg rv_base "$RV_BASE" --arg rv_skipped "$RV_SKIPPED" --arg rv_error "$RV_ERROR" --arg rv_head "$1" --argjson rv_f "$RV_FINDINGS")
 }
 
-# publish: git_policy가 허용할 때만 세션을 띄워 커밋·일반 push·PR을 맡기고, 결과를 이 스크립트가 git으로 확인한다.
+# 기능 publish의 git·PR 조작(#309). 모델은 브랜치 이름·커밋 메시지·PR 제목·본문만 JSON으로 내고, 러너가 모델 밖에서
+# 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
+# 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
+PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_FAIL="" PUB_OUT=""
+pub_classify() { # stderr-file → authentication | git metadata write | other
+  if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
+    echo authentication
+  elif grep -qiE 'cannot lock ref|Unable to create .*\.lock|\.lock.?: File exists|Read-only file system|\.git/worktrees|insufficient permission|unable to (write|create)' "$1"; then
+    echo "git metadata write"
+  else
+    echo other
+  fi
+}
+pub_step() { # step command... → 성공이면 stdout을 PUB_OUT에, 실패면 PUB_FAIL에 사유를 남기고 1
+  local step="$1" err="$RUN/publish-step.err" rc=0
+  shift
+  PUB_OUT="$("$@" 2>"$err" </dev/null)" || rc=$?
+  { printf '== %s: exit %s\n' "$step" "$rc"; cat "$err"; } >>"$RUN/publish-git.log"
+  ((rc != 0)) || return 0
+  PUB_FAIL="$step failed ($(pub_classify "$err")): $(grep -v '^[[:space:]]*$' "$err" | tail -n 3 | paste -sd ' ' - | cut -c1-300)"
+  [[ -s "$err" ]] || PUB_FAIL+="exit $rc"
+  return 1
+}
+pub_in_repo() { (cd "$REPO" && "$@"); }
+pub_git() { GIT_TERMINAL_PROMPT=0 git -C "$REPO" "$@"; }
+brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " 제목 앞까지, 끝 빈 줄 제외)
+  awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
+    | awk '{ lines[NR] = $0 } NF { last = NR } END { for (i = 1; i <= last; i++) print lines[i] }'
+}
+pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
+  fp_invalidate
+  read_head
+  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m] | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t}' \
+    --arg h "$REPO_HEAD_OUT" --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" --arg m "$1" \
+    --arg l "$RUN/publish-git.log" --arg t "$(now_utc)"
+  log "publish failed: $1"
+  go publish publish_failed
+}
+pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 값). start_head 이전과 push한 커밋은 다시 쓰지 않는다
+  local start_head="$1" up="$2"
+  [[ "$start_head" != none ]] && git -C "$REPO" merge-base --is-ancestor "$start_head" HEAD 2>/dev/null || return 0
+  if [[ -z "$up" ]] || git -C "$REPO" merge-base --is-ancestor "$up" "$start_head" 2>/dev/null; then
+    printf '%s' "$start_head"
+  elif git -C "$REPO" merge-base --is-ancestor "$up" HEAD 2>/dev/null; then
+    printf '%s' "$up"
+  fi
+}
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 + (GitHub 이슈) Closes + brief의 결정 사항·결정 기록 원문
+  local sec
+  {
+    printf '%s\n' "$1"
+    if [[ "$2" == github ]] && ! grep -qE "(^|[^A-Za-z0-9_])Closes #$3([^0-9]|\$)" <<<"$1"; then printf '\nCloses #%s\n' "$3"; fi
+    for sec in "결정 사항" "결정 기록" "디자인 시안"; do
+      sec="$(brief_section "$sec")"
+      [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    done
+  } >"$RUN/pr-body.md"
+}
+pub_open_pr() { # branch base title milestone → PUB_PR_URL. guard pr_tool → origin bitbucket.org면 REST API → 그 밖은 gh. 열린 PR이 있으면 그것을 쓴다
+  local branch="$1" base="$2" title="$3" milestone="$4" tool="" origin slug args=() body="$RUN/pr-body.md"
+  [[ "$GUARD_JSON" == null ]] || tool="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
+  origin="$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)"
+  if [[ -n "$tool" ]]; then
+    pub_step "PR lookup" pub_in_repo "$tool" --list-open || return 1
+    PUB_PR_URL="$(jq -r --arg b "$branch" 'select(.head? == $b) | .url // empty' <<<"$PUB_OUT" 2>/dev/null | head -n 1 || true)"
+    [[ -z "$PUB_PR_URL" ]] || return 0
+    args=(--ready)
+    [[ -z "$base" ]] || args+=(--base "$base")
+    pub_step "PR create" pub_in_repo "$tool" "${args[@]}" --title "$title" --body-file "$body" || return 1
+  elif [[ "$origin" =~ ^([a-z+]+://)?([^@/]+@)?bitbucket\.org[:/] ]]; then
+    slug="$(repo_slug "$origin")"
+    slug="${slug#bitbucket.org/}"
+    pub_step "PR lookup" bb_api GET "$slug/pullrequests?q=$(jq -rn --arg b "$branch" '"source.branch.name=\"\($b)\" AND state=\"OPEN\"" | @uri')" || return 1
+    PUB_PR_URL="$(jq -r '.values[0].links.html.href // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    [[ -z "$PUB_PR_URL" ]] || return 0
+    pub_step "PR create" bb_api POST "$slug/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
+      '{title: $t, description: $d, source: {branch: {name: $s}}, close_source_branch: false} + (if $b == "" then {} else {destination: {branch: {name: $b}}} end)')" || return 1
+    PUB_PR_URL="$(jq -r '.links.html.href // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    return 0
+  else
+    pub_step "PR lookup" pub_in_repo gh pr list --head "$branch" --state open --json url || return 1
+    PUB_PR_URL="$(jq -r '.[0].url // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    [[ -z "$PUB_PR_URL" ]] || return 0
+    [[ -z "$base" ]] || args+=(--base "$base")
+    args+=(--head "$branch" --title "$title" --body-file "$body")
+    [[ -z "$milestone" ]] || args+=(--milestone "$milestone")
+    pub_step "PR create" pub_in_repo gh pr create "${args[@]}" || return 1
+  fi
+  PUB_PR_URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$PUB_OUT" | tail -n 1 || true)"
+}
+publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
+  local policy="$1" base="$RV_BASE" pv pub_branch="" pub_title="" pub_body="" pub_msg="" pub_milestone=""
+  local start_head checkpoints cur up="" point c squash="" dirty="" old tree new step prefix="" sec decisions="" parent=()
+  PUB_PR_URL="" PUB_FAIL=""
+  : >"$RUN/publish-git.log"
+  # (a) 출력 검증: 브랜치 이름·base·guard 접두어는 git을 건드리기 전에 본다.
+  pv="$(jq -r 'if ([.summary, .branch, .title, .body, .commit_message, .milestone] | all(type == "string"))
+    then @sh "pub_branch=\(.branch) pub_title=\(.title) pub_body=\(.body) pub_msg=\(.commit_message) pub_milestone=\(.milestone)" else empty end' "$RUN/publish.out" 2>/dev/null || true)"
+  [[ -n "$pv" ]] || { pub_fail "publish output does not match the schema ($RUN/publish.out)"; return 1; }
+  eval "$pv"
+  [[ -n "${pub_msg//[[:space:]]/}" ]] || { pub_fail "publish returned an empty commit_message"; return 1; }
+  [[ "$GUARD_JSON" == null ]] || prefix="$(jq -r '.branch_prefix' <<<"$GUARD_JSON")"
+  # (b) 브랜치: detached·base 위·아직 push하지 않은 다른 이름의 브랜치면 같은 커밋에서 모델이 준 이름으로 만든다(트리 불변, 옛 브랜치는 남는다).
+  # upstream이 있는 작업 브랜치(재publish·이미 push한 브랜치)는 그대로 둔다. direct는 base로 push해도 되므로 detached일 때만 만든다.
+  cur="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  [[ -z "$cur" ]] || up="$(git -C "$REPO" rev-parse -q --verify '@{upstream}' 2>/dev/null || true)"
+  if [[ -z "$cur" ]] || { [[ "$policy" != direct ]] && { [[ -n "$base" && "$cur" == "$base" ]] || [[ -z "$up" && "$cur" != "$pub_branch" ]]; }; }; then
+    if [[ -z "$pub_branch" || "$pub_branch" == -* || "$pub_branch" == *@\{* ]] || ! git check-ref-format --branch "$pub_branch" >/dev/null 2>&1; then
+      pub_fail "publish returned an invalid branch name '$pub_branch'"
+      return 1
+    fi
+    [[ "$policy" == direct || -z "$base" || "$pub_branch" != "$base" ]] \
+      || { pub_fail "publish returned the base branch $base as the work branch; git_policy $policy never pushes to it"; return 1; }
+    [[ -z "$prefix" || "$pub_branch" == "$prefix"* ]] \
+      || { pub_fail "publish returned branch $pub_branch, but this run may push only branches under $prefix"; return 1; }
+    pub_step switch pub_git checkout -q -b "$pub_branch" || { pub_fail "$PUB_FAIL"; return 1; }
+    cur="$pub_branch" up=""
+  elif [[ -n "$prefix" && "$cur" != "$prefix"* ]]; then
+    pub_fail "the current branch $cur is not under $prefix, the only branches this run may push"
+    return 1
+  fi
+  # (c)(d) 미커밋분 커밋과 체크포인트 squash. 기준점..HEAD가 러너 체크포인트(병합 아님)로만 이뤄졌을 때만 합친다.
+  # HEAD는 새 커밋을 만든 뒤 update-ref 한 번으로만 옮긴다 — 중간 단계가 실패해도 기존 커밋과 브랜치는 그대로다.
+  IFS=$'\037' read -r start_head checkpoints <<<"$(state_fields '(.start_head // "none"), ((.checkpoints // []) | join(" "))')"
+  old="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null || true)"
+  point=""
+  [[ -z "$old" ]] || point="$(pub_squash_point "$start_head" "$up")"
+  if [[ -n "$point" && "$point" != "$old" && -z "$(git -C "$REPO" rev-list --min-parents=2 "$point..HEAD" 2>/dev/null)" ]]; then
+    squash=1
+    while IFS= read -r c; do
+      [[ -z "$c" || " $checkpoints " == *" $c "* ]] || { squash=""; break; }
+    done <<<"$(git -C "$REPO" rev-list "$point..HEAD" 2>/dev/null)"
+  fi
+  [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]] || dirty=1
+  if [[ -n "$squash$dirty" ]]; then
+    step=commit
+    [[ -z "$squash" ]] || step=squash
+    printf '%s\n' "$pub_msg" >"$RUN/publish-commit.txt"
+    # direct는 PR이 없으므로 결정 사항·결정 기록을 커밋 메시지 본문에 남긴다.
+    if [[ "$policy" == direct ]]; then
+      for sec in "결정 사항" "결정 기록" "디자인 시안"; do
+        sec="$(brief_section "$sec")"
+        [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
+      done
+      [[ -z "$decisions" ]] || printf '%s' "$decisions" >>"$RUN/publish-commit.txt"
+    fi
+    [[ -z "$dirty" ]] || pub_step "$step" pub_git add -A || { pub_fail "$PUB_FAIL"; return 1; }
+    pub_step "$step" pub_git write-tree || { pub_fail "$PUB_FAIL"; return 1; }
+    tree="$PUB_OUT"
+    if [[ -n "$squash" ]]; then parent=(-p "$point"); elif [[ -n "$old" ]]; then parent=(-p "$old"); fi
+    pub_step "$step" pub_git commit-tree "$tree" ${parent[@]+"${parent[@]}"} -F "$RUN/publish-commit.txt" || { pub_fail "$PUB_FAIL"; return 1; }
+    new="$PUB_OUT"
+    pub_step "$step" pub_git update-ref -m "publish: run $RUN_ID" HEAD "$new" ${old:+"$old"} || { pub_fail "$PUB_FAIL"; return 1; }
+    fp_invalidate
+    log "publish $([[ -n "$squash" ]] && echo "squashed the checkpoint commits into" || echo committed) ${new:0:12} on $cur"
+  fi
+  # (e) 일반 push. force push는 하지 않는다.
+  pub_step push pub_git push -q -u origin "refs/heads/$cur:refs/heads/$cur" || { pub_fail "$PUB_FAIL"; return 1; }
+  [[ "$policy" != direct ]] || return 0
+  pub_pr_body "$pub_body" "$2" "$3"
+  pub_open_pr "$cur" "$base" "$pub_title" "$pub_milestone" || { pub_fail "$PUB_FAIL"; return 1; }
+  log "publish: pull request ${PUB_PR_URL:-(no URL)}"
+}
+
+# publish: git_policy가 허용할 때만 세션을 띄운다. 기능 publish는 모델이 PR 텍스트만 내고 러너가 커밋·push·PR을 하며(#309),
+# release publish는 세션이 push·PR을 한다. 결과는 이 스크립트가 git으로 확인한다.
 publish() {
   local policy problems="[]" out pr_url
   # 검토한 트리와 지금 트리가 다르면 검토 뒤에 누군가 파일을 바꾼 것이다. 그 변경은 측정·검토를 받지 않았으므로
@@ -2559,33 +2722,39 @@ $(brief_context)" "$PUBLISH_SCHEMA"
   # 이슈 런(#714)은 PR과 커밋에 이슈 참조를 넣게 한다. 브랜치·커밋의 Jira 키는 어댑터 link_pr의 commit_hint(키 그대로)와 같다.
   if [[ "$is_src" == github ]]; then
     is_line="
-- This run works on issue #$is_id: put \"Closes #$is_id\" in the pull request body and end every commit subject with \"(#$is_id)\"."
+- This run works on issue #$is_id: put \"Closes #$is_id\" in body and end commit_message's subject line and title with \"(#$is_id)\"."
   elif [[ -n "$is_src" ]]; then
     is_line="
-- This run works on issue $is_id: put $is_id in the pull request title and body and in every commit message, and use $is_id in the branch name when you create the branch."
+- This run works on issue $is_id: put $is_id in title, body, and commit_message, and use $is_id in branch."
   fi
+  # 모델은 PR 텍스트만 낸다(#309). codex 샌드박스는 링크 worktree의 git 메타데이터와 gh 자격증명에 닿지 못하므로
+  # 커밋·squash·push·PR 조회/생성은 아래 publish_runner가 모델 밖에서 한다. 세션은 그래프의 write와 상관없이 읽기 전용으로 띄운다.
+  PUBLISH_READ_ONLY=1
   run_agent publish publish "$CONTEXT
 
-You are the publish node. The approved change below passed the checks the driver ran and a review with no blocking findings. git_policy in .ai-harness/harness.json is \"$policy\". Deliver it without asking anyone anything:
-- Use the git conventions, base branch, and PR tool that AGENTS.md and the project workflow name (for example /bitbucket or gh). Reviewers, labels, and similar settings come from the project's default rules.
-- Commit any remaining change. The driver's unpushed checkpoint commits (wip($TEMPLATE): ...) may be squashed or reworded into the project's commit convention; never rewrite $(state .start_head) or anything before it.
-- Squash wip commits only with git reset --soft \$(git merge-base HEAD origin/${RV_BASE:-<base>}). Never git reset --soft origin/${RV_BASE:-<base>} or any commit that is not an ancestor of HEAD: that commits the old tree on top of newer base commits and reverts them. Following the base is a rebase, not a reset, and publish keeps the reviewed fork point anyway. Breaking this fails publish.
-- pr-only or merge: push the work branch with a normal push that sets its upstream, then open a pull request against the base branch. Put the approved brief and the checks below in the PR body. If a pull request for this branch is already open (a repair after remote CI failed), push to it and return its URL instead of opening another.
-- direct: push the current branch with a normal push that sets its upstream; open a pull request only when the project workflow requires one.
-- If the brief has a \"결정 사항\" section, the agent made those choices without asking a person. Copy it unchanged into a PR body section titled \"결정 사항\" so a person can overturn them before merging; when no PR is opened, put it in the body of the last commit message instead.
-- If the brief has a \"결정 기록\" section, a person answered those decisions during the run. Copy the 결정 기록 section unchanged into a PR body section titled \"결정 기록\"; when no PR is opened, put it in the body of the last commit message instead.
-- If the brief has a \"디자인 시안\" section, the run drew design options for a new screen. Copy the 디자인 시안 section unchanged (the options, the recommendation, and any choice with its reason and the captures of the options not chosen) into a PR body section titled \"디자인 시안\"; when no PR is opened, put it in the body of the last commit message instead.
-- Never merge (under merge the driver merges later, once the merge conditions hold), never force-push, never push to the base branch under pr-only or merge, and do not change file contents: the committed tree must equal the reviewed one.$is_line$(guard_publish_rule)
-Return only JSON matching the schema; pr_url is empty when no PR was opened.
+You are the publish node. The approved change below passed the checks the driver ran and a review with no blocking findings. git_policy in .ai-harness/harness.json is \"$policy\"${RV_BASE:+ and the base branch is $RV_BASE}. The driver itself commits, squashes its checkpoint commits, pushes, and opens or finds the pull request; you only write the text for them. Do not run git, gh, or any command that changes the repository or talks to a host, and do not change any file. Without asking anyone anything, return:
+- branch: the work branch name in the branch convention that AGENTS.md and the project workflow name. HEAD is $(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached); return that name to keep a branch that already follows the convention. The driver creates the branch from the current commit unless HEAD is already on it or on a pushed work branch. It must not be the base branch.
+- commit_message: one commit message (subject line, blank line, body) in the project's commit convention. The driver squashes its unpushed checkpoint commits (wip($TEMPLATE): ...) into it.
+- title: the pull request title in the project's convention.
+- body: the pull request body: what changed and why, the approved brief in short, and the checks below. The driver appends the brief's \"결정 사항\", \"결정 기록\", and \"디자인 시안\" sections unchanged (to the pull request body, or to the commit message when no pull request is opened), so leave them out.
+- milestone: the milestone to set on the pull request when the project workflow asks for one and the files here name it; otherwise an empty string.
+- summary: one line on what you returned.$is_line$(guard_publish_rule)
+Return only JSON matching the schema.
 
 $(checks_ran_text)
 
-$(brief_context)" "$PUBLISH_SCHEMA"
+$(brief_context)" "$PUBLISH_TEXT_SCHEMA"
+  PUBLISH_READ_ONLY=""
+  publish_runner "$policy" "$is_src" "$is_id" || return 0
   fi
   out="$RUN/publish.out"
-  jq -e '(.pr_url | type) == "string" and (.branch | type) == "string"' "$out" >/dev/null 2>&1 \
-    || problems="$(jq -c '. + ["publish output does not match the schema"]' <<<"$problems")"
-  pr_url="$(jq -r '.pr_url // ""' "$out" 2>/dev/null || true)"
+  if [[ "$WORKFLOW" == release ]]; then
+    jq -e '(.pr_url | type) == "string" and (.branch | type) == "string"' "$out" >/dev/null 2>&1 \
+      || problems="$(jq -c '. + ["publish output does not match the schema"]' <<<"$problems")"
+    pr_url="$(jq -r '.pr_url // ""' "$out" 2>/dev/null || true)"
+  else
+    pr_url="$PUB_PR_URL"
+  fi
   # 세션의 보고가 아니라 git 상태로 판정한다.
   [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]] \
     || problems="$(jq -c '. + ["uncommitted changes remain after publish"]' <<<"$problems")"
@@ -3478,6 +3647,7 @@ INSPECT_SCHEMA="$RUN/inspect-schema.json"
 SCOPE_SCHEMA="$RUN/scope-schema.json"
 REPRODUCE_SCHEMA="$RUN/reproduce-schema.json"
 PUBLISH_SCHEMA="$RUN/publish-schema.json"
+PUBLISH_TEXT_SCHEMA="$RUN/publish-text-schema.json"
 REMOTE_CI_SCHEMA="$RUN/remote-ci-schema.json"
 SYNC_BASE_SCHEMA="$RUN/sync-base-schema.json"
 UI_REVIEW_SCHEMA="$RUN/ui-review-schema.json"
@@ -5933,6 +6103,11 @@ EOF
 cat >"$PUBLISH_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","branch","pr_url"],
  "properties":{"summary":{"type":"string"},"branch":{"type":"string"},"pr_url":{"type":"string"}}}
+EOF
+cat >"$PUBLISH_TEXT_SCHEMA" <<'EOF'
+{"type":"object","additionalProperties":false,"required":["summary","branch","title","body","commit_message","milestone"],
+ "properties":{"summary":{"type":"string"},"branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},
+  "commit_message":{"type":"string"},"milestone":{"type":"string"}}}
 EOF
 cat >"$SYNC_BASE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","unresolved"],

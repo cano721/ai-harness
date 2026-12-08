@@ -19,6 +19,13 @@ assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "free tier only" "deliver imple
 assert_contains "$(<"$FAKE_LOG.publish.prompt")" "which plan tier? → free tier only" "publish receives the decisions"
 assert_contains "$(<"$FAKE_LOG.publish.prompt")" "승인 모드: auto (출처: HM_APPROVAL)" "PR instructions carry the resolved approval mode and source"
 assert_contains "$(<"$FAKE_LOG.publish.prompt")" '"결정 사항"' "publish is told to copy decisions into the PR body section"
+# direct(#309): 러너는 push만 하고 PR을 조회·생성하지 않는다. 결정 사항 절은 마지막 커밋 메시지 본문에 원문 그대로 들어간다.
+AD_BRIEF="$(dirname "$(run_state .approval.brief)")/brief.md"
+AD_SECTION="$(awk '$0 == "## 결정 사항" { on = 1; print; next } on && /^## / { exit } on { print }' "$AD_BRIEF")"
+assert_contains "$(git -C "$DRIVER_REPO" log -1 --format=%B)" "$AD_SECTION" "direct puts the decisions section in the last commit message body"
+assert_eq "0" "$(grep -c '^gh pr ' "$FAKE_LOG" || true)" "direct opens no pull request"
+assert_eq ":[]" "$(run_state '"\(.publish.pr_url):\(.publish.problems | tojson)"')" "direct records no PR and no problems"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_REPO" rev-parse '@{upstream}')" "direct pushes the branch"
 
 new_driver_repo auto_needs_human
 with_policy pr-only auto

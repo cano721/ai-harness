@@ -29,13 +29,14 @@ APPROVAL_BRIEF="$(run_state .approval.brief)"
 assert_contains "$(<"$APPROVAL_BRIEF")" "승인 모드: auto (출처: HM_APPROVAL)" "brief.md records the approval mode and source for the PR body"
 assert_eq "https://example.test/pr/7" "$(run_state .publish.pr_url)" "pr-only opens a PR in the publish node"
 assert_contains "$DRIVER_OUT" "PR: https://example.test/pr/7" "done reports the PR"
-assert_eq "publish workspace-write schema=yes net=yes;remote_ci workspace-write schema=yes net=yes" "$(tail -n 2 "$FAKE_LOG" | paste -sd ';' -)" "publish writes with network access, then remote_ci reads CI with network access and a schema"
+# 기능 publish 세션은 PR 텍스트만 낸다(#309): 쓰기·네트워크 없이 띄우고, PR 조회·생성은 러너가 gh로 한다.
+assert_eq "publish read-only schema=yes;gh pr list;gh pr create;remote_ci workspace-write schema=yes net=yes" "$(grep -E '^(publish|remote_ci|gh pr (list|create)) ' "$FAKE_LOG" | awk '/^gh / { print $1, $2, $3; next } { print }' | tail -n 4 | paste -sd ';' -)" "publish only writes text without network, the runner opens the PR, then remote_ci reads CI with network access and a schema"
 assert_eq "passed:$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(run_state '"\(.remote_ci.status):\(.remote_ci.head)"')" "done waits for remote CI of the pushed commit"
 assert_contains "$DRIVER_OUT" "remote CI: passed" "done reports the remote CI result"
 assert_contains "$(<"$FAKE_LOG.remote_ci.prompt")" "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "remote_ci is told the exact pushed commit"
 assert_contains "$(<"$FAKE_LOG.remote_ci.prompt")" "A local run of the CI commands is not a remote result" "a local CI-equivalent run does not stand in for remote CI"
 assert_eq "1" "$(run_state '.checkpoints | length')" "the runner commits a local checkpoint after deliver"
-assert_contains "$(git -C "$DRIVER_REPO" log --format=%s)" "wip(implement-feature): deliver" "checkpoint commit is on the branch"
+assert_eq "feat: add feature" "$(git -C "$DRIVER_REPO" log --format=%s "$(run_state .start_head)..HEAD")" "publish squashes the unpushed checkpoint commit into the commit message"
 assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_TMP/remote-auto_pr.git" rev-parse feat/add-feature)" "the work branch is pushed"
 new_driver_repo dirty_start
 with_policy pr-only auto

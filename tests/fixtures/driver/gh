@@ -52,6 +52,38 @@ if [[ "${1:-}" == api ]]; then
   esac
   exit 0
 fi
+# 러너 publish(#309)의 PR 조회·생성. 만든 PR URL은 $FAKE_LOG.pr-created에 남겨 다음 조회(repair 뒤 재publish)가 찾는다.
+#   FAKE_GH_OPEN_PR=<url>: 처음부터 열린 PR이 있다. FAKE_GH_AUTH_FAIL=list|create: 그 호출이 401로 실패한다.
+#   FAKE_PR_URL=<url>: 만든 PR URL(기본은 시나리오별). pub_no_url 시나리오는 생성이 성공하지만 URL을 내지 않는다.
+#   pr create의 본문 파일 내용은 $FAKE_LOG.pr-body에 복사한다.
+gh_401() { echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2; exit 1; }
+if [[ "${1:-} ${2:-}" == "pr list" ]]; then
+  printf 'gh pr list %s\n' "${*:3}" >>"$FAKE_LOG"
+  [[ "${FAKE_GH_AUTH_FAIL:-}" != list ]] || gh_401
+  url="${FAKE_GH_OPEN_PR:-}"
+  [[ -n "$url" || ! -f "$FAKE_LOG.pr-created" ]] || url="$(<"$FAKE_LOG.pr-created")"
+  if [[ -n "$url" ]]; then jq -cn --arg u "$url" '[{url:$u}]'; else echo '[]'; fi
+  exit 0
+fi
+if [[ "${1:-} ${2:-}" == "pr create" ]]; then
+  printf 'gh pr create %s\n' "${*:3}" >>"$FAKE_LOG"
+  shift 2
+  while (($#)); do
+    [[ "$1" != --body-file ]] || cp "$2" "$FAKE_LOG.pr-body"
+    shift
+  done
+  [[ "${FAKE_GH_AUTH_FAIL:-}" != create ]] || gh_401
+  [[ "$scenario" != pub_no_url ]] || exit 0
+  case "$scenario" in
+    dl_bb_*|bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
+    merge_*|pm_*|dl_*|wtc_*|rvd_*|pub_*) url="https://github.com/acme/app/pull/7" ;;
+    *) url="https://example.test/pr/7" ;;
+  esac
+  url="${FAKE_PR_URL:-$url}"
+  printf '%s\n' "$url" >"$FAKE_LOG.pr-created"
+  printf 'Creating pull request for %s\n\n%s\n' "$(git rev-parse --abbrev-ref HEAD)" "$url"
+  exit 0
+fi
 [[ "${1:-} ${2:-}" == "pr view" || "${1:-} ${2:-}" == "pr merge" ]] || exit 64
 sub="$2"
 shift 2
@@ -115,8 +147,8 @@ if [[ -n "${FAKE_UNKNOWN_N:-}" ]]; then
 fi
 base=main
 [[ "$scenario" != merge_otherbase ]] || base=release
-head_ref=feat/add-feature
-case "$scenario" in rel_*) head_ref="$(git rev-parse --abbrev-ref HEAD)" ;; esac
+# 러너가 push한 브랜치(#309: 이름은 러너가 정한다 — guard 실행은 fix/ 접두어)
+head_ref="$(git rev-parse --abbrev-ref HEAD)"
 checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]'
 [[ "$scenario" != merge_hostci_fail ]] || checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"StatusContext","state":"SUCCESS"}]'
 draft=false

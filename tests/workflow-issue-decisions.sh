@@ -61,7 +61,7 @@ ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 # A1: Brief가 결정 3건(D1·D2 독립, D3은 D1에 의존)을 내면 승인 노드 앞에서 waiting_decision(exit 10)으로 멈추고,
 # decisions.json(11개 필드), 질문 코멘트 1건, needs-decision 라벨을 남긴다. 쓰기 노드는 돌지 않는다.
 dec_repo is_decide
-dec_driver start --runtime codex --issue 42
+dec_driver start --runtime claude --issue 42
 assert_eq 10 "$DRIVER_RC" "open decisions stop the run with exit 10 ($DRIVER_OUT)"
 assert_eq waiting_decision "$(run_state .status)" "status is waiting_decision"
 assert_eq approval "$(run_state .node)" "the run waits at the approval node"
@@ -156,6 +156,13 @@ dec_driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the approved run finishes ($DRIVER_OUT)"
 assert_eq true "$(dec 'all(.[]; .applied == true)')" "approval marks the answers applied"
 assert_contains "$(<"$FAKE_LOG.publish.prompt")" "결정 기록" "publish is told to carry the decision record into the PR body"
+# 러너 publish(#309, runtime claude): PR 본문에 brief의 결정 기록 절을 원문 그대로 붙이고, 이슈 참조는 본문 Closes·커밋 제목 (#N)으로 남는다.
+DEC_RECORD="$(awk '$0 == "## 결정 기록" { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN_DIR/brief.md")"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "$DEC_RECORD" "the runner copies the decision record unchanged into the PR body"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "Closes #42" "the PR body closes the issue"
+assert_eq "feat: add feature (#42)" "$(git -C "$DRIVER_REPO" log -1 --format=%s)" "the commit subject ends with the issue reference"
+assert_eq "false:feat/add-feature:https://example.test/pr/7" "$(run_state '"\(.issue.reference_missing):\(.publish.branch):\(.publish.pr_url)"')" "the issue reference, branch, and PR are recorded"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_REPO" rev-parse '@{upstream}')" "the work branch is pushed"
 cp "$RUN_DIR/decisions.json" "$TEST_TMP/dec-applied.json"
 dec_driver resume --decide D1=A
 assert_eq 2 "$DRIVER_RC" "an applied answer is not replaced"
