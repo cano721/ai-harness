@@ -508,4 +508,63 @@ done
 assert_contains "$(cat "$AM_PR_LOG")" "https://github.com/acme/am/pull/$((AM_N + 1))|$AM_OBJ_HEAD|" "the issue PR is merged with the pinned head"
 pass "issue scope uses the same host conditions as the other scopes"
 
+# AM-I6(#869): 이름 패턴(guard·secret·credential·identifier-scan)은 실행 코드·루트 설정에만 건다. tests/·changelog.d/·docs/ 파일은
+# 이름에 guard가 들어가도 보호 경로가 아니다. 실제 가드 스크립트와 어디서나 막는 비밀 파일 이름(.env·*.pem·*.key·CODEOWNERS)은 그대로다.
+for AM_P in tests/automation-guards.sh tests/workflow-autofix-guard.sh changelog.d/127-db-scan-guard.md docs/secret-handling.md tests/fixtures/credential-sample.json; do
+  am_branch "i-free-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
+  mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
+  assert_eq "ok" "$(am_icheck "$(am_commit "free $AM_P")")" "$AM_P is not a protected path"
+done
+for AM_P in scripts/db-scan-guard.sh templates/hooks/secret-scan.sh scripts/identifier-scan.sh guard.sh src/credentials.js tests/fixtures/.env docs/key.pem; do
+  am_branch "i-prot2-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
+  mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
+  assert_eq "protected_path:$AM_P" "$(am_icheck "$(am_commit "prot2 $AM_P")")" "$AM_P stays protected"
+done
+pass "issue scope name patterns skip tests, changelog fragments and docs"
+
+# AM-I7(#869): 독립 리뷰 판정 본문을 PR별 파일로 남기고 skip 기록에 경로·지적 요약을 넣는다.
+# 시간 초과·예산 초과·실행 오류·판정 없음은 independent_review_failed가 아니라 independent_review_error:<원인>이다.
+cat >"$TEST_TMP/am-review-869" <<'STUB'
+#!/usr/bin/env bash
+in="$(cat)"
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' <<<"$in" | head -n 1 | cut -d' ' -f2)"
+case "${AM_REVIEW_MODE:-fail}" in
+  fail) printf '결론: 테스트가 약해졌다\n- tests/a.sh: 단언을 지웠다\nAUTO_MERGE_REVIEW %s fail 테스트 약화\n' "$token" ;;
+  sleep) exec sleep 5 ;;
+  crash) echo boom; exit 3 ;;
+  noverdict) echo '판정을 못 했다' ;;
+esac
+STUB
+chmod +x "$TEST_TMP/am-review-869"
+am_irev() { HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_REVIEW_CMD="${AM_RCMD-$TEST_TMP/am-review-869}" HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$TEST_TMP/am-pr" \
+  "$ROOT/scripts/auto-merge.sh" enqueue --project am-svc --scope issue --repo "$AM_REPO" --objects "$AM_OBJ" --base origin/develop \
+  --head "$AM_OBJ_HEAD" --pr "$1" --since "$AM_SINCE" --result improved --acceptance "$AM_ACC"; }
+AM_PEND0="$(am_pending)"
+assert_eq "auto_merge_skipped independent_review_failed" "$(am_irev https://github.com/acme/am/pull/301)" "a fail verdict stays independent_review_failed"
+AM_RF="$(am_runs 'last | .review_file // ""')"
+[[ -n "$AM_RF" && -f "$AM_RF" ]] || fail "the skip record points at the saved review body (got '$AM_RF')"
+assert_contains "$AM_RF" "$AM_DATA/auto-merge/reviews/" "the review body lives under the auto-merge data dir"
+assert_contains "$(cat "$AM_RF")" "tests/a.sh: 단언을 지웠다" "the review body keeps the findings"
+assert_contains "$(cat "$AM_RF")" "https://github.com/acme/am/pull/301" "the review body names the PR"
+AM_RS="$(am_runs 'last | .review_summary // ""')"
+assert_contains "$AM_RS" "테스트 약화" "the skip record carries the verdict reason"
+assert_contains "$AM_RS" "tests/a.sh: 단언을 지웠다" "the skip record carries the findings"
+AM_REVIEW_MODE=crash am_irev https://github.com/acme/am/pull/302 >/dev/null
+AM_RF2="$(am_runs 'last | .review_file // ""')"
+[[ "$AM_RF2" != "$AM_RF" ]] || fail "each PR gets its own review file"
+assert_eq "independent_review_error:error" "$(am_runs 'last | .reason')" "a crashing review is an error, not a fail"
+assert_eq "auto_merge_skipped independent_review_error:timeout" "$(AM_REVIEW_MODE=sleep HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC=1 am_irev https://github.com/acme/am/pull/303)" "a review timeout is recorded as such"
+assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_REVIEW_MODE=noverdict am_irev https://github.com/acme/am/pull/304)" "output without a verdict line is an error"
+# 예산 초과: claude -p --output-format json의 result subtype error_max_budget_usd.
+mkdir -p "$TEST_TMP/am-claude-bin"
+cat >"$TEST_TMP/am-claude-bin/claude" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":true}'
+exit 1
+STUB
+chmod +x "$TEST_TMP/am-claude-bin/claude"
+assert_eq "auto_merge_skipped independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such"
+assert_eq "$AM_PEND0" "$(am_pending)" "no review error queues the PR"
+pass "independent review keeps its verdict body and tells errors from fails"
+
 finish_tests
