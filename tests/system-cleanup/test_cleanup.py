@@ -23,7 +23,8 @@ DATA = os.path.join(TMP, "data")
 WORK = os.path.join(TMP, "work")
 for d in (HOME, DATA, WORK):
     os.makedirs(d)
-os.environ.update({"HOME": HOME, "HM_DATA_DIR": DATA, "GIT_CONFIG_GLOBAL": os.path.join(TMP, "gitconfig"),
+# 윈도우의 expanduser 는 HOME 이 아니라 USERPROFILE 을 본다
+os.environ.update({"HOME": HOME, "USERPROFILE": HOME, "HM_DATA_DIR": DATA, "GIT_CONFIG_GLOBAL": os.path.join(TMP, "gitconfig"),
                    "GIT_CONFIG_NOSYSTEM": "1"})
 os.environ.pop("CLAUDE_CONFIG_DIR", None)
 with open(os.environ["GIT_CONFIG_GLOBAL"], "w") as f:
