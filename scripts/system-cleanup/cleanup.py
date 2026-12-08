@@ -7,11 +7,12 @@
   status [--json]          메모리·스왑·디스크 현황과 메모리 큰 프로세스
   scan [--json] [--fresh]  정리 후보 (auto=자동 정리 대상, manual=확인 후, keep=건드리지 않음, info=알림만)
                            --fresh: 하루 동안 다시 쓰는 저장소 목록·캐시 크기를 새로 잰다
-  clean --auto [--dry-run] auto 후보만 정리
-  clean --ids a,b          고른 후보만 다시 판정해 정리 (전체를 다시 훑지 않는다. info·keep 은 정리 안 함)
+  clean --auto [--yes]     auto 후보만 정리. --yes 없이는 무엇을 할지만 보여 준다(미리 보기)
+  clean --ids a,b [--yes]  고른 후보만 다시 판정해 정리 (전체를 다시 훑지 않는다. info·keep 은 정리 안 함)
   watch                    예약 실행용. auto 정리 + 기준 넘으면 알림
-  install                  예약 실행 등록 (macOS launchd · Linux systemd/cron · Windows 작업 스케줄러)
-  uninstall                예약 실행 해제
+  install                  예약 실행 등록 (macOS launchd · Linux systemd/cron · Windows 작업 스케줄러).
+                           처음 7일은 프로세스·워크트리 모두 정리하지 않고 기록만 한다
+  uninstall                예약 실행 해제. 켜지 않기로 한 것도 기록해 다시 묻지 않게 한다
 """
 import glob
 import json
@@ -84,6 +85,7 @@ def _cache_defaults():
 
 DEFAULT_CONFIG = {
     "process_mode": "auto",          # auto | dry-run
+    "process_dry_run_until": None,   # epoch. 지나면 process_mode 를 auto 로 본다
     "worktree_mode": "dry-run",      # auto | dry-run
     "worktree_dry_run_until": None,  # epoch. 지나면 worktree_mode 를 auto 로 본다
     # macOS 는 스왑 전체 크기가 필요할 때마다 늘어 비율이 늘 높다 — 맥은 스왑 대신 OS 의 메모리 압박 단계를 본다
@@ -185,9 +187,10 @@ def load_config():
         else:
             warn("caches 항목 모양이 틀려 건너뜁니다: %r" % (c,))
     cfg["caches"] = caches
-    until = cfg.get("worktree_dry_run_until")
-    if cfg.get("worktree_mode") == "dry-run" and until and time.time() > until:
-        cfg["worktree_mode"] = "auto"
+    for k in ("process", "worktree"):
+        until = cfg.get(k + "_dry_run_until")
+        if cfg.get(k + "_mode") == "dry-run" and until and time.time() > until:
+            cfg[k + "_mode"] = "auto"
     global REGEN_EXTRA
     REGEN_EXTRA = pattern(cfg.get("regen_extra"))
     return cfg
@@ -837,8 +840,15 @@ def process_candidates(cfg, procs):
             if tcp is None:
                 warn("포트 조회에 실패해 이번에는 개발 프로세스를 건드리지 않습니다")
                 tcp = False
-        if tcp is False or tree_busy(p["pid"], procs, tcp):
+        if tcp is False:
             continue
+        unit = service_unit(p["pid"])
+        if unit is None:
+            warn("서비스 조회에 실패해 이번에는 개발 프로세스를 건드리지 않습니다")
+            tcp = False
+            continue
+        if unit or tree_busy(p["pid"], procs, tcp):
+            continue  # 서비스로 등록돼 일부러 떨어져 도는 것은 버려진 게 아니다
         name = (wm or m).group(0)
         cands.append({"id": "proc:%d" % p["pid"], "kind": "orphan", "level": "manual" if wm else "auto",
                       "label": "주인 없는 %s %s (pid %d)" % ("감시 도구" if wm else "개발 프로세스", name, p["pid"]),
@@ -853,19 +863,79 @@ def daemon_target(cmd):
     if not toks:
         return ""
     exe = re.split(r"[\\/]", toks[0])[-1]
-    return cmd if exe.lower().startswith("java") else exe
+    return java_head(toks) if exe.lower().startswith("java") else exe
+
+
+# 값을 하나 더 받는 java 옵션 — 이 값(클래스패스 등)은 실행 대상이 아니다
+JAVA_ARG_OPTS = {"-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path",
+                 "--add-modules", "--limit-modules", "--add-opens", "--add-exports", "--add-reads", "--patch-module"}
+
+
+def java_head(toks):
+    """java 명령줄에서 실행 대상(메인 클래스·-jar 파일·-m 모듈)과 그 뒤 몇 토큰.
+    클래스패스·옵션 값의 jar 이름(turbo-1.0.jar 등)이 개발 도구 패턴에 걸리지 않게 한다."""
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-jar", "-m", "--module") and i + 1 < len(toks):
+            return " ".join([toks[0], toks[i + 1]] + toks[i + 2:i + 6])
+        if t in JAVA_ARG_OPTS:
+            i += 2
+            continue
+        if t.startswith("-") or t.startswith("@"):
+            i += 1
+            continue
+        return " ".join([toks[0]] + toks[i:i + 5])
+    return toks[0]
 
 
 def head(cmd):
     """명령줄의 앞부분 — 실행 파일 이름과 그 뒤 몇 토큰(스크립트 경로·하위 명령). 긴 인자 목록의 단어와 맞지 않게.
-    java 는 실행할 클래스 이름이 뒤쪽에 있어 명령줄 전체를 쓴다."""
+    java 는 옵션을 건너뛴 실행 대상(메인 클래스·-jar 파일)부터 본다."""
     toks = cmd.split()
     if not toks:
         return ""
     exe = re.split(r"[\\/]", toks[0])[-1]
     if exe.lower().startswith("java"):
-        return cmd
+        return java_head(toks)
     return " ".join([exe] + toks[1:5])
+
+
+def unit_from_cgroup(text):
+    """/proc/<pid>/cgroup 의 마지막 cgroup 이 서비스 유닛(foo.service)이면 그 이름. user@N.service 는 사용자 세션 관리자라 뺀다."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return ""
+    last = lines[-1].rsplit(":", 1)[-1].rstrip("/").rsplit("/", 1)[-1]
+    if last.endswith(".service") and not re.match(r"user@\d+\.service$", last):
+        return last
+    return ""
+
+
+_LAUNCHD = {}
+
+
+def service_unit(pid):
+    """그 프로세스를 서비스 관리자가 띄웠으면 서비스 이름, 아니면 "". 조회하지 못하면 None.
+    macOS 는 launchd 가 띄운 작업(LaunchAgent·앱)도, nohup 으로 떨어진 프로세스도 부모가 1 이라 부모만으로는 못 가른다."""
+    if OS == "Darwin":
+        if "jobs" not in _LAUNCHD:
+            ok, out = run_ok(["launchctl", "list"])
+            jobs = {}
+            for line in out.splitlines()[1:] if ok else []:
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[0].isdigit():
+                    jobs[int(parts[0])] = parts[2]
+            _LAUNCHD["jobs"] = jobs if ok else None
+        jobs = _LAUNCHD["jobs"]
+        return None if jobs is None else jobs.get(pid, "")
+    if OS == "Linux":
+        try:
+            with open("/proc/%d/cgroup" % pid) as f:
+                return unit_from_cgroup(f.read())
+        except OSError:
+            return ""
+    return ""
 
 
 # ---------- 후보: 워크트리 ----------
@@ -1011,11 +1081,13 @@ def git(path, *args):
     return run(["git", "--no-optional-locks", "-C", path] + list(args), timeout=120)
 
 
-# 다시 만들 수 있는 무시 파일 — 이것만 남은 워크트리는 지워도 잃는 게 없다
+# 다시 만들 수 있는 무시 파일 — 이것만 남은 워크트리는 지워도 잃는 게 없다.
+# tmp·bin·out·logs·obj 처럼 직접 만든 파일이 들어 있기도 한 흔한 이름은 넣지 않는다(필요하면 설정 regen_extra).
+# 캐시는 도구가 만드는 점(.)으로 시작하는 이름만(.cache·.pytest_cache·.eslintcache 등).
 REGEN = re.compile(r"(^|/)(node_modules|build|dist|out|target|\.gradle|\.next|\.nuxt|\.turbo|coverage|"
                    r"\.yarn/(install-state\.gz|unplugged|build-state\.yml)|\.pnp\.(c?js|loader\.mjs)|__pycache__|"
-                   r"\.venv|venv|\.DS_Store|bin|obj|logs?|tmp|\.tsbuild|storybook-static|"
-                   r"[^/]*cache[^/]*)(/|$)|\.(log|pyc|class|iml|tsbuildinfo)$|"
+                   r"\.venv|venv|\.DS_Store|\.tsbuild|storybook-static|"
+                   r"\.[^/]*cache[^/]*)(/|$)|\.(log|pyc|class|iml|tsbuildinfo)$|"
                    r"(^|/)(__ENV\.js|next-env\.d\.ts)$", re.I)  # react-env·next 가 실행 때 만드는 파일
 
 
@@ -1072,9 +1144,25 @@ def in_use(path, cwds, lives):
     return ""
 
 
+_WRITE_TREE = None
+
+
+def write_tree_supported():
+    """git merge-tree --write-tree 는 2.38 부터다. 그 전 git 이면 squash 판정을 건너뛰고 한 번만 알린다."""
+    global _WRITE_TREE
+    if _WRITE_TREE is None:
+        m = re.search(r"(\d+)\.(\d+)", run(["git", "--version"]))
+        _WRITE_TREE = bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 38)
+        if not _WRITE_TREE:
+            warn("git 2.38 미만이라 squash 머지 판정을 건너뜁니다 — 원격에 없는 커밋이 있는 워크트리는 확인 후 정리로만 보입니다")
+    return _WRITE_TREE
+
+
 def landed_on(path, branch, cfg, pat=None):
     """원격에 없는 커밋이 있어도 그 내용이 이미 원격 브랜치에 들어갔는지(squash 머지).
     원격 브랜치에 이 HEAD 를 합쳐 봐서 결과가 원격 브랜치 그대로면 들어간 것이다. 들어간 원격 브랜치 이름, 없으면 ""."""
+    if not write_tree_supported():
+        return ""
     if pat is None:
         pat = pattern(cfg.get("landed_branch_patterns"))
     since = time.time() - cfg["landed_branch_days"] * 86400
@@ -1198,12 +1286,22 @@ def worktree_candidates(cfg, only=None):
 
 # ---------- 후보: 캐시·앱 ----------
 
+def unsafe_cache_path(path):
+    """비우면 안 되는 곳: 루트(드라이브), 홈, 홈을 품은 상위 폴더. 설정 caches 를 잘못 적어도 홈을 비우지 않게."""
+    path = os.path.realpath(path)
+    home = os.path.realpath(HOME)
+    return os.path.dirname(path) == path or path == home or home.startswith(path.rstrip(os.sep) + os.sep)
+
+
 def cache_candidates(cfg, only=None):
     """캐시 크기는 천천히 바뀌어 하루 동안 잰 값을 다시 쓴다(정리한 캐시는 다음에 새로 잰다)."""
     items, seen = [], set()
     for label, p, reason, busy in cfg["caches"]:
         path = os.path.realpath(os.path.expanduser(p))
         if path in seen or not os.path.isdir(path) or (only is not None and path not in only):
+            continue
+        if unsafe_cache_path(path):
+            warn("캐시 경로로 쓸 수 없는 곳이라 건너뜁니다(루트·홈·홈의 상위): %s" % p)
             continue
         seen.add(path)
         items.append((label, p, reason, busy, path))
@@ -1340,6 +1438,8 @@ def recheck(c, ctx):
             if p:
                 return "그 사이 git 이 무시하는 로컬 파일이 생김"
     elif c["kind"] == "cache":
+        if unsafe_cache_path(c["path"]):
+            return "루트·홈·홈의 상위 폴더는 비우지 않음"
         if "procs" not in ctx:
             ctx["procs"] = processes()
         who = cache_busy(c.get("busy"), ctx["procs"])
@@ -1398,6 +1498,14 @@ def clean(cands, cfg, dry_run, scheduled=False, emergency=False):
         log(entry)
         done.append(dict(c, result="ok" if ok else "fail: " + err))
     return done
+
+
+def preview_result(c, cfg, trial):
+    """clean 미리 보기 한 줄. trial: --auto 처럼 시험 기간 설정을 따르는 실행."""
+    if c["level"] == "keep":
+        return "건너뜀: " + c["reason"]
+    mode = cfg["worktree_mode"] if c["kind"] in ("worktree", "prune") else cfg["process_mode"] if c["kind"] in ("orphan", "daemon") else "auto"
+    return "시험 기간이라 기록만" if trial and mode != "auto" else "할 일"
 
 
 def over_threshold(st, cfg):
@@ -1496,19 +1604,15 @@ def install(cfg):
     minutes = max(5, int(cfg["interval_min"]))
     os.makedirs(STATE_DIR, exist_ok=True)
     sync_scheduled(force=True)
-    # 처음 설치면 워크트리는 7일 동안 기록만 — 기준이 내 환경에 맞는지 보고 나서 지우게
-    user = {}
-    try:
-        with open(CONFIG, encoding="utf-8") as f:
-            user = json.load(f)
-    except Exception:
-        pass
-    if "worktree_mode" not in user:
-        user["worktree_mode"] = "dry-run"
-        user["worktree_dry_run_until"] = int(time.time()) + 7 * 86400
+    user = read_user_config()
+    before = dict(user)
+    user = start_trial(user)
+    if user != before:
         save_json(CONFIG, user)
-        print("워크트리 정리는 %s 까지 기록만 합니다(would-clean). 그 뒤 자동 정리."
-              % time.strftime("%Y-%m-%d %H:%M", time.localtime(user["worktree_dry_run_until"])))
+    for k, what in (("process", "프로세스 끄기"), ("worktree", "워크트리 정리")):
+        if user.get(k + "_mode") == "dry-run" and user.get(k + "_dry_run_until"):
+            print("%s는 %s 까지 기록만 합니다(would-clean). 그 뒤 자동 정리." % (
+                what, time.strftime("%Y-%m-%d %H:%M", time.localtime(user[k + "_dry_run_until"]))))
     if OS == "Darwin":
         label = "com.user." + TASK_NAME
         os.makedirs(os.path.join(HOME, "Library", "LaunchAgents"), exist_ok=True)
@@ -1577,6 +1681,27 @@ def install(cfg):
                   if r.returncode == 0 else "실패: crontab 등록")
 
 
+def read_user_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            user = json.load(f)
+        return user if isinstance(user, dict) else {}
+    except Exception:
+        return {}
+
+
+def start_trial(user):
+    """처음 켜면 7일 동안 프로세스·워크트리 모두 정리하지 않고 "했을 것"만 기록한다 — 기준이 내 환경에 맞는지 보고 나서 켜지게.
+    사용자가 이미 정한 모드는 덮지 않는다. 켰으니 "켜지 않기로 함" 기록은 지운다."""
+    user = dict(user)
+    user.pop("schedule_declined", None)
+    for k in ("process", "worktree"):
+        if k + "_mode" not in user:
+            user[k + "_mode"] = "dry-run"
+            user[k + "_dry_run_until"] = int(time.time()) + 7 * 86400
+    return user
+
+
 def sync_scheduled(force=False):
     """예약 실행용 사본을 지금 스크립트로 맞춘다. 설치한 적이 없으면(force 아님) 만들지 않는다 —
     플러그인을 업데이트한 뒤 스킬을 한 번 쓰면 예약 실행도 새 판으로 돈다."""
@@ -1622,6 +1747,9 @@ def uninstall():
             subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True)
     if os.path.exists(SCHEDULED):
         os.remove(SCHEDULED)
+    user = read_user_config()
+    user["schedule_declined"] = True  # 스킬이 다시 켤지 묻지 않게
+    save_json(CONFIG, user)
     print("예약 실행 해제")
 
 
@@ -1658,7 +1786,11 @@ def scheduled_state(cfg):
         if not ok:
             okc, cur = run_ok(["crontab", "-l"])
             ok, how = okc and CRON_MARK in cur, "crontab"
-    return ("켜짐 (%s, %s)" % (how, every)) if ok else "꺼짐 — 자동 점검·정리 안 함 (install 로 켬)"
+    if ok:
+        return "켜짐 (%s, %s)" % (how, every)
+    if cfg.get("schedule_declined"):
+        return "꺼짐 — 사용자가 끔 (다시 묻지 않음, install 로 켬)"
+    return "꺼짐 — 아직 묻지 않음 (켤지 한 번 물어 install)"
 
 
 def read_log(days):
@@ -1737,12 +1869,13 @@ def report(cfg, days=7):
     if state.get("last_cleanup"):
         p("- 다음 정리: %s 이후 첫 점검 때" % time.strftime(
             "%m-%d %H:%M", time.localtime(state["last_cleanup"] + cfg["cleanup_every_hours"] * 3600)))
-    until = cfg.get("worktree_dry_run_until")
-    if cfg["worktree_mode"] != "auto":
-        p("- 워크트리: 시험 기간%s — 지우지 않고 \"지웠을 것\"만 기록" % (
-            (" (%s 까지)" % time.strftime("%m-%d", time.localtime(until))) if until else ""))
-    else:
-        p("- 워크트리: 자동 정리 켜짐")
+    for k, what, verb in (("process", "프로세스", "끄지"), ("worktree", "워크트리", "지우지")):
+        until = cfg.get(k + "_dry_run_until")
+        if cfg[k + "_mode"] != "auto":
+            p("- %s: 시험 기간%s — %s 않고 \"했을 것\"만 기록" % (
+                what, (" (%s 까지)" % time.strftime("%m-%d", time.localtime(until))) if until else "", verb))
+        else:
+            p("- %s: 자동 정리 켜짐" % what)
     p("")
 
     # 3. 한 일
@@ -1843,7 +1976,8 @@ def main():
                                                             c["reason"], c["id"]))
         print("\n예약 실행 설정: 프로세스 %s, 워크트리 %s" % (cfg["process_mode"], cfg["worktree_mode"]))
     elif cmd == "clean":
-        dry = "--dry-run" in args
+        # 지우고 끄는 것은 되돌릴 수 없다 — --yes 가 없으면 무엇을 할지만 보여 준다
+        dry = "--dry-run" in args or "--yes" not in args
         ids = None
         if "--ids" in args:
             i = args.index("--ids")
@@ -1865,8 +1999,13 @@ def main():
                 for m in ids - set(c["id"] for c in target):
                     print("없음(이미 정리됐거나 조건이 바뀜): " + m)
             before = status()
-            # --auto 는 시험 기간(dry-run) 설정을 따른다. 시험 기간에 워크트리를 지우려면 --ids 로 골라야 한다
-            done = clean(target, cfg, dry, scheduled=(ids is None))
+            if dry:
+                done = [dict(c, result=preview_result(c, cfg, trial=(ids is None))) for c in target if c["level"] != "info"]
+            else:
+                # --auto 는 시험 기간(dry-run) 설정을 따른다. 시험 기간에 지우려면 --ids 로 골라야 한다
+                done = clean(target, cfg, False, scheduled=(ids is None))
+        if dry:
+            print("미리 보기 — 아직 아무것도 지우거나 끄지 않았습니다. 실행하려면 같은 명령에 --yes 를 붙입니다.")
         for d in done:
             print("%s  %s  %s" % (d["result"], human(d["bytes"]) if d["bytes"] else "", d["label"]))
         if not dry and done:

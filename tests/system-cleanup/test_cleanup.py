@@ -62,7 +62,7 @@ class Repo(object):
         sh(TMP, "git", "init", "-q", "--bare", self.remote)
         sh(TMP, "git", "clone", "-q", self.remote, self.main)
         with open(os.path.join(self.main, ".gitignore"), "w") as f:
-            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\n")
+            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\ntmp/\nbin/\n.pytest_cache/\n")
         self.write(self.main, "a.txt", "1\n2\n3\n")
         sh(self.main, "git", "add", "-A")
         sh(self.main, "git", "commit", "-qm", "init")
@@ -106,6 +106,10 @@ class WorktreeJudgement(unittest.TestCase):
         cls.regen = r.worktree("regen")
         r.write(cls.regen, "node_modules/x/index.js", "x\n")
         r.write(cls.regen, "__ENV.js", "window.__ENV={}\n")
+        r.write(cls.regen, ".pytest_cache/v/x", "x\n")
+        cls.scratch = r.worktree("scratch")
+        r.write(cls.scratch, "tmp/plan.md", "memo\n")  # 이름은 흔해도 직접 만든 무시 파일일 수 있다
+        r.write(cls.scratch, "bin/run-local.sh", "echo\n")
         cls.hidden = r.worktree("hidden")
         sh(cls.hidden, "git", "config", "status.showUntrackedFiles", "no")  # 새 파일을 숨기는 사용자 설정
         r.write(cls.hidden, "new.txt", "not committed\n")
@@ -152,6 +156,12 @@ class WorktreeJudgement(unittest.TestCase):
 
     def test_regenerable_ignored_files_do_not_block(self):
         self.assertEqual(self.cands[self.regen]["level"], "auto", self.cands[self.regen]["reason"])
+
+    def test_ambiguous_ignored_dirs_block_auto_removal(self):
+        c = self.cands[self.scratch]
+        self.assertEqual(c["level"], "manual", c["reason"])
+        self.assertIn("tmp/", c["reason"])
+        self.assertIn("bin/", c["reason"])
 
     def test_regen_extra_config(self):
         C.REGEN_EXTRA = C.pattern([r"(^|/)notes/"])
@@ -301,10 +311,11 @@ class Stub(object):
 class ProcessSelection(unittest.TestCase):
     """끄는 대상은 부모가 끝났고(데몬은 연결 없음) 쉬는 개발 도구뿐이다. 조회가 실패하면 아무것도 고르지 않는다."""
 
-    def pick(self, procs, tcp=frozenset(), established=frozenset(), busy_cpu=(), **over):
+    def pick(self, procs, tcp=frozenset(), established=frozenset(), busy_cpu=(), unit=lambda pid: "", **over):
         def tcp_pids(established_only=False):
             return established if established_only else tcp
-        with Stub(tcp_pids=tcp_pids, recent_cpu=lambda pid, s=2: 5.0 if pid in busy_cpu else 0.0, warn=lambda m: None):
+        with Stub(tcp_pids=tcp_pids, recent_cpu=lambda pid, s=2: 5.0 if pid in busy_cpu else 0.0, warn=lambda m: None,
+                  service_unit=unit):
             cfg = C.load_config()
             cfg.update(over)
             return {c["pid"]: c for c in C.process_candidates(cfg, procs)}
@@ -333,6 +344,27 @@ class ProcessSelection(unittest.TestCase):
         got = self.pick([proc(30, "node /x/tsc --watch", age=13 * H), proc(31, "node /x/tsc --watch", age=2 * H)])
         self.assertEqual(got[30]["level"], "manual")
         self.assertNotIn(31, got)
+
+    def test_java_matches_only_the_main_class_not_the_classpath(self):
+        got = self.pick([
+            proc(42, "/usr/bin/java -cp /opt/lib/turbo-1.0.jar:/opt/lib/webpack-x.jar com.acme.App --serve"),
+            proc(43, "/usr/bin/java -Xmx1g -jar /tmp/surefire123/surefirebooter456.jar /tmp/x 1"),
+            proc(44, "/usr/bin/java -cp /x/GradleDaemon-tools.jar com.acme.Other", ppid=400),
+        ])
+        self.assertEqual(sorted(got), [43])
+
+    def test_service_managed_orphans_are_not_picked(self):
+        procs = [proc(45, "node /srv/node_modules/.bin/vite build"), proc(46, "node /w/node_modules/.bin/vite build")]
+        got = self.pick(procs, unit=lambda pid: "com.acme.vite-agent" if pid == 45 else "")
+        self.assertEqual(sorted(got), [46])
+        self.assertEqual(self.pick(procs, unit=lambda pid: None), {})  # 서비스 조회 실패면 이번 회차는 아무것도 안 끈다
+
+    def test_linux_service_unit_comes_from_cgroup(self):
+        self.assertEqual(C.unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/vite.service\n"),
+                         "vite.service")
+        self.assertEqual(C.unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                                            "app-org.gnome.Terminal.slice/vte-spawn-1.scope\n"), "")
+        self.assertEqual(C.unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"), "")
 
     def test_failed_port_lookup_picks_nothing(self):
         got = self.pick([proc(40, "next-server"), proc(41, JAVA + "org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5")],
@@ -389,6 +421,94 @@ class CacheCleaning(unittest.TestCase):
             done = C.clean([c], config(), dry_run=False)
         self.assertEqual(done[0]["result"], "ok")
         self.assertEqual(os.listdir(self.cache), [])
+
+
+class CachePathGuard(unittest.TestCase):
+    def test_home_root_and_home_ancestors_are_never_emptied(self):
+        for p in ("~", "/", os.path.dirname(HOME), "~/"):
+            self.assertTrue(C.unsafe_cache_path(os.path.realpath(os.path.expanduser(p))), p)
+        self.assertFalse(C.unsafe_cache_path(os.path.join(HOME, ".npm", "_cacache")))
+        os.makedirs(os.path.join(HOME, "big"), exist_ok=True)
+        with Stub(dir_size=lambda p: 10 << 30, warn=lambda m: None):
+            got = C.cache_candidates(config(caches=[["home", "~", "x", []], ["big", "~/big", "x", []]], cache_min_gb=1))
+        self.assertEqual([c["label"] for c in got], ["big (~/big)"])
+
+
+class GitTooOld(unittest.TestCase):
+    def test_squash_check_is_skipped_with_one_warning(self):
+        warned = []
+        C._WRITE_TREE = None
+        try:
+            with Stub(run=lambda args, timeout=60: "git version 2.30.1\n" if args[:2] == ["git", "--version"] else "",
+                      warn=warned.append):
+                self.assertEqual(C.landed_on(TMP, "feat/x", config()), "")
+                self.assertEqual(C.landed_on(TMP, "feat/y", config()), "")
+        finally:
+            C._WRITE_TREE = None
+        self.assertEqual(len(warned), 1)
+        self.assertIn("2.38", warned[0])
+
+
+class CleanPreview(unittest.TestCase):
+    """clean 은 기본이 미리 보기다. 실제로 지우거나 끄는 것은 --yes 를 붙였을 때만."""
+
+    def run_main(self, *argv):
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        saved = sys.argv
+        sys.argv = ["cleanup.py"] + list(argv)
+        try:
+            with redirect_stdout(out):
+                C.main()
+        finally:
+            sys.argv = saved
+        return out.getvalue()
+
+    def test_clean_without_yes_only_lists(self):
+        C.cwd_paths = lambda: []
+        r = Repo("preview")
+        wt = r.worktree("p")
+        with Stub(status=lambda procs=None: {"swap_used_mb": 0, "disk_free_gb": 1.0, "mem_free_pct": 50, "top": []}):
+            out = self.run_main("clean", "--ids", "wt:" + wt)
+            self.assertTrue(os.path.isdir(wt))
+            self.assertIn("미리 보기", out)
+            self.assertIn("--yes", out)
+            out = self.run_main("clean", "--ids", "wt:" + wt, "--yes")
+        self.assertFalse(os.path.exists(wt), out)
+
+
+class Trial(unittest.TestCase):
+    def test_install_starts_a_trial_for_processes_and_worktrees(self):
+        user = C.start_trial({})
+        week = int(time.time()) + 7 * 86400
+        for k in ("process", "worktree"):
+            self.assertEqual(user[k + "_mode"], "dry-run")
+            self.assertAlmostEqual(user[k + "_dry_run_until"], week, delta=5)
+        self.assertNotIn("schedule_declined", C.start_trial({"schedule_declined": True}))
+        # 사용자가 이미 정한 값은 덮지 않는다
+        self.assertEqual(C.start_trial({"process_mode": "auto"})["process_mode"], "auto")
+
+    def test_process_trial_only_records_scheduled_kills(self):
+        c = {"id": "proc:9", "kind": "orphan", "level": "auto", "label": "p", "bytes": 1, "pid": 9, "cmd": "x"}
+        cfg = config(process_mode="dry-run", process_dry_run_until=int(time.time()) + 3600)
+        with Stub(log=lambda e: None, kill_proc=lambda pid: self.fail("killed during trial")):
+            done = C.clean([c], cfg, dry_run=False, scheduled=True, emergency=True)
+        self.assertEqual(done[0]["result"], "dry-run")
+
+    def test_process_trial_ends_after_until(self):
+        with open(C.CONFIG, "w") as f:
+            json.dump({"process_mode": "dry-run", "process_dry_run_until": int(time.time()) - 1}, f)
+        try:
+            self.assertEqual(C.load_config()["process_mode"], "auto")
+        finally:
+            os.remove(C.CONFIG)
+
+    def test_report_says_whether_the_user_was_asked(self):
+        off = lambda args, timeout=60: ""
+        with Stub(run=off, run_ok=lambda args, timeout=60: (False, "")):
+            self.assertIn("아직 묻지 않음", C.scheduled_state(config()))
+            self.assertIn("사용자가 끔", C.scheduled_state(config(schedule_declined=True)))
 
 
 class Config(unittest.TestCase):
