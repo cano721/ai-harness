@@ -42,8 +42,8 @@ if grep -hE '^(import|from) ' "$GA_PY" | tr ',' '\n' | sed -E 's/^(import|from) 
   fail "ga.py uses only the standard library"
 fi
 
-# check: 필수 키가 없으면 둘 다 이름을 댄다.
-assert_eq "GA_KEY_FILE,GA_PROPERTY_ID" "$(setup_cmd check ga | jq -r '.missing | join(",")')" "ga check names both missing keys"
+# check: 필수 키가 없으면 이름을 댄다. GA_KEY_FILE은 gcloud 개인 로그인(ADC)으로 대신할 수 있어 필수가 아니다(#884).
+assert_eq "GA_PROPERTY_ID" "$(setup_cmd check ga | jq -r '.missing | join(",")')" "ga check names only the missing property (the key file is optional)"
 
 # set GA_KEY_FILE: 서비스 계정 키가 아니면 거부, 맞으면 data/keys/ga.json(0600)으로 복사하고 그 경로를 저장한다. 원본은 지우지 않는다.
 printf '{"type":"authorized_user"}\n' >"$SETUP_T/downloads/not-sa.json"
@@ -174,7 +174,10 @@ assert_eq "1" "$GA_RC" "a filter without an operator fails"
 assert_contains "$GA_ERR" "op == != =~ ^=" "the filter error lists the operators"
 
 # 키 파일: 없음·권한·형식은 네트워크 전에 멈추고, check --json은 한 줄 JSON으로 원인을 낸다. 내용은 출력하지 않는다.
-assert_eq "false missing GA_KEY_FILE" "$(ga check --json | jq -r '"\(.ok) \(.error)"' || true)" "check --json reports a missing key setting"
+set +e
+GA_CHECK="$(ga check --json)"; GA_RC=$?
+set -e
+assert_eq "false no credentials 2" "$(jq -r '"\(.ok) \(.error)"' <<<"$GA_CHECK") $GA_RC" "check --json reports no credentials (no key, no ADC) with exit 2"
 cp "$GA_KEY_SRC" "$GA_T/key.json"
 chmod 640 "$GA_T/key.json"
 GA_ENV=(GA_KEY_FILE="$GA_T/key.json")
@@ -297,5 +300,135 @@ mkdir -p "$SETUP_T/data/setup"
 printf '{"catalog_version":3}\n' >"$SETUP_T/data/setup/state.json"
 if printf '{}' | setup_cmd notify | grep -q '새 기본 스킬'; then fail "a user who saw catalog 3 gets no new-skill hint"; fi
 pass "setup notify: users of catalog 2 are told about ga once (#655)"
+
+# ga.py 인증 선택(#884): GA_KEY_FILE(서비스 계정)이 있으면 그것, 없으면 gcloud ADC(GOOGLE_APPLICATION_CREDENTIALS → 기본 경로),
+# 둘 다 없으면 no credentials(exit 2)와 두 설정 방법. 토큰 갱신은 urlopen 대역으로 보고 실제 구글에 닿지 않는다.
+GA_ADC_DIR="$GA_T/home/.config/gcloud"
+GA_ADC="$GA_ADC_DIR/application_default_credentials.json"
+mkdir -p "$GA_ADC_DIR"
+jq -n '{type:"authorized_user", client_id:"cid.apps.example.test", client_secret:"ADC-SECRET-MARKER-cs",
+  refresh_token:"ADC-SECRET-MARKER-rt", quota_project_id:"demo-quota"}' >"$GA_ADC"
+# AC1 키 우선: 키와 ADC가 둘 다 있으면 서비스 계정 경로(가짜 키라 서명에서 멈춘다)다.
+GA_ENV=(GA_KEY_FILE="$GA_T/key.json")
+assert_eq "false openssl failed" "$(ga check --json | jq -r '"\(.ok) \(.error)"' || true)" "a service account key wins over ADC"
+GA_ENV=()
+# ADC 대역 실행: urlopen을 바꿔 토큰·metadata 요청을 기록하고, 결과 한 줄(비밀 없음)과 check 출력을 낸다.
+ga_adc() { # mode(ok|invalid_grant), [env 할당...] → check --json 출력 + "CALLS <토큰 URL> <grant> <quota 헤더> <rc>"
+  local mode="$1"; shift
+  rm -f "$GA_T/data/cache/ga-token.json"
+  env -i PATH="$PATH" HOME="$GA_T/home" HARNESS_METRICS_DIR="$GA_T/data" "$@" python3 -I -B -c '
+import importlib.util, io, json, sys, urllib.error, urllib.parse, urllib.request
+spec = importlib.util.spec_from_file_location("ga", sys.argv[1]); ga = importlib.util.module_from_spec(spec); spec.loader.exec_module(ga)
+mode, seen = sys.argv[2], {"url": "-", "grant": "-", "quota": "-"}
+class R(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+def fake(req, data=None, timeout=None):
+    if isinstance(req, str):
+        seen["url"] = req
+        seen["grant"] = urllib.parse.parse_qs((data or b"").decode()).get("grant_type", ["-"])[0]
+        if mode == "invalid_grant":
+            raise urllib.error.HTTPError(req, 400, "Bad Request", {}, io.BytesIO(b"{\"error\":\"invalid_grant\"}"))
+        return R(json.dumps({"access_token": "STUB-ACCESS-TOKEN-MARKER", "expires_in": 3600}).encode())
+    seen["quota"] = dict((k.lower(), v) for k, v in req.header_items()).get("x-goog-user-project", "-")
+    return R(json.dumps({"dimensions": [{}], "metrics": [{}, {}]}).encode())
+urllib.request.urlopen = fake
+rc = 0
+try:
+    ga.main(["check", "--json"])
+except SystemExit as e:
+    rc = e.code or 0
+print("CALLS", seen["url"], seen["grant"], seen["quota"], rc)
+' "$GA_PY" "$mode" 2>&1
+}
+GA_OUT="$(ga_adc ok)"
+assert_eq "true gcloud ADC (user)" "$(head -1 <<<"$GA_OUT" | jq -r '"\(.ok) \(.as)"')" "ADC is used when there is no key file"
+assert_eq "CALLS https://oauth2.googleapis.com/token refresh_token demo-quota 0" "$(tail -1 <<<"$GA_OUT")" "ADC refreshes at the default token endpoint and sends the quota project"
+if grep -qE 'ADC-SECRET-MARKER|STUB-ACCESS-TOKEN-MARKER' <<<"$GA_OUT"; then fail "ADC secrets and the access token are not printed"; fi
+assert_eq "600" "$(filemode "$GA_T/data/cache/ga-token.json")" "the ADC token cache is private"
+assert_eq "$GA_ADC" "$(jq -r '.key_file' "$GA_T/data/cache/ga-token.json")" "the token cache is keyed by the ADC file"
+# AC2b: GOOGLE_APPLICATION_CREDENTIALS가 기본 경로보다 먼저다. token_uri가 있으면 그것을 쓴다.
+jq -n '{type:"authorized_user", client_id:"cid2", client_secret:"ADC-SECRET-MARKER-cs2", refresh_token:"ADC-SECRET-MARKER-rt2",
+  quota_project_id:"env-quota", token_uri:"https://oauth2.example.test/token"}' >"$GA_T/adc-env.json"
+GA_OUT="$(ga_adc ok GOOGLE_APPLICATION_CREDENTIALS="$GA_T/adc-env.json")"
+assert_eq "CALLS https://oauth2.example.test/token refresh_token env-quota 0" "$(tail -1 <<<"$GA_OUT")" "GOOGLE_APPLICATION_CREDENTIALS wins over the default ADC path"
+# 갱신 실패는 서비스 계정의 token request failed와 다른 코드다.
+GA_OUT="$(ga_adc invalid_grant)"
+assert_eq "false adc token request failed invalid_grant" "$(head -1 <<<"$GA_OUT" | jq -r '"\(.ok) \(.error) \(.reason)"')" "a rejected ADC refresh has its own error code"
+if grep -q 'ADC-SECRET-MARKER' <<<"$GA_OUT"; then fail "a failed ADC refresh prints no secret"; fi
+# AC2c: 명시한 GOOGLE_APPLICATION_CREDENTIALS 파일이 없으면 '인증 없음'이 아니라 adc file not found(exit 1).
+set +e
+GA_ENV=(GOOGLE_APPLICATION_CREDENTIALS="$GA_T/nope.json")
+GA_CHECK="$(ga check --json)"; GA_RC=$?
+assert_eq "false adc file not found 1" "$(jq -r '"\(.ok) \(.error)"' <<<"$GA_CHECK") $GA_RC" "a missing GOOGLE_APPLICATION_CREDENTIALS file is an error, not 'no credentials'"
+printf '{"type":"external_account","secret":"ADC-SECRET-MARKER-x"}' >"$GA_T/adc-ext.json"
+GA_ENV=(GOOGLE_APPLICATION_CREDENTIALS="$GA_T/adc-ext.json")
+GA_CHECK="$(ga check --json)"
+assert_eq "false bad adc file" "$(jq -r '"\(.ok) \(.error)"' <<<"$GA_CHECK")" "an unsupported ADC type is refused"
+if grep -q 'ADC-SECRET-MARKER' <<<"$GA_CHECK"; then fail "a bad ADC file is not printed"; fi
+GA_ENV=()
+assert_contains "$(ga aliases 2>&1 >/dev/null)" "credentials: gcloud ADC $GA_ADC (ok)" "aliases names the ADC file"
+# AC3: 키도 ADC도 없으면 exit 2와 두 방법.
+mkdir -p "$GA_T/noadc"
+GA_ENV=(HOME="$GA_T/noadc")
+GA_CHECK="$(ga check --json)"; GA_RC=$?
+assert_eq "false no credentials 2" "$(jq -r '"\(.ok) \(.error)"' <<<"$GA_CHECK") $GA_RC" "check --json without any credentials exits 2"
+GA_ERR="$(ga report --days 1 2>&1)"; GA_RC=$?
+assert_eq "2" "$GA_RC" "report without any credentials exits 2"
+assert_contains "$GA_ERR" "GA_KEY_FILE" "the no-credentials message names the service account key"
+assert_contains "$GA_ERR" "gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform" "the no-credentials message names the gcloud login"
+assert_contains "$(ga aliases 2>&1 >/dev/null)" "credentials: - (no credentials)" "aliases says there are no credentials"
+set -e
+GA_ENV=()
+[[ ! -e "$ROOT/catalog/ga/scripts/__pycache__" ]] || fail "tests leave no bytecode in the catalog"
+pass "ga.py credentials: key first, then ADC (env path, default path), no credentials exits 2, secrets not printed (#884)"
+
+# setup check ga(#884): GA_KEY_FILE 없이 속성만 있으면 ga.py로 넘어가고(ADC), 인증 오류별 hint를 낸다.
+SETUP_T="$TEST_TMP/setup-ga-adc"
+SETUP_CATALOG="$ROOT/catalog"
+mkdir -p "$SETUP_T/home"
+printf '{"env":{}}\n' >"$SETUP_T/settings.json"
+cp "$TEST_TMP/setup-ga/ga.sh" "$SETUP_T/ga.sh"
+SETUP_ENV=(HM_SETUP_GA="$SETUP_T/ga.sh")
+setup_cmd set --tool claude GA_PROPERTY_ID 123456789 >/dev/null
+ga_reply '{"ok":true,"property":"123456789","as":"gcloud ADC (user)","dimensions":3,"metrics":2}'
+: >"$SETUP_T/ga-argv.log"
+GA_CHECK="$(setup_cmd check ga)"
+assert_eq "null true gcloud ADC (user) (property 123456789)" "$(jq -r '"\(.missing) \(.ok) \(.as)"' <<<"$GA_CHECK")" "setup check without a key file goes on to ga.py (ADC)"
+assert_eq "1" "$(wc -l <"$SETUP_T/ga-argv.log" | tr -d ' ')" "ga.py is called once for the default property"
+ga_reply '{"ok":false,"error":"no credentials"}'
+GA_HINT="$(setup_cmd check ga | jq -r '.hint')"
+assert_contains "$GA_HINT" "GA_KEY_FILE" "no credentials points at the service account key"
+assert_contains "$GA_HINT" "gcloud auth application-default login" "no credentials points at the gcloud login"
+ga_reply '{"ok":false,"error":"adc token request failed","reason":"invalid_grant"}'
+assert_contains "$(setup_cmd check ga | jq -r '.hint')" "gcloud auth application-default login" "a rejected ADC refresh points at logging in again"
+ga_reply '{"ok":false,"error":"HTTP 403","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}'
+assert_contains "$(setup_cmd check ga | jq -r '.hint')" "--scopes" "a missing scope points at logging in with --scopes"
+ga_reply '{"ok":false,"error":"bad adc file"}'
+assert_contains "$(setup_cmd check ga | jq -r '.hint')" "gcloud auth application-default login" "a bad ADC file points at logging in again"
+ga_reply '{"ok":false,"error":"adc file not found"}'
+assert_contains "$(setup_cmd check ga | jq -r '.hint')" "GOOGLE_APPLICATION_CREDENTIALS" "a missing ADC file points at the env path"
+ga_reply '{"ok":false,"error":"HTTP 403","reason":"PERMISSION_DENIED"}'
+assert_contains "$(setup_cmd check ga | jq -r '.hint')" "로그인한 구글 계정" "403 mentions the logged-in Google account too"
+# 키를 설정했는데 파일이 없으면 지금처럼 ga.py를 부르지 않고 key file not found다.
+jq --arg p "$SETUP_T/gone.json" '.env.GA_KEY_FILE = $p' "$SETUP_T/settings.json" >"$SETUP_T/s.tmp" && mv "$SETUP_T/s.tmp" "$SETUP_T/settings.json"
+: >"$SETUP_T/ga-argv.log"
+assert_eq "false key file not found" "$(setup_cmd check ga | jq -r '"\(.ok) \(.error)"')" "a set but missing key file still fails first"
+assert_eq "0" "$(wc -l <"$SETUP_T/ga-argv.log" | tr -d ' ')" "ga.py is not run when the set key file is missing"
+# 실제 ga.py: 사용자 ADC를 읽지 않게 HOME을 옮기고 GOOGLE_APPLICATION_CREDENTIALS를 지운다.
+jq 'del(.env.GA_KEY_FILE)' "$SETUP_T/settings.json" >"$SETUP_T/s.tmp" && mv "$SETUP_T/s.tmp" "$SETUP_T/settings.json"
+SETUP_ENV=()
+GA_CHECK="$(unset GOOGLE_APPLICATION_CREDENTIALS; HOME="$SETUP_T/home" setup_cmd check ga)"
+assert_eq "false no credentials" "$(jq -r '"\(.ok) \(.error)"' <<<"$GA_CHECK")" "the real ga.py reports no credentials through setup"
+assert_contains "$(jq -r '.hint' <<<"$GA_CHECK")" "gcloud auth application-default login" "the real no-credentials hint names the gcloud login"
+pass "setup check ga: no key file goes to ga.py (ADC), credential hints, a set key file is still checked first (#884)"
+
+# 문서(#884): ga 스킬과 /setup 안내에 개인 로그인 명령, 오류 표에 no credentials.
+GA_LOGIN='gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform'
+assert_contains "$(<"$ROOT/catalog/ga/SKILL.md")" "$GA_LOGIN" "the ga skill shows the gcloud login"
+assert_contains "$(<"$ROOT/skills/setup/SKILL.md")" "$GA_LOGIN" "the setup skill shows the gcloud login"
+assert_contains "$(<"$ROOT/catalog/ga/SKILL.md")" "| \`no credentials\` |" "the ga error table lists no credentials"
+assert_eq "false" "$(jq -r '.skills[] | select(.name == "ga") | .env[] | select(.any == ["GA_KEY_FILE"]) | .required' "$ROOT/catalog/catalog.json")" "GA_KEY_FILE is optional in the catalog"
+pass "ga docs and catalog: personal gcloud login path (#884)"
 
 finish_tests
