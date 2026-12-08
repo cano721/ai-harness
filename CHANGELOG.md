@@ -8,6 +8,53 @@
 
 ## Unreleased
 
+## v0.119.0 (2026-12-08)
+### 업데이트 후 해야 할 일
+
+- 따로 할 일은 없습니다. 이벤트 버전이 올라 backfill이 기존 세션 기록을 자동으로 다시 추출합니다. 그 뒤 `/metrics`의 워크플로 경유율 수치가 이전보다 낮게 바뀔 수 있습니다. (#139)
+- 창 앱이 열리자마자 꺼지면 `board.sh launcher install`을 한 번 실행해 다시 만드세요. (#686)
+  요약: 이미 망가진 창 앱은 자동으로 고쳐지지 않습니다. `board.sh launcher install`을 한 번 실행하면 복구됩니다.
+
+### 새 기능
+
+- **새 세션이 미완료 러너 실행을 찾아 이어가게 안내한다** — 러너 `start`가 `state.json`에 `origin` URL과 `git_common_dir`(git common-dir 절대경로)을 함께 남기고, Claude Code 세션 시작 hook이 같은 저장소의 끝나지 않은 실행(`done`·`abandoned`·`fix_list`와 issue-auto 무인 실행 제외, 7일 안에 활동, 현재 브랜치 우선) 하나를 run·node·status·남은 finding 수·`resume` 명령(러너가 아직 도는 실행은 `wait` 명령)을 담은 한 줄로 모델 컨텍스트에 알립니다. 다른 worktree에서 시작한 실행도 원본 체크아웃의 새 세션에서 찾을 수 있습니다. (#165)
+- **설치 전 30일 세션을 한 번에 LLM 정리할 수 있습니다** — `digest.sh baseline`이 설치일 전 N일(기본 30) 세션의 정리 대상 수와 비용 상한을 먼저 보여 주고, `--yes`를 붙이면 일일 상한과 별도인 상한(`--max`, 기본 `HM_DIGEST_BASELINE_MAX`=50)까지 정리합니다. `/harness-impact`는 설치 전 정리된 세션이 없을 때(`no_baseline_digests`) 이 추정을 보여 주고 확인을 받은 뒤에만 실행합니다. transcript 보관 기간(기본 30일)이 지나기 전에 설치 전 비교 근거를 남길 수 있습니다. (#213)
+- **ux-writing-lint가 여러 줄로 나뉜 JSX 텍스트를 하나의 문구로 검사합니다** — 포매터가 여러 줄로 나눈 JSX 텍스트(중간 `{표현식}` 포함)를 하나의 문구로 검사·실측하고, 문구 시작 줄로 보고합니다. `--diff`에서는 바뀐 줄이 속한 문구 전체를 검사합니다. (#318)
+- `harness.json`의 `ux_writing.rules`로 UX 라이팅 규칙 문서 위치(저장소 상대 경로 또는 `product_repo:<경로>`)를 고르고, 린터가 기획 저장소 정본과 로컬 복사본의 공통 절 차이를 경고한다 (#445)
+- **개발 PC 메모리·디스크 정리 스킬 `/system-cleanup`** — 에이전트로 일하면 이슈마다 워크트리·개발 서버가 생기고 세션이 끝나도 남아, 몇 주면 디스크가 차고 메모리 압박 경고가 뜹니다. (#751)
+  요약: "디스크 정리해줘"라고 하면 메모리·디스크 상태와 정리 후보를 보여 주고, 미리 보기로 확인을 받은 뒤 고른 것만 정리합니다. 처음 쓸 때 자동 실행을 켤지 한 번 묻고, 켜면 매시간 점검하고 하루 한 번 잃을 게 없는 것만 정리합니다.
+  - 자동 정리: 부모가 끝나 혼자 남은 개발 서버·테스트 작업자, 쉬는 Gradle·Kotlin 데몬, 변경·원격에 없는 커밋(squash 로 원격에 들어간 것은 통과)·다시 만들 수 없는 로컬 파일이 없고 24시간 손대지 않은 git 워크트리, 끊긴 워크트리 등록.
+  - 확인 후 정리: 조건을 못 넘은 워크트리(못 넘은 조건을 함께 표시), 감시 도구, 1GB 넘는 빌드·패키지 캐시.
+  - 자동 실행을 켜면 처음 7일은 프로세스도 워크트리도 정리하지 않고 기록만 합니다. 디스크 여유가 10GB 아래면 그 기간에도 자동 대상 워크트리를 지웁니다.
+  - 서비스로 등록된 프로세스(launchd 작업·systemd 서비스)와, git이 무시하는 `tmp/`·`bin/`·`logs/` 같은 폴더가 있는 워크트리는 자동으로 건드리지 않습니다.
+  - 데이터는 `~/.ai-harness/system-cleanup/`. macOS·Linux·Windows, Python 3 표준 라이브러리만 씁니다.
+- 기능 러너의 Brief가 화면이 바뀌는 작업일 때 디자인 절(디자인 방향, 재사용할 컴포넌트·토큰, 새로 만들 것)을 담고, deliver 단계가 설치된 `design-screen` 스킬의 절차(디자인 시스템·이웃 화면 먼저 읽기, 토큰 재사용)를 따르라고 안내합니다. 화면 변경이 없는 Brief는 그대로입니다. (#881)
+
+### 동작 변경
+
+- **재작업 비율이 자리표시 키·같은 브랜치 재머지를 뺀다** — 번호가 0으로만 된 이슈 키(예: `ABC-0000`)의 PR과, 같은 소스 브랜치를 다른 base(hotfix·release)에 다시 머지한 PR을 `rework.sh`가 기본으로 집계에서 뺍니다. 뺀 건수는 결과 JSON의 `excluded.placeholder_key`·`excluded.same_branch_remerge`에 나오고, harness-impact 리포트의 재작업 비율에도 반영됩니다. (#212)
+- 무인 자동 병합이 harvest·issue PR에 기본으로 걸던 파일 수·줄 수 상한(harvest 3파일·40줄, issue 10파일·300줄)을 없앴습니다. 테스트 코드가 줄 수를 부풀려 정상 기능 PR 대부분이 사람 확인으로 넘어가던 문제입니다. 상한이 필요하면 사용자 설정 `HM_AUTO_MERGE_*_MAX_FILES`·`_MAX_LINES`나 저장소 manifest `auto_merge.*_max_*`에 적으면 그 값으로 걸리고(둘 다면 작은 값), 적은 값을 줄이던 플러그인 최대값(5·100·30·1000)은 없어졌습니다. CI·독립 리뷰(diff 2000줄 초과는 탈락)·금지 경로·수용 기준 조건은 그대로입니다. (#903)
+
+### 버그 수정
+
+- **DB 스캔 가드가 서브쿼리·JOIN·컬럼 우변으로 빠져나가던 조회를 막고, 긴 heredoc에서 시간 초과로 꺼지지 않는다** — `HM_DB_SCAN_GUARD=1`일 때 `in (select … from information_schema.triggers)` 같은 서브쿼리와 JOIN으로 끌어온 메타 테이블도 SELECT 범위마다 스키마 조건을 요구하고, JOIN이면 테이블마다 별칭을 붙인 조건(`c.table_schema = 'app' and t.table_schema = 'app'`)이 있어야 통과합니다. `table_schema = table_schema`처럼 우변이 리터럴·`database()`·바인드 자리표시가 아닌 조건은 인정하지 않습니다. 약 50KB heredoc도 짧은 시간 안에 판정하고, 64KB를 넘는 명령은 검사하지 않고 통과합니다. config에서 켠 가드는 env `=0`으로 끌 수 없다는 점을 문서에 적었습니다. (#127)
+- **Codex 세션의 문서 읽기(`doc_read`)가 쓰기·검색을 읽음으로 세지 않는다** — Codex 추출기가 도구 입력에 `.ai-harness/` 경로가 보이기만 해도 읽음으로 세던 것을 고쳐, Claude와 같은 판정(셸 명령의 `cat`·`sed`·`head` 등 읽기 구간만)을 씁니다. `apply_patch`·`rg`·`cat > …`·heredoc 쓰기는 더 이상 읽음이 아니고, `/metrics`의 워크플로 경유율·하네스 프로젝트 판정이 Codex 세션에서 부풀려지지 않습니다. Claude 쪽도 `sed -e … -i`·`sed -E -i.bak …`처럼 `-i`가 첫 플래그가 아닌 in-place 편집을 읽음에서 뺍니다. (#139)
+- 무인 harvest·sync(`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`)가 git worktree 대신 독립 로컬 clone에서 돈다. 저장소가 macOS 보호 폴더(~/Desktop 등) 아래에 있어도 launchd로 띄운 에이전트의 git이 `not a git repository`로 실패하지 않는다. (#277)
+- **Brief 검증 명령에 백틱·설명이 섞이면 승인 전에 막습니다** — Brief의 `checks`·`final_checks`에 백틱·설명(` — `)·목록 기호가 섞인 항목이 있으면 승인 전에 Brief를 다시 요청하거나(release는 user_decision) 문제 항목을 사유로 남기고, verify에서 검사 명령이 exit 127로 끝나면 "검사 명령 형식 확인" 안내를 로그와 checks 결과에 남깁니다. (#376)
+- `wait-delegation.sh`: 턴이 끝나고 끝나지 않는 백그라운드 셸(dev 서버 등)만 남은 멤버 화면(`done HH:MM · N shells still running`)을 `--input-idle` 뒤 `stalled`로 알리고, 셸 개수만으로 바쁨으로 보지 않아 `--close`가 끝난 탭을 닫는다. 조율 세션 mod(harness-delegations)도 같은 판정을 쓴다. (#408)
+- 끝난 실행(`done` 등)에서 저장소가 바뀐 뒤 `resume`해도 실행 상태를 `baseline_changed`로 덮어쓰지 않는다. 불일치는 `baseline_warning`으로 남기고 새 실행을 안내한다. 보드에도 완료로 남는다. (#416)
+- 저장소가 바뀌어 `approve`가 막혀도 실행이 승인 대기 상태로 남아, 변경을 되돌리고 다시 `approve`하거나 `resume --accept-changes`로 이어 갈 수 있다. (#416)
+- **deliver 중 `revise`가 요청을 잃거나 옛 피드백을 되살리지 않습니다** — 요청 파일을 쓰는 사이 러너가 deliver를 지났으면 `revise`가 요청을 지우고 "already past deliver"와 exit 2로 알립니다. 그 확인 뒤에 deliver가 끝나 반영되지 못한 요청은 러너가 review에 들어설 때 지우고 `progress.log`에 경고를 남깁니다. `ps`로 러너 시작 시각을 읽지 못하는 환경(샌드박스)에서는 러너가 살아 있다고 보고 상태를 덮지 않습니다. 멈춘 런을 `revise`하면 반영되지 못하고 남은 요청을 새 피드백에 합쳐, 다음 deliver에서 옛 피드백으로 Brief에 다시 돌아가지 않습니다. (#505)
+- **docs drift가 한국어 조사가 붙은 단어를 npm 스크립트로 보고하지 않는다** — `harness-init --sync`의 문서 drift 검사가 `npm workspaces로`·`npm workspaces와`처럼 식별자 뒤에 붙은 조사까지 스크립트 이름으로 읽어 '문서에만 있는 npm 스크립트'로 잘못 보고하던 것을 고쳤습니다. 스크립트 이름은 영문·숫자·`:`·`_`·`-`까지만 읽습니다. (#577)
+- 러너를 전용 worktree에서 띄웠을 때, 같은 저장소의 다른 worktree에서 연 Claude·Codex 대화에 친 "승인"도 `resume`이 승인으로 받습니다. 다른 저장소의 대화, 모델 메시지, 도구 출력은 여전히 받지 않습니다. (#643)
+- 격리 데이터 디렉터리(`HARNESS_METRICS_DIR`)로 연 보드나 테스트 실행이 `~/Applications/Harness Board.app`을 자기 shim으로 다시 만들어, 창 앱이 켜지자마자 꺼지던 문제를 고쳤습니다. (#686)
+  요약: 시험용 보드나 테스트가 더는 사용자 창 앱을 다시 만들지 않습니다. 기본 데이터 디렉터리에서 연 보드는 지금처럼 낡은 창 앱을 자동으로 다시 만듭니다.
+- bug-fix 러너: Brief가 원인 위치를 `tests`로 적고 regression 노드가 `tests/**` 안만 바꿨으면, fix 노드가 아무것도 바꾸지 않아도 `fix changed nothing`으로 끝내지 않고 verify로 넘어갑니다(progress.log·state에 `fix skipped: cause fixed in regression`). bug-fix Brief에 필수 필드 `cause_location`(`production`|`tests`)이 추가됩니다. (#699)
+- **상주 세션에 보낸 글이 바로 답을 받아도 카드가 '작업 중'에 멈추지 않는다** — 보드에서 상주 세션에 글을 보낸 뒤 세션이 바로 답하면 카드가 '작업 중'에 멈춰 결과 확인으로 넘어오지 않던 문제를 고쳤습니다. (#759)
+- issue-source: 이슈 본문 `## 수용 기준` 절의 번호 목록(`1.`·`1)`)도 수용 기준 항목으로 읽는다. 번호 목록으로만 기준을 적은 이슈가 감시 큐에서 needs-info로 빠지던 문제를 고쳤다. (#844)
+- **이슈 감시 큐 자동 병합 관문이 테스트·changelog 조각을 보호 경로로 막지 않고, 독립 리뷰가 사람에게 넘긴 이유를 남긴다** — `guard`·`identifier-scan` 이름 패턴은 이제 루트 `tests/**`·`changelog.d/**`·`docs/**` 파일에 걸지 않습니다(`scripts/db-scan-guard.sh` 같은 실제 가드, 어느 디렉토리든 `secret`·`credential`이 든 경로와 `.env`·`*.pem`·`*.key`·`CODEOWNERS`는 그대로 보호). 독립 리뷰의 판정 본문(결론·지적)은 PR마다 `~/.ai-harness/auto-merge/reviews/`에 남고 탈락 기록의 `review_file`이 그 경로를 가리키며, needs-review 코멘트에 지적 요약이 붙습니다(로컬 절대경로는 가림). 리뷰가 시간 초과·예산 초과·실행 오류·판정 줄 없음으로 판정을 못 내면 `independent_review_failed` 대신 `independent_review_error:timeout`·`budget`·`error`·`no_verdict` 등으로 기록합니다. (#869)
+- **계정 자동 전환이 사용량을 모르는 보조 계정만 남았을 때도 옮기고, 옮길 곳이 없으면 이력에 남긴다** — 기본 계정이 전환 임계값을 넘었는데(또는 쓰던 보조 계정이 찼는데) 사용량을 알고 여유 있는 계정이 없으면, 다시 로그인할 필요가 없는 사용량 모름 보조 계정 중 순서상 첫 계정으로 옮기고 이력의 전환 사유에 그 점을 적습니다. 보조 계정이 찼을 때는 전환 임계값 미만인 기본 계정으로 돌아가는 것이 먼저입니다. 옮길 계정이 없으면 이력에 '건너뜀'을 한 번 남기고, 같은 상태가 이어지는 동안에는 다시 남기지 않습니다. (#905)
+
 ## v0.118.0 (2026-12-07)
 ### 업데이트 후 해야 할 일
 
