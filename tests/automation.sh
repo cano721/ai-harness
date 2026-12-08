@@ -299,6 +299,16 @@ auto_fake_run b-silent silent
 assert_not_file "$(auto_fake_finished '.log')"
 pass "harvest-auto removes an empty log after the run"
 
+# 실행당 예산(#916): 기본 5를 넘기고, 'unlimited'면 --max-budget-usd를 넘기지 않는다(sync도 같은 값). 틀린 값은 기본 5.
+: >"$AUTO_FAKE/args.log"
+HM_HARVEST_AUTO_BUDGET_USD=unlimited auto_fake_run b-budget-unl stream
+case "$(tail -n 1 "$AUTO_FAKE/args.log")" in *--max-budget-usd*) fail "an unlimited harvest budget passes no --max-budget-usd" ;; "") fail "the harvest agent ran" ;; esac
+HM_HARVEST_AUTO_BUDGET_USD=bogus auto_fake_run b-budget-bad stream
+assert_contains "$(tail -n 1 "$AUTO_FAKE/args.log")" "--max-budget-usd 5" "an invalid harvest budget falls back to the default 5"
+HM_HARVEST_AUTO_BUDGET_USD=2.5 auto_fake_run b-budget-num stream
+assert_contains "$(tail -n 1 "$AUTO_FAKE/args.log")" "--max-budget-usd 2.5" "a numeric harvest budget caps the run"
+pass "harvest-auto budget accepts unlimited"
+
 # 사용자·테스트 실행기(HM_HARVEST_AUTO_CMD)는 필터를 거치지 않는다: 출력이 그대로 로그에 남는다.
 AUTO_RAW_LOG="$(auto_runs '[.[] | select(.event=="finished")] | last | .log')"  # 바로 앞 b-cost 실행
 assert_contains "$(<"$AUTO_RAW_LOG")" "Ignoring 19 permissions.allow entries: workspace not trusted" "a custom runner's output is logged as is"
