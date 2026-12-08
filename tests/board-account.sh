@@ -499,6 +499,100 @@ assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a sta
 pass "R5g stale secondaries are skipped"
 }
 
+# #905 사용량을 모르는 보조 계정: 알고 여유 있는 계정이 없을 때만 로그인된 사용량 모름 보조 계정으로 옮기고,
+# 옮길 곳이 없으면 이력에 skip을 한 번만 남긴다. 계정 순서는 a(기본)·b·c(보조).
+# shellcheck disable=SC2016  # as_model·as_state는 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+{
+AS_ID_B="00000002-0000-4000-8000-000000000001"
+as_unknown_bc() { as_model --arg u "$(as_iso -7200)" '.accounts[1].rate = {status: "error"} | .accounts[2].rate.updatedAt = $u'; }
+as_skips() { if [ -f "$AS_HIST" ]; then jq -s '[.[] | select(.kind == "skip" and (.reason // "") != "")] | length' "$AS_HIST"; else echo 0; fi; }
+
+# R7a: 기본 계정이 전환 임계값 이상이고 보조 계정이 모두 사용량 모름(로그인됨)이면 첫 보조 계정으로 옮기고 사유에 남긴다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0
+as_unknown_bc
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_B" "$(grep '^account select' "$AS_LOG")" "all-unknown secondaries fall back to the first"
+assert_contains "$(jq -r 'select(.kind == "switch") | .reason' "$AS_HIST" 2>/dev/null)" "사용량을 모르는" "the history says the usage was unknown"
+pass "R7a unknown secondaries are a last-resort destination"
+
+# R7b: 사용량을 알고 여유 있는 보조 계정이 사용량 모름 계정보다 먼저다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0
+as_model '.accounts[1].rate = {status: "error"}'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a known secondary comes before an unknown one"
+pass "R7b known secondary first"
+
+# R7c: 다시 로그인해야 하는 사용량 모름 계정은 건너뛰고 다음 사용량 모름 계정으로.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0
+as_unknown_bc
+as_model '.accounts[1].needsSignIn = true'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a sign-in account is skipped"
+pass "R7c needsSignIn is never a fallback"
+
+# R7d: 로그인 필요 계정과 사용량을 알고 임계값 이상인 계정만 남으면 옮기지 않는다.
+as_reset
+as_accounts a 95 10 95
+as_settings true 0
+as_model '.accounts[1].needsSignIn = true'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "no destination among sign-in and full accounts"
+pass "R7d sign-in and full accounts are not destinations"
+
+# R7e: 보조 계정 소진 시 전환 임계값 미만으로 알려진 기본 계정이 사용량 모름 보조 계정보다 먼저다.
+as_reset
+as_accounts b 50 95 10
+as_settings true 0
+as_model --arg u "$(as_iso -7200)" '.accounts[2].rate.updatedAt = $u'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "the primary comes before an unknown secondary"
+pass "R7e primary return before unknown secondary"
+
+# R7f: 기본 계정도 전환 임계값 이상이면 사용량 모름 보조 계정으로 옮긴다(쓰던 계정 자신은 빼고).
+as_reset
+as_accounts b 95 95 10
+as_settings true 0
+as_model --arg u "$(as_iso -7200)" '.accounts[2].rate.updatedAt = $u'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "an exhausted secondary falls back to an unknown one"
+assert_contains "$(jq -r 'select(.kind == "switch") | .reason' "$AS_HIST" 2>/dev/null)" "사용량을 모르는" "the history says the usage was unknown"
+pass "R7f exhausted secondary falls back to unknown secondary"
+
+# R7g: 옮길 곳이 없으면 사유가 담긴 skip을 한 번만 남기고, 조건이 풀린 뒤 다시 막히면 또 남긴다.
+as_reset
+as_accounts a 95 10 95
+as_settings true 0
+as_model '.accounts[1].needsSignIn = true'
+as_run || fail "runner run"
+assert_eq "1" "$(as_skips)" "the first blocked run records a skip"
+as_run || fail "runner run"
+assert_eq "1" "$(as_skips)" "the same blocked state is not recorded again"
+as_model '.accounts[0].rate.session = 50'
+as_run || fail "runner run"
+as_model '.accounts[0].rate.session = 95'
+as_run || fail "runner run"
+assert_eq "2" "$(as_skips)" "a new blocked state after release is recorded again"
+assert_eq "0" "$(as_selects)" "nothing is selected while blocked"
+pass "R7g no-destination skip is recorded once per state"
+
+# R7h: 최소 유지 시간 안이면 사용량 모름 대체 전환도 skip 기록도 하지 않는다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 60
+as_unknown_bc
+as_state --argjson t "$(date +%s)" --arg a "$AS_ID_A" '{last_switch_at: $t, active_seen: $a}'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "the minimum hold blocks the fallback"
+assert_eq "0" "$(as_skips)" "the minimum hold records no skip"
+pass "R7h minimum hold still applies"
+}
+
 # 보드: 가짜 orca가 있는 격리 보드.
 AS_PORT="$(free_port)"
 as_board() {
