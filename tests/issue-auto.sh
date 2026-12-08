@@ -162,24 +162,25 @@ assert_eq '["harness:done"]' "$(ia_labels 32)" "closed issue relabeled done afte
 assert_eq "done" "$(ia_rec 32 .status)" "record done (closed issue)"
 pass "issue-auto label transitions keep one state label"
 
-# A9. 허용 이슈 둘 → 한 회차에 하나만, 나머지는 queued. running.lock이 잡혀 있으면 시작하지 않는다. 하루 상한에 이르면 queued에 남는다.
+# A9. 허용 이슈 둘 → 한 회차에 연달아 처리(#900, 오래된 순). running.lock이 잡혀 있으면 시작하지 않는다. 하루 상한에 이르면 queued에 남는다.
 ia_reset
 ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
 ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
 ia run >/dev/null 2>&1
-assert_eq 1 "$(ia_starts)" "one runner per round"
+assert_eq 2 "$(ia_starts)" "both queued issues run in one round"
 assert_contains "$(cat "$IA_STUB/runner.log")" "start --issue 41 " "oldest first"
-assert_eq queued "$(ia_rec 42 .status)" "second stays queued"
-assert_eq '["harness:queued"]' "$(ia_labels 42)" "second labelled queued"
+ia_issue 43 alice "" "$ACC" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$IA_DATA/issue-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 ia run >/dev/null 2>&1
-assert_eq 1 "$(ia_starts)" "the issue-auto running.lock blocks the start"
+assert_eq 2 "$(ia_starts)" "the issue-auto running.lock blocks the start"
+assert_eq queued "$(ia_rec 43 .status)" "blocked issue stays queued"
+assert_eq '["harness:queued"]' "$(ia_labels 43)" "blocked issue labelled queued"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy"' "busy recorded"
 rm -rf "$IA_DATA/issue-auto/running.lock"
 ia_conf 'HM_ISSUE_AUTO_DAILY_MAX=1'
 ia run >/dev/null 2>&1
-assert_eq 1 "$(ia_starts)" "daily max keeps the next issue queued"
-assert_eq queued "$(ia_rec 42 .status)" "still queued at the daily max"
+assert_eq 2 "$(ia_starts)" "daily max keeps the next issue queued"
+assert_eq queued "$(ia_rec 43 .status)" "still queued at the daily max"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"daily_max"' "daily max recorded"
 pass "issue-auto runs one at a time within the daily max"
 
@@ -893,5 +894,101 @@ ia run >/dev/null 2>&1
 assert_eq 1 "$(ia_starts)" "a skip-labelled issue is not requeued by retry"
 assert_eq needs-decision "$(ia_rec 305 .status)" "the record stays needs-decision"
 pass "issue-auto retry does not requeue an excluded needs-decision issue"
+
+# C1(#900) 이어 실행: 큐 2건이 정기 실행 한 번에 오래된 순으로 연달아 처리되고, 끝나면 실행 lock이 남지 않는다.
+# 이슈마다 러너 시작은 정확히 한 번이다(C7 앞부분).
+ia_reset
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_starts)" "two queued issues run in one round"
+assert_eq $'start --issue 41\nstart --issue 42' "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log")" "the chained run takes the next oldest issue"
+assert_eq 'needs-review|needs-review' "$(ia_rec 41 .status)|$(ia_rec 42 .status)" "both reach needs-review"
+assert_eq 1 "$(grep -c '^start --issue 41 ' "$IA_STUB/runner.log")" "issue 41 starts once"
+assert_eq 1 "$(grep -c '^start --issue 42 ' "$IA_STUB/runner.log")" "issue 42 starts once"
+assert_not_file "$IA_DATA/issue-auto/running.lock"
+pass "issue-auto chains the next queued issue after a run"
+
+# C2(#900) 하루 상한 1이면 첫 실행 뒤 잇지 않고 다음 이슈는 queued에 남는다.
+ia_reset
+ia_conf 'HM_ISSUE_AUTO_DAILY_MAX=1'
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "the daily max stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue stays queued at the daily max"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"daily_max"' "daily max recorded by the chain"
+pass "issue-auto chain stops at the daily max"
+
+# C3(#900) 실행 중 다른 무인 실행이 사용량 한도로 끝나 휴지가 시작되면 잇지 않는다.
+ia_reset
+cat >"$IA_STUB/usage-hook.sh" <<'EOF'
+mkdir -p "$HARNESS_METRICS_DIR/harvest-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >>"$HARNESS_METRICS_DIR/harvest-auto/runs.jsonl"
+EOF
+ia_mode "$(jq -cn --arg h "bash $IA_STUB/usage-hook.sh" '{exit:0, status:"done", pr:"https://github.com/acme/svc/pull/7", hook:$h}')"
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "usage backoff stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue stays queued during usage backoff"
+assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"usage_backoff"' "usage backoff recorded by the chain"
+pass "issue-auto chain stops during usage backoff"
+
+# C4(#900) 이번 실행이 사용량 한도로 끝나면(queued로 되돌림) 다음 후보를 보지 않고 끝낸다.
+ia_reset
+ia_mode '{"exit":1,"status":"incomplete","usage":true}'
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a usage-limited run does not chain"
+assert_eq 'queued|usage_limit' "$(ia_rec 41 '| "\(.status)|\(.reason)"')" "the usage-limited issue is requeued"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue is not started"
+pass "issue-auto does not chain after a usage-limited run"
+
+# C5(#900) 이어 실행도 선행 대기를 지킨다: 열린 선행이 있는 41은 건너뛰고 42를 시작한다.
+ia_reset
+ia_issue 39 mallory "" "x"
+ia_issue 40 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 41 alice "" "$ACC"$'\nDepends on #39' "2026-11-02T00:00:01Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:02Z"
+ia run >/dev/null 2>&1
+assert_eq $'start --issue 40\nstart --issue 42' "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log")" "the chain skips the waiting issue"
+assert_eq 'queued|waiting_on:#39' "$(ia_rec 41 '| "\(.status)|\(.wait_reason)"')" "the waiting issue stays queued with its reason"
+pass "issue-auto chain keeps dependency waits"
+
+# C6(#900) 받아 둔 결정 답(needs-decision + resume_args)이 있으면 잇지 않는다 — 다음 정기 실행이 결정 답을 먼저 띄운다.
+# 기록에 런·clone이 없어 이번 회차의 결정 수집은 이 기록을 보지 않는다(잇는 쪽 가드만 본다).
+ia_reset
+jq '.issues["acme#90"] = {project:"acme", id:"90", status:"needs-decision", resume_args:"/nonexistent.args"}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a pending decision answer stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue waits for the regular round"
+pass "issue-auto does not chain past a pending decision answer"
+
+# C7(#900) 클레임: 후보를 고른 뒤 다른 쪽(이어 가는 worker·정기 회차)이 먼저 working으로 바꿨으면 띄우지 않는다.
+# 선행 조회(gh issue view 6) 중에 기록을 working으로 바꿔 경쟁을 재현한다.
+ia_reset
+ia_issue 6 mallory "" "x"
+ia_edit_issue 6 '.state = "CLOSED"'
+ia_issue 42 alice "" "$ACC"$'\nDepends on #6' "2026-11-02T00:00:00Z"
+cat >"$IA_STUB/gh-hook" <<EOF
+[[ "\$1 \$2 \$3" == "issue view 6" ]] || exit 0
+jq '.issues["acme#42"].status = "working"' "$IA_DATA/issue-auto/state.json" >"$IA_DATA/issue-auto/state.hook" && mv "$IA_DATA/issue-auto/state.hook" "$IA_DATA/issue-auto/state.json"
+EOF
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a record claimed by another launcher is not started again"
+assert_eq working "$(ia_rec 42 .status)" "the claimed record is left to its owner"
+assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"claimed"' "the lost claim is recorded"
+pass "issue-auto claims a queued record before launching"
+
+# C8(#900) 문서: 이슈 감시 절에 이어 실행 동작이 있다.
+auto_doc="$(sed -n '/^## 이슈 감시 큐/,/^## /p' "$ROOT/docs/automation.md")"
+assert_contains "$auto_doc" "**이어 실행**: 실행 하나가 끝나면" "automation doc describes chained runs"
+assert_contains "$auto_doc" "받아 둔 결정 답" "automation doc names the pending-answer stop"
+pass "docs describe issue-auto chained runs"
 
 finish_tests
