@@ -893,6 +893,42 @@ assert_eq "1|1" "$(grep -c -F "$WK_T/envdir|" "$WK_T/calls.log" | tr -d ' ')|$(g
 assert_eq "$WK_T/envdir|$WK_T/envdir/projects/p/$WK_SID_E.jsonl" "$(jq -r --arg s "$WK_SID_E" '.[] | select(.sid == $s) | "\(.config_dir)|\(.transcript)"' <<<"$WK_OUT_ENV")" "a session from the server environment's folder is listed with that folder"
 pass "work.sh also reads the folder from the server's CLAUDE_CONFIG_DIR and de-duplicates by real path"
 
+# 세션 계정(#915): 항목마다 그 설정 폴더에 로그인한 계정 이메일(account)을 싣는다. 기본 폴더는 HARNESS_CLAUDE_JSON(기본 ~/.claude.json),
+# 다른 폴더는 <폴더>/.claude.json의 oauthAccount.emailAddress(문자열일 때만). 못 읽으면 null이고 출력 전체는 그대로다.
+printf '%s\n' '{"oauthAccount":{"emailAddress":"p1@example.com"}}' >"$WK_T/profiles/p1/home/.claude.json"
+printf '%s\n' '{"oauthAccount":{"emailAddress":"default@example.com"}}' >"$WK_T/default-claude.json"
+printf '%s\n' '{"oauthAccount":' >"$WK_T/custom/.claude.json"
+wk_acc() { jq -cS 'map({(.sid): .account}) | add' <<<"$1"; }
+WK_OUT_ACC="$(wk_work HARNESS_CLAUDE_JSON="$WK_T/default-claude.json")" || fail "work.sh exits 0 with a broken account file"
+assert_eq "$(jq -cnS --arg d "$WK_SID_D" --arg s "$WK_SID_S" --arg p "$WK_SID_P" --arg c "$WK_SID_C" \
+  '{($d): "default@example.com", ($s): "p1@example.com", ($p): "p1@example.com", ($c): null}')" "$(wk_acc "$WK_OUT_ACC")" \
+  "each session carries the account of its folder (default from HARNESS_CLAUDE_JSON); a broken file gives null"
+assert_eq "true" "$(jq 'length == 4 and all(has("account") and ((.account | type) == "string" or .account == null))' <<<"$WK_OUT_ACC")" "every item has an account key"
+WK_OUT_ACC="$(wk_work HARNESS_CLAUDE_JSON="$WK_T/default-claude.json" CLAUDE_CONFIG_DIR="$WK_T/envdir" BOARD_CLAUDE_CONFIG_DIRS="$WK_T/envdir")"
+assert_eq "null" "$(jq -c --arg s "$WK_SID_E" '.[] | select(.sid == $s) | .account' <<<"$WK_OUT_ACC")" "a folder without .claude.json gives null"
+printf '%s\n' '{"userID":"x"}' >"$WK_T/custom/.claude.json"
+assert_eq "null" "$(wk_work HARNESS_CLAUDE_JSON="$WK_T/default-claude.json" | jq -c --arg s "$WK_SID_C" '.[] | select(.sid == $s) | .account')" "no oauthAccount gives null"
+printf '%s\n' '{"oauthAccount":{"emailAddress":42}}' >"$WK_T/custom/.claude.json"
+WK_OUT_ACC="$(wk_work HARNESS_CLAUDE_JSON="$WK_T/default-claude.json")"
+assert_eq "null" "$(jq -c --arg s "$WK_SID_C" '.[] | select(.sid == $s) | .account' <<<"$WK_OUT_ACC")" "a non-string email gives null"
+assert_eq "4" "$(jq length <<<"$WK_OUT_ACC")" "unreadable accounts do not drop sessions"
+pass "work.sh adds each session's signed-in account from its settings folder (#915)"
+
+# 카드 머리 계정 칩과 세션 상세 머리(#915): 계정이 있을 때만 그리고, 긴 주소는 말줄임한다.
+WK_TPL="$ROOT/scripts/board/template.html"
+WK_CARD="$(sed -n '/^  function card(it, lane) {/,/^  }/p' "$WK_TPL")"
+assert_contains "$WK_CARD" "if (typeof it.account === 'string' && it.account)" "the card draws the account chip only when the account is known"
+assert_contains "$WK_CARD" "chip(it.account)" "the card chip shows the account"
+assert_contains "$WK_CARD" "b-account" "the card chip has the b-account class"
+assert_contains "$WK_CARD" "acc.title = it.account" "the card chip keeps the full address in title"
+WK_ACC_CSS="$(grep -F '.ds-card__meta > .b-account {' "$WK_TPL" | head -n 1)"
+assert_contains "$WK_ACC_CSS" "text-overflow: ellipsis" "a long account is cut with an ellipsis"
+assert_contains "$WK_ACC_CSS" "white-space: nowrap" "the account chip stays on one line"
+assert_contains "$WK_ACC_CSS" "max-width:" "the account chip has a width cap"
+WK_SESS="$(sed -n '/^  function renderSession(it, fresh) {/,/^  }/p' "$WK_TPL")"
+assert_contains "$WK_SESS" "\${typeof it.account === 'string' && it.account ? ' · ' + it.account : ''}" "the session header adds the account only when known"
+pass "the board card and session header show the session account (#915)"
+
 assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "BOARD_CLAUDE_CONFIG_DIRS" "the board skill documents how to add settings folders"
 
 # transcript 파싱 캐시(#305): work.sh가 transcript마다 파싱 결과(제목·요약)를 크기:수정시각 키로 work-cache.json에 남겨 변하지 않은 파일은 다시 파싱하지 않는다.

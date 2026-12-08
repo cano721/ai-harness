@@ -8,13 +8,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 
 # 버그 수정·변경 검토도 같은 러너가 실행한다. (#154)
 run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
-bug_run() { # scenario [start args...] → 승인 뒤 resume까지
+bug_run() { # scenario [start args...] → 터미널 approve(승인 전 reproduce가 Bash를 써서 대화 승인은 받지 않는다, #894)까지
   new_driver_repo "$1"
   shift
   driver start --workflow bug-fix --runtime codex --request "total ignores tax" "$@"
   [[ "$DRIVER_RC" == 10 ]] || return 0
-  say_in_claude "승인"
-  driver resume
+  driver_tty_approve
 }
 new_driver_repo bug_ok
 driver start --workflow bug-fix --runtime codex --request "total ignores tax"
@@ -24,8 +23,7 @@ assert_contains "$DRIVER_OUT" "Bug Fix Brief" "the person sees a Bug Fix Brief"
 assert_contains "$(<"$FAKE_LOG.brief.prompt")" "expected 110, got 100" "the brief carries the reproduction evidence"
 assert_contains "$(<"$FAKE_LOG.brief.prompt")" ".ai-harness/workflows/fix-bug.md" "bug-fix nodes read the project bug-fix workflow"
 assert_contains "$(run_state .graph)" "bug-fix-graph.json" "the run follows the bug-fix graph"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an approved bug fix reaches done"
 assert_contains "$(run_state '[.history[].to] | join(",")')" "regression,fix,verify,review,publish,remote_ci,done" "the runner follows the bug-fix graph"
 assert_eq "regression workspace-write;fix workspace-write;review workspace-write" "$(tail -n 3 "$FAKE_LOG" | cut -d' ' -f1,2 | paste -sd ';' -)" "regression and fix write after approval; review runs commands but the fingerprint keeps it from writing"
