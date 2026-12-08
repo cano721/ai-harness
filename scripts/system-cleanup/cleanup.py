@@ -1707,6 +1707,9 @@ def install(cfg):
             registered = run(["systemctl", "--user", "is-active", TASK_NAME + ".timer"]).strip() == "active"
             if registered:
                 print("systemd 사용자 타이머 등록: %s.timer (%d분마다)" % (TASK_NAME, minutes))
+        if not registered and not shutil.which("crontab"):
+            print("실패: systemd 사용자 세션도 cron 도 없어 예약 실행을 등록하지 못했습니다 — 둘 중 하나를 켠 뒤 다시 install")
+            return
         if not registered:
             ok, cur = run_ok(["crontab", "-l"])
             if not ok and cur.strip():

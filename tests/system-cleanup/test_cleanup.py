@@ -34,6 +34,23 @@ C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)
 
 
+class _NoSchedulers(object):
+    """테스트가 실제 예약 실행(crontab·launchd·systemd·작업 스케줄러)을 건드리지 못하게 하는 안전망.
+    모듈이 subprocess 를 직접 부르는 곳(install·uninstall)까지 막는다."""
+    BLOCKED = {"crontab", "launchctl", "systemctl", "schtasks"}
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    def run(self, args, *a, **k):
+        if args and os.path.basename(str(args[0])) in self.BLOCKED:
+            raise AssertionError("test tried to run %s" % args[0])
+        return subprocess.run(args, *a, **k)
+
+
+C.subprocess = _NoSchedulers()
+
+
 def sh(cwd, *args):
     r = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -543,6 +560,24 @@ class Trial(unittest.TestCase):
             self.assertEqual(C.load_config()["process_mode"], "auto")
         finally:
             os.remove(C.CONFIG)
+
+    def test_linux_install_without_systemd_or_cron_fails_cleanly(self):
+        import io
+        from contextlib import redirect_stdout
+        saved_os, saved_which = C.OS, shutil.which
+        C.OS = "Linux"
+        shutil.which = lambda name, *a, **k: None
+        out = io.StringIO()
+        try:
+            with Stub(run=lambda args, timeout=60: "", run_ok=lambda args, timeout=60: (False, ""),
+                      sync_scheduled=lambda force=False: None), redirect_stdout(out):
+                C.install(config())
+        finally:
+            C.OS, shutil.which = saved_os, saved_which
+            if os.path.exists(C.CONFIG):
+                os.remove(C.CONFIG)
+        self.assertIn("실패", out.getvalue())
+        self.assertIn("cron", out.getvalue())
 
     def test_decline_never_overwrites_a_broken_config(self):
         with open(C.CONFIG, "w") as f:
