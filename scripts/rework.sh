@@ -12,6 +12,10 @@
 # (verdict = defect|scope|preexisting|planned, `#` 주석·빈 줄 허용, repo는 by_repo의 이름). defect가 아닌
 # 후속만으로 이뤄진 재작업을 뺀 judged_rework_prs·judged_ratio와 판정 없는 후속 목록 unjudged를 더한다.
 # 판정 없는 후속은 재작업으로 둔다(보수적).
+# 기본 제외 두 가지: 번호가 0으로만 된 자리표시 키(예: ABC-0000)의 PR은 서로 관계없어도 키가 같으므로 집계에서 뺀다
+# (--exclude-key보다 먼저 판별). 같은 소스 브랜치를 다른 base(hotfix·release)에 다시 머지한 PR은 같은 작업으로 보고
+# 가장 이른 머지만 남긴다(소스 브랜치는 머지 커밋 제목에서 뽑고, 스쿼시는 브랜치를 모르므로 PR 번호로만 묶는다).
+# 뺀 건수는 merged_prs와 같은 범위(기간·author)로 세어 excluded.placeholder_key·excluded.same_branch_remerge에 낸다.
 set -euo pipefail
 
 usage() {
@@ -94,8 +98,13 @@ for repo in "${repos[@]}"; do
   while IFS=$'\t' read -r sha parents merged_at subject; do
     [[ -n "$sha" ]] || continue
     pr=""
-    if [[ "$subject" =~ ^Merged\ in\ .*\(pull\ request\ \#([0-9]+)\)$ ]]; then
+    branch=""
+    if [[ "$subject" =~ ^Merged\ in\ (.*)\ \(pull\ request\ \#([0-9]+)\)$ ]]; then
+      branch="${BASH_REMATCH[1]}"
+      pr="${BASH_REMATCH[2]}"
+    elif [[ "$subject" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ [^/[:space:]]+/([^[:space:]]+)$ ]]; then
       pr="${BASH_REMATCH[1]}"
+      branch="${BASH_REMATCH[2]}"
     elif [[ "$subject" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from ]]; then
       pr="${BASH_REMATCH[1]}"
     elif [[ "$subject" =~ \(\#([0-9]+)\)$ ]]; then
@@ -118,9 +127,9 @@ for repo in "${repos[@]}"; do
     # 본문을 먼저 다 받는다 — sed가 먼저 끝나면 pipefail 아래에서 git의 SIGPIPE가 스크립트를 멈출 수 있다.
     ((${#parent_list[@]} > 1)) && title="$(sed -n '/[^[:space:]]/{p;q;}' <<<"$(git -C "$repo" log -1 --format=%b "$sha")")"
     [[ -n "$title" ]] || title="$subject"
-    jq -cn --arg repo "$name" --arg pr "$pr" --arg key "$key" --arg subject "$subject" --arg title "$title" \
+    jq -cn --arg repo "$name" --arg pr "$pr" --arg key "$key" --arg branch "$branch" --arg subject "$subject" --arg title "$title" \
       --argjson merged_at "$merged_at" --argjson started_at "$started_at" --argjson authors "$authors" \
-      '{repo:$repo, pr:($pr|tonumber), key:$key, subject:$subject, title:$title, merged_at:$merged_at, started_at:$started_at, authors:$authors}' \
+      '{repo:$repo, pr:($pr|tonumber), key:$key, branch:(if $branch == "" then null else $branch end), subject:$subject, title:$title, merged_at:$merged_at, started_at:$started_at, authors:$authors}' \
       >>"$TMP/prs.jsonl"
   done <<<"$log"
 done
@@ -129,12 +138,22 @@ excluded_json="$(printf '%s\n' "${excluded[@]+"${excluded[@]}"}" | jq -R 'select
 
 jq -s --arg author "$author" --argjson since "$since_epoch" --argjson until "$until_epoch" \
   --argjson window "$window_secs" --argjson days "$window" --argjson now "$now" --argjson excluded "$excluded_json" --argjson judgments "$judgments_json" '
+  def in_scope: .merged_at >= $since and .merged_at <= $until
+    and ($author == "" or any(.authors[]; test($author; "i")));
   # 같은 PR이 여러 대상 브랜치(develop·release)에 머지되면 처음 머지를 쓴다.
   (group_by([.repo, .pr]) | map(min_by(.merged_at))) as $prs
+  # 같은 소스 브랜치를 다른 base에 다시 머지한 PR(번호가 다름)도 처음 머지만 남긴다. 스쿼시(branch null)는 그대로.
+  | ($prs | map(select(.branch == null))
+      + ($prs | map(select(.branch != null)) | group_by([.repo, .branch])
+          | map(min_by(.merged_at) + {remerges: (length - 1)}))
+      | sort_by([.repo, .pr])) as $prs
+  | ($prs | map(select(in_scope) | .remerges // 0) | add // 0) as $remerges
+  # 번호가 0으로만 된 자리표시 키는 관계없는 PR끼리 키가 같으므로 --exclude-key보다 먼저 뺀다.
+  | ($prs | map(select(.key | test("-0+$")))) as $placeholders
+  | ($prs | map(select(.key | test("-0+$") | not))) as $prs
   | ($prs | map(select((.key as $k | $excluded | index($k)) | not))) as $prs
   | [$prs[]
-      | select(.merged_at >= $since and .merged_at <= $until)
-      | select($author == "" or any(.authors[]; test($author; "i")))
+      | select(in_scope)
       | . as $o
       | ([$prs[] | select(.repo == $o.repo and .key == $o.key and .pr != $o.pr
             and .started_at > $o.merged_at and .started_at <= $o.merged_at + $window)
@@ -156,6 +175,7 @@ jq -s --arg author "$author" --argjson since "$since_epoch" --argjson until "$un
      settled_prs: ($settled | length),
      rework_prs: ($settled | map(select(.rework)) | length),
      pending_prs: ($items | map(select(.pending)) | length),
+     excluded: {placeholder_key: ($placeholders | map(select(in_scope)) | length), same_branch_remerge: $remerges},
      rework_ratio: (if ($settled | length) == 0 then null
                     else (($settled | map(select(.rework)) | length) * 1000 / ($settled | length) | round / 10) end),
      by_repo: ($settled | group_by(.repo) | map({repo: .[0].repo, prs: length, rework: map(select(.rework)) | length})),

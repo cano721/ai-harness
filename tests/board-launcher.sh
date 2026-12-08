@@ -110,19 +110,20 @@ for v in 0.9.0 0.10.0; do
   printf '#!/bin/bash\necho "%s $*" >>"%s"\n' "$v" "$BOARD_T/launcher-calls" >"$BL_HOME/.claude/plugins/cache/ai-harness/ai-harness/$v/scripts/board/board.sh"
   : # 설치본의 board.sh는 실행 비트가 없다 — shim은 bash로 부른다
 done
-env -i HOME="$HOME" HM_PLUGIN_SEARCH_HOME="$BL_HOME" HARNESS_METRICS_DIR="$BOARD_DATA" /bin/bash "$BL_SHIM" open --app
+env -i HOME="$HOME" HM_PLUGIN_SEARCH_HOME="$BL_HOME" HARNESS_METRICS_DIR="$BOARD_DATA" BOARD_LAUNCHER_DIR="$BL_APPS" /bin/bash "$BL_SHIM" open --app
 assert_eq "0.10.0 open --no-browser" "$(<"$BOARD_T/launcher-calls")" "the Swift launcher opens the newest board without a browser"
 # 설치본이 없으면 기록한 경로로 실제 보드를 연다. Finder처럼 PATH가 짧아도 install 때 PATH(jq·python3)를 쓴다.
 env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$BOARD_T/no-plugins" HARNESS_METRICS_DIR="$BOARD_DATA" \
-  BOARD_PORT="$BOARD_PORT_T" BOARD_NO_BROWSER=1 /bin/bash "$BL_SHIM"
+  BOARD_PORT="$BOARD_PORT_T" BOARD_NO_BROWSER=1 BOARD_LAUNCHER_DIR="$BL_APPS" /bin/bash "$BL_SHIM"
 assert_eq "true" "$(board_sh status | jq -r '.running')" "the launcher starts the board from the recorded plugin root with a short PATH"
-bl_shim() { env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$BOARD_T/no-plugins" HARNESS_METRICS_DIR="$BOARD_DATA" BOARD_PORT="$BOARD_PORT_T" /bin/bash "$BL_SHIM" "$@"; }
+bl_shim() { env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$BOARD_T/no-plugins" HARNESS_METRICS_DIR="$BOARD_DATA" BOARD_PORT="$BOARD_PORT_T" \
+  BOARD_LAUNCHER_DIR="$BL_APPS" /bin/bash "$BL_SHIM" "$@"; }
 bl_shim alive || fail "the shim reports a running board as alive (the app stays in the Dock)"
 bl_shim stop >/dev/null || fail "the shim stops the board when the app quits"
 assert_eq "false" "$(board_sh status | jq -r '.running')" "quitting the app stops the board"
 BL_ALIVE=0; bl_shim alive || BL_ALIVE=$?
 assert_eq "1" "$BL_ALIVE" "the shim reports a stopped board with 1 (the app then quits itself)"
-BL_ALIVE=0; env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$BOARD_T/no-plugins" HARNESS_METRICS_DIR="$BOARD_T/no-data" /bin/bash "$BL_SHIM" alive || BL_ALIVE=$?
+BL_ALIVE=0; env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$BOARD_T/no-plugins" HARNESS_METRICS_DIR="$BOARD_T/no-data" BOARD_LAUNCHER_DIR="$BL_APPS" /bin/bash "$BL_SHIM" alive || BL_ALIVE=$?
 assert_eq "2" "$BL_ALIVE" "the shim reports a failed check with 2 so the app keeps its Dock icon"
 assert_not_file "$BOARD_DATA/board/launcher.log"
 # 예전 셸 스크립트 앱(같은 bundle id)은 Swift 앱으로 다시 설치한다.
@@ -367,7 +368,7 @@ assert_contains "$(<"$BL_APP/Contents/Info.plist")" "CFBundleURLSchemes" "the UR
 assert_eq "v2 swift " "$(head -c 9 "$BL_APP/Contents/Resources/launcher-build")" "the window app with the view scheme is built with the v2 stamp"
 # V1·V2: 사용자 보드(테스트 서버)가 떠 있는 상태에서 view는 open -a 한 번만 부르고 server.json을 건드리지 않는다.
 bo_reset
-board_sh open >/dev/null
+BOARD_LAUNCHER_DIR="$BL_APPS" board_sh open >/dev/null
 BV_URL="http://127.0.0.1:$BOARD_PORT_T/?token=x"
 BV_USER_BEFORE="$(bv_sum "$BOARD_DATA/board/server.json")"
 BV_ISO_BEFORE="$(bv_sum "$BV_ISO/board/server.json")"
@@ -448,5 +449,58 @@ assert_contains "$(bash "$ROOT/scripts/board/board.sh" --help 2>&1 || true)" "bo
 assert_contains "$(cat "$ROOT"/changelog.d/677-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#677)" "changelog entry for #677"
 bo_reset
 pass "harness board view opens an isolated board in a trial window"
+
+# 격리 보드는 사용자 창 앱을 다시 만들지 않는다(#686): 격리 HARNESS_METRICS_DIR에 shim이 있으면 기본 위치(~/Applications)의
+# 사용자 앱이 window로 판정돼, 자동 재빌드가 launcher-config.json의 shim을 격리(임시) 경로로 바꿔 창 앱이 켜자마자 꺼졌다.
+# 기본 위치 앱은 가짜 HOME에 두고, run.sh·lib.sh가 export한 BOARD_LAUNCHER_DIR를 env -u로 풀어 기본 위치를 쓴다.
+FH="$BOARD_T/fake-home"
+FH_APP="$FH/Applications/Harness Board.app"
+FH_CONF="$FH_APP/Contents/Resources/launcher-config.json"
+FH_BUILD="$FH_APP/Contents/Resources/launcher-build"
+FH_ISO="$BOARD_T/iso-686"
+mkdir -p "$FH" "$FH_ISO/board/bin"
+printf '#!/bin/bash\n' >"$FH_ISO/board/bin/open-board" && chmod +x "$FH_ISO/board/bin/open-board"
+fh_sh() { # board.sh 인자... — FH_DATA가 비면 기본 데이터 디렉터리($HOME/.ai-harness)
+  local data=(-u HARNESS_METRICS_DIR)
+  [[ -z "${FH_DATA:-}" ]] || data=(HARNESS_METRICS_DIR="$FH_DATA")
+  env -u BOARD_LAUNCHER_DIR "${data[@]}" HOME="$FH" PATH="$BO_BIN:$BOARD_T/bin:$BL_PATH" ORCA_CLI_COMMAND=orca \
+    HARNESS_CLAUDE_PROJECTS_DIR="$BOARD_T/projects" HARNESS_CLAUDE_SETTINGS="$BOARD_T/settings.json" BOARD_PORT="$BOARD_PORT_T" \
+    BOARD_NO_BROWSER=1 BOARD_JIRA_URL= JIRA_BASE_URL= BOARD_LAUNCHER_SWIFTC="$BL_SWIFTC" BOARD_LAUNCHER_TOOL_LOG="$BL_TOOL_LOG" \
+    BOARD_LAUNCHER_PLATFORM=Darwin bash "$ROOT/scripts/board/board.sh" "$@"
+}
+fh_state() { printf '%s|%s|%s|%s' "$(cksum <"$FH_CONF")" "$(jq -r '.shim' "$FH_CONF")" "$(cat "$FH_BUILD")" "$(ar_calls)"; }
+FH_DATA="" fh_sh launcher install >/dev/null
+assert_eq "$FH/.ai-harness/board/bin/open-board" "$(jq -r '.shim' "$FH_CONF")" "the default-location app points at the default data shim"
+printf 'stale\n' >"$FH_BUILD"
+FH_BEFORE="$(fh_state)"
+# L1: 격리 데이터 디렉터리로 보드를 열어도 기본 위치의 낡은 앱을 다시 만들지 않는다.
+FH_OUT="$(FH_DATA="$FH_ISO" fh_sh open --no-browser)" || fail "open from an isolated data directory exits 0"
+assert_eq "1" "$(printf '%s\n' "$FH_OUT" | wc -l | tr -d ' ')" "isolated open prints one JSON line"
+assert_eq "true" "$(jq -r '.running' <<<"$FH_OUT")" "isolated open reports the running board"
+# 분리 프로세스가 뜨지 않는 것은 밖에서 볼 신호가 없다 — 재빌드가 일어났다면 이 시간 안에 끝난다(A1 실측 1초 미만, A4 선례).
+sleep 1
+assert_not_file "$FH_ISO/board/launcher-rebuild.log"
+assert_eq "$FH_BEFORE" "$(fh_state)" "an isolated open leaves the user window app (config, shim, stamp, swiftc calls) alone"
+FH_DATA="$FH_ISO" fh_sh stop >/dev/null
+# L2: launcher auto-rebuild를 직접 불러도 같다(락 안의 재판정이 같은 조건을 쓴다).
+FH_DATA="$FH_ISO" fh_sh launcher auto-rebuild >/dev/null 2>&1 || true
+assert_eq "$FH_BEFORE" "$(fh_state)" "launcher auto-rebuild from an isolated data directory leaves the user window app alone"
+# L3: 기본 데이터 디렉터리에서 열면 낡은 앱을 계속 다시 만든다.
+FH_DATA="" fh_sh open --no-browser >/dev/null || fail "open from the default data directory exits 0"
+for _ in $(seq 1 100); do
+  [[ "$(cat "$FH_BUILD")" == "v2 swift"* && ! -d "$FH/.ai-harness/board/launcher-rebuild.lock" ]] && break
+  sleep 0.1
+done
+assert_contains "$(cat "$FH_BUILD")" "v2 swift" "open from the default data directory rebuilds the stale window app"
+assert_eq "$FH/.ai-harness/board/bin/open-board" "$(jq -r '.shim' "$FH_CONF")" "the rebuilt app keeps the default data shim"
+FH_DATA="" fh_sh stop >/dev/null
+# L4: 명시적 install은 격리 데이터 디렉터리에서도 그대로 앱을 다시 만든다.
+assert_eq "installed|$FH_ISO/board/bin/open-board" \
+  "$(env BOARD_LAUNCHER_DIR="$FH/Applications" HARNESS_METRICS_DIR="$FH_ISO" HOME="$FH" PATH="$BL_PATH" BOARD_LAUNCHER_SWIFTC="$BL_SWIFTC" \
+    BOARD_LAUNCHER_TOOL_LOG="$BL_TOOL_LOG" BOARD_LAUNCHER_PLATFORM=Darwin bash "$ROOT/scripts/board/board.sh" launcher install | jq -r '.action'
+  )|$(jq -r '.shim' "$FH_CONF")" "an explicit launcher install from an isolated data directory still rebuilds the app"
+# L7: changelog 조각. 릴리스 준비가 조각을 CHANGELOG.md로 옮기므로 둘 중 한 곳에 있으면 된다.
+assert_contains "$(cat "$ROOT"/changelog.d/686-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#686)" "changelog entry for #686"
+pass "an isolated board does not rebuild the user window app"
 
 finish_tests

@@ -53,6 +53,8 @@ printf '%s %s schema=%s%s%s\n' "$node" "$sandbox" "${schema:+yes}" "${net:+ net=
 cd "$dir"
 scenario="${FAKE_SCENARIO:-ok}"
 check="${FAKE_CHECK:-true}"
+# FAKE_CHECK_REWRITE: 러너가 Brief를 다시 요청하면(Revise it with this feedback) 검증 명령을 이 값으로 고친다(#376).
+[[ -n "${FAKE_CHECK_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && check="$FAKE_CHECK_REWRITE"
 case "$prompt" in *"Revise it with this feedback"*) printf '%s\n' "$prompt" >"$FAKE_LOG.revise" ;; esac
 printf '%s\n' "$prompt" >"$FAKE_LOG.$node.prompt"
 # approval auto면 러너가 decisions·needs_human 스키마를 준다. 기본 응답은 받은 스키마를 따른다.
@@ -156,8 +158,10 @@ case "$node:$scenario" in
     jq -n --arg s "$slug" '{outcome:"code_fix_needed", slug:$s, summary:"total ignores tax when the discount is zero",
       report:"# Investigation: total ignores tax\nroot cause: tax is skipped when the discount is zero", comment:"원인: 할인이 0일 때 세금을 빼먹는다"}' >"$out" ;;
   regression:bug_noop) printf 'nothing\n' >"$out" ;;
+  # #699: bug_tests_outside는 원인이 테스트라면서 tests/** 밖도 바꾼다. bug_tests_*의 fix는 아무것도 바꾸지 않는다.
+  regression:bug_tests_outside) mkdir -p tests; echo 'expect 110' >tests/total.test; echo v0 >feature.txt; printf 'regression test added\n' >"$out" ;;
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
-  fix:bug_noop|fix:bug_fix_noop) printf 'nothing\n' >"$out" ;;
+  fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
   scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[], target:"local"}' >"$out" ;;
@@ -246,6 +250,13 @@ case "$node:$scenario" in
     {criterion:"CSV 버튼이 목록 위에 보인다", covered_by:"", out_of_scope_reason:""},
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
     {criterion:"큰 목록은 백그라운드로 만든다", covered_by:"", out_of_scope_reason:"후속 이슈에서 다룬다"}]}' >"$out" ;;
+  # 디자인 절(#881): 화면이 바뀌는 Brief가 design(방향·재사용·새로 만들 것)을 채운다. 받은 스키마(auto·human)를 따른다.
+  brief:ui_design*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
+    ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (데스크톱, 라이트)"],
+    design:{direction:"승인 목록 이웃 화면(src/pages/approvals.html)과 docs/design-system.md 표 패턴을 따른다",
+      reuse:["src/components/table.css — 목록 표", "--color-danger 토큰 — 반려 버튼"],
+      new:["반려 사유 입력 패널 — 기존에 사유 입력 컴포넌트가 없다"]}}
+    + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
   brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
   brief:*)
@@ -259,14 +270,23 @@ case "$node:$scenario" in
     fi ;;
   deliver:noop) printf 'nothing\n' >"$out" ;;
   # deliver 세션 도중 다른 세션이 revise한다(#501). 실행당 한 번만, revise 종료 코드를 남긴다.
-  deliver:revise_midway)
+  # revise_past·revise_ps_blank(#505)는 테스트가 $FAKE_LOG.bin에 둔 가짜 mv·ps를 revise 호출에만 PATH 앞에 건다 —
+  # 러너는 진짜 ps로 시작 시각을 기록해야 한다. revise 직후 상태를 남기고, revise_past는 가짜 mv가 옮긴 노드를 되돌린다.
+  deliver:revise_midway|deliver:revise_past|deliver:revise_ps_blank)
     if [[ -f "$FAKE_LOG.midway" ]]; then echo v2 >feature.txt; else echo v1 >feature.txt; fi
     if [[ ! -f "$FAKE_LOG.midway" ]]; then
       touch "$FAKE_LOG.midway"
       rc=0
-      bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$dir" >"$FAKE_LOG.midway.out" 2>&1 || rc=$?
+      revise_path="$PATH"
+      [[ "$scenario" == revise_midway ]] || revise_path="$FAKE_LOG.bin:$PATH"
+      PATH="$revise_path" bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$dir" >"$FAKE_LOG.midway.out" 2>&1 || rc=$?
       printf '%s' "$rc" >"$FAKE_LOG.midway.rc"
-      [[ -f "$(dirname "$out")/revise-request.json" ]] && touch "$FAKE_LOG.midway.requested"
+      run="$(dirname "$out")"
+      [[ -f "$run/revise-request.json" ]] && touch "$FAKE_LOG.midway.requested"
+      jq -r '"\(.node)/\(.status)"' "$run/state.json" >"$FAKE_LOG.midway.state"
+      if [[ "$scenario" == revise_past ]]; then
+        jq '.node = "deliver"' "$run/state.json" >"$run/state.json.fake" && mv "$run/state.json.fake" "$run/state.json"
+      fi
     fi
     printf 'delivered\n' >"$out" ;;
   deliver:commit) echo v1 >feature.txt; git add feature.txt; git commit -qm sneaky; printf 'done\n' >"$out" ;;
@@ -403,6 +423,6 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   over="${FAKE_BUG_BRIEF:-}"
   [[ -n "$over" ]] || over='{}'
   [[ -n "${FAKE_BUG_BRIEF_ONCE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over='{}'
-  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[]} + . + $o' \
+  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi

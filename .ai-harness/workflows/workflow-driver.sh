@@ -31,8 +31,13 @@
 #     review는 원 요청의 완료 조건과도 대조해 빠진 조건을 blocking으로 낸다.
 #     bug-fix Brief는 impact·defensive_fix·data_origin·origin_action·followups를 더 내고(#729), 빈 영향·출처 없는 방어 수정 등은
 #     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
+#     원인 위치 cause_location(production|tests, #699)도 필수다. tests로 적었고 regression 노드의 변경이 모두 tests/** 안이면
+#     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
+#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 지우고 "already past deliver"와 exit 2로 알린다. 그 확인 뒤에 지난 요청은
+#     러너가 review에 들어설 때 지우고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
+#     kill -0만으로 살아 있다고 본다. 멈춘 런의 revise는 반영되지 못하고 남은 요청을 새 피드백 앞에 합친다(#505).
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
 #   - git: harness.json의 git_policy가 pr-only·direct면 쓰기 노드 뒤 로컬 체크포인트 커밋을 남기고, publish 노드가
@@ -126,7 +131,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
                                                         모두 답하면 Brief를 다시 써 승인 게이트로 간다. --decide 없는 resume은 결정 대기를 바꾸지 않고 10
   approve [--accept-changes]                            터미널에서 사람이 Brief(review는 수리 범위)를 보고 승인한 뒤 이어 간다
           resume·approve·revise는 에이전트를 부르기 전에 러너가 멈춘 때의 기준점(HEAD·작업 트리)과 지금을 대조한다.
-          바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다
+          바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다.
+          끝난 실행은 기록된 결과를 그대로 두고, approve가 막힌 실행은 승인 대기로 남는다(둘 다 state의 baseline_warning에 남고 status가 보인다)
   status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
@@ -304,6 +310,16 @@ runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된
   if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
     && [[ "$(proc_lstart "$pid")" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
+}
+# revise 전용(#505): ps가 시작 시각을 주지 못하는 환경(샌드박스)에서는 kill -0만으로 살아 있다고 본다. 죽었다고 보면 revise의
+# 즉시 경로가 살아 있는 러너의 상태를 덮는다. 시작 시각이 읽히는데 기록과 다르면(PID 재사용) runner_alive처럼 없다고 본다.
+# stop·wait·resume은 runner_alive를 그대로 쓴다 — ps가 계속 비면 wait가 끝나지 않고 stop이 재사용된 PID를 끌 수 있다.
+runner_maybe_alive() { # [pid lstart — 방금 상태에서 읽은 값]
+  local pid l
+  if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  l="$(proc_lstart "$pid")"
+  [[ -z "$l" || "$l" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
 }
 file_mtime() { # file → epoch 초(GNU stat -c %Y, BSD stat -f %m). 없으면 1
   local m
@@ -584,6 +600,22 @@ plugin_root() {
   printf '%s' "$found"
 }
 
+# design-screen 스킬(#881): 프로젝트 → 사용자 전역(Codex·Claude) → 플러그인 순으로 처음 찾은 SKILL.md 경로. 없으면 1.
+# 프로젝트 안 스킬은 저장소 기준 상대 경로로 낸다. 플러그인 위치는 앞에서 못 찾았을 때만 구한다.
+DESIGN_SCREEN_GUIDE="follow the design-screen skill procedure"
+design_screen_skill() {
+  local f root
+  for f in .agents/skills/design-screen/SKILL.md .claude/skills/design-screen/SKILL.md; do
+    [[ -f "$REPO/$f" ]] && { printf '%s' "$f"; return 0; }
+  done
+  for f in "${HM_CODEX_SKILLS_DIR:-$HOME/.agents/skills}/design-screen/SKILL.md" "${HM_CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}/design-screen/SKILL.md"; do
+    [[ -f "$f" ]] && { printf '%s' "$f"; return 0; }
+  done
+  root="$(plugin_root)"
+  [[ -n "$root" && -f "$root/skills/design-screen/SKILL.md" ]] || return 1
+  printf '%s' "$root/skills/design-screen/SKILL.md"
+}
+
 # 이슈 입력(#714): 이슈 소스 어댑터(scripts/issue-source.sh, #713)를 재구현하지 않고 플러그인에서 찾아 저장소 안에서 부른다.
 issue_adapter() { # action args... → 어댑터 stdout·종료 코드. 어댑터를 못 찾으면 2
   local src
@@ -811,6 +843,7 @@ node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_
 
 # 실행 상태 → 러너가 그 상태로 끝날 때의 종료 코드. finish·승인 대기·stop 신호·wait이 모두 이 표 하나를 쓴다(#704).
 # stopped·stale은 미완료와 같은 다음 행동(resume)이라 30, 표에 없는 상태(user_decision·baseline_changed·종착 노드 이름)는 사람 판단 20이다.
+# 기준점 경고(baseline_warn)는 상태를 바꾸지 않고 baseline_changed의 코드(20)로만 끝난다.
 status_exit_code() { # status → stdout: 종료 코드
   case "$1" in
     done|fix_list) printf 0 ;;
@@ -1152,6 +1185,14 @@ issue_acceptance_gap() { # brief-json
     | if length == 0 then "" else "issue acceptance criteria with no verbatim acceptance_map entry: " + join("; ") end' "$STATE"
 }
 
+# checks·final_checks 중 bash -c로 그대로 실행할 명령 한 줄이 아닌 항목(없으면 빈 값, #376). 백틱(감싼 항목·legacy 명령 치환),
+# 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
+check_format_gap() { # brief-json
+  jq -r '[(.checks // [])[], (.final_checks // [])[] | strings
+      | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r]") or (sub("^\\s+"; "") | test("^([-*] |#)")))]
+    | if length == 0 then "" else "check commands that are not a single shell command line: " + join("; ") end' "$1"
+}
+
 root_cause_gap() { # brief-json
   jq -r 'def blank: test("\\S") | not;
     def outside: test("^\\s*저장소 밖");
@@ -1168,6 +1209,7 @@ root_cause_gap() { # brief-json
     elif .defensive_fix and ((.data_origin | outside) | not) and .origin_action == "none"
       then "a defensive fix with an origin in this repository has origin_action none; fix the origin (fix_origin) or record followups (followup)"
     elif .origin_action == "followup" and (.followups | length) == 0 then "origin_action is followup but followups is empty"
+    elif (.cause_location | IN("production", "tests") | not) then "cause_location is not production or tests"
     else "" end' "$1"
 }
 
@@ -1196,6 +1238,15 @@ take_revise_request() {
   state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$req"
   rm -f "$req"
   log "revise requested during $(state .node); returning to the brief"
+}
+
+# deliver가 세션 뒤 요청을 확인한 다음에 쓰인 revise 요청은 아무도 읽지 않는다. review에 들어설 때 지우고 알린다(#505).
+# 파일이 없으면 jq를 부르지 않는다.
+warn_late_revise_request() {
+  local req="$RUN/revise-request.json"
+  [[ -f "$req" ]] || return 0
+  log "a revise request arrived after deliver ended and was not applied: $(jq -r '.feedback | strings' "$req" 2>/dev/null || true)"
+  rm -f "$req"
 }
 
 # 작업 트리 전체(미추적 포함, .gitignore 제외)를 트리 객체로. 리뷰한 내용과 publish가 커밋한 내용을 비교한다.
@@ -1256,14 +1307,30 @@ save_baseline() { # [--unless-violation | --have-head] [jq-filter [jq args...]]
 
 # 이어 가기 전에 기준점과 지금을 대조한다. 같으면 그대로, 다르면 에이전트를 부르기 전에 차이·남은 검사를 보이고 멈춘다.
 # 기준점이 없는 이전 버전의 실행은 HEAD만 대조한다. --accept-changes는 진행 중인 실행의 기준점만 옮긴다 — 끝난 실행의 성공은 바뀐 코드를 검사한 것이 아니다.
+# 끝난 실행과 approve가 막힌 승인 대기는 기록된 상태(status·message·finished_at)를 덮어쓰지 않고 .baseline_warning만 남긴다(#416):
+# 끝난 일은 끝난 일로 남고, 승인 대기는 되돌린 뒤 다시 approve할 수 있다. 경고는 기준점이 다시 맞거나 변경을 받아들이면 지운다.
+baseline_warn() { # node head message — 상태는 그대로 두고 경고만 남긴 뒤 baseline_changed의 종료 코드(20)로 끝난다
+  state_set '.baseline_warning = {at: $t, node: $n, head: $h, message: $m}' --arg t "$(now_utc)" --arg n "$1" --arg h "$2" --arg m "$3"
+  log "$3"
+  log "run: $RUN_ID ($RUN)"
+  exit "$(status_exit_code baseline_changed)"
+}
 check_baseline() {
-  local saved_head saved_fp saved_tree head node report tree
-  state_vars 'saved_head=(.repo_baseline.head // .head // .start_head)' 'saved_fp=(.repo_baseline.fingerprint // "")' 'saved_tree=(.repo_baseline.tree // "")'
+  local saved_head saved_fp saved_tree warned head node report tree same=""
+  state_vars 'saved_head=(.repo_baseline.head // .head // .start_head)' 'saved_fp=(.repo_baseline.fingerprint // "")' 'saved_tree=(.repo_baseline.tree // "")' \
+    'warned=(.baseline_warning != null)'
   head="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)"
   if [[ "$head" == "$saved_head" ]]; then
-    [[ -z "$saved_fp" ]] && return 0
-    fp_now
-    [[ "$FP" != "$saved_fp" ]] || return 0
+    if [[ -z "$saved_fp" ]]; then
+      same=1
+    else
+      fp_now
+      [[ "$FP" != "$saved_fp" ]] || same=1
+    fi
+  fi
+  if [[ -n "$same" ]]; then
+    [[ "$warned" != true ]] || state_set 'del(.baseline_warning)'
+    return 0
   fi
   node="$(state .node)"
   report="$RUN/baseline-changes.txt"
@@ -1288,7 +1355,7 @@ check_baseline() {
   } >"$report"
   while IFS= read -r line; do log "$line"; done <"$report"
   if is_terminal "$node"; then
-    finish baseline_changed "the repository changed after the run ended at $node, so its result no longer covers the code; undo the change and resume, or start a new run to check it (see $report)"
+    baseline_warn "$node" "$head" "the repository changed after the run ended at $node, so its result no longer covers the code; the recorded result is kept. Undo the change and resume, or start a new run to check it (see $report)"
   fi
   # 리뷰를 지난 변경만 push·병합된다. 그 뒤에 받아들인 변경은 검증·리뷰를 다시 거치지 않으므로 새 실행으로 보낸다.
   case "$node" in
@@ -1296,13 +1363,17 @@ check_baseline() {
       finish baseline_changed "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
   esac
   if [[ -z "$ACCEPT_CHANGES" ]]; then
+    # approve는 승인 대기에서만 여기 온다. 상태를 바꾸면 다음 approve가 nothing to approve로 막히므로 승인 대기를 그대로 둔다.
+    if [[ "$CMD" == approve ]]; then
+      baseline_warn "$node" "$head" "the repository changed after the runner stopped at $node; nothing was approved and the run still waits for approval. Undo the change and approve again, or take it into this run with resume --accept-changes (or approve --accept-changes) (see $report)"
+    fi
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
     if [[ "$(state .status)" == running ]]; then
       finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
     fi
     finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
   fi
-  state_set '.head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
+  state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
   save_baseline
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
 }
@@ -1805,7 +1876,7 @@ is_narrow_regression() {
 }
 
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다
-  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes
+  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 줄을 jq 한 번에 얻는다(#640). 끝의 x는 명령 치환이 지우는 마지막 줄바꿈을 지킨다.
@@ -1848,12 +1919,20 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     start="$SECONDS"
     run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$RUN/$label.check$i.log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
-    results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}]"
+    results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}"
     result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$RUN/$label.check$i.log")")
+    # 명령 없음(exit 127)은 대개 백틱·설명이 섞인 항목이다(#376). command·tail은 그대로 둬 check_signature의 같은 실패 판정을 바꾸지 않는다.
+    hint=""
+    if ((rc == 127)); then
+      hint="$CHECK_127_HINT"
+      results+=" + {hint:\$rs_h$i}"
+      result_args+=(--arg "rs_h$i" "$hint")
+    fi
+    results+="]"
     after="$(worktree_tree 2>/dev/null || true)"
     if ((rc != 0)); then
       failed=1
-      log "check failed: $cmd (exit $rc, ${seconds}s)"
+      log "check failed: $cmd (exit $rc, ${seconds}s)${hint:+; $hint}"
     else
       log "check passed: $cmd (${seconds}s)"
       # 통과 기록은 끝에서 last_checks와 한 번에 쓴다. 명령은 중복을 뺐으므로 이 반복 안의 재사용 판정에는 영향이 없다.
@@ -2060,12 +2139,31 @@ workspace_root() {
   done
 }
 
+# 대화의 cwd가 러너 저장소와 같은 git common-dir을 쓰는 체크아웃(다른 worktree·그 하위 폴더)인지 본다(#643).
+# 없는 경로·git이 아닌 폴더·다른 저장소는 받지 않는다. cwd별 결과는 문자열 변수에 캐시한다(bash 3.2: 연관 배열 없음).
+APPROVAL_COMMON_DIR="" APPROVAL_CWD_CACHE=""
+same_repo_cwd() { # cwd
+  local c="$1" d nl=$'\n' tab=$'\t'
+  case "$APPROVAL_CWD_CACHE" in
+    *"$nl$c${tab}y$nl"*) return 0 ;;
+    *"$nl$c${tab}n$nl"*) return 1 ;;
+  esac
+  [[ -n "$APPROVAL_COMMON_DIR" ]] || APPROVAL_COMMON_DIR="$(d="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && cd "$d" && pwd -P || true)"
+  d=""
+  [[ -n "$c" && -d "$c" ]] && d="$(d="$(git -C "$c" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && cd "$d" && pwd -P || true)"
+  if [[ -n "$d" && "$d" == "$APPROVAL_COMMON_DIR" ]]; then
+    APPROVAL_CWD_CACHE="${APPROVAL_CWD_CACHE:-$nl}$c${tab}y$nl"; return 0
+  fi
+  APPROVAL_CWD_CACHE="${APPROVAL_CWD_CACHE:-$nl}$c${tab}n$nl"; return 1
+}
+
 # 사용자가 직접 입력한 메시지만 본다: Claude는 type=user의 문자열 content(isMeta 제외, origin이 있으면 human만), Codex는 event_msg user_message.
-# 도구 결과·모델 메시지·드라이버가 띄운 세션의 프롬프트·다른 세션이 보낸 메시지는 걸리지 않는다.
+# 대화의 cwd는 러너 저장소(하위 폴더 포함)이거나 같은 git common-dir을 쓰는 다른 worktree여야 한다(same_repo_cwd, #643).
+# 도구 결과·모델 메시지·드라이버가 띄운 세션의 프롬프트·다른 세션이 보낸 메시지·다른 저장소의 대화는 걸리지 않는다.
 # workspace가 인계한 멤버 실행이면 사용자가 workspace 대화에서 멤버 이름을 붙여 친 "승인 <멤버>"도 받는다 —
 # 이름이 없으면 여러 멤버가 기다릴 때 어느 Brief를 승인했는지 알 수 없다. (#331)
 transcript_approval() {
-  local since="$1" marker="$RUN/brief.json" f cwd ws name ws_re
+  local since="$1" marker="$RUN/brief.json" f cwd ws name ws_re hits evidence
   local re='^[[:space:]]*(승인|approve|approved)([[:space:][:punct:]]|$)'
   # 끝의 / 는 심볼릭 링크 폴더(Orca 프로필의 projects → ~/.claude/projects) 안으로 find 가 들어가게 한다.
   local claude_root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" codex_root="${CODEX_HOME:-$HOME/.codex}/sessions"
@@ -2074,16 +2172,23 @@ transcript_approval() {
   ws_re="^[[:space:]]*(승인|approve|approved)[[:space:]]+${name}([[:space:][:punct:]]|$)"
   if [[ -d "$claude_root" ]]; then
     while IFS= read -r -d '' f; do
-      jq -c --arg repo "$REPO" --arg ws "$ws" --arg since "$since" --arg re "$re" --arg wsre "$ws_re" '
+      # 한 줄에 "<판정>\t<증거 JSON>"을 낸다. 러너 저장소·workspace에서 친 승인은 ok로 바로 받고,
+      # 그 밖의 승인 후보는 절대 경로 cwd를 내 셸(same_repo_cwd)이 다시 판정한다 — jq는 파일당 한 번만 부른다.
+      hits="$(jq -r --arg repo "$REPO" --arg ws "$ws" --arg since "$since" --arg re "$re" --arg wsre "$ws_re" '
         select(.type == "user" and (.isMeta | not) and ((.message.content | type) == "string")
           and ((.origin.kind // "human") == "human")
-          and ((.timestamp // "")[:19] > $since)
-          and ((.cwd // "") as $c
-            | (($c == $repo or ($c | startswith($repo + "/")) or ("/private" + $c) == $repo)
-                and (.message.content | ascii_downcase | test($re)))
-              or ($ws != "" and ($c == $ws or ("/private" + $c) == $ws)
-                and (.message.content | ascii_downcase | test($wsre)))))
-        | {source:"claude-transcript", at:.timestamp, text:(.message.content[:200])}' "$f" 2>/dev/null | head -n 1
+          and ((.timestamp // "")[:19] > $since))
+        | (.cwd // "") as $c
+        | (.message.content | ascii_downcase) as $m
+        | ({source:"claude-transcript", at:.timestamp, text:(.message.content[:200])} | tojson) as $e
+        | if ($c == $repo or ($c | startswith($repo + "/")) or ("/private" + $c) == $repo) and ($m | test($re)) then "ok\t" + $e
+          elif $ws != "" and ($c == $ws or ("/private" + $c) == $ws) and ($m | test($wsre)) then "ok\t" + $e
+          elif ($c | startswith("/")) and ($c | test("[\t\n]") | not) and ($m | test($re)) then $c + "\t" + $e
+          else empty end' "$f" 2>/dev/null || true)"
+      while IFS=$'\t' read -r cwd evidence; do
+        [[ -n "$evidence" ]] || continue
+        if [[ "$cwd" == ok ]] || same_repo_cwd "$cwd"; then printf '%s\n' "$evidence"; break; fi
+      done <<<"$hits"
     done < <(find "$claude_root/" -name '*.jsonl' -newer "$marker" -print0 2>/dev/null)
   fi
   if [[ -d "$codex_root" ]]; then
@@ -2091,6 +2196,7 @@ transcript_approval() {
       cwd="$(jq -r 'select(.type == "session_meta") | .payload.cwd // empty' "$f" 2>/dev/null | head -n 1)"
       if [[ "$cwd" == "$REPO" || "$cwd" == "$REPO"/* || "/private$cwd" == "$REPO" ]]; then :
       elif [[ -n "$ws" && ( "$cwd" == "$ws" || "/private$cwd" == "$ws" ) ]]; then cwd=workspace
+      elif same_repo_cwd "$cwd"; then :
       else continue; fi
       jq -c --arg since "$since" --arg re "$([[ "$cwd" == workspace ]] && printf '%s' "$ws_re" || printf '%s' "$re")" '
         select(.type == "event_msg" and .payload.type == "user_message"
@@ -3328,6 +3434,8 @@ LAYOUT_PROBE="$RUN/layout-probe.js"
 LAYOUT_PROBE_ID="layout-probe/1"
 
 UI_SCENARIO_RULE="If the change alters what users see or operate (markup, styles, server-rendered templates, user-facing text, or the behavior of buttons, links, disclosures, forms, and dialogs), put one entry per scenario in ui_scenarios: the user role, entry -> key action -> success check -> return, the states to see (default and collapsed, empty, error, permission), the viewports and themes the project supports, and the mockup source (file, frame, or node) when a mockup exists. Follow the analysis step of the project ui-review skill (.agents/skills/ui-review or .claude/skills/ui-review) when it exists. Leave ui_scenarios empty for changes users cannot see."
+# 화면 변경 Brief의 디자인 절(#881): ui_scenarios가 있을 때만 채운다. 개념은 design-screen 스킬 2절(Siblings·Design system mapping·gap)과 같다.
+DESIGN_RULE="design: when ui_scenarios is not empty, fill design the way the design-screen skill briefs a screen (siblings, design system mapping, gaps). design.direction: the design direction, naming the sibling screens to match and the design system source it follows. design.reuse: the existing components, tokens, and sibling screens to reuse, one entry each with its path. design.new: only what has no existing counterpart and must be created, one entry each with the reason. When ui_scenarios is empty, leave design.direction an empty string and design.reuse and design.new empty."
 
 # 대량 조회 메모리(#499): 판정·집계만 하는 다건 조회가 대형 본문 컬럼까지 읽거나 상한이 없어 운영 OOM이 난다. 리뷰 노드가 데이터 조회가 있는 변경에서만 본다.
 BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes server-side code that reads from a database or another data store (an ORM or query layer, SQL, a repository or DAO method); skip it for changes without such data access, such as front-end code. On paths that read many rows in one run or request (batch jobs, sweeps, scheduled jobs, bulk or internal batch APIs), look for a multi-row query with no bound (no limit, chunk, or keyset paging); a query that only decides or aggregates but loads whole rows or entities with large columns (LONGTEXT, MEDIUMTEXT, TEXT, LOB/BLOB/CLOB, large JSON) instead of only the columns it needs; a collection fetch join combined with paging (JPA/Hibernate, for example, then pages in memory); and, on such decide-or-aggregate read paths, a caller's per-request count that does not match the receiving API's bound. An existing query counts when this change alters its call path, call conditions, or row count: do not leave it out because its definition is outside the diff when its caller is inside it. Open the column definitions of every entity or table the query loads, including those pulled in by fetch joins or association loading and those in other modules, to size the row. For each, estimate the memory as row-count bound × row size and write the estimate in the finding. It is blocking when the estimate puts availability at risk (out of memory, a stalled job); a bounded query that already reads only the columns it needs is not a finding, and neither is a caller/receiver count mismatch on a write path or when the receiving query reads only the small columns it needs."
@@ -3349,6 +3457,9 @@ RENDER_TARGET_RULE="Render target: .ai-harness/docs/ui.md declares per screen th
 FULL_REGRESSION_RULE="Tests while you work: run only the tests for the areas your Red/Green steps target. Do not run the full regression suite yourself; the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
 # checks가 테스트 실행기의 병렬 옵션에 드라이버가 넘기는 동시 실행 수를 쓰게 한다(#513).
 TEST_JOBS_RULE="The driver decides the test runner's concurrency and exports it as \$HM_TEST_JOBS to every check. When the runner reads HM_TEST_JOBS itself (as a tests/run.sh does when -j is absent), leave its parallelism option out of checks and final_checks; otherwise pass it \"\${HM_TEST_JOBS:-2}\" (for example -n, --workers, --parallel), never a literal number."
+# checks 항목이 bash -c로 그대로 실행되는 명령 한 줄이게 한다(#376). 백틱은 명령 치환이 되어 exit 127 같은 거짓 실패를 낸다.
+CHECK_127_HINT="검사 명령 형식 확인: command not found — check that the item is one shell command line with no backticks, descriptions, or comments"
+CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
@@ -3361,6 +3472,7 @@ defensive_fix: true when the fix defends against bad data — filtering out null
 data_origin: \"\" when defensive_fix is false. When it is true, name where the bad value is produced — file:line in this repository, or \"저장소 밖: <evidence>\" — and why the value is wrong there. Write \"저장소 밖\" only with evidence that the producing code is not in this repository (the searches you ran and found nothing); without that evidence, keep looking in the repository.
 origin_action: for a defensive fix whose origin is in this repository, either fix_origin (fix the origin too, with a regression test that reproduces it) or followup (say in the brief why the origin cannot be fixed now and list followups). none only when the fix is not defensive or the origin is outside the repository.
 followups: [{title, location, reason}] for work left for later, such as the unfixed origin; [] otherwise. They are reported, never filed in an issue tracker.
+cause_location: tests only when the cause is in the tests themselves (tests/**), so the regression node's test change alone removes it and no production code change is needed; production otherwise.
 The driver rejects a brief whose impact is empty, a defensive fix without data_origin, \"저장소 밖\" without evidence after the colon, a defensive fix with an in-repository origin and origin_action none, or origin_action followup without followups, and asks for it again."
 
 # brief 노드가 state_vars로 한 번에 읽어 둔 bp_*(request·approval·feedback·revised·start_head)를 쓴다(#640).
@@ -3370,6 +3482,7 @@ brief_prompt() {
     role="You are the brief node of the bug-fix graph. Do not edit any file.
 Write a Bug Fix Brief in Markdown: observed and expected behavior, impact, the reproduction evidence below, the cause hypothesis and what would prove it wrong, the regression verification the project test policy calls for (a regression test, or equivalent evidence when the policy allows it), and the smallest change scope.
 Put the exact shell commands that must pass before the fix is done in checks and final_checks; the regression check goes in checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
@@ -3387,10 +3500,12 @@ $(cat "$RUN/reproduce.out")"
     role="You are the brief node of the feature-delivery graph. Do not edit any file.
 Write an Implementation Brief in Markdown: scope, out of scope, observable acceptance cases, expected change areas, and verification.
 Put the exact shell commands that must pass before the feature is done in checks and final_checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
-$BEHIND_BASE_RULE"
+$BEHIND_BASE_RULE
+$DESIGN_RULE"
     inputs="Request:
 $bp_request
 
@@ -3746,7 +3861,8 @@ release_plan_prompt() { # latest-version
 The release ships origin/$(state .policy.release.source) into $(state .policy.release.base) as the tag $(state .policy.release.tag_prefix)<version>. The latest tag on origin is $(if [[ -n "$1" ]]; then printf '%s%s' "$(state .policy.release.tag_prefix)" "$1"; else printf 'none'; fi). $fixed
 The driver itself cuts $(state .policy.release.branch_prefix)<version> from origin/$(state .policy.release.source), runs the prepare command ($(state '.policy.release.prepare_cmd // "" | if . == "" then "none" else . end')), commits it, and opens the release pull request; the personal delivery level is $(state .release.stage), so the run $(case "$(state .release.stage)" in (pr) printf 'stops at the pull request' ;; (merge) printf 'merges it with a merge commit, tags it with notes, runs the record commands, and reports the main to develop fast-forward' ;; (*) printf 'merges it with a merge commit, tags it with notes, checks the deployment, runs the record commands, and reports the main to develop fast-forward' ;; esac).
 Write the release plan in brief as Markdown: the version and why, what the release contains (the CHANGELOG Unreleased section or pending changelog fragment files such as changelog.d/, or the commits since the latest tag), and anything a person should check before approving.
-Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both after the release commit and again whenever the release branch catches up with the source branch. All commands run from the repository root with bash -c." "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
+Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both after the release commit and again whenever the release branch catches up with the source branch. All commands run from the repository root with bash -c.
+$CHECK_FORMAT_RULE" "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
 approval is auto: no person reads this plan before the release branch is cut, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one and record it in decisions as {question, choice, rationale}.
 Put in needs_human only what a person alone can decide, such as a version that breaks the documented rule. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
 EOT
@@ -3754,7 +3870,7 @@ else printf 'Put anything the person must decide in open_questions.\n'; fi)" "Re
 $(state .request)" "$(if [[ "$(state '.feedback // ""')" != "" ]]; then printf '\nPrevious plan:\n%s\n\nRevise it with this feedback from the person:\n%s\n' "$(<"$RUN/brief.md")" "$(state .feedback)"; fi)"
 }
 release_plan() {
-  local label out tags latest version problem
+  local label out tags latest version problem format
   label="plan-$(state '.history | length')"
   if ! tags="$(release_tags 2>"$RUN/tags.err")"; then
     release_fail plan plan_invalid "cannot read the tags on origin: $(head -c 200 "$RUN/tags.err")"
@@ -3770,6 +3886,8 @@ release_plan() {
   version="$(state '.release.version // ""')"
   [[ -n "$version" && "$(state '.release.version_source // ""')" == flag ]] || version="$(jq -r .version "$out")"
   problem="$(release_version_problem "$version" "$tags")"
+  format="$(check_format_gap "$out")"
+  [[ -z "$format" ]] || problem="${problem:+$problem; }$format"
   state_set '.release.version = $v | .release.version_source = (.release.version_source // "plan")
     | .release.tag = (.policy.release.tag_prefix + $v) | .release.branch = (.policy.release.branch_prefix + $v)
     | .release.latest_tag = (if $l == "" then null else .policy.release.tag_prefix + $l end)' --arg v "$version" --arg l "$latest"
@@ -4328,6 +4446,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             "\n\n## 데이터 출처\n\n" + (if .defensive_fix != true then "방어 수정 아님"
               else (.data_origin // "") + "\n\n처리: " + ({fix_origin: "출처도 함께 고친다", followup: "후속 항목으로 남긴다", none: "없음"}[.origin_action // "none"] // .origin_action) end)
             + "\n\n## 영향\n\n" + (.impact // "")
+            + "\n\n## 원인 위치\n\n" + ({production: "제품 코드", tests: "테스트(tests/**) — 제품 코드 변경 없음"}[.cause_location // ""] // (.cause_location // "" | tostring))
             + "\n\n## 후속 조치\n\n" + (if (.followups // [] | length) == 0 then "없음"
               else (.followups | map("- \(.title) — \(.location): \(.reason)") | join("\n")) end)
           else "" end
@@ -4338,7 +4457,12 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             + if (.covered_by | test("\\S")) then .covered_by elif (.out_of_scope_reason | test("\\S")) then "범위 밖: " + .out_of_scope_reason else "(대응 없음)" end)
             | join("\n")) else "" end
           + if (.ui_scenarios // [] | length) > 0
-          then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end' "$brief" >"$RUN/brief.md"
+          then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end
+          + (.design // {} | if ((.direction // "") | test("\\S")) or (.reuse // [] | length) > 0 or (.new // [] | length) > 0
+            then "\n\n## 디자인\n\n방향: " + (if ((.direction // "") | test("\\S")) then .direction else "없음" end)
+              + "\n\n재사용할 컴포넌트·토큰:\n" + (if (.reuse // [] | length) > 0 then (.reuse | map("- " + .) | join("\n")) else "없음" end)
+              + "\n\n새로 만들 것:\n" + (if (.new // [] | length) > 0 then (.new | map("- " + .) | join("\n")) else "없음" end)
+            else "" end)' "$brief" >"$RUN/brief.md"
         # 사람이 답한 결정은 '결정 기록' 절로 승인 대상(brief_hash)에 들어가고 publish가 PR 본문으로 옮긴다.
         if [[ -f "$RUN/decisions.json" ]]; then
           { printf '%s' "$(<"$RUN/brief.md")"; decisions_record; printf '\n'; } >"$RUN/brief.md.tmp" && mv "$RUN/brief.md.tmp" "$RUN/brief.md"
@@ -4359,6 +4483,16 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
             state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
               --arg f "[runner] the brief was rejected: $gap. Copy each issue acceptance criterion verbatim as the criterion of one entry; do not split or reword it; add extra entries for sub-parts if needed."
+            log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
+            continue
+          fi
+          finish incomplete "the brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
+        fi
+        # checks가 셸 명령 한 줄이 아니면(#376) 승인 전에 같은 방식으로 다시 요청한다. 명령 문자열을 조용히 고치지 않는다.
+        if gap="$(check_format_gap "$brief")" && [[ -n "$gap" ]]; then
+          if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
+            state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
+              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments."
             log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
             continue
           fi
@@ -4454,14 +4588,19 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         fi
         ;;
       deliver)
-        local before dl_checks dl_commits
+        local before dl_checks dl_commits dl_ui dl_design=""
         # 다른 세션의 revise 요청(revise-request.json)은 세션 전후에 받는다. 세션을 중간에 끊지 않는다.
         if take_revise_request; then
           go deliver brief_revised
           continue
         fi
-        # 프롬프트의 검증 명령과 체크포인트 정책을 jq 한 번에 읽는다(#640). 둘 다 승인 뒤에는 바뀌지 않는다.
-        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)'
+        # 프롬프트의 검증 명령·체크포인트 정책·화면 변경 여부를 jq 한 번에 읽는다(#640). 모두 승인 뒤에는 바뀌지 않는다.
+        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)'
+        # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
+        if [[ "$dl_ui" -gt 0 ]] && dl_design="$(design_screen_skill)"; then
+          dl_design="
+This change alters screens: $DESIGN_SCREEN_GUIDE ($dl_design). Read the design system and the sibling screens first (.ai-harness/docs/ui.md and the manifest design_system), reuse existing tokens and components, and create only what the brief's design section lists under new."
+        fi
         fp_now
         before="$FP"
         run_node deliver deliver "$CONTEXT
@@ -4469,7 +4608,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
 You are the deliver node. Implement the approved Implementation Brief below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
-$FULL_REGRESSION_RULE
+$FULL_REGRESSION_RULE$dl_design
 Return a concise summary of changed areas and the commands you ran.
 
 $(brief_context)"
@@ -4485,6 +4624,9 @@ $(brief_context)"
         go deliver ""
         ;;
       regression)
+        # regression이 바꾼 경로(#699): 미추적 파일을 포함한 트리끼리 비교해 체크포인트 커밋 여부와 상관없이 같다.
+        local rg_before rg_paths
+        rg_before="$(worktree_tree)"
         run_node regression regression "$CONTEXT
 
 You are the regression node of the bug-fix graph. Establish the regression verification the approved brief names, following the project test policy: add or change tests (or the equivalent verification the policy allows), not production code. When the policy expects a failing test first, run it, confirm it fails for the reported reason, and say so. Delegate test work to the project's test role when the workflow says so.
@@ -4492,8 +4634,9 @@ Do not commit, push, create a PR, or change scope; the driver commits checkpoint
 Return a concise summary of the regression evidence and the commands you ran.
 
 $(brief_context)"
+        rg_paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$rg_before" "$(worktree_tree)")"
         checkpoint regression
-        go regression ""
+        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0)))' --arg rg_p "$rg_paths"
         ;;
       fix)
         local before_fix denied
@@ -4530,11 +4673,14 @@ $(brief_context)"
           go fix ""
           continue
         fi
+        local fx_cause fx_gap
+        fx_cause="$(jq -r '.cause_location // "production"' "$RUN/brief.json" 2>/dev/null || true)"
         fp_now
         before_fix="$FP"
         run_node fix fix "$CONTEXT
 
-You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.
+You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.$([[ "$fx_cause" != tests ]] || printf '%s' "
+The approved brief puts the cause in the tests: when the regression node's change already removed it, you do not need to change production code. Do not weaken the regression verification.")
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
 $FULL_REGRESSION_RULE
 Return a concise summary of the cause, the changed areas, and the commands you ran.
@@ -4544,7 +4690,18 @@ $(brief_context)"
         if [[ "$FP" == "$before_fix" ]]; then
           denied="$(session_denials fix)"
           [[ -z "$denied" ]] || finish incomplete "fix changed nothing because the session was denied: $denied. Allow those paths (or move the repository out of a protected folder) and run resume"
-          finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause"
+          # 원인이 테스트라고 승인됐고 regression이 tests/** 안만 바꿨으면 원인은 이미 고쳐졌다(#699). 그 밖은 우회로라 지금처럼 멈춘다.
+          fx_gap="$(state '(.regression_paths // []) as $p
+            | if $p | length == 0 then "regression changed nothing"
+              elif any($p[]; startswith("tests/") | not) then "regression changed paths outside tests/**: " + ([$p[] | select(startswith("tests/") | not)] | .[:20] | join(", "))
+              else "" end')"
+          if [[ "$fx_cause" == tests && -z "$fx_gap" ]]; then
+            log "fix skipped: cause fixed in regression ($(state '.regression_paths | join(", ")'))"
+            go fix "" '.fix_skipped = "cause fixed in regression"'
+            continue
+          fi
+          [[ "$fx_cause" == tests ]] || fx_gap="the brief does not put the cause in tests"
+          finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause ($fx_gap)"
         fi
         checkpoint fix
         go fix ""
@@ -4574,6 +4731,7 @@ $(brief_context)"
         fi
         ;;
       review)
+        warn_late_revise_request
         if [[ "$WORKFLOW" == polish ]]; then
           # 측정한 트리에서만 검토한다. 측정 뒤 바뀐 파일은 검사·측정을 받지 않았다 — 거부하고 verify부터 다시 돈다.
           if ! tree_unchanged_since measured_tree; then
@@ -5283,6 +5441,7 @@ case "$CMD" in
     # 첫 기준점(save_baseline)과 러너 프로세스 기록도 상태를 처음 쓰는 jq에서 함께 쓴다(#640). 따로 쓰던 때와 키 순서·값이 같다.
     read_head
     fp_now "$REPO_HEAD_OUT"
+    # 저장소 식별자(origin·git_common_dir, #165): RUNS_DIR 키가 경로라 다른 worktree·체크아웃의 SessionStart가 이 값으로 같은 저장소의 실행을 찾는다. --path-format을 모르는 옛 git이 낸 절대경로 아닌 값은 null로 둔다.
     # 띄운 쪽(launched_by, #674): 보드가 이 런을 띄운 세션 묶음에 넣는다. start 때 한 번만 쓰고 resume·노드 세션은 바꾸지 않는다.
     # 무인 실행은 비운다. Claude 세션 → Codex 세션 → 터미널에서 사람이 직접 → 그 밖(비움) 순이다.
     lb_rt="" lb_sid="" lb_human=""
@@ -5297,12 +5456,15 @@ case "$CMD" in
       --arg appr "$approval" --arg appr_source "$approval_source" --arg rt_source "$runtime_source" --arg inv "$INVESTIGATION_FILE" --arg gate "$final_gate_mode" \
       --argjson rel "$release_policy" --arg ver "$VERSION_ARG" --arg stage "$release_stage" --argjson rd "$review_delivery" --argjson issue "$ISSUE_STATE" \
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
+      --arg origin "$(git -C "$REPO" remote get-url origin 2>/dev/null || true)" \
+      --arg common "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)" \
       --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
+        origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
           + (if $guard == null then {} else {guard:$guard} end)),
@@ -5351,7 +5513,10 @@ case "$CMD" in
       printf 'run %s is already running (pid %s); stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.pid)" "$RUN_ID" >&2
       exit 2
     fi
-    if [[ "$CMD" != status ]] && ! runner_alive "$run_pid" "$run_lstart" && child_alive "$run_child_pgid" "$run_child_lstart"; then
+    # revise는 ps가 시작 시각을 주지 못해도 kill -0이 성공하면 러너가 살아 있다고 본다(#505).
+    if [[ "$CMD" == revise ]] && runner_maybe_alive "$run_pid" "$run_lstart"; then
+      :
+    elif [[ "$CMD" != status ]] && ! runner_alive "$run_pid" "$run_lstart" && child_alive "$run_child_pgid" "$run_child_lstart"; then
       printf 'run %s: the runner is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.child_pgid)" "$RUN_ID" >&2
       exit 2
     fi
@@ -5377,8 +5542,10 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","decisions","needs_human","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","decisions","needs_human","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
+   "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "decisions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["question","choice","rationale"],
@@ -5391,8 +5558,10 @@ if [[ "$run_approval" == auto ]]; then
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","acceptance_map","open_questions","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","open_questions","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
+   "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "open_questions":{"type":"array","items":{"type":"string"}},
@@ -5402,17 +5571,18 @@ else
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
 fi
-# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 낸다(#729). 다른 워크플로의 스키마는 그대로다.
+# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 내고, feature 전용 디자인 절(design, #881)은 뺀다(#729). 다른 워크플로의 스키마는 그대로다.
 if [[ "$WORKFLOW" == bug-fix ]]; then
-  jq '.required += ["impact", "defensive_fix", "data_origin", "origin_action", "followups"]
-    | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
+  jq '.required = (.required - ["design"]) + ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
+    | del(.properties.design) | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
       origin_action: {type: "string", enum: ["fix_origin", "followup", "none"]},
+      cause_location: {type: "string", enum: ["production", "tests"]},
       followups: {type: "array", items: {type: "object", additionalProperties: false, required: ["title", "location", "reason"],
         properties: {title: {type: "string"}, location: {type: "string"}, reason: {type: "string"}}}}}' \
     "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"
 fi
-# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
-[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
+# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
+[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision"],
@@ -5645,7 +5815,8 @@ case "$CMD" in
           | "\nlast activity \($a | strflocaltime("%H:%M:%S")) (\($now - $a | dur) ago): \($al)"
           + (if .status == "running" and $alive == "1" and ($now - $a) >= $qm * 60 then "\nquiet: \(($now - $a) / 60 | floor) min without a progress line" else "" end) end)
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
-      + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))' "$STATE"
+      + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
+      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
     [[ "$(state '.release // null')" == null ]] || state '.release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command else "" end)'
@@ -5687,9 +5858,17 @@ case "$CMD" in
     fi
     [[ -z "$SELECT" || -z "$FEEDBACK" ]] || { printf -- '--select and --feedback are separate revisions; run one, then the other\n' >&2; exit 2; }
     # 러너가 그 노드를 실행 중이면 멈추지 않는다. 상태는 러너만 쓰므로 요청 파일만 남기고, 러너가 세션이 끝난 뒤 받는다.
-    if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_alive; then
+    if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_maybe_alive; then
       jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" '{feedback: $f, at: $t}' >"$RUN/revise-request.json.$$"
       mv "$RUN/revise-request.json.$$" "$RUN/revise-request.json"
+      # 요청을 쓰는 사이 러너가 이 노드를 지났으면 요청을 읽을 곳이 없다. 접수된 것처럼 0으로 끝내지 않는다(#505).
+      now_node="" now_status=""
+      state_vars 'now_node=.node' 'now_status=.status'
+      if [[ "$now_node" != "$node" || "$now_status" != running ]]; then
+        rm -f "$RUN/revise-request.json"
+        printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
+        exit 2
+      fi
       log "the runner (pid $(state .process.pid)) is in $node; when the current $node session ends it returns to the brief with this feedback. Nothing was stopped"
       exit 0
     fi
@@ -5700,11 +5879,23 @@ case "$CMD" in
       unknown="$(jq -r --argjson s "$sel" '[$s[] as $i | select([.items[].id] | index($i) | not) | $i] | join(", ")' "$RUN/diagnose.out")"
       [[ -z "$unknown" ]] || { printf 'not in the fix list: %s (ids: %s)\n' "$unknown" "$(jq -r '[.items[].id] | join(", ")' "$RUN/diagnose.out")" >&2; exit 2; }
       [[ "$sel" != "[]" ]] || { printf -- '--select needs at least one id from the fix list\n' >&2; exit 2; }
+      rm -f "$RUN/revise-request.json"
       polish_brief "$sel"
       state_set '.status = "waiting_approval"'
       print_brief
       log "selection changed to $(jq -r 'join(", ")' <<<"$sel"); waiting for approval: run $RUN_ID"
       exit "$(status_exit_code waiting_approval)"
+    fi
+    # 남아 있는 요청 파일은 접수하고도 반영하지 못한 피드백이다. 새 피드백 앞에 합치고 지워, 다음 deliver 진입이 옛 피드백으로
+    # Brief에 다시 돌아가지 않게 한다(#505).
+    if [[ -f "$RUN/revise-request.json" ]]; then
+      if stale_feedback="$(jq -er '.feedback | strings' "$RUN/revise-request.json" 2>/dev/null)"; then
+        FEEDBACK="$stale_feedback"$'\n\n'"$FEEDBACK"
+        log "merged a revise request that was left unapplied into this feedback"
+      else
+        log "ignored a malformed revise request"
+      fi
+      rm -f "$RUN/revise-request.json"
     fi
     state_set '.feedback = $f | .brief_rewrites = 0' --arg f "$FEEDBACK"
     go "$node" "$revise_edge"
@@ -5714,7 +5905,13 @@ case "$CMD" in
     if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
     ;;
   approve)
-    [[ "$(state .status)" == waiting_approval ]] || { printf 'nothing to approve (node: %s)\n' "$(state .node)" >&2; exit 2; }
+    ap_status="" ap_node="" ap_hint=""
+    state_vars 'ap_status=.status' 'ap_node=.node'
+    if [[ "$ap_status" != waiting_approval ]]; then
+      [[ "$ap_status" != baseline_changed ]] || ap_hint=": the run stopped because the repository changed; undo the change and run resume, or take it in with resume --accept-changes"
+      printf 'nothing to approve (node: %s)%s\n' "$ap_node" "$ap_hint" >&2
+      exit 2
+    fi
     check_baseline
     # 에이전트의 Bash 도구·codex exec에는 제어 터미널이 없어 여기서 열리지 않는다.
     (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit "$(status_exit_code waiting_approval)"; }

@@ -164,4 +164,21 @@ os.waitpid(pid, 0)
 assert_eq '{"human":true}' "$(run_state '.launched_by | tojson')" "a runner started from a terminal without a session variable records a human launch"
 pass "runner start records which session or person launched it and resume keeps it"
 
+# 저장소 식별자(#165): run 디렉터리 키가 경로라 worktree에서 시작한 실행을 원본 체크아웃의 새 세션이 찾지 못한다.
+# start는 origin URL·git common-dir 절대경로·브랜치를 남겨 SessionStart가 같은 저장소의 실행을 고르게 한다.
+NEW_REPO_LINKED=1 new_driver_repo ids-linked
+git init -q --bare "$DRIVER_TMP/ids-origin.git"
+git -C "$DRIVER_MAIN" remote add origin "$DRIVER_TMP/ids-origin.git"
+with_integrations '["claude"]'
+runtime_run
+assert_eq "$DRIVER_TMP/ids-origin.git" "$(run_state '.origin')" "start records the origin URL"
+assert_eq "$DRIVER_MAIN/.git" "$(run_state '.git_common_dir')" "start records the absolute common git dir of a linked worktree"
+assert_eq "wt-ids-linked" "$(run_state '.branch')" "start records the worktree branch"
+new_driver_repo ids-plain
+with_integrations '["claude"]'
+runtime_run
+assert_eq "null" "$(run_state '.origin')" "a repository without origin records a null origin"
+assert_eq "$DRIVER_REPO/.git" "$(run_state '.git_common_dir')" "a plain checkout records its own git dir"
+pass "runner start records origin, common git dir, and branch to find the run from another checkout"
+
 finish_tests

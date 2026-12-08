@@ -143,7 +143,7 @@ git -C "$DRIVER_REPO" fetch -q origin
 git -C "$DRIVER_REPO" remote set-head origin develop
 git -C "$DRIVER_REPO" checkout -q -b feature/elsewhere
 GC_SRC="$DRIVER_REPO"
-eval "$(sed -n '/^make_work_dir() {/,/^}/p' "$ROOT/scripts/autofix-auto.sh")"
+eval "$(sed -n '/^make_work_dir() {/,/^}/p' "$ROOT/scripts/lib.sh")"
 make_work_dir "$GC_SRC" origin/develop "$DRIVER_TMP/autofix-guard_clone" || fail "make_work_dir builds the clone"
 DRIVER_REPO="$(cd "$DRIVER_TMP/autofix-guard_clone" && pwd -P)"
 assert_eq "origin/develop" "$(git -C "$DRIVER_REPO" symbolic-ref --short refs/remotes/origin/HEAD)" "the clone's origin/HEAD points at the autofix base"

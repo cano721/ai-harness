@@ -307,6 +307,26 @@ assert_eq "" "$(jq -r '[.stale_in_docs[].value] | join(",")' <<<"$WS_SCAN")" "a 
 assert_eq "lint:error" "$(jq -r '[.missing_in_docs[].value] | join(",")' <<<"$WS_SCAN")" "a script reached through a root alias counts as documented; only verification scripts of a workspace become facts"
 pass "drift js workspaces"
 
+# 식별자 뒤에 붙은 한국어 조사(workspaces로·lint:ci로)는 스크립트 이름이 아니다.
+PARTICLE="$TEST_TMP/drift-particle"
+mkdir -p "$PARTICLE/.ai-harness/docs"
+printf '{"scripts":{"lint:ci":"eslint .","build":"tsc"}}\n' >"$PARTICLE/package.json"
+cat >"$PARTICLE/.ai-harness/docs/architecture.md" <<'DOC'
+npm workspaces로 패키지를 나눈다.
+npm workspaces와 함께 쓴다.
+DOC
+cat >"$PARTICLE/.ai-harness/docs/code-conventions.md" <<'DOC'
+- `npm workspaces로` 묶는다
+- `npm workspaces와` 같이 쓴다
+DOC
+cat >"$PARTICLE/.ai-harness/docs/testing.md" <<'DOC'
+- `npm run lint:ci로` 검사한다
+DOC
+PARTICLE_SCAN="$("$ROOT/scripts/docs-drift.sh" scan --root "$PARTICLE")"
+assert_eq "" "$(jq -r '[.stale_in_docs[].value] | join(",")' <<<"$PARTICLE_SCAN")" "a korean particle after an npm token is not part of a script name"
+assert_eq "false" "$(jq -r '[.missing_in_docs[].value] | any(. == "lint:ci")' <<<"$PARTICLE_SCAN")" "npm run lint:ci로 documents lint:ci"
+pass "drift korean particle after npm token"
+
 # Workflow contract: protected workflow bodies, personas and settings checked against the managed graph
 CONTRACT="$TEST_TMP/contract-bad"
 mkdir -p "$CONTRACT/.ai-harness/workflows" "$CONTRACT/.ai-harness/agents" "$CONTRACT/.claude/commands" "$CONTRACT/api/src/main/java" "$CONTRACT/api/src/test/java"

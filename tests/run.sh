@@ -322,10 +322,12 @@ trap cleanup_run EXIT
 if [[ "$profile" == 1 ]]; then
   PROFILE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-test-profile.XXXXXX")"
 fi
+RUN_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-testcache.XXXXXX")"
+# 창 앱 위치도 실행별 임시 폴더로 덮는다(#686) — 호출자 값이 실제 ~/Applications여도 어떤 영역도 사용자 창 앱에 쓰지 못한다.
+export BOARD_LAUNCHER_DIR="$RUN_CACHE_DIR/launcher-apps"
 if [[ -f "$TESTS_DIR/lib-repo-template.sh" ]]; then
   # shellcheck source=tests/lib-repo-template.sh
   source "$TESTS_DIR/lib-repo-template.sh"
-  RUN_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-testcache.XXXXXX")"
   if ensure_repo_template "$RUN_CACHE_DIR/repo-template" >/dev/null 2>&1; then
     export HM_TEST_REPO_TEMPLATE="$RUN_CACHE_DIR/repo-template"
   else

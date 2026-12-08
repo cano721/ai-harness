@@ -161,6 +161,19 @@ assert_contains "$(wait_delegation --done "$WD/none.md" --timeout 1 --interval 1
 assert_contains "$(wait_delegation --terminal "$WD_HANDLE")" "exit=2" "the completion file is required"
 pass "delegation wait reports input gates"
 
+# 턴이 끝나 입력창만 남은 멤버(done H:MM)는 백그라운드 셸이 떠 있어도 일하는 중이 아니다 — 예전엔 이 문구가 busy 로 읽혀
+# --input-idle 빠른 종료도 stall 도 못 타고 timeout 까지 매달렸다(#408). 진짜 진행 중(esc to interrupt)은 그대로 기다린다.
+printf '✻ done 10:33 AM · 3 shells still running\n❯ \n' >"$WD/screen"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 0 --stall 600 --timeout 3)"
+assert_contains "$WD_OUT" "reason=stalled" "an idle member with only background shells ends the wait as stalled after --input-idle"
+assert_contains "$WD_OUT" "exit=11" "background-only stall exits 11"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 600 --stall 600 --timeout 2)"
+assert_contains "$WD_OUT" "reason=timeout" "background-only idle waits until --input-idle has elapsed"
+printf '✻ Working…\n⏵⏵ bypass permissions on · esc to interrupt · 2 shells still running\n' >"$WD/screen"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 0 --stall 600 --timeout 2)"
+assert_contains "$WD_OUT" "reason=timeout" "a member mid-turn is never stalled early by --input-idle"
+pass "delegation wait treats background-only idle as stalled"
+
 # 끝난 멤버 탭을 닫는다(--close). 대화형 세션은 끝나도 입력 대기로 남아 세션당 수백 MB를 쥔다(2026-11-17: 끝난 세션
 # 탭 십여 개·swap 27GB). 오래 켠 조율 세션은 나중에 추가된 문서 규칙을 못 읽으므로 대기 스크립트가 직접 닫는다.
 # 완료 파일이 아직 미확인(CI 대기 등)이거나 user_decision이면, 화면이 일하는 중이거나 질문 중이면 닫지 않는다.
@@ -185,8 +198,15 @@ assert_not_file "$WD/closed"
 printf '✻ Polling CI…\n⏵⏵ bypass permissions on · esc to interrupt\n' >"$WD/screen"
 WD_OUT="$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)"
 assert_contains "$WD_OUT" "close_reason=busy" "a member still working is not closed"
+# 턴이 진행 중이면(esc to interrupt) 백그라운드 셸 문구가 함께 있어도 일하는 중이다 — 닫지 않는다(#408).
+printf '✻ Working…\n⏵⏵ bypass permissions on · esc to interrupt · 2 shells still running\n' >"$WD/screen"
+assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=busy" "a member mid-turn with background shells is not closed"
+# 턴이 끝나(done H:MM) 입력창만 남은 멤버는 백그라운드 셸이 떠 있어도 닫는다. 이전에는 이 문구가 영원히 busy 로 남아 탭이 쌓였다(#408).
 printf '✻ done 7:11 PM · 1 shell still running\n❯ \n' >"$WD/screen"
-assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=busy" "a member with a background shell is not closed"
+WD_OUT="$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)"
+case "$WD_OUT" in *close_reason=busy*) fail "an idle member with only a background shell is not busy" ;; esac
+assert_contains "$WD_OUT" "closed=yes" "a finished member with only a background shell is closed"
+rm -f "$WD/closed"
 printf '머지할까요?\n\n❯ \n' >"$WD/screen"
 assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=awaiting_input" "a member asking a question is not closed"
 assert_not_file "$WD/closed"
@@ -363,8 +383,32 @@ allow	grep -rn "mysql -e 'select * from information_schema.views'" docs/
 allow	echo "mysql -u dev -e select * from information_schema.triggers"
 allow	git log --oneline --grep "information_schema.triggers"
 allow	cd /tmp && mysql -u dev -e "select 1" && echo 'information_schema.views'
+deny	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers)"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a'"
+allow	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema='a'"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema = table_schema"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema in (select schema_name from information_schema.schemata)"
+allow	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers where trigger_schema='a')"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.triggers where trigger_schema = %s', (db,))"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c, information_schema.tables t where table_schema='a'"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema = c.table_schema"
+allow	mysql -u dev -e "select table_name from information_schema.tables where table_schema = schema() and table_name = 'a'"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.views where table_schema = %(db)s', {'db': 'a'})"
+allow	python3 -c "import mysql.connector; c.execute('select * from information_schema.views where table_schema in (?, ?)')"
 CASES
-assert_eq "31" "$GUARD_CASES" "db scan guard case count"
+assert_eq "43" "$GUARD_CASES" "db scan guard case count"
+# 긴 heredoc도 본문을 통째로 떼어 내 상한 아래에서는 짧은 시간 안에 판정한다.
+DB_PAD="$(printf 'select 1 as pad;\n%.0s' $(seq 1 3000))"
+DB_LONG="mysql -u dev <<'SQL'"$'\n'"$DB_PAD"$'\n'"select table_name from information_schema.views;"$'\n'"SQL"
+[[ ${#DB_LONG} -gt 50000 && ${#DB_LONG} -le 65536 ]] || fail "db scan guard long input size (actual=${#DB_LONG})"
+DB_START=$SECONDS
+assert_eq "deny" "$(db_guard_verdict "$DB_LONG")" "db scan guard judges a 50KB heredoc"
+(( SECONDS - DB_START <= 3 )) || fail "db scan guard 50KB heredoc took $((SECONDS - DB_START))s"
+# 상한(65536바이트)을 넘는 명령은 검사하지 않고 통과한다(명시적 fail-open).
+DB_HUGE="$DB_LONG"$'\n'"$DB_PAD"
+DB_HUGE_OUT="$(run_db_guard "$DB_HUGE")"; DB_HUGE_RC=$?
+assert_eq "0|" "$DB_HUGE_RC|$DB_HUGE_OUT" "db scan guard passes commands over the size cap"
+assert_contains "$(cat "$ROOT/docs/guards-and-data.md")" "config에서 \`HM_DB_SCAN_GUARD=1\`이면 env \`=0\`으로 끌 수 없" "db scan guard docs explain config precedence"
 assert_eq "deny" "$(db_guard_verdict $'mysql -u dev <<\'SQL\'\nselect table_name from information_schema.views;\nSQL')" "db scan guard reads heredoc SQL fed to a client"
 assert_eq "allow" "$(db_guard_verdict $'cat > notes.md <<\'EOF\'\nmysql -e "select * from information_schema.views"\nEOF')" "db scan guard ignores heredoc documents"
 assert_eq "allow" "$(db_guard_verdict $'git commit -m "$(cat <<\'EOF\'\ndocs: guard\n\nmysql -e "select * from information_schema.views"\nEOF\n)"')" "db scan guard ignores commit message heredocs"

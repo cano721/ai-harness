@@ -9,8 +9,11 @@
 스키마 조건 없는 information_schema 조회는 서버의 모든 스키마를 훑어 공유 DB를 멈춰 세울 수 있습니다. `HM_DB_SCAN_GUARD=1`을 [설정](configuration.md#configuration)하면 Claude Code의 Bash 실행 전에 `PreToolUse` hook(`scripts/db-scan-guard.sh`)이 이런 조회를 막습니다. 기본은 꺼져 있습니다.
 
 - 대상: 명령 위치(맨 앞이나 `;`·`&&`·`|` 뒤, 변수 대입·`sudo`·`env` 등은 건너뜀)에 DB 클라이언트(`mysql`·`psql` 등)가 오거나, 인터프리터(`python`·`node` 등)가 드라이버(`pymysql`·`psycopg` 등)를 쓰는 파이프라인. `git commit -m`·`grep`·`echo`·heredoc 문서 작성은 대상이 아닙니다
-- 차단: 구문(`;`)이나 `UNION` 분기가 `VIEWS`·`ROUTINES`·`TRIGGERS`·`EVENTS`·`PARAMETERS`를 읽는데(MySQL 계열은 `TABLES`·`COLUMNS` 등 메타 테이블도 포함), 문자열 리터럴·주석을 지운 WHERE 최상위에 `*_schema =`·`IN (...)` 조건이 없거나 `OR`가 있을 때
-- 한계: 명령 문자열에 보이는 쿼리만 검사합니다. 스크립트 파일, `bash -c`·`docker exec`·`ssh` 안의 명령은 보지 않습니다
+- 차단: SELECT 범위(구문 `;`, `UNION` 분기, 괄호 안 서브쿼리 `(select …)` 하나하나)가 `VIEWS`·`ROUTINES`·`TRIGGERS`·`EVENTS`·`PARAMETERS`를 읽는데(MySQL 계열은 `TABLES`·`COLUMNS` 등 메타 테이블도 포함), 그 범위의 주석을 지운 WHERE 최상위에 스키마 조건이 없거나 `OR`가 있을 때. 서브쿼리는 가장 안쪽부터 따로 판정하므로 `in (select … from information_schema.triggers)`처럼 끌어온 테이블도 자기 조건이 있어야 합니다
+- 스키마 조건: `*_schema =`(또는 `<=>`)의 우변이 문자열 리터럴, `database()`·`schema()`·`current_schema()`, 드라이버 바인드 자리표시(`%s`·`%(name)s`·`?`·`$1`·`:name`)이거나 `*_schema IN (...)`의 목록이 이런 값만 담을 때만 인정합니다. `table_schema = table_schema`처럼 컬럼이나 `IN (select …)` 서브쿼리가 우변이면 조건이 아닙니다. 리터럴 안 텍스트(`like '%table_schema = 1%'`)도 조건이 되지 않습니다
+- JOIN: 한 범위에서 대상 테이블을 둘 이상 읽으면(JOIN·콤마 조인) 테이블마다 별칭(또는 테이블 이름)을 붙인 조건이 있어야 합니다 — `from information_schema.columns c join information_schema.tables t … where c.table_schema = 'app' and t.table_schema = 'app'`. 한정자 없는 `table_schema = 'app'`은 테이블이 하나인 범위에서만 인정합니다
+- 끄기: 환경변수 `HM_DB_SCAN_GUARD`를 지우거나 `0`으로 줍니다. 단 config에서 `HM_DB_SCAN_GUARD=1`이면 env `=0`으로 끌 수 없습니다 — `hm_load_config`가 config 값으로 환경변수를 덮습니다. 끄려면 config 값을 지우거나 `0`으로 바꿉니다
+- 한계: 명령 문자열에 보이는 쿼리만 검사합니다. 스크립트 파일, `bash -c`·`docker exec`·`ssh` 안의 명령은 보지 않습니다. 64KB(65536바이트)를 넘는 명령은 검사하지 않고 통과합니다(fail-open)
 
 <a id="stale-reset-guard"></a>
 

@@ -172,6 +172,8 @@ export HM_SETUP_HINT=0
 export HM_IMPACT_HINT=0
 export HM_CLAUDE_SKILLS_DIR="$TEST_TMP/global-skills/claude" HM_CODEX_SKILLS_DIR="$TEST_TMP/global-skills/codex"
 export HARNESS_CLAUDE_JSON="$TEST_TMP/claude.json"  # 보드 새 세션 저장소 후보가 실제 ~/.claude.json을 읽지 않게
+# 창 앱(Harness Board.app)을 실제 ~/Applications에 만들거나 다시 만들지 않게(#686). run.sh는 실행별 값을 준다.
+export BOARD_LAUNCHER_DIR="${BOARD_LAUNCHER_DIR:-$TEST_TMP/launcher-apps}"
 # shellcheck source=scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 
