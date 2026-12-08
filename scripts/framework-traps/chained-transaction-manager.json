@@ -8,6 +8,6 @@
     "extensions": ["java", "kt"],
     "when_any": ["primary", "name:transactionManager"]
   },
-  "convention": "ChainedTransactionManager를 기본 트랜잭션 매니저(@Primary 또는 빈 이름 transactionManager)로 두면 2단계 커밋이 아니라 커밋이 하나씩 순서대로 진행돼, 뒤 커밋이 실패할 때 앞 커밋만 남는 부분 커밋이 생길 수 있다. 기본 매니저는 단일 JpaTransactionManager 등으로 두고, 체인은 이름을 지정한 @Transactional(transactionManager = \"...\")에서만 쓴다.",
+  "convention": "ChainedTransactionManager를 기본 트랜잭션 매니저(@Primary 또는 빈 이름 transactionManager)로 두면 2단계 커밋이 아니라 커밋이 하나씩 순서대로 진행돼, 뒤 커밋이 실패할 때 앞 커밋만 남는 부분 커밋이 생길 수 있다. 기본 매니저는 단일 JpaTransactionManager 등으로 두고, 체인은 이름을 지정한 @Transactional(transactionManager = \"...\")에서만 쓴다. JPA 외 저장소(JPA 트랜잭션 매니저를 쓰지 않는 저장소)에는 해당 없음.",
   "review_check": "ChainedTransactionManager가 @Primary나 transactionManager 이름으로 기본 트랜잭션 매니저가 되지 않았는지, 여러 데이터소스를 묶는 트랜잭션이 부분 커밋을 감수할 수 있는 범위로만 쓰였는지 확인한다."
 }
