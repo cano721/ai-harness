@@ -15,6 +15,9 @@
 - 계정 확인 창(#919): Claude Code는 다른 계정이 만든 세션에 메시지를 보내면 `This session belongs to another account` 창을 띄우고
   기본 선택이 `Exit Claude Code`다. 화면에서 이 문구와 `and continue`로 끝나는 메뉴 줄을 함께 보면 창으로 본다.
   고를 때는 화살표 이스케이프를 `--enter` 없이 보내 커서를 옮기고, 커서가 그 줄에 온 것을 다시 읽어 확인한 뒤에만 `\r`을 보낸다.
+- 창 후보(#934): `terminal list --json`의 result.terminals[]마다 handle과 preview(화면 끝 몇 줄, 실측: 줄바꿈이 든 문자열 300자 안팎)가
+  있다. preview에 확인 문구가 있거나, 문구가 잘려 나가도 메뉴의 `Exit Claude Code`와 `and continue` 줄이 함께 보이면 후보다.
+  후보는 화면을 다시 읽어 account_dialog로 확인하므로 넓게 잡아도 키를 잘못 보내지 않는다.
 """
 import json
 import re
@@ -30,6 +33,7 @@ HANDLE = re.compile(r"term_[0-9a-f-]{36}")
 PROMPT_CHARS = ("❯", ">")
 DIALOG_TEXT = "This session belongs to another account"
 DIALOG_ACCEPT_SUFFIX = "and continue"
+DIALOG_EXIT_TEXT = "Exit Claude Code"
 KEY_DOWN, KEY_UP, KEY_ENTER = "\x1b[B", "\x1b[A", "\r"
 SETTLE_FIRST = 0.3      # 보낸 뒤 첫 화면을 읽기 전 대기(초) — 창이 그려질 틈
 SETTLE_STEP = 0.4       # 이후 다시 읽는 간격(초)
@@ -118,6 +122,28 @@ def account_dialog(tail):
         return None
     cursor = next((i for i in range(msg + 1, len(lines)) if lines[i].startswith("❯")), None)
     return {"cursor": cursor, "accept": accept}
+
+
+def dialog_handles(res):
+    """`terminal list --json` 응답 → preview에 확인 창이 보이는 터미널 핸들 목록. 순수 함수. 응답이 깨졌으면 None.
+    preview는 문자열이나 문자열 목록을 받고, 없으면 후보가 아니다."""
+    if not _ok(res):
+        return None
+    terms = _dict(res.get("result")).get("terminals")
+    if not isinstance(terms, list):
+        return None
+    out = []
+    for t in terms:
+        if not isinstance(t, dict) or not isinstance(t.get("handle"), str) or not HANDLE.fullmatch(t["handle"]):
+            continue
+        pv = t.get("preview")
+        if isinstance(pv, list):
+            pv = "\n".join(x for x in pv if isinstance(x, str))
+        if not isinstance(pv, str):
+            continue
+        if DIALOG_TEXT in pv or (DIALOG_EXIT_TEXT in pv and DIALOG_ACCEPT_SUFFIX in pv):
+            out.append(t["handle"])
+    return out
 
 
 def prompt_text(term):
@@ -284,6 +310,9 @@ class OrcaSessions(account_host.SessionController):
         if not self._key(ref, KEY_ENTER):
             return False
         return self._settle(ref, lambda d: d is None)
+
+    def dialog_refs(self):
+        return dialog_handles(_run(self.exe, ["terminal", "list", "--json"]))
 
 
 def detect():
