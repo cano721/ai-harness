@@ -1228,4 +1228,18 @@ assert_eq "blocked|decision_stale" "$(b5_item "$G801_T" k801old/1 '"\(.state)|\(
 assert_eq "needs_human" "$(b5_item "$G801_T" k801new/1 .state)" "a recent decision-waiting runner whose folder remains still waits for a person"
 pass "board status folds decision and failure runners whose folder is gone to done and keeps the ones whose folder remains"
 
+# 기준점 경고(#416): 러너가 끝난 실행·승인 대기의 상태를 덮어쓰지 않고 baseline_warning만 남기면, 카드는 같은 칸·명령에 문구만 덧붙인다.
+BW_T="$BA_T/data416"
+mkdir -p "$BW_T"
+BW_WARN='.baseline_warning = {at: "2026-11-02T00:00:00Z", node: "x", head: "abc", message: "changed"}'
+b5_run "$BW_T" bwdone/1 "done" "done" "$BW_WARN | .finished_at = \"$B5_NOW\""
+b5_run "$BW_T" bwwait/1 waiting_approval approval "$BW_WARN | .presented_at = \"$B5_NOW\""
+b5_run "$BW_T" bwplain/1 waiting_approval approval ".presented_at = \"$B5_NOW\""
+assert_eq "done|null" "$(b5_item "$BW_T" bwdone/1 '"\(.state)|\(.cmd)"')" "a finished run with a baseline warning stays done with no command"
+assert_contains "$(b5_item "$BW_T" bwdone/1 .detail)" "끝난 뒤 저장소가 바뀜" "the done card says the repository changed after the run ended"
+assert_eq "needs_human|workflow-driver.sh approve --run r1" "$(b5_item "$BW_T" bwwait/1 '"\(.state)|\(.cmd)"')" "an approval wait with a baseline warning still offers approve"
+assert_contains "$(b5_item "$BW_T" bwwait/1 .detail)" "resume --accept-changes" "the approval card says how to get past the changed repository"
+assert_eq "노드 approval에서 사람 결정을 기다림" "$(b5_item "$BW_T" bwplain/1 .detail)" "an approval wait without the warning keeps its detail"
+pass "board status keeps the column and command of a run with a baseline warning and adds the reason (#416)"
+
 finish_tests
