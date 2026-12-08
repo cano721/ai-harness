@@ -39,6 +39,7 @@ usage: setup.sh list
        setup.sh team apply <skill> --sha <sha256> [--cwd DIR]
        setup.sh team refresh
        setup.sh gradle-headless status|install|remove
+       setup.sh keep-awake status|install|remove   (macOS, scripts/keep-awake.sh로 위임 — install은 sudo 비밀번호 필요)
        setup.sh done
        setup.sh notify < SessionStart input
 EOF
@@ -1496,6 +1497,12 @@ case "$cmd" in
     case "${1:-}" in
       install | remove) with_lock command_gradle_headless "$@" ;;
       *) command_gradle_headless "$@" ;;
+    esac
+    ;;
+  keep-awake)
+    case "${1:-}" in
+      install | remove) with_lock "$DIR/keep-awake.sh" "$@" ;;
+      *) "$DIR/keep-awake.sh" "$@" ;;
     esac
     ;;
   done) with_lock command_done ;;
