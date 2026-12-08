@@ -10,7 +10,8 @@
 #   코드 변경 검토자용 독립 리뷰를 통과해야 대기열에 넣는다. 호스트 조건은 sync·harvest와 같은 sweep 코드다.
 # - 내용 판정(check)은 PR을 연 직후 로컬 git 객체로 한다. 통과하면 대기열에 넣고, 병합은 정기 sweep이 LLM 없이
 #   PR 호스트 상태(같은 head·원격 CI 통과·충돌 없음·사람 활동 없음)를 확인한 뒤에 한다.
-# - 판정할 때 head가 기준 브랜치를 포함하지 않으면 PR 호스트에서 브랜치를 갱신(GitHub)하고 새 head로 다시 판정한다(#916).
+# - head가 기준 브랜치를 포함하지 않으면(판정할 때, 또는 대기 중 호스트가 BEHIND라 하거나 병합이 거절됐을 때) PR 호스트에서
+#   브랜치를 갱신(GitHub)하고 새 head로 다시 판정한다. sweep은 이때 PR 변경분이 리뷰한 것과 다를 때만 리뷰를 다시 돌린다(#916).
 # - 판정·병합 결과는 harvest-auto runs.jsonl에 auto_merge_queued / auto_merged / auto_merge_skipped로 남는다. 되돌리기는 하지 않는다.
 set -uo pipefail
 
