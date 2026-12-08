@@ -260,8 +260,8 @@ check_harvest() { # repo base head result review
 }
 
 # issue PR이 건드리면 사람이 봐야 하는 경로. 고정 목록이며 설정으로 줄일 수 없다. 대소문자를 가리지 않는다.
-# 가드·비밀 이름 패턴은 실행 코드·설정에만 건다 — 루트 tests/·changelog.d/·docs/ 파일은 이름에 guard가 들어가도 실행되는 가드가 아니다(#869).
-# 비밀 파일 이름(.env·*.pem·*.key)과 CODEOWNERS·SECURITY.md는 어느 디렉토리든 막는다.
+# guard·identifier-scan 이름 패턴은 실행 코드·설정에만 건다 — 루트 tests/·changelog.d/·docs/ 파일은 이름에 guard가 들어가도
+# 실행되는 가드가 아니다(#869). secret·credential 이름과 비밀 파일 이름(.env·*.pem·*.key), CODEOWNERS·SECURITY.md는 어느 디렉토리든 막는다.
 protected_path() { # path → 0이면 금지
   local f="" b=""
   f="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
@@ -271,8 +271,9 @@ protected_path() { # path → 0이면 금지
     .github/*|.gitlab-ci.yml|.gitlab/*|bitbucket-pipelines.yml|.circleci/*|jenkinsfile) return 0 ;;
     hooks/*|.githooks/*|.husky/*|.pre-commit-config.yaml|lefthook.yml) return 0 ;;
     .ai-harness/harness.json|.claude/settings*.json|.codex/config.toml) return 0 ;;
+    *secret*|*credential*) return 0 ;;
     tests/*|changelog.d/*|docs/*) ;;
-    *guard*|*secret*|*credential*|*identifier-scan*) return 0 ;;
+    *guard*|*identifier-scan*) return 0 ;;
   esac
   case "$b" in
     codeowners|security.md|.env|.env.*|*.pem|*.key) return 0 ;;

@@ -508,19 +508,19 @@ done
 assert_contains "$(cat "$AM_PR_LOG")" "https://github.com/acme/am/pull/$((AM_N + 1))|$AM_OBJ_HEAD|" "the issue PR is merged with the pinned head"
 pass "issue scope uses the same host conditions as the other scopes"
 
-# AM-I6(#869): 이름 패턴(guard·secret·credential·identifier-scan)은 실행 코드·루트 설정에만 건다. tests/·changelog.d/·docs/ 파일은
-# 이름에 guard가 들어가도 보호 경로가 아니다. 실제 가드 스크립트와 어디서나 막는 비밀 파일 이름(.env·*.pem·*.key·CODEOWNERS)은 그대로다.
-for AM_P in tests/automation-guards.sh tests/workflow-autofix-guard.sh changelog.d/127-db-scan-guard.md docs/secret-handling.md tests/fixtures/credential-sample.json; do
+# AM-I6(#869): guard·identifier-scan 이름 패턴은 루트 tests/·changelog.d/·docs/에 걸지 않는다. 실제 가드 스크립트는 그대로 보호하고,
+# secret·credential 이름 패턴과 비밀 파일 이름(.env·*.pem·*.key)은 어느 디렉토리든 보호한다.
+for AM_P in tests/automation-guards.sh tests/workflow-autofix-guard.sh changelog.d/127-db-scan-guard.md docs/guard-notes.md tests/identifier-scan.sh; do
   am_branch "i-free-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
   mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
   assert_eq "ok" "$(am_icheck "$(am_commit "free $AM_P")")" "$AM_P is not a protected path"
 done
-for AM_P in scripts/db-scan-guard.sh templates/hooks/secret-scan.sh scripts/identifier-scan.sh guard.sh src/credentials.js tests/fixtures/.env docs/key.pem; do
+for AM_P in scripts/db-scan-guard.sh templates/hooks/secret-scan.sh scripts/identifier-scan.sh guard.sh src/credentials.js tests/fixtures/.env docs/key.pem tests/fixtures/credentials.json docs/secret-handling.md changelog.d/1-secret.md; do
   am_branch "i-prot2-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
   mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
   assert_eq "protected_path:$AM_P" "$(am_icheck "$(am_commit "prot2 $AM_P")")" "$AM_P stays protected"
 done
-pass "issue scope name patterns skip tests, changelog fragments and docs"
+pass "issue scope guard name patterns skip tests, changelog fragments and docs"
 
 # AM-I7(#869): 독립 리뷰 판정 본문을 PR별 파일로 남기고 skip 기록에 경로·지적 요약을 넣는다.
 # 시간 초과·예산 초과·실행 오류·판정 없음은 independent_review_failed가 아니라 independent_review_error:<원인>이다.
