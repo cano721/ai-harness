@@ -5,6 +5,7 @@ import collections
 import json
 import math
 import os
+import random
 import queue
 import re
 import shutil
@@ -841,8 +842,13 @@ def handle_text(text, cfg, started_at=None, truncated=False):
         refuse("말이 너무 길어 잘렸습니다. 보내지 않았습니다. 나눠 말하거나 ‘길게 말할게’로 시작해 주세요", cfg)
         return
     if action["type"] == "wake_only":
-        mem["armed_until"] = time.time() + cfg["wake_window_sec"]
-        common.beep("Pop")
+        replies = [r for r in cfg.get("wake_reply") or [] if isinstance(r, str) and r.strip()]
+        mem["armed_until"] = time.time() + cfg["wake_window_sec"] + (2 if replies else 0)
+        # 대답하는 동안 겹쳐 들어온 말(제 목소리 포함)은 spoke_since 로 대기 창에서 빠진다.
+        if replies:
+            common.say(random.choice(replies), cfg)
+        else:
+            common.beep("Pop")
         return
     mem["armed_until"] = 0
     common.beep("Pop")
