@@ -393,6 +393,31 @@ python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|fal
 
 Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 경우에만 자체 계정 제공자를 안내한다: `bash $ROOT/scripts/account-local.sh install`(셸 rc에 PATH 블록을 더하고 `statusLine`을 사용량 기록기로 감싸므로 **사용자가 직접 실행하게 하고 대신 실행하지 않는다**), 그다음 보드 하네스 설정 → 개인에서 계정 등록, 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더> claude` 뒤 `/login`. 제거는 `account-local.sh uninstall`. 상세는 `docs/configuration.md#account-local`.
 
+### 8-7. 덮어도 계속 돌리기 keep-awake (선택, macOS)
+
+러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 한다. 시스템 sudoers에 규칙을 더하므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
+
+```bash
+$ROOT/scripts/setup.sh keep-awake status
+```
+
+macOS가 아니면(`지원하지 않습니다` 안내) 이 항목을 건너뛴다 — Linux·Windows는 지원하지 않는다. `installed`가 true면 설치돼 있다고 알리고 지울지만 묻는다.
+
+물을 때 함께 알린다.
+- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`, 모두 끝나면 `0`으로 되돌린다(최대 60초 늦다). `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
+- 허용 범위: `/etc/sudoers.d/ai-harness-keep-awake`에 아래 두 명령만 비밀번호 없이 허용한다(`visudo -cf` 검증 뒤 0440 root:wheel로 설치).
+  - `/usr/bin/pmset -a disablesleep 0`
+  - `/usr/bin/pmset -a disablesleep 1`
+- 안전장치: 배터리가 20% 미만(`HM_KEEP_AWAKE_MIN_BATTERY`)이거나 `pmset -g therm`에 과열 경고가 있으면 러너가 돌아도 되돌린다. 재부팅·감시 중단 뒤 로그인하면 남은 설정을 정리한다. ai-harness가 켠 것만 끄고 다른 도구가 켠 설정은 건드리지 않는다.
+
+고르면 sudo 비밀번호가 필요하므로 **사용자가 자기 터미널에서 직접 실행하게 안내하고 에이전트가 대신 실행하지 않는다:**
+
+```bash
+bash $ROOT/scripts/setup.sh keep-awake install    # 지우기: bash $ROOT/scripts/setup.sh keep-awake remove
+```
+
+결과 `action`은 `installed`·`updated`·`unchanged`·`removed`·`absent`, 같은 이름의 표식 없는 파일이 있으면 `skipped`와 `detail` `foreign`(건드리지 않는다). `remove`는 켜 둔 설정을 되돌리고 LaunchAgent와 ai-harness가 설치한 sudoers 조각만 지운다. 상세는 `docs/configuration.md#keep-awake`.
+
 ## 디자인 스킬 (`design`)
 
 ai-harness는 디자인 데이터셋을 담지 않고 절차만 둔다. 빈자리를 채우는 외부 디자인 스킬은 `catalog/design-skills.json`이 원본 저장소·고정 커밋·라이선스·실행 스크립트 검토 결과를 적고, 어느 작업에서 어느 스킬이 주도하는지는 디자인 스킬 지도(`$ROOT/templates/ui-review/references/design-skills.md`)가 정한다. 위 기본 카탈로그와 달리 사본을 들고 있지 않고 **원본 저장소의 고정 커밋에서 받는다**. 예외로 작고 안정적인 3종(`web-design-guidelines`·`emil-design-eng`·`design-system-patterns`)은 ai-harness에 고정 사본으로 내장돼 있어(`builtin: "ai-harness"`) 설치하지 않는다.
