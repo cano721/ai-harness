@@ -654,6 +654,164 @@ assert_contains "$UXM_DIFF_OUT" "| Multi.tsx:7 | {…}님의 포지션을 확인
 assert_eq "1" "$(grep -cF '| New.tsx:1 | 포지션 목록 | 공고 목록 |' <<<"$UXM_DIFF_OUT")" "untracked multi-line JSX copy is reported once"
 pass "ux-writing: multi-line JSX text is one copy in check, extract, and diff"
 
+# UX 라이팅 규칙 위치(#445): 린터는 --doc이 없으면 manifest ux_writing.rules를 먼저 본다.
+# 금지 표현 한 줄과 종결 어미를 가진 규칙 문서를 쓴다.
+uxl_doc() { # path forbidden style
+  mkdir -p "$(dirname "$1")"
+  printf '%s\n' '# UX 라이팅 규칙' '## 문체 (Language and style)' "- 종결 어미: $3" '## 금지 표현' "- $2" >"$1"
+}
+uxl_manifest() { # root json
+  mkdir -p "$1/.ai-harness"
+  printf '%s\n' "$2" >"$1/.ai-harness/harness.json"
+}
+# 린터를 돌려 stdout·stderr·exit를 남긴다.
+uxl_check() { # root text [extra...]
+  local root="$1" text="$2"
+  shift 2
+  uxl_rc=0
+  python3 "$UX_LINT" check --root "$root" --text "$text" "$@" >"$TEST_TMP/uxl.out" 2>"$TEST_TMP/uxl.err" || uxl_rc=$?
+  uxl_out="$(cat "$TEST_TMP/uxl.out")"
+  uxl_err="$(cat "$TEST_TMP/uxl.err")"
+}
+uxl_commit() { # dir
+  git -C "$1" add -A && git -C "$1" -c user.email=t@example.com -c user.name=t commit -qm docs
+}
+
+# 저장소 상대 경로: manifest가 가리키는 문서만 쓰고 기본 경로 문서는 무시한다.
+UXL_REPO="$TEST_TMP/uxl-repo"
+uxl_manifest "$UXL_REPO" '{"ux_writing":{"rules":"docs/copy.md"}}'
+uxl_doc "$UXL_REPO/docs/copy.md" '로그인 → 회원가입' 해요체
+uxl_doc "$UXL_REPO/.ai-harness/docs/ux-writing.md" '확인 → 보기' 해요체
+uxl_check "$UXL_REPO" '로그인 확인'
+assert_eq 1 "$uxl_rc" "ux_writing.rules repo path is scored"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '회원가입'" "the manifest document's rule is applied"
+[[ "$uxl_out" != *"'확인'"* ]] || fail "the default document is ignored when ux_writing.rules is set"
+assert_eq "" "$uxl_err" "a repo path prints no warning"
+pass "ux-writing lint reads ux_writing.rules repo path (#445)"
+
+# 설정 없음 회귀: ux_writing이 없는 manifest·깨진 manifest·manifest 없음은 기본 경로, --doc 명시는 manifest보다 우선한다.
+# manifest가 잘못되면 위반 줄과 exit 2.
+UXL_PLAIN="$TEST_TMP/uxl-plain"
+uxl_manifest "$UXL_PLAIN" '{"project_id":"acme"}'
+uxl_doc "$UXL_PLAIN/.ai-harness/docs/ux-writing.md" '확인 → 보기' 해요체
+uxl_check "$UXL_PLAIN" '확인'
+assert_eq "1|" "$uxl_rc|$uxl_err" "a manifest without ux_writing uses the default document"
+assert_contains "$uxl_out" "금지 표현: '확인' → '보기'" "default document rule without ux_writing"
+printf '{broken\n' >"$UXL_PLAIN/.ai-harness/harness.json"
+uxl_check "$UXL_PLAIN" '확인'
+assert_eq "1|" "$uxl_rc|$uxl_err" "a broken manifest falls back to the default document"
+uxl_check "$UXL_REPO" '확인' --doc .ai-harness/docs/ux-writing.md
+assert_eq 1 "$uxl_rc" "--doc wins over ux_writing.rules"
+assert_contains "$uxl_out" "금지 표현: '확인' → '보기'" "--doc document rule is applied"
+uxl_manifest "$TEST_TMP/uxl-bad" '{"ux_writing":{"rules":"/abs.md"}}'
+uxl_check "$TEST_TMP/uxl-bad" '확인'
+assert_eq 2 "$uxl_rc" "an invalid ux_writing exits 2"
+assert_contains "$uxl_err" "harness.json: ux_writing.rules" "an invalid ux_writing prints the violation"
+pass "ux-writing lint keeps the default without ux_writing, --doc wins, invalid manifest exits 2 (#445)"
+
+# product_repo: 정본은 기획 저장소의 같은 이름 브랜치(없으면 기본 브랜치)에서 읽기만 하고, 그 ref에 문서가 없으면 미채점이다.
+UXL_PR="$TEST_TMP/uxl-pr"
+UXL_PR_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux-writing/b2b.md"}}'
+mkdir -p "$UXL_PR/acme-product"
+git -C "$UXL_PR/acme-product" init -q
+uxl_doc "$UXL_PR/acme-product/ux-writing/b2b.md" '로그인 → 회원가입' 합니다체
+uxl_doc "$UXL_PR/acme-product/ux-writing/b2c.md" '로그인 → 시작하기' 해요체
+uxl_commit "$UXL_PR/acme-product"
+uxl_manifest "$UXL_PR/acme" "$UXL_PR_JSON"
+git -C "$UXL_PR/acme" init -q
+git -C "$UXL_PR/acme" symbolic-ref HEAD refs/heads/feat/acme
+uxl_check "$UXL_PR/acme" '로그인'
+assert_eq 1 "$uxl_rc" "product_repo canonical document is scored"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '회원가입'" "the product repo HEAD document is applied"
+assert_eq "" "$uxl_err" "an existing product repo prints no warning"
+git -C "$UXL_PR/acme-product" checkout -q -b feat/acme
+uxl_doc "$UXL_PR/acme-product/ux-writing/b2b.md" '로그인 → 로그인하기' 합니다체
+uxl_commit "$UXL_PR/acme-product"
+git -C "$UXL_PR/acme-product" checkout -q -
+uxl_check "$UXL_PR/acme" '로그인'
+assert_contains "$uxl_out" "금지 표현: '로그인' → '로그인하기'" "the same-named product branch wins over HEAD"
+uxl_manifest "$UXL_PR/acme-nodoc" '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"ux_writing":{"rules":"product_repo:ux-writing/none.md"}}'
+uxl_check "$UXL_PR/acme-nodoc" '로그인'
+assert_eq 3 "$uxl_rc" "a missing canonical document is not scored"
+assert_contains "$uxl_out" "미채점" "missing canonical document message"
+assert_contains "$uxl_out" "product_repo:ux-writing/none.md" "missing canonical document names the product_repo path"
+# 기획 저장소 체크아웃 상태와 무관하게 읽는다: 같은 이름 브랜치는 origin 쪽이 먼저, 없으면 origin/HEAD(기본 브랜치).
+UXL_SRC="$UXL_PR/remote-src"
+mkdir -p "$UXL_SRC"
+git -C "$UXL_SRC" init -q
+git -C "$UXL_SRC" symbolic-ref HEAD refs/heads/main
+uxl_doc "$UXL_SRC/ux-writing/b2b.md" '로그인 → 원격기본' 합니다체
+uxl_commit "$UXL_SRC"
+git clone -q "$UXL_SRC" "$UXL_PR/cloned-product"
+git -C "$UXL_PR/cloned-product" checkout -q -b scratch
+uxl_doc "$UXL_PR/cloned-product/ux-writing/b2b.md" '로그인 → 로컬작업' 합니다체
+uxl_commit "$UXL_PR/cloned-product"
+uxl_manifest "$UXL_PR/acme2" '{"product_repo":{"path":"../cloned-product","policy_glob":"p/**"},"ux_writing":{"rules":"product_repo:ux-writing/b2b.md"}}'
+git -C "$UXL_PR/acme2" init -q
+git -C "$UXL_PR/acme2" symbolic-ref HEAD refs/heads/feat/x
+uxl_check "$UXL_PR/acme2" '로그인'
+assert_contains "$uxl_out" "금지 표현: '로그인' → '원격기본'" "without a same-named branch the product default branch (origin/HEAD) is read, not the local checkout"
+git -C "$UXL_SRC" checkout -q -b feat/x
+uxl_doc "$UXL_SRC/ux-writing/b2b.md" '로그인 → 원격같은이름' 합니다체
+uxl_commit "$UXL_SRC"
+git -C "$UXL_PR/cloned-product" fetch -q origin
+uxl_check "$UXL_PR/acme2" '로그인'
+assert_contains "$uxl_out" "금지 표현: '로그인' → '원격같은이름'" "a same-named branch on origin is read without a local branch"
+pass "ux-writing lint reads the product_repo canonical document read-only (#445)"
+
+# 기획 저장소가 이 PC에 없으면 manifest 경고 한 줄 뒤 로컬 기본 경로로 판정하고, 그것도 없으면 미채점(exit 3)이다.
+UXL_MISSING="$TEST_TMP/uxl-missing/acme"
+uxl_manifest "$UXL_MISSING" "$UXL_PR_JSON"
+uxl_check "$UXL_MISSING" '로그인'
+assert_eq 3 "$uxl_rc" "no product repo and no local document is not scored"
+assert_contains "$uxl_out" "미채점" "no product repo and no local document message"
+assert_contains "$uxl_err" "harness.json: product_repo.path: ../acme-product is not a git repository on this machine" "no product repo warns"
+uxl_doc "$UXL_MISSING/.ai-harness/docs/ux-writing.md" '로그인 → 접속' 해요체
+uxl_check "$UXL_MISSING" '로그인'
+assert_eq 1 "$uxl_rc" "no product repo falls back to the local document"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '접속'" "the local fallback document is applied"
+assert_eq 1 "$(grep -c 'product_repo.path' <<<"$uxl_err")" "no product repo warns once"
+pass "ux-writing lint falls back to the local document without the product repo (#445)"
+
+# 드리프트: 정본(기획 저장소)과 로컬 복사본의 공통 절이 다르면 stderr 경고 한 줄, 판정·표·--json은 정본 기준이다.
+uxl_doc "$UXL_PR/acme/.ai-harness/docs/ux-writing.md" '로그인 → 접속' 합니다체
+uxl_check "$UXL_PR/acme" '로그인'
+assert_eq 1 "$uxl_rc" "drift keeps the canonical exit code"
+assert_contains "$uxl_out" "'로그인' → '로그인하기'" "drift keeps the canonical table"
+[[ "$uxl_out" != *"'접속'"* ]] || fail "drift does not score with the local copy"
+assert_contains "$uxl_err" "로컬 복사본 .ai-harness/docs/ux-writing.md가 정본 product_repo:ux-writing/b2b.md과 다릅니다 (금지 표현)" "drift names the differing section"
+assert_contains "$uxl_err" "판정은 정본 기준" "drift says the canonical document decides"
+uxl_check "$UXL_PR/acme" '로그인' --json
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$TEST_TMP/uxl.out" || fail "drift keeps --json valid"
+git -C "$UXL_PR/acme-product" show feat/acme:ux-writing/b2b.md | sed 's/[[:space:]]*$//' >"$UXL_PR/acme/.ai-harness/docs/ux-writing.md"
+printf '%s\n' '' '## 로컬 메모' '- 복사본에만 있는 절' '   ' >>"$UXL_PR/acme/.ai-harness/docs/ux-writing.md"
+uxl_check "$UXL_PR/acme" '로그인'
+assert_eq "" "$uxl_err" "same common sections print no drift warning"
+pass "ux-writing lint warns about local copy drift and scores with the canonical document (#445)"
+
+# 서비스별 정본: 기획 저장소 한 곳의 b2b(합니다체)·b2c(해요체)를 코드 저장소마다 골라 같은 문구에 다른 결과를 낸다.
+uxl_manifest "$UXL_PR/acme-b2b" "$UXL_PR_JSON"
+uxl_manifest "$UXL_PR/acme-b2c" '{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux-writing/b2c.md"}}'
+uxl_check "$UXL_PR/acme-b2b" '저장했어요'
+assert_eq 1 "$uxl_rc" "b2b document flags 해요체"
+assert_contains "$uxl_out" "종결 어미: 합니다체로 통일" "b2b document wants 합니다체"
+uxl_check "$UXL_PR/acme-b2c" '저장했어요'
+assert_eq 0 "$uxl_rc" "b2c document accepts 해요체"
+uxl_check "$UXL_PR/acme-b2c" '저장했습니다'
+assert_contains "$uxl_out" "종결 어미: 해요체로 통일" "b2c document wants 해요체"
+pass "ux-writing lint picks one of several service documents per code repo (#445)"
+
+# Skill 문구: audit은 manifest 위치를 가장 먼저 보고, builder는 기획 저장소 정본이면 복사본 없이 인계한다.
+UXL_AUDIT_DETECT="$(grep -F '**Detection rule**' "$UX_AUDIT")"
+for phrase in 'ux_writing.rules' 'harness-manifest.sh ux-writing'; do
+  assert_contains "$UXL_AUDIT_DETECT" "$phrase" "ux-writing-audit Detection rule: $phrase"
+done
+for phrase in 'ux_writing.rules' '인계 — 기획 저장소' 'ux-writing/b2b.md'; do
+  assert_contains "$(<"$UX_BUILDER")" "$phrase" "ux-writing-builder location: $phrase"
+done
+assert_contains "$(<"$UX_BUILDER")" "do not create the document or a copy in the code repository" "ux-writing-builder makes no local copy for product_repo"
+pass "ux-writing skills follow the manifest location (#445)"
+
 # design_system 위치(#768): design-system-builder는 manifest 위치를 먼저 보고, 기획 저장소 규칙 문서·패키지는 인계하며
 # manifest는 고치지 않는다. tokens.md는 공용 원시값·간격과 제품 모드별 의미 토큰을 나눈다.
 DSL_BUILDER="$(<"$DSB_DIR/SKILL.md")"
