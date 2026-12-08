@@ -742,6 +742,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
 .b-agtask__meta > * { flex: none; }
 .b-agtask__meta > .b-agtask__who, .b-agtask__meta > .ds-chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .b-agtask__meta > .ds-chip { display: block; max-width: 7rem; }
+/* 작업 현황 카드 머리의 세션 계정 칩(이슈 915): 긴 주소가 머리 줄을 밀지 않게 말줄임하고, 전체 주소는 title로 본다. */
+.ds-card__meta > .b-account { display: block; flex: 0 1 auto; min-width: 0; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 제목 바로 옆 원본 상태 칩(이슈 668). 진행 중(indeterminate)만 진행 상태 토큰, 나머지는 중립 칩. */
 .b-agtask__lead { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .b-agtask__status { flex: none; display: block; max-width: 8rem; overflow: hidden; text-overflow: ellipsis; }
@@ -754,6 +756,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
 @media (max-width: 760px) {
   .b-agtask { column-gap: var(--space-2); padding-left: var(--space-3); padding-right: var(--space-3); }
   .b-agtask__meta > .ds-chip { max-width: 4.5rem; }
+  .ds-card__meta > .b-account { max-width: 9rem; }
   /* 좁은 폭에서는 상태 칩이 제목 폭을 빼앗지 않도록 제목 아래 줄로 내린다. */
   .b-agtask__lead { flex-wrap: wrap; row-gap: var(--space-1); }
   .b-agtask__lead > .b-agtitle { flex: 1 1 100%; }
@@ -1473,6 +1476,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (tab === 'all') meta.append(chip(SRC[srcOf(it)] || srcOf(it)));
     else if (tab !== 'autofix' && KIND[it.kind] && KIND[it.kind] !== scopeName(it.project)) meta.append(chip(KIND[it.kind]));
     meta.append(el('span', null, scopeName(it.project)));
+    if (typeof it.account === 'string' && it.account) { const acc = chip(it.account); acc.classList.add('b-account'); acc.title = it.account; meta.append(acc); }
     meta.append(el('span', 'ds-card__when', ago(it.at)));
     c.append(meta);
     const h = el('h3', 'ds-card__title');
@@ -3313,7 +3317,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   function renderSession(it, fresh) {
     const gone = isGone(it.id);
     const gctx = it.group ? `${it.group.title} 묶음의 ${it.group.role === 'coord' ? '내가 시킨 세션' : '작업자'} · ` : '';
-    $('dsub').textContent = `${gctx}${it.term && it.term !== it.title ? it.term + ' · ' : ''}${it.project} · ${KIND[it.kind] || it.kind} · ${it.live === false && it.state === 'idle' ? '끝남' : STATE_KO[it.state] || '상태 모름'}${it.live === false ? ' · 끝난 세션' : ''}`;
+    $('dsub').textContent = `${gctx}${it.term && it.term !== it.title ? it.term + ' · ' : ''}${it.project} · ${KIND[it.kind] || it.kind} · ${it.live === false && it.state === 'idle' ? '끝남' : STATE_KO[it.state] || '상태 모름'}${it.live === false ? ' · 끝난 세션' : ''}${typeof it.account === 'string' && it.account ? ' · ' + it.account : ''}`;
     const body = $('dbody'), foot = $('dfoot');
     if (fresh) {
       offset = 0; topOffset = 0; olderBusy = false; qKey = null; chatLoaded = false;
