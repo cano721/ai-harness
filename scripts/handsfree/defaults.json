@@ -4,6 +4,7 @@
   "tts": false,
   "tts_other_sessions": true,
   "tts_voice": "Yuna",
+  "tts_command": "",
   "tts_rate": 210,
   "tts_max_chars": 220,
   "speech_volume": 1.0,

@@ -285,5 +285,49 @@ class ServerGuardTest(unittest.TestCase):
                          "other host")
 
 
+class TtsCommandTest(unittest.TestCase):
+    """tts_command: say 와 같은 인자(-v 목소리 -r 속도 글)를 받는 다른 읽기 명령. 읽는 중 판단과 멈춤도 그 명령에 닿아야 한다."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp(dir=os.environ.get("TEST_TMP"))
+        self.args = os.path.join(self.dir, "args")
+        self.cmd = os.path.join(self.dir, "fake-say")
+        with open(self.cmd, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\nsleep 5\n' % self.args)
+        os.chmod(self.cmd, 0o755)
+        common.stop_speaking()
+        self.cfg = dict(CFG, tts_command=self.cmd, tts_voice="M1", tts_rate=230, quiet_hours=False)
+
+    def tearDown(self):
+        common.stop_speaking()
+
+    def wait(self, check, sec=3.0):
+        end = time.time() + sec
+        while time.time() < end:
+            if check():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_runs_command_with_say_arguments(self):
+        common.say("스캔 완료", self.cfg)
+        self.assertTrue(self.wait(lambda: os.path.exists(self.args)), "tts_command 가 실행되지 않음")
+        with open(self.args, encoding="utf-8") as f:
+            args = f.read().splitlines()
+        self.assertEqual(args[:4], ["-v", "M1", "-r", "230"])
+        self.assertIn("스캔 완료", args[4])
+
+    def test_speaking_while_command_runs_and_stop_ends_it(self):
+        common.say("길게 읽는 말", self.cfg)
+        self.assertTrue(self.wait(common.is_speaking), "명령이 도는 동안 is_speaking 이 거짓")
+        common.stop_speaking()
+        self.assertTrue(self.wait(lambda: not common.is_speaking()), "stop_speaking 뒤에도 읽는 중")
+        self.assertFalse(os.path.exists(common.SAY_LOCK))
+
+    def test_default_is_empty(self):
+        self.assertEqual(CFG.get("tts_command"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

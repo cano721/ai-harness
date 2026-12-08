@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 
@@ -276,23 +277,43 @@ def say(text, cfg):
             shutil.rmtree(SAY_LOCK, ignore_errors=True)
     except OSError:
         pass
-    script = ('while ! mkdir "$4" 2>/dev/null; do sleep 0.3; done; '
-              'say -v "$1" -r "$2" "$3"; touch "$5"; rmdir "$4"')
+    # 잠금을 쥔 셸이 자기 pid 를 남긴다. say 가 아닌 tts_command 도 읽는 중 판단·멈춤에 잡히게.
+    # 셸은 새 세션의 그룹 리더라 그룹째 멈추면 읽기 명령과 그 자식(재생)까지 멈춘다.
+    script = ('while ! mkdir "$4" 2>/dev/null; do sleep 0.3; done; echo $$ > "$4/pid"; '
+              '"$6" -v "$1" -r "$2" "$3"; touch "$5"; rm -f "$4/pid"; rmdir "$4"')
     subprocess.Popen(
         ["/bin/sh", "-c", script, "handsfree-say",
-         str(cfg.get("tts_voice", "Yuna")), str(cfg.get("tts_rate", 210)), text, SAY_LOCK, SPOKEN_PATH],
+         str(cfg.get("tts_voice", "Yuna")), str(cfg.get("tts_rate", 210)), text, SAY_LOCK, SPOKEN_PATH,
+         str(cfg.get("tts_command") or "say")],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
 
 
+def _say_holder():
+    """잠금을 쥐고 읽는 중인 셸의 pid. 없거나 이미 끝났으면 None."""
+    try:
+        with open(os.path.join(SAY_LOCK, "pid"), encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
 def stop_speaking():
+    holder = _say_holder()
+    if holder:
+        with contextlib.suppress(OSError):
+            os.killpg(holder, signal.SIGTERM)
     subprocess.run(["pkill", "-f", "handsfree-say"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["killall", "say"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     shutil.rmtree(SAY_LOCK, ignore_errors=True)
 
 
 def is_speaking():
+    if _say_holder():
+        return True
     return subprocess.run(["pgrep", "-x", "say"], stdout=subprocess.DEVNULL).returncode == 0
 
 
