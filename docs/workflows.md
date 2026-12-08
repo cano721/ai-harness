@@ -41,6 +41,7 @@
 | 기획 저장소와 연결된 코드 저장소 | `harness.json` `code_repos`: `"workspace"` \| 경로 배열(`kind:"product"` 전용) | 팀(PR) |
 | 코드 저장소가 따르는 기획 저장소 | `harness.json` `product_repo`: `{path, policy_glob, branch:"same-as-code"}`(코드 저장소 전용). 있으면 Preflight가 같은 이름 브랜치의 정책을 먼저 읽고, `domain.md`는 정책 절 포인터와 구현만 적으며, docs-updater가 정책 쪽 변경을 제안한다. 경로가 이 PC에 없으면 경고만 한다(`harness-manifest.sh product-repo`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 | 디자인 시스템 위치: `design_system` | `harness.json` `design_system`: `{rules, package, tokens}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서). 있으면 design-audit·design-screen·design-system-builder가 `## 디자인 점검`보다 먼저 이 위치를 읽는다(`harness-manifest.sh design-system`, [설정](configuration.md#repo-kind)) | 팀(PR) |
+| UX 라이팅 규칙 위치: `ux_writing` | `harness.json` `ux_writing`: `{rules}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서), 생략하면 `.ai-harness/docs/ux-writing.md`. `ux-writing-lint.py`·ux-writing-audit·ux-writing-builder가 이 위치를 읽는다(`harness-manifest.sh ux-writing`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 | 하네스 진입점 위치: `entrypoints` | `harness.json` `entrypoints`: `{claude: ".claude/commands" \| "none"}`(두 종류 공통). `"none"`이면 `.claude/commands/*` 진입점을 만들지 않고 sync가 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled` orphan), AGENTS.md에 러너 직접 시작 명령(`workflow-driver.sh start --workflow ...`)을 싣는다. `.claude-plugin/plugin.json`이 `.claude/commands`를 내보낼 때 init이 묻는다([설정](configuration.md#repo-kind)) | 팀(PR) |
 
 <a id="feature-delivery"></a>
@@ -73,7 +74,7 @@ stateDiagram-v2
     post_merge_verify --> user_decision: 병합 후 검증 실패 (되돌리지 않음)
 ```
 
-1. **계획** — 범위·비범위·검증 케이스·예상 변경 파일·검증 계획을 `Implementation Brief`로 제시합니다. 명시 승인 전에는 코드나 테스트 파일을 수정하지 않습니다. 개인 설정이 `HM_APPROVAL=auto`면 판단이 갈리는 점을 추천안으로 정해 근거와 함께 Brief·PR 본문의 "결정 사항"에 남기고, 사람만 정할 수 있는 것이 없으면 바로 진행합니다. 화면이 바뀌는 작업(Brief의 `ui_scenarios`가 있음)이면 Brief에 `## 디자인` 절(디자인 방향, 재사용할 컴포넌트·토큰, 새로 만들 것)을 더하고, 화면 변경이 없으면 이 절이 없습니다.
+1. **계획** — 범위·비범위·검증 케이스·예상 변경 파일·검증 계획을 `Implementation Brief`로 제시합니다. 명시 승인 전에는 코드나 테스트 파일을 수정하지 않습니다. 개인 설정이 `HM_APPROVAL=auto`면 판단이 갈리는 점을 추천안으로 정해 근거와 함께 Brief·PR 본문의 "결정 사항"에 남기고, 사람만 정할 수 있는 것이 없으면 바로 진행합니다. 화면이 바뀌는 작업(Brief의 `ui_scenarios`가 있음)이면 Brief에 `## 디자인` 절(디자인 방향, 재사용할 컴포넌트·토큰, 새로 만들 것)을 더하고, 화면 변경이 없으면 이 절이 없습니다. 이웃 화면이 없는 새 화면이면 Brief가 시안 2~3개와 추천·추천 이유를 내고, 승인 전에 `design_options` 노드가 시안마다 HTML과 캡처를 실행 디렉터리(`design-options/`, 저장소 밖)에 그려 `## 디자인 시안` 절에 경로를 남깁니다. 사람이 띄운 실행은 결정 대기로 멈춰 시안을 고르게 하고(`resume --decide DESIGN=<KEY>`), 무인 실행은 추천 시안으로 진행하며 선택 이유와 고르지 않은 시안 캡처를 PR 본문 "디자인 시안" 절에 남깁니다. 캡처가 빠지면 사람 판단(`user_decision`)으로 끝납니다.
 2. **구현** — 승인 후 작업을 작고 검증 가능한 delivery slice로 나눕니다. 화면이 바뀌는 작업이면 설치된 `design-screen` 스킬의 절차(디자인 시스템·이웃 화면 먼저 읽기, 기존 토큰·컴포넌트 재사용)를 따르라고 안내하고, 스킬이 없으면 안내만 빠집니다. TDD 강제 프로젝트에서는 Red → Green → Refactor를 지키고, 그 외에는 프로젝트 테스트 정책을 따릅니다.
 3. **검토 루프** — acceptance case와 diff를 검토합니다. blocking finding은 원인별 수정 → targeted/전체 검증 → 재검토로 해소를 확인합니다. 그래프의 수리 한도(`limits.max_repair_attempts`, 기본 10)에 이르거나 제품 결정이 필요하면 추측하지 않고 사용자에게 넘깁니다.
 4. **PR** — `git_policy`가 `pr-only`면 커밋·일반 push·PR 생성까지 하고(PR 도구·검토자는 프로젝트 워크플로의 기본 규칙), `direct`면 커밋·일반 push까지 합니다. force push는 어느 정책에서도 하지 않고, 병합은 [개인 자동화 단계](#delivery-level)가 `merge`·`deploy`일 때 러너만 합니다(아래 [병합](#merge-policy)). 정책이 없으면 이전처럼 커밋하지 않고 끝납니다.

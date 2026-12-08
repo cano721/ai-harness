@@ -511,7 +511,7 @@ assert_contains "$UIR_CONTENT" "포트가 비었다는 것만으로" "ui-review 
 DRIVER_SRC="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
 # 어느 노드 프롬프트가 어느 규칙을 쓰는지: 직전 "You are the <node> node" 기준으로 묶는다.
 rule_nodes() { awk -v rule="\$$1" 'match($0, /You are the [a-z_]+ node/) { node = substr($0, RSTART + 12, RLENGTH - 17) } $0 == rule { print node }' "$ROOT/templates/workflow-driver/workflow-driver.sh" | sort | paste -sd' ' -; }
-assert_eq "measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "measure, reproduce, and ui_review prompts carry the server lifecycle rule"
+assert_eq "design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
 assert_eq "measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot render prompts prefer a production build"
 assert_contains "$DRIVER_SRC" "the tool's background run, not with &, nohup, or setsid" "the runner rule starts servers in the background run"
 assert_contains "$DRIVER_SRC" "Reuse a server already running for this working tree" "the runner rule reuses a running server"

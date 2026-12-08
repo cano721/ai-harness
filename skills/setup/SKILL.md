@@ -92,7 +92,7 @@ $ROOT/scripts/setup.sh update
 
 설치한 스킬마다 `list`의 `env[]`를 본다. `found:null`이고 `required:true`인 키를 하나씩 처리한다. 이미 있는 키도 6단계 연결 확인에서 실패하면 같은 절차로 다시 넣는다.
 
-1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키](#ga-서비스-계정-키), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
+1. **발급 안내** — `issue.url`(있으면 링크), `issue.steps`, `issue.scopes`를 그대로 보여 준다. scope가 있으면 "읽기 전용 scope만 고르세요"를 덧붙인다. 같은 키를 쓰는 스킬이 여럿이면(jira·confluence의 `ATLASSIAN_*`) 한 번만 묻는다. Langfuse는 아래 [Langfuse 키](#langfuse-키), GA는 [GA 서비스 계정 키 또는 개인 로그인](#ga-서비스-계정-키-또는-개인-로그인), Discord 허브는 [Discord 허브 설정](#discord-허브-설정)을 따른다.
 2. **저장 대상** — 2단계에서 고른 도구: Claude Code는 `~/.claude/settings.json`의 `env`, Codex는 `~/.ai-harness/secrets.env`(권한 600).
 3. **비밀 아닌 값**(`secret:false` — base URL·이메일·조직 slug·사이트): 대화로 받아 바로 저장한다.
    ```bash
@@ -128,9 +128,22 @@ Jira 키 세 개(`JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`)는 �
 
 `register.py`는 Claude `settings.json`에 저장하고 `secrets.env`가 있으면 그곳에도 저장한다. `~/.claude`가 없으면(Codex만 사용) `secrets.env`를 만들어 저장한다. 스킬 스크립트는 두 파일을 모두 직접 읽는다. 저장소 종류·경로 규칙은 7단계 사용자 규칙(`key_source`)에 남긴다.
 
-### GA 서비스 계정 키
+### GA 서비스 계정 키 또는 개인 로그인
 
-GA는 토큰이 아니라 서비스 계정 JSON **키 파일**을 쓴다. 경로는 비밀이 아니지만 파일 내용은 비밀이다 — 파일을 Read·`cat`으로 열거나 내용을 대화에 옮기지 않는다.
+GA는 토큰이 아니라 서비스 계정 JSON **키 파일**이나 **gcloud 개인 로그인(Application Default Credentials)**을 쓴다. 어느 쪽인지 먼저 묻는다 — 조직 서비스 계정을 만들 권한이 없거나 혼자 볼 때는 개인 로그인이 간단하다. `GA_KEY_FILE`이 설정돼 있으면 키가 먼저 쓰이고, 둘 다 없으면 `check`가 `no credentials`로 두 방법을 안내한다. 경로는 비밀이 아니지만 키·ADC 파일 내용은 비밀이다 — 파일을 Read·`cat`으로 열거나 내용을 대화에 옮기지 않는다.
+
+**개인 로그인(gcloud ADC)** — `GA_KEY_FILE`은 넣지 않는다. 사용자가 별도 터미널에서 실행한다(브라우저 로그인이 열린다. 이 세션의 Bash로 대신 실행하지 않는다):
+
+```bash
+gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform
+gcloud auth application-default set-quota-project <프로젝트>
+```
+
+1. `<프로젝트>`는 Google Analytics Data API를 사용 설정한 GCP 프로젝트다(API 및 서비스 → 라이브러리에서 사용 설정). 본인에게 그 프로젝트의 `serviceusage.services.use` 권한이 있어야 한다.
+2. GA 관리 → 속성 액세스 관리에 로그인한 본인 구글 계정이 **뷰어** 이상으로 있어야 한다.
+3. 아래 3번(속성 ID)을 저장하고 6단계 연결 확인을 한다. 성공하면 `as`가 `gcloud ADC (user)`로 나온다. `--scopes`를 빼고 로그인했으면 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`가 나오니 같은 명령으로 다시 로그인한다.
+
+**서비스 계정 키**:
 
 1. 발급 안내(`issue.steps` ①~④)를 보여 준다. 조직 공용 서비스 계정이 있으면 관리자에게 키를 받는다. ③ Data API 사용 설정과 ④ GA 속성에 서비스 계정 이메일을 **뷰어**로 추가하는 단계를 빼먹기 쉬우니 짚는다.
 2. 내려받은 파일 경로를 대화로 받아 저장한다. `set`이 서비스 계정 키 형식만 확인하고(내용은 출력하지 않음) `~/.ai-harness/keys/ga.json`(600, 폴더 700)으로 복사한 뒤 그 경로를 `GA_KEY_FILE`로 저장한다:
@@ -238,14 +251,14 @@ $ROOT/scripts/setup.sh team list
 | `HM_SYNC_AUTO` | `0` | 하네스가 플러그인보다 뒤처진 저장소에 `/harness-init --sync`를 백그라운드로 돌려 draft PR을 만든다 |
 | `HM_SYNC_AUTO_MERGE` | `0` | 자동 sync PR 중 기계적으로 검증되는 것(템플릿 그대로 복사한 생성물·`harness.json`만 바뀜, CI 통과, 사람 활동 없음)을 병합한다. `HM_SYNC_AUTO=1`과 함께 쓴다 |
 | `HM_HARVEST_AUTO_MERGE` | `0` | 자동 harvest PR 중 작은 문서 변경이고 worker가 띄운 독립 검토를 통과한 것을 병합한다(검토 1회 LLM 비용). `HM_HARVEST_AUTO=1`과 함께 쓴다 |
-| `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·크기 상한(파일 10·300줄)·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
+| `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
 | `HM_DB_SCAN_GUARD` | `0` | 스키마 조건 없는 information_schema 조회를 Bash 실행 전에 막는다 |
 
 자세한 동작은 해당 docs 문서(`docs/automation.md`의 자동 harvest·자동 sync·자동 병합 절, `docs/guards-and-data.md`의 DB 스캔 가드 절)를 가리킨다. 백그라운드 실행 옵션은 draft PR까지만 하고, 병합은 자동 병합 옵션을 켠 경우에만 한다는 점을 함께 알린다.
 
 자동 병합 옵션을 고르면 세 가지를 더 알린다.
 - 이 설정만으로 동작한다. 저장소 `harness.json`에 허용 스위치를 넣는 팀 PR은 필요 없다(예전 `auto_merge.sync`·`harvest`는 읽지 않는다). 내용 조건과 병합 직전 호스트 조건(사람 활동 없음·CI 통과·head 고정)은 그대로 확인한다.
-- 조정값은 같은 파일의 `HM_AUTO_MERGE_METHOD`(`squash`·`merge`·`default`)·`HM_AUTO_MERGE_SYNC_PARTIAL`·`HM_AUTO_MERGE_REQUIRE_CI`·`HM_AUTO_MERGE_WAIT_HOURS`·`HM_AUTO_MERGE_HARVEST_MAX_FILES`·`HM_AUTO_MERGE_HARVEST_MAX_LINES`·`HM_AUTO_MERGE_ISSUE_MAX_FILES`·`HM_AUTO_MERGE_ISSUE_MAX_LINES`(issue PR 상한, 최대 30·1000)로 바꿀 수 있다. 묻지 않고 기본값을 두며, 사용자가 원할 때만 적는다. 저장소 기준 브랜치에 같은 키(`auto_merge.<key>`)가 있으면 안전한 쪽을 쓴다(`docs/automation.md` 자동 병합 절, `#auto-merge`).
+- 조정값은 같은 파일의 `HM_AUTO_MERGE_METHOD`(`squash`·`merge`·`default`)·`HM_AUTO_MERGE_SYNC_PARTIAL`·`HM_AUTO_MERGE_REQUIRE_CI`·`HM_AUTO_MERGE_WAIT_HOURS`·`HM_AUTO_MERGE_HARVEST_MAX_FILES`·`HM_AUTO_MERGE_HARVEST_MAX_LINES`·`HM_AUTO_MERGE_ISSUE_MAX_FILES`·`HM_AUTO_MERGE_ISSUE_MAX_LINES`(크기 상한, 기본 없음 — 적었을 때만 건다)로 바꿀 수 있다. 묻지 않고 기본값을 두며, 사용자가 원할 때만 적는다. 저장소 기준 브랜치에 같은 키(`auto_merge.<key>`)가 있으면 안전한 쪽을 쓴다(`docs/automation.md` 자동 병합 절, `#auto-merge`).
 - 처음에는 sync만 켜고 지켜본 뒤 넓히기를 권한다. harvest 자동 병합은 팀 에이전트 지침을 사람 검토 없이 바꾸므로 sync가 안정적으로 돈 뒤에 고려한다.
 
 ### 8-0. 워크플로 승인 모드 (선택)
@@ -392,6 +405,31 @@ python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|fal
 `supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지원 호스트는 Orca와 자체 계정 제공자(계정을 하나 이상 등록했을 때)다.
 
 Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 경우에만 자체 계정 제공자를 안내한다: `bash $ROOT/scripts/account-local.sh install`(셸 rc에 PATH 블록을 더하고 `statusLine`을 사용량 기록기로 감싸므로 **사용자가 직접 실행하게 하고 대신 실행하지 않는다**), 그다음 보드 하네스 설정 → 개인에서 계정 등록, 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더> claude` 뒤 `/login`. 제거는 `account-local.sh uninstall`. 상세는 `docs/configuration.md#account-local`.
+
+### 8-7. 덮어도 계속 돌리기 keep-awake (선택, macOS)
+
+러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 한다. 시스템 sudoers에 규칙을 더하므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
+
+```bash
+$ROOT/scripts/setup.sh keep-awake status
+```
+
+macOS가 아니면(`지원하지 않습니다` 안내) 이 항목을 건너뛴다 — Linux·Windows는 지원하지 않는다. `installed`가 true면 설치돼 있다고 알리고 지울지만 묻는다.
+
+물을 때 함께 알린다.
+- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`, 모두 끝나면 `0`으로 되돌린다(최대 60초 늦다). `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
+- 허용 범위: `/etc/sudoers.d/ai-harness-keep-awake`에 아래 두 명령만 비밀번호 없이 허용한다(`visudo -cf` 검증 뒤 0440 root:wheel로 설치).
+  - `/usr/bin/pmset -a disablesleep 0`
+  - `/usr/bin/pmset -a disablesleep 1`
+- 안전장치: 배터리가 20% 미만(`HM_KEEP_AWAKE_MIN_BATTERY`)이거나 `pmset -g therm`에 과열 경고가 있으면 러너가 돌아도 되돌린다. 재부팅·감시 중단 뒤 로그인하면 남은 설정을 정리한다. ai-harness가 켠 것만 끄고 다른 도구가 켠 설정은 건드리지 않는다.
+
+고르면 sudo 비밀번호가 필요하므로 **사용자가 자기 터미널에서 직접 실행하게 안내하고 에이전트가 대신 실행하지 않는다:**
+
+```bash
+bash $ROOT/scripts/setup.sh keep-awake install    # 지우기: bash $ROOT/scripts/setup.sh keep-awake remove
+```
+
+결과 `action`은 `installed`·`updated`·`unchanged`·`removed`·`absent`, 같은 이름의 표식 없는 파일이 있으면 `skipped`와 `detail` `foreign`(건드리지 않는다). `remove`는 켜 둔 설정을 되돌리고 LaunchAgent와 ai-harness가 설치한 sudoers 조각만 지운다. 상세는 `docs/configuration.md#keep-awake`.
 
 ## 디자인 스킬 (`design`)
 
