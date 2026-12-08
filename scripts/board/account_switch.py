@@ -29,6 +29,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
   세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818).
+- 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 1시간 동안
+  쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개 대상은 이 실행기 몫이다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import fcntl, json, os, re, subprocess, sys, tempfile, time, uuid
@@ -665,7 +667,29 @@ def _run_locked(cfg, host, d, now):
     if cfg["resume"] and controller and st.get("switch_id") and not switched:
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
+    if switched and cfg["resume"] and controller and _watches_dialogs(controller):
+        spawn_owner_watch(st["switch_id"], d)
     return 0
+
+
+def _watches_dialogs(controller):
+    return type(controller).dialog_refs is not account_host.SessionController.dialog_refs
+
+
+def spawn_owner_watch(switch_id, d=None):
+    """전환 뒤 쉬던 세션의 확인 창 감시(account_owner_watch.py, #934)를 분리된 프로세스로 띄운다. state.json을 쓴 뒤에 부른다 —
+    감시가 새 switch_id를 읽는다. 띄우지 못해도 전환은 막지 않는다. HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG(테스트)가 있으면 띄우지 않고 기록만 한다."""
+    log = os.environ.get("HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG")
+    try:
+        if log:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(switch_id + "\n")
+            return
+        subprocess.Popen([sys.executable, os.path.join(DIR, "account_owner_watch.py"), "--switch-id", switch_id],
+                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+    except (OSError, ValueError):
+        pass
 
 
 def revert_on_disable(prev_cfg, new_cfg, host, d=None):

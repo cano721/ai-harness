@@ -297,6 +297,26 @@ class WindowTest(Harness):
         self.heard("시간이 지나")
 
 
+class WakeReplyTest(Harness):
+    """호출어만 부르면 기본은 짧은 소리, wake_reply 가 있으면 그 말로 대답하고 다음 말을 기다린다."""
+
+    def test_default_is_beep_only(self):
+        self.hear("헤이 클로드")
+        self.assertEqual(self.said, [])
+        self.assertIn("Pop", self.beeps)
+
+    def test_reply_is_spoken_and_window_opens(self):
+        self.cfg["wake_reply"] = ["네, 말씀하세요"]
+        self.hear("헤이 클로드")
+        self.heard("네, 말씀하세요")
+        self.assertGreater(listener.mem["armed_until"], 0)
+        self.hear("PR 올려 줘")
+        self.assertTrue(self.sent, "대답 뒤 호출어 없는 다음 말이 보내지지 않음")
+
+    def test_default_value(self):
+        self.assertEqual(DEFAULTS.get("wake_reply"), [])
+
+
 class AliasTest(Harness):
     def setUp(self):
         Harness.setUp(self)
