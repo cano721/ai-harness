@@ -16,7 +16,7 @@ JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
   - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를
     git show로 읽기만 한다.
     기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
-    로컬 기본 경로에 복사본도 있으면 공통 절(말투·문체·원칙·용어집·금지 표현)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
+    로컬 기본 경로에 복사본도 있으면 공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
 
 종료 코드: 0 위반 없음, 1 위반 있음, 2 잘못된 인자 또는 manifest 위반, 3 규칙 문서 없음(미채점).
 """
@@ -30,8 +30,10 @@ import sys
 
 DEFAULT_DOC = ".ai-harness/docs/ux-writing.md"
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-# 정본과 로컬 복사본의 드리프트를 비교하는 공통 절(section_key로 정규화한 이름)
-COMMON_SECTIONS = ("말투", "문체", "원칙", "용어집", "금지 표현")
+# 문체 절에서 린터가 읽는 종결 어미 줄
+STYLE_LINE = re.compile(r"^\s*[-*]\s*(종결\s*어미|sentence\s*ending)\s*:\s*([^<\s]+)", re.I)
+# 정본과 로컬 복사본의 드리프트를 비교하는 공통 절: (section_key로 정규화한 이름, 비교할 줄 필터 — None이면 절 전체)
+COMMON_SECTIONS = (("말투", None), ("문체", STYLE_LINE), ("원칙", None), ("용어집", None), ("금지 표현", None))
 HANGUL = re.compile(r"[가-힣]")
 LETTER = re.compile(r"[A-Za-z가-힣]")
 QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'|`([^`]*)`")
@@ -129,7 +131,7 @@ def parse_doc_text(text):
 
     style = None
     for line in pick("문체", "language and style", "style"):
-        m = re.match(r"^\s*[-*]\s*(종결\s*어미|sentence\s*ending)\s*:\s*([^<\s]+)", line, re.I)
+        m = STYLE_LINE.match(line)
         if m:
             style = STYLE_ALIASES.get(m.group(2).strip().lower())
     return {"terms": terms, "style": style, "excludes": excludes}
@@ -559,13 +561,14 @@ def product_doc(root, product_path, rel):
     return True, (res.stdout if res.returncode == 0 else None)
 
 
-def section_body(lines):
-    return [line.rstrip() for line in lines if line.strip()]
+def section_body(lines, line_filter=None):
+    return [line.rstrip() for line in lines if line.strip() and (line_filter is None or line_filter.match(line))]
 
 
 def warn_drift(canonical, local, label):
     a, b = split_sections(canonical), split_sections(local)
-    differ = [key for key in COMMON_SECTIONS if section_body(a.get(key, [])) != section_body(b.get(key, []))]
+    differ = [key for key, line_filter in COMMON_SECTIONS
+              if section_body(a.get(key, []), line_filter) != section_body(b.get(key, []), line_filter)]
     if differ:
         sys.stderr.write(f"ux-writing: 로컬 복사본 {DEFAULT_DOC}가 정본 {label}과 다릅니다 ({', '.join(differ)})"
                          " — 판정은 정본 기준\n")

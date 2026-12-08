@@ -797,6 +797,38 @@ uxl_check "$UXL_PR/acme" '로그인'
 assert_eq "" "$uxl_err" "same common sections print no drift warning"
 pass "ux-writing lint warns about local copy drift and scores with the canonical document (#445)"
 
+# 드리프트 비교 줄(#907): 문체 절은 린터가 읽는 '종결 어미:' 줄만 비교한다. 저장소별 예외 줄만 다르면 경고하지 않는다.
+UXL_CANON="$TEST_TMP/uxl-canon.md"
+UXL_LOCAL="$UXL_PR/acme/.ai-harness/docs/ux-writing.md"
+git -C "$UXL_PR/acme-product" show feat/acme:ux-writing/b2b.md >"$UXL_CANON"
+awk '{print} /^- 종결 어미:/{print "- 해요체 예외: src/admin/**"}' "$UXL_CANON" >"$UXL_LOCAL"
+grep -qF -- '- 해요체 예외: src/admin/**' "$UXL_LOCAL" || fail "fixture adds the style exception line"
+uxl_check "$UXL_PR/acme" '로그인'
+assert_eq "" "$uxl_err" "a style exception line alone prints no drift warning"
+pass "ux-writing drift ignores repo-specific lines in the style section (#907)"
+
+# 드리프트 비교 줄(#907): '종결 어미:' 줄이 다르면 절 이름 문체로 경고하고, 판정은 정본(합니다체) 기준이다.
+sed 's/종결 어미: 합니다체/종결 어미: 해요체/' "$UXL_CANON" >"$UXL_LOCAL"
+uxl_check "$UXL_PR/acme" '저장했어요'
+assert_eq 1 "$uxl_rc" "a differing sentence ending keeps the canonical verdict"
+assert_contains "$uxl_out" "종결 어미: 합니다체로 통일" "a differing sentence ending scores with the canonical style"
+assert_contains "$uxl_err" "다릅니다 (문체)" "a differing sentence ending names the style section"
+pass "ux-writing drift compares the sentence ending line of the style section (#907)"
+
+# 드리프트 비교 줄(#907): 다른 공통 절(용어집)이 다르면 그 절 이름으로 경고한다(기존 동작).
+cp "$UXL_CANON" "$UXL_LOCAL"
+printf '%s\n' '## 용어집' '- 회원 → 고객' >>"$UXL_LOCAL"
+uxl_check "$UXL_PR/acme" '로그인'
+assert_contains "$uxl_err" "다릅니다 (용어집)" "a differing glossary names the glossary section"
+pass "ux-writing drift still compares whole common sections (#907)"
+
+# 공통 절 표현(#907): 린터 docstring·audit·builder 스킬이 비교 대상을 같은 글자로 적는다.
+UXL_COMMON='공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)'
+for file in "$UX_AUDIT" "$UX_BUILDER" "$UX_LINT"; do
+  assert_contains "$(<"$file")" "$UXL_COMMON" "common section wording: ${file#"$ROOT"/}"
+done
+pass "ux-writing drift wording matches across the linter and skills (#907)"
+
 # 서비스별 정본: 기획 저장소 한 곳의 b2b(합니다체)·b2c(해요체)를 코드 저장소마다 골라 같은 문구에 다른 결과를 낸다.
 uxl_manifest "$UXL_PR/acme-b2b" "$UXL_PR_JSON"
 uxl_manifest "$UXL_PR/acme-b2c" '{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux-writing/b2c.md"}}'
