@@ -96,6 +96,7 @@ workflow-publish-auto
 workflow-publish-ci-state
 workflow-stop
 workflow-wait
+workflow-abandon
 workflow-feature-claude
 workflow-polish-layout-sibling
 workflow-release-deploy

@@ -8,6 +8,16 @@
 
 ## Unreleased
 
+## v0.121.0 (2026-12-08)
+### 새 기능
+
+- **더 이어 가지 않는 실행을 `abandon`으로 끝낼 수 있습니다** — `workflow-driver.sh abandon [--run <id>] --reason "<사유>"`가 에이전트를 부르지 않고 실행을 `abandoned`로 표시하고 사유와 시각을 이력에 남깁니다. 실행 폴더와 이력은 그대로 남고, `status`·`ps`·보드는 그 실행을 끝난 것으로 보이며 `resume`·`approve`·`revise`는 거부합니다. 실행 중인 러너는 먼저 `stop`으로 멈춰야 하고, worktree를 이미 지운 실행도 `--run <id>`로 가리킬 수 있습니다. (#431)
+- handsfree 읽어 주기를 macOS `say` 대신 다른 명령으로 낼 수 있다. `~/.ai-harness/handsfree/config.json` 의 `tts_command` 에 `say` 와 같은 인자(`-v <목소리> -r <속도> <글>`)를 받는 실행 파일 경로를 적으면 그 명령으로 읽고, 읽는 중 판단과 "조용" 멈춤도 그 명령에 닿는다. 로컬 신경망 TTS 로 바꿀 때 쓴다. 비우면 지금처럼 `say` 다 (#928)
+
+### 버그 수정
+
+- **여러 줄 검사 명령을 줄마다 나눠 돌리지 않는다** — 그래프 러너가 `--check`·review·polish처럼 형식 검사를 거치지 않고 들어온 여러 줄 검사 명령(`if …; then … fi` 등)을 줄마다 따로 `bash -c`로 돌려 문법 오류(exit 2)로 실패하고 repair로 가던 것을 고쳐, 항목 하나를 통째로 한 번 실행하고 결과에 원래 명령 전체를 남깁니다. Brief·release plan의 여러 줄 항목은 지금처럼 승인 전에 거부합니다. (#549)
+
 ## v0.120.0 (2026-12-08)
 ### 새 기능
 
@@ -16,10 +26,22 @@
 - ga: 서비스 계정 키가 없으면 gcloud 개인 로그인(Application Default Credentials)으로 GA를 조회한다. `gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform`로 로그인하면 되고, 어느 인증도 없으면 두 방법을 안내하고 exit 2로 끝난다. #884
 - `scripts/framework-traps.sh --root <dir>`가 Spring 설정에서 기본 트랜잭션 매니저로 등록된 `ChainedTransactionManager`(`@Primary` 또는 빈 이름 `transactionManager`)를 찾아 함정 id와 설정 파일 경로를 JSON으로 낸다. 함정 정의는 `scripts/framework-traps/<id>.json` 한 파일씩이다 (#885)
 - **macOS에서 러너가 도는 동안 노트북을 덮어도 잠들지 않게 할 수 있다** — `/ai-harness:setup`의 keep-awake를 고르면 러너가 하나라도 도는 동안 `pmset -a disablesleep 1`을 걸고, 러너가 모두 끝나거나 배터리 20% 미만·과열이면 자동으로 되돌리며, 재부팅 뒤 로그인하면 남은 설정을 정리합니다. sudoers에는 `pmset -a disablesleep 0|1` 두 명령만 허용하고 제거는 `setup.sh keep-awake remove`입니다. 고르지 않으면 아무것도 설치되지 않으며 Linux·Windows는 지원하지 않습니다. (#888)
+- **도입 효과 비교에 대조군을 붙일 수 있습니다** — `impact.sh compare --control`이 같은 데이터 폴더에서 하네스(`.ai-harness/harness.json`·하네스 AGENTS.md)가 없는 다른 프로젝트의 세션을 대상 프로젝트의 "후" 기간과 같은 날짜 범위로 모아, 교정·작업 시간 지표를 모델별로 나눠 대조군과의 차이를 `control`에 냅니다. 대조군 세션이 20개 미만이면(전체 또는 모델별) `low_sample`을 적고 차이는 내지 않습니다. 대조군 프로젝트 경로는 출력에 넣지 않고 수만 냅니다. `--control`이 없으면 출력은 그대로입니다. (#871)
+- 러너 요약 상태 표시줄(`runner-statusline.sh on`)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. `~/.ai-harness/config`의 `HM_STATUSLINE_ACCOUNT=0`으로 끕니다. 하네스 설정 > 개인에서 상태를 볼 수 있습니다. (#912)
+- 보드 하네스 설정 > 개인에서 폴더별로 Claude 계정을 고정할 수 있습니다. 규칙 폴더 아래와 그 저장소의 worktree에서 claude를 띄우면 고정한 계정으로 실행되고, 끄면 shim과 rc 블록이 지워집니다 (#913)
+- 보드 작업 현황 카드와 세션 상세 머리에 그 세션이 쓰는 Claude 계정(설정 폴더에 로그인한 이메일)을 표시합니다. 계정을 읽지 못하면 표시하지 않습니다. (#915)
 
 ### 동작 변경
 
 - 그래프 러너: 승인 전에 Bash를 쓰는 노드(bug-fix 재현, review 검사, polish 측정 등)가 돈 실행은 대화의 "승인"을 받지 않고 터미널 `approve`로만 승인한다. 안내 문구가 이유를 알린다. #894
+- **워크플로 러너의 publish가 커밋 squash·push·PR 생성/조회를 모델 대신 직접 실행합니다** — 모델은 PR 제목·본문·커밋 메시지만 JSON으로 냅니다. `git worktree`에서 codex로 돌려도 PR까지 가고, 인증·git 메타데이터 쓰기 실패는 `publish_failed` 사유에 원인과 함께 남습니다. (#309)
+- 자동 병합의 독립 리뷰가 diff를 프롬프트에 넣지 않고 임시 파일로 넘겨 끝까지 나눠 읽게 한다. 2000줄을 넘는 PR도 리뷰 없이 탈락(`diff_too_large`)하지 않는다. 끝까지 읽었다는 증명으로 diff 파일에 약 1000줄마다와 끝에 넣은 확인 마커를 pass 판정 줄에 모두 적어야 하고, 판정 줄이 없거나 마커가 빠지면 지금처럼 사람에게 넘어간다(`no_verdict`). 리뷰 예산(`HM_AUTO_MERGE_REVIEW_BUDGET_USD`)은 숫자를 적었을 때만 걸고(기본 없음), 시간 제한(`HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC`)을 적지 않으면 600초 + diff 100줄당 30초다 (#916)
+- 기준 브랜치가 움직여 PR이 뒤처지면 사람에게 넘기지 않고 GitHub에서 브랜치를 갱신해 새 head로 다시 판정한다. 대기열에 넣을 때(`head_not_on_base`)와, 대기 중 호스트가 뒤처졌다고 하거나(`BEHIND`) 병합이 그 이유로 거절될 때 모두 그렇다. 갱신은 보호 경로 등 내용 조건을 먼저 통과하고 호스트의 PR이 판정한 그 PR(같은 head·대상 브랜치)일 때만 한다. 새 head도 내용 조건과 CI를 다시 거치고, PR 변경분이 리뷰한 것과 바이트 같을 때만 독립 리뷰를 재사용한다. 충돌은 `head_not_on_base:conflict`, PR당 5회를 넘으면 `head_not_on_base:update_limit`으로 사람에게 넘기고, Bitbucket은 지금처럼 사람에게 넘긴다 (#916)
+- `HM_HARVEST_AUTO_BUDGET_USD=unlimited`면 자동 harvest·sync 실행에 비용 상한을 걸지 않는다. 기본값 5는 그대로다 (#916)
+
+### 버그 수정
+
+- 계정 자동 전환 뒤 재개가 Claude Code의 '다른 계정 세션' 확인 창에 막히던 문제를 고쳤습니다. 두 계정의 조직이 같으면 '복사 후 계속'을 골라 다시 보내고, 조직이 다르거나 모르면 창을 그대로 두고 이력에 이유를 남깁니다 (#919)
 
 ## v0.119.0 (2026-12-08)
 ### 업데이트 후 해야 할 일

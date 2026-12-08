@@ -91,6 +91,9 @@
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 #   - 진행 조회(#809): ps는 저장소와 무관하게 runs 루트의 모든 런을 한 줄씩 읽기만 하고, status는 노드·마지막 활동 경과와 정체(quiet) 경고를,
 #     watch --once는 끝나는 진행 조회를 준다. merge·sync_base는 호스트·원격을 기다리는 동안 wait_note로 대기 줄을 남긴다.
+#   - 포기(abandon, #431): 더 이어 가지 않는 실행을 에이전트·네트워크 없이 abandoned로 끝내고 사유·시각을 .abandoned와 이력에 남긴다.
+#     프로세스를 끄지 않고(살아 있는 러너는 stop 먼저) 저장소 작업 트리도 읽거나 쓰지 않는다. 실행 폴더와 이력은 그대로 남고,
+#     resume·approve·revise는 abandoned 실행을 2로 거부한다. --run <id>는 저장소(worktree)가 사라진 실행도 runs 루트에서 찾는다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
 set -euo pipefail
 
@@ -146,6 +149,10 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
+  abandon [--run <id>] --reason "<사유>"                더 이어 가지 않는 실행을 abandoned로 끝낸다. 에이전트를 부르지 않고 프로세스·저장소를 건드리지 않으며,
+                                                        사유와 시각을 상태(.abandoned)와 이력에 남긴다. 실행 폴더와 이력은 그대로 둔다. 그 뒤 resume·approve·revise는 2로 거부한다.
+                                                        실행 중인 러너는 먼저 stop으로 멈춘다. --run <id>가 이 저장소의 실행이 아니거나 저장소(worktree)가 사라졌으면
+                                                        runs 루트(HM_FEATURE_RUNS_DIR) 전체에서 그 id를 찾는다(둘 이상이면 후보를 내고 2)
   wait    [--timeout <초>]                              분리해 띄운 러너가 끝날 때까지 상태에 기록된 러너 프로세스로 기다린다(HM_WAIT_POLL_SECONDS 간격, 기본 2).
                                                         끝나면 "run <id> · <status> · <message>" 한 줄을 내고 러너와 같은 코드로 끝난다. 이미 끝난 런은 바로,
                                                         러너 없이 running이면 stale로 보고 기다리지 않는다. pgrep -f·명령줄 패턴으로 기다리지 않는다
@@ -177,7 +184,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
         분리 감시(watch-target-ci)에 맡기고 끝난다.
   최종 관문: feature·bug-fix 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
-exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단 · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
+exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단·abandoned · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
+exit(abandon): 0 abandoned로 끝냄 · 2 --reason 없음·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
 exit(stop): 0 멈춤(이미 끊긴 런은 stopped로만 기록) · 2 런이 없거나 실행 중이 아님. 실행 중인 런에 resume·approve·revise는 2로 거부한다
 exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인·결정 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
 EOF
@@ -279,7 +287,9 @@ fi
 
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop ]] || { printf -- '--reason is an option of stop\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon ]] || { printf -- '--reason is an option of stop and abandon\n' >&2; exit 2; }
+# abandon(#431)은 사유가 이력·지표의 근거라 빈 사유를 받지 않는다. 상태를 읽기 전에 본다.
+[[ "$CMD" != abandon || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs --reason "<why this run is not continued>"\n' >&2; exit 2; }
 # 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
 [[ ${#DECIDES[@]} -eq 0 || "$CMD" == resume ]] || { printf -- '--decide is an option of resume (answers to the decisions a run waits for)\n' >&2; exit 2; }
 [[ -z "$DECIDED_BY" || ${#DECIDES[@]} -gt 0 ]] || { printf -- '--decided-by goes with --decide\n' >&2; exit 2; }
@@ -310,6 +320,14 @@ runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된
   if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
     && [[ "$(proc_lstart "$pid")" == "$(if (($#)); then printf '%s' "$2"; else state '.process.lstart // ""'; fi)" ]]
+}
+child_alive() { # [pgid lstart — 방금 상태에서 읽은 값] → 기록된 노드 자식 그룹이 살아 있으면 0. 러너만 밖에서 죽으면(그룹 SIGKILL·터미널 닫힘) 이 그룹은 고아로 남아 작업 트리를 계속 쓴다.
+  local g l
+  if (($#)); then g="$1"; else g="$(state '.process.child_pgid // ""')"; fi
+  [[ -n "$g" ]] && kill -0 -- "-$g" 2>/dev/null || return 1
+  # 리더가 살아 있으면 시작 시각으로 같은 그룹인지 본다. 리더가 끝났어도 그룹이 남아 있는 동안 그 ID는 다시 쓰이지 않는다.
+  l="$(proc_lstart "$g")"
+  [[ -z "$l" || "$l" == "$(if (($#)); then printf '%s' "$2"; else state '.process.child_lstart // ""'; fi)" ]]
 }
 # revise 전용(#505): ps가 시작 시각을 주지 못하는 환경(샌드박스)에서는 kill -0만으로 살아 있다고 본다. 죽었다고 보면 revise의
 # 즉시 경로가 살아 있는 러너의 상태를 덮는다. 시작 시각이 읽히는데 기록과 다르면(PID 재사용) runner_alive처럼 없다고 본다.
@@ -467,7 +485,16 @@ if [[ -n "$GUARD_FILE" ]]; then
   [[ -n "$GUARD_JSON" ]] \
     || { printf -- '--guard needs a JSON object with allow, disallow, unset_env (arrays of one-line strings), settings (object), branch_prefix (like fix/), and an optional pr_tool (absolute path without spaces)\n' >&2; exit 2; }
 fi
-REPO="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || { printf 'not a git repository: %s\n' "$REPO" >&2; exit 2; }
+# abandon --run <id>(#431)는 저장소(worktree)가 사라진 실행도 끝낼 수 있어야 한다. 저장소를 풀지 못하면 REPO를 비우고 아래에서 runs 루트로 찾는다.
+if repo_top="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)"; then
+  REPO="$repo_top"
+elif [[ "$CMD" == abandon && -n "$RUN_ID" ]]; then
+  REPO=""
+else
+  printf 'not a git repository: %s\n' "$REPO" >&2
+  exit 2
+fi
+unset repo_top
 
 # 되돌림 검사(#601): head가 base의 최근 변경을 옛 내용으로 되돌리거나(규칙 a) base에 최근 추가된 남의 changelog.d 조각을 지웠는지(규칙 b).
 # soft reset·오래된 작업 트리로 만든 커밋은 부모가 최신이라 merge-base 기준 검사로는 보이지 않는다(#594).
@@ -529,10 +556,33 @@ fi
 [[ -z "$REVERT_BASE$REVERT_SINCE$REVERT_ISSUES" ]] || { printf -- '--base, --since, and --issue are options of revert-check\n' >&2; exit 2; }
 
 # 실행 상태는 저장소 밖에 둔다. 저장소 안에 쓰면 읽기 전용 노드의 지문 비교가 무의미해진다.
-RUNS_DIR="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}/$(basename "$REPO")-$(printf '%s' "$REPO" | git hash-object --stdin | cut -c1-8)"
-# 프롬프트·세션 로그에 코드가 담긴다. 실행 디렉토리는 본인만 읽는다.
-mkdir -p "$RUNS_DIR"
-chmod 700 "$RUNS_DIR" 2>/dev/null || true
+RUNS_ROOT="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}"
+RUNS_DIR=""
+if [[ -n "$REPO" ]]; then
+  RUNS_DIR="$RUNS_ROOT/$(basename "$REPO")-$(printf '%s' "$REPO" | git hash-object --stdin | cut -c1-8)"
+  # 프롬프트·세션 로그에 코드가 담긴다. 실행 디렉토리는 본인만 읽는다.
+  mkdir -p "$RUNS_DIR"
+  chmod 700 "$RUNS_DIR" 2>/dev/null || true
+fi
+# abandon --run <id>(#431): 그 실행이 이 저장소의 실행 폴더에 없으면(저장소가 사라졌거나 다른 저장소의 실행) runs 루트 전체에서 id로 찾는다.
+# 저장소 경로 해시로만 찾으면 worktree를 지운 뒤 남은 실행을 가리킬 수 없다. abandon은 저장소를 읽지 않으므로 ps처럼 저장소와 무관해도 된다.
+if [[ "$CMD" == abandon && -n "$RUN_ID" ]] && [[ -z "$RUNS_DIR" || ! -f "$RUNS_DIR/$RUN_ID/state.json" ]]; then
+  abandon_found=()
+  if [[ "$RUN_ID" != */* ]]; then
+    for abandon_state in "$RUNS_ROOT"/*/"$RUN_ID"/state.json; do
+      [[ ! -f "$abandon_state" ]] || abandon_found+=("$(dirname "$abandon_state")")
+    done
+  fi
+  case "${#abandon_found[@]}" in
+    0) printf 'run not found: %s (no run with this id under %s)\n' "$RUN_ID" "$RUNS_ROOT" >&2; exit 2 ;;
+    1) RUNS_DIR="$(dirname "${abandon_found[0]}")" ;;
+    *)
+      printf 'run %s is in more than one run folder; nothing was abandoned. Pass --repo <its repository> to pick one:\n' "$RUN_ID" >&2
+      printf '  %s\n' "${abandon_found[@]}" >&2
+      exit 2 ;;
+  esac
+  unset abandon_found abandon_state
+fi
 # Claude Code는 자기 설정 디렉터리(~/.claude, CLAUDE_CONFIG_DIR) 안의 파일을 무인 세션이 고치거나 읽지 못하게 막는다.
 # 저장소나 실행 폴더가 그 안이면 fix 세션의 Edit·캡처 Read가 모두 거부돼 "fix changed nothing"으로 수리 횟수만 쓴다(#411).
 claude_config_dir_of() { # path → stdout: 그 경로를 품은 Claude 설정 디렉터리(아니면 1)
@@ -783,6 +833,38 @@ case "$WORKFLOW" in
   release) GRAPH_NAME=release-graph.json TEMPLATE=release BRIEF_TITLE="Release plan" UI_UNVERIFIED="release" ;;
   plan) GRAPH_NAME=product-plan-graph.json TEMPLATE=product-plan BRIEF_TITLE="Plan gate" UI_UNVERIFIED="plan" ;;
 esac
+# abandon(#431): 더 이어 가지 않는 실행을 끝남으로 표시한다. 에이전트·네트워크를 부르지 않고 프로세스를 끄지 않으며,
+# 저장소가 사라졌을 수 있어 작업 트리·그래프·기준점(save_baseline)도 읽지 않는다 — 그래서 그래프를 읽기 전에 끝난다.
+# 프로세스를 끄는 길은 stop 하나다: 러너나 노드 자식 그룹이 살아 있으면 거부한다. 끝난 실행(done·fix_list)과 이미 abandoned인 실행은
+# 결과·처음 사유를 덮지 않게 거부한다. 이력 항목은 기존 {from, outcome, to, at}에 reason만 더한다.
+abandon_run() { # reason — 위에서 읽은 run_status·run_node·run_pid 등을 쓴다
+  local reason="${1//$'\n'/ }"
+  case "$run_status" in
+    abandoned)
+      printf 'run %s is already abandoned (%s)\n' "$RUN_ID" "$(state '"\(.abandoned.at // ""): \(.abandoned.reason // "")"')" >&2
+      exit 2 ;;
+    done|fix_list)
+      printf 'run %s already finished (status %s); nothing to abandon\n' "$RUN_ID" "$run_status" >&2
+      exit 2 ;;
+  esac
+  if runner_alive "$run_pid" "$run_lstart"; then
+    printf 'run %s is running (pid %s); stop it first: stop --run %s\n' "$RUN_ID" "$run_pid" "$RUN_ID" >&2
+    exit 2
+  fi
+  if child_alive "$run_child_pgid" "$run_child_lstart"; then
+    printf 'run %s: the runner is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$RUN_ID" "$run_child_pgid" "$RUN_ID" >&2
+    exit 2
+  fi
+  state_set '.abandoned = {node: .node, at: $t, reason: $r, from_status: (.status // "")} | .status = "abandoned" | del(.process)
+    | .history += [{from: .node, outcome: "abandoned", to: .node, at: $t, reason: $r}]' --arg t "$(now_utc)" --arg r "$reason"
+  log "abandoned run $RUN_ID at $run_node: $reason"
+  printf 'abandoned run %s at %s\n' "$RUN_ID" "$run_node"
+  exit 0
+}
+if [[ "$CMD" == abandon ]]; then
+  [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+  abandon_run "$REASON"
+fi
 # 고칠 항목 선택은 polish의 고칠 목록에만 있다.
 [[ -z "$SELECT" || ( "$CMD" == revise && "$WORKFLOW" == polish ) ]] \
   || { printf -- '--select is an option of revise --workflow polish\n' >&2; exit 2; }
@@ -845,6 +927,7 @@ node_attrs() { # node → stdout "<write> <browser> <network> <commands> <reads_
 
 # 실행 상태 → 러너가 그 상태로 끝날 때의 종료 코드. finish·승인 대기·stop 신호·wait이 모두 이 표 하나를 쓴다(#704).
 # stopped·stale은 미완료와 같은 다음 행동(resume)이라 30, 표에 없는 상태(user_decision·baseline_changed·종착 노드 이름)는 사람 판단 20이다.
+# abandoned(#431)도 20이다 — 성공(0)도 resume 대상(30)도 아니고 사람이 내린 종료 판단이다.
 # 기준점 경고(baseline_warn)는 상태를 바꾸지 않고 baseline_changed의 코드(20)로만 끝난다.
 status_exit_code() { # status → stdout: 종료 코드
   case "$1" in
@@ -1404,16 +1487,8 @@ check_baseline() {
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
 }
 
-# 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive는 ps 분기 앞(파일 위쪽)에 있다.
+# 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive·child_alive는 ps 분기 앞(파일 위쪽)에 있다.
 # stop은 이 기록에 있는 프로세스만 끈다. 패턴 kill(pkill -f 등)은 같은 머신의 다른 런·세션까지 끈다(#495).
-child_alive() { # [pgid lstart — 방금 상태에서 읽은 값] → 기록된 노드 자식 그룹이 살아 있으면 0. 러너만 밖에서 죽으면(그룹 SIGKILL·터미널 닫힘) 이 그룹은 고아로 남아 작업 트리를 계속 쓴다.
-  local g l
-  if (($#)); then g="$1"; else g="$(state '.process.child_pgid // ""')"; fi
-  [[ -n "$g" ]] && kill -0 -- "-$g" 2>/dev/null || return 1
-  # 리더가 살아 있으면 시작 시각으로 같은 그룹인지 본다. 리더가 끝났어도 그룹이 남아 있는 동안 그 ID는 다시 쓰이지 않는다.
-  l="$(proc_lstart "$g")"
-  [[ -z "$l" || "$l" == "$(if (($#)); then printf '%s' "$2"; else state '.process.child_lstart // ""'; fi)" ]]
-}
 terminate() { # target... (pid 또는 -pgid) → TERM, 최대 5초 기다린 뒤 남은 것만 KILL
   local t alive
   kill -TERM -- "$@" 2>/dev/null || true
@@ -1555,6 +1630,7 @@ wait_run() { # [timeout-seconds]
     done
     state_vars 'ws=.status' 'wp=(.process.pid // "")' 'wpl=(.process.lstart // "")' 'wg=(.process.child_pgid // "")' 'wl=(.process.child_lstart // "")' \
       'wm=(if .status == "stopped" then "stopped at \(.stopped.node // .node) \(.stopped.at // ""): \(.stopped.reason // ""); continue with resume"
+      elif .status == "abandoned" then "abandoned at \(.abandoned.node // .node) \(.abandoned.at // ""): \(.abandoned.reason // "")"
       elif .status == "waiting_approval" then "waiting for approval at \(.node); approve, then resume"
       elif .status == "waiting_decision" then (.message // "waiting for decisions; answer with resume --decide <ID>=<KEY>")
       else (.message // "") end)'
@@ -1906,30 +1982,28 @@ is_narrow_regression() {
   ((narrow && !expect_jobs))
 }
 
-run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다
-  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds lines has_passes hint
+run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
+  local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
-  # 상태에 통과 기록이 있는지와 중복을 뺀 명령 줄을 jq 한 번에 얻는다(#640). 끝의 x는 명령 치환이 지우는 마지막 줄바꿈을 지킨다.
-  lines="$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0),
-    ($rc_source | reduce .[] as \$command ([]; if index(\$command) then . else . + [\$command] end) | .[])" "$STATE" && printf x)"
-  has_passes="${lines%%$'\n'*}"
-  lines="${lines#*$'\n'}"
-  lines="${lines%x}"
+  # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
+  eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
+    | ($rc_source | reduce .[] as \$command ([]; if index(\$command) then . else . + [\$command] end)) as \$c
+    | \"has_passes=\" + (\$p | tostring) + \" cmds_json=\" + (\$c | tojson | @sh) + \" cmds=(\" + (\$c | map(@sh) | join(\" \")) + \")\"" "$STATE")"
   # guard 실행(#710): 허용 목록 밖 검사 명령은 사람이 직접 승인한 Brief에서만 돌린다. 정책 승인·승인 없음이면 하나도 돌리지 않고 사람에게 넘긴다.
   if [[ "$GUARD_JSON" != null ]]; then
     local gaps
-    gaps="$(guard_check_gaps "$(printf '%s' "$lines" | jq -Rsc 'split("\n") | map(select(length > 0))')")"
+    gaps="$(guard_check_gaps "$cmds_json")"
     if [[ -n "$gaps" ]] && ! jq -e '.approval.source // "" | IN("terminal", "claude-transcript", "codex-transcript")' "$STATE" >/dev/null; then
       finish user_decision "check commands fall outside the guard allow list, so the driver ran none of them: $(printf '%s' "$gaps" | paste -sd ';' - | sed 's/;/ ; /g'). A person must review them (revise the checks, or approve the brief in a terminal)"
     fi
   fi
-  while IFS= read -r cmd; do
+  for cmd in ${cmds[@]+"${cmds[@]}"}; do
     if is_full_regression "$cmd"; then full="$cmd"; break; fi
-  done <<<"$lines"
+  done
   resolve_check_jobs
   tree=""
-  while IFS= read -r cmd; do
+  for cmd in ${cmds[@]+"${cmds[@]}"}; do
     i=$((i + 1))
     # 결과 항목은 끝에서 jq 한 번으로 만든다(#640). 항목마다 인자 이름에 순번을 붙인다.
     if [[ -n "$full" ]] && is_narrow_regression "$cmd"; then
@@ -1973,7 +2047,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       fi
     fi
     tree="$after"
-  done < <(printf '%s' "$lines")
+  done
   if [[ -n "$results" ]]; then
     jq -n "[]$results" "${result_args[@]}" >"$RUN/$label.checks.json"
   else
@@ -5766,6 +5840,9 @@ case "$CMD" in
     elif [[ -n "${CODEX_THREAD_ID:-}" ]]; then lb_rt=codex lb_sid="$CODEX_THREAD_ID"
     elif [[ -t 0 && -t 1 ]]; then lb_human=1
     fi
+    # --check 하나는 줄바꿈이 들어 있어도 원소 하나로 남긴다(#549). run_checks가 원소 하나를 bash -c 한 번으로 돌린다.
+    cli_checks_json='[]'
+    ((${#CLI_CHECKS[@]} == 0)) || cli_checks_json="$(jq -nc '$ARGS.positional' --args "${CLI_CHECKS[@]}")"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
       --arg git "$git_policy" --argjson merge "$merge_policy" --argjson delivery "$delivery" --argjson notices "$notices" --argjson mon "$monitor_error" --arg unattended "${HM_INTERNAL_SESSION:-}" --argjson guard "$GUARD_JSON" \
@@ -5774,7 +5851,7 @@ case "$CMD" in
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
       --arg origin "$(git -C "$REPO" remote get-url origin 2>/dev/null || true)" \
       --arg common "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)" \
-      --arg cli "$(printf '%s\n' "${CLI_CHECKS[@]+"${CLI_CHECKS[@]}"}")" \
+      --argjson cli "$cli_checks_json" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
@@ -5786,7 +5863,7 @@ case "$CMD" in
           + (if $guard == null then {} else {guard:$guard} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
-        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | split("\n") | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
+        monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
         | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}
         | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE"
@@ -5823,6 +5900,12 @@ case "$CMD" in
     ;;
   resume|approve|revise|status)
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+    # abandoned 실행(#431)은 끝난 실행이다. 기준점 대조·진행 안내·에이전트보다 먼저 거부해 아무것도 바꾸지 않는다.
+    if [[ "$CMD" != status && "$run_status" == abandoned ]]; then
+      printf 'run %s was abandoned at %s; an abandoned run cannot be resumed, approved, or revised — start a new run\n' "$RUN_ID" \
+        "$(state '"\(.abandoned.node // .node) (\(.abandoned.at // "")): \(.abandoned.reason // "")"')" >&2
+      exit 2
+    fi
     [[ "$CMD" == status ]] || refuse_claude_protected "$RUN_RUNTIME"
     # 살아 있는 러너를 두 번 실행하지 않는다. revise는 실행 중이면 요청 파일만 남기므로 아래 revise 분기가 판단한다.
     if [[ "$CMD" != status && "$CMD" != revise ]] && runner_alive "$run_pid" "$run_lstart"; then
@@ -6157,6 +6240,8 @@ case "$CMD" in
       | "checks \($l): \(.command) \(if .skipped then "skipped" elif .reused then "reused" elif .exit == 0 then "passed" else "failed" end) \(.seconds // 0)s"' "$RUN/$latest_checks.checks.json"
     if [[ "$(state .status)" == stopped ]]; then
       state '"stopped at \(.stopped.node) \(.stopped.at): \(.stopped.reason); continue with resume"'
+    elif [[ "$run_status" == abandoned ]]; then
+      state '"abandoned at \(.abandoned.node // .node) \(.abandoned.at // ""): \(.abandoned.reason // ""); this run is over — start a new run"'
     elif [[ "$run_status" == running && -n "$run_pid" && -z "$status_alive" ]]; then
       if child_alive; then
         printf 'stale: runner process %s is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$(state .process.pid)" "$(state .process.child_pgid)" "$RUN_ID"
