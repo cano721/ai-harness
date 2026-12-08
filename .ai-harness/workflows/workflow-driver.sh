@@ -760,12 +760,14 @@ now_utc() {
 # 이어 가는 실행은 그 실행의 워크플로를 따른다. 워크플로를 바꾸면 다른 그래프로 같은 상태를 해석하게 된다.
 # 이어 가는 명령이 시작 판단에 쓰는 값도 같은 jq로 읽는다(#640). 아래 resume 분기까지 이 러너는 상태를 쓰지 않는다.
 run_workflow="" RUN_RUNTIME="" run_pid="" run_lstart="" run_child_pgid="" run_child_lstart="" run_approval="" run_node="" run_awaiting="" run_status="" run_issue_ref=""
+# 승인 전 Bash 노드 표시(#894): 승인 전에 Bash를 연 노드가 돈 실행이면 그 노드 이름. 값이 있으면 대화 기록을 승인 증거로 받지 않는다.
+PAB_NODE=""
 if [[ "$CMD" != start && -f "$STATE" ]]; then
   # 권한 경계는 start가 남긴 state 값만 쓴다 — 이어 가는 명령에는 바꾸거나 끄는 길이 없다(#710).
   run_fields="$(state_fields '(.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
     (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.status // ""), (.issue.ref // ""),
-    (.policy.guard // null | tojson)')"
-  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON <<<"$run_fields"
+    (.policy.guard // null | tojson), (.pre_approval_bash.node // "")')"
+  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON PAB_NODE <<<"$run_fields"
   unset run_fields
   [[ -z "$WORKFLOW" || "$WORKFLOW" == "$run_workflow" ]] \
     || { printf 'run %s is a %s run, not %s\n' "$RUN_ID" "$run_workflow" "$WORKFLOW" >&2; exit 2; }
@@ -1825,10 +1827,17 @@ run_agent() {
 }
 
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
-  local node="$1" before writable rn_approved rn_head
-  read -r writable _ <<<"$(node_attrs "$node")"
+  local node="$1" before writable rn_commands rn_approved rn_head
+  read -r writable _ _ rn_commands _ <<<"$(node_attrs "$node")"
   # 승인 여부와 지켜야 할 HEAD를 에이전트 전에 jq 한 번에 읽는다(#640). .head는 이 러너만 옮기고 에이전트가 도는 동안에는 옮기지 않는다.
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
+  # 승인 전 Bash 노드 표시(#894): Bash가 열리는 노드(run_agent가 Claude에 Bash를 주는 조건과 같다)가 현재 Brief·게이트 승인 전에 돌면
+  # 그 노드는 샌드박스 없이 대화 기록을 고쳐 승인을 꾸밀 수 있다. 에이전트를 띄우기 전에 판정하고, 기록은 run_in_group의 노드 시작 쓰기에 합친다.
+  # 한 번 남은 표시는 지우지 않는다 — 이 실행의 게이트는 이제 터미널 approve만 받는다.
+  if [[ -z "$PAB_NODE" && "$rn_approved" != true && ( "$writable" == true || "$rn_commands" == true ) ]]; then
+    PAB_NODE="$node"
+    state_defer '.pre_approval_bash = (.pre_approval_bash // {node: $pab_n, at: $pab_t})' --arg pab_n "$node" --arg pab_t "$(now_utc)"
+  fi
   if [[ "$writable" == true ]]; then
     if [[ "$WORKFLOW" == plan ]]; then
       # plan의 쓰기 노드는 앞 사람 게이트(prd_approval·policy_approval)의 확정 뒤에만 돈다. PRD 초안(prd)은 요청이 곧 허락이다.
@@ -2080,7 +2089,22 @@ brief_context() {
   fi
 }
 
+# 승인 전 Bash 노드가 돈 실행(#894)의 승인 안내. 대화 기록은 그 노드가 바꿀 수 있었으므로 터미널 approve만 받는다.
+terminal_only_text() {
+  printf '이 실행은 터미널에서 approve로만 승인할 수 있다: 승인 전에 Bash를 쓰는 노드(%s)가 돌아 대화 기록을 바꿀 수 있었다' "$PAB_NODE"
+}
+# 대화 승인 안내 또는 터미널 전용 안내(print_brief의 "다음" 줄에 끼운다).
+approve_how() {
+  if [[ -n "$PAB_NODE" ]]; then terminal_only_text; else printf '대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)'; fi
+}
+# 표시가 있는 실행을 대기 중에 resume하면 대화 기록을 읽지 않았다는 것을 알린다. 위조될 수 있는 파일은 알림 근거로도 읽지 않는다.
+transcript_ignored_note() {
+  [[ -z "$PAB_NODE" || "$CMD" != resume || "$run_status" != waiting_approval ]] || log '대화에 입력한 "승인"은 무시했다 (터미널에서 approve)'
+}
+
 print_brief() {
+  local how
+  how="$(approve_how)"
   printf '== %s · run %s ==\n\n' "$BRIEF_TITLE" "$RUN_ID"
   cat "$RUN/brief.md"
   if [[ "$WORKFLOW" == plan ]]; then
@@ -2088,7 +2112,7 @@ print_brief() {
     cat <<EOF
 
 == 다음 ==
-확정: 위 파일을 읽고 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve). 이 게이트는 승인 모드(HM_APPROVAL)와 상관없이 사람이 확정한다
+확정: 위 파일을 읽고 $how. 이 게이트는 승인 모드(HM_APPROVAL)와 상관없이 사람이 확정한다
 수정: 바꿀 점을 말하면 revise --feedback "<바꿀 점>"으로 $(plan_draft_node "$(state .node)") 노드부터 다시 만든다
 EOF
     workspace_hint
@@ -2120,7 +2144,7 @@ EOF
     cat <<EOF
 
 == 다음 ==
-수리: 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve). 위 finding을 고치고 검증·재검토까지 이어 간다
+수리: $how. 위 finding을 고치고 검증·재검토까지 이어 간다
 수리하지 않으면 여기서 끝난다: 위 finding이 검토 결과다
 EOF
     workspace_hint
@@ -2130,7 +2154,7 @@ EOF
     cat <<EOF
 
 == 다음 ==
-승인: 표에서 [x]로 고른 항목을 고친다. 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)
+승인: 표에서 [x]로 고른 항목을 고친다. $how
 고를 항목 바꾸기: revise --select "P1,P3" (모델을 부르지 않는다. 바꾼 목록을 다시 보여 주고 승인을 기다린다)
 다시 진단: 빠진 문제나 틀린 판단을 말하면 revise --feedback "<바꿀 점>"으로 고칠 목록을 다시 만든다
 EOF
@@ -2140,7 +2164,7 @@ EOF
   cat <<EOF
 
 == 다음 ==
-승인: 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)
+승인: $how
 수정: 바꿀 점을 말하면 revise --feedback "<바꿀 점>"으로 Brief를 다시 만든다
 EOF
   workspace_hint
@@ -2151,6 +2175,11 @@ workspace_hint() {
   local ws
   ws="$(workspace_root)"
   [[ -n "$ws" ]] || return 0
+  if [[ -n "$PAB_NODE" ]]; then
+    # 멤버 승인("승인 <멤버>")도 대화 기록이라 받지 않는다(#894).
+    printf 'workspace 인계: 이 Brief(%s)를 조율 세션에 보내고(SendMessage 등) 답을 기다린다. %s. 바꿀 점을 주면 revise --feedback\n' "$RUN/brief.md" "$(terminal_only_text)"
+    return 0
+  fi
   printf 'workspace 인계: 이 Brief(%s)를 조율 세션에 보내고(SendMessage 등) 답을 기다린다. 사용자가 workspace 대화에 "승인 %s"를 입력하면 resume, 바꿀 점을 주면 revise --feedback\n' "$RUN/brief.md" "${REPO##*/}"
 }
 
@@ -2284,7 +2313,7 @@ repair_covered() { # 현재 finding이 동의받은 수리 범위 안인가
     && jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null
 }
 await_repair() { # node edge
-  local node="$1" edge="$2" evidence
+  local node="$1" edge="$2" evidence ar_mode ar_presented
   if ! repair_covered; then
     if [[ "$(state '.awaiting.node // ""')" != "$node" ]] \
       || ! jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null 2>&1; then
@@ -2296,11 +2325,13 @@ await_repair() { # node edge
       state_set '.presented_at = $t | .brief_hash = $h' --arg t "$(now_utc)" \
         --arg h "$({ cat "$RUN/brief.md"; state '.checks[], (.final_checks // [])[]'; } | git hash-object --stdin)"
     fi
-    if [[ "$(state '.policy.approval // "human"')" == auto ]]; then
+    IFS=$'\037' read -r ar_mode ar_presented PAB_NODE <<<"$(state_fields '(.policy.approval // "human"), .presented_at, (.pre_approval_bash.node // "")')"
+    if [[ "$ar_mode" == auto ]]; then
       print_brief auto >&2
       record_approval "$(jq -n --arg t "$(now_utc)" --arg b "$RUN/brief.md" '{source:"auto-policy", at:$t, brief:$b}')"
-    else
-      evidence="$(transcript_approval "$(state .presented_at | cut -c1-19)" | head -n 1)"
+    elif [[ -z "$PAB_NODE" ]]; then
+      # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다 — 터미널 approve만 받는다.
+      evidence="$(transcript_approval "$(printf '%s\n' "$ar_presented" | cut -c1-19)" | head -n 1)"
       [[ -n "$evidence" ]] && record_approval "$evidence"
     fi
   fi
@@ -2309,6 +2340,7 @@ await_repair() { # node edge
   else
     state_set '.status = "waiting_approval"'
     print_brief
+    transcript_ignored_note
     log "waiting for approval to repair: run $RUN_ID"
     exit "$(status_exit_code waiting_approval)"
   fi
@@ -4170,7 +4202,7 @@ plan_prompt() { # node instructions
 }
 plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다. HM_APPROVAL=auto여도 멈춘다
   local gate="$1" g_presented g_approved files evidence
-  IFS=$'\037' read -r g_presented g_approved <<<"$(state_fields '(.plan_gate // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring))')"
+  IFS=$'\037' read -r g_presented g_approved PAB_NODE <<<"$(state_fields '(.plan_gate // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.pre_approval_bash.node // "")')"
   if [[ "$g_presented" != "$gate" ]]; then
     files="$(plan_changed_files)"
     {
@@ -4184,7 +4216,8 @@ plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다
       --arg h "$({ printf '%s\n' "$gate"; cat "$RUN/brief.md"; } | git hash-object --stdin)" --slurpfile b "$RUN/brief.json"
     g_approved=false
   fi
-  if [[ "$g_approved" != true ]]; then
+  # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다 — 터미널 approve만 받는다.
+  if [[ "$g_approved" != true && -z "$PAB_NODE" ]]; then
     evidence="$(transcript_approval "$(state .presented_at | cut -c1-19)" | head -n 1)"
     [[ -n "$evidence" ]] && record_approval "$evidence" && g_approved=true
   fi
@@ -4194,6 +4227,7 @@ plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다
   fi
   state_set '.status = "waiting_approval"'
   print_brief
+  transcript_ignored_note
   log "waiting for a person at $gate (always, whatever the approval mode): run $RUN_ID"
   exit "$(status_exit_code waiting_approval)"
 }
@@ -4633,7 +4667,7 @@ $(<"$RUN/brief.md")"
           [[ "$a_left" -eq 0 ]] || decisions_wait "$a_notify" "$a_ref"
         fi
         # 승인 여부·모드·Brief를 보인 시각을 jq 한 번에 읽는다. 아래 auto 분기가 상태를 바꾸면 전이하거나 끝나므로 이어지는 판정에 그대로 쓴다.
-        IFS=$'\037' read -r a_approved a_mode a_presented a_design <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at, (.design_options != null)')"
+        IFS=$'\037' read -r a_approved a_mode a_presented a_design PAB_NODE <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at, (.design_options != null), (.pre_approval_bash.node // "")')"
         if [[ "$a_approved" != true && "$a_mode" == auto ]]; then
           # auto는 사람 대신 정책이 승인한다. 사람만 정할 것이 있거나, 결정을 남기지 않은 예전 형식이거나, 그래프가 auto 엣지를 지웠으면 사람을 기다린다.
           if [[ "$(jq '.needs_human // [] | length' "$RUN/brief.json")" -gt 0 ]]; then
@@ -4670,7 +4704,8 @@ $(<"$RUN/brief.md")"
             continue
           fi
         fi
-        if [[ "$a_approved" != true ]]; then
+        # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다(workspace 멤버 승인 포함) — 터미널 approve만 받는다.
+        if [[ "$a_approved" != true && -z "$PAB_NODE" ]]; then
           local evidence
           evidence="$(transcript_approval "$(printf '%s\n' "$a_presented" | cut -c1-19)" | head -n 1)"
           [[ -n "$evidence" ]] && record_approval "$evidence" && a_approved=true
@@ -4688,6 +4723,7 @@ $(<"$RUN/brief.md")"
         else
           state_set '.status = "waiting_approval"'
           print_brief
+          transcript_ignored_note
           log "waiting for approval: run $RUN_ID"
           exit "$(status_exit_code waiting_approval)"
         fi
@@ -6032,7 +6068,14 @@ case "$CMD" in
     fi
     check_baseline
     # 에이전트의 Bash 도구·codex exec에는 제어 터미널이 없어 여기서 열리지 않는다.
-    (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit "$(status_exit_code waiting_approval)"; }
+    if ! (exec 3<>/dev/tty) 2>/dev/null; then
+      if [[ -n "$PAB_NODE" ]]; then
+        printf 'approve needs a terminal; %s\n' "$(terminal_only_text)" >&2
+      else
+        printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2
+      fi
+      exit "$(status_exit_code waiting_approval)"
+    fi
     exec 3<>/dev/tty
     print_brief >&3
     printf '\nApprove this and allow file changes? [y/N] ' >&3

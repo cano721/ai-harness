@@ -9,8 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 # 측정 뒤 바뀐 파일은 검토하지 않는다: 검사(verify)·측정을 다시 거친다.
 new_driver_repo polish_bad_review_once
 driver start --workflow polish --runtime codex --request "다듬어줘"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "an unreadable review stops at review"
 echo 'tweak' >>"$DRIVER_REPO/screen.css"
 driver resume
