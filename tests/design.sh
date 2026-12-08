@@ -592,4 +592,87 @@ assert_contains "$(<"$ROOT/README.md")" "| \`/ux-writing-audit\` |" "README list
 if ! bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/skills/ux-writing-builder" "$ROOT/skills/ux-writing-audit" "$UX_LINT" >/dev/null; then fail "UX writing files carry organization-specific values"; fi
 pass "ux-writing: deterministic lint, builder template, audit contract, consumers"
 
+# 여러 줄 JSX 텍스트(#318): 포매터가 줄을 나눈 태그 사이 텍스트를 한 문구로 보고 시작 줄로 보고한다.
+# 기존 fixture의 루트 전체 단언을 흔들지 않게 별도 루트·저장소를 쓴다.
+UXM_ROOT="$TEST_TMP/ux-writing-multiline"
+mkdir -p "$UXM_ROOT/.ai-harness/docs"
+printf '%s\n' '# UX 라이팅 규칙' '## 문체 (Language and style)' '- 종결 어미: 해요체' \
+  '## 용어집' '| 개념 | 표준어 | 금지어 | 비고 |' '|---|---|---|---|' '| 채용 공고 | 공고 | 포지션, 잡포스팅 | |' \
+  '## 금지 표현' '- 클릭하세요 → 누르세요' >"$UXM_ROOT/.ai-harness/docs/ux-writing.md"
+printf '%s\n' 'export function Saved({ name }) {' '  return (' '    <div>' '      <p>' '        지원서의 포지션을 저장했습니다' \
+  '      </p>' '      <p>' '        {name}님의 포지션을' '        {/* 안내 주석 */}' '        확인했어요' '      </p>' '    </div>' \
+  '  );' '}' '/* <p>' '   포지션 주석' '</p> */' '// <p>' '//   포지션 한줄 주석' '// </p>' 'console.log("포지션 실패");' >"$UXM_ROOT/Multi.tsx"
+printf '%s\n' 'const p = 1;' '<p>' '  포지션 평문' '</p>' >"$UXM_ROOT/Plain.ts"
+# 비교 연산자·제네릭·화살표 함수의 '>'가 있는 일반 코드는 run으로 묶지 않고 줄 단위 결과를 그대로 낸다.
+printf '%s\n' 'export function C({ a, b, xs }) {' '  const ok = a > b;' '  const msg = "포지션을 저장했어요";' '  return <p>{msg}</p>;' '}' \
+  'const [s, setS] = useState<string>(' '  "포지션 상태"' ');' 'const f = () => {' '  const big = xs.filter(x => x.size > 3);' \
+  '  alert("포지션 삭제");' '  if (big.length < 2) return;' '};' 'if (a > b) {' '  console.log("포지션 실패");' \
+  '  throw new Error("포지션 오류");' '}' 'return <div/>;' >"$UXM_ROOT/Code.tsx"
+set +e
+UXM_FILE_OUT="$(python3 "$UX_LINT" check --root "$UXM_ROOT" --file Multi.tsx)"; UXM_FILE_RC=$?
+UXM_TS_OUT="$(python3 "$UX_LINT" check --root "$UXM_ROOT" --file Plain.ts)"
+UXM_CODE_OUT="$(python3 "$UX_LINT" check --root "$UXM_ROOT" --file Code.tsx)"
+set -e
+rm -f "$UXM_ROOT/Code.tsx"
+for UXM_LINE in "| Code.tsx:3 | 포지션을 저장했어요 |" "| Code.tsx:7 | 포지션 상태 |" "| Code.tsx:11 | 포지션 삭제 |" "| Code.tsx:16 | 포지션 오류 |"; do
+  assert_contains "$UXM_CODE_OUT" "$UXM_LINE" "plain TS/JS code keeps line findings: $UXM_LINE"
+done
+assert_contains "$UXM_CODE_OUT" "결정적 위반 4건" "plain TS/JS code is not joined into multi-line JSX copy"
+assert_eq "1" "$UXM_FILE_RC" "multi-line JSX copy is scored"
+assert_contains "$UXM_FILE_OUT" "| Multi.tsx:4 | 지원서의 포지션을 저장했습니다 | 지원서의 공고를 저장했습니다 | 용어집: '포지션' → '공고' |" "multi-line JSX text is one copy at its start line"
+assert_contains "$UXM_FILE_OUT" "| Multi.tsx:4 | 지원서의 포지션을 저장했습니다 | — | 종결 어미: 해요체로 통일 ('저장했습니다') |" "multi-line JSX text is checked for the sentence ending"
+assert_contains "$UXM_FILE_OUT" "| Multi.tsx:7 | {…}님의 포지션을 확인했어요 | {…}님의 공고를 확인했어요 | 용어집: '포지션' → '공고' |" "expressions become a placeholder and JSX comments drop out"
+for UXM_ABSENT in "Multi.tsx:5 " "Multi.tsx:8 " "Multi.tsx:10 " "안내 주석" "name}" "포지션 주석" "포지션 한줄" "포지션 실패"; do
+  [[ "$UXM_FILE_OUT" != *"$UXM_ABSENT"* ]] || fail "multi-line JSX check does not report: $UXM_ABSENT"
+done
+[[ "$UXM_TS_OUT" != *"포지션 평문"* ]] || fail "a .ts file is not joined into multi-line JSX copy"
+# 중간 줄 {표현식} 안의 문자열 리터럴은 run이 {…}로 감춰도 줄 단위 문구로 남는다.
+printf '%s\n' '<p>' '  저장 {ok ? "포지션 완료" : "실패"}' '</p>' '<p>' '  {label || "포지션"} 저장' '</p>' >"$UXM_ROOT/Expr.tsx"
+set +e; UXM_EXPR_OUT="$(python3 "$UX_LINT" check --root "$UXM_ROOT" --file Expr.tsx)"; set -e
+assert_contains "$UXM_EXPR_OUT" "| Expr.tsx:2 | 포지션 완료 | 공고 완료 | 용어집: '포지션' → '공고' |" "a literal inside a middle-line expression is still checked"
+assert_contains "$UXM_EXPR_OUT" "| Expr.tsx:5 | 포지션 | 공고 | 용어집: '포지션' → '공고' |" "a fallback literal mixed with text is still checked"
+( cd "$UXM_ROOT" && git init -q && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm init )
+UXM_EXTRACT_OUT="$(python3 "$UX_LINT" extract --root "$UXM_ROOT")"
+assert_contains "$UXM_EXTRACT_OUT" "Multi.tsx:4	지원서의 포지션을 저장했습니다" "extract lists multi-line JSX copy at its start line"
+assert_contains "$UXM_EXTRACT_OUT" "Multi.tsx:7	{…}님의 포지션을 확인했어요" "extract lists multi-line JSX copy with an expression placeholder"
+assert_contains "$UXM_EXTRACT_OUT" "해요체 문장 1 · 합니다체 문장 1" "extract counts multi-line JSX sentence endings"
+assert_contains "$UXM_EXTRACT_OUT" "Expr.tsx:2	포지션 완료" "extract keeps a literal inside a middle-line expression"
+assert_contains "$UXM_EXTRACT_OUT" "Expr.tsx:5	포지션" "extract keeps a fallback literal mixed with text"
+# diff: 바뀐 줄이 속한 문구 전체를 시작 줄로 보고하고, 바뀌지 않은 문구와 untracked 파일의 중복 보고는 없다.
+python3 - "$UXM_ROOT/Multi.tsx" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace("확인했어요", "확인했습니다"), encoding="utf-8")
+PY
+printf '%s\n' '<p>' '  포지션 목록' '</p>' >"$UXM_ROOT/New.tsx"
+set +e; UXM_DIFF_OUT="$(python3 "$UX_LINT" check --root "$UXM_ROOT" --diff)"; UXM_DIFF_RC=$?; set -e
+assert_eq "1" "$UXM_DIFF_RC" "diff scores a changed line inside multi-line JSX copy"
+assert_contains "$UXM_DIFF_OUT" "| Multi.tsx:7 | {…}님의 포지션을 확인했습니다 | {…}님의 공고를 확인했습니다 |" "diff checks the whole multi-line copy at its start line"
+assert_contains "$UXM_DIFF_OUT" "| Multi.tsx:7 | {…}님의 포지션을 확인했습니다 | — | 종결 어미: 해요체로 통일 ('확인했습니다') |" "diff checks the multi-line copy ending"
+[[ "$UXM_DIFF_OUT" != *"Multi.tsx:4"* && "$UXM_DIFF_OUT" != *"Multi.tsx:10"* ]] || fail "diff skips unchanged multi-line copy and middle lines"
+assert_eq "1" "$(grep -cF '| New.tsx:1 | 포지션 목록 | 공고 목록 |' <<<"$UXM_DIFF_OUT")" "untracked multi-line JSX copy is reported once"
+pass "ux-writing: multi-line JSX text is one copy in check, extract, and diff"
+
+# design_system 위치(#768): design-system-builder는 manifest 위치를 먼저 보고, 기획 저장소 규칙 문서·패키지는 인계하며
+# manifest는 고치지 않는다. tokens.md는 공용 원시값·간격과 제품 모드별 의미 토큰을 나눈다.
+DSL_BUILDER="$(<"$DSB_DIR/SKILL.md")"
+DSL_INSPECT="$(sed -n '/^## 1\. Inspect/,/^## 2\./p' "$DSB_DIR/SKILL.md")"
+for phrase in 'harness-manifest.sh design-system' design_system 'product_repo:'; do
+  assert_contains "$DSL_INSPECT" "$phrase" "design-system-builder Inspect reads the manifest: $phrase"
+done
+for phrase in '인계 — 기획 저장소' 'Do not edit the manifest yourself' "propose adding \`design_system\`"; do
+  assert_contains "$DSL_BUILDER" "$phrase" "design-system-builder design_system handoff: $phrase"
+done
+DSL_OUTPUT="$(<"$DSB_DIR/references/output-format.md")"
+assert_contains "$DSL_OUTPUT" 'design_system.rules' "output-format puts manifest rules before the default path"
+assert_contains "$DSL_OUTPUT" 'Products sharing one system' "output-format brand mode line points at the shared-system section"
+DSL_TOKENS="$(<"$DSB_DIR/references/tokens.md")"
+for phrase in '## Products sharing one system' 'shared by every product mode' 'semantic/<mode>.json' '{palette.' 'mode × theme'; do
+  assert_contains "$DSL_TOKENS" "$phrase" "tokens.md shared system: $phrase"
+done
+assert_contains "$(<"$DSB_DIR/references/theme-and-components.md")" 'Products sharing one system' "theme-and-components points at the shared-system section"
+if ! bash "$ROOT/scripts/identifier-scan.sh" "$DSB_DIR" "$ROOT/templates/design-audit" "$ROOT/skills/design-screen" >/dev/null; then fail "design skills carry organization-specific values"; fi
+pass "design-system-builder reads the manifest location and documents shared primitives with per-mode semantics (#768)"
+
 finish_tests

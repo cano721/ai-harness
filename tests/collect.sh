@@ -12,7 +12,7 @@ CLAUDE_EVENT="$EXTRACT_DATA/events/claude-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.j
 CODEX_EVENT="$EXTRACT_DATA/events/codex-${CODEX_FILE_SID}.jsonl"
 assert_file "$CLAUDE_EVENT"
 assert_file "$CODEX_EVENT"
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CLAUDE_EVENT")" "Claude event version"
 assert_eq "service" "$(jq -r 'select(.kind=="session") | .project' "$CLAUDE_EVENT")" "Claude project normalization"
 assert_eq "claude-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CLAUDE_EVENT")" "synthetic model exclusion"
 assert_eq "40" "$(jq -r 'select(.kind=="session") | .cache_write' "$CLAUDE_EVENT")" "Claude cache write"
@@ -92,6 +92,8 @@ bash_doc_line() { # $1=tool name, $2=input json
   bash_doc_line Bash '{"command":"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"}'
   bash_doc_line Bash '{"command":"cat notes.txt > .ai-harness/docs/b.md"}'
   bash_doc_line Bash '{"command":"sed -i '"'"'s/a/b/'"'"' .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/workflows/fix-bug.md"}'
+  bash_doc_line Bash '{"command":"sed -E -i.bak '"'"'s/a/b/'"'"' .ai-harness/docs/domain.md"}'
   bash_doc_line Bash '{"command":"cat .ai-harness/docs/한글문서.md"}'
   bash_doc_line Bash '{"command":"cat src/FooCLAUDE.md"}'
 } >"$BASH_DOC_FIXTURE"
@@ -99,6 +101,35 @@ HARNESS_METRICS_DIR="$EXTRACT_DATA" "$ROOT/scripts/extract-claude.sh" "$BASH_DOC
 assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/docs/한글문서.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=2 AGENTS.md=1" \
   "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$EXTRACT_DATA/events/claude-ffffffff-1111-2222-3333-aaaaaaaaaaaa.jsonl" | sort | paste -sd " " -)" \
   "Claude doc_read counts harness docs read through Bash read commands, not searches, redirects, heredocs or sed -i"
+# Codex doc_read는 셸 명령의 읽기 동사 구간만 센다(#139). apply_patch·검색·리다이렉트·heredoc 쓰기 대상은
+# 도구 입력에 .ai-harness/ 경로가 보여도 읽음이 아니다. shell 배열(bash -lc)·exec_command·브리지 exec(이스케이프된 \n·\")를 모두 본다.
+CODEX_DOC_DIR="$TEST_TMP/codex-doc/2026/07/31"
+CODEX_DOC_FIXTURE="$CODEX_DOC_DIR/rollout-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+mkdir -p "$CODEX_DOC_DIR"
+codex_doc_call() { # $1=function_call name, $2=arguments(JSON 문자열을 다시 JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"function_call","name":"%s","arguments":%s}}\n' "$1" "$2"
+}
+codex_doc_exec() { # $1=브리지 exec input(JSON 문자열로 인코딩한 값)
+  printf '{"type":"response_item","timestamp":"2026-07-31T00:00:01Z","payload":{"type":"custom_tool_call","name":"exec","input":%s}}\n' "$1"
+}
+{
+  printf '%s\n' '{"type":"session_meta","timestamp":"2026-07-31T00:00:00Z","payload":{"id":"dddddddd-2222-3333-4444-eeeeeeeeeeee","cwd":"/tmp/service","timestamp":"2026-07-31T00:00:00Z"}}'
+  codex_doc_call shell "$(jq -cn '{command:["bash","-lc","cat .ai-harness/workflows/implement-feature.md"]} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -n '"'"'1,40p'"'"' .ai-harness/docs/testing.md"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cd repo\nhead -20 \".ai-harness/workflows/fix-bug.md\""} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"rg approval .ai-harness/workflows/"} | tojson')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"cat > .ai-harness/docs/new.md <<'"'"'EOF'"'"'\nbody\nEOF"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.exec_command(" + ({cmd:"cat <<EOF > .ai-harness/docs/heredoc.md\nbody\nEOF"} | tojson) + ");"')"
+  codex_doc_call exec_command "$(jq -cn '{cmd:"sed -e '"'"'s/a/b/'"'"' -i .ai-harness/docs/sed.md"} | tojson')"
+  codex_doc_call apply_patch "$(jq -cn '{input:"*** Begin Patch\n*** Update File: .ai-harness/docs/domain.md\n*** End Patch"} | tojson')"
+  codex_doc_exec "$(jq -cn '"await tools.apply_patch(" + ("*** Begin Patch\n*** Update File: .ai-harness/docs/architecture.md\n*** End Patch" | tojson) + ");"')"
+} >"$CODEX_DOC_FIXTURE"
+HARNESS_METRICS_DIR="$TEST_TMP/codex-doc-extract" "$ROOT/scripts/extract-codex.sh" "$CODEX_DOC_FIXTURE"
+CODEX_DOC_EVENT="$TEST_TMP/codex-doc-extract/events/codex-2026-07-31T00-00-00-dddddddd-2222-3333-4444-eeeeeeeeeeee.jsonl"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$CODEX_DOC_EVENT")" "Codex event version"
+assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=1" \
+  "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$CODEX_DOC_EVENT" | sort | paste -sd " " -)" \
+  "Codex doc_read counts shell read commands only, not apply_patch, rg, redirects, heredocs or sed -i"
 assert_eq "bbbbbbbb-1111-2222-3333-cccccccccccc" "$(jq -r 'select(.kind=="session") | .sid' "$CODEX_EVENT")" "Codex real session id"
 assert_eq "acme-agent" "$(jq -r 'select(.kind=="session") | .project' "$CODEX_EVENT")" "Codex project normalization"
 assert_eq "gpt-test-model" "$(jq -r 'select(.kind=="session") | .model' "$CODEX_EVENT")" "Codex model"
@@ -585,7 +616,7 @@ HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
   "$ROOT/scripts/backfill.sh" >/dev/null
-assert_eq "3" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$BACKFILL_DATA/events/codex-${CODEX_FILE_SID}.jsonl")" "stale event invalidation"
 BACKFILL_AGAIN="$(HARNESS_METRICS_DIR="$BACKFILL_DATA" \
 HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/backfill-claude" \
 HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/backfill-codex" \
@@ -825,16 +856,112 @@ run_due 24
 assert_eq "1" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill not repeated inside interval"
 jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+rm -f "$DUE_DATA/.auto-tick-at"
 run_due 24
 assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "backfill reruns after interval"
+# 분 단위 주기 HM_AUTO_INTERVAL_MINUTES가 예전 시간 단위보다 앞서고, 수집(backfill)은 HM_COLLECT_INTERVAL_MINUTES마다만 한다.
+ago() { date -u -v-"$1"M +%s 2>/dev/null || date -u -d "$1 minutes ago" +%s; }
+ago_iso() { date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$1 minutes ago" +%Y-%m-%dT%H:%M:%SZ; }
+set_due() { # $1=마지막 회차(분 전) $2=마지막 수집(분 전)
+  ago "$1" >"$DUE_DATA/.auto-tick-at"
+  jq --arg at "$(ago_iso "$2")" '.components.backfill.last_attempt_at = $at' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
+  mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
+}
+due_count() { jq -r '.components.backfill.success_count' "$DUE_DATA/health.json"; }
+set_due 15 15
+run_due 24
+assert_eq "2" "$(due_count)" "legacy hour interval still holds without the minute setting"
+set_due 15 15
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "2" "$(due_count)" "a round inside the collect interval skips the heavy backfill"
+assert_eq "1" "$(( $(date +%s) - $(cat "$DUE_DATA/.auto-tick-at") < 60 ))" "the round still ran and stamped its start"
+set_due 15 65
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "3" "$(due_count)" "the minute interval wins over the legacy hour interval and collects once the collect interval passed"
+set_due 5 65
+HM_AUTO_INTERVAL_MINUTES=10 run_due 24
+assert_eq "3" "$(due_count)" "no round inside the minute interval"
+set_due 15 65
+HM_AUTO_INTERVAL_MINUTES=0 run_due 24
+assert_eq "3" "$(due_count)" "a zero minute interval turns the schedule off"
+HM_AUTO_INTERVAL_MINUTES=010 HM_COLLECT_INTERVAL_MINUTES=010 run_due 24
+assert_eq "4" "$(due_count)" "leading zeros read as decimal"
+rm -f "$DUE_DATA/.auto-tick-at"
 mkdir -p "$DUE_DATA/.backfill-due.lock"
 printf '%s\n' "$$" >"$DUE_DATA/.backfill-due.lock/pid"
 jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$DUE_DATA/health.json" >"$DUE_DATA/health.tmp"
 mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
 run_due 24
-assert_eq "2" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
+assert_eq "4" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
 find "$DUE_DATA/.backfill-due.lock" -depth -delete
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" "backfill-due.sh" "SessionStart schedules backfill"
 pass "scheduled background backfill"
+
+# 그래프 러너가 노드마다 띄우는 1턴 claude -p 세션은 CONTEXT 첫 줄로 식별한다(#771). session 이벤트에 runner{workflow,run}를 남기고
+# harvest --auto 판정(internal)과는 별개다. 러너가 아닌 세션에는 runner 키 자체가 없다. 표지 없는 예전 형식은 run이 null이다.
+RUNNER_FIX="$ROOT/tests/fixtures/runner"
+RUNNER_DATA="$TEST_TMP/runner-data"
+for runner_t in "$RUNNER_FIX"/claude/*.jsonl; do
+  HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-claude.sh" "$runner_t" "other"
+done
+HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-codex.sh" "$RUNNER_FIX/codex/rollout-2026-10-10T00-00-00-eeeeeeee-7710-4000-8000-000000000004.jsonl"
+runner_of() { jq -r 'select(.kind=="session") | "\(.runner.workflow // "-")|\(.runner.run // "null")|\(.internal)"' "$RUNNER_DATA/events/$1.jsonl"; }
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000001)" "runner node session carries workflow and run id and is not internal"
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000002)" "second node session of the same run carries the same run id"
+assert_eq "fix-bug|null|false" "$(runner_of claude-dddddddd-7710-4000-8000-000000000003)" "old-format runner session without a run marker has a null run"
+assert_eq "fix-bug|20261010T000000Z-1|false" "$(runner_of codex-2026-10-10T00-00-00-eeeeeeee-7710-4000-8000-000000000004)" "Codex runner rollout carries runner too"
+assert_eq "false" "$(jq -r 'select(.kind=="session") | has("runner")' "$CLAUDE_EVENT")" "interactive Claude session has no runner key"
+assert_eq "false" "$(jq -r 'select(.kind=="session") | has("runner")' "$CODEX_EVENT")" "interactive Codex session has no runner key"
+RUNNER_INTERNAL="$TEST_TMP/runner-internal/ffffffff-7710-4000-8000-000000000005.jsonl"
+mkdir -p "${RUNNER_INTERNAL%/*}"
+jq -cR 'fromjson? // empty | if .uuid=="u1" then .message.content = "<command-name>/ai-harness:harvest</command-name>\n<command-args>service --auto</command-args>" else . end' "$CLAUDE_FIXTURE" >"$RUNNER_INTERNAL"
+HARNESS_METRICS_DIR="$RUNNER_DATA" "$ROOT/scripts/extract-claude.sh" "$RUNNER_INTERNAL" "other"
+assert_eq "true|false" "$(jq -r 'select(.kind=="session") | "\(.internal)|\(has("runner"))"' "$RUNNER_DATA/events/claude-ffffffff-7710-4000-8000-000000000005.jsonl")" "auto-harvest internal session is internal and has no runner key"
+pass "extractors mark graph runner node sessions"
+
+# 비율 분모는 러너 노드 세션(1턴)이 빠지지 않게 실행 단위로 센다: 대화형 활성 세션 + 러너 run(구성원 중 하나라도 경유·대상·정보면 참).
+RUNNER_STATS_DATA="$TEST_TMP/runner-stats-data"
+mkdir -p "$RUNNER_STATS_DATA/events"
+runner_session() { # data sid turns runner-json [events-json...] — 프로젝트 svc
+  local data="$1" sid="$2" turns="$3" runner="$4"; shift 4
+  {
+    jq -cn --arg sid "$sid" --argjson t "$turns" --argjson r "$runner" \
+      '{v:1, src:"claude", sid:$sid, project:"svc", kind:"session", started:"2026-10-10T00:00:00Z",
+        ended:"2026-10-10T01:00:00Z", turns:$t, coverage:["workflow","doc_read","persona","file_edit"]}
+       + (if $r == null then {} else {runner:$r} end)'
+    for ev in "$@"; do
+      jq -cn --arg sid "$sid" --argjson e "$ev" '{v:1, src:"claude", sid:$sid, project:"svc", n:1} + $e'
+    done
+  } >"$data/events/claude-$sid.jsonl"
+}
+RUN_A='{"workflow":"fix-bug","run":"20261010T000000Z-1"}'
+RUN_OLD='{"workflow":"implement-feature","run":null}'
+runner_session "$RUNNER_STATS_DATA" i1 6 null '{"kind":"doc_read","target":".ai-harness/docs/testing.md"}' '{"kind":"file_edit","target":"/repo/src/b.ts"}'
+runner_session "$RUNNER_STATS_DATA" r1 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RUNNER_STATS_DATA" r2 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RUNNER_STATS_DATA" r3 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}' '{"kind":"file_edit","target":"/repo/src/app.ts"}'
+runner_session "$RUNNER_STATS_DATA" r4 1 "$RUN_OLD" '{"kind":"doc_read","target":".ai-harness/workflows/implement-feature.md"}'
+runner_session "$RUNNER_STATS_DATA" r5 1 "$RUN_OLD" '{"kind":"doc_read","target":".ai-harness/workflows/implement-feature.md"}'
+RUNNER_STATS="$(HARNESS_METRICS_DIR="$RUNNER_STATS_DATA" "$ROOT/scripts/stats.sh")"
+assert_contains "$RUNNER_STATS" "| 워크플로 경유 세션 | 67% (2/3) |" "runner node sessions count as one unit per run in the pass ratio"
+assert_contains "$RUNNER_STATS" "| 워크플로 대상 세션 경유 | 67% (2/3) |" "runner runs count in the target ratio"
+assert_contains "$RUNNER_STATS" "| 저장소 정보 활용 | 100% (3/3) |" "runner runs count in the repo info ratio"
+assert_contains "$RUNNER_STATS" "| svc | 67% (2/3) | 67% (2/3) | 100% (3/3) |" "per-project row uses run units"
+assert_contains "$RUNNER_STATS" "| 대화형 활성 세션 | 1 |" "interactive active session count is reported"
+assert_contains "$RUNNER_STATS" "| 러너 실행 (노드 세션) | 2 (5) |" "runner runs and node sessions are reported (old format groups by project, workflow and day)"
+pass "ratio denominators count graph runner runs as units"
+
+# 러너 run을 더해도 대화형 활성 세션 수는 그대로다 — 기존 RATIO 데이터에 러너 run을 얹어 비교한다.
+RATIO_RUNNER_DATA="$TEST_TMP/ratio-runner-data"
+cp -R "$RATIO_DATA" "$RATIO_RUNNER_DATA"
+interactive_row() { sed -n 's/^| 대화형 활성 세션 | \([0-9][0-9]*\) |$/\1/p' <<<"$1"; }
+RATIO_BASE_N="$(interactive_row "$(HARNESS_METRICS_DIR="$RATIO_DATA" "$ROOT/scripts/stats.sh")")"
+[[ -n "$RATIO_BASE_N" ]] || fail "baseline stats reports the interactive active session count"
+runner_session "$RATIO_RUNNER_DATA" rr1 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+runner_session "$RATIO_RUNNER_DATA" rr2 1 "$RUN_A" '{"kind":"doc_read","target":".ai-harness/workflows/fix-bug.md"}'
+RATIO_RUNNER_STATS="$(HARNESS_METRICS_DIR="$RATIO_RUNNER_DATA" "$ROOT/scripts/stats.sh")"
+assert_eq "$RATIO_BASE_N" "$(interactive_row "$RATIO_RUNNER_STATS")" "adding runner runs does not change the interactive active session count"
+assert_contains "$RATIO_RUNNER_STATS" "| 러너 실행 (노드 세션) | 1 (2) |" "added runner run shows up in the runner row"
+pass "runner runs leave the interactive count unchanged"
 
 finish_tests

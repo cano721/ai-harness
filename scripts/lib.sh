@@ -3,9 +3,9 @@
 # 공용: 데이터 디렉토리·설정 결정. 스크립트는 플러그인에, 데이터는 홈에.
 # 도구 중립 경로 — Claude/Codex 어느 쪽 사용자든 자기 도구 폴더 밖(~/.ai-harness)에 쌓인다.
 umask 077
-# v3 adds detailed Codex activity extraction; stale v2 Codex events must be
-# re-extracted during backfill so their coverage metadata is refreshed.
-HM_EVENT_VERSION=3
+# v4 정정: Claude·Codex doc_read가 셸 명령의 읽기 동사 구간만 센다(scripts/doc-read.jq, #139).
+# backfill이 .v가 다른 기존 이벤트를 다시 추출해 부풀려진 doc_read를 고친다.
+HM_EVENT_VERSION=4
 HM_DATA_DIR="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}"
 HM_CLAUDE_PROJECTS_DIR="${HARNESS_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 # 구 경로 자동 마이그레이션 (구버전 순서대로)
@@ -127,14 +127,46 @@ hm_recently_active() { # $1=minutes
   return 1
 }
 
+# 정기 실행 주기(분). HM_AUTO_INTERVAL_MINUTES(기본 10)가 있으면 그 값, 없고 예전 HM_BACKFILL_INTERVAL_HOURS가 있으면 그 시간.
+# 0이면 정기 실행을 끈다. 앞자리 0(08)은 10진수로 읽는다.
+hm_dec() { [[ "${1:-}" =~ ^[0-9]{1,6}$ ]] && printf '%s\n' "$((10#$1))"; }
+hm_auto_interval_minutes() {
+  local v=""
+  if [[ -n "${HM_AUTO_INTERVAL_MINUTES:-}" ]]; then v="$(hm_dec "$HM_AUTO_INTERVAL_MINUTES")"
+  elif [[ -n "${HM_BACKFILL_INTERVAL_HOURS:-}" ]]; then v="$(hm_dec "$HM_BACKFILL_INTERVAL_HOURS")"; [[ -z "$v" ]] || v=$(( v * 60 ))
+  fi
+  printf '%s\n' "${v:-10}"
+}
+# 세션 수집(backfill) 주기(분): 전체 transcript를 훑어 무거우므로 LLM 단계보다 길게 둔다.
+# HM_COLLECT_INTERVAL_MINUTES(기본 60). 예전 HM_BACKFILL_INTERVAL_HOURS만 있으면 그 시간(예전 동작). 정기 주기보다 짧지 않다.
+hm_collect_interval_minutes() {
+  local v="" tick=""
+  tick="$(hm_auto_interval_minutes)"
+  if [[ -n "${HM_COLLECT_INTERVAL_MINUTES:-}" ]]; then v="$(hm_dec "$HM_COLLECT_INTERVAL_MINUTES")"
+  elif [[ -z "${HM_AUTO_INTERVAL_MINUTES:-}" && -n "${HM_BACKFILL_INTERVAL_HOURS:-}" ]]; then v="$tick"
+  fi
+  v="${v:-60}"
+  (( v >= tick )) || v="$tick"
+  printf '%s\n' "$v"
+}
+
+# 무인 실행 종류별 실행 기록(harvest·sync / autofix / 이슈 감시). 종류마다 lock은 따로지만 사용량 한도·로그인은 같이 쓴다.
+hm_unattended_runs_files() {
+  printf '%s\n' "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl" "$HM_DATA_DIR/issue-auto/runs.jsonl"
+}
+
 # 사용량 한도에 막힌 직후($1시간)에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
+# 어느 종류의 무인 실행이 한도로 끝났든 모든 종류가 쉰다(한도는 계정 하나다).
 hm_in_usage_backoff() { # $1=hours
-  local hours="${1:-5}" runs="$HM_DATA_DIR/harvest-auto/runs.jsonl" since=""
+  local hours="${1:-5}" since="" f=""
   [[ "$hours" =~ ^[0-9]+$ ]] || hours=5
   (( hours > 0 )) || return 1
-  [[ -f "$runs" ]] || return 1
   since="$(date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$hours hours ago" +%Y-%m-%dT%H:%M:%SZ)"
-  jq -Rn -e --arg since "$since" '[inputs | fromjson? | select(.event=="finished" and .reason=="usage_limit" and .at >= $since)] | length > 0' "$runs" >/dev/null 2>&1
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event=="finished" and .reason=="usage_limit" and (.at // "") >= $since)] | length > 0' "$f" >/dev/null 2>&1 && return 0
+  done < <(hm_unattended_runs_files)
+  return 1
 }
 
 # 무인 실행 로그의 실패 이유(usage_limit·auth_expired·api_error·agent_error, 실패가 아니면 빈 값). 분류는 fail-reason.jq 하나다.
@@ -143,16 +175,16 @@ hm_log_fail_reason() { # $1=log
   jq -Rrn -L "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" 'include "fail-reason"; log_fail_reason' "$1" 2>/dev/null || true
 }
 
-# 무인 실행(harvest·sync·autofix)이 $1 이후 로그인 만료(auth_expired)로 끝난 적이 있으면 참.
+# 무인 실행(harvest·sync·autofix·이슈 감시)이 $1 이후 로그인 만료(auth_expired)로 끝난 적이 있으면 참.
 # 같은 회차의 남은 LLM 실행은 같은 이유로 실패하므로 띄우지 않는다(#315).
 hm_auth_expired_since() { # $1=ISO 시각
   local since="${1:-}" f=""
   [[ -n "$since" ]] || return 1
-  for f in "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl"; do
+  while IFS= read -r f; do
     [[ -f "$f" ]] || continue
     jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event == "finished" and .reason == "auth_expired" and (.at // "") >= $since)] | length > 0' \
       "$f" >/dev/null 2>&1 && return 0
-  done
+  done < <(hm_unattended_runs_files)
   return 1
 }
 
@@ -192,6 +224,22 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   mkdir -p "${link%/*}"
   ln -sfn "$1" "$link"
   printf '%s\n' "$link"
+}
+
+# 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
+# impact.sh compare와 digest.sh baseline이 같은 설치일을 쓰게 하는 단일 출처다.
+hm_install_date() { # $1=root $2=at
+  local root="$1" at="${2:-}" d="" re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  if [[ -n "$at" ]]; then printf '%s\tat\n' "$at"; return 0; fi
+  if [[ -f "$root/.ai-harness/harness.json" ]]; then
+    d="$(jq -r '.initialized // empty' "$root/.ai-harness/harness.json" 2>/dev/null || true)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tharness.json\n' "$d"; return 0; fi
+  fi
+  if [[ -n "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)" ]]; then
+    d="$(git -C "$root" log --diff-filter=A --format=%as -- AGENTS.md 2>/dev/null | tail -1)"
+    if [[ "$d" =~ $re ]]; then printf '%s\tagents_md_commit\n' "$d"; return 0; fi
+  fi
+  return 1
 }
 
 # 프로젝트 이름 → 파일시스템 안전 키. prefix가 '.', '..' 같은 인자의 경로 탈출을 막는다.
@@ -310,6 +358,33 @@ hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
 
 hm_release_lock() {
   find "$1" -depth -delete 2>/dev/null || true
+}
+
+# 에이전트 작업 디렉토리: 기준 커밋을 checkout한 독립 저장소(로컬 clone, 같은 디스크면 객체는 하드링크).
+# git worktree는 .git이 원본 저장소의 .git/worktrees/를 가리키는데, launchd가 띄운 claude의 셸은 macOS 보호 폴더
+# (~/Desktop·~/Documents 등) 접근이 막혀 그 경로를 못 읽는다 — git 명령 전체가 "not a git repository"로 실패한다(#272).
+make_work_dir() { # $1=repo $2=base(origin/<branch> 또는 HEAD) $3=work_dir
+  local repo="$1" base="$2" dir="$3" sha="" url="" ref="" key="" value=""
+  sha="$(git -C "$repo" rev-parse --verify --quiet "$base^{commit}")" || return 1
+  git clone -q --no-checkout "$repo" "$dir" || return 1
+  # clone의 origin/*는 원본의 로컬 브랜치다. 실제 원격 주소와 기준 브랜치만 원본과 같게 맞춘다.
+  # origin/HEAD는 원본의 현재 브랜치를 가리키는 symref라 --no-deref로 symref 자체를 지운다(가리키는 ref를 지우지 않는다).
+  while IFS= read -r ref; do [[ -z "$ref" ]] || git -C "$dir" update-ref --no-deref -d "$ref"; done <<<"$(git -C "$dir" for-each-ref --format='%(refname)' refs/remotes/origin/)"
+  if url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)"; then
+    git -C "$dir" remote set-url origin "$url"
+  else
+    git -C "$dir" remote remove origin
+  fi
+  # 러너는 merge_policy.base가 없으면 origin/HEAD로 기준 브랜치(병합·리뷰 diff·sync_base)를 정한다 — autofix의 기준과 같게 둔다.
+  if [[ "$base" == origin/* ]]; then
+    git -C "$dir" update-ref "refs/remotes/$base" "$sha"
+    git -C "$dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/$base"
+  fi
+  # 저장소에만 둔 커밋 신원(user.name·user.email 등)은 clone에 따라오지 않는다.
+  while read -r key value; do
+    [[ -z "$key" ]] || git -C "$dir" config "$key" "$value"
+  done <<<"$(git -C "$repo" config --local --get-regexp '^user\.' 2>/dev/null)"
+  git -C "$dir" checkout -q --detach "$sha"
 }
 
 # Codex는 실행 환경에 따라 CODEX_HOME과 ~/.codex 양쪽에 세션을 둘 수 있다.

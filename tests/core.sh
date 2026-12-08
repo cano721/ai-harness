@@ -307,6 +307,26 @@ assert_eq "" "$(jq -r '[.stale_in_docs[].value] | join(",")' <<<"$WS_SCAN")" "a 
 assert_eq "lint:error" "$(jq -r '[.missing_in_docs[].value] | join(",")' <<<"$WS_SCAN")" "a script reached through a root alias counts as documented; only verification scripts of a workspace become facts"
 pass "drift js workspaces"
 
+# 식별자 뒤에 붙은 한국어 조사(workspaces로·lint:ci로)는 스크립트 이름이 아니다.
+PARTICLE="$TEST_TMP/drift-particle"
+mkdir -p "$PARTICLE/.ai-harness/docs"
+printf '{"scripts":{"lint:ci":"eslint .","build":"tsc"}}\n' >"$PARTICLE/package.json"
+cat >"$PARTICLE/.ai-harness/docs/architecture.md" <<'DOC'
+npm workspaces로 패키지를 나눈다.
+npm workspaces와 함께 쓴다.
+DOC
+cat >"$PARTICLE/.ai-harness/docs/code-conventions.md" <<'DOC'
+- `npm workspaces로` 묶는다
+- `npm workspaces와` 같이 쓴다
+DOC
+cat >"$PARTICLE/.ai-harness/docs/testing.md" <<'DOC'
+- `npm run lint:ci로` 검사한다
+DOC
+PARTICLE_SCAN="$("$ROOT/scripts/docs-drift.sh" scan --root "$PARTICLE")"
+assert_eq "" "$(jq -r '[.stale_in_docs[].value] | join(",")' <<<"$PARTICLE_SCAN")" "a korean particle after an npm token is not part of a script name"
+assert_eq "false" "$(jq -r '[.missing_in_docs[].value] | any(. == "lint:ci")' <<<"$PARTICLE_SCAN")" "npm run lint:ci로 documents lint:ci"
+pass "drift korean particle after npm token"
+
 # Workflow contract: protected workflow bodies, personas and settings checked against the managed graph
 CONTRACT="$TEST_TMP/contract-bad"
 mkdir -p "$CONTRACT/.ai-harness/workflows" "$CONTRACT/.ai-harness/agents" "$CONTRACT/.claude/commands" "$CONTRACT/api/src/main/java" "$CONTRACT/api/src/test/java"
@@ -402,6 +422,21 @@ jq 'del(.limits) | (.transitions[] | select(.to == "user_decision" and .from == 
 assert_eq "2" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_PR" | jq -r '.graph_repair_limit')" "a graph without limits falls back to the limit in its edge name"
 assert_eq "10" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_OK" | jq -r '.graph_repair_limit')" "the repair limit comes from the graph limits"
 pass "workflow contract scan"
+
+# git 기본 core.quotepath=true는 ASCII 밖 경로를 "\353..."로 내보낸다 — 비ASCII 폴더 쓰기 범위가 실제 파일과 맞아야 한다(#797).
+CONTRACT_NONASCII="$TEST_TMP/contract-nonascii"
+make_repo "$CONTRACT_NONASCII"
+mkdir -p "$CONTRACT_NONASCII/도구" "$CONTRACT_NONASCII/.ai-harness/agents"
+echo 'echo ok' >"$CONTRACT_NONASCII/도구/a.sh"
+git -C "$CONTRACT_NONASCII" add 도구/a.sh
+git -C "$CONTRACT_NONASCII" commit -qm tool
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+printf '# developer\n\nWrite scope: `도구/**`\n' >"$CONTRACT_NONASCII/.ai-harness/agents/developer.md"
+assert_eq "" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_NONASCII" | jq -r '[.findings[] | select(.check=="write_scope_unmatched") | .token] | join(",")')" "a non-ASCII folder write scope matches its tracked files"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+printf '# developer\n\nWrite scope: `없는폴더/**`\n' >"$CONTRACT_NONASCII/.ai-harness/agents/developer.md"
+assert_eq "없는폴더/**" "$("$ROOT/scripts/workflow-contract.sh" scan --root "$CONTRACT_NONASCII" | jq -r '[.findings[] | select(.check=="write_scope_unmatched") | .token] | join(",")')" "a non-ASCII write scope with no files is still reported"
+pass "workflow contract scan matches non-ASCII paths (#797)"
 
 rm -rf "$WS_ROOT/web"
 mkdir -p "$WS_ROOT/group/batch/.ai-harness"

@@ -36,4 +36,64 @@ for _ in $(seq 100); do board_alive || break; sleep 0.1; done
 board_alive && fail "board exits once the held request is released"
 pass "harness board exits when nobody watches"
 
+# ---- 개인 설정(HM_BOARD_IDLE_EXIT) 경유 (#783) ----
+# 개인 설정으로 idle exit를 쓰면 환경변수 없이도 적용된다.
+# board_sh에 BOARD_IDLE_EXIT= (빈 값)를 줘서 환경변수가 개입하지 않게 한다.
+printf 'HM_BOARD_IDLE_EXIT="0.02"\n' >>"$BOARD_DATA/config"
+BOARD_IDLE_EXIT='' board_sh open >/dev/null
+board_alive || fail "board with personal idle exit starts"
+for _ in $(seq 100); do board_alive || break; sleep 0.1; done
+board_alive && fail "board exits after HM_BOARD_IDLE_EXIT minutes with nobody watching"
+pass "personal config HM_BOARD_IDLE_EXIT drives idle exit"
+
+# 환경변수가 개인 설정보다 우선한다: BOARD_IDLE_EXIT=0(끄지 않음) + HM_BOARD_IDLE_EXIT=0.02 → 끄지 않는다.
+BOARD_IDLE_EXIT=0 board_sh open >/dev/null
+sleep 2
+board_alive || fail "env BOARD_IDLE_EXIT=0 overrides personal config"
+board_sh stop >/dev/null
+pass "env BOARD_IDLE_EXIT overrides personal config HM_BOARD_IDLE_EXIT"
+
+# ---- 설정 API (#783) ----
+# 개인 설정을 지우고 서버를 다시 띄운다.
+sed '/HM_BOARD_IDLE_EXIT/d' "$BOARD_DATA/config" >"$BOARD_DATA/config.tmp" && mv "$BOARD_DATA/config.tmp" "$BOARD_DATA/config"
+BOARD_IDLE_EXIT=0 board_sh open >/dev/null
+BI_API_URL="$(jq -r '.url' "$BOARD_DATA/board/server.json")"
+BI_TOKEN="${BI_API_URL#*t=}"
+BI_URL="http://127.0.0.1:$BOARD_PORT_T"
+
+# GET /settings에 idle_exit가 있다.
+BI_SETTINGS="$(curl -s "$BI_URL/settings?t=$BI_TOKEN")"
+echo "$BI_SETTINGS" | jq -e '.idle_exit.minutes != null' >/dev/null || fail "GET /settings includes idle_exit.minutes"
+echo "$BI_SETTINGS" | jq -e '.idle_exit.source' >/dev/null || fail "GET /settings includes idle_exit.source"
+pass "GET /settings includes idle_exit"
+
+# POST /settings/idle-exit 정상 저장.
+BI_RES="$(curl -s -X POST -H "Content-Type: application/json" -H "Origin: http://127.0.0.1:$BOARD_PORT_T" -d "{\"t\":\"$BI_TOKEN\",\"minutes\":10}" "$BI_URL/settings/idle-exit")"
+echo "$BI_RES" | jq -e '.ok' >/dev/null || fail "POST /settings/idle-exit saves minutes=10"
+grep -q 'HM_BOARD_IDLE_EXIT="10"' "$BOARD_DATA/config" || fail "config file has HM_BOARD_IDLE_EXIT=10"
+pass "POST /settings/idle-exit saves valid value"
+
+# 저장 뒤 다시 읽으면 저장값(minutes)과 지금 적용 값(active)·덮는 환경변수(env)를 나눠 돌려준다.
+BI_SETTINGS="$(curl -s "$BI_URL/settings?t=$BI_TOKEN")"
+echo "$BI_SETTINGS" | jq -e '.idle_exit.minutes == 10' >/dev/null || fail "GET /settings returns saved minutes after save: $BI_SETTINGS"
+echo "$BI_SETTINGS" | jq -e '.idle_exit.active == 0 and .idle_exit.env == "0" and .idle_exit.source == "env"' >/dev/null || fail "GET /settings keeps running value apart: $BI_SETTINGS"
+pass "GET /settings shows saved value apart from running value"
+
+# 0은 허용(끄지 않음).
+BI_RES="$(curl -s -X POST -H "Content-Type: application/json" -H "Origin: http://127.0.0.1:$BOARD_PORT_T" -d "{\"t\":\"$BI_TOKEN\",\"minutes\":0}" "$BI_URL/settings/idle-exit")"
+echo "$BI_RES" | jq -e '.ok' >/dev/null || fail "POST /settings/idle-exit accepts minutes=0"
+pass "POST /settings/idle-exit accepts 0 (disable)"
+
+# 음수는 거부.
+BI_RES="$(curl -s -X POST -H "Content-Type: application/json" -H "Origin: http://127.0.0.1:$BOARD_PORT_T" -d "{\"t\":\"$BI_TOKEN\",\"minutes\":-5}" "$BI_URL/settings/idle-exit")"
+echo "$BI_RES" | jq -e '.ok == false' >/dev/null || fail "POST /settings/idle-exit rejects negative"
+pass "POST /settings/idle-exit rejects negative"
+
+# 비숫자는 거부.
+BI_RES="$(curl -s -X POST -H "Content-Type: application/json" -H "Origin: http://127.0.0.1:$BOARD_PORT_T" -d "{\"t\":\"$BI_TOKEN\",\"minutes\":\"abc\"}" "$BI_URL/settings/idle-exit")"
+echo "$BI_RES" | jq -e '.ok == false' >/dev/null || fail "POST /settings/idle-exit rejects non-numeric"
+pass "POST /settings/idle-exit rejects non-numeric"
+
+board_sh stop >/dev/null
+
 finish_tests

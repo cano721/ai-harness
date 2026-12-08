@@ -528,4 +528,21 @@ assert_contains "$RT_DRIVER" "use chromium and say so" "without a declaration th
 cmp -s "$ROOT/.ai-harness/workflows/workflow-driver.sh" "$ROOT/templates/workflow-driver/workflow-driver.sh" || fail "the generated runner is the template copy"
 pass "render target wording in graphs, skills, and the runner (#678)"
 
+# product-plan 그래프(#766): 사람 게이트 두 곳, 게이트 앞에는 초안 노드만, 리서치·페르소나 검증 역할과 정책 반영·스토리 스킬 매핑.
+PLAN_GRAPH="$ROOT/templates/product-plan/references/product-plan-graph.json"
+"$ROOT/scripts/validate-product-plan-graph.sh" "$PLAN_GRAPH" >/dev/null || fail "product-plan graph is valid"
+assert_eq "policy-sync:dev-request" "$(jq -r '"\(.nodes.policy_apply.skill):\(.nodes.story.skill)"' "$PLAN_GRAPH")" "policy_apply defaults to policy-sync (#798)"
+INVALID_GRAPH="$TEST_TMP/product-plan-invalid.json"
+for mutation in 'del(.nodes.policy_approval)' '.nodes.prd_approval.actor = "agent"' \
+  '.nodes.extra = {"write": true, "actor": "agent"} | .transitions += [{"from": "prd", "to": "extra"}, {"from": "extra", "to": "prd_approval"}]' \
+  '.nodes.research.write = true' '.nodes.policy_apply.skill = "policy-lookup"' '.nodes.policy_apply.skill = "policy-code-check"' \
+  '.nodes.research.role = "developer"'; do
+  jq "$mutation" "$PLAN_GRAPH" >"$INVALID_GRAPH"
+  code=0; "$ROOT/scripts/validate-product-plan-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1 || code=$?
+  assert_eq 1 "$code" "product-plan graph rejects: $mutation"
+done
+code=0; "$ROOT/scripts/validate-product-plan-graph.sh" >/dev/null 2>&1 || code=$?
+assert_eq 2 "$code" "product-plan graph validator needs a graph path"
+pass "product-plan graph keeps two human gates and its role and skill mapping"
+
 finish_tests

@@ -151,6 +151,7 @@ class Session:
         self.interrupted = False  # 호스트가 꺼질 때 턴·권한·질문이 끊겼다 — 다시 보낼 때까지 카드에 알린다
         self.quiet = False  # --resume으로 다시 띄워 아직 입력을 받지 않았다(이때 오는 init은 턴 시작이 아니다)
         self.saved_state = None
+        self.saved_seen = None
         self.wlock = threading.Lock()
         self.slock = threading.Lock()  # 다시 띄우기가 겹쳐 같은 id 프로세스가 둘 뜨지 않게
 
@@ -172,6 +173,8 @@ class Residents:
                 s.prev_pid = rec.get("pid") if isinstance(rec.get("pid"), int) else None
                 s.closed = rec.get("closed") is not False  # #364 이전 기록(키 없음)은 사람이 끝냈는지 몰라 다시 띄우지 않는다
                 s.interrupted = rec.get("interrupted") is True or rec.get("state") in ("busy", "waiting")
+                # 호스트가 바뀌어도 읽지 않은 결과가 읽은 것으로 숨지 않게. 기록이 없으면(옛 호스트) 읽지 않은 쪽으로 둔다
+                s.seen = rec.get("seen") is True
                 self._sessions[sid] = s
 
     # ---- 기록(보드를 다시 켜도 끝난 상주 세션을 이어 쥘 수 있게) ----
@@ -192,9 +195,9 @@ class Residents:
                     del self._sessions[sid]
                 data = {}
                 for s in self._sessions.values():
-                    s.saved_state = s.state
+                    s.saved_state, s.saved_seen = s.state, s.seen
                     data[s.sid] = {"cwd": s.cwd, "name": s.name, "title": s.title, "at": s.at, "state": s.state,
-                                   "closed": s.closed, "interrupted": s.interrupted,
+                                   "closed": s.closed, "interrupted": s.interrupted, "seen": s.seen,
                                    "pid": s.proc.pid if self._live(s) else s.prev_pid}
             os.makedirs(os.path.dirname(self.registry), exist_ok=True)
             tmp = self.registry + ".tmp"
@@ -262,7 +265,8 @@ class Residents:
                 if self._spawn(s, ["--resume", s.sid]):
                     continue
                 s.state, s.quiet, s.prev_pid = "idle", True, None
-                s.seen = not s.interrupted  # 끊긴 세션만 '결과 확인'으로 올려 눈에 띄게
+                if s.interrupted:  # 끊긴 세션은 '결과 확인'으로 올려 눈에 띄게, 나머지는 지난 호스트의 읽음 상태 그대로
+                    s.seen = False
             started.append(s.sid)
         if started:
             self._save()
@@ -318,7 +322,9 @@ class Residents:
                 s.state = "busy"
             changed = bool(gone)
         if t == "control_request":
-            req = ev.get("request") or {}
+            req = ev.get("request")
+            if not isinstance(req, dict):  # 모양이 틀린 요청도 아래 '지원하지 않음' 응답으로 보낸다
+                req = {}
             if req.get("subtype") == "can_use_tool":
                 pid = "res-" + secrets.token_hex(8)
                 s.pending[pid] = {"rid": ev.get("request_id"), "tool": req.get("tool_name") or "?",
@@ -346,8 +352,8 @@ class Residents:
             self.notify()
 
     def _persist(self, s):
-        """상태(작업 중·답 대기·쉼)가 바뀔 때만 기록한다 — 호스트가 갑자기 죽어도 끊긴 요청이 있었는지 남는다."""
-        if s.state != s.saved_state:
+        """상태(작업 중·답 대기·쉼)나 읽음이 바뀔 때만 기록한다 — 호스트가 갑자기 죽거나 바뀌어도 끊긴 요청·읽지 않은 결과가 남는다."""
+        if s.state != s.saved_state or s.seen != s.saved_seen:
             self._save()
 
     # ---- 사람이 보드에서 한 일 ----
@@ -376,9 +382,12 @@ class Residents:
                 if err:
                     return {"ok": False, "message": err}
                 s.prev_pid = None
+            # busy를 쓰기 전에 둔다: 세션이 즉답하면 reader가 _write 직후 idle로 바꾸므로, 뒤에 두면 그 값을 덮는다
+            before = (s.state, s.at, s.closed, s.interrupted)
+            s.state, s.at, s.closed, s.interrupted = "busy", utc(), False, False
             if not self._write(s, text):
+                s.state, s.at, s.closed, s.interrupted = before
                 return {"ok": False, "message": "세션에 쓰지 못함 — 세션이 끝났을 수 있음"}
-        s.state, s.at, s.closed, s.interrupted = "busy", utc(), False, False
         self._save()
         self.notify()
         return {"ok": True, "message": "보냄 — 같은 세션이 바로 이어서 받음"}
@@ -506,6 +515,7 @@ class Residents:
         for s in hit:
             s.seen = True
         if hit:
+            self._save()
             self.notify()
 
     def items(self):

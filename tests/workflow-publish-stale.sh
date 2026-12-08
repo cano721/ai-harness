@@ -159,4 +159,31 @@ assert_eq "2" "$RC_RC" "an unknown base is a usage error"
 assert_contains "$(bash "$DRIVER" --help 2>&1 || true)" "revert-check" "usage lists revert-check"
 pass "revert-check reports stale reverts with exit codes"
 
+# A8: ASCII 밖 이름의 경로도 되돌림을 잡고 원래 경로로 보고한다 — core.quotepath 이스케이프 경로는 blob을 못 찾아 놓쳤다(#797).
+RC_NA="$RC_DIR/nonascii"
+git init -q --bare "$RC_NA/remote.git"
+git init -q "$RC_NA/seed"
+git -C "$RC_NA/seed" config user.email test@example.com
+git -C "$RC_NA/seed" config user.name test
+mkdir -p "$RC_NA/seed/문서"
+echo v1 >"$RC_NA/seed/문서/안내.md"
+git -C "$RC_NA/seed" add -A
+git -C "$RC_NA/seed" commit -qm base
+git -C "$RC_NA/seed" push -q "$RC_NA/remote.git" HEAD:refs/heads/develop
+git clone -q -b develop "$RC_NA/remote.git" "$RC_NA/work"
+git -C "$RC_NA/work" config user.email test@example.com
+git -C "$RC_NA/work" config user.name test
+git -C "$RC_NA/work" checkout -q -b feat/797-paths
+echo v2 >"$RC_NA/seed/문서/안내.md"
+git -C "$RC_NA/seed" commit -qam "other (#999)"
+git -C "$RC_NA/seed" push -q "$RC_NA/remote.git" HEAD:refs/heads/develop
+git -C "$RC_NA/work" fetch -q origin
+git -C "$RC_NA/work" reset -q --soft origin/develop
+git -C "$RC_NA/work" commit -qm "fix: paths (#797)"
+RC_RC=0
+RC_OUT="$(bash "$DRIVER" revert-check --base develop --repo "$RC_NA/work" 2>/dev/null)" || RC_RC=$?
+assert_eq "1" "$RC_RC" "revert-check catches a revert of a non-ASCII path"
+assert_contains "$RC_OUT" "reverts origin/develop change: 문서/안내.md" "the non-ASCII path is reported unescaped"
+pass "revert-check handles non-ASCII paths (#797)"
+
 finish_tests

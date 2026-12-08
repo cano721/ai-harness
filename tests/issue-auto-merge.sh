@@ -192,4 +192,101 @@ assert_eq '["harness:done"]|done' "$(ia_labels 133)|$(ia_rec 133 .status)" "huma
 if grep -q 'run list' "$IA_STUB/gh.log"; then fail "human review path does not verify"; fi
 pass "issue-auto human review path stays done on merge"
 
+# IA-9(#828). 수용 기준 대조 규칙은 그대로다: 기준마다 공백 정규화로 같은 criterion 행이 있고 covered_by가 비어 있지 않을 때만 met:true, done이 아니면 모두 false.
+# 기준을 문장마다 쪼갠 Brief는 행이 맞지 않아 false다(러너가 승인 전에 거부하므로 정상 경로에는 오지 않는다). 규칙 자체를 고정한다.
+IA_ACC_S1="목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다."
+IA_ACC_S2="검색어가 없으면 전체 목록을 보여 준다. 결과가 없으면 안내 문구를 보인다."
+IA_ACC_ARR="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[$a, $b]')"
+ia_acc_met() { # $1=번호 $2=runner status $3=map(JSON) → --acceptance의 met 목록(쉼표)
+  ia_reset
+  ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+  ia_mode "$(jq -cn --arg pr "$IA_PR" --arg st "$2" --argjson acc "$IA_ACC_ARR" --argjson m "$3" '{exit:0, status:$st, pr:$pr, acceptance:$acc, map:$m}')"
+  echo 'auto_merge_skipped too_many_files:12' >"$IA_STUB/am-reply"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  jq -r '[.criteria[].met] | map(tostring) | join(",")' <<<"$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+}
+IA_MAP_VERBATIM="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[{criterion:$a, covered_by:"AM-I1"}, {criterion:($b | gsub(" "; "  ")), covered_by:"AM-I2"}]')"
+IA_MAP_SPLIT='[{"criterion":"목록 화면에 검색 입력란이 보인다.","covered_by":"AM-I1"},{"criterion":"입력하면 결과가 바로 줄어든다.","covered_by":"AM-I1"},{"criterion":"검색어가 없으면 전체 목록을 보여 준다.","covered_by":"AM-I2"},{"criterion":"결과가 없으면 안내 문구를 보인다.","covered_by":"AM-I2"}]'
+IA_MAP_EMPTY_COVER="$(jq -cn --arg a "$IA_ACC_S1" --arg b "$IA_ACC_S2" '[{criterion:$a, covered_by:"AM-I1"}, {criterion:$b, covered_by:""}]')"
+assert_eq "true,true" "$(ia_acc_met 140 "done" "$IA_MAP_VERBATIM")" "verbatim rows (whitespace aside) with covered_by make every criterion met"
+assert_eq "false,false" "$(ia_acc_met 141 "done" "$IA_MAP_SPLIT")" "rows split per sentence match no criterion, so both are unmet"
+assert_eq "true,false" "$(ia_acc_met 142 "done" "$IA_MAP_EMPTY_COVER")" "a matching row with an empty covered_by is unmet"
+assert_eq "false,false" "$(ia_acc_met 143 failed "$IA_MAP_VERBATIM")" "when the run is not done every criterion is unmet"
+pass "issue-auto acceptance matching: whitespace-normalized exact criterion plus covered_by, done only (#828)"
+
+# IA-10(#838). 자동 병합 뒤 검증(verifying → done)이 끝나면 라벨만 done으로 바꾸지 않고 이슈도 닫는다. 검증 실패(failed)에서는 닫지 않는다.
+ia_queued 150 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"success"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 150)" "verified merge is done (close case)"
+assert_eq 1 "$(grep -c '^issue close 150 ' "$IA_STUB/gh.log" || true)" "the verified merge closes the issue"
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 150) | .state' "$IA_STUB/issues.json")" "the issue is CLOSED after verification"
+ia_queued 151 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merged "" "abcdef1234567890abcdef1234567890abcdef12"
+echo '[{"status":"completed","conclusion":"failure"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 151)" "failed verification is failed"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "a failed verification does not close the issue"
+pass "issue-auto closes the issue after a verified auto merge only"
+
+# IA-9(#869). 독립 리뷰 탈락이면 needs-review 코멘트에 auto-merge 기록의 지적 요약을 붙인다. 공개 코멘트라 로컬 절대경로는 가린다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_skipped independent_review_failed' >"$IA_STUB/am-reply"
+mkdir -p "$IA_DATA/harvest-auto"
+jq -cn --arg pr "$IA_PR" --arg rf "$IA_DATA/auto-merge/reviews/x.md" --arg wt "$HM_AUTO_WORKTREE_DIR/issue-acme-1-2" \
+  '{at:"2026-12-01T00:00:00Z", event:"auto_merge_skipped", project:"acme", scope:"issue", artifact:$pr, reason:"independent_review_failed",
+    review_file:$rf, review_summary:"테스트 약화\n- \($wt)/tests/a.sh: 단언을 지웠다\n- /home/someone/x/src/b.js 수정이 요청과 무관하다\n- ~/notes/x.md"}' \
+  >>"$IA_DATA/harvest-auto/runs.jsonl"
+ia_issue 141 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]' "$(ia_labels 141)" "review fail: needs-review"
+full="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$full" "자동 병합 조건 미충족: independent_review_failed" "review fail reason comment"
+assert_contains "$full" "독립 리뷰 지적" "the comment carries the review findings heading"
+assert_contains "$full" "테스트 약화" "the comment carries the verdict reason"
+assert_contains "$full" "- tests/a.sh: 단언을 지웠다" "the clone path is cut to a repo-relative path"
+assert_contains "$full" "- <로컬 경로> 수정이" "other local paths are masked"
+case "$full" in *someone*|*"$IA_DATA"*|*"$HM_AUTO_WORKTREE_DIR"*|*"~/notes"*) fail "the public comment must not carry local paths: $full" ;; esac
+# 리뷰 본문은 비신뢰 입력이다: 멘션·이슈 참조를 무력화하고, 백틱을 바꿔 코드 펜스 안에 넣고, 일반 절대경로·토큰·사용자 이름을 가린다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_skipped independent_review_failed' >"$IA_STUB/am-reply"
+mkdir -p "$IA_DATA/harvest-auto"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+IA_SUM='무시 @alice 확인 #12 참조
+토큰 ghp_ABCdef1234567890 github_pat_11AAbb_cc sk-proj-abc_DEF-1 AKIAABCDEFGHIJKLMNOP Bearer eyJhbGci.x xoxb-1-2-abc
+경로 /opt/acme/run/x.sh C:\Users\iauser869\a.txt file:///etc/hosts.conf 와 tests/a.sh 유지 https://example.com/a/b 링크
+`rm -rf /` ![img](https://example.com/i.png) 작성자 iauser869 봤다'
+jq -cn --arg pr "$IA_PR" --arg s "$IA_SUM" \
+  '{at:"2026-12-01T00:00:00Z", event:"auto_merge_skipped", project:"acme", scope:"issue", artifact:$pr, reason:"independent_review_failed", review_summary:$s}' \
+  >>"$IA_DATA/harvest-auto/runs.jsonl"
+ia_issue 143 alice "" "$ACC"
+USER=iauser869 ia run >/dev/null 2>&1
+full="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$full" '```text' "the findings are fenced"
+ZW="$(printf '\342\200\213')"
+assert_contains "$full" "@${ZW}alice" "mentions are broken with a zero-width space"
+assert_contains "$full" "#${ZW}12" "issue references are broken with a zero-width space"
+assert_contains "$full" "tests/a.sh 유지" "repo-relative paths stay"
+assert_contains "$full" "'rm -rf /'" "backticks become quotes"
+for bad in '@alice' '#12' ghp_ github_pat_ sk-proj AKIAABCD eyJhbGci xoxb- /opt/acme C:\\ 'file://' iauser869; do
+  case "$full" in *"$bad"*) fail "the comment must not carry $bad: $full" ;; esac
+done
+assert_contains "$full" "<비밀 가림>" "tokens are masked"
+assert_eq 6 "$(tr -cd '`' <<<"$full" | wc -c | tr -d ' ')" "the only backticks are the fence"
+# 리뷰가 아닌 사유(too_many_files)는 지적 요약을 붙이지 않는다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_skipped too_many_files:12' >"$IA_STUB/am-reply"
+ia_issue 142 alice "" "$ACC"
+ia run >/dev/null 2>&1
+case "$(cat "$IA_STUB/comments-full.log")" in *"독립 리뷰 지적"*) fail "no review findings for a size skip" ;; esac
+pass "issue-auto needs-review comment carries the independent review findings"
+
 finish_tests

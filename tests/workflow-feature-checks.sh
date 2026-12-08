@@ -53,4 +53,11 @@ assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "the remote CI is the final gat
 assert_contains "$(<"$FAKE_LOG.brief.prompt")" "the remote CI is the final gate" "the brief node is told remote CI is the final gate"
 pass "deliver and brief prompts name remote CI as the final gate"
 
+# check 명령은 비대화형 환경(GIT_TERMINAL_PROMPT=0, stdin /dev/null)에서 돈다. 백그라운드 그룹에서 자격증명 프롬프트를 기다리며 멈추지 않게 한다. (#507)
+unset GIT_TERMINAL_PROMPT
+# shellcheck disable=SC2016  # check 명령 안에서 펼칠 변수를 문자 그대로 넘긴다
+FAKE_CHECK='test "$GIT_TERMINAL_PROMPT" = 0' start_and_approve check_noninteractive
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a check that needs GIT_TERMINAL_PROMPT=0 passes ($DRIVER_OUT)"
+pass "checks run with GIT_TERMINAL_PROMPT=0"
+
 finish_tests

@@ -52,6 +52,16 @@ POST /agenda/personal {t, source, id, personal}  할 일·답할 것 업무/개�
 GET  /agenda/settings?t&source    소스 설정 폼(#632): settings를 선언하고 연결된 소스의 필드·선택지(options)·현재값(get)
 POST /agenda/settings {t, source, values, confirm?}  바꿀 필드만 받아 검사(목록·범위·타입)하고 get 현재값에 합쳐 set 표준 입력으로.
                                  danger 필드를 켜거나 항목을 더하는데 confirm:true가 없으면 409 needs_confirm. 기록에 설정값은 남기지 않음
+GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계정 자동 전환 지원 여부(account_switch: {supported, host,
+                                 capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
+                                 (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다
+GET  /settings/account-local?t=...  하네스 설정 > 개인(#780): 자체 계정 제공자 설치 상태(shim·기록기)·설치 명령·등록 계정
+                                 (로그인 여부·로그인 안내 명령·폴더). 설치 자체는 하지 않는다(account_local.state)
+POST /settings/account-local/register {t, name, share_history}  계정 폴더를 만들고 목록에 넣는다. 이름 오류 400·중복 409
+POST /settings/account-local/unregister {t, name}  목록에서만 뺀다(폴더는 지우지 않음). 없는 계정 404
+POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
+                                 검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
+                                 맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
 GET  /settings/skills?t=...      하네스 설정 > 스킬(#494): setup.sh list·design list 상태 + 진행 중 setup 세션. 끝난 세션은 지우고 다시 읽음
 POST /settings/skills/check {t, name}  setup.sh check(외부 API) — 버튼으로만, 결과(ok·at·error)만 기록
 POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 스킬 하나에 setup 세션(install·setup·remove)을 띄움.
@@ -73,6 +83,10 @@ import groups
 import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
 import agenda as hagenda  # noqa: E402
+import account_switch as haccount  # noqa: E402
+import account_host as hacchost  # noqa: E402
+import account_local as haccountlocal  # noqa: E402
+import session_state as hsession  # noqa: E402
 import changes as hchanges  # noqa: E402
 import guide as hguide  # noqa: E402
 import impact as himpact  # noqa: E402
@@ -84,7 +98,29 @@ import skills as hskills  # noqa: E402
 import resident as hresident  # noqa: E402
 import resident_host as hhost  # noqa: E402
 
-DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _fill_env_from_claude_settings(keys=("ATLASSIAN_USER", "BITBUCKET_API_TOKEN")):
+    """창 앱·launchd로 띄운 보드는 세션 환경을 물려받지 않는다(#756). 프로세스 환경에 없거나 빈 키만
+    HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json)의 env 값으로 채운다. 이미 있는 환경변수가 우선한다.
+    파일이 없거나 형식이 맞지 않으면 설정이 없는 것으로 보고 넘어간다. 값은 출력하지 않는다."""
+    path = os.environ.get("HARNESS_CLAUDE_SETTINGS") or os.path.expanduser("~/.claude/settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    env = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(env, dict):
+        return
+    for key in keys:
+        value = env.get(key)
+        if not os.environ.get(key) and isinstance(value, str) and value:
+            os.environ[key] = value
+
+
+_fill_env_from_claude_settings()
+
+DIR =os.path.dirname(os.path.abspath(__file__))
 TOKEN = secrets.token_urlsafe(24)
 HOST, PORT = "127.0.0.1", int(os.environ.get("BOARD_PORT", "8765"))
 PORT_LAST = int(os.environ.get("BOARD_PORT_LAST", str(PORT)))  # board.sh가 정한 탐색 끝. 직접 띄우면 PORT 하나만
@@ -142,15 +178,8 @@ def utc():
 
 
 def _orca_executable():
-    """화면 읽기 프로그램과 혼동하지 않도록 현재 세션용 Orca CLI만 고른다."""
-    configured = os.environ.get("ORCA_CLI_COMMAND")
-    if configured:
-        return configured
-    if os.environ.get("ORCA_DEV_REPO_ROOT") and shutil.which("orca-dev"):
-        return shutil.which("orca-dev")
-    if sys.platform.startswith("linux"):
-        return shutil.which("orca-ide")
-    return shutil.which("orca")
+    """화면 읽기 프로그램과 혼동하지 않도록 현재 세션용 Orca CLI만 고른다(판정은 session_state 한 곳)."""
+    return hsession.orca_executable()
 
 
 def log(entry):
@@ -231,6 +260,14 @@ def terminal_actions(items):
         i["actions"] = acts
 
 
+def hide_actions(items):
+    """하네스 쪽 막힘 카드는 고칠 동작이 없어도 치울 수 있게 숨기기(hide)를 붙인다(#775) — 숨김은 그 시각(item_at)까지만,
+    새 일이 생기면 drop_hidden이 다시 보인다."""
+    for i in items:
+        if i.get("section") == "harness" and i.get("state") == "blocked" and "hide" not in i.get("actions", []):
+            i["actions"] = i.get("actions", []) + ["hide"]
+
+
 def _done_hours():
     try:
         return max(0.0, float(os.environ.get("BOARD_DONE_HOURS") or 48))
@@ -275,6 +312,7 @@ def _build(cached=False):
         if i.get("kind") == "schedule" and i.get("state") == "blocked" and i.get("title") == "하루 실행 상한 도달" \
                 and daily.isdigit() and int(daily) >= 1000:
             i["state"], i["title"] = "done", "하루 실행 상한 도달(지난 기록) → 지금은 제한 없음"
+    hide_actions(data["items"])
     data["jira_base"] = JIRA
     data["snapshot_at"] = None  # 새로 모은 목록. SSE meta가 화면의 "N분 전 상태" 표시를 지우게 키는 늘 싣는다
     return data
@@ -697,18 +735,8 @@ def can_close(item):
     return closable(item) and item.get("status") == "idle" and item.get("state") in ("idle", "review")
 
 
-CLOSE_LEVELS = ("idle", "ask", "waiting", "busy")  # 가벼운 순. 화면은 이 수준으로 확인창을 고르고 정리 요청에 confirm으로 싣는다
-
-
-def close_level(item):
-    """정리 확인 수준: idle 쉬는 중·결과 확인 · ask 본문 질문 답 대기(프로세스 idle) · waiting 질문 도구·권한 요청 대기 · busy 작업 중."""
-    if not item.get("live"):
-        return "idle"
-    if item.get("status") == "busy" or item.get("state") == "running":
-        return "busy"
-    if item.get("status") != "idle" or item.get("permission"):
-        return "waiting"
-    return "ask" if item.get("ask") else "idle"
+CLOSE_LEVELS = hsession.CLOSE_LEVELS  # 판정은 계정 전환 실행기와 같은 공용 모듈(session_state)에 둔다(#738)
+close_level = hsession.close_level
 
 
 def _level_rank(level):
@@ -929,13 +957,16 @@ def unhide_keys(keys):
 
 
 def drop_hidden(items):
-    """세션이 아닌 항목(하네스 동작·자동 수정)의 숨김을 적용한다. 같은 항목이라도 그 뒤 새 일이 생기면(시각이 바뀌거나
-    끝난 상태가 아니게 되면) 다시 보인다."""
+    """세션이 아닌 항목(하네스 동작·자동 수정)의 숨김을 적용한다. 끝난 항목과 막힘(blocked) 항목을 숨기고, 같은 항목이라도
+    그 뒤 새 일이 생기면(시각이 바뀌거나 숨길 수 있는 상태가 아니게 되면) 다시 보인다. 막힘은 숨긴 시각(item_at)이
+    같을 때만 숨긴다 — 시각 없는 옛 문자열 기록으로는 새 일을 가릴 수 있다(#775)."""
     hidden = _load(HIDDEN) or {}
     out = []
     for i in items:
         h = hidden.get("item:" + str(i.get("id")))
-        if h and i.get("state") in DONE_STATES and (not isinstance(h, dict) or h.get("item_at") == i.get("at")):
+        state = i.get("state")
+        same_at = isinstance(h, dict) and h.get("item_at") == i.get("at")
+        if h and ((state in DONE_STATES and (not isinstance(h, dict) or same_at)) or (state == "blocked" and same_at)):
             continue
         out.append(i)
     return out
@@ -1538,7 +1569,7 @@ def autofix_setup(repo):
 
 def settings_state():
     changes = _load(CHANGES) or {}
-    by_sid = {i.get("sid"): i for i in (_cache["data"] or {}).get("items", []) if i.get("sid")}
+    by_sid = _items_by_sid((_cache["data"] or {}).get("items", []))
     cfg = hsettings.user_config()
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:  # 저장소마다 git을 여러 번 부른다 — 저장소가 많으면 차례로 읽는 데 수 초 걸린다
@@ -1557,10 +1588,68 @@ def settings_state():
         if ch:
             it = by_sid.get(ch["sid"])
             row["change"] = {**ch, "item_id": it.get("id") if it else None, "state": it.get("state") if it else "gone",
-                             "prs": (it.get("refs") or {}).get("prs", []) if it else []}
+                             "prs": _change_prs(it)}
         rows.append(row)
     return {"ok": True, "repos": rows, "config": hsettings.CONFIG,
-            "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS}}
+            "personal": {k: cfg.get(k) for k in hsettings.PERSONAL_KEYS},
+            "account_switch": hacchost.describe(),
+            "idle_exit": idle_exit_state(cfg)}
+
+
+def account_switch_save(req):
+    """하네스 설정 > 개인(#738): 검사 → 개인 데이터 폴더에 원자적 쓰기 → 켬 → 끔이면 보조 계정에서 기본 계정으로 되돌림(#819)
+    → 켜짐·꺼짐에 맞춰 전용 LaunchAgent 등록·해제. (상태 코드, 응답). 틀린 값이면 아무것도 쓰지 않는다."""
+    host = hacchost.detect()
+    if not host or not host.can("select"):
+        why = getattr(host.provider, "select_unavailable", None) if host and host.provider else None
+        return 409, {"ok": False, "message": why or "지원하는 세션 호스트를 찾지 못해 계정 자동 전환 설정을 저장하지 않았습니다."}
+    cfg, err = haccount.validate(req.get("settings"))
+    if err:
+        return 400, {"ok": False, **err}
+    prev = haccount.load_settings(DATA)
+    try:
+        haccount.save_settings(cfg, DATA)
+    except OSError as e:
+        return 500, {"ok": False, "message": f"설정을 저장하지 못했습니다: {e.strerror or e}"}
+    res = {"ok": True, "message": "계정 자동 전환 설정을 저장했습니다.", "settings": cfg}
+    # 켬 → 끔이면 보조 계정에서 기본 계정으로 되돌린다(#819). 되돌리지 못해도 설정은 저장된 채 200이고 안내만 덧붙인다.
+    try:
+        res["revert"] = haccount.revert_on_disable(prev, cfg, host, DATA)
+    except Exception as e:  # 되돌림 실패가 저장 응답을 깨지 않게
+        res["revert"] = {"reverted": False, "message": f"기본 계정으로 되돌리지 못했습니다: {e}"}
+    try:
+        out = subprocess.run(["bash", hautofix.SCHEDULE_SH, "install-account-switch"], capture_output=True, text=True, timeout=60)
+        res["schedule"] = {"install_rc": out.returncode, "install": ((out.stdout or "") + (out.stderr or "")).strip()[-600:]}
+        if out.returncode != 0:
+            res["message"] = "설정을 저장했습니다. 정기 실행 등록은 아래 안내를 확인하십시오."
+    except (OSError, subprocess.SubprocessError) as e:
+        res["schedule"] = {"install_rc": None, "install": str(e)[-600:]}
+        res["message"] = "설정을 저장했습니다. 정기 실행을 등록하지 못했습니다."
+    if res["revert"].get("message"):
+        res["message"] += " " + res["revert"]["message"]
+    return 200, res
+
+
+def account_local_action(path, req):
+    """자체 계정 제공자(#780) 등록·해제. (상태 코드, 응답). 계정 폴더는 데이터 폴더 아래에만 만들고 지우지 않는다."""
+    name = req.get("name")
+    try:
+        if path.endswith("/register"):
+            share = req.get("share_history", False)
+            if not isinstance(share, bool):
+                return 400, {"ok": False, "field": "share_history", "message": "대화 기록 공유 값이 올바르지 않습니다."}
+            res = haccountlocal.register(name, share_history=share, d=DATA)
+            msg = f"{res['account']['label']} 계정을 등록했습니다."
+            if res["skipped"]:
+                msg += f" 이미 있던 {len(res['skipped'])}개 경로는 덮지 않고 건너뛰었습니다."
+            return 200, {"ok": True, "message": msg, "home": res["home"], "skipped": res["skipped"]}
+        res = haccountlocal.unregister(name if isinstance(name, str) else "", d=DATA)
+        return 200, {"ok": True, "home": res["home"],
+                     "message": f"{res['account']['label']} 계정을 목록에서 뺐습니다. 계정 폴더는 지우지 않았습니다: {res['home']}"}
+    except haccountlocal.LocalError as e:
+        return e.code, {"ok": False, "field": e.field, "message": e.message}
+    except OSError as e:
+        return 500, {"ok": False, "message": f"계정 폴더를 만들지 못했습니다: {e.strerror or e}"}
 
 
 def check_protection(repo):
@@ -1574,6 +1663,19 @@ def check_protection(repo):
         res = {"error": str(e)[:200]}
     _protect[repo] = {"at": time.time(), "base": base, "result": res}
     return {"ok": True, "protection": {**res, "base": base}}
+
+
+def set_idle_exit(req):
+    minutes = req.get("minutes")
+    try:
+        minutes = float(minutes)
+    except (TypeError, ValueError):
+        return {"ok": False, "message": "숫자가 아닙니다"}
+    if minutes < 0:
+        return {"ok": False, "message": "음수는 쓸 수 없습니다"}
+    val = str(int(minutes)) if minutes == int(minutes) else str(minutes)
+    hsettings.write_user_config({"HM_BOARD_IDLE_EXIT": val if minutes != 30 else ""})
+    return {"ok": True, "message": "내 설정에 저장함 — 다음 서버 시작부터 적용"}
 
 
 def set_harness_stage(req):
@@ -1611,21 +1713,51 @@ def request_facts_change(req):
         return {"ok": False, "message": err}
     row = hsettings.read_repo(change["repo"])
     name = f"하네스 설정: {os.path.basename(change['repo'])} 저장소 사실"
-    res = new_bg(change["repo"], hsettings.prompt_for_facts(change, row), name=name)
-    if not res["ok"]:
+    res = RESIDENTS.start(change["repo"], hsettings.prompt_for_facts(change, row), name=name)  # 상주 세션 — 질문이 보드 질문 카드로 온다(#750)
+    if not res.get("ok"):
         return res
-    sid = None
-    try:  # 방금 띄운 세션 찾기(이름으로)
-        agents = json.loads(claude(["agents", "--json", "--all"], change["repo"], timeout=15).stdout)
-        sid = next((a["sessionId"] for a in sorted(agents, key=lambda a: -(a.get("startedAt") or 0)) if a.get("name") == name), None)
-    except Exception:
-        pass
+    sid = _resident_sid(res)
     with _marks_lock:
         changes = _load(CHANGES) or {}
         changes[change["repo"]] = {"sid": sid, "facts": change["facts"], "at": utc()}
         _save(CHANGES, changes)
     _cache["data"] = None
-    return {"ok": True, "message": "저장소 사실 변경 세션을 띄움 — draft PR을 병합해야 반영됨"}
+    return {**res, "message": "저장소 사실 변경 세션을 띄움 — 질문은 보드 질문 카드로 답하고, draft PR을 병합해야 반영됨"}
+
+
+def _resident_sid(res):
+    rid = res.get("id") or ""
+    return rid[len("res|"):] if rid.startswith("res|") else None
+
+
+def _items_by_sid(items):
+    """작업 목록 항목과 보드 상주 세션을 sid로 묶는다. 같은 sid는 상주 쪽이 이긴다(with_residents와 같은 규칙)."""
+    by_sid = {i.get("sid"): i for i in items if i.get("sid")}
+    for r in RESIDENTS.items():
+        if r.get("sid"):
+            refs = (by_sid.get(r["sid"]) or {}).get("refs")
+            by_sid[r["sid"]] = {**r, "refs": refs} if refs and not r.get("refs") else r  # 수집 항목의 PR·이슈 바로가기는 남긴다
+    return by_sid
+
+
+_change_scan = {}  # transcript 경로 -> groups._scan_transcript 상태(새로 붙은 부분만 읽는다)
+
+
+def _change_prs(it):
+    """저장소 사실 변경 세션이 만든 PR. 작업 목록 refs가 없으면(상주 세션) 그 세션 대화 기록에서 직접 찾는다."""
+    if not it:
+        return []
+    prs = (it.get("refs") or {}).get("prs") or []
+    path = it.get("transcript")
+    if prs or not path or not os.path.isfile(path):
+        return prs
+    st = _change_scan.setdefault(path, {})
+    try:
+        groups._scan_transcript(path, st)
+    except Exception as e:
+        print("facts prs:", e, file=sys.stderr, flush=True)
+        return []
+    return [u for u, _ in sorted(st.get("prs", {}).items(), key=lambda x: -x[1])][:3]
 
 
 def live_skill_sessions():
@@ -1634,12 +1766,12 @@ def live_skill_sessions():
     recs = SKILLS.sessions()
     live, ended = {}, []
     if recs:
-        by_sid = {i.get("sid"): i for i in (status() or {}).get("items", []) if i.get("sid")}
+        by_sid = _items_by_sid((status() or {}).get("items", []))
         for key, rec in recs.items():
             it = by_sid.get(rec.get("sid"))
             state = it.get("state") if it else "gone"
             if not it and not rec.get("sid") and time.time() - (rec.get("at") or 0) < SKILL_SESSION_GRACE:
-                state = "starting"  # 이름으로 sid를 아직 못 찾음 — 잠깐 기다린다
+                state = "starting"  # sid 없이 남은 예전(--bg) 기록 — 잠깐 기다린다
             if state in ("running", "needs_human", "starting"):
                 live[key] = {"state": state, "action": rec.get("action"), "item_id": it.get("id") if it else None}
             else:
@@ -1693,18 +1825,12 @@ def skill_session(req):
     if err:
         return {"ok": False, "message": err}
     home = os.path.expanduser("~")
-    res = new_bg(home, prompt, name=label)
-    if not res["ok"]:
+    res = RESIDENTS.start(home, prompt, name=label)  # 상주 세션 — 지시문이 묻는 도구 선택을 보드 질문 카드로 답한다(#750)
+    if not res.get("ok"):
         return res
-    sid = None
-    try:  # 방금 띄운 세션 찾기(이름으로)
-        agents = json.loads(claude(["agents", "--json", "--all"], home, timeout=15).stdout)
-        sid = next((a["sessionId"] for a in sorted(agents, key=lambda a: -(a.get("startedAt") or 0)) if a.get("name") == label), None)
-    except Exception:
-        pass
-    SKILLS.record_session(kind, name, action, sid, label)
+    SKILLS.record_session(kind, name, action, _resident_sid(res), label)
     _cache["data"] = None
-    return {"ok": True, "message": "설정 세션을 띄움 — 작업 화면에서 답하세요"}
+    return {**res, "message": "설정 세션을 띄움 — 질문은 보드 작업 현황의 질문 카드로 답하세요"}
 
 
 # ---- 대화(transcript) ----
@@ -1993,15 +2119,40 @@ RESIDENTS = hhost.HostClient(DATA, FEED.poke)  # 세션은 호스트가 쥔다 �
 
 # 자동 종료(#355): 런처로 켜고 잊어도 서버가 남지 않게, 보는 사람이 IDLE_EXIT 동안 없으면 스스로 꺼진다.
 # 보는 사람 = 화면의 /status.json·이벤트 연결(_viewer). 꺼지면 atexit가 server.json을 지우고 쥔 세션을 닫는다(대화 기록은 남는다).
-def _idle_exit_seconds():
-    """BOARD_IDLE_EXIT(분, 소수 가능). 0이면 끄지 않는다. 숫자가 아니거나 음수면 기본 30분."""
+def _idle_minutes(raw):
+    """분 값(소수 가능). 0이면 끄지 않음. 비었거나 숫자가 아니거나 음수면 기본 30분."""
     try:
-        minutes = float(os.environ.get("BOARD_IDLE_EXIT", "30"))
-    except ValueError:
-        minutes = 30.0
-    if minutes == 0:
-        return 0.0
-    return (minutes if minutes > 0 else 30.0) * 60
+        minutes = float(raw)
+    except (TypeError, ValueError):
+        return 30.0
+    return minutes if minutes >= 0 else 30.0
+
+
+def _idle_exit_seconds():
+    """우선순위: 환경변수 BOARD_IDLE_EXIT > 개인 설정 HM_BOARD_IDLE_EXIT > 기본 30분."""
+    env = os.environ.get("BOARD_IDLE_EXIT")
+    raw = env if env else hsettings.user_config().get("HM_BOARD_IDLE_EXIT")
+    return _idle_minutes(raw) * 60
+
+
+def idle_exit_state(cfg):
+    """minutes: 개인 설정에 저장한 값(없으면 기본 30) · active: 지금 서버가 쓰는 값(시작 때 정함) · env: 덮고 있는 환경변수 값."""
+    def num(m):
+        return int(m) if m == int(m) else round(m, 2)
+    env = os.environ.get("BOARD_IDLE_EXIT") or None
+    return {"minutes": num(_idle_minutes(cfg.get("HM_BOARD_IDLE_EXIT"))), "active": num(IDLE_EXIT / 60),
+            "source": _idle_exit_source(), "env": env}
+
+
+def _idle_exit_source():
+    """현재 idle exit 값의 출처: env | config | default."""
+    env = os.environ.get("BOARD_IDLE_EXIT")
+    if env is not None and env != "":
+        return "env"
+    cfg = hsettings.user_config()
+    if cfg.get("HM_BOARD_IDLE_EXIT"):
+        return "config"
+    return "default"
 
 
 IDLE_EXIT = _idle_exit_seconds()
@@ -2567,6 +2718,10 @@ def run_action(item, action, req):
         return focus_terminal(item)
     if action == "cleanup":
         return cleanup(item, bool(req.get("worktree")), background=True, confirm=req.get("confirm"))
+    if action == "hide":
+        hide_items([item])
+        _cache["data"] = None
+        return {"ok": True, "message": "숨김 — 새 일이 생기면 다시 보입니다. '숨긴 항목'에서 되돌릴 수 있습니다"}
     if action == "open_agent":
         # 자동 수정 카드는 원문 로그 제목 대신 시그니처로 이름을 붙인다(원문이 세션 이름으로 새지 않고, 시그니처로 카드와 이어진다)
         name = (f"{item['project']} 에러 이어 보기 {item['signature']}" if item.get("kind") == "autofix" and item.get("signature")
@@ -2667,6 +2822,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, settings_state())
         if u.path == "/settings/skills":
             return self._send(200, skills_state())
+        if u.path == "/settings/account-switch":
+            return self._send(200, haccount.view(DATA))
+        if u.path == "/settings/account-local":
+            return self._send(200, haccountlocal.state(DATA))
         if u.path == "/repos":
             return self._send(200, known_repos())
         if u.path == "/impact":
@@ -2836,6 +2995,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "json"})
         if not self._token_ok(req.get("t")):
             return self._send(403, {"error": "token"})
+        if path == "/settings/idle-exit":
+            res = set_idle_exit(req)
+            log({"action": "idle_exit_setting", "minutes": req.get("minutes"), **res})
+            return self._send(200, res)
         if path == "/settings/harness":
             res = set_harness_stage(req)
             log({"action": "harness_stage", "kind": req.get("kind"), "stage": req.get("stage"), **res})
@@ -2854,6 +3017,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, res)
         if path == "/settings/protection":
             return self._send(200, check_protection(req.get("repo")))
+        if path == "/settings/account-switch":
+            code, res = account_switch_save(req)
+            log({"action": "account_switch", "ok": res["ok"], "enabled": (res.get("settings") or {}).get("enabled"),
+                 "field": res.get("field"), "schedule_rc": (res.get("schedule") or {}).get("install_rc")})
+            return self._send(code, res)
+        if path in ("/settings/account-local/register", "/settings/account-local/unregister"):
+            code, res = account_local_action(path, req)
+            log({"action": "account_local_" + path.rsplit("/", 1)[1], "ok": res["ok"], "field": res.get("field")})
+            return self._send(code, res)
         if path == "/settings/skills/check":
             res = SKILLS.check(req.get("name"))
             log({"action": "skill_check", "name": req.get("name") if isinstance(req.get("name"), str) else None,

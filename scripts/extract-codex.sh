@@ -23,6 +23,7 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
   --arg sid "$SID" --arg path "$T" --arg issue_re "$HM_ISSUE_RE" \
   --arg project "$PROJECT" --argjson source_mtime "$SOURCE_MTIME" --argjson source_size "$SOURCE_SIZE" '
   include "redact";
+  include "doc-read";
   def counted(k): group_by(.) | map({kind:k, target:.[0], n:length}) | .[];
   def tool_calls($r): $r[] | select(.payload.type=="function_call" or .payload.type=="custom_tool_call");
   # Codex CLI records native function calls as JSON arguments, while the
@@ -38,12 +39,22 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
     elif .payload.name=="exec" then
       (tool_input | [match("\\\"cmd\\\"\\s*:\\s*\\\"(?<cmd>(?:\\\\\\\\.|[^\\\"])*)\\\""; "g").captures[].string] | join("\n"))
     else "" end;
-  # 한 exec 명령이 여러 문서를 읽을 수 있으므로(sed A && sed B) 전체 매치를 모두 낸다.
-  def harness_doc:
-    ( [match("\\.ai-harness/[A-Za-z0-9_./-]+"; "g").string]
-      + (if test("AGENTS\\.md") then ["AGENTS.md"] else [] end)
-      + (if test("CLAUDE\\.md") then ["CLAUDE.md"] else [] end) )
-    | unique | .[];
+  # doc_read 판정용 셸 명령 목록(호출 하나당 명령 0개 이상). function_call은 cmd/command 하나,
+  # 브리지 exec는 "cmd":"…" 캡처마다 하나 — 캡처는 JS 문자열 이스케이프 상태라 JSON 문자열로 풀어
+  # \n·\"를 실제 문자로 바꾼다(실패하면 원문). shell 배열은 이어 붙이면 "bash -lc cat …"이 되므로
+  # 앞의 (ba|z)?sh -l?c와 바깥 따옴표 한 겹을 벗긴다. apply_patch·검색은 읽기 동사가 없어 걸리지 않는다.
+  def shell_commands:
+    ( if .payload.type=="function_call" then
+        ((.payload.arguments // "{}") | (try fromjson catch {})
+         | (.cmd // .command // "")
+         | if type=="array" then map(tostring) | join(" ") else tostring end)
+      elif .payload.name=="exec" then
+        (tool_input | match("\"cmd\"\\s*:\\s*\"(?<cmd>(?:\\\\.|[^\"\\\\])*)\""; "g").captures[0].string
+         | . as $c | (("\"" + $c + "\"") | fromjson?) // $c)
+      else empty end )
+    | select(type=="string" and length>0)
+    | sub("^\\s*(ba|z)?sh\\s+-l?c\\s+"; "")
+    | if test("^\u0027[^\u0027]*\u0027$") or test("^\"(?:\\\\.|[^\"\\\\])*\"$") then .[1:-1] else . end;
   def tool_outputs($r):
     $r[] | select(.payload.type=="function_call_output" or .payload.type=="custom_tool_call_output");
   def output_text:
@@ -56,6 +67,10 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
   def error_samples($k): group_by(.) | map({kind:$k, target:.[0], n:length}) | sort_by(-.n) | .[0:10] | .[];
   # Claude 어댑터와 같은 내부 세션 판정 — 자동 harvest(--auto)가 띄운 headless 세션.
   def is_internal_prompt: test("^ai-harness harvest skill을 인자 \".*--auto");
+  # Claude 어댑터와 같은 그래프 러너 노드 세션 판정 — 첫 사용자 텍스트가 러너 CONTEXT 고정 문장(끝에 run 표지 선택).
+  def runner_prompt:
+    capture("^Read AGENTS\\.md, \\.ai-harness/workflows/(?<wf>[A-Za-z0-9_-]+)\\.md, \\.ai-harness/workflows/[A-Za-z0-9_.-]+\\.json and the project docs they select before anything else\\.( \\(workflow run (?<run>[0-9]{8}T[0-9]{6}Z-[0-9]+)\\))?")
+    | {workflow: .wf, run: .run};
   # 발췌는 한 줄로 접는다 — Claude 어댑터와 같은 이유(마크다운 불릿 렌더).
   [inputs | fromjson? // empty] as $L
   | (first($L[] | select(.type=="session_meta")) // {}) as $meta
@@ -105,7 +120,8 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
         "jira_issue", "error", "guard_block", "guard_sample", "permission_deny", "compact",
         "error_sample", "context"
       ]
-    }),
+    }
+    + ([($texts | first // "") | runner_prompt] | if length > 0 then {runner: .[0]} else {} end)),
   # Workflow commands are explicit in user prompts for both slash commands
   # and the Codex `$skill` invocation syntax.
   ( [ ( $texts[] | select(test("^/[a-z]")) | capture("^/(?<c>[a-z0-9:_-]+)").c ),
@@ -119,9 +135,9 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
           (tool_input | [match("tools\\.spawn_agent\\s*\\(\\s*\\{[^}]*\\\"task_name\\\"\\s*:\\s*\\\"(?<p>[^\\\"]+)\\\""; "g").captures[].string] | .[])
         else empty end
     ] | counted("persona") | $base + . ),
-  # Read and patch calls retain their paths inside bridge input. Only harness
-  # documents are reported, matching the Claude adapter privacy boundary.
-  ( [ tool_calls($R) | tool_input | harness_doc ] | counted("doc_read") | $base + . ),
+  # 셸 명령의 읽기 동사 구간만 센다 — Claude 어댑터와 같은 scripts/doc-read.jq 판정.
+  # 하네스 문서만 보고하는 것도 Claude 어댑터의 개인정보 경계와 같다.
+  ( [ tool_calls($R) | shell_commands | doc_paths_from_command[] ] | counted("doc_read") | $base + . ),
   ( [ tool_calls($R)
       | if .payload.type=="function_call" and (.payload.name=="apply_patch" or .payload.name=="edit_file") then
           ((.payload.arguments // "{}") | (try fromjson catch {}) | .file_path // "apply_patch")

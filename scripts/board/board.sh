@@ -200,7 +200,7 @@ command_stop() {
 }
 
 # 상주 세션 호스트(#364)를 끈다: 호스트가 세션 stdin을 닫고 끝낸다(대화 기록 유지, 사람이 끝낸 것으로 기록하지 않음).
-# 다음 호스트가 뜰 때(보드가 열려 있으면 곧바로) 같은 id로 --resume해 이어 쥔다. 이전 버전 호스트를 새 버전으로 바꿀 때 쓴다.
+# 다음 호스트가 뜰 때(보드가 열려 있으면 곧바로) 같은 id로 --resume해 이어 쥔다.
 command_host_stop() {
   local info="$BOARD_DIR/host/host.json" pid i
   pid="$(jq -r '.pid // empty | tostring' "$info" 2>/dev/null || true)"
@@ -494,10 +494,21 @@ swift_build_stale() {
     && [[ "$(cat "$LAUNCHER_SWIFT_FAILED" 2>/dev/null)" != "$(swift_failed_stamp)" ]]
 }
 
+# 기존 창 앱이 다른 shim으로 만들어졌고 지금 데이터 디렉터리가 기본(~/.ai-harness)이 아니면 참(#686).
+# 격리 HARNESS_METRICS_DIR(시험용 보드·테스트)에 shim이 있으면 사용자 앱도 window로 판정되는데, 그때 재빌드하면
+# launcher-config.json의 shim이 격리(임시) 경로로 바뀌어 창 앱이 켜자마자 꺼진다. 설정을 읽지 못하면 다른 shim으로 본다.
+launcher_foreign_shim() {
+  local built
+  built="$(jq -r '.shim // empty' "$LAUNCHER_APP/Contents/Resources/launcher-config.json" 2>/dev/null || true)"
+  [[ "$built" != "$LAUNCHER_SHIM" && "${HM_DATA_DIR%/}" != "$HOME/.ai-harness" ]]
+}
+
 # 보드 열기가 창 앱을 다시 만들 조건(#622). 애플릿·남의 앱·런처 없음은 launcher_kind에서 걸러진다.
+# 격리 데이터 디렉터리가 사용자 앱을 덮지 않게 launcher_foreign_shim이면 다시 만들지 않는다 — 명시적 install은 이 함수를 거치지 않는다.
 launcher_rebuild_due() {
   [[ "${BOARD_LAUNCHER_PLATFORM:-$(uname -s)}" == Darwin ]] || return 1
   [[ "$(launcher_kind)" == window ]] || return 1
+  if launcher_foreign_shim; then return 1; fi
   have_swiftc || return 1
   swift_build_stale
 }

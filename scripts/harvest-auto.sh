@@ -50,9 +50,10 @@ append_run() { # $1=json
 # batch_id는 세션 마커를 이어 붙인 값이라 길다. 실행 기록에는 짧은 키만 남긴다.
 batch_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-12; }
 
-log_skip() { # $1=project $2=batch_id $3=reason
-  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" \
-    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason}')"
+log_skip() { # $1=project $2=batch_id $3=reason [$4=cwd — 보드가 사라진 폴더의 기록을 거른다(#775)] [$5=detail — 실패 요약(#776)]
+  append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$1" --arg batch "$(batch_key "$2")" --arg reason "$3" --arg cwd "${4:-}" --arg detail "${5:-}" \
+    '{at:$at,event:"skipped",project:$project,batch:$batch,reason:$reason} + (if $cwd == "" then {} else {cwd:$cwd} end)
+      + (if $detail == "" then {} else {detail:$detail} end)')"
 }
 
 started_today() { # [$1=sync] — 자동 harvest와 자동 sync는 하루 상한을 따로 센다
@@ -155,7 +156,7 @@ command_trigger() {
     && [[ "$(printf '%s' "$status" | jq -c '.reasons // []')" == '["sessions"]' ]]; then
     [[ "$prev_result" == "skipped" ]] && { mark_attempted sessions_only; return 0; }
     mark_attempted sessions_only
-    log_skip "$project" "$batch_id" sessions_only
+    log_skip "$project" "$batch_id" sessions_only "$cwd"
     return 0
   fi
 
@@ -174,7 +175,7 @@ command_trigger() {
   if [[ "$scope" == "project" ]] && [[ -z "$repo_root" || ! -f "$repo_root/.ai-harness/harness.json" ]]; then
     [[ "$prev_result" == "no_harness" ]] && return 0
     mark_attempted no_harness
-    log_skip "$project" "$batch_id" no_harness_repo
+    log_skip "$project" "$batch_id" no_harness_repo "$cwd"
     return 0
   fi
   # 상한·동시 실행 제한은 batch를 소모하지 않고 다음 sweep에서 다시 시도한다.
@@ -361,21 +362,42 @@ sync_pr_candidates() { # $1=project $2=저장소 URL 또는 로컬 저장소 경
 # 진행 중이고, 같은 파일을 고치는 두 PR은 함께 병합할 수 없다. 상태를 못 읽으면 PR이 다시 쌓이지 않게 기다린다.
 # open-pr.sh는 셸에 없는 Bitbucket 자격증명을 Claude settings.json env에서 찾는다. 그래도 없으면(종료 코드 4) 로그인
 # 풀림·권한과 원인이 달라 이유를 가른다 — 보드가 고칠 곳(자격증명 설정)을 보인다.
-sync_blocked_reason() { # $1=project $2=로컬 저장소 경로
-  local url="" st="" rc=0
+# PR 상태 조회 실패의 요약(#776). 종료 코드에 HTTP 코드나 curl 오류 한 줄만 붙인다 — stderr 원문은 토큰을 담을 수 있어 남기지 않는다.
+pr_status_failure() { # $1=종료 코드 $2=stderr 파일
+  local out="exit $1" line=""
+  line="$(grep -Eo 'HTTP[ /]?[0-9]{3}' "$2" 2>/dev/null | head -n 1 | grep -Eo '[0-9]{3}$' || true)"
+  if [[ -n "$line" ]]; then
+    out="$out · HTTP $line"
+  else
+    line="$(grep -E '^curl: \([0-9]+\)' "$2" 2>/dev/null | head -n 1 \
+      | sed -E 's#://[^/@[:space:]]*@#://#g; s#[A-Za-z0-9_./+=-]{20,}#***#g' | cut -c1-160 || true)"
+    if [[ -n "$line" ]]; then
+      out="$out · $line"
+    elif [[ "$1" == "0" ]]; then
+      out="$out · 상태 응답 형식 오류"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+sync_blocked_reason() { # $1=project $2=로컬 저장소 경로 — 출력: 이유 키[<TAB>실패 요약]
+  local url="" st="" rc=0 err=""
+  err="$(mktemp "${TMPDIR:-/tmp}/hm-pr-status.XXXXXX")" || err=/dev/null
   while IFS= read -r url; do
     [[ -n "$url" ]] || continue
     rc=0
-    st="$(pr_cmd --status "$url" 2>/dev/null)" || rc=$?
+    st="$(pr_cmd --status "$url" 2>"$err")" || rc=$?
     # 2·3: 형식이 아니거나 지원하지 않는 호스트 — 이 경로로는 끝내 읽을 수 없으니 관리 대상에서 뺀다.
-    case "$rc" in 2|3) continue ;; 4) printf 'sync_pr_no_credentials\n'; return 0 ;; esac
+    case "$rc" in 2|3) continue ;; 4) printf 'sync_pr_no_credentials\n'; break ;; esac
     if (( rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
-      printf 'sync_pr_status_unknown\n'; return 0
+      printf 'sync_pr_status_unknown\t%s\n' "$(pr_status_failure "$rc" "$err")"; break
     fi
     if jq -e '.state == "open" and (.activity // 0) > 0' <<<"$st" >/dev/null 2>&1; then
-      printf 'sync_pr_in_review\n'; return 0
+      printf 'sync_pr_in_review\n'; break
     fi
   done <<<"$(sync_pr_candidates "$1" "${2:-}")"
+  [[ "$err" == /dev/null ]] || rm -f "$err"
+  return 0
 }
 
 # 새 sync PR이 실제로 열려 있으면, 같은 저장소의 옛 sync PR 중 아무도 손대지 않은 열린 PR을 닫는다.
@@ -418,10 +440,10 @@ maybe_sync_run() {
       [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
       (( fails < MAX_FAILS )) || continue
     fi
-    local blocked=""
-    blocked="$(sync_blocked_reason "$project" "$repo")"
+    local blocked="" detail=""
+    IFS=$'\t' read -r blocked detail <<<"$(sync_blocked_reason "$project" "$repo")"
     if [[ -n "$blocked" ]]; then
-      log_skip "$project" "sync-$plugin" "$blocked"
+      log_skip "$project" "sync-$plugin" "$blocked" "" "$detail"
       continue
     fi
     local used=""
@@ -542,13 +564,24 @@ agent_command() { # $1=project $2=work_dir $3=agent $4=base $5=scope → 실행�
   esac
 }
 
-# 기준 브랜치 최신 커밋에서 detached worktree를 만든다.
+# 기준 브랜치 최신 커밋을 checkout한 독립 clone(lib.sh make_work_dir)을 만든다.
+# linked worktree는 .git이 원본 .git/worktrees/를 가리켜, launchd 셸이 보호 폴더 아래 원본을 못 읽으면 git이 깨진다(#272·#277).
 make_work_tree() { # $1=repo_root $2=project $3=base → 경로 출력
   local repo_root="$1" dir=""
   dir="$WORK_TREES_DIR/$(short_key "$2")-$(date +%s)"
   mkdir -p "${dir%/*}"
-  git -C "$repo_root" worktree add -q --detach "$dir" "$3" >/dev/null 2>&1 || return 1
+  if ! make_work_dir "$repo_root" "$3" "$dir" >/dev/null 2>&1; then
+    remove_work_tree "$dir"
+    return 1
+  fi
   printf '%s\n' "$dir"
+}
+
+remove_work_tree() { # 작업 디렉토리(WORK_TREES_DIR/*) 안만 지운다
+  case "$1" in
+    "$WORK_TREES_DIR"/*) [[ "$1" != *..* && -d "$1" ]] && find "$1" -depth -delete 2>/dev/null ;;
+  esac
+  return 0
 }
 
 last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 review-history 레코드
@@ -572,7 +605,7 @@ prune_logs() {
 
 command_run() {
   local project="$1" batch_id="$2" repo_root="$3" agent="$4" scope="${5:-project}"
-  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref=""
+  local started_at="" start_epoch=0 log_file="" exit_code=0 review="null" cost="null" result="" work_dir="" base_ref="" clone_dir=""
   local artifact="" component="harvest_auto" ran_agent=1 head_sha=""
   [[ "$scope" == "sync" ]] && component="sync_auto"
   mkdir -p "$LOG_DIR"
@@ -596,7 +629,7 @@ command_run() {
     --arg agent "$agent" --arg repo "$repo_root" --arg log "$log_file" --arg scope "$scope" \
     '{at:$at,event:"started",project:$project,batch:$batch,scope:$scope,agent:$agent,repo:$repo,log:$log}')"
 
-  # headless 편집은 cwd 안에서만 허용되므로, 작업용 worktree를 만들어 그 안에서 에이전트를 띄운다.
+  # headless 편집은 cwd 안에서만 허용되므로, 작업용 독립 clone을 만들어 그 안에서 에이전트를 띄운다.
   # 사용자 체크아웃은 구조적으로 건드릴 수 없다.
   if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
     base_ref="$(hm_resolve_base "$repo_root")"
@@ -648,9 +681,8 @@ command_run() {
       head_sha="$(git -C "$work_dir" rev-parse HEAD 2>/dev/null || true)"
     fi
     if [[ "$scope" == "project" || "$scope" == "sync" ]]; then
-      # 이번 worktree만 정리한다. 저장소 전체 prune은 잠시 분리된 사용자 worktree 메타까지 지울 수 있다.
-      git -C "$repo_root" worktree remove --force "$work_dir" >/dev/null 2>&1 \
-        || find "$work_dir" -depth -delete 2>/dev/null || true
+      # 독립 clone이라 head 커밋 객체가 원본 저장소에 없다 — 자동 병합 판정(enqueue --objects)이 읽은 뒤에 지운다.
+      clone_dir="$work_dir"
     fi
   fi
 
@@ -723,13 +755,17 @@ command_run() {
   # 자동 병합(opt-in): 조건이 맞는 PR만 대기열에 넣고, 병합은 sweep이 원격 CI를 확인한 뒤 한다.
   local pr_url="$artifact"
   [[ -n "$pr_url" ]] || pr_url="$(jq -r '.review.artifact // empty' <<<"$review" 2>/dev/null)"
+  local -a am_cmd=("$DIR/auto-merge.sh")
+  [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a am_cmd <<<"$HM_AUTO_MERGE_CMD"
   if [[ ( "$scope" == "sync" || "$scope" == "project" ) && "$pr_url" == https://* && -n "$head_sha" ]] && (( exit_code == 0 )); then
     case "$result" in
       improved|partial)
-        "$DIR/auto-merge.sh" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
-          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" >/dev/null 2>&1 || true ;;
+        "${am_cmd[@]}" enqueue --project "$project" --scope "$scope" --repo "$repo_root" --base "$base_ref" \
+          --head "$head_sha" --pr "$pr_url" --since "$started_at" --result "$result" --review "$review" \
+          ${clone_dir:+--objects "$clone_dir"} >/dev/null 2>&1 || true ;;
     esac
   fi
+  [[ -z "$clone_dir" ]] || remove_work_tree "$clone_dir"
   if (( exit_code == 0 )); then
     "$DIR/health.sh" success "$component" >/dev/null 2>&1 || true
   else
@@ -739,13 +775,13 @@ command_run() {
 
   # 다음 실행을 이어서 띄운다 — sweep과 같은 순서(harvest batch → sync)라 그 사이 생긴 harvest가 먼저다.
   # 주기 단위인 전역 분석은 끼우지 않는다(정기 sweep에서만).
-  # 동시 실행은 여전히 1개지만, sweep 주기(기본 6시간)마다 1건씩 기다리지 않는다.
-  # 사용량 한도로 끝났거나, 한도 휴지 중이거나, 사용자가 다시 작업 중이면 잇지 않고 다음 sweep(유휴 대기 포함)에 넘긴다.
+  # harvest·sync 동시 실행은 여전히 1개지만, sweep 주기마다 1건씩 기다리지 않는다.
+  # 사용량 한도로 끝났거나, 한도 휴지 중이거나, HM_IDLE_MINUTES를 뒀는데 사용자가 다시 작업 중이면 잇지 않고 다음 sweep에 넘긴다.
   # 로그인 만료로 끝났으면 남은 저장소도 같은 이유로 실패하므로 잇지 않는다(#315). 다음 sweep이 다시 한 건으로 확인한다.
   if [[ "$fail_reason" != "usage_limit" && "$fail_reason" != "auth_expired" ]]; then
     trap - EXIT
     hm_release_lock "$RUN_LOCK"
-    if ! hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}" && ! hm_recently_active "${HM_IDLE_MINUTES:-20}"; then
+    if ! hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}" && ! hm_recently_active "${HM_IDLE_MINUTES:-0}"; then
       command_sweep --chain
     fi
   fi

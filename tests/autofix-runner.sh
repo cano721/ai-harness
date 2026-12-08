@@ -132,7 +132,7 @@ FAKE_RUNNER_MODE=approval af_auto sweep
 AR_CLONE="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
 AR_STATE="$(jq -r '.signatures["sentry:101"].runner.state' "$AF_DATA/autofix/p-af-svc/state.json")"
 [[ -d "$AR_CLONE/.git" ]] || fail "the clone is kept for resume ($AR_CLONE)"
-[[ ! -d "$AF_DATA/harvest-auto/running.lock" ]] || fail "the run lock is released after the run"
+[[ ! -d "$AF_DATA/autofix/running.lock" ]] || fail "the run lock is released after the run"
 if af_auto candidates --project af-svc | grep -q '"sentry:101"'; then fail "awaiting_approval is not a candidate"; fi
 FAKE_RUNNER_MODE="pr" af_auto sweep
 assert_eq "1|awaiting_approval|1" "$(af_runner_count)|$(af_sig '.status')|$(af_sig '.attempts')" "the next sweep does not start the same error again"

@@ -88,6 +88,14 @@ case "$scenario" in
 esac
 state=OPEN; merge_commit=null; merged_at=""
 if [[ -f "$FAKE_LOG.merged" || "$scenario" == merge_outside ]]; then state=MERGED; merge_commit="{\"oid\":\"$MERGE_SHA\"}"; merged_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi
+# FAKE_MERGE_LAG_N=n: 병합 요청 뒤 처음 n번의 pr view는 호스트가 아직 병합을 반영하지 않은 것처럼 OPEN을 답한다(조회 횟수는 $FAKE_LOG.lag).
+if [[ -n "${FAKE_MERGE_LAG_N:-}" && -f "$FAKE_LOG.merged" ]]; then
+  lag=0
+  [[ ! -f "$FAKE_LOG.lag" ]] || lag="$(<"$FAKE_LOG.lag")"
+  lag=$((lag + 1))
+  printf '%s\n' "$lag" >"$FAKE_LOG.lag"
+  if [[ "$lag" -le "$FAKE_MERGE_LAG_N" ]]; then state=OPEN; merge_commit=null; merged_at=""; fi
+fi
 [[ "$scenario" != merge_closed ]] || state=CLOSED
 [[ "$scenario" != wtc_unmerged || ! -f "$FAKE_LOG.reopen" ]] || state=OPEN  # 병합 뒤 검증이 표시를 남기면 호스트가 더는 MERGED로 답하지 않는다
 [[ "$scenario" != merge_headmoved ]] || head=2222222222222222222222222222222222222222

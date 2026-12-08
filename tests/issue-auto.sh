@@ -171,17 +171,27 @@ assert_eq 1 "$(ia_starts)" "one runner per round"
 assert_contains "$(cat "$IA_STUB/runner.log")" "start --issue 41 " "oldest first"
 assert_eq queued "$(ia_rec 42 .status)" "second stays queued"
 assert_eq '["harness:queued"]' "$(ia_labels 42)" "second labelled queued"
-mkdir -p "$IA_DATA/harvest-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 ia run >/dev/null 2>&1
-assert_eq 1 "$(ia_starts)" "shared running.lock blocks the start"
+assert_eq 1 "$(ia_starts)" "the issue-auto running.lock blocks the start"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy"' "busy recorded"
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 ia_conf 'HM_ISSUE_AUTO_DAILY_MAX=1'
 ia run >/dev/null 2>&1
 assert_eq 1 "$(ia_starts)" "daily max keeps the next issue queued"
 assert_eq queued "$(ia_rec 42 .status)" "still queued at the daily max"
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"daily_max"' "daily max recorded"
 pass "issue-auto runs one at a time within the daily max"
+
+# A9b. 무인 실행 lock은 종류별이다 — harvest·sync·autofix가 돌고 있어도 이슈 감시는 기다리지 않는다.
+ia_reset
+ia_issue 44 alice "" "$ACC"
+mkdir -p "$IA_DATA/harvest-auto/running.lock" "$IA_DATA/autofix/running.lock"
+printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"; printf '%s\n' "$$" >"$IA_DATA/autofix/running.lock/pid"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "harvest and autofix runs do not block an issue run"
+rm -rf "$IA_DATA/harvest-auto/running.lock" "$IA_DATA/autofix/running.lock"
+pass "issue-auto has its own run lock"
 
 # A10. 비용 합계가 예산을 넘으면 stop --run, failed와 예산 사유 코멘트. unlimited면 멈추지 않는다.
 ia_reset
@@ -308,9 +318,9 @@ if grep -vE '^issue list ' "$IA_STUB/gh.log"; then fail "candidates must only li
 cmp -s "$TEST_TMP/state-before.json" "$IA_DATA/issue-auto/state.json" || fail "candidates must not change state"
 assert_eq '[]' "$(ia_labels 101)" "candidates writes no labels"
 ia_issue 103 alice "" "$ACC"
-mkdir -p "$IA_DATA/harvest-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"; printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 ia run >/dev/null 2>&1
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 st="$(ia status)"
 assert_eq 'true|acme#101' "$(jq -r '[.config.on, .queue[0].key] | map(tostring) | join("|")' <<<"$st")" "status shows config and queue"
 assert_eq "2026-11-02T00:00:00Z" "$(jq -r .cursors.acme <<<"$st")" "status shows cursors"
@@ -484,8 +494,8 @@ cmp -s "$TEST_TMP/ans-state" "$IA_DATA/issue-auto/state.json" || fail "refused a
 cmp -s "$TEST_TMP/ans-runs" "$IA_DATA/issue-auto/runs.jsonl" || fail "refused answers leave the run log as it was"
 [[ -z "$(find "$IA_DATA/issue-auto" -name 'decide-*.args' 2>/dev/null)" ]] || fail "refused answers write no answer file"
 # lock busy: 답 인자 파일과 기록만 남기고 다음 tick이 잇는다.
-mkdir -p "$IA_DATA/harvest-auto/running.lock"
-printf '%s\n' "$$" >"$IA_DATA/harvest-auto/running.lock/pid"
+mkdir -p "$IA_DATA/issue-auto/running.lock"
+printf '%s\n' "$$" >"$IA_DATA/issue-auto/running.lock/pid"
 resumes0="$(grep -c '^resume ' "$IA_STUB/runner.log" || true)"
 rc=0; out="$(ia answer --run "$rid" --decide D1=a --decided-by board 2>&1)" || rc=$?
 assert_eq 0 "$rc" "a valid answer is accepted ($out)"
@@ -499,7 +509,7 @@ assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"busy"
 assert_eq "$resumes0" "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "no resume while the lock is busy"
 rc=0; ia answer --run "$rid" --decide D1=B --decided-by board >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "a second answer while one is pending is refused"
-rm -rf "$IA_DATA/harvest-auto/running.lock"
+rm -rf "$IA_DATA/issue-auto/running.lock"
 ia run >/dev/null 2>&1
 assert_eq "resume --run $rid --repo $clone --decide D1=A --decided-by board" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "the next tick resumes with the board answer"
 assert_eq needs-decision "$(ia_rec 131 .status)" "the run waits again for the remaining decision"
@@ -532,5 +542,356 @@ ss="$(printf '{}' | env -u HM_INTERNAL_SESSION HOME="$IA_HOME" HARNESS_METRICS_D
 assert_contains "$ss" "실패 1건" "session start carries the issue queue notice"
 assert_contains "$ss" "세션 이슈" "session start names the issue"
 pass "issue-auto notify summarizes decisions and failures once for SessionStart"
+
+# T1(#777) 기본 제외 라벨: 설정 키가 없어도 in-progress·in-review·blocked·needs-human이 붙은 이슈는 auto 라벨·허용 작성자여도 큐에 넣지 않는다.
+ia_reset
+ia_issue 201 mallory "harness:auto,in-progress" "$ACC"
+ia_issue 202 alice "blocked" "$ACC"
+out="$(ia candidates)"
+assert_eq 'excluded_label:blocked|false' "$(jq -rs 'map(select(.id == "202"))[0] | "\(.reason)|\(.target)"' <<<"$out")" "candidates shows the excluded label"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "excluded issues do not start"
+assert_eq 'ignored|excluded_label:in-progress' "$(ia_rec 201 '| "\(.status)|\(.reason)"')" "the record says which label excluded it"
+assert_eq 'ignored|excluded_label:blocked' "$(ia_rec 202 '| "\(.status)|\(.reason)"')" "blocked is excluded by default"
+assert_eq '[]' "$(ia_labels 202)" "excluded issues get no state label"
+pass "issue-auto excludes default labels without settings"
+
+# T2 exclude_labels를 지정하면 그것만 제외하고, []이면 아무것도 제외하지 않는다.
+ia_reset
+ia_source '{"exclude_labels":["wip"]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 211 alice "wip" "$ACC"
+ia_issue 212 alice "in-progress" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq 'ignored|excluded_label:wip' "$(ia_rec 211 '| "\(.status)|\(.reason)"')" "a configured exclude label"
+assert_eq queued "$(ia_rec 212 .status)" "in-progress is queued when not in the configured list"
+ia_reset
+ia_source '{"exclude_labels":[]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 213 alice "blocked" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 213 .status)" "an empty list excludes nothing"
+pass "issue-auto exclude_labels setting replaces the default"
+
+# T3 매핑 충돌 방지: 처리 기록이 진행 상태(working)면 큐 자신의 상태 라벨(state_labels 매핑)은 제외 근거가 아니다.
+# 기록이 없는 이슈에 사람이 붙인 같은 라벨은 제외 근거다.
+ia_reset
+ia_source '{"state_labels":{"working":"in-progress"}}'
+ia_issue 221 alice "in-progress" "$ACC"
+ia_issue 222 alice "in-progress" "$ACC"
+jq --argjson pid "$$" '.issues["acme#221"] = {project:"acme", id:"221", status:"working", worker_pid:$pid}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 'working|state:working' "$(ia_rec 221 '| "\(.status)|\(.reason)"')" "the queue's own mapped label keeps a working record"
+assert_eq 'ignored|excluded_label:in-progress' "$(ia_rec 222 '| "\(.status)|\(.reason)"')" "the same label on an unknown issue excludes it"
+assert_eq 0 "$(ia_starts)" "nothing starts"
+pass "issue-auto ignores its own state labels on active records"
+
+# T4 queued 기록에 제외 라벨이 붙고 갱신되면 큐에서 빠지고 시작하지 않는다.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 231 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 231 .status)" "first queued"
+ia_edit_issue 231 '.labels += [{name:"blocked"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 'ignored|excluded_label:blocked' "$(ia_rec 231 '| "\(.status)|\(.reason)"')" "a queued record leaves the queue"
+assert_eq 0 "$(ia_starts)" "a dequeued issue does not start"
+pass "issue-auto drops queued records that get an exclude label"
+
+# T4b 제외 라벨을 떼면 남아 있는 큐 자신의 queued 라벨과 상관없이 다시 큐에 들어와 시작한다.
+assert_eq true "$(jq --arg n 231 '[.[] | select((.number | tostring) == $n) | .labels[].name] | index("harness:queued") != null' "$IA_STUB/issues.json")" "the stale queued label stays"
+ia_edit_issue 231 '.labels |= map(select(.name != "blocked")) | .updatedAt = "2099-01-02T00:00:00Z"'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "the issue re-enters the queue and starts"
+assert_eq "start --issue 231" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the re-queued issue is the one that starts"
+pass "issue-auto re-queues a dequeued issue once the exclude label is removed"
+
+# T5 우선순위: priority_labels(기본 priority:high) 앞 라벨이 먼저, 같은 순위는 queued_at 순(FIFO).
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 241 alice "" "$ACC" 2026-11-02T00:00:00Z
+ia_issue 242 alice "priority:high" "$ACC" 2026-11-02T00:00:05Z
+ia run >/dev/null 2>&1
+assert_eq 'priority:high|0' "$(ia_rec 242 '| "\(.priority_label)|\(.priority_rank)"')" "the default priority label is recorded"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq "start --issue 242" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the priority issue starts first"
+ia_reset
+ia_source '{"priority_labels":["p0","p1"]}'
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 243 alice "" "$ACC" 2026-11-02T00:00:00Z
+ia_issue 244 alice "p1" "$ACC" 2026-11-02T00:00:01Z
+ia_issue 245 alice "p0" "$ACC" 2026-11-02T00:00:02Z
+ia_issue 246 alice "p1" "$ACC" 2026-11-02T00:00:03Z
+ia run >/dev/null 2>&1
+jq '.issues["acme#244"].queued_at = "2026-11-03T00:00:02Z" | .issues["acme#246"].queued_at = "2026-11-03T00:00:01Z"' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+st="$(ia status)"
+assert_eq 'acme#245,acme#246,acme#244,acme#243' "$(jq -r '[.queue[].key] | join(",")' <<<"$st")" "p0 > p1 > none, FIFO inside a rank"
+assert_eq 'p0' "$(jq -r '.queue[0].priority_label' <<<"$st")" "status shows the priority label"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq "start --issue 245" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "p0 starts first"
+pass "issue-auto takes priority labels first and keeps FIFO inside a rank"
+
+# T6 선행 대기: 본문 Depends on #N·Blocked by #N 중 열린 선행이 있으면 queued에 두고 대기 사유를 남기며, 뒤 이슈는 그대로 시작한다.
+# 선행이 닫히면 다음 tick에 시작하고 대기 필드는 지워진다.
+ia_reset
+ia_issue 5 mallory "" "x"
+ia_issue 6 mallory "" "x"
+ia_edit_issue 6 '.state = "CLOSED"'
+ia_issue 7 alice "" "$ACC"$'\nDepends on #5\nblocked BY #6' 2026-11-02T00:00:00Z
+ia_issue 8 alice "" "$ACC" 2026-11-02T00:00:01Z
+ia run >/dev/null 2>&1
+assert_eq 'queued|["#5"]|waiting_on:#5' "$(ia_rec 7 '| "\(.status)|\(.waiting_on | tojson)|\(.wait_reason)"')" "an open dependency waits"
+assert_eq "start --issue 8" "$(grep -o '^start --issue [0-9]*' "$IA_STUB/runner.log" | head -n 1)" "the next queued issue starts"
+assert_eq '["#5"]|waiting_on:#5' "$(ia status | jq -r '.queue[] | select(.key == "acme#7") | "\(.waiting_on | tojson)|\(.wait_reason)"')" "status shows the wait"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '"event":"waiting"' "$IA_DATA/issue-auto/runs.jsonl")" "the waiting event is not repeated while the reason stays"
+ia_edit_issue 5 '.state = "CLOSED"'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue 7' "$IA_STUB/runner.log")" "closing the dependency starts the issue on the next tick"
+assert_eq 'null|null' "$(ia_rec 7 '| "\(.waiting_on)|\(.wait_reason)"')" "wait fields are cleared"
+pass "issue-auto waits for open dependencies without blocking the queue"
+
+# T7 선행을 읽지 못하면(없는 번호) 시작하지 않고 사유를 남긴다.
+ia_reset
+ia_issue 71 alice "" "$ACC"$'\nDepends on #99'
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an unreadable dependency does not start"
+assert_eq 'queued|dependency_unreadable:#99' "$(ia_rec 71 '| "\(.status)|\(.wait_reason)"')" "the reason names the unreadable dependency"
+pass "issue-auto holds issues whose dependency cannot be read"
+
+# T8 형식 오류: 그 프로젝트는 판정하지 않고 source_error invalid_config를 남긴다. candidates도 오류를 낸다.
+ia_reset
+ia_source '{"exclude_labels":"blocked"}'
+ia_issue 81 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a malformed setting starts nothing"
+assert_eq null "$(ia_rec 81 .status)" "a malformed setting decides nothing"
+ev="$(grep '"event":"source_error"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq invalid_config "$(jq -r .reason <<<"$ev")" "source_error says invalid_config"
+assert_contains "$(jq -r .error <<<"$ev")" "exclude_labels" "source_error carries the adapter message"
+assert_eq invalid_config "$(ia candidates | jq -r 'select(.project == "acme") | .error')" "candidates says invalid_config"
+pass "issue-auto stops a project on malformed label settings"
+
+# T9 status·candidates가 적용 중인 값을 읽기 전용으로 보인다. 개인 설정(HM_ISSUE_AUTO_*)에는 세 설정이 없다.
+ia_reset
+st="$(ia status)"
+assert_eq 'acme|local|["in-progress","in-review","blocked","needs-human"]|["priority:high"]|harness:queued|harness:working' \
+  "$(jq -r '.sources[0] | "\(.project)|\(.from)|\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.queued)|\(.state_labels.working)"' <<<"$st")" "status shows the defaults"
+ia_source '{"exclude_labels":["wip"],"priority_labels":["p0"],"state_labels":{"working":"in-progress"}}'
+st="$(ia status)"
+assert_eq '["wip"]|["p0"]|in-progress|harness:queued' "$(jq -r '.sources[0] | "\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.working)|\(.state_labels.queued)"' <<<"$st")" "status shows configured values"
+assert_eq "$(jq -c '.sources[0] | {exclude_labels, priority_labels, state_labels}' <<<"$st")" "$(ia candidates | jq -c 'select(.settings) | .settings')" "candidates shows the same settings"
+assert_eq '["actions","authors","budget_usd","config","daily_max","daily_unlimited","default_action","on","repos","timeout_min"]' "$(ia configure | jq -c 'keys')" "personal config keys do not change"
+if grep -rEn 'HM_ISSUE_AUTO_(EXCLUDE|PRIORITY|STATE)' "$ROOT/scripts"; then fail "no personal label settings"; fi
+pass "issue-auto status and candidates show the label settings in use"
+
+# T14 문서: 세 키를 issue 스킬·automation·configuration·harness-init 매니페스트 절이 안내하고, CHANGELOG 조각이 있다.
+for f in skills/issue/SKILL.md docs/automation.md docs/configuration.md skills/harness-init/SKILL.md; do
+  for k in exclude_labels priority_labels state_labels; do
+    assert_contains "$(cat "$ROOT/$f")" "$k" "$f mentions $k"
+  done
+done
+assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
+pass "docs describe the issue label settings"
+
+# T15 status는 저장소 목록 명령을 매번 부르지 않는다(#829): TTL 안의 두 번째 status는 캐시를 쓰고, 허용 프로젝트가 캐시에 없거나 TTL=0이면 다시 부른다.
+ia_reset
+find "$IA_DATA" -name 'repos-cache*' -exec rm -rf {} + 2>/dev/null || true
+IA_CNT="$TEST_TMP/repos-count"
+cat >"$IA_STUB/repos-counted" <<EOF
+#!/usr/bin/env bash
+printf 'x\n' >>"$IA_CNT"
+exec "$IA_STUB/repos"
+EOF
+chmod +x "$IA_STUB/repos-counted"
+ia_counted() { # 호출 횟수를 세는 저장소 목록 명령으로 status를 부른다. $1=TTL
+  env -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_AUTO_REPOS_TTL HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" \
+    PATH="$IA_STUB/bin:$PATH" HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos-counted" HM_ISSUE_AUTO_REPOS_TTL="$1" "$ROOT/scripts/issue-auto.sh" status
+}
+ia_calls() { if [[ -f "$IA_CNT" ]]; then wc -l <"$IA_CNT" | tr -d ' '; else echo 0; fi; }
+rm -f "$IA_CNT"
+st1="$(ia_counted 300)"
+st2="$(ia_counted 300)"
+assert_eq 1 "$(ia_calls)" "two status calls within the TTL list the repos once"
+assert_eq "$(jq -c .sources <<<"$st1")" "$(jq -c .sources <<<"$st2")" "the cached status shows the same sources"
+assert_eq 'acme|local|["in-progress","in-review","blocked","needs-human"]|["priority:high"]|harness:queued|harness:working' \
+  "$(jq -r '.sources[0] | "\(.project)|\(.from)|\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.queued)|\(.state_labels.working)"' <<<"$st2")" "sources are unchanged by the cache"
+printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme,beta\n' >"$IA_DATA/config"
+ia_counted 300 >/dev/null
+assert_eq 2 "$(ia_calls)" "an allowed project missing from the cache lists the repos again"
+ia_counted 300 >/dev/null
+assert_eq 2 "$(ia_calls)" "the same allowed list reuses the cache even when a project is not in the repo list"
+# shellcheck disable=SC2119  # 기본 설정만 쓴다
+ia_conf
+rm -f "$IA_CNT"
+find "$IA_DATA" -name 'repos-cache*' -exec rm -rf {} + 2>/dev/null || true
+for _ in 1 2 3; do ia_counted 0 >/dev/null; done
+assert_eq 3 "$(ia_calls)" "TTL=0 lists the repos on every status"
+pass "issue-auto status caches the repo list within the TTL"
+
+# A-close-review(#838) 사람 리뷰 경로(needs-review → MERGED)는 라벨만 done으로 바꾸고 끝내지 않고 이슈도 닫는다 — develop 병합은 Closes #N이 이슈를 닫지 못한다.
+ia_reset
+ia_issue 301 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]' "$(ia_labels 301)" "needs-review before merge (close case)"
+printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 301)" "done label after the PR merged (close case)"
+assert_eq "done" "$(ia_rec 301 .status)" "record done (close case)"
+assert_eq 1 "$(grep -c '^issue close 301 ' "$IA_STUB/gh.log" || true)" "the merged PR's issue is closed once"
+assert_contains "$(grep '^issue close 301 ' "$IA_STUB/gh.log" || true)" "--reason completed" "closed as completed"
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 301) | .state' "$IA_STUB/issues.json")" "the issue is CLOSED"
+pass "issue-auto closes the issue when a human-reviewed PR is merged"
+
+# A-close-already(#838) 이미 닫힌 이슈에는 issue close를 부르지 않고 라벨만 done으로 바꾼다.
+ia_reset
+ia_issue 302 alice "" "$ACC"
+ia run >/dev/null 2>&1
+printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
+ia_edit_issue 302 '.state = "CLOSED"'
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]' "$(ia_labels 302)" "closed issue relabeled done (already closed)"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "an already closed issue is not closed again"
+pass "issue-auto skips the close call for an already closed issue"
+
+# A-untracked(#838) state.json 기록 없이 pr-open 라벨만 남은 이슈: 병합된 PR 본문이 Closes #N이면 done + 닫기. 번호만 비슷한(#500) 본문은 건드리지 않는다.
+ia_reset
+ia_issue 50 alice "harness:pr-open" "$ACC"
+printf '[{"url":"https://github.com/acme/svc/pull/70","body":"Closes #50","state":"MERGED","baseRefName":"develop"}]\n' >"$IA_STUB/prs-list.json"
+ia sync >/dev/null 2>&1 || true
+assert_eq CLOSED "$(jq -r '.[] | select(.number == 50) | .state' "$IA_STUB/issues.json")" "an untracked pr-open issue is closed after its PR merged"
+assert_eq '["harness:done"]' "$(ia_labels 50)" "the untracked issue is relabeled done"
+assert_contains "$(cat "$IA_STUB/pr-search.log" 2>/dev/null)" "50 in:body" "merged PRs are searched by the issue number"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null)" '"event":"merged_untracked"' "merged_untracked is logged"
+ia_reset
+ia_issue 51 alice "harness:needs-review" "$ACC"
+printf '[{"url":"https://github.com/acme/svc/pull/71","body":"Closes #500","state":"MERGED","baseRefName":"develop"}]\n' >"$IA_STUB/prs-list.json"
+ia sync >/dev/null 2>&1 || true
+assert_eq OPEN "$(jq -r '.[] | select(.number == 51) | .state' "$IA_STUB/issues.json")" "a PR that closes #500 does not close #51"
+assert_eq '["harness:needs-review"]' "$(ia_labels 51)" "the label of #51 is untouched"
+assert_eq 0 "$(grep -c '^issue close ' "$IA_STUB/gh.log" || true)" "no close call for a different issue number"
+pass "issue-auto syncs untracked labelled issues by the merged PR body"
+
+# A-sync-no-launch(#838) sync 하위 명령은 기록 동기화만 한다 — queued 이슈가 있어도 러너를 띄우지 않고 새 이슈를 스캔하지 않으며 last_tick은 남긴다.
+ia_reset
+ia_issue 60 alice "harness:queued" "$ACC"
+ia_issue 61 alice "" "$ACC" 2026-11-03T00:00:00Z
+jq '.issues["acme#60"] = {project:"acme", id:"60", status:"queued", queued_at:"2026-11-02T00:00:00Z"}' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" \
+  && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+rc=0; ia sync >/dev/null 2>&1 || rc=$?
+assert_eq 0 "$rc" "sync exits 0"
+assert_eq 0 "$(ia_starts)" "sync never starts the runner"
+assert_eq null "$(ia_rec 61 .status)" "sync does not scan new issues"
+[[ ! -s "$IA_STUB/gh-search.log" ]] || fail "sync must not search issues: $(cat "$IA_STUB/gh-search.log")"
+[[ "$(ia status | jq -r '.last_tick // ""')" =~ $ISO_RE ]] || fail "sync records last_tick ($(ia status | jq -c .last_tick))"
+ia_reset
+rm -f "$IA_DATA/config"
+ia_issue 62 alice "harness:pr-open" "$ACC"
+ia sync >/dev/null 2>&1 || true
+assert_eq "" "$(cat "$IA_STUB/gh.log")" "sync while off makes no gh call"
+pass "issue-auto sync only syncs records and never launches"
+
+# A-backfill-active(#838) 사용자가 계속 활동 중이라 LLM 단계가 never_idle로 넘어가도 backfill-due worker는 issue-auto.sh sync를 부른다(병합된 PR 이슈 닫기).
+ia_tick_active() { # $1=data dir — 방금 활동한 세션 파일이 있고 대기 상한 0이라 llm_steps_ready가 바로 never_idle로 넘긴다
+  mkdir -p "$1" "$TEST_TMP/ia-claude/proj"
+  printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme\n' >"$1/config"
+  printf '{"timestamp":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >"$TEST_TMP/ia-claude/proj/active.jsonl"
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$1" HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/ia-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/ia-codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0 PATH="$IA_STUB/bin:$PATH" \
+    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos-marker" "$ROOT/scripts/backfill-due.sh" --worker >/dev/null 2>&1
+  rm -f "$TEST_TMP/ia-claude/proj/active.jsonl"
+}
+rm -f "$IA_STUB/repos-called"
+ia_tick_active "$TEST_TMP/ia-tick-active"
+assert_contains "$(cat "$TEST_TMP/ia-tick-active/logs/schedule.jsonl" 2>/dev/null)" '"reason":"never_idle"' "the LLM steps were skipped as never_idle"
+assert_file "$IA_STUB/repos-called"
+pass "backfill-due syncs issue records even while the user is active"
+
+# R1(#811) 러너 exit 20(PR 없음)으로 멈춘 needs-decision은 resume할 결정이 없다 — 코멘트가 harness:retry 안내를 담고,
+# retry 라벨 + 갱신이면 이전 clone을 지우고 새 런을 시작한다(retry 소비, queued 이벤트 reason retry).
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+ia_issue 301 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 301 '| "\(.status)|\(.reason)"')" "exit 20 stops as needs-decision"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the decision comment explains how to start a new run with harness:retry"
+old_run="$(ia_rec 301 .run_id)"
+old_clone="$(ia_rec 301 .clone)"
+assert_file "$old_clone/.ai-harness/workflows/workflow-driver.sh"
+assert_eq 1 "$(ia_starts)" "the first run started once"
+old_dir="$(ia_rec 301 .runner_dir)"
+# 옛 런의 답 인자 파일·결정 커서가 남은 기록: 다시 큐에 넣을 때 비우지 않으면 worker가 옛 런을 resume하거나 커서가 어긋난다.
+stale_args="$TEST_TMP/stale-resume-301.args"
+printf -- '--decision-answers x\n' >"$stale_args"
+jq --arg f "$stale_args" '.issues["acme#301"] += {resume_args:$f, decision_cursor:{at:"2026-11-02T00:00:00Z", ids:["c1"]}}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia_edit_issue 301 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_starts)" "retry on an exit-20 needs-decision starts a new run"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+[[ "$(ia_rec 301 .run_id)" != "$old_run" ]] || fail "the retry run has a new run id (old=$old_run)"
+[[ ! -d "$old_clone" ]] || fail "the previous clone is removed on retry ($old_clone)"
+assert_contains "$(cat "$IA_STUB/gh.log")" "--remove-label harness:retry" "queued removes the retry label"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" '"reason":"retry"' "the queued event says retry"
+assert_eq needs-review "$(ia_rec 301 .status)" "the retried run reaches the PR"
+assert_eq null "$(ia_rec 301 .resume_args)" "no stale resume_args remain"
+assert_eq null "$(ia_rec 301 .decision_cursor)" "no stale decision_cursor remains"
+assert_not_file "$stale_args"
+[[ "$(ia_rec 301 .runner_dir)" != "$old_dir" ]] || fail "runner_dir points to the new run (old=$old_dir)"
+pass "issue-auto retry replaces an exit-20 needs-decision with a new run"
+
+# R2(#811) 결정 대기(waiting_decision, exit 10)는 retry 라벨이 붙어도 keep — 답을 기다리는 런과 clone을 버리지 않는다.
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 302 alice "" "$ACC"
+ia run >/dev/null 2>&1
+clone="$(ia_rec 302 .clone)"
+assert_file "$clone/.ai-harness/workflows/workflow-driver.sh"
+ia_edit_issue 302 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia run >/dev/null 2>&1
+assert_eq "state:needs-decision" "$(ia_rec 302 .reason)" "retry does not replace a run waiting for decisions"
+assert_eq 1 "$(ia_starts)" "no new run starts while the decision is pending"
+assert_eq "$clone" "$(ia_rec 302 .clone)" "the clone is kept"
+assert_file "$clone/.ai-harness/workflows/workflow-driver.sh"
+pass "issue-auto retry keeps a run that waits for decisions"
+
+# R3(#811) runner_status가 없는 옛 기록: reason runner_exit_10은 결정 대기로 보고 keep, runner_exit_20은 retry로 새 런을 시작한다.
+ia_reset
+ia_issue 303 alice "harness:needs-decision,harness:retry" "$ACC"
+jq '.issues["acme#303"] = {project:"acme", id:"303", status:"needs-decision", reason:"runner_exit_10", result:"needs_decision", run_id:"r1", clone:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a legacy exit-10 record is treated as waiting for a decision"
+assert_eq "state:needs-decision" "$(ia_rec 303 .reason)" "a legacy exit-10 record is kept"
+ia_reset
+ia_issue 304 alice "harness:needs-decision,harness:retry" "$ACC"
+jq '.issues["acme#304"] = {project:"acme", id:"304", status:"needs-decision", reason:"runner_exit_20", result:"needs_decision", run_id:"r1", clone:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a legacy exit-20 record with retry starts a new run"
+pass "issue-auto retry on legacy records without runner_status"
+
+# R4(#811) 제외 라벨(harness:skip)이 붙은 exit 20 needs-decision은 retry가 있어도 큐에 넣지 않는다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+ia_issue 305 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 305 '| "\(.status)|\(.reason)"')" "exit 20 stops as needs-decision"
+ia_edit_issue 305 '.labels += [{name:"harness:skip"},{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a skip-labelled issue is not requeued by retry"
+assert_eq needs-decision "$(ia_rec 305 .status)" "the record stays needs-decision"
+pass "issue-auto retry does not requeue an excluded needs-decision issue"
 
 finish_tests

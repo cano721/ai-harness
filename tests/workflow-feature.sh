@@ -54,7 +54,7 @@ say_in_claude "승인"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a typed approval lets the run reach done"
 assert_eq "claude-transcript" "$(run_state .approval.source)" "approval evidence is recorded"
-assert_eq "deliver workspace-write schema=;review read-only schema=yes;" "$(tail -n 2 "$FAKE_LOG" | tr '\n' ';')" "only delivery writes; review is read-only with a schema"
+assert_eq "deliver workspace-write schema=;review workspace-write schema=yes add-dir=yes;" "$(tail -n 2 "$FAKE_LOG" | tr '\n' ';')" "only delivery writes; review may run commands, keeps its evidence in the run directory, and has a schema"
 assert_contains "$(run_state .publish.skipped)" "does not allow the agent to commit" "without a permissive git_policy, publish is skipped"
 assert_eq "1" "$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "without a permissive git_policy, the runner never commits"
 
@@ -103,5 +103,67 @@ say_in_claude "승인 repo-ws_member" "$WS_ROOT"
 driver resume
 assert_eq "0:done:claude-transcript" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source)" "the person's named approval in the workspace conversation approves the member run"
 pass "feature runner: human approval from typed transcripts"
+
+# 러너를 전용 worktree에서 띄우면 대화 세션은 같은 저장소(같은 git common-dir)의 다른 worktree에 있다 — 그 승인도 받는다(#643).
+NEW_REPO_LINKED=1 new_driver_repo sib_claude
+driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "sibling-worktree run waits for approval"
+say_in_claude "승인" "$DRIVER_MAIN"
+driver resume
+assert_eq "0:done:claude-transcript" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source)" "a Claude approval typed in a sibling worktree of the same repository approves"
+
+NEW_REPO_LINKED=1 new_driver_repo sib_codex
+driver start --runtime codex --request "add feature"
+mkdir -p "$DRIVER_TMP/codex/sessions/sib_codex"
+{
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"session_meta", payload:{cwd:$c}}'
+  jq -nc '{type:"event_msg", timestamp:"2999-01-01T00:00:00Z", payload:{type:"user_message", message:"approve"}}'
+} >"$DRIVER_TMP/codex/sessions/sib_codex/rollout.jsonl"
+driver resume
+assert_eq "0:codex-transcript" "$DRIVER_RC:$(run_state .approval.source)" "a Codex approval typed in a sibling worktree of the same repository approves"
+
+# 다른 저장소·git이 아닌 폴더·없는 경로의 승인, 형제 worktree라도 모델·도구·isMeta·brief 이전 메시지는 받지 않는다.
+NEW_REPO_LINKED=1 new_driver_repo sib_reject
+driver start --runtime codex --request "add feature"
+copy_repo_template "$DRIVER_TMP/other-repo"
+mkdir -p "$DRIVER_TMP/not-git" "$DRIVER_MAIN/sub" "$DRIVER_TMP/claude/projects/p" "$DRIVER_TMP/codex/sessions/sib_reject"
+say_in_claude "승인" "$DRIVER_TMP/other-repo"
+say_in_claude "승인" "$DRIVER_TMP/not-git"
+say_in_claude "승인" "$DRIVER_TMP/missing-dir"
+{
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"assistant", cwd:$c, timestamp:"2999-01-01T00:00:00Z", message:{role:"assistant", content:"승인"}}'
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"user", cwd:$c, timestamp:"2999-01-01T00:00:00Z", message:{role:"user", content:[{type:"tool_result", content:"승인"}]}}'
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"user", isMeta:true, cwd:$c, timestamp:"2999-01-01T00:00:00Z", message:{role:"user", content:"승인"}}'
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"user", cwd:$c, timestamp:"2000-01-01T00:00:00Z", message:{role:"user", content:"승인"}}'
+} >>"$DRIVER_TMP/claude/projects/p/sib_reject.jsonl"
+{
+  jq -nc --arg c "$DRIVER_TMP/other-repo" '{type:"session_meta", payload:{cwd:$c}}'
+  jq -nc '{type:"event_msg", timestamp:"2999-01-01T00:00:00Z", payload:{type:"user_message", message:"approve"}}'
+} >"$DRIVER_TMP/codex/sessions/sib_reject/other.jsonl"
+{
+  jq -nc --arg c "$DRIVER_TMP/not-git" '{type:"session_meta", payload:{cwd:$c}}'
+  jq -nc '{type:"event_msg", timestamp:"2999-01-01T00:00:00Z", payload:{type:"user_message", message:"approve"}}'
+} >"$DRIVER_TMP/codex/sessions/sib_reject/not-git.jsonl"
+{
+  jq -nc --arg c "$DRIVER_MAIN" '{type:"session_meta", payload:{cwd:$c}}'
+  jq -nc '{type:"event_msg", timestamp:"2000-01-01T00:00:00Z", payload:{type:"user_message", message:"approve"}}'
+} >"$DRIVER_TMP/codex/sessions/sib_reject/old.jsonl"
+driver resume
+assert_eq "10" "$DRIVER_RC" "approvals from other repositories, non-git or missing folders, and non-typed or stale sibling-worktree messages do not approve"
+say_in_claude "승인" "$DRIVER_MAIN/sub"
+driver resume
+assert_eq "0:done:claude-transcript" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source)" "an approval typed in a subfolder of a sibling worktree approves"
+pass "feature runner: approval from a sibling worktree of the same repository"
+
+# 러너 노드 세션은 CONTEXT 첫 줄 끝의 run 표지로 식별한다(#771): 노드 프롬프트 첫 줄이 `... before anything else. (workflow run <RUN_ID>)`다.
+new_driver_repo ok
+driver start --runtime codex --request "add feature"
+# 같은 repo-ok에 앞선 run이 있어 run_state(find 첫 항목)는 그 run을 고를 수 있다 — 가장 최근 state.json을 쓴다.
+RUN_MARK_STATE="$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json -exec ls -t {} + | head -n 1)"
+RUN_MARK_ID="$(jq -r .run_id "$RUN_MARK_STATE")"
+[[ -n "$RUN_MARK_ID" && "$RUN_MARK_ID" != null ]] || fail "run state has a run id"
+assert_eq "10" "$DRIVER_RC" "run-marker scenario interrupts at approval"
+assert_contains "$(head -n 1 "$FAKE_LOG.brief.prompt")" "before anything else. (workflow run $RUN_MARK_ID)" "node prompt first line ends with the workflow run marker"
+pass "feature runner: node prompt carries the workflow run marker"
 
 finish_tests

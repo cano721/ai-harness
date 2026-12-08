@@ -66,7 +66,8 @@ AF_LONG_HEAD="KafkaDltHandler:44: [DLT] topic='orders-dlt' | stacktraceErrorMess
 dd_rows "" "" "$AF_LONG_HEAD"$'\n\tat com.acme.KafkaDltHandler.on(KafkaDltHandler.java:44)\nCaused by: java.lang.NullPointerException: s is null\n\tat com.acme.OrderService.pay(OrderService.java:7@N@)\n' 4 | dd_write
 AF_LONG_TITLE="$(dd_titles)"
 assert_contains "$AF_LONG_TITLE" " → NullPointerException: s is null" "a long headline keeps the root cause at the end of the title"
-assert_eq "200" "${#AF_LONG_TITLE}" "a long headline title is cut to 200 characters"
+# ${#}는 C locale에서 바이트를 세 → 때문에 202가 된다. 문자 수는 jq로 잰다(#840).
+assert_eq "200" "$(printf '%s' "$AF_LONG_TITLE" | jq -Rs 'length')" "a long headline title is cut to 200 characters"
 pass "datadog trims the headline, not the root cause, in a long title"
 
 # 옛 규칙 해시(수정 전 코드가 래퍼 로그 둘을 묶던 시그니처의 해시, 리터럴로 고정): 이 해시를 가진 옛 meta로도 갈라진 묶음의 재발을 센다.

@@ -236,9 +236,10 @@ exit 1
 FAKE
 chmod +x "$BA_T/bin/claude"
 # 워크플로 러너: incomplete로 멈춘 것, running인데 실행 폴더에 오래 기록이 없는 것, 방금 기록이 있는 running.
-ba_run() { # $1=run 폴더 $2=status $3=node — 작업 폴더 $BA_T/repo-<run 폴더>도 만든다(#615)
+BA_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+ba_run() { # $1=run 폴더 $2=status $3=node — 작업 폴더 $BA_T/repo-<run 폴더>도 만든다(#615). 시작 시각은 방금(#775: 오래된 멈춤은 나이로 접힌다)
   mkdir -p "$BA_DATA/runs/$1" "$BA_T/repo-$1"
-  jq -cn --arg s "$2" --arg n "$3" --arg r "$BA_T/repo-$1" '{run_id: "r1", workflow: "feature", status: $s, node: $n, repo: $r, request: "가짜 요청", started_at: "2026-11-01T00:00:00Z"}' \
+  jq -cn --arg s "$2" --arg n "$3" --arg r "$BA_T/repo-$1" --arg t "$BA_NOW" '{run_id: "r1", workflow: "feature", status: $s, node: $n, repo: $r, request: "가짜 요청", started_at: $t}' \
     >"$BA_DATA/runs/$1/state.json"
   printf 'x\n' >"$BA_DATA/runs/$1/progress.log"
 }
@@ -578,7 +579,8 @@ assert_eq "null" "$(b5_item "$B6_T" ns/1 .branch)" "the repository's current bra
 assert_eq "null" "$(b5_item "$B6_T" nr/1 .branch)" "a runner whose repository folder is gone has a null branch"
 assert_eq "done|null" "$(b5_item "$B6_T" nr/1 '"\(.state)|\(.cmd)"')" "an unfinished runner whose folder is gone and has no PR is done"
 assert_eq "true" "$(b5_item "$B6_T" nr/1 '.detail | test("작업 폴더가 지워져")')" "the done card says the work folder is gone"
-assert_eq "needs_human" "$(b5_item "$B6_T" ng/1 .state)" "a runner whose folder is gone but has a PR is still judged by that PR"
+assert_eq "done|null" "$(b5_item "$B6_T" ng/1 '"\(.state)|\(.cmd)"')" "a runner whose folder is gone is done even with a PR"
+assert_eq "https://github.com/acme/shop/pull/615" "$(b5_item "$B6_T" ng/1 .link)" "the done card of a runner whose folder is gone keeps the PR link"
 assert_eq "null" "$(b5_item "$B6_T" ru/1 .branch)" "a running runner does not read the repository's current branch"
 assert_eq "null" "$(b5_item "$B6_T" dn/1 .branch)" "a done runner does not read the repository's current branch"
 assert_eq "feature|null" "$(b5_item "$B6_T" br/1 '"\(.workflow)|\(.release_tag)"')" "a feature runner card carries its workflow and a null release_tag"
@@ -1023,5 +1025,221 @@ if command -v node >/dev/null 2>&1; then
     "$(node "$TEST_TMP/board-674.js")" "runner decision waits read 결정 대기 apart from session asks and decision buttons; the group head says when the coordinator ended"
 fi
 pass "board screen names runner decision waits and an ended coordinator in the group head"
+
+# 세션 밖에서 띄운 보드 서버의 Bitbucket 키(#756): 서버 프로세스 env에 ATLASSIAN_USER·BITBUCKET_API_TOKEN이 없어도 모듈 로드 때
+# HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json)의 env에서 빈 키만 채워, prstate._fetch가 Bitbucket 브랜치 상태를 읽는다. 토큰은 출력·curl 인자에 새지 않는다.
+B7_W="$(mkdir -p "$TEST_TMP/bb-settings-env/bin" "$TEST_TMP/bb-settings-env/home" "$TEST_TMP/bb-settings-env/data" && cd "$TEST_TMP/bb-settings-env" && pwd -P)"
+cat >"$B7_W/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_CURL_ARGV"
+cat >>"$FAKE_CURL_STDIN"
+echo '{"values":[{"state":"MERGED","source":{"branch":{"name":"fix/592-x"}}}]}'
+FAKE
+chmod +x "$B7_W/bin/curl"
+git init -q -b main "$B7_W/bb-repo"
+git -C "$B7_W/bb-repo" remote add origin https://bitbucket.org/acme/shop.git
+B7_SETTINGS_OK='{"env":{"ATLASSIAN_USER":"u-756","BITBUCKET_API_TOKEN":"tok-756-secret"}}'
+B7_SEEN=""
+# b7_run <이름> <settings 내용|MISSING> [VAR=값...] — 케이스마다 새 python 프로세스. 출력 "env|<user>|<token>" "fetch|<상태>", 로그는 $B7_W/<이름>.{argv,stdin}
+b7_run() {
+  local name="$1" content="$2" out
+  shift 2
+  if [[ "$content" == MISSING ]]; then rm -f "$B7_W/$name.settings"; else printf '%s' "$content" >"$B7_W/$name.settings"; fi
+  : >"$B7_W/$name.argv"
+  : >"$B7_W/$name.stdin"
+  out="$(env -u ATLASSIAN_USER -u BITBUCKET_API_TOKEN "$@" HOME="$B7_W/home" HARNESS_METRICS_DIR="$B7_W/data" HARNESS_CLAUDE_SETTINGS="$B7_W/$name.settings" \
+    BOARD_CLAUDE_CONFIG_DIRS="$B7_W/none" BOARD_CLAUDE_PROFILE_GLOBS="$B7_W/none/*" PATH="$B7_W/bin:$PATH" GIT_TERMINAL_PROMPT=0 \
+    FAKE_CURL_ARGV="$B7_W/$name.argv" FAKE_CURL_STDIN="$B7_W/$name.stdin" python3 -I -B -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
+import prstate
+print("env|%s|%s" % (os.environ.get("ATLASSIAN_USER", ""), os.environ.get("BITBUCKET_API_TOKEN", "")))
+print("fetch|%s" % prstate._fetch("\t".join(["branch", sys.argv[2], "fix/592-x"])))
+' "$ROOT/scripts/board/board-server.py" "$B7_W/bb-repo" 2>&1)" || fail "board-server loads without error for the $name settings case: $out"
+  case "$(grep -v '^env|' <<<"$out")$(<"$B7_W/$name.argv")" in
+    *tok-756-secret*) fail "the Bitbucket token must not appear in the output or curl arguments ($name)" ;;
+  esac
+  B7_SEEN="$out"
+}
+b7_run settings-only "$B7_SETTINGS_OK"
+assert_eq "env|u-756|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "a board server without the Bitbucket env takes both keys from the Claude settings env"
+assert_eq "fetch|MERGED" "$(grep '^fetch|' <<<"$B7_SEEN")" "the Bitbucket branch key reads MERGED with credentials taken from the settings"
+assert_contains "$(<"$B7_W/settings-only.stdin")" 'user = "u-756:tok-756-secret"' "the settings credentials go to curl on stdin"
+b7_run env-wins "$B7_SETTINGS_OK" ATLASSIAN_USER=env-u BITBUCKET_API_TOKEN=env-t
+assert_eq "env|env-u|env-t" "$(grep '^env|' <<<"$B7_SEEN")" "keys already in the process env are kept over the settings"
+assert_contains "$(<"$B7_W/env-wins.stdin")" 'user = "env-u:env-t"' "curl gets the process env credentials when both exist"
+b7_run env-partial "$B7_SETTINGS_OK" ATLASSIAN_USER=env-u
+assert_eq "env|env-u|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "only the missing key is filled from the settings"
+b7_run env-empty "$B7_SETTINGS_OK" ATLASSIAN_USER= BITBUCKET_API_TOKEN=
+assert_eq "env|u-756|tok-756-secret" "$(grep '^env|' <<<"$B7_SEEN")" "empty env values count as missing and are filled from the settings"
+b7_none() {
+  b7_run "$1" "$2"
+  assert_eq "env||" "$(grep '^env|' <<<"$B7_SEEN")" "no credentials are taken from settings: $1"
+  assert_eq "fetch|None" "$(grep '^fetch|' <<<"$B7_SEEN")" "no Bitbucket state without credentials: $1"
+}
+b7_none missing MISSING
+b7_none broken-json '{not json'
+b7_none top-array '[1]'
+b7_none no-env '{}'
+b7_none env-string '{"env":"x"}'
+b7_none env-number '{"env":{"ATLASSIAN_USER":1,"BITBUCKET_API_TOKEN":2}}'
+b7_none env-blank '{"env":{"ATLASSIAN_USER":"","BITBUCKET_API_TOKEN":""}}'
+pass "board server fills missing Bitbucket credentials from the Claude settings env at load, keeps existing env, ignores malformed settings, and never leaks the token"
+
+# 멈춘 러너의 지워진 작업 폴더·나이(#775): incomplete·stopped·조용한 running은 작업 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없어 끝남(링크는 PR 유지),
+# 폴더가 있어도 BOARD_DAYS보다 오래된 멈춤은 접고, 최근이고 폴더가 있으면 기존처럼 막힘+이어 가기다. 결정 대기·실패·기준 변경·불변식 위반도 폴더가 지워지면 PR이 있어도 끝남이다(위 ng/1, 아래 #801 블록).
+B8_T="$BA_T/data775"
+B8_OLD="$(jq -rn '(now - 8 * 86400) | floor | todate')"
+B8_PR='.publish.pr_url = "https://github.com/acme/shop/pull/775"'
+mkdir -p "$B8_T"
+b5_run "$B8_T" gic/1 incomplete publish "$B8_PR | .finished_at = \"$B5_NOW\""
+b5_run "$B8_T" gsp/1 stopped fix "$B8_PR | .finished_at = \"$B5_NOW\""
+b5_run "$B8_T" gqr/1 running repair "$B8_PR | .started_at = \"$B5_NOW\""
+touch -t 202601010000 "$B8_T/runs/gqr/1/state.json" "$B8_T/runs/gqr/1/progress.log"
+rmdir "$BA_T/repo-gic/1" "$BA_T/repo-gsp/1" "$BA_T/repo-gqr/1"
+b5_run "$B8_T" ric/1 incomplete publish ".finished_at = \"$B5_NOW\""
+b5_run "$B8_T" rsp/1 stopped fix ".finished_at = \"$B5_NOW\""
+b5_run "$B8_T" rqr/1 running repair ".started_at = \"$B5_NOW\""
+touch -t 202601010000 "$B8_T/runs/rqr/1/state.json" "$B8_T/runs/rqr/1/progress.log"
+b5_run "$B8_T" old/1 stopped fix ".started_at = \"$B8_OLD\" | .finished_at = \"$B8_OLD\""
+B8_ITEMS="$(ba_status HARNESS_METRICS_DIR="$B8_T" | jq -c '[.items[] | select(.kind == "runner")]')"
+b8_get() { jq -r --arg r "repo-$1" ".[] | select(.cwd | endswith(\$r)) | $2" <<<"$B8_ITEMS"; }
+for B8_CASE in gic/1:incomplete:publish gsp/1:stopped:fix gqr/1:running:repair; do
+  B8_DIR="${B8_CASE%%:*}"
+  B8_REST="${B8_CASE#*:}"
+  assert_eq "done|null" "$(b8_get "$B8_DIR" '"\(.state)|\(.cmd)"')" "a $B8_DIR runner whose folder is gone is done even with a PR"
+  assert_contains "$(b8_get "$B8_DIR" .detail)" "작업 폴더가 지워져 이어 갈 수 없음(${B8_REST%%:*} · 노드 ${B8_REST#*:})" "the done card for $B8_DIR says the work folder is gone"
+  assert_eq "https://github.com/acme/shop/pull/775" "$(b8_get "$B8_DIR" .link)" "the done card for $B8_DIR keeps the PR as link"
+done
+assert_eq "blocked|incomplete|workflow-driver.sh resume --workflow feature" "$(b8_get ric/1 '"\(.state)|\(.stall)|\(.cmd)"')" "a recent incomplete runner with its folder stays blocked"
+assert_eq "blocked|stopped|workflow-driver.sh resume --workflow feature" "$(b8_get rsp/1 '"\(.state)|\(.stall)|\(.cmd)"')" "a recent stopped runner with its folder stays blocked"
+assert_eq "blocked|no_activity|workflow-driver.sh resume --workflow feature" "$(b8_get rqr/1 '"\(.state)|\(.stall)|\(.cmd)"')" "a recent quiet running runner with its folder stays blocked"
+assert_eq "" "$(b8_get old/1 .state)" "a stopped runner older than BOARD_DAYS with its folder is not shown"
+assert_eq "blocked|stopped" "$(b5_item "$B8_T" old/1 '"\(.state)|\(.stall)"' BOARD_DAYS=99999)" "BOARD_DAYS widens how old a stopped runner is still shown"
+pass "board status folds stopped runners whose folder is gone or that are older than BOARD_DAYS"
+
+# 건너뜀 기록(#775): 세션만 있는 건너뜀(sessions_only)은 카드가 아니라 quiet_runs로 세고, 사라진 cwd의 no_harness_repo·sessions_only는 카드도 횟수도 아니다.
+# cwd가 있는 no_harness_repo, cwd 기록이 없는 옛 기록, 그 밖의 이유(daily_max)는 기존처럼 막힘 카드다.
+B8_S="$BA_T/data775-skip"
+mkdir -p "$B8_S/harvest-auto" "$BA_T/skip-live"
+b8_skip() { # $1=project $2=reason $3=cwd(선택)
+  jq -cn --arg at "$B5_NOW" --arg p "$1" --arg r "$2" --arg c "${3:-}" \
+    '{at: $at, event: "skipped", project: $p, batch: "b", reason: $r} + (if $c == "" then {} else {cwd: $c} end)'
+}
+{
+  b8_skip sess-live sessions_only "$BA_T/skip-live"
+  b8_skip sess-gone sessions_only "$BA_T/skip-gone"
+  b8_skip nohr-gone no_harness_repo "$BA_T/skip-gone"
+  b8_skip nohr-live no_harness_repo "$BA_T/skip-live"
+  b8_skip nohr-old no_harness_repo
+  b8_skip capped daily_max
+} >"$B8_S/harvest-auto/runs.jsonl"
+B8_SOUT="$(ba_status HARNESS_METRICS_DIR="$B8_S")"
+assert_eq "capped:daily_max,nohr-live:no_harness_repo,nohr-old:no_harness_repo" "$(jq -r '[.items[] | select(.kind == "schedule") | "\(.project):\(.reason)"] | sort | join(",")' <<<"$B8_SOUT")" \
+  "skip cards keep daily_max, no_harness_repo with a live or unknown cwd, and drop sessions_only and gone folders"
+assert_eq "harvest|1" "$(jq -r '[.quiet_runs[] | select(.reason == "sessions_only") | "\(.kind)|\(.count)"] | join(",")' <<<"$B8_SOUT")" \
+  "sessions_only skips with a live cwd are counted in quiet_runs and gone folders are not"
+assert_eq "0" "$(jq '[.quiet_runs[] | select(.reason == "no_harness_repo")] | length' <<<"$B8_SOUT")" "no_harness_repo skips are never counted as quiet runs"
+pass "board status drops stale skip cards and counts sessions_only skips as quiet runs"
+
+# 상태 조회 실패 원인과 지난 건너뜀 카드(#776): sync_pr_status_unknown 카드는 마지막 detail의 HTTP 상태·curl 오류로 cause(sync_pr_auth·sync_pr_transient)를 달고,
+# detail에 마지막 실패를 덧붙인다. 같은 프로젝트에 그 뒤 started/finished가 오면 어떤 skip 이유든 카드를 내리고, 다른 프로젝트의 실행은 내리지 않는다.
+B9_S="$BA_T/data776"
+mkdir -p "$B9_S/harvest-auto"
+B9_OLD="$(jq -rn '(now - 600) | floor | todate')"
+B9_LATE="$(jq -rn '(now - 300) | floor | todate')"
+b9_skip() { # $1=project $2=detail(선택)
+  jq -cn --arg at "$B9_OLD" --arg p "$1" --arg d "${2:-}" \
+    '{at: $at, event: "skipped", project: $p, batch: "b", reason: "sync_pr_status_unknown"} + (if $d == "" then {} else {detail: $d} end)'
+}
+b9_run_ev() { # $1=event $2=project
+  jq -cn --arg at "$B9_LATE" --arg e "$1" --arg p "$2" '{at: $at, event: $e, project: $p, batch: "b", scope: "sync", result: "no-change"}'
+}
+{
+  b9_skip c776-transient "exit 5 · HTTP 503"
+  b9_skip c776-auth "exit 5 · HTTP 401"
+  b9_skip c776-curl "exit 28 · curl: (28) Operation timed out after 30001 milliseconds"
+  b9_skip c776-other "exit 5 · HTTP 404"
+  b9_skip c776-done "exit 5 · HTTP 503"
+  b9_run_ev started c776-done
+  b9_run_ev finished c776-done
+  b9_skip c776-kept "exit 5 · HTTP 503"
+  b9_run_ev started c776-elsewhere
+  b9_skip c776-legacy
+  jq -cn --arg at "$B9_OLD" '{at: $at, event: "skipped", project: "c776-daily", batch: "b", reason: "daily_max"}'
+  b9_run_ev finished c776-daily
+} >"$B9_S/harvest-auto/runs.jsonl"
+B9_OUT="$(ba_status HARNESS_METRICS_DIR="$B9_S")"
+b9_card() { jq -c --arg p "$1" '[.items[] | select(.kind == "schedule" and .project == $p)] | first // empty' <<<"$B9_OUT"; }
+assert_eq "sync_pr_transient" "$(b9_card c776-transient | jq -r '.cause')" "an HTTP 503 skip is a transient PR host failure"
+assert_contains "$(b9_card c776-transient | jq -r '.detail')" "HTTP 503" "the card detail carries the last failure"
+assert_contains "$(b9_card c776-transient | jq -r '.detail')" "최근 2일 1회 건너뜀" "the card detail keeps the skip count"
+assert_eq "sync_pr_status_unknown" "$(b9_card c776-transient | jq -r '.reason')" "the card keeps the reason key"
+assert_eq "sync_pr_auth" "$(b9_card c776-auth | jq -r '.cause')" "an HTTP 401 skip is an auth failure"
+assert_eq "sync_pr_transient" "$(b9_card c776-curl | jq -r '.cause')" "a curl error skip is a transient failure"
+assert_eq "null" "$(b9_card c776-other | jq -r '.cause')" "an HTTP 404 skip has no cause"
+assert_eq "" "$(b9_card c776-done)" "a later started/finished run of the same project drops the skip card"
+assert_eq "sync_pr_transient" "$(b9_card c776-kept | jq -r '.cause')" "another project's run keeps the card"
+assert_eq "null" "$(b9_card c776-legacy | jq -r '.cause')" "a skip without detail keeps the card with no cause"
+assert_contains "$(b9_card c776-legacy | jq -r '.detail')" "최근 2일 1회 건너뜀" "a skip without detail keeps the plain count detail"
+assert_eq "" "$(b9_card c776-daily)" "a later run drops any skip reason, not only the PR status one"
+B9_TPL="$ROOT/scripts/board/template.html"
+assert_contains "$(<"$B9_TPL")" "sync_pr_auth:" "the board template has the sync_pr_auth fix"
+assert_contains "$(<"$B9_TPL")" "sync_pr_transient:" "the board template has the sync_pr_transient fix"
+assert_contains "$(<"$B9_TPL")" "다음 정기 실행에서 다시 확인" "the transient fix says the next scheduled run checks again"
+assert_contains "$(<"$B9_TPL")" "copyBtn('명령 복사', fix.cmd)" "the drawer fix block offers the fix command to copy for a single card"
+pass "board status gives PR status skips a cause from the last failure and drops skip cards once the project ran again"
+
+# 지워진 작업 폴더의 결정 대기·실패(#801): 폴더가 지워졌으면 PR이 있어도 이어 갈 수 없으므로 상태와 상관없이 끝남(링크는 PR 유지)이어야 하고,
+# BOARD_DAYS보다 오래된 것은 카드가 없어야 한다. 예전에는 PR이 있으면 '할 일'·'막힘(decision_stale)'에 영영 남았다. 폴더가 남은 결정 대기는 기존대로다.
+G801_T="$BA_T/data801"
+G801_OLD="$(jq -rn '(now - 8 * 86400) | floor | todate')"
+G801_PR_URL="https://github.com/acme/shop/pull/801"
+G801_PR=".publish.pr_url = \"$G801_PR_URL\""
+mkdir -p "$G801_T"
+b5_run "$G801_T" g801old/1 user_decision user_decision "$G801_PR | .presented_at = \"$G801_OLD\" | .finished_at = \"$G801_OLD\" | .started_at = \"$G801_OLD\""
+b5_run "$G801_T" g801new/1 user_decision user_decision "$G801_PR | .presented_at = \"$B5_NOW\" | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801fail/1 failed fix "$G801_PR | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801base/1 baseline_changed approval "$G801_PR | .finished_at = \"$B5_NOW\""
+b5_run "$G801_T" g801inv/1 invariant_violation invariant_violation "$G801_PR | .finished_at = \"$B5_NOW\""
+rmdir "$BA_T/repo-g801old/1" "$BA_T/repo-g801new/1" "$BA_T/repo-g801fail/1" "$BA_T/repo-g801base/1" "$BA_T/repo-g801inv/1"
+b5_run "$G801_T" k801old/1 user_decision user_decision "$G801_PR | .presented_at = \"$G801_OLD\" | .finished_at = \"$G801_OLD\" | .started_at = \"$G801_OLD\""
+b5_run "$G801_T" k801new/1 user_decision user_decision ".presented_at = \"$B5_NOW\" | .finished_at = \"$B5_NOW\""
+# (a) 폴더 없음 + 오래된 결정 대기: 기본 BOARD_DAYS에서는 카드가 없고, 넓히면 막힘이 아니라 끝남이다
+assert_eq "" "$(b5_item "$G801_T" g801old/1 .state)" "a decision-waiting runner whose folder is gone and older than BOARD_DAYS is not shown"
+assert_eq "done" "$(b5_item "$G801_T" g801old/1 .state BOARD_DAYS=99999)" "BOARD_DAYS widens it to a done card, not a blocked one"
+assert_contains "$(b5_item "$G801_T" g801old/1 .detail BOARD_DAYS=99999)" "작업 폴더가 지워져 이어 갈 수 없음(user_decision" "the widened card says the work folder is gone"
+assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" g801old/1 .link BOARD_DAYS=99999)" "the widened card keeps the PR as link"
+assert_eq "null" "$(b5_item "$G801_T" g801old/1 '.stall' BOARD_DAYS=99999)" "the widened card is not a decision_stale stall"
+# (b) 폴더 없음 + 최근 결정 대기
+assert_eq "done|null" "$(b5_item "$G801_T" g801new/1 '"\(.state)|\(.cmd)"')" "a recent decision-waiting runner whose folder is gone is done with no command"
+assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" g801new/1 .link)" "the done card keeps the PR as link"
+assert_contains "$(b5_item "$G801_T" g801new/1 .detail)" "작업 폴더가 지워져 이어 갈 수 없음(user_decision · 노드 user_decision)" "the done card names the status and node"
+# 실패·기준 변경·불변식 위반도 같은 규칙이다
+for G801_CASE in g801fail/1:failed:fix g801base/1:baseline_changed:approval g801inv/1:invariant_violation:invariant_violation; do
+  G801_DIR="${G801_CASE%%:*}"
+  G801_REST="${G801_CASE#*:}"
+  assert_eq "done|null" "$(b5_item "$G801_T" "$G801_DIR" '"\(.state)|\(.cmd)"')" "a $G801_DIR runner whose folder is gone is done even with a PR"
+  assert_eq "$G801_PR_URL" "$(b5_item "$G801_T" "$G801_DIR" .link)" "the done card for $G801_DIR keeps the PR as link"
+  assert_contains "$(b5_item "$G801_T" "$G801_DIR" .detail)" "작업 폴더가 지워져 이어 갈 수 없음(${G801_REST%%:*} · 노드 ${G801_REST#*:})" "the done card for $G801_DIR says the work folder is gone"
+done
+# (c) 폴더가 남은 결정 대기는 그대로: 오래되면 막힘+decision_stale, 최근이면 사람 필요
+assert_eq "blocked|decision_stale" "$(b5_item "$G801_T" k801old/1 '"\(.state)|\(.stall)"')" "an old decision-waiting runner whose folder remains is blocked as decision_stale"
+assert_eq "needs_human" "$(b5_item "$G801_T" k801new/1 .state)" "a recent decision-waiting runner whose folder remains still waits for a person"
+pass "board status folds decision and failure runners whose folder is gone to done and keeps the ones whose folder remains"
+
+# 기준점 경고(#416): 러너가 끝난 실행·승인 대기의 상태를 덮어쓰지 않고 baseline_warning만 남기면, 카드는 같은 칸·명령에 문구만 덧붙인다.
+BW_T="$BA_T/data416"
+mkdir -p "$BW_T"
+BW_WARN='.baseline_warning = {at: "2026-11-02T00:00:00Z", node: "x", head: "abc", message: "changed"}'
+b5_run "$BW_T" bwdone/1 "done" "done" "$BW_WARN | .finished_at = \"$B5_NOW\""
+b5_run "$BW_T" bwwait/1 waiting_approval approval "$BW_WARN | .presented_at = \"$B5_NOW\""
+b5_run "$BW_T" bwplain/1 waiting_approval approval ".presented_at = \"$B5_NOW\""
+assert_eq "done|null" "$(b5_item "$BW_T" bwdone/1 '"\(.state)|\(.cmd)"')" "a finished run with a baseline warning stays done with no command"
+assert_contains "$(b5_item "$BW_T" bwdone/1 .detail)" "끝난 뒤 저장소가 바뀜" "the done card says the repository changed after the run ended"
+assert_eq "needs_human|workflow-driver.sh approve --run r1" "$(b5_item "$BW_T" bwwait/1 '"\(.state)|\(.cmd)"')" "an approval wait with a baseline warning still offers approve"
+assert_contains "$(b5_item "$BW_T" bwwait/1 .detail)" "resume --accept-changes" "the approval card says how to get past the changed repository"
+assert_eq "노드 approval에서 사람 결정을 기다림" "$(b5_item "$BW_T" bwplain/1 .detail)" "an approval wait without the warning keeps its detail"
+pass "board status keeps the column and command of a run with a baseline warning and adds the reason (#416)"
 
 finish_tests

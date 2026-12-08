@@ -8,7 +8,7 @@ CODE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.absp
 sys.path.insert(0, CODE)
 import orca  # noqa: E402
 import reading  # noqa: E402
-from router import has_wake, route, squash, wake_variants  # noqa: E402
+from router import has_wake, near_wake, route, squash, wake_variants  # noqa: E402
 
 with open(os.path.join(CODE, "defaults.json"), encoding="utf-8") as f:
     CFG = json.load(f)
@@ -152,6 +152,25 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(wake_variants("자비스")[:1], ["jarvis"])
         self.assertIn("짜비스", wake_variants("자비스"))
         self.assertLessEqual(len(wake_variants("오케이 비서 님")), 60)
+
+    def test_one_word_wake_gets_observed_mishearings(self):
+        # 합성 음성 실측(#807)에서 "하네스"는 놓친 호출의 3분의 2가 "하니스"였다.
+        found = wake_variants("하네스")
+        for shape in ("하니스", "안네스", "harness", "아네스"):
+            self.assertIn(shape, found)
+        # ㅔ→ㅣ만 넣는다. 반대로도 넣으면 "헤이"가 "헤에"로 불린다.
+        self.assertNotIn("헤에 클로드", wake_variants("헤이 클로드"))
+
+    def test_near_wake(self):
+        wake = ["헤이 클로드", "테이 클로드"]
+        # 부르려다 빗나간 말: 비슷하게 받아써졌거나 끝 낱말만 한마디로 들렸다.
+        for text in ("에이 클로트, 듣고 있어", "클로드,", "클로드야"):
+            self.assertTrue(near_wake(text, wake), text)
+        # 주변 대화는 아니다. 호출어의 낱말이 문장에 섞여 있어도 마찬가지다.
+        for text in ("오늘 점심 뭐 먹지", "클로드는 좋더라", "감사합니다.", "", "..."):
+            self.assertFalse(near_wake(text, wake), text)
+        self.assertTrue(near_wake("하네스로 바꾸자", ["하네스"]))
+        self.assertFalse(near_wake("하나는 알겠어", ["하네스"]))
 
     def test_this_session_is_not_session_two(self):
         for text in ["이번 세션에 한 일 정리해 줘", "이번 세션", "한번 세션 봐 줘"]:

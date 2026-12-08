@@ -161,6 +161,19 @@ assert_contains "$(wait_delegation --done "$WD/none.md" --timeout 1 --interval 1
 assert_contains "$(wait_delegation --terminal "$WD_HANDLE")" "exit=2" "the completion file is required"
 pass "delegation wait reports input gates"
 
+# 턴이 끝나 입력창만 남은 멤버(done H:MM)는 백그라운드 셸이 떠 있어도 일하는 중이 아니다 — 예전엔 이 문구가 busy 로 읽혀
+# --input-idle 빠른 종료도 stall 도 못 타고 timeout 까지 매달렸다(#408). 진짜 진행 중(esc to interrupt)은 그대로 기다린다.
+printf '✻ done 10:33 AM · 3 shells still running\n❯ \n' >"$WD/screen"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 0 --stall 600 --timeout 3)"
+assert_contains "$WD_OUT" "reason=stalled" "an idle member with only background shells ends the wait as stalled after --input-idle"
+assert_contains "$WD_OUT" "exit=11" "background-only stall exits 11"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 600 --stall 600 --timeout 2)"
+assert_contains "$WD_OUT" "reason=timeout" "background-only idle waits until --input-idle has elapsed"
+printf '✻ Working…\n⏵⏵ bypass permissions on · esc to interrupt · 2 shells still running\n' >"$WD/screen"
+WD_OUT="$(wait_delegation --done "$WD/none.md" --terminal "$WD_HANDLE" --interval 1 --input-idle 0 --stall 600 --timeout 2)"
+assert_contains "$WD_OUT" "reason=timeout" "a member mid-turn is never stalled early by --input-idle"
+pass "delegation wait treats background-only idle as stalled"
+
 # 끝난 멤버 탭을 닫는다(--close). 대화형 세션은 끝나도 입력 대기로 남아 세션당 수백 MB를 쥔다(2026-11-17: 끝난 세션
 # 탭 십여 개·swap 27GB). 오래 켠 조율 세션은 나중에 추가된 문서 규칙을 못 읽으므로 대기 스크립트가 직접 닫는다.
 # 완료 파일이 아직 미확인(CI 대기 등)이거나 user_decision이면, 화면이 일하는 중이거나 질문 중이면 닫지 않는다.
@@ -185,8 +198,15 @@ assert_not_file "$WD/closed"
 printf '✻ Polling CI…\n⏵⏵ bypass permissions on · esc to interrupt\n' >"$WD/screen"
 WD_OUT="$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)"
 assert_contains "$WD_OUT" "close_reason=busy" "a member still working is not closed"
+# 턴이 진행 중이면(esc to interrupt) 백그라운드 셸 문구가 함께 있어도 일하는 중이다 — 닫지 않는다(#408).
+printf '✻ Working…\n⏵⏵ bypass permissions on · esc to interrupt · 2 shells still running\n' >"$WD/screen"
+assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=busy" "a member mid-turn with background shells is not closed"
+# 턴이 끝나(done H:MM) 입력창만 남은 멤버는 백그라운드 셸이 떠 있어도 닫는다. 이전에는 이 문구가 영원히 busy 로 남아 탭이 쌓였다(#408).
 printf '✻ done 7:11 PM · 1 shell still running\n❯ \n' >"$WD/screen"
-assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=busy" "a member with a background shell is not closed"
+WD_OUT="$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)"
+case "$WD_OUT" in *close_reason=busy*) fail "an idle member with only a background shell is not busy" ;; esac
+assert_contains "$WD_OUT" "closed=yes" "a finished member with only a background shell is closed"
+rm -f "$WD/closed"
 printf '머지할까요?\n\n❯ \n' >"$WD/screen"
 assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE" --close --close-wait 0)" "close_reason=awaiting_input" "a member asking a question is not closed"
 assert_not_file "$WD/closed"
@@ -219,7 +239,7 @@ run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0
 assert_eq "success" "$(jq -r '.components.backfill.last_result' "$TICK_DATA/health.json")" "collection runs even while the user is active"
 assert_not_file "$TICK_DATA/harvest-auto/runs.jsonl"
 assert_eq "skipped:never_idle" "$(jq -r '"\(.llm):\(.reason)"' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log says why LLM steps did not run"
-jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
 mkdir -p "$TICK_DATA/harvest-auto"
 jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",result:"failed",reason:"usage_limit"}' >"$TICK_DATA/harvest-auto/runs.jsonl"
 # 열린 세션은 쉬는 동안에도 시각 없는 줄(last-prompt·cost-state)을 덧붙인다. 파일 수정 시각이 아니라 마지막 기록 시각으로 판정한다.
@@ -231,11 +251,15 @@ jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",proje
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0
 assert_eq "1" "$(wc -l <"$TICK_DATA/harvest-auto/runs.jsonl" | tr -d ' ')" "LLM steps rest right after a usage limit"
 assert_eq "skipped:usage_backoff" "$(jq -r '"\(.llm):\(.reason)"' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log names the usage backoff"
-jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
 : >"$TICK_DATA/harvest-auto/runs.jsonl"
+# 다른 종류(autofix·이슈 감시)의 실행 lock이 잡혀 있어도 harvest sweep은 돈다.
+mkdir -p "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
+printf '%s\n' "$$" >"$TICK_DATA/autofix/running.lock/pid"; printf '%s\n' "$$" >"$TICK_DATA/issue-auto/running.lock/pid"
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
   HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub.out"
 assert_eq "_global" "$(cut -d'|' -f1 "$TEST_TMP/tick-stub.out")" "a session file touched only by untimestamped lines counts as idle, so LLM steps run"
+rm -rf "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
 assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log records the run"
 assert_eq "true" "$(jq -r '.started_at <= .at' "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log keeps when the round started"
 idle_check() { # → active|idle (HM_IDLE_MINUTES=20 기준, 위 tick 디렉터리)
@@ -248,6 +272,27 @@ jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '{timestamp:$t,type:"event_m
 assert_eq "active" "$(idle_check)" "a fresh Codex rollout line counts as activity"
 jq -cn '{timestamp:"2000-01-01T00:00:00.000Z",type:"event_msg"}' >"$TEST_TMP/tick-codex/2999/01/01/rollout-x.jsonl"
 assert_eq "idle" "$(idle_check)" "a Codex rollout touched recently but last stamped long ago is idle"
+# 기본(HM_IDLE_MINUTES 없음)은 사용자 활동을 기다리지 않는다: 방금 활동한 세션이 있어도 LLM 단계가 돈다.
+jq -cn --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '{type:"user",timestamp:$t}' >"$TICK_CLAUDE/active.jsonl"
+jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/health.json" >"$TICK_DATA/h.tmp" && mv "$TICK_DATA/h.tmp" "$TICK_DATA/health.json"; rm -f "$TICK_DATA/.auto-tick-at"
+: >"$TICK_DATA/harvest-auto/runs.jsonl"
+run_tick_worker HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
+  HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub-active.out"
+assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "LLM steps run while the user is active by default"
+# 사용량 한도 휴지는 종류를 가리지 않는다: autofix·이슈 감시가 한도로 끝나도 모든 LLM 단계가 쉰다.
+backoff_check() { HARNESS_METRICS_DIR="$TICK_DATA" bash -c 'source "$1"; hm_in_usage_backoff 5 && echo rest || echo go' _ "$ROOT/scripts/lib.sh"; }
+: >"$TICK_DATA/harvest-auto/runs.jsonl"
+assert_eq "go" "$(backoff_check)" "no usage limit, no backoff"
+for kind in autofix issue-auto; do
+  mkdir -p "$TICK_DATA/$kind"
+  jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"usage_limit"}' >"$TICK_DATA/$kind/runs.jsonl"
+  assert_eq "rest" "$(backoff_check)" "a usage limit in $kind rests every kind"
+  rm -f "$TICK_DATA/$kind/runs.jsonl"
+done
+mkdir -p "$TICK_DATA/issue-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"auth_expired"}' >"$TICK_DATA/issue-auto/runs.jsonl"
+assert_eq "expired" "$(HARNESS_METRICS_DIR="$TICK_DATA" bash -c 'source "$1"; hm_auth_expired_since 2000-01-01T00:00:00Z && echo expired || echo ok' _ "$ROOT/scripts/lib.sh")" "an issue run that hit an expired login stops the rest of the round"
+rm -f "$TICK_DATA/issue-auto/runs.jsonl"
 pass "hook-driven schedule with idle and usage gates"
 
 # 규칙 품질: 보이지 않는 문자·비밀값 거부, 총량 상한, 효과 수치 판정(세션 시작 시각 기준).
@@ -338,8 +383,32 @@ allow	grep -rn "mysql -e 'select * from information_schema.views'" docs/
 allow	echo "mysql -u dev -e select * from information_schema.triggers"
 allow	git log --oneline --grep "information_schema.triggers"
 allow	cd /tmp && mysql -u dev -e "select 1" && echo 'information_schema.views'
+deny	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers)"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a'"
+allow	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema='a'"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema = table_schema"
+deny	mysql -u dev -e "select table_name from information_schema.tables where table_schema in (select schema_name from information_schema.schemata)"
+allow	mysql -u dev -e "select routine_name from information_schema.routines where routine_schema='a' and routine_name in (select trigger_name from information_schema.triggers where trigger_schema='a')"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.triggers where trigger_schema = %s', (db,))"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c, information_schema.tables t where table_schema='a'"
+deny	mysql -u dev -e "select c.column_name from information_schema.columns c join information_schema.tables t using(table_name) where c.table_schema='a' and t.table_schema = c.table_schema"
+allow	mysql -u dev -e "select table_name from information_schema.tables where table_schema = schema() and table_name = 'a'"
+allow	python3 -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='dev').cursor(); c.execute('select * from information_schema.views where table_schema = %(db)s', {'db': 'a'})"
+allow	python3 -c "import mysql.connector; c.execute('select * from information_schema.views where table_schema in (?, ?)')"
 CASES
-assert_eq "31" "$GUARD_CASES" "db scan guard case count"
+assert_eq "43" "$GUARD_CASES" "db scan guard case count"
+# 긴 heredoc도 본문을 통째로 떼어 내 상한 아래에서는 짧은 시간 안에 판정한다.
+DB_PAD="$(printf 'select 1 as pad;\n%.0s' $(seq 1 3000))"
+DB_LONG="mysql -u dev <<'SQL'"$'\n'"$DB_PAD"$'\n'"select table_name from information_schema.views;"$'\n'"SQL"
+[[ ${#DB_LONG} -gt 50000 && ${#DB_LONG} -le 65536 ]] || fail "db scan guard long input size (actual=${#DB_LONG})"
+DB_START=$SECONDS
+assert_eq "deny" "$(db_guard_verdict "$DB_LONG")" "db scan guard judges a 50KB heredoc"
+(( SECONDS - DB_START <= 3 )) || fail "db scan guard 50KB heredoc took $((SECONDS - DB_START))s"
+# 상한(65536바이트)을 넘는 명령은 검사하지 않고 통과한다(명시적 fail-open).
+DB_HUGE="$DB_LONG"$'\n'"$DB_PAD"
+DB_HUGE_OUT="$(run_db_guard "$DB_HUGE")"; DB_HUGE_RC=$?
+assert_eq "0|" "$DB_HUGE_RC|$DB_HUGE_OUT" "db scan guard passes commands over the size cap"
+assert_contains "$(cat "$ROOT/docs/guards-and-data.md")" "config에서 \`HM_DB_SCAN_GUARD=1\`이면 env \`=0\`으로 끌 수 없" "db scan guard docs explain config precedence"
 assert_eq "deny" "$(db_guard_verdict $'mysql -u dev <<\'SQL\'\nselect table_name from information_schema.views;\nSQL')" "db scan guard reads heredoc SQL fed to a client"
 assert_eq "allow" "$(db_guard_verdict $'cat > notes.md <<\'EOF\'\nmysql -e "select * from information_schema.views"\nEOF')" "db scan guard ignores heredoc documents"
 assert_eq "allow" "$(db_guard_verdict $'git commit -m "$(cat <<\'EOF\'\ndocs: guard\n\nmysql -e "select * from information_schema.views"\nEOF\n)"')" "db scan guard ignores commit message heredocs"

@@ -65,8 +65,20 @@ hosted_first() { # stdin=dir 목록 → 같은 목록, PR 원격이 있는 경�
   printf '%s' "$rest"
 }
 
+# --fetch여도 저장소마다 HM_SYNC_FETCH_TTL_MINUTES(기본 60분) 안에 이미 fetch했으면 다시 하지 않는다 —
+# 정기 실행이 10분마다 돌아도 사용자 저장소 fetch는 시간당 한 번이다.
+fetch_due() { # $1=repo → fetch할 때면 참(시각을 남긴다)
+  local ttl="" stamp="" last=""
+  ttl="$(hm_dec "${HM_SYNC_FETCH_TTL_MINUTES:-60}")"; ttl="${ttl:-60}"
+  stamp="$HM_DATA_DIR/sync-auto/fetched/$(printf '%s' "$(hm_nfc "$1")" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16)"
+  last="$(sed -n '1p' "$stamp" 2>/dev/null)"
+  if [[ "$last" =~ ^[0-9]+$ ]] && (( $(date +%s) - last < ttl * 60 )); then return 1; fi
+  mkdir -p "${stamp%/*}" 2>/dev/null && date +%s >"$stamp" 2>/dev/null
+  return 0
+}
+
 command_outdated() {
-  local fetch="--no-fetch" plugin="" dir="" repo="" base="" manifest="" version="" project=""
+  local fetch="--no-fetch" plugin="" dir="" repo="" base="" manifest="" version="" project="" f=""
   local -a roots=()
   while (( $# > 0 )); do
     case "$1" in
@@ -82,7 +94,9 @@ command_outdated() {
     repo="$(main_checkout "$dir")"
     [[ -n "$repo" && "$seen" != *$'\n'"$(hm_nfc "$repo")"$'\n'* ]] || continue
     seen+="$(hm_nfc "$repo")"$'\n'
-    base="$(hm_resolve_base "$repo" ${fetch:+"$fetch"})"
+    f="$fetch"
+    [[ -n "$f" ]] || fetch_due "$repo" || f="--no-fetch"
+    base="$(hm_resolve_base "$repo" ${f:+"$f"})"
     # 사용자 체크아웃이 아니라 하네스가 실제로 들어 있는 기준 브랜치의 버전을 본다.
     manifest="$(git -C "$repo" show "$base:.ai-harness/harness.json" 2>/dev/null)" || continue
     version="$(jq -r '.harness_version // empty' <<<"$manifest" 2>/dev/null)"

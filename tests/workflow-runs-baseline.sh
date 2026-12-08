@@ -15,20 +15,28 @@ driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a resume from the same baseline continues as before"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a finished run resumed with nothing changed still reports done"
+# 끝난 실행은 기준점이 달라도 기록된 결과(status·message·finished_at)를 덮어쓰지 않고 경고만 남긴다(#416).
+BL_DONE_BEFORE="$(run_state '"\(.message)|\(.finished_at)"')"
 echo later >"$DRIVER_REPO/later.txt"
 driver resume
 assert_eq "20" "$DRIVER_RC" "a finished run whose working tree changed does not report success"
-[[ "$(run_state .status)" != "done" ]] || fail "a changed finished run is not left as done"
+assert_eq "done" "$(run_state .status)" "a changed finished run keeps its recorded status"
+assert_eq "$BL_DONE_BEFORE" "$(run_state '"\(.message)|\(.finished_at)"')" "a changed finished run keeps its recorded message and finish time"
+assert_contains "$(run_state '.baseline_warning.message // ""')" "start a new run" "the mismatch is kept as a separate warning"
 assert_contains "$DRIVER_OUT" "later.txt" "the stop names the changed file"
+driver status
+assert_contains "$DRIVER_OUT" "baseline warning" "status shows the warning of a finished run"
 driver resume --accept-changes
 assert_eq "20" "$DRIVER_RC" "a finished run does not take changes in; they need a new run"
 assert_contains "$DRIVER_OUT" "start a new run" "the finished run says how to check the change"
+assert_eq "done" "$(run_state .status)" "--accept-changes leaves the finished run as done too"
 rm "$DRIVER_REPO/later.txt"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "back at the baseline, the finished run reports done again"
+assert_eq "null" "$(run_state '.baseline_warning // null')" "the warning is cleared once the baseline matches again"
 git -C "$DRIVER_REPO" add -A && git -C "$DRIVER_REPO" commit -q --allow-empty -m "after done"
 driver resume
-assert_eq "20" "$DRIVER_RC" "a commit after a finished run also stops it"
+assert_eq "20:done" "$DRIVER_RC:$(run_state .status)" "a commit after a finished run also stops it and keeps done"
 
 new_driver_repo baseline_dirty
 driver start --runtime codex --request "add feature"
@@ -115,5 +123,39 @@ echo changed >"$DRIVER_REPO/line"$'\n'"break.txt"
 driver resume
 assert_eq "20" "$DRIVER_RC" "rewriting the newline-named file is a change"
 pass "the runner reuses the fingerprint only between outside runs and keeps its value"
+
+# approve가 기준점 불일치로 막혀도 승인 대기는 그대로다 — 되돌린 뒤 다시 approve하거나 resume --accept-changes로 이어 간다(#416).
+new_driver_repo approve_blocked
+driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "the run waits for approval"
+echo hand >"$DRIVER_REPO/hand.txt"
+driver approve
+assert_eq "20:waiting_approval:approval" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "an approve blocked by a changed repository keeps the run waiting for approval"
+assert_contains "$DRIVER_OUT" "resume --accept-changes" "the blocked approve says how to take the change in"
+[[ "$(<"$FAKE_LOG")" != *deliver* ]] || fail "no agent writes when approve is blocked"
+driver approve
+assert_eq "20" "$DRIVER_RC" "approving again is blocked the same way"
+[[ "$DRIVER_OUT" != *"nothing to approve"* ]] || fail "a blocked approve does not turn into nothing to approve: $DRIVER_OUT"
+rm "$DRIVER_REPO/hand.txt"
+driver approve
+assert_eq "10" "$DRIVER_RC" "with the change undone, approve reaches the terminal check again"
+assert_contains "$DRIVER_OUT" "approve needs a terminal" "the undone change no longer blocks approve"
+assert_eq "null" "$(run_state '.baseline_warning // null')" "the warning is cleared once approve sees the baseline again"
+echo hand >"$DRIVER_REPO/hand.txt"
+say_in_claude "승인"
+driver resume --accept-changes
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "resume --accept-changes continues the run that approve left waiting"
+assert_eq "1:null" "$(run_state '"\(.baseline_accepted | length):\(.baseline_warning // null)"')" "the accepted change is recorded and no warning remains"
+# resume이 먼저 막힌 실행(status baseline_changed)에서 approve를 치면 이어 가는 방법을 안내한다.
+new_driver_repo approve_after_resume
+driver start --runtime codex --request "add feature"
+echo hand >"$DRIVER_REPO/hand.txt"
+driver resume
+assert_eq "20:baseline_changed" "$DRIVER_RC:$(run_state .status)" "a resume blocked at a non-terminal node still records baseline_changed"
+driver approve
+assert_eq "2" "$DRIVER_RC" "approve on a run stopped by resume has nothing to approve"
+assert_contains "$DRIVER_OUT" "nothing to approve" "the refusal is named"
+assert_contains "$DRIVER_OUT" "resume --accept-changes" "the refusal says how to continue"
+pass "a baseline mismatch keeps a finished run's result and an approval wait (#416)"
 
 finish_tests

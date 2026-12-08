@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "scope": "project-template",
+  "name": "product-plan",
+  "entry": "intake",
+  "terminals": ["done", "user_decision"],
+  "nodes": {
+    "intake": {"write": false, "actor": "agent", "output": "plan_request"},
+    "research": {"write": false, "actor": "agent", "role": "explorer", "output": "research_facts"},
+    "prd": {"write": true, "actor": "agent", "output": "prd_draft"},
+    "prd_approval": {"write": false, "actor": "human", "output": "approved_prd"},
+    "prototype": {"write": true, "actor": "agent", "output": "prototype"},
+    "persona_review": {"write": false, "actor": "agent", "role": "reviewer", "optional": true, "output": "persona_findings"},
+    "policy_apply": {"write": true, "actor": "agent", "skill": "policy-sync", "output": "policy_changes"},
+    "policy_approval": {"write": false, "actor": "human", "output": "approved_policy"},
+    "story": {"write": true, "actor": "agent", "skill": "dev-request", "output": "dev_stories"},
+    "done": {"write": false, "actor": "terminal", "output": "plan_handoff"},
+    "user_decision": {"write": false, "actor": "human", "output": "blocker_report"}
+  },
+  "transitions": [
+    {"from": "intake", "to": "research"},
+    {"from": "intake", "to": "user_decision", "when": "request_unclear"},
+    {"from": "research", "to": "prd"},
+    {"from": "prd", "to": "prd_approval"},
+    {"from": "prd_approval", "to": "prototype", "when": "user_explicitly_approved"},
+    {"from": "prd_approval", "to": "prd", "when": "prd_revised"},
+    {"from": "prototype", "to": "persona_review", "when": "persona_review_requested"},
+    {"from": "prototype", "to": "policy_apply", "when": "persona_review_skipped"},
+    {"from": "persona_review", "to": "policy_apply"},
+    {"from": "policy_apply", "to": "policy_approval"},
+    {"from": "policy_approval", "to": "story", "when": "user_explicitly_approved"},
+    {"from": "policy_approval", "to": "policy_apply", "when": "policy_revised"},
+    {"from": "story", "to": "done"}
+  ],
+  "invariants": [
+    "Two human gates decide the product: prd_approval confirms the PRD and policy_approval confirms the policy changes. Both always stop for a person regardless of the approval mode; nothing after a gate runs until a person approves it.",
+    "Only the drafting node feeds a gate: prd is the only node before prd_approval that writes, and policy_apply is the only node that enters policy_approval.",
+    "research runs as the explorer role and never writes; persona_review is optional and runs as the reviewer role without writing.",
+    "policy_apply uses the policy-sync skill and story uses the dev-request skill by default; a product repository manifest may name other skills for these two nodes in product.node_skills, and the runner applies them when it runs.",
+    "Every artifact is saved where AGENTS.md says (the storage location rules); the run never commits, pushes, or opens a pull request, and done lists the changed files."
+  ]
+}

@@ -87,4 +87,99 @@ assert_contains "$(<"$(run_dir)/progress.log")" "HM_TEST_JOBS in $DRIVER_TMP/dat
 : >"$DRIVER_TMP/data/config"
 pass "the runner passes HM_TEST_JOBS to every check"
 
+# revise가 요청 파일을 쓰는 사이 러너가 deliver를 지났으면 그 요청은 아무도 읽지 않는다. revise는 mv 뒤 상태를 다시 읽어
+# 요청을 지우고 "already past deliver"와 exit 2로 알린다. 경합은 revise 호출에만 건 가짜 mv가 만든다: 요청 파일을 옮긴 직후
+# state.json의 노드를 review로 바꾼다(러너는 deliver 세션을 기다리는 중이라 상태를 동시에 쓰지 않는다). (#505)
+REAL_MV="$(command -v mv)"
+new_driver_repo revise_past
+mkdir -p "$FAKE_LOG.bin"
+cat >"$FAKE_LOG.bin/mv" <<EOF
+#!/usr/bin/env bash
+'$REAL_MV' "\$@" || exit \$?
+for last; do :; done
+if [[ "\$(basename "\$last")" == revise-request.json ]]; then
+  state="\$(dirname "\$last")/state.json"
+  jq '.node = "review"' "\$state" >"\$state.fake" && '$REAL_MV' "\$state.fake" "\$state"
+fi
+EOF
+chmod +x "$FAKE_LOG.bin/mv"
+driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "2" "$(<"$FAKE_LOG.midway.rc")" "revise ends with 2 when the runner left deliver while the request was written"
+assert_contains "$(<"$FAKE_LOG.midway.out")" "already past deliver" "revise says the run is already past deliver"
+assert_not_file "$FAKE_LOG.midway.requested"
+assert_not_file "$(run_dir)/revise-request.json"
+[[ "$(<"$FAKE_LOG.midway.out")$(<"$(run_dir)/progress.log")" != *"returns to the brief"* ]] || fail "a request that was not applied must not be reported as accepted"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the run goes on to done without the late request"
+assert_contains "$(brief_history)" "deliver --next--> review" "deliver is followed by review"
+[[ "$(brief_history)" != *brief_revised* ]] || fail "a late revise request must not return the run to the brief ($(brief_history))"
+pass "revise refuses a request the runner can no longer read"
+
+# mv 뒤 재확인으로도 닫히지 않는 틈(세션 뒤 요청 확인 ~ review 전이 사이)에 쓰인 요청은 review에 들어설 때 드러낸다:
+# 요청 파일을 지우고 progress.log에 반영되지 않았다는 경고를 피드백과 함께 남긴다. 노드 흐름은 그대로다. (#505)
+new_driver_repo late_request
+FAKE_SCENARIO=bad_review
+driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "review stopped on a broken output"
+jq -n '{feedback: "늦게 도착한 피드백", at: "2999-01-01T00:00:00Z"}' >"$(run_dir)/revise-request.json"
+driver resume
+assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "a late request does not change the node flow"
+assert_not_file "$(run_dir)/revise-request.json"
+assert_contains "$(<"$(run_dir)/progress.log")" "was not applied" "review warns that the late revise request was not applied"
+assert_contains "$(<"$(run_dir)/progress.log")" "늦게 도착한 피드백" "the warning carries the feedback that was dropped"
+[[ "$(brief_history)" != *brief_revised* ]] || fail "review must not return to the brief for a late request ($(brief_history))"
+pass "review reports a revise request that arrived too late"
+
+# ps가 시작 시각을 주지 못하는 환경(샌드박스)에서 kill -0이 성공하면 revise는 러너가 살아 있다고 본다. 죽었다고 보면
+# 즉시 경로가 살아 있는 러너의 상태를 덮는다. 가짜 ps(lstart 조회만 빈 출력)는 revise 호출에만 건다. (#505)
+REAL_PS="$(command -v ps)"
+new_driver_repo revise_ps_blank
+mkdir -p "$FAKE_LOG.bin"
+cat >"$FAKE_LOG.bin/ps" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *lstart*) exit 0 ;; esac
+exec '$REAL_PS' "\$@"
+EOF
+chmod +x "$FAKE_LOG.bin/ps"
+driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "0" "$(<"$FAKE_LOG.midway.rc")" "revise ends with 0 when ps gives no start time for a live runner"
+assert_file "$FAKE_LOG.midway.requested"
+assert_contains "$(<"$FAKE_LOG.midway.out")" "brief" "revise says the run returns to the brief after the session"
+assert_eq "deliver/running" "$(<"$FAKE_LOG.midway.state")" "revise leaves the live runner's state alone"
+[[ "$(<"$FAKE_LOG.midway.out")" != *"runner is gone"* && "$(<"$FAKE_LOG.midway.out")" != *baseline_changed* ]] || fail "revise treated a live runner as gone: $(<"$FAKE_LOG.midway.out")"
+assert_contains "$(brief_history)" "deliver --brief_revised--> brief" "the runner returns to the brief after the deliver session"
+assert_eq "10:waiting_approval:approval" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "the new brief waits for its own approval"
+assert_eq "discover;brief;deliver;brief" "$(cut -d' ' -f1 "$FAKE_LOG" | paste -sd ';' -)" "revise did not start a second execute loop"
+pass "revise treats a runner whose start time ps cannot read as alive"
+
+# 멈춘 런에 남아 있는 요청 파일은 접수하고도 반영하지 못한 피드백이다. 즉시 경로의 revise가 새 피드백에 합치고 지워야
+# 다음 deliver 진입에서 옛 피드백으로 Brief에 한 번 더 돌아가지 않는다. (#505)
+new_driver_repo stale_request
+FAKE_SCENARIO=noop
+driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "30:incomplete:deliver" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "deliver stopped without a change"
+rm -f "$DRIVER_TMP/claude/projects/p/noop.jsonl"
+jq -n '{feedback: "옛 피드백: 로그아웃 버튼", at: "2999-01-01T00:00:00Z"}' >"$(run_dir)/revise-request.json"
+driver revise --feedback "새 피드백: CSV 내보내기"
+assert_eq "10:waiting_approval:approval" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "revise at a stopped deliver rebuilds the brief"
+assert_not_file "$(run_dir)/revise-request.json"
+assert_contains "$(<"$FAKE_LOG.revise")" "옛 피드백: 로그아웃 버튼" "the new brief gets the feedback left in the request file"
+assert_contains "$(<"$FAKE_LOG.revise")" "새 피드백: CSV 내보내기" "the new brief gets the new feedback"
+cp "$FAKE_LOG.revise" "$FAKE_LOG.revise.before"
+FAKE_SCENARIO=ok
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the run finishes after the merged brief is approved"
+assert_eq "1" "$(run_state '[.history[] | select(.outcome == "brief_revised")] | length')" "the old feedback does not return the run to the brief again"
+assert_contains "$(brief_history)" "deliver --next--> review" "the next deliver goes on to review"
+cmp -s "$FAKE_LOG.revise" "$FAKE_LOG.revise.before" || fail "the brief was revised again after resume"
+pass "revise at a stopped run takes in a leftover revise request"
+
 finish_tests

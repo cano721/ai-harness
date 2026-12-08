@@ -7,27 +7,22 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-board.sh"
 
 # 하네스 설정 > 스킬(#494): 카탈로그·디자인 스킬 상태는 setup.sh list·design list가 원본이고 실제 스킬 폴더와 맞는다.
-# [설치]·[설정하기]·[제거]는 서버가 만든 지시문으로 setup 세션(claude --bg)을 띄우고, 세션이 끝나면 상태를 다시 읽는다.
+# [설치]·[설정하기]·[제거]는 서버가 만든 지시문으로 setup 세션(보드 상주 세션, #750)을 띄우고, 세션이 끝나면 상태를 다시 읽는다.
 # 연결 확인은 버튼으로만 setup.sh check를 부른다(가짜 Jira 서버). 키 값은 응답·기록 어디에도 남지 않는다.
 BSK_T="$TEST_TMP/board-skills"
 BSK_DATA="$BSK_T/data"; BSK_CL="$BSK_T/claude-skills"; BSK_CX="$BSK_T/codex-skills"
 BSK_SECRET="bsk-secret-token-7f3a"
 mkdir -p "$BSK_T/bin" "$BSK_DATA" "$BSK_CL" "$BSK_CX" "$BSK_T/jira/rest/api/3"
 printf '[]\n' >"$BSK_T/agents.json"
-# 가짜 claude: agents는 agents.json을 그대로, --bg는 인자(호출마다 한 줄)·cwd를 남기고 busy 세션 하나를 agents.json에 더한다.
+# 가짜 claude: agents는 agents.json을 그대로, 그 밖(상주 세션 stream-json)은 tests/fixtures/board-resident/claude로 넘긴다(#750).
+# 그 가짜는 실행 인자·stdin을 BOARD_STUB_LOG에 남기고, BOARD_STUB_HOLD 파일이 있는 동안 턴을 끝내지 않는다(진행 중 상태 확인용).
 cat >"$BSK_T/bin/claude" <<EOF
 #!/usr/bin/env bash
 if [[ "\$1" == agents ]]; then cat "$BSK_T/agents.json"; exit 0; fi
-if [[ "\$1" == --bg ]]; then
-  { printf '%s' "\$*" | tr '\n' ' '; echo; } >>"$BSK_T/claude.log"; printf '%s\n' "\$PWD" >>"$BSK_T/claude-cwd.log"
-  n="\$(wc -l <"$BSK_T/claude.log" | tr -d ' ')"
-  jq --arg n "\$3" --arg sid "\$(printf 'bbbbbbbb-0000-0000-0000-%012d' "\$n")" --argjson at "\$(date +%s)000" --arg cwd "\$PWD" \
-    '. + [{sessionId:\$sid, id:\$sid[0:8], kind:"background", status:"busy", state:"running", pid:4242, cwd:\$cwd, name:\$n, startedAt:\$at}]' \
-    "$BSK_T/agents.json" >"$BSK_T/agents.tmp" && mv "$BSK_T/agents.tmp" "$BSK_T/agents.json"
-  echo "backgrounded"; exit 0
-fi
-exit 1
+exec "$ROOT/tests/fixtures/board-resident/claude" "\$@"
 EOF
+chmod +x "$ROOT/tests/fixtures/board-resident/claude"
+BSK_STUB="$BSK_T/stub.jsonl"; BSK_HOLD="$BSK_T/hold"
 chmod +x "$BSK_T/bin/claude"
 BSK_KEYS="DATADOG_API_KEY DD_API_KEY DATADOG_APP_KEY DD_APP_KEY DATADOG_SITE DD_SITE SENTRY_AUTH_TOKEN SENTRY_ORG SENTRY_URL JIRA_BASE_URL ATLASSIAN_USER ATLASSIAN_API_TOKEN CONFLUENCE_BASE_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_HOST GA_KEY_FILE GA_PROPERTY_ID"
 bsk_env() { # 사용자 환경의 키가 섞이지 않게 카탈로그 키를 모두 비운다. 보는 화면 없이 /settings/skills만 읽으므로
@@ -36,7 +31,8 @@ bsk_env() { # 사용자 환경의 키가 섞이지 않게 카탈로그 키를 �
   for k in $BSK_KEYS $(compgen -e | grep -E '^(LANGFUSE|GA_PROPERTY)_' || true); do unset_args+=(-u "$k"); done
   env "${unset_args[@]}" PATH="$BSK_T/bin:$BOARD_T/bin:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BSK_DATA" \
     HARNESS_CLAUDE_PROJECTS_DIR="$BSK_T/projects" HARNESS_CLAUDE_SETTINGS="$BSK_T/settings.json" \
-    HM_CLAUDE_SKILLS_DIR="$BSK_CL" HM_CODEX_SKILLS_DIR="$BSK_CX" BOARD_SKILLS_TTL=0 BOARD_STALE_SYNC_SECONDS=1 "$@"
+    HM_CLAUDE_SKILLS_DIR="$BSK_CL" HM_CODEX_SKILLS_DIR="$BSK_CX" BOARD_SKILLS_TTL=0 BOARD_STALE_SYNC_SECONDS=1 \
+    BOARD_STUB_LOG="$BSK_STUB" BOARD_STUB_HOLD="$BSK_HOLD" BOARD_HOST_IDLE=1 "$@"
 }
 bsk_setup() { bsk_env bash "$ROOT/scripts/setup.sh" "$@" >/dev/null; }
 BSK_PORT="$(free_port)"
@@ -56,10 +52,10 @@ assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' "$BSK_BASE/settings/sk
 assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "$(jq -cn --arg t "$BSK_TOKEN" '{t: $t, kind: "catalog", name: "jira", action: "install"}')" "$BSK_BASE/settings/skills/session")" "skill session checks the Origin"
 assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BSK_BASE" -d '{"t":"wrong","name":"jira"}' "$BSK_BASE/settings/skills/check")" "skill check checks the token"
 
-# A1 빈 스킬 폴더: 카탈로그 6종 모두 미설치, 디자인은 내장·설치 불가를 빼고 미설치
+# A1 빈 스킬 폴더: 카탈로그 7종 모두 미설치, 디자인은 내장·설치 불가를 빼고 미설치
 BSK="$(bsk_get)"
 assert_eq "true" "$(jq -r '.ok' <<<"$BSK")" "skills view answers"
-assert_eq "datadog=missing sentry=missing jira=missing confluence=missing langfuse=missing ga=missing" "$(bsk_states "$BSK" catalog)" "an empty skill folder shows every catalog skill as missing"
+assert_eq "datadog=missing sentry=missing jira=missing confluence=missing langfuse=missing ga=missing discord-hub=missing" "$(bsk_states "$BSK" catalog)" "an empty skill folder shows every catalog skill as missing"
 assert_eq "impeccable=missing dataviz=builtin design-taste-frontend=missing ui-ux-pro-max=missing design-system-patterns=builtin emil-design-eng=builtin web-design-guidelines=builtin awesome-design=unavailable motion=unavailable" \
   "$(bsk_states "$BSK" design)" "design skills: builtin and not installable are not missing"
 
@@ -72,12 +68,12 @@ for body in '{"kind":"catalog","name":"../x","action":"install"}' '{"kind":"cata
   assert_eq "false" "$(bsk_post session "$body" | jq -r '.ok')" "skill session refuses $body"
 done
 assert_eq "false" "$(bsk_post check '{"name":"evil"}' | jq -r '.ok')" "skill check refuses a name outside the catalog"
-assert_not_file "$BSK_T/claude.log" "refused skill sessions never start claude"
+assert_not_file "$BSK_STUB" "refused skill sessions never start claude"
 
 # A2 setup.sh로 claude 폴더에 jira를 깔고 키가 없으면 '토큰 없음', 나머지는 그대로 미설치
 bsk_setup install --tool claude jira
 BSK="$(bsk_get)"
-assert_eq "datadog=missing sentry=missing jira=no_token confluence=missing langfuse=missing ga=missing" "$(bsk_states "$BSK" catalog)" "an installed skill without keys is no_token"
+assert_eq "datadog=missing sentry=missing jira=no_token confluence=missing langfuse=missing ga=missing discord-hub=missing" "$(bsk_states "$BSK" catalog)" "an installed skill without keys is no_token"
 assert_eq "current absent" "$(jq -r '.catalog[] | select(.name == "jira") | "\(.status.claude) \(.status.codex)"' <<<"$BSK")" "tool statuses come from setup.sh list"
 assert_contains "$(jq -r '.catalog[] | select(.name == "jira") | .missing | join(",")' <<<"$BSK")" "ATLASSIAN_API_TOKEN" "the row names the missing keys"
 
@@ -119,37 +115,57 @@ for f in "$BSK_DATA/board/skill-checks.json" "$BSK_DATA/board/actions.jsonl"; do
   case "$(cat "$f" 2>/dev/null)$BSK_CHECK" in *"$BSK_SECRET"*) fail "no key value in $f or the check answer" ;; esac
 done
 
-# A6 [설정하기]: 서버가 만든 지시문으로 홈에서 claude --bg, sid를 이름으로 찾아 기록한다. 브라우저 문자열은 지시문에 들어가지 않는다.
+# A6 [설정하기]: 서버가 만든 지시문으로 홈에서 상주 세션(--bg 아님)을 띄우고, 응답의 res|<sid>를 기록한다. 브라우저 문자열은 지시문에 들어가지 않는다.
+bsk_argv() { # 그 세션 id로 띄운 가짜 claude의 실행 인자(jq 식으로 고른다)
+  jq -sc --arg s "$1" "[.[] | select(.argv and (.argv | index(\$s)))] | last | .argv | $2" "$BSK_STUB"
+}
+bsk_stdin() { # 그 세션 id로 띄운 프로세스가 stdin으로 받은 줄 전체
+  jq -rs --arg s "$1" '([.[] | select(.argv and (.argv | index($s)))] | last | .pid) as $p | [.[] | select(.pid == $p and .stdin) | .stdin | tostring] | join("\n")' "$BSK_STUB"
+}
+bsk_wait_stdin() { # 가짜 claude가 떠서 첫 지시를 stdin으로 받을 때까지(프로세스가 비동기로 뜬다)
+  local i
+  for i in $(seq 1 100); do [[ -n "$(bsk_stdin "$1" 2>/dev/null)" ]] && return 0; sleep 0.1; done
+  fail "the fake claude for session $1 receives its first prompt"
+}
+bsk_sid() { local id; id="$(jq -r '.id // empty' <<<"$1")"; printf '%s' "${id#res|}"; }
+: >"$BSK_HOLD" # 세션이 도는 동안(A9)을 보려고 턴을 붙잡아 둔다
 BSK_RES="$(bsk_post session '{"kind":"catalog","name":"jira","action":"setup","prompt":"INJECTED-BY-BROWSER"}')"
-assert_eq "true" "$(jq -r '.ok' <<<"$BSK_RES")" "a setup session starts"
-BSK_LOG="$(<"$BSK_T/claude.log")"
-assert_contains "$BSK_LOG" "--bg --name 하네스 설정: 스킬 설정 jira" "the session is a named background session"
-assert_contains "$BSK_LOG" "/ai-harness:setup" "the session runs the setup skill"
-assert_contains "$BSK_LOG" "별도 터미널" "the prompt sends key values to a separate terminal"
-assert_contains "$BSK_LOG" "setup.sh check jira" "the prompt checks the connection of that skill"
-case "$BSK_LOG" in *INJECTED-BY-BROWSER*) fail "browser text never reaches the session prompt" ;; esac
-assert_eq "$HOME" "$(head -1 "$BSK_T/claude-cwd.log")" "the setup session runs in the home folder"
-assert_eq "bbbbbbbb-0000-0000-0000-000000000001 setup" "$(jq -r '.["catalog:jira"] | "\(.sid) \(.action)"' "$BSK_DATA/board/skill-sessions.json")" "the session id is recorded for the skill"
+assert_eq "true" "$(jq -r '.ok' <<<"$BSK_RES")" "a setup session starts ($BSK_RES)"
+BSK_SID="$(bsk_sid "$BSK_RES")"
+[[ -n "$BSK_SID" ]] || fail "the response carries the resident id res|<sid> ($BSK_RES)"
+assert_contains "$BSK_RES" "질문 카드" "the message points to the question card"
+case "$BSK_RES" in *"작업 화면에서 답하세요"*) fail "the old work-screen message is gone" ;; esac
+bsk_wait_stdin "$BSK_SID"
+assert_eq "false" "$(bsk_argv "$BSK_SID" 'index("--bg") != null')" "the session is not a --bg session"
+assert_eq "하네스 설정: 스킬 설정 jira" "$(bsk_argv "$BSK_SID" '.[index("--name") + 1]' | jq -r '.')" "the resident session is named for the skill"
+BSK_IN="$(bsk_stdin "$BSK_SID")"
+assert_contains "$BSK_IN" "/ai-harness:setup" "the session runs the setup skill"
+assert_contains "$BSK_IN" "별도 터미널" "the prompt sends key values to a separate terminal"
+assert_contains "$BSK_IN" "setup.sh check jira" "the prompt checks the connection of that skill"
+case "$BSK_IN" in *INJECTED-BY-BROWSER*) fail "browser text never reaches the session prompt" ;; esac
+assert_eq "$HOME" "$(curl -s "$BSK_BASE/status.json?t=$BSK_TOKEN" | jq -r --arg id "res|$BSK_SID" '[.items[] | select(.id == $id)] | first | .cwd')" "the setup session runs in the home folder"
+assert_eq "$BSK_SID setup" "$(jq -r '.["catalog:jira"] | "\(.sid) \(.action)"' "$BSK_DATA/board/skill-sessions.json")" "the resident session id is recorded for the skill"
 
 # A7 [설치]·[제거]: 동작별 setup.sh 명령이 지시문에 들어간다
-bsk_post session '{"kind":"catalog","name":"datadog","action":"install"}' >/dev/null
-bsk_post session '{"kind":"catalog","name":"confluence","action":"remove"}' >/dev/null
-bsk_post session '{"kind":"design","name":"design-taste-frontend","action":"install"}' >/dev/null
-bsk_post session '{"kind":"design","name":"impeccable","action":"remove"}' >/dev/null
-assert_eq "5" "$(wc -l <"$BSK_T/claude.log" | tr -d ' ')" "each accepted request starts one session"
-BSK_LOG="$(<"$BSK_T/claude.log")"
-assert_contains "$(sed -n 2p "$BSK_T/claude.log")" "setup.sh install --tool <도구> datadog" "install prompt runs setup.sh install"
-assert_contains "$(sed -n 3p "$BSK_T/claude.log")" "setup.sh remove --tool <도구> confluence" "remove prompt runs setup.sh remove"
-assert_contains "$(sed -n 4p "$BSK_T/claude.log")" "setup.sh design install --tool <도구> design-taste-frontend" "design install prompt runs design install"
-assert_contains "$(sed -n 5p "$BSK_T/claude.log")" "setup.sh design remove --tool <도구> impeccable" "design remove prompt runs design remove"
-assert_contains "$BSK_LOG" "--name 하네스 설정: 스킬 제거 confluence" "remove sessions are named for the skill"
+BSK_S_DD="$(bsk_sid "$(bsk_post session '{"kind":"catalog","name":"datadog","action":"install"}')")"
+BSK_S_CF="$(bsk_sid "$(bsk_post session '{"kind":"catalog","name":"confluence","action":"remove"}')")"
+BSK_S_DT="$(bsk_sid "$(bsk_post session '{"kind":"design","name":"design-taste-frontend","action":"install"}')")"
+BSK_S_IM="$(bsk_sid "$(bsk_post session '{"kind":"design","name":"impeccable","action":"remove"}')")"
+for BSK_W in "$BSK_S_DD" "$BSK_S_CF" "$BSK_S_DT" "$BSK_S_IM"; do bsk_wait_stdin "$BSK_W"; done
+assert_eq "5" "$(jq -s '[.[] | select(.argv)] | length' "$BSK_STUB")" "each accepted request starts one session"
+assert_contains "$(bsk_stdin "$BSK_S_DD")" "setup.sh install --tool <도구> datadog" "install prompt runs setup.sh install"
+assert_contains "$(bsk_stdin "$BSK_S_CF")" "setup.sh remove --tool <도구> confluence" "remove prompt runs setup.sh remove"
+assert_contains "$(bsk_stdin "$BSK_S_DT")" "setup.sh design install --tool <도구> design-taste-frontend" "design install prompt runs design install"
+assert_contains "$(bsk_stdin "$BSK_S_IM")" "setup.sh design remove --tool <도구> impeccable" "design remove prompt runs design remove"
+assert_eq "하네스 설정: 스킬 제거 confluence" "$(bsk_argv "$BSK_S_CF" '.[index("--name") + 1]' | jq -r '.')" "remove sessions are named for the skill"
+assert_eq "false" "$(jq -s '[.[] | select(.argv and (.argv | index("--bg")))] | length > 0' "$BSK_STUB")" "no accepted request starts a --bg session"
 
 # A9 세션이 도는 동안은 줄에 세션 상태가 붙고, 끝나면 기록을 지우고 실제 폴더를 다시 읽는다(연결 확인 기록도 지운다)
 BSK="$(bsk_wait '.catalog[] | select(.name == "datadog") | .session.state == "running"')" || fail "a running setup session shows on its row ($BSK)"
 assert_eq "running" "$(jq -r '.catalog[] | select(.name == "jira") | .session.state' <<<"$BSK")" "the setup session shows on the jira row"
 bsk_setup install --tool claude datadog
-printf '[]\n' >"$BSK_T/agents.json"
-BSK="$(bsk_wait '.catalog[] | select(.name == "datadog") | .session == null and .state == "no_token"')" || fail "a finished session refreshes the row ($BSK)"
+rm -f "$BSK_HOLD" # 턴이 끝난다
+BSK="$(bsk_wait '([.catalog[], .design[]] | all(.session == null)) and (.catalog[] | select(.name == "datadog") | .state == "no_token")')" || fail "finished sessions refresh the rows ($BSK)"
 assert_eq "{}" "$(jq -c '.' "$BSK_DATA/board/skill-sessions.json")" "finished session records are dropped"
 assert_eq "null" "$(jq -c '.jira' "$BSK_DATA/board/skill-checks.json")" "a finished setup session clears that skill's connection check"
 
@@ -211,5 +227,10 @@ BSK_TPL="$(<"$ROOT/scripts/board/template.html")"
 assert_contains "$BSK_TPL" "c.projects" "the skills row renders the per-alias results"
 assert_contains "$BSK_TPL" "확인한 프로젝트" "the skills row captions the checked projects"
 pass "board skills: alias-only langfuse is unverified, per-alias check results are recorded without keys, all aliases must pass (#621)"
+
+# 끝난 상주 세션을 닫아 호스트(와 가짜 claude)가 남지 않게 한다.
+for BSK_ID in $(curl -s "$BSK_BASE/status.json?t=$BSK_TOKEN" | jq -r '.items[] | select(.resident == true) | .id'); do
+  curl -s -X POST -H "Origin: $BSK_BASE" -d "$(jq -cn --arg t "$BSK_TOKEN" --arg id "$BSK_ID" '{t: $t, id: $id, action: "end"}')" "$BSK_BASE/action" >/dev/null
+done
 
 finish_tests

@@ -37,6 +37,9 @@ test('screen classification matches wait-delegation', () => {
   expect(classify(['done.', rule, '❯', rule, 'ctx 10% | 1h 20m', '⏵⏵ bypass · PR #452'], 'running', 30_000)).toBe('done')
   expect(classify(['done.', '>'], 'running', 30_000)).toBe('idle')
   expect(classify([], 'exited', 0)).toBe('exited')
+  expect(classify(['✻ done 10:33 AM · 3 shells still running', '❯'], 'running', 30_000)).toBe('stalled')
+  expect(classify(['✻ done 10:33 AM · 3 shells still running', '❯'], 'running', 5_000)).toBe('running')
+  expect(classify(['✻ Working…', '⏵⏵ bypass permissions on · esc to interrupt · 2 shells still running'], 'running', 30_000)).toBe('running')
 })
 
 test('the last PR on screen is the one reported', () => {

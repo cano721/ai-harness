@@ -38,6 +38,7 @@ usage: setup.sh list
        setup.sh team diff <skill> [--cwd DIR]
        setup.sh team apply <skill> --sha <sha256> [--cwd DIR]
        setup.sh team refresh
+       setup.sh gradle-headless status|install|remove
        setup.sh done
        setup.sh notify < SessionStart input
 EOF
@@ -85,6 +86,10 @@ foreign_entry() { [[ -L "$1" || (-e "$1" && ! -d "$1") ]]; }
 catalog_names() { jq -r '.skills[].name' "$CATALOG"; }
 in_catalog() { jq -e --arg n "$1" 'any(.skills[]; .name == $n)' "$CATALOG" >/dev/null; }
 catalog_version() { jq -r '.version' "$CATALOG"; }
+# 팀 규칙 대상: 카탈로그 스킬 + 카탈로그 밖이지만 ~/.ai-harness/skills/<name>.md를 읽는 플러그인 스킬(기획 스킬, #765·#767).
+team_plugin_names() { printf '%s\n' policy-lookup policy-code-check dev-request plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit persona-ux-check qa-board; }
+team_names() { catalog_names; team_plugin_names; }
+is_team_target() { in_catalog "$1" || [[ $'\n'"$(team_plugin_names)"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 read_state() {
   if [[ -f "$STATE" ]] && jq -e 'type == "object"' "$STATE" >/dev/null 2>&1; then
@@ -833,6 +838,15 @@ ga_check_one() { # alias → {alias, ok, as} | {alias, ok, error, hint}
   jq -cn --arg a "$alias" --argjson ok "$ok" --arg who "$who" --arg err "$err" --arg hint "$( [[ $ok == true ]] || check_hint ga "$err" "$alias")" \
     '{alias:$a, ok:$ok} + (if $ok then {as:$who} else {error:$err, hint:$hint} end)'
 }
+# Discord 허브(#782): 봇 토큰이 키체인에 있어 env 목록으로는 준비 여부를 알 수 없다 — 카탈로그의 hub.py check가 설정·토큰·서버·채널·에이전트를 본다.
+dh_check() { # → hub.py check --json 한 줄
+  local cmd="${HM_SETUP_DISCORD_HUB:-}"
+  if [[ -z "$cmd" ]]; then
+    HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I -B "$CATALOG_DIR/discord-hub/scripts/hub.py" check --json
+  else
+    HARNESS_METRICS_DIR="$HM_DATA_DIR" "$cmd" check --json
+  fi
+}
 mask_email() { sed -E 's/^(.).*@/\1***@/'; }
 
 check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
@@ -862,6 +876,8 @@ check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
     ga:"key temp file failed"*) printf '서명용 임시 키 파일을 쓰지 못함 — 하네스 데이터 폴더(~/.ai-harness)의 cache/ga-sign 폴더 권한과 디스크 공간을 확인한다' ;;
     ga:"bad key file") printf '서비스 계정 JSON 키가 아님 — GCP 서비스 계정 → 키 → JSON으로 새로 받는다' ;;
     ga:"ga.py failed"*) printf 'ga.py를 실행하지 못함 — python3·openssl이 있는지 확인한다' ;;
+    discord-hub:"hub.py failed"*) printf 'hub.py를 실행하지 못함 — python3가 있는지 확인한다' ;;
+    discord-hub:*) printf '스킬 본문의 설정 단계를 따른다 — 설치한 스킬의 scripts/hub.py check가 항목별 상태를 보여 준다' ;;
     langfuse:"HTTP 401") printf '키가 틀렸거나 리전(host)이 다름 — 키를 만든 주소가 us.·jp.cloud.langfuse.com이면 LANGFUSE_HOST를 그 주소로 set한다' ;;
     *:"HTTP 401") printf '자격 증명이 틀렸거나 만료됨 — 토큰을 다시 발급해 set으로 넣는다' ;;
     datadog:"HTTP 403") printf 'Application key scope 부족 — user_access_read 등 읽기 scope를 더한다' ;;
@@ -924,6 +940,15 @@ command_check() {
           err="$(jq -r '[.[] | select(.ok | not) | "\(.alias): \(.error)"] | join(", ")' <<<"$projects")"
           hint="$(jq -r 'first(.[] | select(.ok | not) | .hint) // ""' <<<"$projects")"
         fi
+      fi
+      ;;
+    discord-hub) # env 키가 없다 — 허브의 점검 결과(봇 계정·첫 문제)를 그대로 전한다(#782).
+      body="$(dh_check 2>/dev/null || true)"
+      if [[ "$(jq -r '.ok' <<<"$body" 2>/dev/null)" == true ]]; then who="$(jq -r '.as // ""' <<<"$body")"
+      else
+        ok=false
+        err="$(jq -r '.error // ""' <<<"$body" 2>/dev/null || true)"
+        [[ -n "$err" ]] || err="hub.py failed"
       fi
       ;;
     langfuse) # 기본 키와 별칭마다 확인한다(#621). 기본 키 하나뿐이면 as·error·hint는 예전 형식 그대로.
@@ -1159,7 +1184,7 @@ team_err() { jq -cn --arg e "$1" --argjson d "$2" '$d + {error:$e}'; exit 1; }
 team_prepare() { # name disc
   local skills
   TEAM_NAME="$1"
-  in_catalog "$TEAM_NAME" || team_err "unknown skill" "$2"
+  is_team_target "$TEAM_NAME" || team_err "unknown skill" "$2"
   TEAM_SRC="$(jq -r '.source // empty' <<<"$2")"
   TEAM_REF="$(jq -r '.ref // ""' <<<"$2")"
   [[ -n "$TEAM_SRC" ]] || team_err "no team rules source" "$2"
@@ -1204,7 +1229,7 @@ command_team() {
         sha="$(sha256_stdin <"$f")"
         out="$(jq -c --arg n "$n" --arg sha "$sha" --arg p "$PROFILE_DIR/$n.md" --arg st "$(team_state "$PROFILE_DIR/$n.md" "$sha")" \
           '. + [{name:$n, sha256:$sha, profile:$p, state:$st}]' <<<"$out")"
-      done < <(catalog_names)
+      done < <(team_names)
       jq -c --argjson s "$out" '. + {skills:$s}' <<<"$disc"
       ;;
     diff)
@@ -1366,6 +1391,87 @@ command_notify() {
   fi
 }
 
+# Gradle 테스트·JavaExec JVM을 headless로 돌리는 전역 init script (#787).
+# macOS에서 AWT를 건드리는 테스트 JVM이 Dock 아이콘을 띄우고 포커스를 가져가는 것을 막는다.
+# 첫 줄 표식에 본문 sha256을 넣어 파일만 보고 상태를 정한다 — 표식이 없으면 foreign, 본문이 표식과 다르면 modified.
+GH_MARK="// ai-harness:managed gradle-headless"
+gh_body() {
+  cat <<'EOF'
+// macOS: Gradle 테스트·JavaExec JVM이 Dock 아이콘을 띄우거나 포커스를 가져가지 않게 headless로 돌린다.
+// 지우려면 setup.sh gradle-headless remove — 고친 사본은 ai-harness가 건드리지 않는다.
+allprojects {
+    tasks.withType(Test).configureEach { systemProperty 'java.awt.headless', 'true' }
+    tasks.withType(JavaExec).configureEach { systemProperty 'java.awt.headless', 'true' }
+}
+EOF
+}
+gh_home() { printf '%s\n' "${GRADLE_USER_HOME:-$HOME/.gradle}"; }
+gh_path() { printf '%s/init.d/ai-harness-headless.gradle\n' "$(gh_home)"; }
+
+gh_status() { # 대상 파일 → absent|foreign|modified|current|outdated
+  local f="$1" first sha
+  if [[ ! -e "$f" && ! -L "$f" ]]; then echo absent; return; fi
+  if [[ -L "$f" || ! -f "$f" ]]; then echo foreign; return; fi
+  first="$(head -n 1 "$f")"
+  if [[ "$first" != "$GH_MARK"* ]]; then echo foreign; return; fi
+  sha="${first#"$GH_MARK sha256="}"
+  if [[ ! "$sha" =~ ^[0-9a-f]{64}$ || "$sha" != "$(tail -n +2 "$f" | sha256_stdin)" ]]; then echo modified; return; fi
+  if [[ "$sha" == "$(gh_body | sha256_stdin)" ]]; then echo current; else echo outdated; fi
+}
+
+gh_java() { # platform → JDK가 있으면 0 (macOS의 /usr/bin/java 스텁은 JDK가 없어도 있으므로 세지 않는다)
+  local j
+  [[ -n "${JAVA_HOME:-}" && -d "$JAVA_HOME" ]] && return 0
+  j="$(command -v java 2>/dev/null || true)"
+  [[ -n "$j" && "$j" != /usr/bin/java ]] && return 0
+  [[ "$1" == Darwin && -x /usr/libexec/java_home ]] || return 1
+  /usr/libexec/java_home >/dev/null 2>&1
+}
+
+gh_write() { # 대상 파일 — 같은 디렉터리 임시 파일에 쓰고 mv로 바꾼다
+  local f="$1" tmp
+  mkdir -p "${f%/*}"
+  tmp="$(mktemp "${f%/*}/.ai-harness-headless.XXXXXX")"
+  { printf '%s sha256=%s\n' "$GH_MARK" "$(gh_body | sha256_stdin)"; gh_body; } >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$f"
+}
+
+command_gradle_headless() {
+  local sub="${1:-}" f st platform home=false java=false eligible=false
+  f="$(gh_path)"
+  case "$sub" in
+    status)
+      st="$(gh_status "$f")"
+      platform="${HM_SETUP_PLATFORM:-$(uname -s)}"
+      [[ -d "$(gh_home)" ]] && home=true
+      gh_java "$platform" && java=true
+      [[ "$platform" == Darwin ]] && [[ "$home" == true || "$java" == true ]] && eligible=true
+      jq -cn --arg status "$st" --arg path "$f" --arg platform "$platform" \
+        --argjson gradle_home "$home" --argjson java "$java" --argjson eligible "$eligible" \
+        '{name:"gradle-headless", status:$status, path:$path, platform:$platform, gradle_home:$gradle_home, java:$java, eligible:$eligible}'
+      ;;
+    install)
+      st="$(gh_status "$f")"
+      case "$st" in
+        absent) gh_write "$f"; result gradle gradle-headless installed ;;
+        outdated) gh_write "$f"; result gradle gradle-headless updated ;;
+        current) result gradle gradle-headless unchanged ;;
+        *) result gradle gradle-headless skipped "$st" ;;
+      esac
+      ;;
+    remove)
+      st="$(gh_status "$f")"
+      case "$st" in
+        current | outdated) rm -f "$f"; result gradle gradle-headless removed ;;
+        absent) result gradle gradle-headless absent ;;
+        *) result gradle gradle-headless skipped "$st" ;;
+      esac
+      ;;
+    *) usage ;;
+  esac
+}
+
 with_lock() {
   mkdir -p "$STATE_DIR"
   hm_acquire_lock "$LOCK" || { printf 'setup state busy: %s\n' "$LOCK" >&2; exit 1; }
@@ -1386,6 +1492,12 @@ case "$cmd" in
   detect) command_detect "$@" ;;
   team) command_team "$@" ;;
   design) command_design "$@" ;;
+  gradle-headless)
+    case "${1:-}" in
+      install | remove) with_lock command_gradle_headless "$@" ;;
+      *) command_gradle_headless "$@" ;;
+    esac
+    ;;
   done) with_lock command_done ;;
   notify) command_notify ;;
   *) usage ;;

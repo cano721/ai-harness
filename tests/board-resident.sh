@@ -94,6 +94,7 @@ print(json.loads(s.recv(65536)).get("ok"))
 ' "$BR_SOCK")"
 assert_eq "False|true" "$BR_NONASCII|$(br_alive "$BR_HOST_PID" && echo true || echo false)" "a non-ASCII token is refused cleanly and the host keeps running"
 BR_RT1="$(br_client roundtrip "$BR_RID" "before restart")"
+if jq -e '.seconds == null' <<<"$BR_RT1" >/dev/null; then br_roundtrip_diag "$BR_RID" "$BR_RT1"; fi
 assert_eq "true" "$(jq -r '.ok and .seconds != null and .seconds < 3' <<<"$BR_RT1")" "a resident round trip before the board restart is quick ($(jq -r '.seconds' <<<"$BR_RT1")s)"
 BR_SESS_PID="$(br_launch_pid "$BR_SID")"
 BR_LAUNCHES="$(jq -s '[.[] | select(.argv)] | length' "$BR_LOG")"
@@ -115,6 +116,7 @@ assert_eq "true" "$(br_client allow "$BR_RID" | jq -r '.ok')" "the person's allo
 br_wait "jq -se --argjson p $BR_SESS_PID 'any(.[]; .pid == \$p and .stdin.type == \"control_response\" and (.stdin | tostring | test(\"allow\")))' '$BR_LOG' >/dev/null" 50 \
   || fail "the allow reaches the same resident process after the board restart"
 BR_RT2="$(br_client roundtrip "$BR_RID" "after restart")"
+if jq -e '.seconds == null' <<<"$BR_RT2" >/dev/null; then br_roundtrip_diag "$BR_RID" "$BR_RT2"; fi
 assert_eq "true" "$(jq -r '.ok and .seconds != null and .seconds < 3' <<<"$BR_RT2")" "a resident round trip after the board restart is still quick ($(jq -r '.seconds' <<<"$BR_RT2")s)"
 assert_eq "$BR_SESS_PID|$BR_LAUNCHES" "$(br_launch_pid "$BR_SID")|$(jq -s '[.[] | select(.argv)] | length' "$BR_LOG")" "the board restart neither relaunches nor resumes the session"
 # 사람이 끝낸 세션 B와, 권한을 기다리던 세션 A를 두고 호스트를 SIGKILL한다(재부팅 흉내).

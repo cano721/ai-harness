@@ -39,12 +39,22 @@ case "$prompt" in
   *"You are the remote_ci node"*) node=remote_ci ;;
   *"You are the post_merge_verify node"*) node=post_merge_verify ;;
   *"You are the sync_base node"*) node=sync_base ;;
+  # plan(product-plan 그래프, #766)
+  *"You are the intake node"*) node=intake ;;
+  *"You are the research node"*) node=research ;;
+  *"You are the prd node"*) node=prd ;;
+  *"You are the prototype node"*) node=prototype ;;
+  *"You are the persona_review node"*) node=persona_review ;;
+  *"You are the policy_apply node"*) node=policy_apply ;;
+  *"You are the story node"*) node=story ;;
   *) node=unknown ;;
 esac
 printf '%s %s schema=%s%s%s\n' "$node" "$sandbox" "${schema:+yes}" "${net:+ net=yes}" "${adddir:+ add-dir=yes}" >>"$FAKE_LOG"
 cd "$dir"
 scenario="${FAKE_SCENARIO:-ok}"
 check="${FAKE_CHECK:-true}"
+# FAKE_CHECK_REWRITE: 러너가 Brief를 다시 요청하면(Revise it with this feedback) 검증 명령을 이 값으로 고친다(#376).
+[[ -n "${FAKE_CHECK_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && check="$FAKE_CHECK_REWRITE"
 case "$prompt" in *"Revise it with this feedback"*) printf '%s\n' "$prompt" >"$FAKE_LOG.revise" ;; esac
 printf '%s\n' "$prompt" >"$FAKE_LOG.$node.prompt"
 # approval auto면 러너가 decisions·needs_human 스키마를 준다. 기본 응답은 받은 스키마를 따른다.
@@ -92,6 +102,15 @@ if [[ "$node" == remote_ci && -n "${FAKE_ON_REMOTE_CI:-}" && ! -f "$FAKE_LOG.on_
 fi
 case "$node:$scenario" in
   measure:*) polish_measure ;;
+  # plan: plan_unclear는 요청이 모자라 사람에게 묻는다. plan_persona는 페르소나 검증을 원한다. 쓰기 노드는 저장소에 산출물을 남긴다.
+  intake:plan_unclear) jq -n '{status:"unclear", summary:"대상 사용자가 없다", persona_review:false, questions:["누구를 위한 기능인가"]}' >"$out" ;;
+  intake:*) jq -n --argjson p "$([[ "$scenario" == plan_persona ]] && echo true || echo false)" '{status:"clear", summary:"checkout coupon", persona_review:$p, questions:[]}' >"$out" ;;
+  research:*) printf 'policies/checkout.md ## 쿠폰: none yet\n' >"$out" ;;
+  prd:*) mkdir -p prd; printf '# PRD checkout coupon\nround %s\n' "$(date +%s%N)" >prd/checkout-coupon.md; printf 'prd/checkout-coupon.md: coupon at checkout\n' >"$out" ;;
+  prototype:*) mkdir -p prototype; printf '<p>coupon</p>\n' >prototype/checkout-coupon.html; printf 'prototype/checkout-coupon.html\n' >"$out" ;;
+  persona_review:*) printf 'persona A: coupon field is hidden\n' >"$out" ;;
+  policy_apply:*) mkdir -p policies; printf '# 쿠폰\nround %s\n' "$(date +%s%N)" >policies/checkout.md; printf 'policies/checkout.md: coupon rule added; code differs at src/coupon.ts:1\n' >"$out" ;;
+  story:*) mkdir -p stories; printf '# 쿠폰 적용\n' >stories/checkout-coupon.md; printf 'stories/checkout-coupon.md\n' >"$out" ;;
   # release plan: FAKE_RELEASE_VERSION(기본 1.3.0)을 제안한다. 검증 명령은 FAKE_CHECK.
   plan:*)
     if [[ -n "$auto" ]]; then
@@ -139,8 +158,10 @@ case "$node:$scenario" in
     jq -n --arg s "$slug" '{outcome:"code_fix_needed", slug:$s, summary:"total ignores tax when the discount is zero",
       report:"# Investigation: total ignores tax\nroot cause: tax is skipped when the discount is zero", comment:"원인: 할인이 0일 때 세금을 빼먹는다"}' >"$out" ;;
   regression:bug_noop) printf 'nothing\n' >"$out" ;;
+  # #699: bug_tests_outside는 원인이 테스트라면서 tests/** 밖도 바꾼다. bug_tests_*의 fix는 아무것도 바꾸지 않는다.
+  regression:bug_tests_outside) mkdir -p tests; echo 'expect 110' >tests/total.test; echo v0 >feature.txt; printf 'regression test added\n' >"$out" ;;
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
-  fix:bug_noop|fix:bug_fix_noop) printf 'nothing\n' >"$out" ;;
+  fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
   scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[], target:"local"}' >"$out" ;;
@@ -192,12 +213,50 @@ case "$node:$scenario" in
         && ask="$ask + [{id:\"D4\", question:\"인코딩\", options:[{key:\"A\", text:\"UTF-8\"}, {key:\"B\", text:\"EUC-KR\"}], recommended:\"A\", rationale:\"표준\", depends_on:[]}]"
     fi
     jq -n --arg c "$check" --arg auto "$auto" "{brief:\"# Brief\\n- add feature.txt\", checks:[\$c], acceptance_map:[
-      {criterion:\"내보낸 파일에 주문 번호가 들어간다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"}], ask:($ask)}
+      {criterion:\"CSV 버튼이 목록 위에 보인다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"},
+      {criterion:\"내보낸 파일에 주문 번호가 들어간다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"},
+      {criterion:\"큰 목록은 백그라운드로 만든다\", covered_by:\"feature.txt exists (checks)\", out_of_scope_reason:\"\"}], ask:($ask)}
       + if \$auto == \"yes\" then {decisions:[], needs_human:[]} else {open_questions:[]} end" >"$out" ;;
-  # 이슈 입력(#714): 이슈 기준 셋 중 하나는 공백만 다르게 대응, 하나는 범위 밖, 하나는 표에 없다(gh-issue-runner.json).
+  # 이슈 수용 기준 원문 대응(#828): gh-issue-multi.json의 기준 셋은 각각 두 문장이다. is_acc_ok는 기준마다 원문 한 행(공백만 다르게 하나),
+  # is_acc_split_keep은 문장마다 한 행으로 쪼개고 다시 써도 그대로, is_acc_split_fix는 다시 쓰라는 피드백(Revise it with this feedback)을 받으면 원문 행으로 고친다.
+  brief:is_acc_ok|brief:is_acc_split_keep|brief:is_acc_split_fix)
+    verbatim='[{criterion:"목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색어가 없으면 전체 목록을 보여 준다.   결과가 없으면 안내 문구를 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색 기록은 서버에 저장하지 않는다. 브라우저를 닫으면 사라진다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]'
+    split='[{criterion:"목록 화면에 검색 입력란이 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"입력하면 결과가 바로 줄어든다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색어가 없으면 전체 목록을 보여 준다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"결과가 없으면 안내 문구를 보인다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"검색 기록은 서버에 저장하지 않는다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+      {criterion:"브라우저를 닫으면 사라진다.", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]'
+    map="$verbatim"
+    [[ "$scenario" == is_acc_split_keep ]] && map="$split"
+    [[ "$scenario" == is_acc_split_fix ]] && map="$split"
+    [[ "$scenario" == is_acc_split_fix && "$prompt" == *"Revise it with this feedback"* ]] && map="$verbatim"
+    jq -n --arg c "$check" --argjson m "$(jq -n "$map")" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:$m}' >"$out" ;;
+  # Jira 이슈 입력: jira-issue.json의 기준 다섯 개를 원문 행으로 모두 대응한다(#828 게이트 통과용).
+  brief:is_jira_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"토큰 갱신", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"오류 메시지", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"세션 유지", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"필드 기준 A", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"필드 기준 B", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]}' >"$out" ;;
+  # 버그 이슈 입력: gh-issue-42.json의 기준 둘을 원문 행으로 대응한다(#828 게이트 통과용).
+  brief:is_bug) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"로그인 성공 시 홈으로 이동", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
+    {criterion:"실패 시 오류 표시", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""}]}' >"$out" ;;
+  # 이슈 입력(#714): 이슈 기준 셋 중 하나는 공백만 다르게 대응, 하나는 범위 밖, 하나는 대응 없이 비어 있다(gh-issue-runner.json, 원문 행 필요 #828).
   brief:is_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], acceptance_map:[
+    {criterion:"CSV 버튼이 목록 위에 보인다", covered_by:"", out_of_scope_reason:""},
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
     {criterion:"큰 목록은 백그라운드로 만든다", covered_by:"", out_of_scope_reason:"후속 이슈에서 다룬다"}]}' >"$out" ;;
+  # 디자인 절(#881): 화면이 바뀌는 Brief가 design(방향·재사용·새로 만들 것)을 채운다. 받은 스키마(auto·human)를 따른다.
+  brief:ui_design*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
+    ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (데스크톱, 라이트)"],
+    design:{direction:"승인 목록 이웃 화면(src/pages/approvals.html)과 docs/design-system.md 표 패턴을 따른다",
+      reuse:["src/components/table.css — 목록 표", "--color-danger 토큰 — 반려 버튼"],
+      new:["반려 사유 입력 패널 — 기존에 사유 입력 컴포넌트가 없다"]}}
+    + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
   brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
   brief:*)
@@ -211,17 +270,27 @@ case "$node:$scenario" in
     fi ;;
   deliver:noop) printf 'nothing\n' >"$out" ;;
   # deliver 세션 도중 다른 세션이 revise한다(#501). 실행당 한 번만, revise 종료 코드를 남긴다.
-  deliver:revise_midway)
+  # revise_past·revise_ps_blank(#505)는 테스트가 $FAKE_LOG.bin에 둔 가짜 mv·ps를 revise 호출에만 PATH 앞에 건다 —
+  # 러너는 진짜 ps로 시작 시각을 기록해야 한다. revise 직후 상태를 남기고, revise_past는 가짜 mv가 옮긴 노드를 되돌린다.
+  deliver:revise_midway|deliver:revise_past|deliver:revise_ps_blank)
     if [[ -f "$FAKE_LOG.midway" ]]; then echo v2 >feature.txt; else echo v1 >feature.txt; fi
     if [[ ! -f "$FAKE_LOG.midway" ]]; then
       touch "$FAKE_LOG.midway"
       rc=0
-      bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$dir" >"$FAKE_LOG.midway.out" 2>&1 || rc=$?
+      revise_path="$PATH"
+      [[ "$scenario" == revise_midway ]] || revise_path="$FAKE_LOG.bin:$PATH"
+      PATH="$revise_path" bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$dir" >"$FAKE_LOG.midway.out" 2>&1 || rc=$?
       printf '%s' "$rc" >"$FAKE_LOG.midway.rc"
-      [[ -f "$(dirname "$out")/revise-request.json" ]] && touch "$FAKE_LOG.midway.requested"
+      run="$(dirname "$out")"
+      [[ -f "$run/revise-request.json" ]] && touch "$FAKE_LOG.midway.requested"
+      jq -r '"\(.node)/\(.status)"' "$run/state.json" >"$FAKE_LOG.midway.state"
+      if [[ "$scenario" == revise_past ]]; then
+        jq '.node = "deliver"' "$run/state.json" >"$run/state.json.fake" && mv "$run/state.json.fake" "$run/state.json"
+      fi
     fi
     printf 'delivered\n' >"$out" ;;
   deliver:commit) echo v1 >feature.txt; git add feature.txt; git commit -qm sneaky; printf 'done\n' >"$out" ;;
+  deliver:screen_backstop_nonascii) mkdir -p 화면; echo '<p>목록</p>' >화면/목록.html; printf 'delivered\n' >"$out" ;;
   deliver:screen_backstop) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; printf 'delivered\n' >"$out" ;;
   # 되돌림 검사(#601): deliver가 런 도중 develop을 merge하고(커밋은 러너 체크포인트가 한다) 그 develop이 추가한 남의 조각을 지운다.
   deliver:stale_deliver_fragment*)
@@ -354,6 +423,6 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   over="${FAKE_BUG_BRIEF:-}"
   [[ -n "$over" ]] || over='{}'
   [[ -n "${FAKE_BUG_BRIEF_ONCE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over='{}'
-  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[]} + . + $o' \
+  jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi

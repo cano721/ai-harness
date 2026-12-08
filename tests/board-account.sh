@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — Claude 계정 자동 전환(#738): 실행기 scripts/board/account_switch.py의 규칙·미루기·재개,
+# 호스트 경계(account_host·account_host_orca의 Orca 사용량 해석), `claude agents --json`으로 보는 바쁜 세션,
+# 보드 하네스 설정 > 개인 API(GET·POST /settings/account-switch, GET /settings의 account_switch)와 늘 보이는 개인 탭, detect·setup 안내,
+# schedule.sh install-account-switch, 식별자 검사. 가짜 orca를 PATH 앞에 두고 호출을 기록한다.
+# 실행: bash tests/run.sh board-account
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+AS_T="$TEST_TMP/board-account"
+AS_DATA="$AS_T/data"
+AS_BIN="$AS_T/bin"
+AS_LOG="$AS_T/orca-calls.log"
+AS_MODEL="$AS_T/accounts-model.json"
+AS_SCREENS="$AS_T/screens"
+AS_SESS="$AS_T/sessions.json"
+AS_AGENTS_OUT="$AS_T/claude-agents.json"
+AS_AGENTS_RC="$AS_T/claude-agents.rc"
+AS_CLAUDE_ENV="$AS_T/claude-env.log"
+AS_STATE="$AS_DATA/account-switch/state.json"
+AS_HIST="$AS_DATA/account-switch/history.jsonl"
+AS_CFG="$AS_DATA/account-switch.json"
+mkdir -p "$AS_BIN" "$AS_DATA" "$AS_SCREENS" "$AS_T/agents"
+: >"$AS_LOG"
+echo '[]' >"$AS_SESS"
+
+# 가짜 orca: 계정 모델($AS_MODEL: {active, reading, accounts:[{id, email, label?, home, needsSignIn?,
+#   rate:{status, session?, weekly?, sessionResetsAt?, weeklyResetsAt?, updatedAt?, extra?}}]})을
+# (sessionResetsAt·weeklyResetsAt은 창의 resetsAt, updatedAt은 rateLimits 객체의 updatedAt, extra는 rateLimits에 그대로 더할 창·객체 — #819)
+# 실제 `orca account list --json` 구조(result.claude.accounts·activeAccountId, rateLimits.claude(+readingAccount)·inactiveClaudeAccounts)로 낸다.
+# rateLimits.claude의 값은 활성 계정 것이고 주인 표시는 reading이다. select는 기록하고 활성 계정을 옮긴다(사용량 위치도 함께 옮겨진다).
+# terminal send는 기록, read는 화면 fixture.
+cat >"$AS_BIN/orca" <<EOF
+#!/usr/bin/env bash
+log="$AS_LOG"; model="$AS_MODEL"; screens="$AS_SCREENS"
+EOF
+cat >>"$AS_BIN/orca" <<'EOF'
+arg() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { printf '%s' "$2"; return; }; shift; done; }
+case "$1 $2" in
+  "account list")
+    jq '. as $m
+      | def win($p; $at): (if $p != null then {usedPercent: $p} else {} end) + (if $at != null then {resetsAt: $at} else {} end);
+        def rl($r): {status: ($r.status // "error")}
+          + (if $r.session != null or $r.sessionResetsAt != null then {session: win($r.session; $r.sessionResetsAt)} else {} end)
+          + (if $r.weekly != null or $r.weeklyResetsAt != null then {weekly: win($r.weekly; $r.weeklyResetsAt)} else {} end)
+          + (if $r.updatedAt != null then {updatedAt: $r.updatedAt} else {} end)
+          + ($r.extra // {});
+      {ok: true, result: {
+        claude: {accounts: [$m.accounts[] | del(.rate)], activeAccountId: $m.active},
+        rateLimits: {
+          claude: (rl([$m.accounts[] | select(.id == $m.active)][0].rate // {})
+                   + {provider: "claude", usageMetadata: {readingAccount: {accountId: $m.reading}}}),
+          inactiveClaudeAccounts: [$m.accounts[] | select(.id != $m.active) | {accountId: .id, isFetching: false, rateLimits: rl(.rate)}]}}}' "$model" ;;
+  "account select")
+    id="$(arg --account "$@")"
+    echo "account select $id" >>"$log"
+    jq --arg id "$id" '.active = $id | .reading = null' "$model" >"$model.tmp" && mv "$model.tmp" "$model"
+    echo '{"ok":true,"result":{}}' ;;
+  "terminal send")
+    echo "terminal send $(arg --terminal "$@") $(arg --text "$@")" >>"$log"
+    echo '{"ok":true,"result":{}}' ;;
+  "terminal read")
+    h="$(arg --terminal "$@")"
+    if [[ -f "$screens/$h.json" ]]; then cat "$screens/$h.json"
+    else jq -cn --arg h "$h" '{ok:true,result:{terminal:{handle:$h,status:"running",tail:["  done.","❯ "]}}}'; fi ;;
+  *) echo '{"ok":true,"result":{"runs":[],"workers":[],"terminals":[]}}' ;;
+esac
+EOF
+# 가짜 claude: `claude agents --json`은 $AS_AGENTS_OUT을 내고 $AS_AGENTS_RC로 끝나며, 받은 CLAUDE_CONFIG_DIR을 기록한다.
+cat >"$AS_BIN/claude" <<EOF
+#!/usr/bin/env bash
+out="$AS_AGENTS_OUT"; rc="$AS_AGENTS_RC"; envlog="$AS_CLAUDE_ENV"
+EOF
+cat >>"$AS_BIN/claude" <<'EOF'
+if [[ "$1" == agents ]]; then
+  echo "${CLAUDE_CONFIG_DIR:-<default>}" >>"$envlog"
+  cat "$out"
+  exit "$(cat "$rc")"
+fi
+exit 1
+EOF
+chmod +x "$AS_BIN/orca" "$AS_BIN/claude"
+
+AS_PRI_HOME="$AS_T/profiles/claude-profiles/p1/home"
+AS_B_HOME="$AS_T/profiles/claude-profiles/p2/home"
+AS_C_HOME="$AS_T/profiles/claude-profiles/p3/home"
+AS_OTHER_HOME="$AS_T/profiles/claude-profiles/p9/home"
+mkdir -p "$AS_PRI_HOME" "$AS_B_HOME" "$AS_C_HOME" "$AS_OTHER_HOME"
+# 계정 모델: $1=활성 계정 키(a|b|c) $2..$4 = a·b·c 사용량 $5=ID 접미사(재등록 흉내).
+# 사용량: "S/W"(session·weekly), "S"(session만), ""(status ok인데 값 없음), "rl"(status rate_limited). x는 늘 status error.
+as_accounts() {
+  local sfx="${5:-1}"
+  jq -n --arg act "$1" --arg ua "$2" --arg ub "$3" --arg uc "$4" --arg s "$sfx" \
+    --arg ph "$AS_PRI_HOME" --arg bh "$AS_B_HOME" --arg ch "$AS_C_HOME" --arg oh "$AS_OTHER_HOME" '
+    def id($n): "0000000\($n)-0000-4000-8000-00000000000\($s)";
+    def r($v): if $v == "rl" then {status: "rate_limited"} elif $v == "" then {status: "ok"}
+      else ($v | split("/")) as $p | {status: "ok", session: ($p[0] | tonumber)}
+        + (if ($p | length) > 1 then {weekly: ($p[1] | tonumber)} else {} end) end;
+    {active: (if $act == "a" then id(1) elif $act == "b" then id(2) else id(3) end), reading: null,
+     accounts: [
+       {id: id(1), email: "a@example.com", home: $ph, rate: r($ua)},
+       {id: id(2), email: "b@example.com", home: $bh, rate: r($ub)},
+       {id: id(3), email: "c@example.com", label: "acme-work", home: $ch, rate: r($uc)},
+       {id: id(9), email: "x@example.com", home: $oh, rate: {status: "error"}}]}' >"$AS_MODEL"
+}
+as_model() { jq "$@" "$AS_MODEL" >"$AS_MODEL.tmp" && mv "$AS_MODEL.tmp" "$AS_MODEL"; }
+# 설정: $1=enabled $2=min_hold_minutes [$3=defer] [$4=resume]
+as_settings() {
+  jq -n --argjson on "$1" --argjson hold "$2" --argjson defer "${3:-false}" --argjson resume "${4:-false}" \
+    '{enabled:$on, primary:"a@example.com", secondaries:["b@example.com","acme-work"], switch_at:80, secondary_max:90,
+      return_below:30, min_hold_minutes:$hold, defer_when_busy:$defer, resume:$resume}' >"$AS_CFG"
+}
+as_run() {
+  env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
+    HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" python3 "$ROOT/scripts/board/account_switch.py" "$@"
+}
+# $1=claude agents 출력 [$2=종료 코드]
+as_agents() { printf '%s\n' "$1" >"$AS_AGENTS_OUT"; echo "${2:-0}" >"$AS_AGENTS_RC"; }
+as_reset() {
+  rm -rf "$AS_DATA/account-switch" "$AS_CFG"; : >"$AS_LOG"; echo '[]' >"$AS_SESS"; : >"$AS_CLAUDE_ENV"; as_agents '[]'
+}
+as_selects() { grep -c '^account select' "$AS_LOG" || true; }
+as_sends() { grep -c '^terminal send' "$AS_LOG" || true; }
+# 세션 항목(보드 status 모양, 호스트 참조 host_ref): $1=핸들 끝 두 자리 [$2=jq 덧붙일 객체]
+as_session() {
+  local extra='{}'
+  [ -z "${2:-}" ] || extra="$2"
+  jq -cn --arg h "term_00000000-0000-4000-8000-0000000000$1" --argjson extra "$extra" \
+    '{section:"work", kind:"agent", live:true, status:"idle", state:"done", host_ref:$h, config_dir:null} + $extra'
+}
+as_handle() { printf 'term_00000000-0000-4000-8000-0000000000%s' "$1"; }
+
+# A1: 설정 파일이 없으면 기본 계정 사용량이 99%여도 select를 부르지 않는다.
+as_reset
+as_accounts a 99 10 10
+as_run || fail "runner exits 0 without settings"
+assert_eq "0" "$(as_selects)" "no settings means no account select"
+pass "A1 no settings, no switch"
+
+# A2: 꺼져 있으면 select 0번.
+as_reset
+as_accounts a 99 10 10
+as_settings false 0
+as_run || fail "runner exits 0 when disabled"
+assert_eq "0" "$(as_selects)" "disabled settings mean no account select"
+pass "A2 disabled, no switch"
+
+# A3(실행기): 지원 호스트가 없으면(Orca CLI 없음) 조용히 exit 0, 계정 선택도 없다.
+as_reset
+as_accounts a 99 10 10
+as_settings true 0
+AS_ERR="$(AS_ORCA=/nonexistent/orca as_run 2>&1 >/dev/null)" || fail "runner exits 0 without Orca"
+assert_eq "" "$AS_ERR" "runner is silent without Orca"
+assert_eq "0" "$(as_selects)" "no Orca, no select"
+pass "A3 runner is silent without Orca"
+
+# A4: 이메일로 저장한 설정은 그대로, 계정을 다시 등록해 ID만 바뀌어도 새 ID로 select한다.
+as_reset
+as_accounts a 60/95 10/20 10 7
+as_settings true 0
+as_run || fail "runner exits 0 on switch"
+assert_eq "account select 00000002-0000-4000-8000-000000000007" "$(grep '^account select' "$AS_LOG")" "select uses the account's current id"
+assert_contains "$(<"$AS_HIST")" '"kind": "switch"' "the switch is in history"
+case "$(<"$AS_HIST")" in *"b@example.com"*) fail "history masks the email" ;; esac
+assert_contains "$(<"$AS_HIST")" 'b***@example.com' "history keeps a masked email"
+pass "A4 accounts are matched by email, not id"
+
+# A5: 전환 때 턴이 돌던 세션 2개만 재개 대상이다(claude agents에는 busy가 없어 보드 세션 상태로 고른다). select한 실행에서는 보내지 않고(Orca가 세션을 다시 띄우는 중일 수 있음),
+# 그 뒤 실행기를 3번 더 돌려도 대상 세션마다 send는 정확히 1번. 원래 쉬던 세션(03)·전환 뒤 새로 연 세션(04)에는 보내지 않는다.
+as_reset
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+AS_BUSY='{"status":"busy","state":"running"}'
+{ as_session 01 "$AS_BUSY"; as_session 02 "$AS_BUSY"; as_session 03; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "1" "$(as_selects)" "one switch"
+assert_eq "0" "$(as_sends)" "no resume in the run that switched"
+assert_eq "$(as_handle 01) $(as_handle 02)" "$(jq -r '.resume.targets | join(" ")' "$AS_STATE")" "targets are the sessions busy at the switch"
+{ as_session 01; as_session 02; as_session 03; as_session 04; } | jq -s . >"$AS_SESS"
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "1" "$(as_selects)" "still one switch"
+assert_eq "2" "$(as_sends)" "each cut session gets one resume"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 01) 이어서 진행해 주세요" "the resume text goes to the session terminal"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 02) 이어서 진행해 주세요" "the second cut session is resumed"
+case "$(<"$AS_LOG")" in *"$(as_handle 03)"*|*"$(as_handle 04)"*) fail "sessions idle before the switch or opened after it get no resume" ;; esac
+assert_eq "2" "$(jq '.resume.sent | length' "$AS_STATE")" "sent sessions are keyed by switch id"
+pass "A5 resume only sessions cut by the switch, at most once each"
+
+# A6: 보조 계정 사용 중, 기본 계정 사용량이 복귀 임계값 위아래로 오르내림 — 최소 유지 시간 안에는 0번, 지나면 많아야 1번.
+as_reset
+as_settings true 60
+as_accounts b 50 10 10
+mkdir -p "$AS_DATA/account-switch"
+jq -n --argjson now "$(date +%s)" '{last_switch_at:$now, switch_id:"s0"}' >"$AS_STATE"
+for u in 10 50 10 50 10; do
+  jq --argjson u "$u" '.accounts[0].rate = {status: "ok", session: 5, weekly: $u}' "$AS_MODEL" >"$AS_MODEL.tmp" && mv "$AS_MODEL.tmp" "$AS_MODEL"
+  as_run || fail "runner run"
+done
+assert_eq "0" "$(as_selects)" "no return within the minimum hold"
+jq --argjson t "$(( $(date +%s) - 7200 ))" '.last_switch_at = $t' "$AS_STATE" >"$AS_STATE.tmp" && mv "$AS_STATE.tmp" "$AS_STATE"
+for u in 10 50 10 50 10; do
+  jq --argjson u "$u" '.accounts[0].rate = {status: "ok", session: 5, weekly: $u}' "$AS_MODEL" >"$AS_MODEL.tmp" && mv "$AS_MODEL.tmp" "$AS_MODEL"
+  as_run || fail "runner run"
+done
+assert_eq "1" "$(as_selects)" "at most one return after the hold"
+assert_eq "account select 00000001-0000-4000-8000-000000000001" "$(grep '^account select' "$AS_LOG")" "the return goes to the primary"
+pass "A6 hysteresis and minimum hold stop flapping"
+
+# A7: 전환 때 턴이 돌던 세션 중 다른 계정 고정·busy·선택 대화상자·입력 중인 세션은 건너뛰고 이유를 남긴다. 정상 세션에만 send.
+# 전환 전에 쉬던 세션(16)은 대상이 아니라 건너뜀 이력에도 남지 않는다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 false true
+jq -cn --arg h "$(as_handle 14)" '{ok:true,result:{terminal:{handle:$h,status:"running",tail:["output","❯ half typed"]}}}' >"$AS_SCREENS/$(as_handle 14).json"
+for n in 11 12 13 14 15; do as_session "$n" "$AS_BUSY"; done | { cat; as_session 16; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "0" "$(as_sends)" "no resume in the run that switched"
+{
+  as_session 11 "$(jq -cn --arg d "$AS_OTHER_HOME" '{config_dir:$d}')"
+  as_session 12 '{"status":"busy","state":"running"}'
+  as_session 13 '{"status":"waiting","state":"needs_human"}'
+  as_session 14
+  as_session 15 "$(jq -cn --arg d "$AS_PRI_HOME" '{config_dir:$d}')"
+  as_session 16
+} | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "1" "$(as_sends)" "only the clean session gets a resume"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 15)" "the clean session is resumed"
+AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason)"' "$AS_HIST" | sort | tr '\n' ' ')"
+assert_eq "11=다른 계정으로 고정된 세션 12=작업 중인 세션 13=선택 대화상자·답을 기다리는 세션 14=입력창에 쓰던 글이 있는 세션 " "$AS_SKIPS" "skipped sessions keep their reason"
+pass "A7 resume skips pinned, busy, dialog and typing sessions"
+
+# A7b(#818): 다시 뜨는 중이라 화면에 프롬프트 줄이 없는 세션에는 보내지 않고(입력 줄을 읽지 못함), 프롬프트가 보이면 그때 보낸다.
+# 대상인데 세션 목록에 없는 세션(핸들이 바뀌었거나 사라짐)은 '세션을 찾지 못함'을 전환마다 한 번만 남긴다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 false true
+{ as_session 31 "$AS_BUSY"; as_session 32 "$AS_BUSY"; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+jq -cn --arg h "$(as_handle 31)" '{ok:true,result:{terminal:{handle:$h,status:"running",tail:["Starting Claude Code..."]}}}' >"$AS_SCREENS/$(as_handle 31).json"
+as_session 31 | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+as_run || fail "runner run"
+assert_eq "0" "$(as_sends)" "no resume while the prompt line is not on screen"
+AS_SKIPS="$(jq -r 'select(.kind == "resume_skip") | "\(.terminal[-2:])=\(.reason)"' "$AS_HIST" | sort | tr '\n' ' ')"
+assert_eq "31=입력 줄을 읽지 못함 32=세션을 찾지 못함 " "$AS_SKIPS" "unreadable and missing targets are recorded once"
+rm -f "$AS_SCREENS/$(as_handle 31).json"
+as_run || fail "runner run"
+assert_eq "1" "$(as_sends)" "the resume goes once the prompt is back"
+assert_contains "$(<"$AS_LOG")" "terminal send $(as_handle 31)" "the restarted session is resumed"
+pass "A7b resume waits for the prompt line and records missing targets"
+
+# A8: `claude agents --json`에 busy 세션이 있고 미루기가 켜져 있으면(보드 세션 파일은 비어 있어도) 30분 안에는 select 0번,
+# 미루기 시작을 30분 전으로 돌리면 1번.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 true false
+as_agents '[{"status":"busy","kind":"interactive","pid":4242,"sessionId":"00000000-0000-4000-8000-0000000000aa"}]'
+as_run || fail "runner run"
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "busy claude agents defer the switch"
+[ "$(jq -r '.defer_since | type' "$AS_STATE")" = number ] || fail "defer start is recorded"
+jq --argjson t "$(( $(date +%s) - 1801 ))" '.defer_since = $t' "$AS_STATE" >"$AS_STATE.tmp" && mv "$AS_STATE.tmp" "$AS_STATE"
+as_run || fail "runner run"
+assert_eq "1" "$(as_selects)" "the switch goes ahead after 30 minutes"
+pass "A8 claude agents busy defers up to 30 minutes"
+
+# A8b: `claude agents`가 실패(exit 1)하면 보드 세션 상태로 되돌아간다 — close_level busy 세션이 있으면 미룬다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 true false
+as_agents 'not json' 1
+as_session 22 '{"status":"busy","state":"running"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "without claude agents the board session state defers"
+assert_contains "$(<"$AS_HIST")" '"kind": "defer"' "the deferral is in history"
+pass "A8b falls back to board session state when claude agents fails"
+
+# A8c: `claude agents`가 성공했고 busy가 없으면 보드 세션 파일에 busy가 있어도 그 결과를 믿고 미루지 않는다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 true false
+as_agents '[{"status":"idle","pid":4343}]'
+as_session 23 '{"status":"busy","state":"running"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "1" "$(as_selects)" "idle claude agents do not defer"
+pass "A8c idle claude agents switch without deferring"
+
+# A8d: 관리 대상 계정(기본·보조) 폴더마다 한 번씩, 기본 환경으로 한 번 claude agents를 부른다. 관리 밖 계정 폴더는 부르지 않는다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 0 true false
+as_run || fail "runner run"
+for h in "$AS_PRI_HOME" "$AS_B_HOME" "$AS_C_HOME"; do
+  assert_eq "1" "$(grep -cxF "$h" "$AS_CLAUDE_ENV" || true)" "claude agents runs once for a managed account folder"
+done
+assert_eq "0" "$(grep -cxF "$AS_OTHER_HOME" "$AS_CLAUDE_ENV" || true)" "an unmanaged account folder is not queried"
+assert_eq "4" "$(wc -l <"$AS_CLAUDE_ENV" | tr -d ' ')" "the inherited environment is queried once more"
+pass "A8d claude agents per managed account folder"
+
+# B1: 기본 계정 session 85·weekly 40(큰 값 85 ≥ 전환 임계값 80), 보조 b는 status ok·10 → b로 정확히 1번 select.
+as_reset
+as_accounts a 85/40 10 10
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "account select 00000002-0000-4000-8000-000000000001" "$(grep '^account select' "$AS_LOG")" "the larger of session and weekly crosses the threshold"
+pass "B1 switch on the larger of session and weekly usage"
+
+# B2: Orca 제공자가 사용량을 해석한다 — 활성 계정 사용량은 readingAccount 주인에게, 비면 activeAccountId에 붙는다.
+# 비활성 계정은 status ok일 때 숫자(session만 있으면 그 값), rate_limited·error는 알 수 없음(None).
+as_reset
+as_accounts a 85/40 10 rl
+as_model '.reading = "00000009-0000-4000-8000-000000000001"'
+AS_B2="$(env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="$AS_BIN/orca" python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_host
+host = account_host.detect()
+assert host and host.name == "orca", host
+def show():
+    l = host.provider.list()
+    return " ".join("%s=%s" % (a["email"][0], a["usage"]) for a in l["accounts"])
+print(show())
+' "$ROOT/scripts/board")"
+assert_eq "a=None b=10 c=None x=85" "$AS_B2" "the active usage belongs to the reading account"
+as_model '.reading = null'
+AS_B2="$(env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="$AS_BIN/orca" python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_host
+l = account_host.detect().provider.list()
+print(" ".join("%s=%s" % (a["email"][0], a["usage"]) for a in l["accounts"]), l["active"][:8])
+' "$ROOT/scripts/board")"
+assert_eq "a=85 b=10 c=None x=None 00000001" "$AS_B2" "without a reading account the active account owns the usage"
+pass "B2 Orca usage parsing"
+
+# #819 전환 규칙 빈틈. 시각은 fixture의 ISO 시각과 state.json 시각을 과거·미래로 옮겨 만든다(sleep 없음).
+# shellcheck disable=SC2016  # as_model·as_state·as_state_set·as_cfg_set은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+{
+as_iso() { jq -rn --argjson o "$1" 'now + $o | floor | todate'; }
+AS_ID_A="00000001-0000-4000-8000-000000000001"
+AS_ID_C="00000003-0000-4000-8000-000000000001"
+as_state() { mkdir -p "$AS_DATA/account-switch"; jq -n "$@" >"$AS_STATE"; }
+as_state_set() { jq "$@" "$AS_STATE" >"$AS_STATE.tmp" && mv "$AS_STATE.tmp" "$AS_STATE"; }
+
+# R1(규칙 1): 보조 b 사용 중 기본 a 사용량을 모르면(status error) 리셋 시각을 본다 — 응답의 창 resetsAt, 없으면 state의 primary_resets_at.
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_model --arg r "$(as_iso -600)" '.accounts[0].rate = {status: "error", session: 100, sessionResetsAt: $r}'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "a past reset time returns to the primary"
+assert_contains "$(jq -r 'select(.kind == "switch") | .reason' "$AS_HIST")" "리셋 시각" "the history says the reset time passed"
+pass "R1a unknown primary usage with a past reset time returns"
+
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_model --arg r "$(as_iso 3600)" '.accounts[0].rate = {status: "error", session: 100, sessionResetsAt: $r}'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "a future reset time keeps the secondary"
+pass "R1b unknown primary usage with a future reset time stays"
+
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_model '.accounts[0].rate = {status: "error"}'
+as_state --argjson r "$(( $(date +%s) - 600 ))" '{primary_resets_at: $r}'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "the remembered reset time returns to the primary"
+assert_eq "null" "$(jq -r '.primary_resets_at' "$AS_STATE")" "the used reset time is cleared"
+pass "R1c remembered reset time returns"
+
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_model '.accounts[0].rate = {status: "error"}'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "no reset time anywhere keeps the secondary"
+pass "R1d no reset time, no return"
+
+# 기본 계정 사용량을 알 때 리셋 시각을 state에 남긴다(R1c의 출처).
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_model --arg r "$(as_iso 7200)" '.accounts[0].rate.sessionResetsAt = $r'
+as_run || fail "runner run"
+[ "$(jq -r '.primary_resets_at | type' "$AS_STATE")" = number ] || fail "a known primary usage remembers its reset time"
+pass "R1e primary reset time is remembered"
+
+# R2(규칙 2): 쓰던 보조 계정이 보조 사용 임계값 이상이면 다른 보조 계정 먼저, 없으면 전환 임계값 미만인 기본 계정으로.
+as_reset
+as_accounts b 50 95 95
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "full secondaries return to a primary below switch_at"
+assert_contains "$(jq -r 'select(.kind == "switch") | .reason' "$AS_HIST")" "보조 계정이 모두 소진" "the history names rule 2"
+pass "R2a all secondaries full returns to the primary"
+
+as_reset
+as_accounts b 85 95 95
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "a primary at switch_at is not a destination"
+pass "R2b no destination when the primary is also high"
+
+as_reset
+as_accounts b 50 95 10
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "another secondary comes before the primary"
+pass "R2c another secondary first"
+
+# R3(규칙 3): 사람이 직접 바꾼 계정도 최소 유지 시간 동안 덮어쓰지 않는다. 실행기가 고른 전환은 수동으로 보지 않는다.
+as_reset
+as_accounts a 95 10 10
+as_settings true 60
+as_run || fail "runner run"
+assert_eq "1" "$(as_selects)" "the runner switches a to b"
+as_state_set --argjson t "$(( $(date +%s) - 7200 ))" '.last_switch_at = $t'
+as_model --arg c "$AS_ID_C" '.active = $c | .accounts[0].rate = {status: "ok", session: 10}'
+as_run || fail "runner run"
+assert_eq "1" "$(as_selects)" "a manual pick is held for the minimum hold"
+assert_eq "manual" "$(jq -r 'select(.kind == "manual") | .kind' "$AS_HIST")" "the manual pick is in history"
+assert_eq "acme-work" "$(jq -r 'select(.kind == "manual") | .to' "$AS_HIST")" "the manual pick names the account"
+assert_eq "0" "$(as_sends)" "a manual pick sends no resume"
+pass "R3a manual pick is held"
+
+as_state_set --argjson t "$(( $(date +%s) - 7200 ))" '.manual_switch_at = $t'
+as_run || fail "runner run"
+assert_eq "2" "$(as_selects)" "after the hold the primary comes back"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG" | tail -n 1)" "the return goes to the primary"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "manual")] | length' "$AS_HIST")" "the runner's own select is not a manual pick"
+pass "R3b manual hold expires"
+
+as_reset
+as_accounts b 10 50 10
+as_settings true 60
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "the first run is not a manual pick"
+pass "R3c first run is not a manual pick"
+
+# R4(규칙 4): usedPercent가 숫자인 창(모델별 주간 한도 fableWeekly 등)은 모두 사용량에 넣고, usedPercent 없는 객체는 무시한다.
+as_reset
+as_accounts a 10/10 10 10
+as_settings true 0
+as_model '.accounts[0].rate.extra = {fableWeekly: {usedPercent: 85}}'
+as_run || fail "runner run"
+assert_eq "account select 00000002-0000-4000-8000-000000000001" "$(grep '^account select' "$AS_LOG")" "a model weekly window crosses the threshold"
+AS_R4="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_host_orca as o
+u = o.usage_of({"status": "ok", "session": {"usedPercent": 10}, "weekly": {"usedPercent": 10},
+                "fableWeekly": {"usedPercent": 85, "resetsAt": 1700000000000}, "usageMetadata": {"resetsAt": 1}}, 0, None)
+v = o.usage_of({"status": "ok", "session": {"usedPercent": 10}, "usageMetadata": {"readingAccount": {}}}, 0, None)
+print(u["usage"], int(u["resets_at"]), u["stale"], v["usage"], v["resets_at"])
+' "$ROOT/scripts/board")"
+assert_eq "85 1700000000 False 10 None" "$AS_R4" "usage_of reads every window with a numeric usedPercent"
+pass "R4 model windows count, other objects are ignored"
+
+# R5(규칙 5): updatedAt이 사용량 유효 시간보다 오래되면 모름(→ 규칙 1). 키가 없으면 30분.
+as_reset
+as_accounts b 5 10 10
+as_settings true 0
+as_cfg_set() { jq "$@" "$AS_CFG" >"$AS_CFG.tmp" && mv "$AS_CFG.tmp" "$AS_CFG"; }
+as_cfg_set '.stale_after_minutes = 30 | .return_below = 1'
+as_model --arg u "$(as_iso -7200)" --arg r "$(as_iso -600)" '.accounts[0].rate += {updatedAt: $u, sessionResetsAt: $r}'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "stale usage is unknown and the past reset returns"
+pass "R5a stale primary usage follows rule 1"
+
+as_reset
+as_accounts b 50 10 10
+as_settings true 0
+as_cfg_set '.stale_after_minutes = 30'
+as_model --arg u "$(as_iso -60)" --arg r "$(as_iso -600)" '.accounts[0].rate += {updatedAt: $u, sessionResetsAt: $r}'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "fresh usage is trusted"
+pass "R5b fresh usage is trusted"
+
+as_reset
+as_accounts b 5 10 10
+as_settings true 0
+as_model --arg u "$(as_iso -2400)" '.accounts[0].rate.updatedAt = $u'
+as_run || fail "runner runs without stale_after_minutes"
+assert_eq "0" "$(as_selects)" "40-minute-old usage is stale by the 30-minute default"
+as_model --arg u "$(as_iso -1200)" '.accounts[0].rate.updatedAt = $u'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "20-minute-old usage is fresh by the default"
+pass "R5c missing stale_after_minutes defaults to 30 minutes"
+
+as_reset
+as_accounts a 95 10 10
+as_settings true 0
+as_model --arg u "$(as_iso -7200)" '.accounts[1].rate.updatedAt = $u'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a stale secondary is not a destination"
+pass "R5g stale secondaries are skipped"
+}
+
+# 보드: 가짜 orca가 있는 격리 보드.
+AS_PORT="$(free_port)"
+as_board() {
+  env -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN JIRA_BASE_URL= BOARD_JIRA_URL= \
+    PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
+    HARNESS_CLAUDE_PROJECTS_DIR="$AS_T/projects" HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" BOARD_CLAUDE_PROFILE_GLOBS= \
+    HM_LAUNCH_AGENTS_DIR="$AS_T/agents" HM_SCHEDULE_NO_LAUNCHCTL=1 \
+    BOARD_PORT="${AS_BOARD_PORT:-$AS_PORT}" BOARD_NO_BROWSER=1 BOARD_IDLE_EXIT=0 bash "$ROOT/scripts/board/board.sh" "$@"
+}
+as_reset
+as_accounts a 42 10 rl
+as_model '.accounts[1].needsSignIn = true'
+AS_URL="$(as_board open | jq -r '.url')"
+AS_TOKEN="${AS_URL#*t=}"
+AS_BASE="http://127.0.0.1:$AS_PORT"
+track_test_process "$(jq -r '.pid' "$AS_DATA/board/server.json")"
+as_post() { # 설정 객체(JSON) → "본문\n상태 코드"
+  curl -s -w '\n%{http_code}' -X POST -H "Origin: $AS_BASE" \
+    -d "$(jq -cn --arg t "$AS_TOKEN" --argjson s "$1" '{t:$t, settings:$s}')" "$AS_BASE/settings/account-switch"
+}
+
+# A13·표시: 계정별 사용량(비활성 계정도 숫자, status가 ok가 아닌 계정만 null), 현재 계정, 재로그인 경고 플래그, 지원 호스트.
+AS_GET="$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN")"
+assert_eq "true|orca|resume,select,usage" "$(jq -r '.account_switch | "\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_GET")" "the view reports the supported host"
+assert_eq "a@example.com=42=true=false b@example.com=10=false=true c@example.com=null=false=false x@example.com=null=false=false" \
+  "$(jq -r '[.accounts[] | "\(.name)=\(.usage // "null")=\(.active)=\(.needs_sign_in)"] | join(" ")' <<<"$AS_GET")" \
+  "accounts carry usage, the active flag and the sign-in warning"
+assert_eq "0" "$(jq '.history | length' <<<"$AS_GET")" "no history yet"
+assert_eq "true|orca" "$(curl -s "$AS_BASE/settings?t=$AS_TOKEN" | jq -r '.account_switch | "\(.supported)|\(.host)"')" "GET /settings reports the supported host"
+pass "A13 account view with usage and sign-in warning"
+
+# A9: 복귀 임계값이 전환 임계값 이상이면 400, 파일 변경 없음.
+AS_BAD='{"enabled":true,"primary":"a@example.com","secondaries":["b@example.com"],"switch_at":80,"secondary_max":90,"return_below":80,"min_hold_minutes":30,"defer_when_busy":false,"resume":false}'
+AS_RES="$(as_post "$AS_BAD")"
+assert_eq "400" "$(tail -n 1 <<<"$AS_RES")" "a return threshold at or above the switch threshold is refused"
+assert_eq "return_below" "$(sed '$d' <<<"$AS_RES" | jq -r '.field')" "the error names the field"
+assert_contains "$(sed '$d' <<<"$AS_RES" | jq -r '.message')" "작아야 합니다" "the error is a formal sentence"
+assert_not_file "$AS_CFG"
+AS_RES="$(as_post '{"enabled":false,"primary":"a@example.com","secondaries":["a@example.com"]}')"
+assert_eq "400" "$(tail -n 1 <<<"$AS_RES")" "primary and secondary may not overlap"
+AS_RES="$(as_post '{"enabled":false,"switch_at":101}')"
+assert_eq "400" "$(tail -n 1 <<<"$AS_RES")" "thresholds stay within 0-100"
+assert_not_file "$AS_CFG"
+pass "A9 invalid settings are refused"
+
+# A10·A11(보드): 정상 설정은 개인 데이터 폴더에만, ID 없이, 600으로 쓰고 켜면 LaunchAgent를 등록, 끄면 내린다.
+AS_GOOD='{"enabled":true,"primary":"a@example.com","secondaries":["b@example.com","acme-work"],"switch_at":80,"secondary_max":90,"return_below":30,"min_hold_minutes":30,"defer_when_busy":true,"resume":true}'
+AS_RES="$(as_post "$AS_GOOD")"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "valid settings are saved"
+assert_file "$AS_CFG"
+assert_eq "0" "$(jq '[.. | objects | keys[] | select(test("(^|_)id$"; "i"))] | length' "$AS_CFG")" "no account id is stored"
+assert_eq "600" "$(filemode "$AS_CFG")" "settings file is private"
+assert_eq "" "$(git -C "$ROOT" status --porcelain -- . ':!tests' ':!scripts' ':!docs' ':!skills' ':!changelog.d' ':!.ai-harness' | grep account-switch || true)" "the repository is not written"
+AS_GET="$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN")"
+assert_eq "true|b@example.com,acme-work" "$(jq -r '"\(.settings.enabled)|\(.settings.secondaries | join(","))"' <<<"$AS_GET")" "saved settings come back"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  assert_file "$AS_T/agents/com.ai-harness.account-switch.plist"
+  as_post "$(jq -c '.enabled = false' <<<"$AS_GOOD")" >/dev/null
+  assert_not_file "$AS_T/agents/com.ai-harness.account-switch.plist"
+fi
+pass "A10 settings go to the personal data folder only"
+
+# R5d·R5e(#819): 사용량 유효 시간(stale_after_minutes)은 min_hold_minutes처럼 검사·저장한다. 켤 때 필수가 아니다.
+as_post "$AS_GOOD" >/dev/null
+AS_CFG_BEFORE="$(<"$AS_CFG")"
+for v in 0 2000 '"abc"'; do
+  AS_RES="$(as_post "$(jq -c --argjson v "$v" '.stale_after_minutes = $v' <<<"$AS_GOOD")")"
+  assert_eq "400" "$(tail -n 1 <<<"$AS_RES")" "stale_after_minutes $v is refused"
+  assert_eq "stale_after_minutes" "$(sed '$d' <<<"$AS_RES" | jq -r '.field')" "the error names stale_after_minutes"
+  assert_eq "$AS_CFG_BEFORE" "$(<"$AS_CFG")" "a refused value leaves the file alone"
+done
+pass "R5d invalid stale_after_minutes is refused"
+AS_RES="$(as_post "$(jq -c '.stale_after_minutes = 45' <<<"$AS_GOOD")")"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "stale_after_minutes 45 is saved"
+assert_eq "45" "$(jq -r '.stale_after_minutes' "$AS_CFG")" "the saved value is 45"
+AS_RES="$(as_post "$(jq -c '.stale_after_minutes = ""' <<<"$AS_GOOD")")"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "a blank stale_after_minutes is allowed when enabled"
+assert_eq "null" "$(jq -r '.stale_after_minutes' "$AS_CFG")" "a blank value is saved as null"
+pass "R5e stale_after_minutes is saved like min_hold_minutes"
+assert_contains "$(sed -n '/const X_NUMS = \[/,/\]\];/p' "$ROOT/scripts/board/template.html")" "'stale_after_minutes'" "the personal tab has the stale field"
+assert_contains "$(<"$ROOT/scripts/board/template.html")" "manual: '직접 전환'" "history names manual picks"
+pass "R5f the personal tab shows stale_after_minutes"
+
+# R6(규칙 6): 켬 → 끔으로 저장할 때 보조 계정에 있으면 기본 계정으로 되돌린다. 설정 저장은 늘 200.
+# shellcheck disable=SC2016  # as_model·as_state·as_state_set·as_cfg_set은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+{
+as_off() { as_post "$(jq -c '.enabled = false' <<<"$AS_GOOD")"; }
+as_model '.accounts[1].needsSignIn = false'
+as_post "$AS_GOOD" >/dev/null
+as_model --arg b "00000002-0000-4000-8000-000000000001" '.active = $b'
+: >"$AS_LOG"
+AS_RES="$(as_off)"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "disabling is saved"
+assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "disabling on a secondary returns to the primary"
+assert_eq "true" "$(sed '$d' <<<"$AS_RES" | jq -r '.revert.reverted')" "the response reports the revert"
+assert_contains "$(sed '$d' <<<"$AS_RES" | jq -r '.message')" "기본 계정" "the message tells the revert"
+assert_contains "$(jq -r 'select(.kind == "switch") | .reason' "$AS_HIST")" "자동 전환을 꺼" "the revert is in history"
+pass "R6a disabling on a secondary returns to the primary"
+
+as_post "$AS_GOOD" >/dev/null
+: >"$AS_LOG"
+assert_eq "200" "$(as_off | tail -n 1)" "disabling on the primary is saved"
+assert_eq "0" "$(as_selects)" "disabling on the primary selects nothing"
+pass "R6b disabling on the primary keeps it"
+
+as_post "$AS_GOOD" >/dev/null
+as_model --arg x "00000009-0000-4000-8000-000000000001" '.active = $x'
+: >"$AS_LOG"
+as_off >/dev/null
+assert_eq "0" "$(as_selects)" "disabling on an unmanaged account selects nothing"
+pass "R6c disabling on an unmanaged account keeps it"
+
+as_post "$AS_GOOD" >/dev/null
+as_model --arg b "00000002-0000-4000-8000-000000000001" '.active = $b | .accounts[0].needsSignIn = true'
+: >"$AS_LOG"
+AS_RES="$(as_off)"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "disabling is saved even when the primary needs sign-in"
+assert_eq "0" "$(as_selects)" "a primary that needs sign-in is not selected"
+assert_contains "$(sed '$d' <<<"$AS_RES" | jq -r '.message')" "그대로" "the message says the account stays"
+pass "R6d primary needing sign-in keeps the account"
+
+as_model '.accounts[0].needsSignIn = false'
+: >"$AS_LOG"
+as_off >/dev/null
+assert_eq "0" "$(as_selects)" "disabling an already disabled setting selects nothing"
+pass "R6e already disabled, no revert"
+}
+
+# A3(보드): 지원 호스트가 없으면 GET /settings가 account_switch.supported:false, 계정 화면은 500 없이 비어 있고,
+# 올바른 설정을 POST해도 409 — 설정 파일을 쓰지 않고 정기 실행(plist)도 등록하지 않는다.
+AS_PORT2="$(free_port)"
+AS_DATA_SAVE="$AS_DATA"; AS_DATA="$AS_T/data-noorca"; mkdir -p "$AS_DATA"
+rm -f "$AS_T/agents/"*.plist
+AS_URL2="$(AS_ORCA=/nonexistent/orca AS_BOARD_PORT="$AS_PORT2" as_board open | jq -r '.url')"
+AS_TOKEN2="${AS_URL2#*t=}"
+AS_BASE2="http://127.0.0.1:$AS_PORT2"
+track_test_process "$(jq -r '.pid' "$AS_DATA/board/server.json")"
+AS_CODE="$(curl -s -o "$AS_T/s.json" -w '%{http_code}' "$AS_BASE2/settings?t=$AS_TOKEN2")"
+assert_eq "200|false" "$AS_CODE|$(jq -r '.account_switch.supported' "$AS_T/s.json")" "GET /settings reports no supported host without an error"
+AS_CODE="$(curl -s -o "$AS_T/a.json" -w '%{http_code}' "$AS_BASE2/settings/account-switch?t=$AS_TOKEN2")"
+assert_eq "200|false|0" "$AS_CODE|$(jq -r '"\(.account_switch.supported)|\(.accounts | length)"' "$AS_T/a.json")" "the account view is empty without a supported host"
+AS_CODE="$(curl -s -o "$AS_T/p.json" -w '%{http_code}' -X POST -H "Origin: $AS_BASE2" \
+  -d "$(jq -cn --arg t "$AS_TOKEN2" --argjson s "$AS_GOOD" '{t:$t, settings:$s}')" "$AS_BASE2/settings/account-switch")"
+assert_eq "409" "$AS_CODE" "saving is refused without a supported host"
+assert_not_file "$AS_DATA/account-switch.json"
+assert_eq "" "$(find "$AS_T/agents" -name '*.plist')" "no LaunchAgent is installed"
+AS_DATA="$AS_DATA_SAVE"
+pass "A3 board refuses account switching without a supported host"
+
+# A3(화면): 개인 탭은 지원 여부와 무관하게 늘 탭 목록에 있고, 지원 호스트가 없을 때의 안내 문구가 템플릿에 있다.
+if command -v node >/dev/null 2>&1; then
+  AS_FNS="$(sed -n '/const STABS = \[/,/^  \];$/p;/function visibleStabs(/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+  assert_contains "$AS_FNS" "function visibleStabs(" "the template has visibleStabs"
+  AS_OUT="$(AS_JS="$AS_FNS" node -e 'eval(process.env.AS_JS + `
+    console.log([visibleStabs({ account_switch: { supported: false } }), visibleStabs({ account_switch: { supported: true } }), visibleStabs(null)].map((l) => l.map(([k]) => k).join(",")).join(" "));`)')"
+  assert_eq "work,harness,autofix,skills,personal work,harness,autofix,skills,personal work,harness,autofix,skills,personal" "$AS_OUT" "the personal tab always shows"
+fi
+assert_contains "$(<"$ROOT/scripts/board/template.html")" "지원하는 세션 호스트가 없습니다. Orca를 쓰거나 아래에서 자체 계정 제공자를 설치·등록하면 켤 수 있습니다." "the template explains the unsupported state"
+case "$(<"$ROOT/scripts/board/template.html")" in *orca_available*) fail "the template does not branch on orca_available" ;; esac
+pass "A3 personal tab always shows with an unsupported notice"
+
+# A11: install-account-switch는 켬이면 plist·shim을 만들고 끔이면 지운다(launchctl 없이).
+as_schedule() {
+  HARNESS_METRICS_DIR="$AS_T/sched" HM_LAUNCH_AGENTS_DIR="$AS_T/sched-agents" HM_SCHEDULE_NO_LAUNCHCTL=1 "$ROOT/scripts/schedule.sh" "$@"
+}
+mkdir -p "$AS_T/sched"
+echo '{"enabled":true}' >"$AS_T/sched/account-switch.json"
+AS_SPLIST="$AS_T/sched-agents/com.ai-harness.account-switch.plist"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  as_schedule install-account-switch >/dev/null
+  assert_file "$AS_SPLIST"
+  assert_file "$AS_T/sched/bin/run-account-switch.sh"
+  assert_contains "$(<"$AS_SPLIST")" "<key>StartInterval</key><integer>300</integer>" "every five minutes"
+  assert_contains "$(<"$AS_T/sched/bin/run-account-switch.sh")" "board/account_switch.py" "the shim runs the account switcher"
+  assert_eq "true" "$(as_schedule status | jq -r '.account_switch.installed')" "status reports the account switch agent"
+  echo '{"enabled":false}' >"$AS_T/sched/account-switch.json"
+  as_schedule install-account-switch >/dev/null
+  assert_not_file "$AS_SPLIST"
+  assert_not_file "$AS_T/sched/bin/run-account-switch.sh"
+  echo '{"enabled":true}' >"$AS_T/sched/account-switch.json"
+  as_schedule install-account-switch >/dev/null
+  as_schedule uninstall >/dev/null
+  assert_not_file "$AS_SPLIST"
+else
+  AS_RC=0
+  as_schedule install-account-switch >/dev/null 2>&1 || AS_RC=$?
+  assert_eq "3" "$AS_RC" "install-account-switch is macOS-only"
+fi
+pass "A11 install-account-switch follows the enabled flag"
+
+# D1: `account_switch.py detect`는 describe() JSON을 내고 exit 0 — 가짜 orca면 supported·orca·능력 셋, 없으면 supported:false.
+AS_D1="$(as_run detect)" || fail "detect exits 0"
+assert_eq "true|orca|resume,select,usage" "$(jq -r '"\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_D1")" "detect reports the Orca host"
+AS_D1="$(AS_ORCA=/nonexistent/orca as_run detect)" || fail "detect exits 0 without a host"
+assert_eq "false" "$(jq -r '.supported' <<<"$AS_D1")" "detect reports no supported host"
+pass "D1 detect reports the supported host"
+
+# D2: setup은 detect의 supported가 true일 때만 한 줄 안내를 내고, 묻거나 켜지 않으며, false면 아무 말도 하지 않는다.
+AS_SETUP="$(<"$ROOT/skills/setup/SKILL.md")"
+assert_contains "$AS_SETUP" "### 8-6. Claude 계정 자동 전환 안내" "setup has the account switch step"
+assert_contains "$AS_SETUP" "account_switch.py detect" "setup runs detect"
+assert_contains "$AS_SETUP" "보드 하네스 설정에서 켤 수 있다" "setup has the one-line hint"
+assert_contains "$AS_SETUP" "묻지 않고 켜지 않는다" "setup does not ask or enable"
+assert_contains "$AS_SETUP" "아무 말도 하지 않는다" "setup stays silent when unsupported"
+pass "D2 setup hints account switching only when supported"
+
+# G1: 규칙·설정·이력(account_switch.py)과 화면·서버는 호스트 CLI를 직접 부르지 않는다 — Orca 호출은 account_host_orca.py 안에만.
+AS_G1="$(grep -nE 'orca_path|orca_executable|_orca_|orca_available|_handles_of|"account", *"(list|select)"|"terminal", *"(send|read)"' "$ROOT/scripts/board/account_switch.py" || true)"
+assert_eq "" "$AS_G1" "account_switch.py has no Orca calls"
+assert_eq "" "$(grep -n 'orca_available' "$ROOT/scripts/board/template.html" "$ROOT/scripts/board/board-server.py" || true)" "no orca_available flag"
+assert_eq "" "$(sed -n '/^def account_switch_save/,/^def /p' "$ROOT/scripts/board/board-server.py" | grep -ni 'orca' || true)" "account_switch_save sees only the host interface"
+assert_contains "$(<"$ROOT/scripts/board/account_host_orca.py")" '"account", "list"' "the Orca implementation owns the account calls"
+pass "G1 Orca calls stay behind the host interface"
+
+# H1(#781): homes는 primary·secondaries 순서로 {name, home, needs_sign_in, usage}만 내고 select를 부르지 않는다.
+# 설정이 없거나 호스트가 없으면 []와 exit 0. 러너의 한도 계정 재시도가 읽는다.
+as_reset
+as_accounts a rl 40 10/20
+as_model '.accounts[1].needsSignIn = true'
+as_settings true 0
+AS_H1="$(as_run homes)" || fail "homes exits 0"
+assert_eq "a@example.com|$AS_PRI_HOME|false|null;b@example.com|$AS_B_HOME|true|40;c@example.com|$AS_C_HOME|false|20" \
+  "$(jq -r 'map("\(.name)|\(.home)|\(.needs_sign_in)|\(.usage)") | join(";")' <<<"$AS_H1")" "homes lists primary then secondaries with home, sign-in, and usage"
+assert_eq "0" "$(as_selects)" "homes never selects an account"
+assert_not_file "$AS_STATE" "homes writes no state"
+rm -f "$AS_CFG"
+assert_eq "[]" "$(as_run homes)" "homes without settings prints []"
+as_settings true 0
+assert_eq "[]" "$(AS_ORCA=/nonexistent/orca as_run homes)" "homes without a host prints []"
+AS_RC=0
+as_run nope >/dev/null 2>&1 || AS_RC=$?
+assert_eq "2" "$AS_RC" "an unknown subcommand is a usage error"
+assert_contains "$(as_run nope 2>&1 || true)" "detect|homes" "usage lists homes"
+pass "H1 homes lists the configured account folders read-only"
+
+# A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
+bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
+  "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
+  "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" "$ROOT/changelog.d/819-account-switch-rules.md" "$ROOT/docs/privacy.md" \
+  "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" >/dev/null || fail "identifier scan passes"
+pass "A12 identifier scan"
+
+finish_tests

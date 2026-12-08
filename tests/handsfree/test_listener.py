@@ -1,6 +1,7 @@
 """듣기 프로그램의 판단 흐름. Orca·소리·설정 저장은 가짜로 바꿔 실제 세션에 아무것도 보내지 않는다."""
 import json
 import os
+import queue
 import sys
 import time
 import unittest
@@ -37,7 +38,8 @@ class Harness(unittest.TestCase):
         self.paused = [0]
         self.ai_answer = None
         self.cfg = dict(DEFAULTS, config_broken=False)
-        listener.mem.update(armed_until=0, pending=None, config_warned=False, screens={})
+        listener.mem.update(armed_until=0, pending=None, config_warned=False, screens={}, mic_dead_since=0)
+        self.logged, self.beeps = [], []
 
         orca.sessions = lambda: list(self.sessions)
         orca.screen = lambda handle: self.screens.get(handle)
@@ -46,8 +48,8 @@ class Harness(unittest.TestCase):
         ai.classify = lambda text, dlg, cfg: self.ai_answer
         common.say = lambda text, cfg: self.said.append(text)
         common.notify = lambda *a: None
-        common.beep = lambda *a: None
-        common.log = lambda *a: None
+        common.beep = lambda name="Tink": self.beeps.append(name)
+        common.log = lambda message: self.logged.append(message)
         common.is_speaking = lambda: False
         common.spoke_since = lambda moment: False
         common.stop_speaking = lambda: self.said.append("<읽기 멈춤>")
@@ -442,6 +444,150 @@ class MiscTest(Harness):
         self.cfg["config_broken"] = True
         self.hear("헤이 클로드 세션 목록")
         self.heard("설정 파일")
+
+
+class IgnoredTest(Harness):
+    def test_bystander_talk_leaves_no_words(self):
+        # 호출어 없는 주변 대화는 글자를 남기지 않는다. 길이만 적는다.
+        self.hear("오늘 점심 뭐 먹을지 정했어요")
+        self.assertEqual(self.logged, ["ignore ← (16자)"])
+        self.assertEqual(self.beeps, [])
+        self.assertEqual(self.sent, [])
+
+    def test_missed_call_keeps_head_and_beeps(self):
+        # 부르려다 빗나간 말은 변형으로 넣을 수 있게 앞머리를 남기고, 받지 않았다는 걸 소리로 알린다.
+        self.hear("에이 클로트, 테스트 돌려 줘")
+        self.assertEqual(self.logged, ["ignore ← 에이 클로트, 테… (16자)"])
+        self.assertEqual(self.beeps, ["Purr"])
+        self.assertEqual(self.sent, [])
+
+    def test_missed_call_beep_can_be_turned_off(self):
+        self.cfg["near_wake_beep"] = False
+        self.hear("클로드,")
+        self.assertEqual(self.beeps, [])
+        self.assertEqual(len(self.logged), 1)
+
+    def test_paused_keeps_nothing(self):
+        self.paused[0] = time.time() + 60
+        self.hear("에이 클로트, 테스트 돌려 줘")
+        self.assertEqual((self.logged, self.beeps), ([], []))
+
+
+REAL_MIC = listener.Mic
+
+
+def fake_mic():
+    """녹음 프로세스 없이 프레임만 넣어 보는 마이크."""
+    mic = REAL_MIC.__new__(REAL_MIC)
+    mic.frames, mic.zero_since, mic.closed = queue.Queue(), None, False
+    mic.close = lambda: setattr(mic, "closed", True)
+    return mic
+
+
+SILENT, NOISE = b"\x00" * listener.Mic.FRAME, b"\x01\x00" * (listener.Mic.FRAME // 2)
+
+
+class MicStallTest(Harness):
+    def setUp(self):
+        super().setUp()
+        self.notified = []
+        common.notify = lambda title, body: self.notified.append(body)
+        listener.Mic = fake_mic
+
+    def tearDown(self):
+        listener.Mic = REAL_MIC
+
+    def test_no_frames_is_a_stall(self):
+        # rec 는 살아 있는데 프레임이 오지 않으면 끝없이 기다리지 않는다.
+        with self.assertRaises(listener.MicStalled):
+            fake_mic().next_frame(0.05)
+
+    def test_only_digital_silence_is_a_stall(self):
+        mic = fake_mic()
+        for stamp in (100.0, 115.0, 131.0):
+            mic.frames.put((stamp, SILENT))
+        mic.next_frame(30)
+        mic.next_frame(30)
+        with self.assertRaises(listener.MicStalled):
+            mic.next_frame(30)
+
+    def test_any_sound_resets_the_silence_clock(self):
+        # 조용한 방의 살아 있는 마이크는 0만 내지 않는다. 한 프레임이라도 소리가 있으면 처음부터 다시 잰다.
+        mic = fake_mic()
+        for stamp, data in ((100.0, SILENT), (120.0, NOISE), (140.0, SILENT), (165.0, SILENT)):
+            mic.frames.put((stamp, data))
+        for _ in range(4):
+            mic.next_frame(30)
+
+    def test_dead_stream_still_fails_fast(self):
+        mic = fake_mic()
+        mic.frames.put(None)
+        with self.assertRaises(RuntimeError) as caught:
+            mic.next_frame(30)
+        self.assertNotIsInstance(caught.exception, listener.MicStalled)
+
+    def test_recover_restarts_recording_and_tells_once(self):
+        old = fake_mic()
+        new = listener.recover_mic(old, "마이크에서 소리가 오지 않습니다", self.cfg)
+        self.assertTrue(old.closed)
+        self.assertIsNot(new, old)
+        self.assertTrue(listener.mem["mic_dead_since"])
+        self.heard("마이크를 확인해 주세요")
+        # 마이크가 꺼져 있으면 다시 띄워도 그대로다. 같은 말을 되풀이하지 않는다.
+        since = listener.mem["mic_dead_since"]
+        listener.recover_mic(new, "마이크에서 소리가 오지 않습니다", self.cfg)
+        self.assertEqual((len(self.said), len(self.notified), len(self.logged)), (1, 1, 1))
+        self.assertEqual(listener.mem["mic_dead_since"], since)
+
+    def test_sound_coming_back_clears_the_alarm(self):
+        mic = listener.recover_mic(fake_mic(), "마이크에서 소리가 오지 않습니다", self.cfg)
+        mic.frames.put((time.time(), SILENT))
+        listener.live_frame(mic, self.cfg)
+        self.assertTrue(listener.mem["mic_dead_since"])
+        mic.frames.put((time.time(), NOISE))
+        listener.live_frame(mic, self.cfg)
+        self.assertFalse(listener.mem["mic_dead_since"])
+        self.assertIn("→ 마이크 입력이 돌아왔습니다", self.logged)
+
+
+class UtteranceWav(unittest.TestCase):
+    """받아쓴 녹음(utterance.wav)은 debug_samples 를 켰을 때만 남긴다(#511)."""
+
+    def setUp(self):
+        self.real_transcribe = listener.transcribe
+        self.samples = os.path.join(common.HOME_DIR, "samples")
+        common.ensure_private_dir(common.HOME_DIR)
+        for path in (listener.WAV,):
+            if os.path.exists(path):
+                os.remove(path)
+        if os.path.isdir(self.samples):
+            for name in os.listdir(self.samples):
+                os.remove(os.path.join(self.samples, name))
+            os.rmdir(self.samples)
+
+    def tearDown(self):
+        listener.transcribe = self.real_transcribe
+
+    def test_wav_is_removed_without_debug_samples(self):
+        listener.transcribe = lambda path, cfg: "안녕"
+        self.assertEqual(listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 0}), "안녕")
+        self.assertFalse(os.path.exists(listener.WAV))
+        self.assertFalse(os.path.exists(self.samples))
+
+    def test_wav_and_sample_are_kept_with_debug_samples(self):
+        listener.transcribe = lambda path, cfg: "안녕"
+        self.assertEqual(listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 1}), "안녕")
+        self.assertTrue(os.path.exists(listener.WAV))
+        kept = sorted(os.path.splitext(name)[1] for name in os.listdir(self.samples))
+        self.assertEqual(kept, [".txt", ".wav"])
+
+    def test_wav_is_removed_when_transcribe_fails(self):
+        def broken(path, cfg):
+            raise OSError("whisper down")
+        listener.transcribe = broken
+        with self.assertRaises(OSError):
+            listener.transcribe_utterance(b"\0\0" * 160, {"debug_samples": 0})
+        self.assertFalse(os.path.exists(listener.WAV))
 
 
 if __name__ == "__main__":

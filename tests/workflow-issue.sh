@@ -173,9 +173,9 @@ assert_contains "$(grep '내보낸' <<<"$IS_COMMENT" | head -n 1)" "충족" "a c
 [[ "$(grep '내보낸' <<<"$IS_COMMENT" | head -n 1)" != *"미충족"* ]] || fail "the covered criterion is not unmet"
 assert_contains "$(grep '큰 목록' <<<"$IS_COMMENT" | head -n 1)" "미충족" "an out-of-scope criterion is unmet"
 assert_contains "$(grep '큰 목록' <<<"$IS_COMMENT" | head -n 1)" "후속 이슈에서 다룬다" "the out-of-scope reason is the evidence"
-assert_contains "$(grep 'CSV 버튼' <<<"$IS_COMMENT" | head -n 1)" "미충족" "a criterion missing from the map is unmet"
+assert_contains "$(grep 'CSV 버튼' <<<"$IS_COMMENT" | head -n 1)" "미충족" "a criterion whose map row has no covered_by and no out-of-scope reason is unmet"
 IS_LEFT="${IS_COMMENT#*남은 항목}"
-assert_contains "$IS_LEFT" "CSV 버튼이 목록 위에 보인다" "the remaining section lists the unmapped criterion"
+assert_contains "$IS_LEFT" "CSV 버튼이 목록 위에 보인다" "the remaining section lists the uncovered criterion"
 assert_contains "$IS_LEFT" "큰 목록은 백그라운드로 만든다" "the remaining section lists the out-of-scope criterion"
 [[ "$IS_LEFT" != *"내보낸"* ]] || fail "a met criterion is not in the remaining section"
 [[ "$(run_state '.issue.commented_at // ""')" != "" ]] || fail "commented_at is recorded"
@@ -228,5 +228,70 @@ assert_file "$ROOT/skills/issue/SKILL.md"
 assert_contains "$(<"$ROOT/skills/issue/SKILL.md")" "start --issue" "the issue skill starts the runner with --issue"
 assert_contains "$(<"$ROOT/skills/issue/SKILL.md")" "workflow-driver.sh wait" "the issue skill waits with the runner wait command"
 pass "issue skill drives the runner"
+
+# PRD 스토리 카드 동기화(#767): 카드에서 이슈를 만들고, 카드가 바뀌면 덮어쓰기 전에 diff를 보여 주고 본문을 맞춘다.
+# 이슈 키 형식은 팀 규칙에서 읽는다.
+WI_SKILL="$(<"$ROOT/skills/issue/SKILL.md")"
+for w in "story-sync" "PRD 스토리 카드" "덮어쓰기 전에 diff" "ai-harness:story" "이슈 키 형식은 팀 규칙" "/.ai-harness/skills/issue.md" "사용자 확인 뒤"; do
+  assert_contains "$WI_SKILL" "$w" "issue skill story sync: $w"
+done
+if grep -nE '\[A-Z\]|\[0-9\]\+|\\d\+' "$ROOT/skills/issue/SKILL.md"; then fail "issue skill has no issue key pattern literal"; fi
+pass "issue skill creates and syncs issues from PRD story cards (#767)"
+
+# 수용 기준 원문 대응(#828): 이슈 런의 Brief 프롬프트는 이슈 기준을 원문 그대로 한 항목의 criterion으로 옮기라고 지시한다.
+# 이슈가 없는 런의 프롬프트에는 그 지시가 없다.
+issue_repo is_acc_prompt
+IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" FAKE_SCENARIO=is_acc_ok issue_driver start --runtime codex --issue 42
+assert_eq 10 "$DRIVER_RC" "the issue run with a verbatim brief waits for approval ($DRIVER_OUT)"
+IS_BP="$(<"$FAKE_LOG.brief.prompt")"
+assert_contains "$IS_BP" "verbatim" "the issue run's brief prompt asks for acceptance criteria verbatim"
+assert_contains "$IS_BP" "do not split" "the issue run's brief prompt forbids splitting a criterion"
+new_driver_repo is_acc_noissue
+driver start --runtime codex --request "add feature"
+assert_eq 10 "$DRIVER_RC" "a plain request run waits for approval ($DRIVER_OUT)"
+[[ "$(<"$FAKE_LOG.brief.prompt")" != *"verbatim"* ]] || fail "a run without an issue gets no verbatim-criterion instruction"
+pass "issue run brief prompt asks for verbatim acceptance criteria (and only issue runs)"
+
+# 수용 기준 원문 대응(#828) A: 기준마다 원문 행(공백만 다른 행 포함)이 있는 Brief는 그대로 통과하고 코멘트가 모두 충족으로 쓴다.
+issue_repo is_acc_ok
+IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" issue_driver start --runtime codex --issue 42
+approve_and_resume
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(run_state '.brief_rewrites // 0')" "a brief with a verbatim row per criterion is not rewritten and ends done ($DRIVER_OUT)"
+IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
+assert_eq 3 "$(grep -c -- '— 충족' <<<"$IS_COMMENT")" "all three multi-sentence criteria are met"
+assert_eq 0 "$(grep -c -- '— 미충족' <<<"$IS_COMMENT" || true)" "no criterion is unmet"
+IS_LEFT="${IS_COMMENT#*남은 항목}"
+assert_contains "$IS_LEFT" "- 없음" "the remaining section is empty"
+pass "issue run with verbatim acceptance rows: every criterion is met and nothing remains (#828)"
+
+# 수용 기준 원문 대응(#828) B-fix: 문장마다 쪼갠 Brief는 승인 전에 거부되고, 누락 기준을 원문으로 담은 피드백으로 다시 쓰게 한다.
+# 고친 Brief는 통과하고 코멘트가 모두 충족으로 쓴다.
+issue_repo is_acc_split_fix
+IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" issue_driver start --runtime codex --issue 42
+assert_eq "10:1" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "a split brief is sent back once before approval ($DRIVER_OUT)"
+IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+assert_contains "$(<"$IS_RUN_DIR/progress.log")" "rejected" "progress.log says the brief was rejected"
+assert_eq 2 "$(grep -c '^brief ' "$FAKE_LOG")" "the brief node ran again after the rejection"
+IS_BP="$(<"$FAKE_LOG.brief.prompt")"
+assert_contains "$IS_BP" "Revise it with this feedback" "the second brief prompt carries the feedback"
+assert_contains "$IS_BP" "do not split" "the feedback says not to split a criterion"
+for w in "목록 화면에 검색 입력란이 보인다. 입력하면 결과가 바로 줄어든다." "검색어가 없으면 전체 목록을 보여 준다. 결과가 없으면 안내 문구를 보인다." "검색 기록은 서버에 저장하지 않는다. 브라우저를 닫으면 사라진다."; do
+  assert_contains "${IS_BP#*Revise it with this feedback}" "$w" "the feedback lists the missing criterion verbatim: $w"
+done
+approve_and_resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the corrected brief runs to done ($DRIVER_OUT)"
+IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
+assert_eq "3:0" "$(grep -c -- '— 충족' <<<"$IS_COMMENT"):$(grep -c -- '— 미충족' <<<"$IS_COMMENT" || true)" "after the rewrite all three criteria are met"
+assert_contains "${IS_COMMENT#*남은 항목}" "- 없음" "nothing remains after the rewrite"
+pass "issue run: a split brief is rejected with the missing criteria, the verbatim rewrite finishes met (#828)"
+
+# 수용 기준 원문 대응(#828) B-keep: 다시 써도 계속 쪼개면 한도 뒤 incomplete로 끝나고 쓰기 노드는 돌지 않는다.
+issue_repo is_acc_split_keep
+IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" issue_driver start --runtime codex --issue 42
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that stays split ends incomplete ($DRIVER_OUT)"
+assert_eq 3 "$(grep -c '^brief ' "$FAKE_LOG")" "the brief was asked for again up to the rewrite limit (1 + 2)"
+assert_eq 0 "$(grep -cE '^(regression|deliver|fix|repair|review|re_review|publish) ' "$FAKE_LOG" || true)" "no write node ran"
+pass "issue run: a brief that keeps splitting criteria ends incomplete before any change (#828)"
 
 finish_tests

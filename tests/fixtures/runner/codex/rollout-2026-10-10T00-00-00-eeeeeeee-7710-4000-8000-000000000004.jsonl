@@ -1,0 +1,3 @@
+{"type":"session_meta","timestamp":"2026-10-10T00:00:00Z","payload":{"id":"eeeeeeee-7710-4000-8000-000000000004","cwd":"/tmp/acme-771","timestamp":"2026-10-10T00:00:00Z","model_provider":"openai"}}
+{"type":"response_item","timestamp":"2026-10-10T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ignored</environment_context>"}]}}
+{"type":"response_item","timestamp":"2026-10-10T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Read AGENTS.md, .ai-harness/workflows/fix-bug.md, .ai-harness/workflows/bug-fix-graph.json and the project docs they select before anything else. (workflow run 20261010T000000Z-1)\nYou are the review node of the bug-fix graph."}]}}
