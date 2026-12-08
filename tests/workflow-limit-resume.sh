@@ -65,8 +65,11 @@ lr_wait_limit() { # → .limit_wait가 상태에 생길 때까지(최대 20초)
   done
   fail "the runner did not record .limit_wait within 20s ($(run_state '.status + " " + (.message // "")' 2>/dev/null || true))"
 }
-lr_clock() { # epoch → 러너 limit_clock과 같은 HH:MM
-  date -r "$1" '+%H:%M' 2>/dev/null || date -d "@$1" '+%H:%M'
+lr_clock() { # epoch → 러너 limit_clock과 같은 형식: 오늘이면 HH:MM, 아니면 MM-DD HH:MM(리셋이 자정을 넘는 시각에도 맞는다)
+  local d t
+  d="$(date -r "$1" '+%m-%d' 2>/dev/null || date -d "@$1" '+%m-%d')"
+  t="$(date -r "$1" '+%H:%M' 2>/dev/null || date -d "@$1" '+%H:%M')"
+  if [[ "$d" == "$(date '+%m-%d')" ]]; then printf '%s' "$t"; else printf '%s %s' "$d" "$t"; fi
 }
 lr_resets_at() { # message epoch... → "resets [MM-DD ]HH:MM"이 epoch 중 하나와 맞으면 0. 리셋이 내일이면 러너가 날짜를 붙인다
   local msg="$1" e c
