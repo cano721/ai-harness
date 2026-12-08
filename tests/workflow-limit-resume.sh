@@ -71,15 +71,6 @@ lr_clock() { # epoch → 러너 limit_clock과 같은 형식: 오늘이면 HH:MM
   t="$(date -r "$1" '+%H:%M' 2>/dev/null || date -d "@$1" '+%H:%M')"
   if [[ "$d" == "$(date '+%m-%d')" ]]; then printf '%s' "$t"; else printf '%s %s' "$d" "$t"; fi
 }
-lr_resets_at() { # message epoch... → "resets [MM-DD ]HH:MM"이 epoch 중 하나와 맞으면 0. 리셋이 내일이면 러너가 날짜를 붙인다
-  local msg="$1" e c
-  shift
-  for e in "$@"; do
-    c="$(lr_clock "$e")"
-    case "$msg" in *"resets $c"* | *"resets "[0-9][0-9]-[0-9][0-9]" $c"*) return 0 ;; esac
-  done
-  return 1
-}
 export HM_RUNNER_LIMIT_POLL_SECONDS=1
 
 # AC1: rejected rate_limit_event(resetsAt)와 한도 문구로 끝난 노드는 running 그대로 리셋까지 기다린 뒤 같은 노드를 처음부터 다시 돈다.
@@ -120,11 +111,17 @@ lr_new lim_epoch
 LR_NOW="$(date +%s)"
 FAKE_CLAUDE_LIMIT=text_epoch FAKE_CLAUDE_RESET_IN=7200 HM_RUNNER_LIMIT_RESUME=0 driver start --runtime claude --request "add feature"
 assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "with resume off the old-format limit is incomplete"
-lr_resets_at "$(run_state .message)" $((LR_NOW + 7200)) $((LR_NOW + 7260)) || fail "the old |epoch format sets the reset time ($(run_state .message))"
+case "$(run_state .message)" in
+  *"resets $(lr_clock $((LR_NOW + 7200)))"* | *"resets $(lr_clock $((LR_NOW + 7260)))"*) ;;
+  *) fail "the old |epoch format sets the reset time ($(run_state .message))" ;;
+esac
 lr_new lim_fallback
 LR_NOW="$(date +%s)"
 FAKE_CLAUDE_LIMIT=text HM_RUNNER_LIMIT_RESUME=0 HM_RUNNER_LIMIT_FALLBACK_MINUTES=120 driver start --runtime claude --request "add feature"
-lr_resets_at "$(run_state .message)" $((LR_NOW + 7200)) $((LR_NOW + 7260)) || fail "without a reset time the fallback minutes set it ($(run_state .message))"
+case "$(run_state .message)" in
+  *"resets $(lr_clock $((LR_NOW + 7200)))"* | *"resets $(lr_clock $((LR_NOW + 7260)))"*) ;;
+  *) fail "without a reset time the fallback minutes set it ($(run_state .message))" ;;
+esac
 pass "AC2 a limit in the result text alone is a limit; old |epoch, then the fallback wait"
 
 # AC3: overloaded(529)·5xx·일반 API 오류는 한도가 아니다 — 지금처럼 incomplete, 대기·재호출·계정 조회 없음(계정 재시도를 켜도).
