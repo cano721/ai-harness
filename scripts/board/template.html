@@ -4634,9 +4634,23 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (res.ok) xdraft = null; else if (res.field) xFieldErr[res.field] = res.message;
     await loadAccount(true);
   }
+  // 상태 표시줄 계정 칸(이슈 912): 토글 없이 상태와 켜는 방법만 한 행으로 안내한다. 서버가 statusline을 내지 않으면(정적 보드·구 서버) 그리지 않는다.
+  function statuslineAccountRow() {
+    const S = xdata && xdata.statusline;
+    if (!S) return null;
+    const descs = [], ctl = [];
+    const codeLine = (before, code, after) => { const p = el('p', 'ds-setting__desc'); p.append(before, el('code', null, code), after); return p; };
+    const onCmd = () => { descs.push(codeLine('', S.on_command, '')); ctl.push(copyBtn('명령 복사', S.on_command)); };
+    if (S.mode === 'off') { descs.push(descLine('상태 표시줄 shim(runner-statusline.sh)이 꺼져 있어 보이지 않습니다. 아래 명령으로 켭니다.', 'attention')); onCmd(); }
+    else if (S.mode === 'passthrough') { descs.push(descLine('통과 모드라 계정이 보이지 않습니다. 아래 명령으로 다시 켭니다.', 'attention')); onCmd(); }
+    else if (!S.account) descs.push(descLine('HM_STATUSLINE_ACCOUNT=0으로 꺼져 있습니다. 켜려면 ~/.ai-harness/config에서 그 줄을 지웁니다.', 'attention'));
+    else { descs.push(descLine('켜짐 — 상태 표시줄에 지금 세션의 계정 이메일이 보입니다.', 'success')); descs.push(codeLine('끄기: ~/.ai-harness/config에 ', `${S.config_key}=0`, '')); }
+    return settingRow('set-x-statusline', '상태 표시줄에 지금 계정 보이기', descs, ctl, false);
+  }
   // 지원 호스트(account_switch.supported)가 없으면 안내와 꺼진 상태만 — 계정 목록·입력 칸·저장 버튼은 그리지 않는다.
   const xUnsupported = () => { const a = (xdata && xdata.account_switch) || (sdata && sdata.account_switch); return !!a && !a.supported; };
   function accountUnsupported() {
+    if (!xdata && !xerr) loadAccount(false);  // 개인 탭 첫 화면은 GET /settings만으로 그려지므로 상태 표시줄 행에 쓸 응답을 한 번 읽는다
     const sec = el('section', 'ds-stack'); sec.append(el('h2', 'ds-label b-sechead', 'Claude 계정 자동 전환'));
     sec.append(notice('info', '지원하는 세션 호스트가 없습니다. Orca를 쓰거나 아래에서 자체 계정 제공자를 설치·등록하면 켤 수 있습니다.'));
     const seg = segment('set-x-enabled', [[false, '꺼짐'], [true, '켬']], false, () => {});
@@ -4644,6 +4658,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     for (const b of seg.querySelectorAll('button')) b.disabled = true;
     const rows = el('div', 'ds-rows');
     rows.append(settingRow('set-x-enabled', '자동 전환', ['지원하는 세션 호스트가 없어 켤 수 없습니다.'], [seg], false));
+    const slRow = statuslineAccountRow(); if (slRow) rows.append(slRow);
     sec.append(rows);
     return [sec, ...localSection()];
   }
@@ -4756,6 +4771,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     sec.append(rows);
     const save = btn('저장', 'ds-btn--primary'); save.onclick = () => saveAccount(save);
     const bar = el('div', 'ds-cluster'); bar.append(save); sec.append(bar);
+    const slRow = statuslineAccountRow(); if (slRow) { const sl = el('div', 'ds-rows'); sl.append(slRow); sec.append(sl); }
     out.push(sec);
     const st = el('div', 'ds-stack'); st.id = 'x-status'; st.append(...accountStatus());
     out.push(st);
