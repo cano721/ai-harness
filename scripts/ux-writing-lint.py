@@ -9,7 +9,15 @@ ux-writing-audit 스킬의 LLM 검토 몫이다(#293). 같은 입력이면 같�
   check   --text TEXT | --file PATH | --diff [BASE] | --diff-file PATH   위반 표 출력
   extract [PATH...]                                                      기존 문구 실측(빌더용)
 
-종료 코드: 0 위반 없음, 1 위반 있음, 2 잘못된 인자, 3 규칙 문서 없음(미채점).
+규칙 문서 위치(check, #445): --doc을 주면 그 경로만 쓴다. 없으면 manifest(.ai-harness/harness.json)의
+ux_writing.rules를 harness-manifest.sh ux-writing으로 읽고(검증·경고 규칙의 단일 출처), 그 키가 없으면(manifest가 없거나
+JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
+  - 저장소 상대 경로: <root>/<경로>.
+  - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(없으면 HEAD)를 git show로 읽기만 한다.
+    기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
+    로컬 기본 경로에 복사본도 있으면 공통 절(말투·문체·원칙·용어집·금지 표현)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
+
+종료 코드: 0 위반 없음, 1 위반 있음, 2 잘못된 인자 또는 manifest 위반, 3 규칙 문서 없음(미채점).
 """
 import argparse
 import fnmatch
@@ -20,6 +28,9 @@ import subprocess
 import sys
 
 DEFAULT_DOC = ".ai-harness/docs/ux-writing.md"
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+# 정본과 로컬 복사본의 드리프트를 비교하는 공통 절(section_key로 정규화한 이름)
+COMMON_SECTIONS = ("말투", "문체", "원칙", "용어집", "금지 표현")
 HANGUL = re.compile(r"[가-힣]")
 LETTER = re.compile(r"[A-Za-z가-힣]")
 QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'|`([^`]*)`")
@@ -55,20 +66,29 @@ def section_key(title):
     return title
 
 
-def parse_doc(path):
-    """규칙 문서에서 기계가 읽는 항목만 뽑는다: 금지어 → 표준어, 종결 어미."""
+def split_sections(text):
+    """## 절 이름(section_key) → 절 본문 줄 목록."""
     sections = {}
     current = None
+    for line in text.split("\n"):
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m and not line.startswith("###"):
+            current = section_key(m.group(1))
+            sections.setdefault(current, [])
+            continue
+        if current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def parse_doc(path):
     with open(path, encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.rstrip("\n")
-            m = re.match(r"^##\s+(.+?)\s*$", line)
-            if m and not line.startswith("###"):
-                current = section_key(m.group(1))
-                sections.setdefault(current, [])
-                continue
-            if current is not None:
-                sections[current].append(line)
+        return parse_doc_text(fh.read())
+
+
+def parse_doc_text(text):
+    """규칙 문서에서 기계가 읽는 항목만 뽑는다: 금지어 → 표준어, 종결 어미."""
+    sections = split_sections(text)
 
     def pick(*names):
         for name in names:
@@ -486,16 +506,97 @@ def cell(text):
     return text.replace("|", "\\|").replace("\n", " ") or "—"
 
 
+def read_file(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def manifest_rules(root):
+    """manifest의 ux_writing.rules 위치 (출처, 경로, manifest). 키가 없으면 None, manifest 위반이면 False."""
+    try:
+        with open(os.path.join(root, ".ai-harness", "harness.json"), encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or "ux_writing" not in manifest:
+        return None
+    res = subprocess.run(["bash", os.path.join(SCRIPTS_DIR, "harness-manifest.sh"), "ux-writing", "--root", root],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    sys.stderr.write(res.stderr)
+    if res.returncode != 0:
+        return False
+    parts = res.stdout.rstrip("\n").split("\t", 2)
+    if len(parts) != 3 or parts[0] != "rules":
+        return None
+    return parts[1], parts[2], manifest
+
+
+def product_doc(root, product_path, rel):
+    """기획 저장소 정본을 읽기만 한다. (기획 저장소 있음, 문서 내용 또는 None)."""
+    product = product_path if os.path.isabs(product_path) else os.path.join(root, product_path)
+    if not os.path.isdir(product) or not git_ok(product, "rev-parse", "--git-dir"):
+        return False, None
+    ref = "HEAD"
+    branch = subprocess.run(["git", "-C", root, "symbolic-ref", "--short", "-q", "HEAD"],
+                            capture_output=True, text=True, timeout=30)
+    name = branch.stdout.strip()
+    if branch.returncode == 0 and name and git_ok(product, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):
+        ref = f"refs/heads/{name}"
+    res = subprocess.run(["git", "-C", product, "show", f"{ref}:{rel}"],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    return True, (res.stdout if res.returncode == 0 else None)
+
+
+def section_body(lines):
+    return [line.rstrip() for line in lines if line.strip()]
+
+
+def warn_drift(canonical, local, label):
+    a, b = split_sections(canonical), split_sections(local)
+    differ = [key for key in COMMON_SECTIONS if section_body(a.get(key, [])) != section_body(b.get(key, []))]
+    if differ:
+        sys.stderr.write(f"ux-writing: 로컬 복사본 {DEFAULT_DOC}가 정본 {label}과 다릅니다 ({', '.join(differ)})"
+                         " — 판정은 정본 기준\n")
+
+
+def resolve_doc(args, root):
+    """규칙 문서 (표시 경로, 내용 또는 None). manifest 위반이면 None을 낸다(호출부가 exit 2)."""
+    if args.doc is not None:
+        doc = args.doc if os.path.isabs(args.doc) else os.path.join(root, args.doc)
+        return os.path.relpath(doc, root), read_file(doc)
+    found = manifest_rules(root)
+    if found is False:
+        return None
+    if found is None:
+        return DEFAULT_DOC, read_file(os.path.join(root, DEFAULT_DOC))
+    source, rel, manifest = found
+    if source != "product_repo":
+        return rel, read_file(os.path.join(root, rel))
+    local = read_file(os.path.join(root, DEFAULT_DOC))
+    exists, text = product_doc(root, str((manifest.get("product_repo") or {}).get("path", "")), rel)
+    if not exists:
+        return DEFAULT_DOC, local
+    label = f"product_repo:{rel}"
+    if text is not None and local is not None:
+        warn_drift(text, local, label)
+    return label, text
+
+
 def cmd_check(args):
     root = os.path.abspath(args.root)
-    doc = args.doc if os.path.isabs(args.doc) else os.path.join(root, args.doc)
-    if not os.path.isfile(doc):
-        msg = f"미채점: UX 라이팅 규칙 문서가 없습니다 ({os.path.relpath(doc, root)}). /ux-writing-builder로 먼저 만드세요."
+    resolved = resolve_doc(args, root)
+    if resolved is None:
+        return 2
+    doc_rel, doc_text = resolved
+    if doc_text is None:
+        msg = f"미채점: UX 라이팅 규칙 문서가 없습니다 ({doc_rel}). /ux-writing-builder로 먼저 만드세요."
         print(json.dumps({"scored": False, "reason": msg}, ensure_ascii=False) if args.json else msg)
         return 3
-    rules = parse_doc(doc)
+    rules = parse_doc_text(doc_text)
     findings = []
-    entries = merge_jsx_runs(list(iter_lines(args, root, os.path.relpath(doc, root), rules["excludes"])), root)
+    entries = merge_jsx_runs(list(iter_lines(args, root, doc_rel, rules["excludes"])), root)
     logical = []
     block = []
     block_where = None
@@ -636,7 +737,7 @@ def main(argv):
     sub = parser.add_subparsers(dest="cmd")
     chk = sub.add_parser("check", help="규칙 문서로 문구 검사")
     chk.add_argument("--root", default=".")
-    chk.add_argument("--doc", default=DEFAULT_DOC)
+    chk.add_argument("--doc", default=None)
     chk.add_argument("--json", action="store_true")
     src = chk.add_mutually_exclusive_group(required=True)
     src.add_argument("--text")
