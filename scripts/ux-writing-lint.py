@@ -6,7 +6,7 @@
 버튼이 동작을 드러내는지, 사용자 관점인지 같은 맥락 판단은
 ux-writing-audit 스킬의 LLM 검토 몫이다(#293). 같은 입력이면 같은 결과를 낸다.
 
-  check   --text TEXT | --file PATH | --diff [BASE] | --diff-file PATH   위반 표 출력
+  check   --text TEXT [--text TEXT ...] | --file PATH | --diff [BASE] | --diff-file PATH   위반 표 출력
   extract [PATH...]                                                      기존 문구 실측(빌더용)
 
 규칙 문서 위치(check, #445): --doc을 주면 그 경로만 쓴다. 없으면 manifest(.ai-harness/harness.json)의
@@ -357,10 +357,16 @@ COPULA_TAILS = ("에요", "예요", "었", "였", "야", "다", "고", "라", "�
 JOSA_HEAD = re.compile(r"(으로|이랑|을|를|이|가|은|는|과|와|랑|로)")
 
 
+# 조사로 시작하는 금지 표현('에 대한', '를 통해', '뿐만 아니라')은 늘 앞말에 붙어 나오므로 앞 경계를 보지 않는다.
+PARTICLE_HEAD = re.compile(r"^(?:에서|에게|으로|뿐만|에|를|을|와|과|로|의|뿐)\s")
+
+
 def term_pattern(bad):
-    """판정과 치환이 함께 쓰는 금지어 경계. 한글은 앞에 한글이 없고 뒤에는 조사·어미만, 영문은 영숫자 경계."""
+    """판정과 치환이 함께 쓰는 금지어 경계. 한글은 앞에 한글이 없고 뒤에는 조사·어미만, 영문은 영숫자 경계.
+    조사로 시작하는 금지 표현은 앞말에 붙어 나오므로 앞 경계를 보지 않는다."""
     if HANGUL.search(bad):
-        return re.compile(r"(?<![가-힣])" + re.escape(bad) + r"(" + TERM_SUFFIX + r")(?![가-힣])", re.I)
+        head = "" if PARTICLE_HEAD.match(bad) else r"(?<![가-힣])"
+        return re.compile(head + re.escape(bad) + r"(" + TERM_SUFFIX + r")(?![가-힣])", re.I)
     # Python의 \b는 한글도 단어 글자로 봐서 'CV를'을 놓친다. 영숫자만 경계로 본다.
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(bad) + r"(?![A-Za-z0-9_])(" + TERM_SUFFIX + r")", re.I)
 
@@ -444,7 +450,9 @@ def is_ui_path(rel, doc_rel=None):
 def iter_lines(args, root, doc_rel=None, excludes=None):
     """(위치, 확장자, 줄) 을 낸다. diff는 추가된 줄만 새 파일 기준 줄번호로, untracked 파일은 전체를."""
     if args.text is not None:
-        for i, line in enumerate(args.text.splitlines(), 1):
+        # --text 를 여러 번 주면 모두 검사한다. 줄 번호는 이어서 센다.
+        lines = [line for text in args.text for line in text.splitlines()]
+        for i, line in enumerate(lines, 1):
             yield f"text:{i}", "", line
         return
     if args.file:
@@ -742,7 +750,7 @@ def main(argv):
     chk.add_argument("--doc", default=None)
     chk.add_argument("--json", action="store_true")
     src = chk.add_mutually_exclusive_group(required=True)
-    src.add_argument("--text")
+    src.add_argument("--text", action="append")
     src.add_argument("--file")
     src.add_argument("--diff", nargs="?", const="", metavar="BASE")
     src.add_argument("--diff-file")
