@@ -20,6 +20,7 @@ source "$DIR/lib.sh"
 
 AM_DIR="$HM_DATA_DIR/auto-merge"
 PENDING_DIR="$AM_DIR/pending"
+REVIEWS_DIR="$AM_DIR/reviews"
 RUNS_FILE="$HM_DATA_DIR/harvest-auto/runs.jsonl"
 CATALOG="$ROOT/templates/managed-files.json"
 
@@ -43,11 +44,15 @@ epoch_iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1
 iso_epoch() { date -u -j -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null || date -u -d "$1" +%s 2>/dev/null; }
 blob_sha256() { git -C "$1" cat-file blob "$2" | { shasum -a 256 2>/dev/null || sha256sum; } | awk '{print $1}'; }
 append_run() { mkdir -p "$(dirname "$RUNS_FILE")" && printf '%s\n' "$1" >>"$RUNS_FILE"; }
-record() { # event project scope pr [reason] [merge_commit]
+record() { # event project scope pr [reason] [merge_commit] [extra JSON object]
+  local extra="${7:-}"
+  [[ -n "$extra" ]] || extra='{}'
   append_run "$(jq -cn --arg at "$(now_iso)" --arg e "$1" --arg p "$2" --arg s "$3" --arg pr "$4" --arg r "${5:-}" --arg mc "${6:-}" \
+    --argjson x "$extra" \
     '{at:$at,event:$e,project:$p,scope:$s,artifact:$pr} + (if $r == "" then {} else {reason:$r} end)
-      + (if $mc == "" then {} else {merge_commit:$mc} end)')"
+      + (if $mc == "" then {} else {merge_commit:$mc} end) + $x')"
 }
+pr_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16; }
 
 pr_cmd() {
   local -a cmd=("$DIR/open-pr.sh")
@@ -255,6 +260,8 @@ check_harvest() { # repo base head result review
 }
 
 # issue PR이 건드리면 사람이 봐야 하는 경로. 고정 목록이며 설정으로 줄일 수 없다. 대소문자를 가리지 않는다.
+# guard·identifier-scan 이름 패턴은 실행 코드·설정에만 건다 — 루트 tests/·changelog.d/·docs/ 파일은 이름에 guard가 들어가도
+# 실행되는 가드가 아니다(#869). secret·credential 이름과 비밀 파일 이름(.env·*.pem·*.key), CODEOWNERS·SECURITY.md는 어느 디렉토리든 막는다.
 protected_path() { # path → 0이면 금지
   local f="" b=""
   f="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
@@ -264,7 +271,9 @@ protected_path() { # path → 0이면 금지
     .github/*|.gitlab-ci.yml|.gitlab/*|bitbucket-pipelines.yml|.circleci/*|jenkinsfile) return 0 ;;
     hooks/*|.githooks/*|.husky/*|.pre-commit-config.yaml|lefthook.yml) return 0 ;;
     .ai-harness/harness.json|.claude/settings*.json|.codex/config.toml) return 0 ;;
-    *guard*|*secret*|*credential*|*identifier-scan*) return 0 ;;
+    *secret*|*credential*) return 0 ;;
+    tests/*|changelog.d/*|docs/*) ;;
+    *guard*|*identifier-scan*) return 0 ;;
   esac
   case "$b" in
     codeowners|security.md|.env|.env.*|*.pem|*.key) return 0 ;;
@@ -357,31 +366,71 @@ $3
 ----- diff 끝 -----
 EOF
 }
-independent_review() { # repo base head [docs|issue] [acceptance] → 0이면 pass
-  local repo="$1" base="$2" head="$3" kind="${4:-docs}" acceptance="${5:-null}" token="" prompt="" out="" verdict="" diff=""
+# 결과: 0 pass, 1 fail 판정, 2 판정 못 함(REVIEW_ERR: timeout|budget|error|no_verdict|diff_too_large|unavailable).
+# REVIEW_OUT은 리뷰가 낸 본문(결론·지적)이다. 호출한 쪽이 PR별 파일로 남긴다.
+REVIEW_OUT="" REVIEW_ERR=""
+independent_review() { # repo base head [docs|issue] [acceptance]
+  local repo="$1" base="$2" head="$3" kind="${4:-docs}" acceptance="${5:-null}" token="" prompt="" raw="" verdict="" diff="" rc=0 subtype=""
+  local secs="${HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC:-600}"
+  REVIEW_OUT="" REVIEW_ERR=""
+  [[ "$secs" =~ ^[1-9][0-9]*$ ]] || secs=600
   token="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 16)"
-  [[ ${#token} -eq 16 ]] || return 1
+  [[ ${#token} -eq 16 ]] || { REVIEW_ERR=error; return 2; }
   if [[ "$kind" == issue ]]; then
-    # 잘린 diff로는 판정하지 않는다 — 넘치면 리뷰 없이 fail이다.
-    diff="$(git -C "$repo" diff --no-renames "$base...$head" 2>/dev/null)" || return 1
-    (( $(printf '%s\n' "$diff" | wc -l) <= ISSUE_REVIEW_MAX_LINES )) || return 1
+    # 잘린 diff로는 판정하지 않는다 — 넘치면 리뷰 없이 사람에게 넘긴다.
+    diff="$(git -C "$repo" diff --no-renames "$base...$head" 2>/dev/null)" || { REVIEW_ERR=error; return 2; }
+    (( $(printf '%s\n' "$diff" | wc -l) <= ISSUE_REVIEW_MAX_LINES )) || { REVIEW_ERR=diff_too_large; return 2; }
     prompt="$(issue_review_prompt "$token" "$acceptance" "$diff")"
   else
     prompt="$(docs_review_prompt "$repo" "$base" "$head" "$token")"
   fi
   if [[ -n "${HM_AUTO_MERGE_REVIEW_CMD:-}" ]]; then
     local -a cmd=(); read -r -a cmd <<<"$HM_AUTO_MERGE_REVIEW_CMD"
-    out="$(cd "$repo" && printf '%s' "$prompt" | hm_run_with_timeout 600 "${cmd[@]}" 2>/dev/null)" || return 1
+    REVIEW_OUT="$(cd "$repo" && printf '%s' "$prompt" | hm_run_with_timeout "$secs" "${cmd[@]}" 2>/dev/null)" || rc=$?
   else
-    command -v claude >/dev/null 2>&1 || return 1
-    out="$(cd "$repo" && hm_run_with_timeout 600 env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    command -v claude >/dev/null 2>&1 || { REVIEW_ERR=unavailable; return 2; }
+    raw="$(cd "$repo" && hm_run_with_timeout "$secs" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       claude -p "$prompt" --no-session-persistence --permission-mode dontAsk \
         --allowedTools "Read" "Grep" "Glob" --disallowedTools "Edit" "Write" "MultiEdit" "NotebookEdit" "Bash" "WebFetch" "WebSearch" \
-        --max-budget-usd "${HM_AUTO_MERGE_REVIEW_BUDGET_USD:-1}" --output-format json </dev/null 2>/dev/null)" || return 1
-    out="$(jq -Rrn '[inputs | fromjson? | objects | select(.type == "result") | .result // empty] | last // empty' <<<"$out")"
+        --max-budget-usd "${HM_AUTO_MERGE_REVIEW_BUDGET_USD:-1}" --output-format json </dev/null 2>/dev/null)" || rc=$?
+    REVIEW_OUT="$(jq -Rrn '[inputs | fromjson? | objects | select(.type == "result") | .result // empty] | last // empty' <<<"$raw")"
+    subtype="$(jq -Rrn '[inputs | fromjson? | objects | select(.type == "result") | .subtype // empty] | last // empty' <<<"$raw")"
   fi
-  verdict="$(printf '%s\n' "$out" | awk 'NF' | tail -n 1)"
-  [[ "$verdict" == "AUTO_MERGE_REVIEW $token pass" ]]
+  # hm_run_with_timeout은 시간이 지나면 TERM(143), 그래도 남으면 KILL(137)로 끝낸다.
+  if [[ "$subtype" == *budget* ]]; then REVIEW_ERR=budget; return 2; fi
+  case "$rc" in
+    0) ;;
+    124|137|143) REVIEW_ERR=timeout; return 2 ;;
+    *) REVIEW_ERR=error; return 2 ;;
+  esac
+  verdict="$(printf '%s\n' "$REVIEW_OUT" | awk 'NF' | tail -n 1)"
+  # 판정 줄이 없으면 판정을 못 낸 것이다. 토큰이 틀린 판정 줄은 fail로 본다(diff에 미리 적힌 판정을 받지 않는다).
+  [[ "$verdict" == "AUTO_MERGE_REVIEW "* ]] || { REVIEW_ERR=no_verdict; return 2; }
+  [[ "$verdict" == "AUTO_MERGE_REVIEW $token pass" ]] && return 0
+  return 1
+}
+# 독립 리뷰를 돌려 판정 본문을 PR별 파일로 남긴다. 통과가 아니면 skip을 기록하고 1을 돌려준다.
+review_gate() { # project scope pr head repo base [docs|issue] [acceptance]
+  local project="$1" scope="$2" pr="$3" head="$4" rc=0 file="" result="" reason="" summary=""
+  independent_review "$5" "$6" "$4" "${7:-docs}" "${8:-null}" || rc=$?
+  case "$rc" in
+    0) result=pass ;;
+    1) result=fail reason=independent_review_failed ;;
+    *) result="error:$REVIEW_ERR" reason="independent_review_error:$REVIEW_ERR" ;;
+  esac
+  mkdir -p "$REVIEWS_DIR"
+  # head마다 따로 남겨 같은 PR을 다시 검토해도 앞 판정 증거가 남는다. 로컬 파일·runs.jsonl은 가리지 않는다(공개 코멘트는 issue-auto가 가린다).
+  file="$REVIEWS_DIR/$(pr_key "$pr")-${head:0:12}.md"
+  printf '# 독립 리뷰 판정\n\n- PR: %s\n- head: %s\n- 결과: %s\n- 시각: %s\n\n%s\n' "$pr" "$head" "$result" "$(now_iso)" "$REVIEW_OUT" >"$file"
+  (( rc != 0 )) || return 0
+  # 지적 요약: fail 판정 줄의 이유와 그 앞 본문 끝 몇 줄. 이슈 코멘트로 나가므로 길이를 제한한다.
+  if (( rc == 1 )); then
+    summary="$(printf '%s\n' "$REVIEW_OUT" | awk 'NF' | tail -n 13 | sed -e '$s/^AUTO_MERGE_REVIEW [^ ]* fail *//' -e '$s/^AUTO_MERGE_REVIEW .*//')"
+  fi
+  record auto_merge_skipped "$project" "$scope" "$pr" "$reason" "" \
+    "$(jq -cn --arg f "$file" --arg s "$summary" '{review_file:$f} + (if ($s | test("\\S")) then {review_summary:($s | .[:1500])} else {} end)')"
+  printf 'auto_merge_skipped %s\n' "$reason"
+  return 1
 }
 
 command_check() {
@@ -464,12 +513,10 @@ command_enqueue() {
     skip "$project" "$scope" "$pr" "${verdict:-check_failed}"
     return 0
   fi
-  if [[ "$scope" == project ]] && ! independent_review "${objects:-$repo}" "$base" "$head"; then
-    skip "$project" "$scope" "$pr" "independent_review_failed"
+  if [[ "$scope" == project ]] && ! review_gate "$project" "$scope" "$pr" "$head" "${objects:-$repo}" "$base"; then
     return 0
   fi
-  if [[ "$scope" == issue ]] && ! independent_review "${objects:-$repo}" "$base" "$head" issue "$acceptance"; then
-    skip "$project" "$scope" "$pr" "independent_review_failed"
+  if [[ "$scope" == issue ]] && ! review_gate "$project" "$scope" "$pr" "$head" "${objects:-$repo}" "$base" issue "$acceptance"; then
     return 0
   fi
   method="$(policy_method "$repo" "$base")"
@@ -477,7 +524,7 @@ command_enqueue() {
   jq -cn --arg project "$project" --arg scope "$scope" --arg pr "$pr" --arg head "$head" --arg method "$method" \
     --arg repo "$repo" --arg base "$base" --arg since "${since:0:19}" --arg at "$(now_iso)" \
     '{project:$project,scope:$scope,pr:$pr,head:$head,method:$method,repo:$repo,base:$base,since:$since,at:$at}' \
-    >"$PENDING_DIR/$(printf '%s' "$pr" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
+    >"$PENDING_DIR/$(pr_key "$pr").json"
   record auto_merge_queued "$project" "$scope" "$pr"
   echo auto_merge_queued
 }
