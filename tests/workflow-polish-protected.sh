@@ -32,8 +32,7 @@ assert_contains "$DRIVER_OUT" "HM_FEATURE_RUNS_DIR" "the refusal names the setti
 # 권한에 막혀 아무것도 못 바꾼 fix는 환경 실패다: 수리 횟수를 쓰지 않고, 막힌 호출을 알린다.
 new_driver_repo polish_denied
 driver start --workflow polish --runtime claude --request "다듬어줘"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "30" "$DRIVER_RC" "a denied fix stops as incomplete"
 assert_contains "$DRIVER_OUT" "the session was denied: Edit " "the stop names the denied call"
 assert_contains "$DRIVER_OUT" "screen.css. This environment failure" "the stop names the denied path"

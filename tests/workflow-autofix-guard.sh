@@ -51,8 +51,7 @@ has_arg "$AG_TRIAGE" "--allowedTools" && fail "a read-only node keeps its read-o
 has_arg "$AG_TRIAGE" "--disallowedTools" || fail "a read-only node of a guarded run denies credential and data paths"
 has_arg "$AG_TRIAGE" "Read(~/.ssh/**)" || fail "a read-only node of a guarded run cannot read credential files"
 assert_eq "<unset>|1" "$(jq -r '"\(.sentry)|\(.internal)"' <<<"$AG_TRIAGE")" "every node session of a guarded run drops the secret"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the guarded run finishes after approval"
 guarded "$(calls fix | head -n 1)" "fix after resume (write node)"
 guarded "$(calls regression | head -n 1)" "regression after resume (write node)"
@@ -211,8 +210,7 @@ pass "#729 AC2: invalid root-cause briefs are rejected; a valid one renders data
 # #729 AC3: bug-fix review는 출처 처리 없는 방어 수정을 blocking으로 본다.
 new_driver_repo rc_review
 driver start --workflow bug-fix --runtime claude --request "total ignores tax"
-say_in_claude "승인"
-driver resume
+driver_tty_approve
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the bug-fix run finishes"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "A defensive fix alone" "the review prompt names the defensive-fix rule"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "origin_action fix_origin and the diff does not change the origin" "the review prompt blocks a fix_origin brief without an origin change"

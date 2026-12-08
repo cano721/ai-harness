@@ -760,12 +760,14 @@ now_utc() {
 # 이어 가는 실행은 그 실행의 워크플로를 따른다. 워크플로를 바꾸면 다른 그래프로 같은 상태를 해석하게 된다.
 # 이어 가는 명령이 시작 판단에 쓰는 값도 같은 jq로 읽는다(#640). 아래 resume 분기까지 이 러너는 상태를 쓰지 않는다.
 run_workflow="" RUN_RUNTIME="" run_pid="" run_lstart="" run_child_pgid="" run_child_lstart="" run_approval="" run_node="" run_awaiting="" run_status="" run_issue_ref=""
+# 승인 전 Bash 노드 표시(#894): 승인 전에 Bash를 연 노드가 돈 실행이면 그 노드 이름. 값이 있으면 대화 기록을 승인 증거로 받지 않는다.
+PAB_NODE=""
 if [[ "$CMD" != start && -f "$STATE" ]]; then
   # 권한 경계는 start가 남긴 state 값만 쓴다 — 이어 가는 명령에는 바꾸거나 끄는 길이 없다(#710).
   run_fields="$(state_fields '(.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
     (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.status // ""), (.issue.ref // ""),
-    (.policy.guard // null | tojson)')"
-  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON <<<"$run_fields"
+    (.policy.guard // null | tojson), (.pre_approval_bash.node // "")')"
+  IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON PAB_NODE <<<"$run_fields"
   unset run_fields
   [[ -z "$WORKFLOW" || "$WORKFLOW" == "$run_workflow" ]] \
     || { printf 'run %s is a %s run, not %s\n' "$RUN_ID" "$run_workflow" "$WORKFLOW" >&2; exit 2; }
@@ -946,6 +948,30 @@ decisions_apply() {
   [[ -f "$RUN/decisions.json" ]] || return 0
   jq -c 'map(if .status == "answered" then .applied = true else . end)' "$RUN/decisions.json" >"$RUN/decisions.json.tmp.$$" \
     && mv "$RUN/decisions.json.tmp.$$" "$RUN/decisions.json"
+}
+
+# 새 화면 시안(#882): 키마다 HTML·캡처가 증거 디렉터리에 있는지. 빠진 파일 이름을 공백으로 이어 낸다(모두 있으면 빈 값).
+design_options_missing() { # dir key...
+  local dom_dir="$1" dom_key dom_ext dom_out=""
+  shift
+  for dom_key in "$@"; do
+    for dom_ext in html png; do
+      [[ -s "$dom_dir/$dom_key.$dom_ext" ]] || dom_out+="${dom_out:+ }$dom_key.$dom_ext"
+    done
+  done
+  printf '%s' "$dom_out"
+}
+
+# 승인을 통과할 때 고른 시안을 정한다(#882): 답한 DESIGN 결정이 있으면 그 답, 없으면(무인 실행) 추천 시안. 옵션 key가 아닌 답은 자유 서술로 넘긴다.
+design_choice_record() {
+  local dc_args=(--argjson dc_d '[[]]')
+  [[ ! -f "$RUN/decisions.json" ]] || dc_args=(--slurpfile dc_d "$RUN/decisions.json")
+  state_set '.design_options as $o
+    | (first(($dc_d[0] // [])[] | select(.id == "DESIGN" and .status == "answered")) // null) as $a
+    | (if $a == null then {key: $o.recommended, source: "recommended"} else {key: ($a.answer // ""), source: "decision"} end) as $c
+    | (first($o.options[] | select(.key == $c.key)) // null) as $opt
+    | .design_choice = (if $opt != null then {key: $opt.key, title: $opt.title, html: "\($dc_dir)/\($opt.key).html", png: "\($dc_dir)/\($opt.key).png", source: $c.source}
+        else {key: "", title: "", html: "", png: "", source: $c.source, answer: $c.key} end)' "${dc_args[@]}" --arg dc_dir "$RUN/design-options"
 }
 
 # resume --decide: 답을 모두 검증한 뒤에만 쓴다. 남은 결정이 있으면 다시 묻고 10, 모두 답했으면 Brief 재작성을 표시하고 이어 간다.
@@ -1799,10 +1825,17 @@ run_agent() {
 }
 
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
-  local node="$1" before writable rn_approved rn_head
-  read -r writable _ <<<"$(node_attrs "$node")"
+  local node="$1" before writable rn_commands rn_approved rn_head
+  read -r writable _ _ rn_commands _ <<<"$(node_attrs "$node")"
   # 승인 여부와 지켜야 할 HEAD를 에이전트 전에 jq 한 번에 읽는다(#640). .head는 이 러너만 옮기고 에이전트가 도는 동안에는 옮기지 않는다.
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
+  # 승인 전 Bash 노드 표시(#894): Bash가 열리는 노드(run_agent가 Claude에 Bash를 주는 조건과 같다)가 현재 Brief·게이트 승인 전에 돌면
+  # 그 노드는 샌드박스 없이 대화 기록을 고쳐 승인을 꾸밀 수 있다. 에이전트를 띄우기 전에 판정하고, 기록은 run_in_group의 노드 시작 쓰기에 합친다.
+  # 한 번 남은 표시는 지우지 않는다 — 이 실행의 게이트는 이제 터미널 approve만 받는다.
+  if [[ -z "$PAB_NODE" && "$rn_approved" != true && ( "$writable" == true || "$rn_commands" == true ) ]]; then
+    PAB_NODE="$node"
+    state_defer '.pre_approval_bash = (.pre_approval_bash // {node: $pab_n, at: $pab_t})' --arg pab_n "$node" --arg pab_t "$(now_utc)"
+  fi
   if [[ "$writable" == true ]]; then
     if [[ "$WORKFLOW" == plan ]]; then
       # plan의 쓰기 노드는 앞 사람 게이트(prd_approval·policy_approval)의 확정 뒤에만 돈다. PRD 초안(prd)은 요청이 곧 허락이다.
@@ -2054,7 +2087,22 @@ brief_context() {
   fi
 }
 
+# 승인 전 Bash 노드가 돈 실행(#894)의 승인 안내. 대화 기록은 그 노드가 바꿀 수 있었으므로 터미널 approve만 받는다.
+terminal_only_text() {
+  printf '이 실행은 터미널에서 approve로만 승인할 수 있다: 승인 전에 Bash를 쓰는 노드(%s)가 돌아 대화 기록을 바꿀 수 있었다' "$PAB_NODE"
+}
+# 대화 승인 안내 또는 터미널 전용 안내(print_brief의 "다음" 줄에 끼운다).
+approve_how() {
+  if [[ -n "$PAB_NODE" ]]; then terminal_only_text; else printf '대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)'; fi
+}
+# 표시가 있는 실행을 대기 중에 resume하면 대화 기록을 읽지 않았다는 것을 알린다. 위조될 수 있는 파일은 알림 근거로도 읽지 않는다.
+transcript_ignored_note() {
+  [[ -z "$PAB_NODE" || "$CMD" != resume || "$run_status" != waiting_approval ]] || log '대화에 입력한 "승인"은 무시했다 (터미널에서 approve)'
+}
+
 print_brief() {
+  local how
+  how="$(approve_how)"
   printf '== %s · run %s ==\n\n' "$BRIEF_TITLE" "$RUN_ID"
   cat "$RUN/brief.md"
   if [[ "$WORKFLOW" == plan ]]; then
@@ -2062,7 +2110,7 @@ print_brief() {
     cat <<EOF
 
 == 다음 ==
-확정: 위 파일을 읽고 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve). 이 게이트는 승인 모드(HM_APPROVAL)와 상관없이 사람이 확정한다
+확정: 위 파일을 읽고 $how. 이 게이트는 승인 모드(HM_APPROVAL)와 상관없이 사람이 확정한다
 수정: 바꿀 점을 말하면 revise --feedback "<바꿀 점>"으로 $(plan_draft_node "$(state .node)") 노드부터 다시 만든다
 EOF
     workspace_hint
@@ -2094,7 +2142,7 @@ EOF
     cat <<EOF
 
 == 다음 ==
-수리: 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve). 위 finding을 고치고 검증·재검토까지 이어 간다
+수리: $how. 위 finding을 고치고 검증·재검토까지 이어 간다
 수리하지 않으면 여기서 끝난다: 위 finding이 검토 결과다
 EOF
     workspace_hint
@@ -2104,7 +2152,7 @@ EOF
     cat <<EOF
 
 == 다음 ==
-승인: 표에서 [x]로 고른 항목을 고친다. 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)
+승인: 표에서 [x]로 고른 항목을 고친다. $how
 고를 항목 바꾸기: revise --select "P1,P3" (모델을 부르지 않는다. 바꾼 목록을 다시 보여 주고 승인을 기다린다)
 다시 진단: 빠진 문제나 틀린 판단을 말하면 revise --feedback "<바꿀 점>"으로 고칠 목록을 다시 만든다
 EOF
@@ -2114,7 +2162,7 @@ EOF
   cat <<EOF
 
 == 다음 ==
-승인: 대화에 "승인"이라고 입력한 뒤 resume (터미널이면 approve)
+승인: $how
 수정: 바꿀 점을 말하면 revise --feedback "<바꿀 점>"으로 Brief를 다시 만든다
 EOF
   workspace_hint
@@ -2125,6 +2173,11 @@ workspace_hint() {
   local ws
   ws="$(workspace_root)"
   [[ -n "$ws" ]] || return 0
+  if [[ -n "$PAB_NODE" ]]; then
+    # 멤버 승인("승인 <멤버>")도 대화 기록이라 받지 않는다(#894).
+    printf 'workspace 인계: 이 Brief(%s)를 조율 세션에 보내고(SendMessage 등) 답을 기다린다. %s. 바꿀 점을 주면 revise --feedback\n' "$RUN/brief.md" "$(terminal_only_text)"
+    return 0
+  fi
   printf 'workspace 인계: 이 Brief(%s)를 조율 세션에 보내고(SendMessage 등) 답을 기다린다. 사용자가 workspace 대화에 "승인 %s"를 입력하면 resume, 바꿀 점을 주면 revise --feedback\n' "$RUN/brief.md" "${REPO##*/}"
 }
 
@@ -2258,7 +2311,7 @@ repair_covered() { # 현재 finding이 동의받은 수리 범위 안인가
     && jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null
 }
 await_repair() { # node edge
-  local node="$1" edge="$2" evidence
+  local node="$1" edge="$2" evidence ar_mode ar_presented
   if ! repair_covered; then
     if [[ "$(state '.awaiting.node // ""')" != "$node" ]] \
       || ! jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null 2>&1; then
@@ -2270,11 +2323,13 @@ await_repair() { # node edge
       state_set '.presented_at = $t | .brief_hash = $h' --arg t "$(now_utc)" \
         --arg h "$({ cat "$RUN/brief.md"; state '.checks[], (.final_checks // [])[]'; } | git hash-object --stdin)"
     fi
-    if [[ "$(state '.policy.approval // "human"')" == auto ]]; then
+    IFS=$'\037' read -r ar_mode ar_presented PAB_NODE <<<"$(state_fields '(.policy.approval // "human"), .presented_at, (.pre_approval_bash.node // "")')"
+    if [[ "$ar_mode" == auto ]]; then
       print_brief auto >&2
       record_approval "$(jq -n --arg t "$(now_utc)" --arg b "$RUN/brief.md" '{source:"auto-policy", at:$t, brief:$b}')"
-    else
-      evidence="$(transcript_approval "$(state .presented_at | cut -c1-19)" | head -n 1)"
+    elif [[ -z "$PAB_NODE" ]]; then
+      # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다 — 터미널 approve만 받는다.
+      evidence="$(transcript_approval "$(printf '%s\n' "$ar_presented" | cut -c1-19)" | head -n 1)"
       [[ -n "$evidence" ]] && record_approval "$evidence"
     fi
   fi
@@ -2283,6 +2338,7 @@ await_repair() { # node edge
   else
     state_set '.status = "waiting_approval"'
     print_brief
+    transcript_ignored_note
     log "waiting for approval to repair: run $RUN_ID"
     exit "$(status_exit_code waiting_approval)"
   fi
@@ -2502,7 +2558,7 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 
   {
     printf '%s\n' "$1"
     if [[ "$2" == github ]] && ! grep -qE "(^|[^A-Za-z0-9_])Closes #$3([^0-9]|\$)" <<<"$1"; then printf '\nCloses #%s\n' "$3"; fi
-    for sec in "결정 사항" "결정 기록"; do
+    for sec in "결정 사항" "결정 기록" "디자인 시안"; do
       sec="$(brief_section "$sec")"
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
     done
@@ -2590,7 +2646,7 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
     printf '%s\n' "$pub_msg" >"$RUN/publish-commit.txt"
     # direct는 PR이 없으므로 결정 사항·결정 기록을 커밋 메시지 본문에 남긴다.
     if [[ "$policy" == direct ]]; then
-      for sec in "결정 사항" "결정 기록"; do
+      for sec in "결정 사항" "결정 기록" "디자인 시안"; do
         sec="$(brief_section "$sec")"
         [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
       done
@@ -2680,7 +2736,7 @@ You are the publish node. The approved change below passed the checks the driver
 - branch: the work branch name in the branch convention that AGENTS.md and the project workflow name. HEAD is $(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached); return that name to keep a branch that already follows the convention. The driver creates the branch from the current commit unless HEAD is already on it or on a pushed work branch. It must not be the base branch.
 - commit_message: one commit message (subject line, blank line, body) in the project's commit convention. The driver squashes its unpushed checkpoint commits (wip($TEMPLATE): ...) into it.
 - title: the pull request title in the project's convention.
-- body: the pull request body: what changed and why, the approved brief in short, and the checks below. The driver appends the brief's \"결정 사항\" and \"결정 기록\" sections unchanged (to the pull request body, or to the commit message when no pull request is opened), so leave them out.
+- body: the pull request body: what changed and why, the approved brief in short, and the checks below. The driver appends the brief's \"결정 사항\", \"결정 기록\", and \"디자인 시안\" sections unchanged (to the pull request body, or to the commit message when no pull request is opened), so leave them out.
 - milestone: the milestone to set on the pull request when the project workflow asks for one and the files here name it; otherwise an empty string.
 - summary: one line on what you returned.$is_line$(guard_publish_rule)
 Return only JSON matching the schema.
@@ -3607,6 +3663,8 @@ LAYOUT_PROBE_ID="layout-probe/1"
 UI_SCENARIO_RULE="If the change alters what users see or operate (markup, styles, server-rendered templates, user-facing text, or the behavior of buttons, links, disclosures, forms, and dialogs), put one entry per scenario in ui_scenarios: the user role, entry -> key action -> success check -> return, the states to see (default and collapsed, empty, error, permission), the viewports and themes the project supports, and the mockup source (file, frame, or node) when a mockup exists. Follow the analysis step of the project ui-review skill (.agents/skills/ui-review or .claude/skills/ui-review) when it exists. Leave ui_scenarios empty for changes users cannot see."
 # 화면 변경 Brief의 디자인 절(#881): ui_scenarios가 있을 때만 채운다. 개념은 design-screen 스킬 2절(Siblings·Design system mapping·gap)과 같다.
 DESIGN_RULE="design: when ui_scenarios is not empty, fill design the way the design-screen skill briefs a screen (siblings, design system mapping, gaps). design.direction: the design direction, naming the sibling screens to match and the design system source it follows. design.reuse: the existing components, tokens, and sibling screens to reuse, one entry each with its path. design.new: only what has no existing counterpart and must be created, one entry each with the reason. When ui_scenarios is empty, leave design.direction an empty string and design.reuse and design.new empty."
+# 새 화면 시안(#882): 이웃 화면이 없는 새 화면일 때만 시안 2~3개와 추천을 낸다. 러너가 design_options 노드에서 그리게 하고, 사람 실행은 DESIGN 결정으로 묻는다.
+DESIGN_OPTIONS_RULE="design_options: set design_options.new_screen to true only when ui_scenarios is not empty and the change builds a new screen that has no sibling screen in the project to follow. Then give 2 to 3 design options, each {key, title, summary} with keys A, B, C in order, a short title, and a summary of how it differs from the others; set recommended to the key you recommend and reason to why. The driver draws each option as static HTML with a capture outside the repository before approval and, in a run a person started, asks which option to build. Otherwise set new_screen to false, options to [], and recommended and reason to empty strings."
 
 # 대량 조회 메모리(#499): 판정·집계만 하는 다건 조회가 대형 본문 컬럼까지 읽거나 상한이 없어 운영 OOM이 난다. 리뷰 노드가 데이터 조회가 있는 변경에서만 본다.
 BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes server-side code that reads from a database or another data store (an ORM or query layer, SQL, a repository or DAO method); skip it for changes without such data access, such as front-end code. On paths that read many rows in one run or request (batch jobs, sweeps, scheduled jobs, bulk or internal batch APIs), look for a multi-row query with no bound (no limit, chunk, or keyset paging); a query that only decides or aggregates but loads whole rows or entities with large columns (LONGTEXT, MEDIUMTEXT, TEXT, LOB/BLOB/CLOB, large JSON) instead of only the columns it needs; a collection fetch join combined with paging (JPA/Hibernate, for example, then pages in memory); and, on such decide-or-aggregate read paths, a caller's per-request count that does not match the receiving API's bound. An existing query counts when this change alters its call path, call conditions, or row count: do not leave it out because its definition is outside the diff when its caller is inside it. Open the column definitions of every entity or table the query loads, including those pulled in by fetch joins or association loading and those in other modules, to size the row. For each, estimate the memory as row-count bound × row size and write the estimate in the finding. It is blocking when the estimate puts availability at risk (out of memory, a stalled job); a bounded query that already reads only the columns it needs is not a finding, and neither is a caller/receiver count mismatch on a write path or when the receiving query reads only the small columns it needs."
@@ -3676,7 +3734,8 @@ $TEST_JOBS_RULE
 $MERGE_BASE_RULE
 $HEAD_RULE
 $BEHIND_BASE_RULE
-$DESIGN_RULE"
+$DESIGN_RULE
+$DESIGN_OPTIONS_RULE"
     inputs="Request:
 $bp_request
 
@@ -4313,7 +4372,7 @@ plan_prompt() { # node instructions
 }
 plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다. HM_APPROVAL=auto여도 멈춘다
   local gate="$1" g_presented g_approved files evidence
-  IFS=$'\037' read -r g_presented g_approved <<<"$(state_fields '(.plan_gate // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring))')"
+  IFS=$'\037' read -r g_presented g_approved PAB_NODE <<<"$(state_fields '(.plan_gate // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.pre_approval_bash.node // "")')"
   if [[ "$g_presented" != "$gate" ]]; then
     files="$(plan_changed_files)"
     {
@@ -4327,7 +4386,8 @@ plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다
       --arg h "$({ printf '%s\n' "$gate"; cat "$RUN/brief.md"; } | git hash-object --stdin)" --slurpfile b "$RUN/brief.json"
     g_approved=false
   fi
-  if [[ "$g_approved" != true ]]; then
+  # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다 — 터미널 approve만 받는다.
+  if [[ "$g_approved" != true && -z "$PAB_NODE" ]]; then
     evidence="$(transcript_approval "$(state .presented_at | cut -c1-19)" | head -n 1)"
     [[ -n "$evidence" ]] && record_approval "$evidence" && g_approved=true
   fi
@@ -4337,6 +4397,7 @@ plan_gate() { # gate — 산출물을 보이고 사람의 확정을 기다린다
   fi
   state_set '.status = "waiting_approval"'
   print_brief
+  transcript_ignored_note
   log "waiting for a person at $gate (always, whatever the approval mode): run $RUN_ID"
   exit "$(status_exit_code waiting_approval)"
 }
@@ -4388,7 +4449,7 @@ execute() {
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); see $RUN/unresolved.json" ;;
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -4588,16 +4649,17 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         go handoff ""
         ;;
       brief)
-        local b_label bp_hist bp_request bp_approval bp_source bp_feedback bp_revised bp_start b_out b_checks b_ask
+        local b_label bp_hist bp_request bp_approval bp_source bp_feedback bp_revised bp_start bp_unattended b_out b_checks b_ask b_design b_new=false
         # 프롬프트와 승인 모드 표시에 쓰는 값을 jq 한 번에 읽는다(#640). 에이전트는 상태를 쓰지 않고, policy·request·start_head는 바뀌지 않는다.
         state_vars 'bp_hist=(.history | length)' 'bp_request=.request' 'bp_approval=(.policy.approval // "human")' \
           'bp_source=(.policy.approval_source // "legacy")' 'bp_feedback=(.feedback // "")' \
-          'bp_revised=([.history[] | select(.outcome == "brief_revised")] | length)' 'bp_start=.start_head'
+          'bp_revised=([.history[] | select(.outcome == "brief_revised")] | length)' 'bp_start=.start_head' 'bp_unattended=(.policy.unattended // false)'
         b_label="brief-$bp_hist"
         run_node brief "$b_label" "$(brief_prompt)" "$BRIEF_SCHEMA"
         brief="$RUN/$b_label.out"
         # human은 open_questions, auto는 decisions·needs_human을 낸다. auto에서 예전 형식이 오면 승인 노드가 사람을 기다린다.
         # 사람에게 물을 결정(ask, #716)은 두 모드 공통이고 없던 예전 출력도 받는다. 같은 jq가 결정 수를 낸다 — 결정이 없으면 jq를 더 부르지 않는다.
+        # 같은 jq가 새 화면 시안(design_options, #882) 판정도 낸다: 화면 시나리오가 있고 new_screen이면 new, 형식이 틀리면 gap, 아니면(없는 예전 출력 포함) 빈 값.
         b_ask="$(jq -r 'if (.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
           and ((.open_questions | type) == "array"
             or ((.needs_human | type) == "array" and (.decisions | type) == "array"
@@ -4609,10 +4671,30 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             and all(.options[]; (.key | type) == "string" and (.key | test("^\\S+$")) and (.text | type) == "string")
             and ((.recommended // "") | type) == "string" and ((.rationale // "") | type) == "string" and ((.depends_on // []) | type) == "array")
             and (map(.id) | length) == (map(.id) | unique | length))
-          then (.ask // []) | length else empty end' "$brief" 2>/dev/null || true)"
+          then "\((.ask // []) | length)\u001f\(
+            if ([(.ui_scenarios // [])[] | strings | select(length > 0)] | length) == 0 or (.design_options | type) != "object" or .design_options.new_screen != true then ""
+            else .design_options as $d
+              | if ($d.options | type) == "array" and ($d.options | length) >= 2 and ($d.options | length) <= 3
+                  and all($d.options[]; type == "object" and (.key | type) == "string" and (.key | test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
+                    and (.title | type) == "string" and (.summary | type) == "string")
+                  and ($d.options | map(.key | ascii_upcase) | length) == ($d.options | map(.key | ascii_upcase) | unique | length)
+                  and (($d.recommended // "") as $r | any($d.options[]; .key == $r)) and (($d.reason // "") | type) == "string"
+                then "new" else "gap" end end)" else empty end' "$brief" 2>/dev/null || true)"
         [[ -n "$b_ask" ]] || finish incomplete "brief output does not match the schema ($brief)"
+        b_design="${b_ask#*$'\037'}"
+        b_ask="${b_ask%%$'\037'*}"
+        [[ "$b_design" != new ]] || b_new=true
         cp "$brief" "$RUN/brief.json"
-        [[ "$b_ask" -eq 0 && ! -f "$RUN/decisions.json" ]] || decisions_merge "$brief"
+        if [[ "$b_new" == true && "$bp_unattended" != true ]]; then
+          # 사람이 띄운 실행은 시안 선택을 결정 DESIGN으로 묻는다. 캡처 경로는 결정적이라 그리기 전에 질문을 만든다.
+          jq --arg dd "$RUN/design-options" '.design_options as $d
+            | .ask = [(.ask // [])[] | select(.id != "DESIGN")] + [{id: "DESIGN", question: "새 화면 시안 선택",
+                options: [$d.options[] | {key, text: "\(.title) — \(.summary) (캡처: \($dd)/\(.key).png)"}],
+                recommended: $d.recommended, rationale: ($d.reason // ""), depends_on: []}]' "$brief" >"$RUN/brief-ask.json"
+          decisions_merge "$RUN/brief-ask.json"
+        elif [[ "$b_ask" -gt 0 || -f "$RUN/decisions.json" ]]; then
+          decisions_merge "$brief"
+        fi
         jq -r '.brief + if has("impact") then
             "\n\n## 데이터 출처\n\n" + (if .defensive_fix != true then "방어 수정 아님"
               else (.data_origin // "") + "\n\n처리: " + ({fix_origin: "출처도 함께 고친다", followup: "후속 항목으로 남긴다", none: "없음"}[.origin_action // "none"] // .origin_action) end)
@@ -4633,7 +4715,13 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             then "\n\n## 디자인\n\n방향: " + (if ((.direction // "") | test("\\S")) then .direction else "없음" end)
               + "\n\n재사용할 컴포넌트·토큰:\n" + (if (.reuse // [] | length) > 0 then (.reuse | map("- " + .) | join("\n")) else "없음" end)
               + "\n\n새로 만들 것:\n" + (if (.new // [] | length) > 0 then (.new | map("- " + .) | join("\n")) else "없음" end)
-            else "" end)' "$brief" >"$RUN/brief.md"
+            else "" end)
+          + if $do_new then .design_options as $d
+            | "\n\n## 디자인 시안\n\n" + ($d.options | map("- \(.key) \(.title) — \(.summary) · 캡처: \($do_dir)/\(.key).png · HTML: \($do_dir)/\(.key).html") | join("\n"))
+              + "\n\n추천: \($d.recommended) — \($d.reason // "")"
+              + if $do_auto then "\n\n선택: \($d.recommended) (무인 실행이라 추천 시안을 채택) — \($d.reason // "")\n\n고르지 않은 시안 캡처:\n"
+                  + ([$d.options[] | select(.key != $d.recommended) | "- \($do_dir)/\(.key).png"] | join("\n")) else "" end
+            else "" end' --argjson do_new "$b_new" --argjson do_auto "$bp_unattended" --arg do_dir "$RUN/design-options" "$brief" >"$RUN/brief.md"
         # 사람이 답한 결정은 '결정 기록' 절로 승인 대상(brief_hash)에 들어가고 publish가 PR 본문으로 옮긴다.
         if [[ -f "$RUN/decisions.json" ]]; then
           { printf '%s' "$(<"$RUN/brief.md")"; decisions_record; printf '\n'; } >"$RUN/brief.md.tmp" && mv "$RUN/brief.md.tmp" "$RUN/brief.md"
@@ -4669,27 +4757,75 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           fi
           finish incomplete "the brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
         fi
+        # 새 화면 시안(#882)의 형식이 틀리면(시안 2~3개·key 중복·추천이 key가 아님) 같은 방식으로 다시 요청한다.
+        if [[ "$b_design" == gap ]]; then
+          gap="design_options marks a new screen but does not have 2 to 3 options with unique keys (letters, digits, - or _), a title and summary each, and recommended set to one of the keys"
+          if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
+            state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
+              --arg f "[runner] the brief was rejected: $gap. Give 2 to 3 design options with keys A, B, C and recommend one of them, or set new_screen to false when the screen has a sibling screen to follow."
+            log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
+            continue
+          fi
+          finish incomplete "the brief was rejected after $MAX_BRIEF_REWRITES rewrites ($gap; see $brief)"
+        fi
         # 승인 대상은 Brief 본문(결정 사항 포함)과 검증 명령 전체다. 둘 중 하나라도 바뀌면 이전 승인은 무효다.
         local b_filter='.checks = ([.cli_checks[], $bf_b[0].checks[]] | map(select(length > 0)) | unique)
           | .final_checks = (($bf_b[0].final_checks // []) | map(select(length > 0)) | unique) - .checks
           | .final_checked_tree = null
           | .ui_scenarios = ($bf_b[0].ui_scenarios // [] | map(select(length > 0)))
+          | .design_options = (if $bf_new then $bf_b[0].design_options | {options: [.options[] | {key, title, summary}], recommended, reason: (.reason // "")} else null end)
+          | .design_choice = null
           | .presented_at = $bf_t | .feedback = null | .approval = null' b_at
         b_at="$(now_utc)"
         # 새 검증 명령의 수와 줄(brief_hash 입력)을 쓰기 전에 jq 한 번으로 계산하고(#640), 기록과 brief_hash는 전이(go)나 finish의 쓰기와 함께 쓴다.
         # 끝의 x는 명령 치환이 지우는 마지막 줄바꿈을 지킨다 — 해시 입력은 예전 state 출력과 바이트가 같다.
-        b_out="$(jq -r --slurpfile bf_b "$RUN/brief.json" --arg bf_t "$b_at" "($b_filter) | (.checks | length), .checks[], (.final_checks // [])[]" "$STATE" && printf x)"
+        b_out="$(jq -r --slurpfile bf_b "$RUN/brief.json" --arg bf_t "$b_at" --argjson bf_new "$b_new" "($b_filter) | (.checks | length), .checks[], (.final_checks // [])[]" "$STATE" && printf x)"
         b_checks="${b_out%%$'\n'*}"
         b_out="${b_out#*$'\n'}"
         b_out="${b_out%x}"
-        state_defer "$b_filter" --slurpfile bf_b "$RUN/brief.json" --arg bf_t "$b_at"
+        state_defer "$b_filter" --slurpfile bf_b "$RUN/brief.json" --arg bf_t "$b_at" --argjson bf_new "$b_new"
         state_defer '.brief_hash = $bh_h' --arg bh_h "$({ cat "$RUN/brief.md"; printf '%s' "$b_out"; } | git hash-object --stdin)"
         [[ "$b_checks" -gt 0 ]] \
           || finish incomplete "the brief has no verification command; revise with a check or start again with --check"
-        go brief ""
+        # 새 화면이면 승인 전에 시안을 그린다(#882). 노드가 없는 예전 그래프는 지금 흐름 그대로다.
+        if [[ "$b_new" == true ]] && has_edge brief new_screen; then
+          go brief new_screen
+        else
+          go brief ""
+        fi
+        ;;
+      design_options)
+        # 새 화면 시안(#882): Brief가 고른 시안마다 정적 HTML과 기본 뷰포트·테마 캡처를 저장소 밖 증거 디렉터리에 그린다.
+        # 키별 파일이 이미 모두 있으면(결정 답 뒤 Brief를 다시 쓴 경우) 세션을 띄우지 않는다. 하나라도 빠지면 보지 못한 시안으로 묻지 않는다.
+        local do_dir="$RUN/design-options" do_keys do_missing
+        do_keys="$(state '[.design_options.options[]?.key] | join(" ")')"
+        # shellcheck disable=SC2086  # key는 brief 노드가 [A-Za-z0-9_-]로 검증했다
+        do_missing="$(design_options_missing "$do_dir" $do_keys)"
+        if [[ -n "$do_missing" ]]; then
+          run_node design_options design-options "$CONTEXT
+
+You are the design_options node. Do not edit, create, or delete any file in the repository. The brief below (not approved yet) builds a new screen with no sibling screen and lists its design options in the 디자인 시안 section. Draw every option so a person can choose one before any change is made; do not choose one yourself.
+For each option, write one static HTML mockup of the new screen at $do_dir/<key>.html that follows the option's title and summary and the brief's design section. Use the project's design system tokens and components (docs/design-system.md or the manifest design_system, .ai-harness/docs/ui.md): link or inline the token stylesheet with a path or copy that works from $do_dir, so the mockup looks like the product. Use realistic sample content from the UI scenarios.
+Then open each HTML file in a browser at the default viewport and theme .ai-harness/docs/ui.md declares (chromium at 1440x900 in the light theme when it declares none) and save one full-page capture at $do_dir/<key>.png.
+Keep every file you write, the browser profile, and scratch output under $do_dir or a temporary directory: a new or changed file in the repository stops the run.
+$APP_SERVER_RULE
+Return a short summary: the files you wrote per option and anything you could not draw or capture, with the reason.
+
+Implementation Brief (not approved yet):
+$(<"$RUN/brief.md")"
+          # shellcheck disable=SC2086  # 위와 같다
+          do_missing="$(design_options_missing "$do_dir" $do_keys)"
+        fi
+        if [[ -n "$do_missing" ]]; then
+          go design_options design_options_unverified '.design_options.missing = ($dm | split(" "))
+            | .findings = ["design options not drawn or captured: " + ($dm | split(" ") | join(", ")), "evidence: " + $de] | .needs_user_decision = true' \
+            --arg dm "$do_missing" --arg de "$do_dir"
+        else
+          go design_options design_options_drawn
+        fi
         ;;
       approval)
-        local a_approved a_mode a_presented a_left a_notify a_rewrite a_ref
+        local a_approved a_mode a_presented a_design a_left a_notify a_rewrite a_ref
         # 결정 대기(#716): 결정 목록이 있는 런만 jq로 센다. 모두 답했으면 답을 반영해 Brief를 다시 쓰고, 남았으면 승인 모드와 상관없이 쓰기 노드 전에 멈춘다.
         if [[ -f "$RUN/decisions.json" ]]; then
           IFS=$'\037' read -r a_left a_notify a_rewrite a_ref <<<"$(jq -r --slurpfile ad "$RUN/decisions.json" \
@@ -4701,7 +4837,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           [[ "$a_left" -eq 0 ]] || decisions_wait "$a_notify" "$a_ref"
         fi
         # 승인 여부·모드·Brief를 보인 시각을 jq 한 번에 읽는다. 아래 auto 분기가 상태를 바꾸면 전이하거나 끝나므로 이어지는 판정에 그대로 쓴다.
-        IFS=$'\037' read -r a_approved a_mode a_presented <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at')"
+        IFS=$'\037' read -r a_approved a_mode a_presented a_design PAB_NODE <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at, (.design_options != null), (.pre_approval_bash.node // "")')"
         if [[ "$a_approved" != true && "$a_mode" == auto ]]; then
           # auto는 사람 대신 정책이 승인한다. 사람만 정할 것이 있거나, 결정을 남기지 않은 예전 형식이거나, 그래프가 auto 엣지를 지웠으면 사람을 기다린다.
           if [[ "$(jq '.needs_human // [] | length' "$RUN/brief.json")" -gt 0 ]]; then
@@ -4730,6 +4866,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           else
             print_brief auto >&2
             decisions_apply
+            [[ "$a_design" != true ]] || design_choice_record
             # record_approval과 같은 기록·로그를 전이와 한 번에 쓴다.
             log "approved by auto-policy"
             go approval auto_approved_by_policy '.approval = {source: "auto-policy", at: $t, brief: $b, brief_hash: .brief_hash, recorded_at: $t}' \
@@ -4737,7 +4874,8 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             continue
           fi
         fi
-        if [[ "$a_approved" != true ]]; then
+        # 승인 전 Bash 노드가 돈 실행(#894)은 대화 기록을 읽지 않는다(workspace 멤버 승인 포함) — 터미널 approve만 받는다.
+        if [[ "$a_approved" != true && -z "$PAB_NODE" ]]; then
           local evidence
           evidence="$(transcript_approval "$(printf '%s\n' "$a_presented" | cut -c1-19)" | head -n 1)"
           [[ -n "$evidence" ]] && record_approval "$evidence" && a_approved=true
@@ -4750,28 +4888,35 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         fi
         if [[ "$a_approved" == true ]]; then
           decisions_apply
+          [[ "$a_design" != true ]] || design_choice_record
           go approval user_explicitly_approved
         else
           state_set '.status = "waiting_approval"'
           print_brief
+          transcript_ignored_note
           log "waiting for approval: run $RUN_ID"
           exit "$(status_exit_code waiting_approval)"
         fi
         ;;
       deliver)
-        local before dl_checks dl_commits dl_ui dl_design=""
+        local before dl_checks dl_commits dl_ui dl_choice dl_design=""
         # 다른 세션의 revise 요청(revise-request.json)은 세션 전후에 받는다. 세션을 중간에 끊지 않는다.
         if take_revise_request; then
           go deliver brief_revised
           continue
         fi
         # 프롬프트의 검증 명령·체크포인트 정책·화면 변경 여부를 jq 한 번에 읽는다(#640). 모두 승인 뒤에는 바뀌지 않는다.
-        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)'
+        # 새 화면이면 승인 때 고른 시안(#882)을 그대로 넘긴다. 자유 서술 답은 그 문장을 넘긴다.
+        state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)' \
+          'dl_choice=(.design_choice // null | if . == null then "" elif .key != "" then "Build the chosen design option \(.key) — \(.title) (HTML \(.html), capture \(.png)); do not build the other options."
+            else "The person chose the design of this new screen in their own words: \(.answer // ""). Build that; do not build the other design options unless the answer names one." end)'
         # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
         if [[ "$dl_ui" -gt 0 ]] && dl_design="$(design_screen_skill)"; then
           dl_design="
 This change alters screens: $DESIGN_SCREEN_GUIDE ($dl_design). Read the design system and the sibling screens first (.ai-harness/docs/ui.md and the manifest design_system), reuse existing tokens and components, and create only what the brief's design section lists under new."
         fi
+        [[ -z "$dl_choice" ]] || dl_design+="
+$dl_choice"
         fp_now
         before="$FP"
         run_node deliver deliver "$CONTEXT
@@ -5713,10 +5858,14 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","decisions","needs_human","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","design_options","acceptance_map","decisions","needs_human","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
    "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
+  "design_options":{"type":"object","additionalProperties":false,"required":["new_screen","options","recommended","reason"],
+   "properties":{"new_screen":{"type":"boolean"},"recommended":{"type":"string"},"reason":{"type":"string"},
+    "options":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","title","summary"],
+     "properties":{"key":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"}}}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "decisions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["question","choice","rationale"],
@@ -5729,10 +5878,14 @@ if [[ "$run_approval" == auto ]]; then
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","acceptance_map","open_questions","ask"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","design_options","acceptance_map","open_questions","ask"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
    "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
+  "design_options":{"type":"object","additionalProperties":false,"required":["new_screen","options","recommended","reason"],
+   "properties":{"new_screen":{"type":"boolean"},"recommended":{"type":"string"},"reason":{"type":"string"},
+    "options":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","title","summary"],
+     "properties":{"key":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"}}}}}},
   "acceptance_map":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","covered_by","out_of_scope_reason"],
    "properties":{"criterion":{"type":"string"},"covered_by":{"type":"string"},"out_of_scope_reason":{"type":"string"}}}},
   "open_questions":{"type":"array","items":{"type":"string"}},
@@ -5742,18 +5895,18 @@ else
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}}}}
 EOF
 fi
-# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 내고, feature 전용 디자인 절(design, #881)은 뺀다(#729). 다른 워크플로의 스키마는 그대로다.
+# bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 내고, feature 전용 디자인 절(design, #881)·새 화면 시안(design_options, #882)은 뺀다(#729). 다른 워크플로의 스키마는 그대로다.
 if [[ "$WORKFLOW" == bug-fix ]]; then
-  jq '.required = (.required - ["design"]) + ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
-    | del(.properties.design) | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
+  jq '.required = (.required - ["design", "design_options"]) + ["impact", "defensive_fix", "data_origin", "origin_action", "followups", "cause_location"]
+    | del(.properties.design, .properties.design_options) | .properties += {impact: {type: "string"}, defensive_fix: {type: "boolean"}, data_origin: {type: "string"},
       origin_action: {type: "string", enum: ["fix_origin", "followup", "none"]},
       cause_location: {type: "string", enum: ["production", "tests"]},
       followups: {type: "array", items: {type: "object", additionalProperties: false, required: ["title", "location", "reason"],
         properties: {title: {type: "string"}, location: {type: "string"}, reason: {type: "string"}}}}}' \
     "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"
 fi
-# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
-[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
+# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·새 화면 시안·완료 조건 대응표·결정 묻기는 없다 — 이슈가 아니라 버전·노트를 승인한다).
+[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "design_options", "acceptance_map", "ask"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.design_options, .properties.acceptance_map, .properties.ask) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision"],
@@ -6090,7 +6243,14 @@ case "$CMD" in
     fi
     check_baseline
     # 에이전트의 Bash 도구·codex exec에는 제어 터미널이 없어 여기서 열리지 않는다.
-    (exec 3<>/dev/tty) 2>/dev/null || { printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2; exit "$(status_exit_code waiting_approval)"; }
+    if ! (exec 3<>/dev/tty) 2>/dev/null; then
+      if [[ -n "$PAB_NODE" ]]; then
+        printf 'approve needs a terminal; %s\n' "$(terminal_only_text)" >&2
+      else
+        printf 'approve needs a terminal; in a conversation, type "승인" and run resume\n' >&2
+      fi
+      exit "$(status_exit_code waiting_approval)"
+    fi
     exec 3<>/dev/tty
     print_brief >&3
     printf '\nApprove this and allow file changes? [y/N] ' >&3

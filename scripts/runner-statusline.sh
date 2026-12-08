@@ -6,7 +6,9 @@
 #           끼어 있으면 그 래퍼의 원본에서만 빠진다.
 #           정체를 모르는 래퍼 위에서는 settings를 건드리지 않고 shim을 요약 없는 통과 모드로 둔다.
 #   status  켜짐·꺼짐·통과 모드를 한 줄로 낸다.
-#   render  shim이 부르는 진입점: "요약 | 원래 출력"(하나가 비면 남은 하나만).
+#   render  shim이 부르는 진입점: "요약 | 계정 | 원래 출력"(빈 칸은 빼고 남은 칸만 잇는다).
+#           계정은 지금 세션의 Claude 계정 이메일(#912): ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json의 oauthAccount.emailAddress.
+#           원래 출력에 같은 이메일이 있거나 HM_STATUSLINE_ACCOUNT=0(~/.ai-harness/config > 환경변수)이면 뺀다. 통과 모드에서는 내지 않는다.
 #   refresh shim이 있을 때만 지금 설치 경로로 다시 쓴다(session-start가 부른다 — 플러그인 업데이트로 경로가 바뀐다).
 # settings.json에 플러그인 설치 경로 대신 고정 경로 shim을 넣는 이유는 handsfree와 같다: 업데이트해도 settings를 고칠 필요가 없다.
 set -euo pipefail
@@ -154,8 +156,31 @@ cmd_status() {
   else printf '러너 요약 상태 표시줄: 꺼짐\n'; fi
 }
 
+# HM_STATUSLINE_ACCOUNT: $DATA/config의 그 키(lib.sh hm_load_config와 같은 규칙, 마지막 줄) > 환경변수 > 기본 1. 0이면 끔.
+# render는 30초마다 불리고 lib.sh는 mkdir·마이그레이션 부작용이 있어 source하지 않고 이 키만 읽는다.
+account_enabled() {
+  local v="${HM_STATUSLINE_ACCOUNT:-1}" line="" raw="" config="$DATA/config"
+  local re='^[[:space:]]*(export[[:space:]]+)?HM_STATUSLINE_ACCOUNT=(.*)$' re_quoted='^"([^"]*)"' re_single="^'([^']*)'"
+  if [[ -f "$config" && -r "$config" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ $re ]] || continue
+      raw="${BASH_REMATCH[2]}"
+      if [[ "$raw" =~ $re_quoted || "$raw" =~ $re_single ]]; then v="${BASH_REMATCH[1]}"
+      else v="${raw%%[[:space:]]*}"; fi
+    done <"$config"
+  fi
+  [[ "$v" != "0" ]]
+}
+
+account_email() { # → 지금 세션의 계정 이메일 첫 줄. 읽지 못하면 빈 문자열(오류 출력 없음)
+  local dir="${CLAUDE_CONFIG_DIR:-${HOME:-}}" email=""
+  [[ -n "$dir" && -f "$dir/.claude.json" && -r "$dir/.claude.json" ]] || return 0
+  email="$(jq -r '.oauthAccount.emailAddress? // empty | strings' "$dir/.claude.json" 2>/dev/null || true)"
+  printf '%s' "${email%%$'\n'*}"
+}
+
 cmd_render() {
-  local input base="" summary="" cmd=""
+  local input base="" summary="" account="" cmd="" part out=""
   input="$(cat)"
   [[ ! -f "$ORIG" ]] || cmd="$(<"$ORIG")"
   if [[ -n "$cmd" && "$cmd" != *"$MARK"* ]]; then
@@ -163,9 +188,15 @@ cmd_render() {
   fi
   if [[ ! -f "$DISABLED" ]]; then
     summary="$(bash "$ROOT/templates/workflow-driver/workflow-driver.sh" ps --line 2>/dev/null || true)"
+    if account_enabled; then
+      account="$(account_email)"
+      [[ -z "$account" || "$base" != *"$account"* ]] || account=""
+    fi
   fi
-  if [[ -n "$summary" && -n "$base" ]]; then printf '%s | %s\n' "$summary" "$base"
-  else printf '%s%s\n' "$summary" "$base"; fi
+  for part in "$summary" "$account" "$base"; do
+    [[ -z "$part" ]] || out="${out:+$out | }$part"
+  done
+  printf '%s\n' "$out"
 }
 
 case "${1:-}" in

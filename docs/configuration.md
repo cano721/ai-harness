@@ -117,7 +117,28 @@ HM_TEAM_RULES_REFRESH_HOURS=24   # git 원본을 백그라운드로 다시 받�
 HM_TEAM_RULES_HINT=1             # 0이면 팀 규칙 갱신·미적용 원본 안내를 띄우지 않음
 HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안내(프로젝트당 한 번)를 띄우지 않음
 HM_IMPACT_HINT_DAYS=30
+# HM_STATUSLINE_ACCOUNT=0        # 러너 요약 상태 표시줄(runner-statusline.sh on)에 지금 세션의 Claude 계정 이메일 칸을 붙이지 않음. 기본 1(붙임)
 ```
+
+<a id="keep-awake"></a>
+
+## 덮어도 계속 돌리기 keep-awake (macOS, 선택)
+
+러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
+
+```bash
+bash <plugin>/scripts/setup.sh keep-awake install   # 설치
+bash <plugin>/scripts/setup.sh keep-awake status    # 상태 JSON
+bash <plugin>/scripts/setup.sh keep-awake remove    # 제거
+```
+
+- **왜 pmset인가**: `caffeinate`는 열린 덮개에서의 유휴 잠자기만 막고, 덮개를 닫을 때의 잠자기(외부 모니터 없이)는 막지 못합니다. 이것은 root 권한이 필요한 `pmset -a disablesleep 1`로만 막을 수 있습니다.
+- **허용 범위**: `install`이 `/etc/sudoers.d/ai-harness-keep-awake`에 `/usr/bin/pmset -a disablesleep 0`과 `/usr/bin/pmset -a disablesleep 1` 두 명령만 비밀번호 없이 허용하는 규칙을 둡니다. `visudo -cf`로 먼저 검증하고 통과할 때만 0440 root:wheel로 설치합니다. 첫 줄 `# ai-harness:managed keep-awake`가 표식이며, 표식 없는 같은 이름 파일은 건드리지 않습니다.
+- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`, 모두 끝나면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다.
+- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌아도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리합니다.
+- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다. sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
+- **제거**: `setup.sh keep-awake remove`가 켜 둔 설정을 되돌리고 LaunchAgent와 표식 있는 sudoers 조각을 지웁니다.
+- 고르지 않으면 sudoers·LaunchAgent·`pmset` 호출이 전혀 생기지 않습니다. Linux·Windows는 지원하지 않는다는 안내만 냅니다.
 
 <a id="account-switch"></a>
 
@@ -147,6 +168,7 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
 - 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
 - **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다.
+- **상태 표시줄에 지금 계정 보이기(#912)**: 러너 요약 상태 표시줄(`bash <플러그인>/scripts/runner-statusline.sh on`, setup 8-5b)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. 계정은 `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`의 `oauthAccount.emailAddress`에서 읽으므로 계정 폴더를 바꿔 띄운 세션은 그 계정이 보입니다. 순서는 `러너 요약 | 계정 | 원래 출력`(예: `▶ #7 deliver 4m · 1m 전 | user@example.com | <원래 상태 표시줄>`)이고 빈 칸은 빼며, 원래 출력에 같은 이메일이 이미 있으면 계정 칸을 붙이지 않습니다. 파일이나 계정 필드가 없으면 계정 칸 없이 예전과 같은 줄을 냅니다. 통과 모드(정체를 모르는 래퍼 위에서 `off`한 상태)에서는 요약처럼 계정도 내지 않습니다. 끄려면 `~/.ai-harness/config`에 `HM_STATUSLINE_ACCOUNT=0`을 넣습니다(config에 없으면 같은 이름의 환경변수, 기본 1). 보드 하네스 설정 > 개인의 '상태 표시줄에 지금 계정 보이기' 행이 지금 상태와 켜는 명령을 보입니다.
 
 <a id="account-local"></a>
 
