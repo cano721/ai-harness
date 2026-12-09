@@ -5,7 +5,7 @@
 # detect.kind로 감지기를 고른다. 지금 감지기는 bean 하나다: detect.paths(모듈 하위 */<path> 포함) 아래 detect.extensions 파일에서
 # @Bean 선언 하나(주석 묶음·시그니처·다음 @Bean까지의 본문)를 단위로, detect.type을 반환·생성하고 when_any
 # (primary = @Primary, name:<이름> = 빈 이름)를 하나라도 만족하면 감지한다. 줄·정규식 휴리스틱이고 완전한 파서가 아니다.
-# convention·review_check 문구는 #858 후속 단계(harness-init 생성물 반영)가 쓴다.
+# convention·review_check 문구는 harness-init §4(처음 생성할 때)와 harness-sync-state.sh plan(framework_trap 제안)이 쓴다(#886).
 set -euo pipefail
 
 usage() {
