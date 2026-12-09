@@ -2389,16 +2389,42 @@ repair_covered() { # 현재 finding이 동의받은 수리 범위 안인가
   [[ -f "$RUN/brief.json" && -n "$(state '.brief_hash // ""')" && "$(state '.approval.brief_hash // ""')" == "$(state '.brief_hash // ""')" ]] \
     && jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null
 }
+# review(#895): scope가 낸 검사 명령은 기준(diff_base) 쪽 같은 문서에 독립된 명령으로 있을 때만 믿는다.
+# 후보는 문서의 각 줄(앞뒤 공백·앞의 "- "·"* "·"$ "·뒤의 "  # 주석"을 뺀 것)과 인라인 백틱 구간이고, 완전히 같아야 한다.
+# 부분 일치를 받으면 기준 문서의 긴 명령에서 위험한 앞부분만 잘라 실행시킬 수 있다. 출처가 이상하거나 문서가 없으면 믿지 않는다.
+review_trust_checks() { # diff_base scope-out → 한 줄에 하나씩 {command, source, trusted}
+  local base="$1" item src doc
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    src="$(jq -r '.source' <<<"$item")"
+    doc=""
+    if [[ -n "$src" && "$src" != /* && "$src" != *..* ]]; then
+      doc="$(git -C "$REPO" cat-file blob "$base:$src" 2>/dev/null)" || doc=""
+    fi
+    jq -c --arg d "$doc" 'def trim: gsub("^\\s+|\\s+$"; "");
+      def candidates: ($d | split("\n")[] | trim | sub("^[-*$] "; "") | sub("\\s{2,}#.*$"; "") | trim),
+        ($d | scan("`([^`\n]+)`") | .[0] | trim);
+      (.command | trim) as $c | {command, source, trusted: ($c != "" and $d != "" and any(candidates; . == $c))}' <<<"$item"
+  done <<<"$(jq -c '(.checks // [])[]' "$2")"
+}
+# review 실행 목록 보고(#895): 믿지 않아 실행하지 않는 명령과 빈 실행 목록을 승인 모드와 상관없이 같은 문구로 남긴다.
+review_checks_note() { # 구분자 → 붙일 문구(없으면 빈 문자열)
+  jq -r --arg s "$1" '[(if (.untrusted_checks // [] | length) > 0
+      then "검토 대상 브랜치가 추가한 검사 명령(실행 안 함): " + (.untrusted_checks | map(.source + ": " + .command) | join(", ")) else empty end),
+    (if (.checks // [] | length) == 0 then "실행할 검사 명령 없음(실행 목록이 비어 검사 없이 진행)" else empty end)]
+    | map($s + .) | join("")' "$STATE"
+}
 await_repair() { # node edge
   local node="$1" edge="$2" evidence ar_mode ar_presented
   if ! repair_covered; then
     if [[ "$(state '.awaiting.node // ""')" != "$node" ]] \
       || ! jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null 2>&1; then
       [[ "$(state '.checks | length')" -gt 0 ]] \
-        || finish incomplete "blocking findings need repair, but there is no verification command to run after it; start again with --check"
+        || finish incomplete "blocking findings need repair, but there is no verification command to run after it; start again with --check$(review_checks_note '; ')"
       state_set '.awaiting = {node: $n, edge: $e}' --arg n "$node" --arg e "$edge"
       state '{findings, checks}' >"$RUN/brief.json"
-      state '"## 수리할 blocking finding\n\n" + (.findings | map("- " + (split("\n") | first)) | join("\n"))' >"$RUN/brief.md"
+      { state '"## 수리할 blocking finding\n\n" + (.findings | map("- " + (split("\n") | first)) | join("\n"))'
+        review_checks_note $'\n\n'; } >"$RUN/brief.md"
       state_set '.presented_at = $t | .brief_hash = $h' --arg t "$(now_utc)" \
         --arg h "$({ cat "$RUN/brief.md"; state '.checks[], (.final_checks // [])[]'; } | git hash-object --stdin)"
     fi
@@ -4534,7 +4560,7 @@ execute() {
           fi
           # review 전달 런(.publish 있음)은 아래 공용 요약(PR·원격 CI·병합·병합 뒤 검증)을 낸다.
           if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
-            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')"
+            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')$(review_checks_note '; ')"
           fi
           finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
@@ -4545,7 +4571,7 @@ execute() {
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
           (if .ui_review then "; UI: verified — " + .ui_review.summary
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
-          | map(sub("\\n+\\z"; "")) | join("")')" ;;
+          | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
            finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
@@ -5229,13 +5255,14 @@ $(brief_context)" "$REVIEW_SCHEMA"
         run_node scope scope "$CONTEXT
 
 You are the scope node of the change-review graph. Do not edit any file.
-Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair.
+Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair. For each command give source: the path, relative to the repository root, of the project document you took it from (for example AGENTS.md). Copy each command exactly as that document writes it: the driver runs only commands that appear verbatim in the same document at the review base, so a command the change under review adds is reported and not run.
 target: local when the change under review is the work checked out here (the current branch with its commits and uncommitted changes), pull_request when the request names a pull request or another person's branch, other for anything else (a commit range, a tag, files outside the current branch).
 Return only JSON matching the schema.
 
 Request:
 $(state .request)" "$SCOPE_SCHEMA"
-        jq -e '(.summary | type) == "string" and (.base | type) == "string" and (.files | type) == "array" and (.checks | type) == "array"' \
+        jq -e '(.summary | type) == "string" and (.base | type) == "string" and (.files | type) == "array" and (.checks | type) == "array"
+          and all(.checks[]; type == "object" and (.command | type) == "string" and (.source | type) == "string")' \
           "$RUN/scope.out" >/dev/null 2>&1 || finish incomplete "scope output does not match the schema ($RUN/scope.out)"
         local base diff_base
         base="$(jq -r .base "$RUN/scope.out")"
@@ -5249,10 +5276,12 @@ $(state .request)" "$SCOPE_SCHEMA"
           + "\n\nRequest:\n"' "$RUN/scope.out" >"$RUN/scope.md"
         state .request >>"$RUN/scope.md"
         # review 전달(#701)은 검토 대상이 이 저장소의 작업 브랜치(target local)일 때만이다. 남의 PR·다른 범위면 검토에서 끝난다.
-        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)
+        # 검사 명령은 기준 쪽 문서에 있던 것과 --check로 받은 것만 실행한다(#895). 나머지는 보고만 한다.
+        state_set '.diff_base = $d | .checks = ([.cli_checks[], ($t[] | select(.trusted) | .command)] | map(select(length > 0)) | unique)
+          | .checks as $run | .untrusted_checks = ([$t[] | select((.trusted | not) and (.command | length > 0) and (.command | IN($run[]) | not)) | {command, source}] | unique)
           | if (.review_delivery.eligible // false) and ($s[0].target // "") != "local"
             then .review_delivery = (.review_delivery + {eligible: false, reason: "the scope target is \($s[0].target // "not given"), not the local work branch"}) else . end' \
-          --arg d "$diff_base" --slurpfile s "$RUN/scope.out"
+          --arg d "$diff_base" --slurpfile s "$RUN/scope.out" --argjson t "$(review_trust_checks "$diff_base" "$RUN/scope.out" | jq -sc .)"
         go scope ""
         ;;
       inspect)
@@ -6031,7 +6060,8 @@ EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],
  "properties":{"summary":{"type":"string"},"base":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
-  "checks":{"type":"array","items":{"type":"string"}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
+  "checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","source"],
+   "properties":{"command":{"type":"string"},"source":{"type":"string"}}}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
 EOF
 cat >"$REPORT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["outcome","slug","summary","report","comment"],

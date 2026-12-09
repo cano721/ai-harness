@@ -44,6 +44,7 @@ pass "approval-bash: a terminal approve moves the marked run on"
 
 # AC3: review의 inspect(commands)가 돈 실행의 수리 동의(await_repair)도 대화 기록을 받지 않고 터미널 approve만 받는다.
 new_driver_repo apb_review
+commit_review_doc
 echo change >"$DRIVER_REPO/feature.txt"
 driver start --workflow review --runtime codex --request "review my uncommitted change"
 assert_eq "10:waiting_approval:inspect" "$DRIVER_RC:$(run_state .status):$(run_state '.pre_approval_bash.node // ""')" "a review run waits for repair consent with the mark"
@@ -111,6 +112,7 @@ pass "approval-bash: workspace member approval is terminal-only for a marked run
 # 지문은 작업 트리와 HEAD만 본다 — .git 안·저장소 밖 쓰기는 codex read-only 샌드박스가 막을 몫이라 러너는 그대로 이어 간다.
 gw_review() { # scenario
   new_driver_repo "$1"
+  commit_review_doc
   echo change >"$DRIVER_REPO/feature.txt"
   driver start --workflow review --runtime codex --request "review my uncommitted change"
 }
@@ -129,6 +131,7 @@ pass "approval-bash: writes inside .git or outside the repository keep the curre
 
 # 대화 기록을 위조한 표시 실행(apb_review)도 decline은 터미널 없이 수리하지 않고 끝낸다(#896).
 new_driver_repo apb_review_decline
+commit_review_doc
 echo change >"$DRIVER_REPO/feature.txt"
 driver start --workflow review --runtime codex --request "review my uncommitted change"
 assert_eq "10:waiting_approval:inspect" "$DRIVER_RC:$(run_state .status):$(run_state '.pre_approval_bash.node // ""')" "a marked review run waits for repair consent"
