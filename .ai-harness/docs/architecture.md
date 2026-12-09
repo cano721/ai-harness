@@ -28,6 +28,7 @@ ai-harness는 Claude Code·Codex CLI 공용 플러그인의 **원본 저장소**
 | `vendor/archify/` | `/diagram` 엔진 고정 사본과 `vendor/archify.lock.json`. `scripts/vendor-archify.sh`로만 갱신 | `/diagram` |
 | `evals/` | Skill 평가 과제(`evals/<skill>/<case>/`)와 A/B 통제 실험(`evals/ab/`, `scripts/ab.sh`가 사용) | 메인테이너 |
 | `tests/` | 회귀 테스트: 진입점 `run.sh`(영역 선택·`--changed`·`--lint`), 공용 `lib.sh`, 영역 파일 `<영역>.sh`, `fixtures/` | 로컬·CI |
+| `tla/` | feature 러너(`workflow-driver.sh`·`feature-delivery-graph.json`) TLA+ 모델·설정·고장 변형·`check.sh`, 반례 재현 `tla/replay/`. 개발용 — 배포물·CI 밖. 사용법은 프로젝트 스킬 `feature-runner-model` | 메인테이너 |
 | `docs/design/` | 설계 문서 | 사람 |
 
 ## 이 저장소 자신의 하네스

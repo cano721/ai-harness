@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# #966 재현용 git 래퍼(tla/replay/late-revise.sh가 PATH 앞에 둔다): deliver 세션 출력($RUN/deliver.out)이 생긴 뒤의 git 호출을 세고, REPLAY_FIRE_AT번째 호출 직전에
+# 다른 셸처럼 revise CLI를 한 번 부른다. 러너 코드는 바꾸지 않는다.
+self_dir="$(cd "$(dirname "$0")" && pwd)"
+PATH="${PATH//$self_dir:/}"
+real_git="$(command -v git)"
+state="$(find "$DRIVER_TMP/runs" -path "*repo-late_gap-*" -name state.json 2>/dev/null | head -n 1)"
+if [[ -n "$state" && -s "${state%/state.json}/deliver.out" && ! -e "$REPLAY_LOG.fired" ]]; then
+  n=$(( $(cat "$REPLAY_LOG.count" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" >"$REPLAY_LOG.count"
+  echo "$n git $*" >>"$REPLAY_LOG.calls"
+  if [[ "$n" == "${REPLAY_FIRE_AT:-0}" ]]; then
+    touch "$REPLAY_LOG.fired"
+    rc=0
+    bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$DRIVER_REPO_FOR_REPLAY" >"$REPLAY_LOG.out" 2>&1 || rc=$?
+    echo "$rc" >"$REPLAY_LOG.rc"
+  fi
+fi
+exec "$real_git" "$@"
