@@ -23,9 +23,9 @@ POST /autofix/configure {t, ...} autofix-auto.sh configure로만 개인 설정�
 POST /autofix/setup {t, repo}    그 저장소에서 /ai-harness:autofix setup 세션을 띄움
 POST /autofix/discover {t, provider, site?, org?, hours}  monitor-fetch.sh discover(외부 API) — 버튼으로만, 결과 캐시
 POST /autofix/monitor {t, repo, provider, site?, org?, picks, options?}  캐시한 discover 줄로 만든 monitor를 monitor-fetch.sh save로 씀
-GET  /api/issue-auto?t=...       이슈 감시: issue-auto.sh status·runs(상태·큐·처리 이력·하루 상한). gh를 부르지 않음
+GET  /api/issue-auto?t=...       이슈 감시: issue-auto.sh status·runs(상태·큐·처리 이력·하루 상한·동시 실행 수·사용 중인 칸). gh를 부르지 않음
 POST /api/issue-auto/decide {t, run, decides:[{id, answer|text}], all_recommended?}  결정 답 검증 → issue-auto.sh answer 또는 driver resume(detached)
-POST /api/issue-auto/configure {t, on?, actions?, daily_max?, budget?, authors?, merge?}  issue-auto.sh configure·개인 설정(무인 병합)
+POST /api/issue-auto/configure {t, on?, actions?, daily_max?, concurrency?, budget?, authors?, merge?}  issue-auto.sh configure·개인 설정(무인 병합)
 GET  /guide/changes?t=...        버전 바뀜 안내(#439): 확인한 버전 이후 CHANGELOG 절을 묶어서. 확인 상태가 없으면 현재 버전으로 기록
 POST /guide/changes/seen {t, to} 확인한 버전을 to(화면이 보여 준 버전)로 기록
 GET  /references?t=...           레퍼런스 보드 실행 기록 목록(주제·상태·만든 시각·탭별 개수·폴더 없음·고르기 가능)
@@ -77,7 +77,7 @@ POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 �
 127.0.0.1에만 묶고, 실행마다 새 URL 토큰·Origin·Host(DNS rebinding)를 검사한다. 권한 훅 엔드포인트는 별도 토큰을 쓴다.
 상태 파일은 플러그인 경로가 아니라 $HARNESS_METRICS_DIR/board/에 둔다 — 플러그인이 업데이트돼도 그대로 이어 쓴다.
 """
-import atexit, base64, errno, fcntl, glob, hashlib, json, os, pty, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, termios, threading, time, unicodedata, webbrowser
+import atexit, base64, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, threading, time, unicodedata, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,6 +85,7 @@ from urllib.parse import quote, urlparse, parse_qs
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402  fcntl·pty·termios는 Windows에 없어 쓰는 곳(_attach_send)에서 import한다(#618)
 import groups
 import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
@@ -2394,7 +2395,12 @@ def _pty_write(fd, data, seconds=10.0, out=None):
 
 def _detach(proc):
     """붙은 클라이언트만 끝낸다(세션 프로세스는 따로 산다 — 실측: SIGHUP·SIGTERM·SIGKILL 모두 같은 pid로 이어 감).
-    보드 서버는 SIGHUP을 무시하므로 자식이 그 설정을 물려받아도 끝나게 SIGTERM·SIGKILL로 이어 간다."""
+    보드 서버는 SIGHUP을 무시하므로 자식이 그 설정을 물려받아도 끝나게 SIGTERM·SIGKILL로 이어 간다.
+    Windows에는 SIGHUP·SIGKILL·killpg가 없어 taskkill /T /F(실패하면 Popen.kill)로 끝낸다."""
+    if sys.platform == "win32":
+        hplatform.kill_tree(proc)
+        proc.wait()
+        return
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
@@ -2492,6 +2498,9 @@ def send_to_running_bg(item, text):
 
 
 def _attach_send(item, text, body, short, hint, path):
+    if hplatform.is_windows():  # claude attach를 PTY로 붙이는 길은 POSIX 전용(#618)
+        return hplatform.unsupported("터미널 보내기")
+    import fcntl, pty, termios
     st = _live_status(item)
     if st != "idle":
         return {"ok": False, "message": _status_hint(st, short)}
@@ -3193,7 +3202,7 @@ if __name__ == "__main__":
     if IDLE_EXIT:
         threading.Thread(target=idle_watch, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    hplatform.ignore_sighup()
     if sys.stdout.isatty():  # board.sh가 띄우면 주소는 server.json(0600)으로만 전한다 — 로그에 토큰을 남기지 않는다
         print(url, flush=True)
     if "--no-open" not in sys.argv:

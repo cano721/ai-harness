@@ -18,6 +18,9 @@ Residents는 보드 서버가 아니라 resident_host.py의 호스트 프로세�
 import glob, json, os, queue, re, secrets, signal, subprocess, sys, threading, time, uuid
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
+
 FLAGS = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
          "--permission-prompt-tool", "stdio"]
 KEEP_HOURS = 48  # 끝난 상주 세션 기록을 목록·기록 파일에 두는 시간(work.sh의 BOARD_DONE_HOURS와 같은 기본값)
@@ -235,7 +238,7 @@ class Residents:
         try:
             s.proc = subprocess.Popen([self.claude_bin, *FLAGS, *extra], cwd=s.cwd, env=env, text=True, bufsize=1,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                      start_new_session=True)
+                                      **hplatform.detach_kwargs())
         except OSError as e:
             return f"claude를 띄우지 못함: {e}"
         s.state, s.pending = "busy", {}
@@ -463,6 +466,9 @@ class Residents:
             try:
                 s.proc.wait(timeout=max(0.1, end - time.time()))
             except subprocess.TimeoutExpired:
+                if sys.platform == "win32":
+                    hplatform.kill_tree(s.proc)
+                    continue
                 try:  # 세션은 자기 프로세스 그룹으로 띄웠다(start_new_session) — 도구가 띄운 하위 프로세스까지 함께 끝낸다
                     os.killpg(s.proc.pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError):
@@ -556,7 +562,10 @@ def _epoch(iso):
 
 
 def _alive_with(pid, sid):
-    """그 pid가 아직 살아 있고 명령줄에 이 세션 id가 있는가(재사용된 다른 프로세스 pid는 아니라고 본다)."""
+    """그 pid가 아직 살아 있고 명령줄에 이 세션 id가 있는가(재사용된 다른 프로세스 pid는 아니라고 본다).
+    Windows는 ps가 없고 os.kill(pid, 0)이 Ctrl-C 이벤트라 보지 않는다 — 상주 세션도 띄우지 않는다(#618)."""
+    if hplatform.is_windows():
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
