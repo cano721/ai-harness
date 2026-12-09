@@ -16,6 +16,12 @@
       "mode": "copy"
     },
     {
+      "path": ".ai-harness/workflows/runner-control.md",
+      "level": "standard",
+      "source": "templates/workflow-driver/runner-control.md",
+      "mode": "copy"
+    },
+    {
       "path": ".ai-harness/workflows/implement-feature-driver.sh",
       "level": "standard",
       "kind": "code",

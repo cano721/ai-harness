@@ -33,7 +33,7 @@ echo '[]' >"$AS_SESS"
 # rateLimits.claude의 값은 활성 계정 것이고 주인 표시는 reading이다. select는 기록하고 활성 계정을 옮긴다(사용량 위치도 함께 옮겨진다).
 # terminal send는 기록, read는 화면 fixture. send는 두 곳에 남긴다(#919).
 #  - $AS_LOG: 문구 전송만 `terminal send <핸들> <문구>`로(키 입력 \x1b[B·\x1b[A·\r은 여기 없음).
-#  - $AS_KEYLOG: 모든 전송을 `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|none>`로 —
+#  - $AS_KEYLOG: 모든 전송을 `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|continue|goback|none>`로 —
 #    dialog·cursor는 전송 시점의 화면(계정 확인 창이 떠 있는지, ❯ 줄이 `and continue` 줄인지)이다.
 # 화면 반응: send를 받으면 $screens/<핸들>.on-<kind>.json이 있으면 그 파일로 현재 화면(<핸들>.json)을 교체하고 지운다(한 번만).
 cat >"$AS_BIN/orca" <<EOF
@@ -66,8 +66,8 @@ case "$1 $2" in
     h="$(arg --terminal "$@")"; t="$(arg --text "$@")"; en=0; dlg=0; cur=none; scr="$screens/$h.json"
     for a in "$@"; do [[ "$a" == --enter ]] && en=1; done
     if [[ -f "$scr" ]]; then
-      jq -e '[.result.terminal.tail[]? | select(contains("This session belongs to another account"))] | length > 0' "$scr" >/dev/null && dlg=1
-      cur="$(jq -r '[.result.terminal.tail[]? | select(test("^\\s*❯"))] | (.[0] // "") | if . == "" then "none" elif endswith("and continue") then "copy" else "exit" end' "$scr")"
+      jq -e '[.result.terminal.tail[]? | select(contains("This session belongs to another account") or contains("Copy this session to"))] | length > 0' "$scr" >/dev/null && dlg=1
+      cur="$(jq -r '[.result.terminal.tail[]? | select(test("^\\s*❯"))] | (.[0] // "") | if . == "" then "none" elif endswith("and continue") then "copy" elif contains("Go Back") then "goback" elif (sub("^\\s*❯\\s*"; "") == "Continue") then "continue" else "exit" end' "$scr")"
     fi
     case "$t" in
       $'\r') k=cr ;;
@@ -77,7 +77,8 @@ case "$1 $2" in
       *) k=text; echo "terminal send $h $t" >>"$log" ;;
     esac
     echo "$h kind=$k enter=$en dialog=$dlg cursor=$cur" >>"$keylog"
-    if [[ -f "$screens/$h.on-$k.json" ]]; then mv "$screens/$h.on-$k.json" "$scr"; fi
+    if [[ -f "$screens/$h.on-$k.json" ]]; then mv "$screens/$h.on-$k.json" "$scr"
+      [[ -f "$screens/$h.on-$k.next.json" ]] && mv "$screens/$h.on-$k.next.json" "$screens/$h.on-$k.json"; fi
     echo '{"ok":true,"result":{}}' ;;
   "terminal read")
     h="$(arg --terminal "$@")"
@@ -277,11 +278,13 @@ pass "A7b resume waits for the prompt line and records missing targets"
 AS_ORG_A="00000000-0000-4000-8000-0000000000aa"
 AS_ORG_B="00000000-0000-4000-8000-0000000000bb"
 AS_DLG_MSG="This session belongs to another account"
-# $1=파일 $2=exit(커서가 Exit) | copy(커서가 Copy) | prompt(빈 프롬프트)
+# $1=파일 $2=exit(커서가 Exit) | copy(커서가 Copy) | goback·continue(두 번째 창, 커서가 Go Back·Continue) | prompt(빈 프롬프트)
 as_scr() {
   case "$2" in
     exit) jq -cn --arg m "$AS_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","❯ 1. Exit Claude Code","  2. Copy to b@example.com and continue"]}}}' >"$1" ;;
     copy) jq -cn --arg m "$AS_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","  1. Exit Claude Code","❯ 2. Copy to b@example.com and continue"]}}}' >"$1" ;;
+    goback) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["Copy this session to b@example.com (Example Org)?","  Continue","❯ Go Back"]}}}' >"$1" ;;
+    continue) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["Copy this session to b@example.com (Example Org)?","❯ Continue","  Go Back"]}}}' >"$1" ;;
     *) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["  done.","❯ "]}}}' >"$1" ;;
   esac
 }
@@ -302,7 +305,7 @@ as_dlg_switch() {
 }
 as_kind_count() { grep -c " kind=$1 " "$AS_KEYLOG" || true; }
 # 창이 보이는 화면에서 보낸 --enter·문구, 또는 커서가 Copy 줄이 아닌 화면에서 보낸 \r의 수
-as_dialog_violations() { grep 'dialog=1' "$AS_KEYLOG" | grep -cE 'enter=1|kind=text|kind=cr .*cursor=(exit|none)' || true; }
+as_dialog_violations() { grep 'dialog=1' "$AS_KEYLOG" | grep -cE 'enter=1|kind=text|kind=cr .*cursor=(exit|none|goback)' || true; }
 as_hist_count() { jq -s --arg k "$1" '[.[] | select(.kind == $k)] | length' "$AS_HIST"; }
 as_skip_why() { jq -r --arg t "$1" 'select(.kind == "resume_skip" and (.terminal | endswith($t))) | .reason' "$AS_HIST"; }
 AS_WHY_ORG="다른 조직 계정의 대화라 복사 확인 창을 그대로 둠"
@@ -417,6 +420,92 @@ assert_eq "org=00000000-0000-4000-8000-0000000000aa,None,None,None,None" "$(grep
 assert_eq "dlg_exit=True dlg_copy=True dlg_prompt=None dlg_no_menu=None dlg_no_msg=None" "$(grep '^dlg_' <<<"$AS_G" | tr '\n' ' ' | sed 's/ $//')" "A7g account_dialog tells the dialog from other screens"
 assert_eq "draft_dialog=None draft_prompt='' sess_dialog=True sess_prompt=False sess_unreadable=None" "$(grep -E '^(draft|sess)_' <<<"$AS_G" | tr '\n' ' ' | sed 's/ $//')" "A7g draft ignores the dialog and the session check answers True/False/None"
 pass "A7g organization parsing and dialog detection"
+
+# A7h(#980): 첫 창에서 Copy를 고르면 두 번째 창(`Copy this session to …?`, 커서 Go Back)이 뜬다. Continue로 올려 확인한 뒤에야
+# 문구를 다시 보낸다 — 창이 남은 채 sent로 기록하지 않는다.
+as_dlg_switch 53 "$AS_ORG_A" "$AS_ORG_A"
+AS_H53="$(as_handle 53)"
+as_scr "$AS_SCREENS/$AS_H53.on-text.json" exit
+as_scr "$AS_SCREENS/$AS_H53.on-down.json" copy
+as_scr "$AS_SCREENS/$AS_H53.on-cr.json" goback
+as_scr "$AS_SCREENS/$AS_H53.on-cr.next.json" prompt
+as_scr "$AS_SCREENS/$AS_H53.on-up.json" continue
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "1" "$(as_kind_count down)" "A7h the cursor moves to the Copy line once"
+assert_eq "1" "$(as_kind_count up)" "A7h the cursor moves up to Continue once"
+assert_eq "2" "$(as_kind_count cr)" "A7h one confirm on Copy and one on Continue"
+assert_eq "0" "$(as_dialog_violations)" "A7h no Enter over Exit or Go Back"
+assert_eq "2" "$(as_sends)" "A7h the resume text goes before the dialogs and again after them"
+assert_eq "$AS_H53" "$(jq -r '.resume.sent[]' "$AS_STATE")" "A7h the session is sent"
+assert_eq "0" "$(as_hist_count resume_skip)" "A7h no skip in history"
+pass "A7h the second copy dialog is moved to Continue and confirmed"
+
+# A7i(#980): 보내기 전부터 두 번째 창이 떠 있으면 문구를 창에 보내지 않고 Continue를 고른 뒤 문구를 한 번 보낸다.
+as_dlg_switch 54 "$AS_ORG_A" "$AS_ORG_A"
+AS_H54="$(as_handle 54)"
+as_scr "$AS_SCREENS/$AS_H54.json" goback
+as_scr "$AS_SCREENS/$AS_H54.on-up.json" continue
+as_scr "$AS_SCREENS/$AS_H54.on-cr.json" prompt
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "" "$(as_skip_why 54)" "A7i the second dialog is not read as typed text"
+assert_eq "1" "$(as_kind_count up)" "A7i the cursor moves up to Continue once"
+assert_eq "1" "$(as_kind_count cr)" "A7i one confirm on Continue"
+assert_eq "0" "$(as_dialog_violations)" "A7i nothing is sent over the second dialog but the confirm on Continue"
+assert_eq "1" "$(as_sends)" "A7i the resume text goes once after the dialog is gone"
+assert_eq "$AS_H54" "$(jq -r '.resume.sent[]' "$AS_STATE")" "A7i the session is sent"
+pass "A7i a second dialog that is already up"
+
+# A7j(#980): 두 번째 창이 남으면 sent가 아니고 복사 확인 창 처리 실패 사유를 한 번 남긴다.
+as_dlg_switch 55 "$AS_ORG_A" "$AS_ORG_A"
+AS_H55="$(as_handle 55)"
+as_scr "$AS_SCREENS/$AS_H55.on-text.json" exit
+as_scr "$AS_SCREENS/$AS_H55.on-down.json" copy
+as_scr "$AS_SCREENS/$AS_H55.on-cr.json" goback
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "0" "$(jq '.resume.sent | length' "$AS_STATE")" "A7j not marked sent while the second dialog stays"
+assert_eq "1" "$(as_sends)" "A7j no resume text after the dialog"
+assert_eq "$AS_WHY_FAIL" "$(as_skip_why 55)" "A7j one skip with the failure reason"
+assert_eq "1" "$(as_hist_count resume_skip)" "A7j the reason is noted once"
+assert_eq "0" "$(as_dialog_violations)" "A7j no Enter over Go Back"
+pass "A7j a second dialog that stays is a failure, not a send"
+
+# A7k(#980): 순수 함수·호스트 경계 — account_dialog(두 번째 창).kind, 두 번째 창에서 prompt_text·draft는 None,
+# accept_account_copy는 창이 남으면 False, 첫 창만 보이는 옛 Claude Code 동작(첫 창 선택 뒤 창이 사라짐)은 True.
+as_scr "$AS_SCREENS/$(as_handle 61).json" goback
+as_scr "$AS_SCREENS/$(as_handle 61).on-up.json" continue
+as_scr "$AS_SCREENS/$(as_handle 62).json" exit
+as_scr "$AS_SCREENS/$(as_handle 62).on-down.json" copy
+as_scr "$AS_SCREENS/$(as_handle 62).on-cr.json" goback
+as_scr "$AS_SCREENS/$(as_handle 63).json" exit
+as_scr "$AS_SCREENS/$(as_handle 63).on-down.json" copy
+as_scr "$AS_SCREENS/$(as_handle 63).on-cr.json" prompt
+AS_G2="$(env PATH="$AS_BIN:$PATH" python3 -I -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import account_host_orca as o
+o.SETTLE_TOTAL = 0.5
+o.SETTLE_STEP = 0.1
+def t(name, fn):
+    try:
+        print("%s=%s" % (name, fn()))
+    except Exception as e:
+        print("%s=ERR:%s" % (name, type(e).__name__))
+Q = "Copy this session to b@example.com (Example Org)?"
+second = [Q, "  Continue", "❯ Go Back"]
+t("dlg_kind", lambda: (o.account_dialog(second) or {}).get("kind"))
+t("dlg_second", lambda: json.dumps(o.account_dialog(second), sort_keys=True))
+t("prompt", lambda: o.prompt_text({"tail": second}))
+s = o.OrcaSessions(sys.argv[2])
+t("draft", lambda: s.draft(sys.argv[3]))
+t("accept_second_stays", lambda: s.accept_account_copy(sys.argv[4]))
+t("accept_old", lambda: s.accept_account_copy(sys.argv[5]))
+' "$ROOT/scripts/board" "$AS_BIN/orca" "$(as_handle 61)" "$(as_handle 62)" "$(as_handle 63)" 2>&1)"
+assert_eq "dlg_kind=copy" "$(grep '^dlg_kind=' <<<"$AS_G2")" "A7k the second dialog is kind copy"
+assert_eq "prompt=None" "$(grep '^prompt=' <<<"$AS_G2")" "A7k the cursor on Go Back is not a prompt"
+assert_eq "draft=None" "$(grep '^draft=' <<<"$AS_G2")" "A7k draft ignores the second dialog"
+assert_eq "accept_second_stays=False" "$(grep '^accept_second_stays=' <<<"$AS_G2")" "A7k accept fails while the second dialog stays"
+assert_eq "accept_old=True" "$(grep '^accept_old=' <<<"$AS_G2")" "A7k accept succeeds when only the first dialog existed"
+pass "A7k second dialog detection and accept result"
 
 # A8: `claude agents --json`에 busy 세션이 있고 미루기가 켜져 있으면(보드 세션 파일은 비어 있어도) 30분 안에는 select 0번,
 # 미루기 시작을 30분 전으로 돌리면 1번.

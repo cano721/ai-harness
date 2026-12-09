@@ -1,6 +1,6 @@
 # Fix Bug — ai-harness
 
-노드·전이·수리 한도의 계약은 `.ai-harness/workflows/bug-fix-graph.json`이 단일 출처다. 이 문서는 이 저장소의 프로젝트 사실만 적는다. 러너(`.ai-harness/workflows/workflow-driver.sh --workflow bug-fix`)가 있으면 러너로 실행한다. 실행 중인 런은 `workflow-driver.sh stop [--run <id>]`로만 멈춘다(그 런이 기록한 프로세스만 끈다). `pkill`·`killall`·`pgrep -f` 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다. 러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>]`로 기다린다(도구의 백그라운드 실행으로 돌려 완료 알림을 받는다). `pgrep -f`·명령줄 패턴으로 기다리지 않는다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸린다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)은 `status`에 보이고 `resume`으로 잇는다.
+노드·전이·수리 한도의 계약은 `.ai-harness/workflows/bug-fix-graph.json`이 단일 출처다. 이 문서는 이 저장소의 프로젝트 사실만 적는다. 러너(`.ai-harness/workflows/workflow-driver.sh --workflow bug-fix`)가 있으면 러너로 실행한다. 실행 중인 런을 멈추거나 기다리거나 이을 때는 `.ai-harness/workflows/runner-control.md`를 따르고, stop·wait 전에 그 파일을 Read한다.
 
 ## 1. 증거 수집 (편집 금지)
 
@@ -16,10 +16,12 @@
 ## 3. 회귀 → 수정
 
 - **회귀 테스트는 test-engineer**(영역 파일 `tests/<영역>.sh`의 블록, `bash tests/run.sh <영역>`으로 수정 전 실패 확인), **수정은 developer**(`scripts/`·`skills/`·`templates/` 등). developer는 `tests/**`를 고치지 않는다.
-- 러너의 regression·fix 노드는 대상 영역(`bash tests/run.sh <영역>`)만 돌린다. 전체 회귀(`final_checks`)는 러너가 push하는 런이면 원격 CI(`test` 워크플로)가 최종 관문으로 돌리고, 원격 CI가 없거나 push하지 않는 런만 리뷰가 깨끗해진 뒤 러너가 로컬에서 한 번 돌린다.
+- 러너의 regression·fix 노드가 돌리는 테스트 범위와 전체 회귀를 누가 돌리는지는 4절을 따른다.
 - 리뷰 → 원인별 수정 → 검증 → 재리뷰. 한도는 그래프 수리 한도, 넘거나 제품·환경 판단이 필요하면 사용자에게 넘긴다.
 
 ## 4. 검증 명령 (PR 직전 한 번. 작업 중에는 `bash tests/run.sh --changed`·`--lint`)
+
+러너의 regression·fix 노드는 대상 영역(`bash tests/run.sh <영역>`)만 돌린다. 전체 회귀(`final_checks`)는 러너가 push하는 런이면 원격 CI(`test` 워크플로)가 최종 관문으로 돌리고, 원격 CI가 없거나 push하지 않는 런만 리뷰가 깨끗해진 뒤 러너가 로컬에서 한 번 돌린다.
 
 러너가 모든 검사에 동시 실행 수 `HM_TEST_JOBS`를 넘기고 `-j` 없는 `run.sh`가 그 값을 쓰므로 `-j`를 적지 않는다. 러너 밖에서 병렬로 돌리려면 사람이 `-j N`을 붙인다.
 
