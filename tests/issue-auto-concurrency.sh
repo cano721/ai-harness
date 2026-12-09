@@ -26,9 +26,11 @@ wait_for() { # $1=설명, 나머지=조건 명령(최대 90초 — 병렬 샤드
   find "$IA_DATA/issue-auto" -maxdepth 2 2>/dev/null | sed 's/^/# /' >&2 || true
   fail "timed out waiting: $what"
 }
-idle() { # 살아 있는 칸 lock도 working 기록도 없다
+idle() { # 칸 lock·상태 lock·회차 lock 디렉토리도 working 기록도 없다
+  # pid만 보면 안 된다: worker는 끝에서 hm_release_lock(find -depth -delete)으로 pid 파일부터 지우므로, pid가 사라진 순간에도
+  # lock 디렉토리 정리가 남아 다음 ia_reset의 rm -rf와 겹친다("Directory not empty"). lock은 worker의 마지막 동작이라 디렉토리가 사라질 때까지 기다린다.
   local n=""
-  for n in running.lock running.2.lock running.3.lock running.4.lock; do ! lock_alive "$n" || return 1; done
+  for n in running.lock running.2.lock running.3.lock running.4.lock .state.lock .tick.lock; do [[ ! -e "$IA_DATA/issue-auto/$n" ]] || return 1; done
   [[ "$(count_status working)" == 0 ]]
 }
 started_is() { [[ "$(ev_count started)" == "$1" ]]; }
