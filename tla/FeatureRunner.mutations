@@ -1,0 +1,58 @@
+# 각 mutation은 workflow-driver.sh에 생길 법한 버그 하나를 FeatureRunner.tla에 심고, 그것을 잡아야 할 속성을 적는다.
+# 형식: "mutation <설명>" / "cfg <설정 파일>" / "detects <속성>" / "- <원문 한 줄 조각>" / "+ <바꿀 조각>" (쌍 여러 개 가능)
+# 실행: TLA2TOOLS=<jar> bash tla/check.sh --mutations  — 원본 모델이 통과하는 설정에서 각 mutation이 지정 속성을 깨면 DETECTED.
+
+mutation auto-policy가 needs_human을 보지 않는다 (4941-4942 삭제)
+cfg FeatureRunner.cfg
+detects AutoApprovalSound
+- ELSE IF AutoMode /\ ~nh /\ ~oq /\ ~gap
++ ELSE IF AutoMode /\ ~oq /\ ~gap
+
+mutation auto-policy가 coverage_gap을 보지 않는다 (4944-4960 삭제)
+cfg FeatureRunner.cfg
+detects AutoApprovalSound
+- ELSE IF AutoMode /\ ~nh /\ ~oq /\ gap
++ ELSE IF FALSE
+- ELSE IF AutoMode /\ ~nh /\ ~oq /\ ~gap
++ ELSE IF AutoMode /\ ~nh /\ ~oq
+
+mutation 승인을 brief_hash 비교가 아닌 "승인 기록 있음"으로 본다 (1911·4938의 해시 비교, 4876의 .approval = null 제거)
+cfg FeatureRunner.cfg
+detects WriteOnlyAfterApproval
+- Approved == approval = briefVer /\ approval # 0
++ Approved == approval # 0
+- /\ briefVer' = briefVer + 1 /\ approval' = 0
++ /\ briefVer' = briefVer + 1 /\ approval' = approval
+
+mutation 승인 노드가 승인을 기다리지 않고 deliver로 간다 (4991-4996을 go로 바꿈; run_node 가드는 남아도 노드 도달 자체가 위반)
+cfg FeatureRunner-human.cfg
+detects WriteOnlyAfterApproval
+- ELSE status' = "waiting"
++ ELSE Go("deliver") /\ UNCHANGED status
+- /\ UNCHANGED <<node, dphase, rewrites, approval, approvedVers, autoUnsound>>
++ /\ UNCHANGED <<dphase, rewrites, approval, approvedVers, autoUnsound>>
+
+
+mutation brief 재작성 한도 비교 제거 (4947의 -lt 검사)
+cfg FeatureRunner.cfg
+detects WithinLimits
+- THEN IF rewrites < MaxBriefRewrites
++ THEN IF TRUE
+
+mutation repair 한도 비교 제거 (5379의 -ge MAX_REPAIR)
+cfg FeatureRunner.cfg
+detects WithinLimits
+- /\ IF needsUD \/ attempts >= MaxRepair
++ /\ IF needsUD
+
+mutation repair가 attempts를 올리지 않는다 (5391의 .attempts += 1)
+cfg FeatureRunner.cfg
+detects RunnerStops
+- ELSE /\ attempts' = attempts + 1
++ ELSE /\ attempts' = attempts
+
+mutation sync_base가 횟수를 기록하지 않는다 (3458의 .base_syncs += [...])
+cfg FeatureRunner.cfg
+detects RunnerStops
+- ELSE baseSyncs' = baseSyncs + 1 /\
++ ELSE baseSyncs' = baseSyncs /\
