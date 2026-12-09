@@ -621,10 +621,24 @@ assert_eq "deliver repair" "$(rule_nodes NODE_TEST_RULE)" "deliver and repair pr
 NTR_LINE="$(grep '^NODE_TEST_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh" || true)"
 assert_contains "$NTR_LINE" "foreground" "the node test rule runs changed-area tests in the foreground"
 assert_contains "$NTR_LINE" "background" "the node test rule forbids leaving tests in the background"
-assert_contains "$NTR_LINE" "tests/run.sh <area>" "the node test rule names the per-area test command"
+assert_contains "$NTR_LINE" "\$TEST_SCOPE_RULE" "the node test rule uses the shared changed-area sentence"
+assert_contains "$NTR_LINE" "\$NO_FULL_SUITE_RULE" "the node test rule uses the shared full-regression prohibition"
+assert_contains "$(grep '^TEST_SCOPE_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh" || true)" "tests/run.sh <area>" "the shared changed-area sentence names the per-area test command"
+FRR_LINE="$(grep '^FULL_REGRESSION_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh" || true)"
+assert_contains "$FRR_LINE" "\$TEST_SCOPE_RULE" "the full regression rule reuses the changed-area sentence (#962)"
+assert_contains "$FRR_LINE" "\$NO_FULL_SUITE_RULE" "the full regression rule reuses the prohibition (#962)"
+assert_eq "fix" "$(rule_nodes FULL_REGRESSION_RULE)" "only the fix prompt carries the whole full regression rule; deliver takes the final_checks sentence alone (#962)"
 NTR_REPAIR="$(awk '/You are the repair node/ { on = 1 } on { print } on && /brief_context/ { exit }' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
 assert_contains "$NTR_REPAIR" "the driver itself runs these checks" "the repair prompt tells which checks the driver runs afterwards"
 pass "deliver and repair prompts say who runs the broad regression"
+
+# harness-init은 생성 워크플로 문서 머리에 러너 stop·wait 단락을 다시 쓰지 않고 runner-control.md를 가리키게 하고, 노드의 회귀
+# 규칙 설명은 검증 명령 절 한 곳에만 두고 다른 절은 그 절을 가리키게 한다(#962).
+HI_SKILL="$(<"$ROOT/skills/harness-init/SKILL.md")"
+assert_contains "$HI_SKILL" "단락을 다시 쓰지 않고 \`.ai-harness/workflows/runner-control.md\`를 가리킨다" "harness-init points generated workflow docs to runner-control.md"
+assert_contains "$HI_SKILL" "검증 명령 절 한 곳에만 적고" "harness-init explains the node regression rule in one section"
+assert_contains "$HI_SKILL" "그 절을 가리킨다" "other sections point to the verification section"
+pass "harness-init keeps runner control and regression guidance in one place"
 
 # 디자인 스킬 지도는 Terms 절에서 디자인 용어 8개를 한 줄 정의와 담당 스킬 하나로 정한다(#514).
 # 기존 제품 화면 다듬기는 design-polish가 주도하고 impeccable은 비평 보조로 남으며, 랜딩 보조에 design-references가 있다.

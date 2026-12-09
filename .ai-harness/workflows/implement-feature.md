@@ -1,6 +1,6 @@
 # Implement Feature — ai-harness
 
-노드·전이·수리 한도의 계약은 `.ai-harness/workflows/feature-delivery-graph.json`이 단일 출처다. 이 문서는 그 그래프를 이 저장소에서 실행할 때 쓰는 **프로젝트 사실**만 적는다. 러너(`.ai-harness/workflows/workflow-driver.sh --workflow feature`)가 있으면 러너로 실행한다. 실행 중인 런은 `workflow-driver.sh stop [--run <id>]`로만 멈춘다(그 런이 기록한 프로세스만 끈다). `pkill`·`killall`·`pgrep -f` 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다. 러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>]`로 기다린다(도구의 백그라운드 실행으로 돌려 완료 알림을 받는다). `pgrep -f`·명령줄 패턴으로 기다리지 않는다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸린다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)은 `status`에 보이고 `resume`으로 잇는다.
+노드·전이·수리 한도의 계약은 `.ai-harness/workflows/feature-delivery-graph.json`이 단일 출처다. 이 문서는 그 그래프를 이 저장소에서 실행할 때 쓰는 **프로젝트 사실**만 적는다. 러너(`.ai-harness/workflows/workflow-driver.sh --workflow feature`)가 있으면 러너로 실행한다. 실행 중인 런을 멈추거나 기다리거나 이을 때는 `.ai-harness/workflows/runner-control.md`를 따르고, stop·wait 전에 그 파일을 Read한다.
 
 ## 1. Implementation Brief (승인 게이트)
 
@@ -20,7 +20,7 @@
 2. **Green** — developer가 최소 변경으로 통과시킨다.
 3. **Refactor** — 테스트를 바꾸지 않고 정리, `bash tests/run.sh --changed` 재통과.
 
-러너의 deliver 노드는 Red/Green 대상 영역(`bash tests/run.sh <영역>`)만 돌린다. 전체 회귀(`final_checks`)는 deliver가 직접 돌리지 않는다. 이 저장소는 러너가 push하고 GitHub Actions(`.github/workflows/test.yml`)가 있으므로 원격 CI가 최종 관문이고, 러너는 `final_checks`를 로컬에서 돌리지 않는다(원격 CI가 없거나 push하지 않는 런만 리뷰가 깨끗해진 뒤 로컬에서 한 번 돈다).
+러너의 deliver 노드가 돌리는 테스트 범위와 전체 회귀를 누가 돌리는지는 4절을 따른다.
 
 역할 분리는 작업 위험이 뒷받침할 때만 쓴다. 역할 도구가 없으면 현재 세션에서 페르소나(`.ai-harness/agents/`)를 바꿔 가며 진행한다.
 
@@ -37,7 +37,9 @@ bash tests/run.sh --changed
 bash tests/run.sh --lint
 ```
 
-리뷰가 깨끗해진 뒤 한 번(완료 증거 — PR 직전, Brief의 `final_checks`. 러너가 push하는 런은 원격 CI `test` 워크플로가 같은 전체 회귀·shellcheck를 돌리는 최종 관문이라 러너는 로컬에서 돌리지 않는다):
+러너의 deliver·repair 노드는 Red/Green 대상 영역(`bash tests/run.sh <영역>`)만 돌리고 전체 회귀(`final_checks`)는 직접 돌리지 않는다.
+
+리뷰가 깨끗해진 뒤 한 번(완료 증거 — PR 직전, Brief의 `final_checks`). 이 저장소는 러너가 push하고 GitHub Actions(`.github/workflows/test.yml`)가 있으므로 원격 CI `test` 워크플로가 같은 전체 회귀·shellcheck를 돌리는 최종 관문이고, 러너는 `final_checks`를 로컬에서 돌리지 않는다(원격 CI가 없거나 push하지 않는 런만 리뷰가 깨끗해진 뒤 로컬에서 한 번 돈다):
 
 ```bash
 bash tests/run.sh
