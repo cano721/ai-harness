@@ -109,10 +109,12 @@ bash .ai-harness/workflows/workflow-driver.sh start --workflow release --version
 작업 브랜치나 worktree(`main`·`develop`이 아닌 곳)에서 시작한다. 러너가 `origin/develop`에서 `release/v<version>`을 따고 `scripts/release-prep.sh`(= manifest `release_policy.prepare_cmd`)·`chore: release v<version>` 커밋·검증을 한 뒤, `main`으로 PR을 열고 원격 CI를 기다린다. 그 뒤는 개인 배포 단계(`/ai-harness:setup`의 `HM_DELIVERY_LEVEL`)가 정한다.
 
 - `pr`(기본): PR에서 멈추고 남은 절차(아래 수동 절차의 병합·태그 단계)를 보고에 남긴다.
-- `merge`: merge commit으로 병합 → 병합 커밋 CI → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` ff 명령 보고.
+- `merge`: merge commit으로 병합 → 병합 커밋 CI → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` 동기화 명령 보고(ff, 안 되면 merge commit 병합 PR).
 - `deploy`: 여기에 `scripts/release-verify.sh`(태그의 `release` 워크플로 성공·`origin/main`의 `release.json` 버전)를 더한다.
 
-러너는 `develop`·`main`에 push하지 않는다. 마지막 동기화(`git switch develop && git merge --ff-only origin/main && git push origin develop`)는 보고에 남은 명령을 사람이 실행한다. 이 저장소의 사실은 `.ai-harness/workflows/release.md`에 있다.
+릴리스는 러너가 브랜치를 딴 시점의 `develop`(snapshot)이다. 런 도중 `develop`에 커밋이 들어와도 따라잡지 않고 검증을 다시 돌리지 않으며, 보고와 PR 본문에 snapshot 커밋과 빠진 커밋 수만 남긴다 — 빠진 커밋은 다음 릴리스에 실린다.
+
+러너는 `develop`·`main`에 push하지 않고 동기화 PR도 열지 않는다. 마지막 동기화는 보고에 남은 명령을 사람이 실행한다. `develop`이 그 뒤 움직이지 않았으면 `git switch develop && git merge --ff-only origin/main && git push origin develop`(fast-forward)이고, 움직였으면 main → develop 병합 PR을 **merge commit으로** 넣는다(`gh pr create --base develop --head main --title "chore: sync main into develop after v<version>" …` 뒤 `gh pr merge <PR> --merge`, PR 없이 하려면 `git switch develop && git merge --no-ff origin/main && git push origin develop`). 이 병합이 릴리스 커밋이 지운 `changelog.d/` 조각을 `develop`에서도 지운다. 이 저장소의 사실은 `.ai-harness/workflows/release.md`에 있다.
 
 ### 수동 절차 (대안)
 
@@ -153,10 +155,17 @@ gh api -X PATCH repos/cano721/ai-harness/milestones/<번호> -f state=closed --s
 gh api -X POST repos/cano721/ai-harness/milestones -f title=v<다음 버전> --silent
 ```
 
-마지막으로 `main`을 `develop`에 되돌려 두 브랜치를 맞춘다. 위 merge commit 규칙 덕분에 fast-forward로 끝나야 한다 — 여기서 ff가 거부되면 릴리스를 squash로 머지했다는 뜻이다.
+마지막으로 `main`을 `develop`에 되돌려 두 브랜치를 맞춘다. 릴리스를 딴 뒤 `develop`이 움직이지 않았으면 위 merge commit 규칙 덕분에 fast-forward로 끝난다.
 
 ```bash
 git switch develop && git merge --ff-only main && git push
+```
+
+릴리스를 딴 뒤 `develop`에 커밋이 들어왔으면 ff가 거부된다. 그때는 `main`을 `develop`에 **merge commit으로** 병합한다(squash 금지 — `main`이 `develop`의 조상이 되어야 다음 동기화가 다시 ff로 끝난다). `develop`이 보호 브랜치면 PR로 넣는다. 둘 다 움직이지 않았는데 ff가 거부되면 릴리스를 squash로 머지했다는 뜻이다.
+
+```bash
+gh pr create --base develop --head main --title "chore: sync main into develop after v<version>" --body "..."
+gh pr merge <PR> --merge                   # 또는: git switch develop && git merge --no-ff origin/main && git push
 ```
 
 ### 급한 수정 (hotfix)
