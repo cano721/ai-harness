@@ -5632,6 +5632,25 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     s.append(h, el('p', 'b-line', '아래 여섯 단계가 한 바퀴를 이룹니다. 칩은 사람이 부르는 단계인지 저절로 도는 단계인지를 말합니다.'), ol);
     return s;
   }
+  // 운영 팁(이슈 893): 서버가 검사를 통과한 팁만 내려 준다. 링크는 GitHub의 docs 절을 새 창(앱은 외부 브라우저)으로 연다.
+  function guideTips() {
+    const tips = (SERVER && gdata && gdata.tips) || [];
+    if (!tips.length) return null;
+    const s = el('section', 'ds-stack'); s.setAttribute('aria-labelledby', 'guide-tips');
+    const h = el('h2', 'ds-title', '운영 팁'); h.id = 'guide-tips';
+    const cols = el('div', 'ds-columns ds-columns--even');
+    for (const t of tips) {
+      const c = el('article', 'ds-card'); c.dataset.key = 'tip:' + t.id;
+      const ul = el('ul', 'b-steps');
+      for (const line of t.lines) { const li = el('li', 'b-line'); mdInline(line, li); ul.append(li); }
+      const acts = el('div', 'ds-card__actions');
+      for (const l of t.links) acts.append(textLink('자세히: ' + l.label, l.href));
+      c.append(el('h3', 'ds-card__title', t.title), ul, acts);
+      cols.append(c);
+    }
+    s.append(h, el('p', 'b-line', '자동으로 올라온 PR, 이슈 감시 큐, 러너·가드에 막혔을 때 무엇을 보면 되는지 짧게 모았습니다. 자세한 설명은 각 링크의 문서 절에 있습니다.'), cols);
+    return s;
+  }
   function guideToc(groups) {
     const nav = el('nav', 'b-toc'); nav.setAttribute('aria-label', '기능 묶음 목차');
     const ul = el('ul');
@@ -5720,7 +5739,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (SERVER && gdata && Date.now() - gAt > 60000) loadGuide(true);  // 끝나면 버전 안내도 한 번 다시 받는다
     const sig = guideSig();
     if (!force && board.dataset.gsig === sig && board.childElementCount) return;
-    const out = [...guideChanges(), guideIntro(), guideStart(), guideFlow()];
+    const out = [...guideChanges(), guideIntro(), guideStart(), guideFlow(), guideTips()].filter(Boolean);
     if (!SERVER) out.push(empty('기능 목록은 보드 서버로 열었을 때만 볼 수 있습니다.', '터미널에서 /ai-harness:board로 보드를 여세요.'));
     else if (!gdata) { out.push(...(gerr ? [errorBox('기능 목록을 불러오지 못했습니다', `보드 서버가 기능 목록을 읽지 못했습니다(${gerr}).`, () => { gerr = null; renderAll(); loadGuide(); })] : loading('기능 목록을 불러오는 중'))); if (!gerr) loadGuide(); }
     else if (!(gdata.groups || []).length) out.push(empty('보여 줄 기능을 찾지 못했습니다.', '플러그인 설치가 온전한지 확인하고, 필요하면 플러그인을 다시 설치하세요.'));
