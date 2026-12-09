@@ -1030,4 +1030,51 @@ assert_contains "$auto_doc" "**이어 실행**: 실행 하나가 끝나면" "aut
 assert_contains "$auto_doc" "받아 둔 결정 답" "automation doc names the pending-answer stop"
 pass "docs describe issue-auto chained runs"
 
+# 이미 해결된 이슈(#850): 러너가 무변경(exit 30, incomplete)으로 끝나며 근거 있는 해결 판정을 남기면 failed가 아니라 사람 확인(needs-review)이다.
+ia_resolution() { # $1=이슈 번호 $2=resolution JSON → 무변경 종료 러너로 한 번 돌린다
+  ia_reset
+  ia_mode "$(jq -cn --argjson r "$2" '{exit:30, status:"incomplete", resolution:$r}')"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  assert_eq 1 "$(ia_starts)" "the runner ran for issue $1"
+  local f
+  for f in "$IA_STUB"/runs/*/state.json; do
+    assert_eq incomplete "$(jq -r '.status' "$f")" "the runner ended incomplete without a PR"
+    assert_file "$(dirname "$f")/deliver.out"
+  done
+}
+IA_SHA="$(git -C "$IA_REPO" rev-parse origin/develop)"
+IA_FILE_REF=".ai-harness/harness.json:1"
+IA_GOOD="$(jq -cn --arg sha "$IA_SHA" --arg f "$IA_FILE_REF" '{node:"deliver", already_resolved:true, summary:"이미 반영된 수정이다",
+  evidence:{refs:[$sha, $f], checks:[{command:"bash tests/run.sh core", result:"통과"}]}}')"
+# 근거가 부족하거나 검증되지 않는 판정은 지금처럼 failed다.
+ia_resolution 122 '{"node":"deliver","summary":"x","evidence":{"refs":["feature.txt:1"],"checks":[{"command":"c","result":"r"}]}}'
+assert_eq 'failed|runner_exit_30' "$(ia_rec 122 '| "\(.status)|\(.reason)"')" "a resolution without already_resolved is failed"
+assert_eq '["harness:failed"]' "$(ia_labels 122)" "failed label without the already_resolved key"
+ia_resolution 123 "$(jq -cn '{node:"deliver", already_resolved:true, summary:"x", evidence:{refs:[], checks:[]}}')"
+assert_eq 'failed|runner_exit_30' "$(ia_rec 123 '| "\(.status)|\(.reason)"')" "empty refs and checks are failed"
+ia_resolution 124 "$(jq -cn --arg f "$IA_FILE_REF" '{node:"deliver", already_resolved:true, summary:"x", evidence:{refs:[$f], checks:[]}}')"
+assert_eq 'failed|runner_exit_30' "$(ia_rec 124 '| "\(.status)|\(.reason)"')" "no check is failed"
+ia_resolution 125 "$(jq -cn '{node:"deliver", already_resolved:true, summary:"x", evidence:{refs:["deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"], checks:[{command:"c", result:"r"}]}}')"
+assert_eq 'failed|runner_exit_30' "$(ia_rec 125 '| "\(.status)|\(.reason)"')" "a commit that is not on the base is failed"
+ia_resolution 126 "$(jq -cn '{node:"deliver", already_resolved:true, summary:"x", evidence:{refs:["no/such/file.sh:3"], checks:[{command:"c", result:"r"}]}}')"
+assert_eq 'failed|runner_exit_30' "$(ia_rec 126 '| "\(.status)|\(.reason)"')" "a path that is not on the base is failed"
+assert_eq '["harness:failed"]' "$(ia_labels 126)" "failed label for an unverifiable ref"
+pass "issue-auto keeps failing an unevidenced or unverifiable already-resolved judgment"
+
+ia_resolution 121 "$IA_GOOD"
+assert_eq 'needs-review|already_resolved' "$(ia_rec 121 '| "\(.status)|\(.reason)"')" "an evidenced already-resolved run waits for a person"
+assert_eq '["harness:needs-review"]' "$(ia_labels 121)" "the issue gets needs-review, not failed"
+IA_C="$(<"$IA_STUB/comments-full.log")"
+assert_contains "$IA_C" "이미 반영된 수정이다" "the comment carries the summary"
+assert_contains "$IA_C" "$IA_SHA" "the comment lists the commit ref"
+assert_contains "$IA_C" "$IA_FILE_REF" "the comment lists the path ref"
+assert_contains "$IA_C" "bash tests/run.sh core" "the comment lists the check command"
+assert_contains "$IA_C" "통과" "the comment lists the check result"
+assert_contains "$IA_C" "닫" "the comment asks a person to close the issue"
+assert_contains "$IA_C" "큐는 이슈를 자동으로 닫지 않습니다" "the comment says the queue does not close issues"
+assert_eq 0 "$(grep -c '^issue close' "$IA_STUB/gh.log" || true)" "the queue never closes the issue"
+assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"already_resolved"' "the run log records already_resolved"
+pass "issue-auto sends an evidenced already-resolved run to needs-review without closing"
+
 finish_tests

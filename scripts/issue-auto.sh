@@ -1025,6 +1025,31 @@ failed_text() { # $1=reason $2=exit $3=runner status $4=run id
   [[ -z "$4" ]] || printf '%s\n' "- 런 ID: $4"
   printf '\n%s\n' "자동으로 다시 시도하지 않습니다. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요."
 }
+# 이미 해결된 이슈(#850): 러너가 변경 없이 끝내며 남긴 판정(state.json .resolution)의 근거를 기준 브랜치에서 확인한다.
+# 판정이 true이고 refs·checks가 각각 하나 이상이며 모든 ref가 기준 ref에 있을 때만 통과(0)다. 형식을 모르는 ref도 실패다.
+resolution_verified() { # $1=repo $2=base ref $3=resolution JSON
+  local ref path
+  jq -e '.already_resolved == true and (.evidence.refs | type == "array" and length > 0) and (.evidence.checks | type == "array" and length > 0)
+    and all(.evidence.refs[]; type == "string" and (test("[\r\n]") | not)) and all(.evidence.checks[]; type == "object")' <<<"$3" >/dev/null 2>&1 || return 1
+  while IFS= read -r ref; do
+    if [[ "$ref" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      git -C "$1" merge-base --is-ancestor "$ref" "$2" >/dev/null 2>&1 || return 1
+    elif [[ "$ref" =~ ^(.+):[0-9]+(-[0-9]+)?$ ]]; then
+      path="${BASH_REMATCH[1]}"
+      [[ "$path" != /* && "$path" != -* && "$path" != *..* ]] || return 1
+      git -C "$1" cat-file -e "$2:$path" 2>/dev/null || return 1
+    else
+      return 1
+    fi
+  done <<<"$(jq -r '.evidence.refs[]' <<<"$3")"
+}
+resolved_text() { # $1=resolution JSON $2=run id
+  jq -r --arg id "${2:-(없음)}" '"ai-harness 이슈 감시 큐: 러너가 이 이슈는 이미 해결됐다고 판단해 코드를 바꾸지 않고 끝냈습니다.\n\n"
+    + "- 결론: \(.summary // "" | tostring | gsub("[\r\n]+"; " "))\n- 런 ID: \($id)\n\n"
+    + "근거(기준 브랜치에서 확인함):\n" + (.evidence.refs | map("- `\(.)`") | join("\n")) + "\n\n"
+    + "실행한 검증:\n" + (.evidence.checks | map("- `\(.command // "" | tostring | gsub("[\r\n]+"; " "))` → \(.result // "" | tostring | gsub("[\r\n]+"; " "))") | join("\n")) + "\n\n"
+    + "확인 뒤 이슈를 닫아 주세요. 큐는 이슈를 자동으로 닫지 않습니다."' <<<"$1"
+}
 decision_text() { # $1=exit $2=run id
   local what="사람의 판단이 필요해 멈췄습니다"
   [[ "$1" != 10 ]] || what="Brief 승인을 기다리며 멈췄습니다"
@@ -1035,7 +1060,7 @@ decision_text() { # $1=exit $2=run id
 
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
-  local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" fail="" outcome="" reason="" next="" keep=""
+  local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}'
   local -a args=()
@@ -1166,6 +1191,7 @@ command_worker() {
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
     rstatus="$(jq -r '.status // ""' "$st_file" 2>/dev/null)"
     pr="$(jq -r '.publish.pr_url // "" | if startswith("https://") then . else "" end' "$st_file" 2>/dev/null)"
+    resolution="$(jq -c '.resolution // empty' "$st_file" 2>/dev/null)"
   fi
 
   local usage=""
@@ -1198,6 +1224,10 @@ command_worker() {
     next=needs-review reason="pr_opened"
   elif [[ "$rc" == 10 || "$rc" == 20 ]]; then
     next=needs-decision reason="runner_exit_$rc"
+  elif [[ -z "$pr" && "$rc" == 30 && "$rstatus" == incomplete && -n "$resolution" ]] \
+    && { [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"; resolution_verified "$repo" "$base" "$resolution"; }; then
+    # 근거가 기준 브랜치에서 확인된 "이미 해결됨"은 실패가 아니라 사람 확인이다. 이슈는 닫지 않는다.
+    next=needs-review reason="already_resolved"
   else
     next=failed reason="runner_exit_$rc"
   fi
@@ -1229,6 +1259,7 @@ command_worker() {
       ;;
     needs-review)
       outcome=pr_opened
+      [[ "$reason" != already_resolved ]] || outcome=already_resolved
       if [[ "$gate_on" == true && "$reason" == pr_opened ]]; then
         # clone을 지우기 전에 판정한다 — 내용 조건과 리뷰는 clone의 객체로, pending 저장소는 원본(repo)으로.
         gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file")"
@@ -1244,6 +1275,7 @@ command_worker() {
       else
         set_label "$project" "$repo" "$key" "$id" needs-review
         [[ -z "$gate" ]] || post_comment "$project" "$repo" "$key" "$id" "$(merge_gate_text "$gate_reason" "$pr")"
+        [[ "$reason" != already_resolved ]] || post_comment "$project" "$repo" "$key" "$id" "$(resolved_text "$resolution" "$RUNNER_ID")"
       fi
       ;;
     done)

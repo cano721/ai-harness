@@ -66,7 +66,8 @@ case "$prompt" in *"Revise it with this feedback"*) printf '%s\n' "$prompt" >"$F
 printf '%s\n' "$prompt" >"$FAKE_LOG.$node.prompt"
 # approval auto면 러너가 decisions·needs_human 스키마를 준다. 기본 응답은 받은 스키마를 따른다.
 auto=""
-[[ -n "$schema" ]] && jq -e '.properties.decisions' "$schema" >/dev/null 2>&1 && auto=yes
+# deliver·fix의 해결 판정 스키마(#850)에는 decisions가 없다 — 읽지 않아 jq 호출 수(workflow-jq-budget)를 늘리지 않는다.
+[[ -n "$schema" && "$node" != deliver && "$node" != fix ]] && jq -e '.properties.decisions' "$schema" >/dev/null 2>&1 && auto=yes
 # auto Brief의 완료 조건 대응표: 기본은 요청 하나를 검증 명령에 대응시킨다. uncovered는 대응도 사유도 없는 조건이 하나 있다.
 covered='[{"criterion":"add feature","covered_by":"feature.txt exists (checks)","out_of_scope_reason":""}]'
 uncovered='[{"criterion":"add feature","covered_by":"feature.txt exists (checks)","out_of_scope_reason":""},{"criterion":"CSV export","covered_by":"","out_of_scope_reason":" "}]'
@@ -187,6 +188,8 @@ case "$node:$scenario" in
   # #699: bug_tests_outside는 원인이 테스트라면서 tests/** 밖도 바꾼다. bug_tests_*의 fix는 아무것도 바꾸지 않는다.
   regression:bug_tests_outside) mkdir -p tests; echo 'expect 110' >tests/total.test; echo v0 >feature.txt; printf 'regression test added\n' >"$out" ;;
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
+  # 이미 해결된 이슈(#850): 아무것도 바꾸지 않고 구조화된 판정(JSON)만 출력한다.
+  fix:bug_resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
   fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
@@ -302,6 +305,7 @@ case "$node:$scenario" in
       jq -n --arg c "$check" --arg f "${FAKE_FINAL_CHECK:-}" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[]}
         + if $f == "" then {} else {final_checks:[$f]} end' >"$out"
     fi ;;
+  deliver:resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
   deliver:noop) printf 'nothing\n' >"$out" ;;
   # deliver 세션 도중 다른 세션이 revise한다(#501). 실행당 한 번만, revise 종료 코드를 남긴다.
   # revise_past·revise_ps_blank(#505)는 테스트가 $FAKE_LOG.bin에 둔 가짜 mv·ps를 revise 호출에만 PATH 앞에 건다 —
