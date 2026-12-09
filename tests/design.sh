@@ -791,6 +791,22 @@ assert_contains "$uxl_out" "금지 표현: '로그인' → '접속'" "the local 
 assert_eq 1 "$(grep -c 'product_repo.path' <<<"$uxl_err")" "no product repo warns once"
 pass "ux-writing lint falls back to the local document without the product repo (#445)"
 
+# #955 링크된 worktree(<ws>/worktrees/X-1/acme)에서도 메인 worktree 옆 기획 저장소 정본으로 판정하고 경고를 내지 않는다.
+UXL_WT="$TEST_TMP/uxl-wt"
+mkdir -p "$UXL_WT/acme-product"
+git -C "$UXL_WT/acme-product" init -q
+uxl_doc "$UXL_WT/acme-product/ux-writing/b2b.md" '로그인 → 정본문구' 합니다체
+uxl_commit "$UXL_WT/acme-product"
+uxl_manifest "$UXL_WT/acme" "$UXL_PR_JSON"
+git -C "$UXL_WT/acme" init -q
+uxl_commit "$UXL_WT/acme"
+git -C "$UXL_WT/acme" worktree add -q -b X-1 "$UXL_WT/worktrees/X-1/acme" 2>/dev/null
+uxl_check "$UXL_WT/worktrees/X-1/acme" '로그인'
+assert_eq 1 "$uxl_rc" "worktree scores with the product repo canonical document"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '정본문구'" "worktree applies the main worktree sibling product document"
+assert_eq "" "$uxl_err" "worktree prints no product_repo warning"
+pass "ux-writing lint resolves product_repo from a linked worktree (#955)"
+
 # 드리프트: 정본(기획 저장소)과 로컬 복사본의 공통 절이 다르면 stderr 경고 한 줄, 판정·표·--json은 정본 기준이다.
 uxl_doc "$UXL_PR/acme/.ai-harness/docs/ux-writing.md" '로그인 → 접속' 합니다체
 uxl_check "$UXL_PR/acme" '로그인'

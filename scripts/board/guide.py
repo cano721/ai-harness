@@ -16,6 +16,8 @@
 - 저장소 후보(candidates): Orca 저장소 목록, Claude Code 사용 기록(~/.claude.json의 projects 키 — 경로만 쓰고 값은 쓰지 않는다),
   보드가 아는 저장소를 모아 없는 폴더·git 최상위가 아닌 곳·worktree(.git이 파일)·임시 폴더·홈을 거른다.
   최근 사용 순은 Claude Code 대화 기록 폴더(~/.claude/projects/<경로 슬러그>)의 수정 시각, 없으면 이름순.
+- 운영 팁(#893): guide.json의 "tips"는 {id, title, lines(3~5줄, 줄마다 140자 이하), links:[{label, doc}]}이고 doc은 docs/ 아래 파일과
+  그 파일에 <a id>로 있는 앵커다. coverage()의 "tips"가 어긋남을 알리고, state()는 검사를 통과한 팁만 GitHub 문서 주소로 내려 준다.
 """
 import glob, json, os, re, shutil, subprocess, tempfile
 
@@ -25,6 +27,9 @@ GUIDE = os.path.join(DIR, "guide.json")
 VIEWS = ("list", "list:harness", "list:autofix", "refs", "impact", "settings")
 RUNS = ("global", "repo", "harness", "optional")
 PREFERS = ("unharnessed",)
+DOCS_BASE = "https://github.com/cano721/ai-harness/blob/main/"
+TIP_LINES = (3, 5)
+TIP_LINE_MAX = 140
 
 
 def default_skills_dir():
@@ -95,10 +100,64 @@ def _load(guide_path):
     return out
 
 
+def _tips(guide_path):
+    try:
+        with open(guide_path, encoding="utf-8") as f:
+            tips = json.load(f).get("tips")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [t for t in tips if isinstance(t, dict)] if isinstance(tips, list) else []
+
+
+def _tip_problems(tip, root, seen):
+    """팁 하나의 문제 목록(사유 문자열)."""
+    tid, out = tip.get("id"), []
+    if not isinstance(tid, str) or not tid:
+        out.append("id가 없음")
+    elif tid in seen:
+        out.append("id가 겹침")
+    if not isinstance(tip.get("title"), str) or not tip["title"].strip():
+        out.append("제목이 없음")
+    lines = tip.get("lines")
+    if not isinstance(lines, list) or not TIP_LINES[0] <= len(lines) <= TIP_LINES[1]:
+        out.append("줄 수가 %d~%d개가 아님" % TIP_LINES)
+    elif not all(isinstance(l, str) and l.strip() and len(l) <= TIP_LINE_MAX for l in lines):
+        out.append("빈 줄이나 %d자를 넘는 줄이 있음" % TIP_LINE_MAX)
+    links = tip.get("links")
+    if not isinstance(links, list) or not links:
+        out.append("링크가 없음")
+    for l in links if isinstance(links, list) else []:
+        doc = l.get("doc") if isinstance(l, dict) else None
+        if not isinstance(doc, str) or not doc.startswith("docs/") or ".." in doc.split("/") or not (l.get("label") or "").strip():
+            out.append("링크가 docs/ 아래가 아니거나 이름이 없음: %s" % doc)
+            continue
+        path, _, anchor = doc.partition("#")
+        try:
+            with open(os.path.join(root, path), encoding="utf-8") as f:
+                body = f.read()
+        except OSError:
+            out.append("링크한 파일이 없음: %s" % path)
+            continue
+        if anchor and '<a id="%s">' % anchor not in body:
+            out.append("앵커가 없음: %s" % doc)
+    return out
+
+
+def _check_tips(root, guide_path):
+    """[(팁, 문제 목록)] — 목록이 비면 통과."""
+    seen, out = set(), []
+    for t in _tips(guide_path):
+        out.append((t, _tip_problems(t, root, seen)))
+        if isinstance(t.get("id"), str):
+            seen.add(t["id"])
+    return out
+
+
 def coverage(root=ROOT, guide_path=GUIDE):
     found = scan(root)
     listed = [i.get("id") for g in _load(guide_path) for i in (g.get("items") or [])]
-    return {"unlisted": sorted(set(found) - set(listed)), "stale": sorted(set(listed) - set(found))}
+    tips = [f"{t.get('id') or '?'}: {p}" for t, probs in _check_tips(root, guide_path) for p in probs]
+    return {"unlisted": sorted(set(found) - set(listed)), "stale": sorted(set(listed) - set(found)), "tips": tips}
 
 
 def _cmd(item_id, name, entry):
@@ -208,4 +267,7 @@ def state(root=ROOT, guide_path=GUIDE, launch=None, skills_dir=None):
                                   "summary": _first_sentence(found[k]["description"]), "ask": "",
                                   "cmd": _cmd(k, found[k]["name"], False), "view": None,
                                   "run": None, "runnable": False, "blocked": None, "prefer": None} for k in rest]})
-    return {"ok": True, "groups": groups, "launch": launch or {"home": os.path.expanduser("~"), "repos": []}}
+    tips = [{"id": t["id"], "title": t["title"], "lines": list(t["lines"]),
+             "links": [{"label": l["label"], "href": DOCS_BASE + l["doc"]} for l in t["links"]]}
+            for t, probs in _check_tips(root, guide_path) if not probs]
+    return {"ok": True, "groups": groups, "tips": tips, "launch": launch or {"home": os.path.expanduser("~"), "repos": []}}
