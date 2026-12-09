@@ -513,10 +513,13 @@ DRIVER_SRC="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
 rule_nodes() { awk -v rule="\$$1" 'match($0, /You are the [a-z_]+ node/) { node = substr($0, RSTART + 12, RLENGTH - 17) } $0 == rule { print node }' "$ROOT/templates/workflow-driver/workflow-driver.sh" | sort | paste -sd' ' -; }
 assert_eq "design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
 assert_eq "measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot render prompts prefer a production build"
-assert_contains "$DRIVER_SRC" "the tool's background run, not with &, nohup, or setsid" "the runner rule starts servers in the background run"
-assert_contains "$DRIVER_SRC" "Reuse a server already running for this working tree" "the runner rule reuses a running server"
-assert_contains "$DRIVER_SRC" "stop the whole process group" "the runner rule stops the process group"
-assert_contains "$DRIVER_SRC" "a free port does not mean it stopped" "the runner rule does not trust a free port"
+# 규칙은 결과 조건(그룹이 남지 않음)·러너 확인·nohup/setsid 금지만 담고, 재사용·폴링·종료 절차는 에이전트에 맡긴다(#963).
+APP_SERVER_LINE="$(grep '^APP_SERVER_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
+assert_contains "$APP_SERVER_LINE" "no process group of a server it started is left running" "the runner rule states the end condition"
+assert_contains "$APP_SERVER_LINE" "the driver checks the node's process group after the node ends" "the runner rule says the driver checks"
+assert_contains "$APP_SERVER_LINE" "Do not start a server with nohup or setsid" "the runner rule forbids nohup and setsid"
+assert_contains "$APP_SERVER_LINE" "a free port does not mean it stopped" "the runner rule does not trust a free port"
+case "$APP_SERVER_LINE" in *"Reuse a server"*|*"poll the port"*|*"then KILL"*) fail "the runner rule gives no reuse, polling, or stop procedure" ;; esac
 assert_contains "$DRIVER_SRC" "prefer the project's production build" "the runner rule prefers a production build"
 assert_contains "$DRIVER_SRC" "keep build output in ignored paths" "the runner keeps build output out of the change check"
 pass "ui review server lifecycle"

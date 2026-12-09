@@ -1609,10 +1609,26 @@ run_in_group() { # command... → 그 명령의 종료 코드
   set +m
   state_set '.process.child_pgid = $g | .process.child_lstart = $l' --argjson g "$CHILD_PGID" --arg l "$(proc_lstart "$CHILD_PGID")"
   wait "$CHILD_PGID" || rc=$?
+  # 노드가 띄운 서버처럼 그룹에 남은 프로세스(#435, #963): 기록하고 기록된 그 그룹만 끈다(#495). 남은 게 없으면 상태를 더 읽거나 쓰지 않는다.
+  if kill -0 -- "-$CHILD_PGID" 2>/dev/null; then
+    leftover_group "$CHILD_PGID"
+  fi
   CHILD_PGID=""
   # 끝난 자식 그룹 기록은 다음 상태 쓰기와 함께 지운다. 그 사이에 stop·resume이 보아도 child_alive가 그룹이 없다고 판정한다.
   state_defer 'del(.process.child_pgid, .process.child_lstart)'
   return "$rc"
+}
+# 이끄는 프로세스가 막 끝난 그룹은 거둬지기 전 잠깐 살아 보일 수 있어 한 번 더 보고 판정한다.
+# 노드 이름·라벨은 부른 쪽(run_agent·verify_checks)의 지역 변수다. 기록은 다음 상태 쓰기와 함께 남는다.
+leftover_group() { # pgid
+  local pgid="$1" lg_node="${node:-}" lg_label="${label:-}" cleaned=true
+  sleep 0.2
+  kill -0 -- "-$pgid" 2>/dev/null || return 0
+  log "${lg_label:-${lg_node:-node}} left processes in its process group $pgid after it ended; stopping that group"
+  terminate "-$pgid"
+  ! kill -0 -- "-$pgid" 2>/dev/null || cleaned=false
+  state_defer '.leftover_processes = ((.leftover_processes // []) + [{node: $lg_n, label: $lg_l, pgid: ($lg_g | tonumber), at: $lg_t, cleaned: ($lg_c == "true")}])' \
+    --arg lg_n "$lg_node" --arg lg_l "$lg_label" --arg lg_g "$pgid" --arg lg_t "$(now_utc)" --arg lg_c "$cleaned"
 }
 on_stop_signal() {
   [[ -z "$CHILD_PGID" ]] || terminate "-$CHILD_PGID"
@@ -3894,8 +3910,9 @@ review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
   printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
 }
 
+DESIGN_REVIEW_RULE="Design: Compare the diff with the approved brief's design section (## 디자인: 재사용할 컴포넌트·토큰 is design.reuse, 새로 만들 것 is design.new). A component or token the diff creates in place of one listed under design.reuse, or one it creates that design.new does not list, is a blocking finding; name the file and the list entry in each."
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
-APP_SERVER_RULE="App server: start any server with the tool's background run, not with &, nohup, or setsid inside the command, and poll the port or a health URL with a time limit instead of ending your turn to wait for it. Reuse a server already running for this working tree instead of starting another on the same port. Before you finish, stop the whole process group of every server you started (TERM, a few seconds, then KILL) and confirm no process of that group is left; a free port does not mean it stopped, because dev workers close the port and survive TERM."
+APP_SERVER_RULE="App server: when this node ends, no process group of a server it started is left running; the driver checks the node's process group after the node ends, records what is left, and stops it; a free port does not mean it stopped, because dev workers close the port and survive TERM. Do not start a server with nohup or setsid: that moves it out of the node's process group and past the driver's check."
 # 노드 테스트 규칙의 공통 문장(#962): NODE_TEST_RULE(deliver·repair)과 FULL_REGRESSION_RULE(fix)이 같은 정의를 쓴다.
 TEST_SCOPE_RULE="Run only the tests for the areas you changed (for example bash tests/run.sh <area> where the project has it)"
 NO_FULL_SUITE_RULE="Do not run the full regression suite yourself"
@@ -4749,7 +4766,7 @@ execute() {
 
 You are the diagnose node of the design-polish graph. Do not edit any file. You did not make these screens; critique them independently from the evidence of the baseline measurement, as a first-time user and as a design reviewer holding the project's own rules (the design rule document, its tokens and shared components, the reference screen, .ai-harness/docs/ui.md) first and general interface quality second.
 Evidence: captures in $(state .baseline.evidence_dir) (read the images), the design-audit report $audit_report, and the project checks the driver will run after the fix: $(state '.checks | join(" ; ")').
-Look at every capture for empty bands, horizontal overflow, and clipped or cut-off elements before judging anything else. A full-page capture shows a sticky or fixed element (a sidebar, a header) only where it sits at the top of the page, so its background seems to end at the viewport height; that alone is not a defect (the layout check below already looks at it in the live page).
+Report every empty band, horizontal overflow, and clipped or cut-off element in any capture. A full-page capture shows a sticky or fixed element (a sidebar, a header) only where it sits at the top of the page, so its background seems to end at the viewport height; that alone is not a defect (the layout check below already looks at it in the live page).
 $(polish_layout_text baseline)
 List what to fix as items, most severe first, with ids P1, P2, ... in that order. Each item: severity major (a rule the audit deducted, a broken hierarchy or primary action, unreadable contrast or a missing focus state, a failing project check, a screen that disagrees with its siblings in the rule document, a broken layout at a supported viewport or theme) or minor (everything else worth fixing); a short title; evidence — the capture files that show it and the rule-document section or audit line it breaks (both when they exist); fix — what to change, in tokens and shared components rather than raw values; mechanical — true when a machine check (lint, contrast, token-copy check) could catch it.
 Every layout check issue above is a major item with mechanical true (one item may cover the same issue on several viewports or themes); the fix is checked by the same probe after the fix.
@@ -5156,7 +5173,7 @@ $(<"$RUN/brief.md")"
         # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
         if [[ "$dl_ui" -gt 0 ]] && dl_design="$(design_screen_skill)"; then
           dl_design="
-This change alters screens: $DESIGN_SCREEN_GUIDE ($dl_design). Read the design system and the sibling screens first (.ai-harness/docs/ui.md and the manifest design_system), reuse existing tokens and components, and create only what the brief's design section lists under new."
+This change alters screens: $DESIGN_SCREEN_GUIDE ($dl_design). The result reuses what the brief's design section lists under design.reuse and creates only what it lists under design.new; the review node compares the diff with both lists."
         fi
         [[ -z "$dl_choice" ]] || dl_design+="
 $dl_choice"
@@ -5306,7 +5323,7 @@ $(brief_context)"
 You are the review node of the design-polish graph. Do not edit any file. You did not make this change; judge it only from the evidence, not from the fixer's summary. Do not read the fixer's output (fix-*.out), earlier review verdicts, or state.json in the run directory.
 $(review_run_rule "$r_label")
 Compare the baseline captures in $(state .baseline.evidence_dir) with the captures after the fix in $(state '(.measurements | last).evidence_dir') — every screen, viewport, and theme pair, the sibling screens as closely as the targets — and read both design-audit reports when they exist. The change is git diff $(state .start_head) (including the driver's checkpoint commits).
-Look at each capture first for empty bands (a row or column stretched with no content), horizontal overflow, and clipped or cut-off elements, then for the rest. A defect that was already in the baseline capture is still a defect on a target screen. A full-page capture shows a sticky or fixed element only at the top of the page, so its background seems to end at the viewport height; that alone is not a defect.
+Report every empty band (a row or column stretched with no content), horizontal overflow, and clipped or cut-off element in the captures, along with anything else they show. A defect that was already in the baseline capture is still a defect on a target screen. A full-page capture shows a sticky or fixed element only at the top of the page, so its background seems to end at the viewport height; that alone is not a defect.
 $(polish_layout_text last)
 The driver blocks the pass on its own for every layout check issue on a target screen and for every new one on a sibling screen; you do not need to repeat them, but report what else the captures show.
 remaining: the ids of selected items that are still visible in the captures after the fix. regressions: anything on any captured screen that is worse than its baseline (layout, spacing, hierarchy, contrast, a shared component or token change showing wrong on a screen it was not meant for), each with the capture pair that shows it. new_findings: new major issues the change introduced that are not regressions of a baseline capture. Leave an array empty when you found nothing for it.
@@ -5336,9 +5353,9 @@ Design-audit: baseline $(state '.baseline.audit | if .scored then "\(.total) (A 
           continue
         fi
         # 그래프에 verify 노드가 있으면 검증은 이미 그 노드가 했다. 없으면(feature) 리뷰 전에 이 스크립트가 실행한다.
-        local review_checks_ok=true rv_verified rv_attempts rv_label rv_start rv_request
+        local review_checks_ok=true rv_verified rv_attempts rv_label rv_start rv_request rv_ui rv_design=""
         # 검증 여부·라운드·리뷰 기준·요청을 jq 한 번에 읽는다(#640). attempts는 repair만, start_head·request는 아무도 바꾸지 않는다.
-        state_vars 'rv_verified=(.checks_verified_attempt // -1)' 'rv_attempts=.attempts' 'rv_start=.start_head' 'rv_request=.request'
+        state_vars 'rv_verified=(.checks_verified_attempt // -1)' 'rv_attempts=.attempts' 'rv_start=.start_head' 'rv_request=.request' 'rv_ui=(.ui_scenarios // [] | length)'
         if ! has_node verify; then
           if [[ "$rv_verified" == "$rv_attempts" ]]; then
             state_set '.checks_verified_attempt = null'
@@ -5348,6 +5365,9 @@ Design-audit: baseline $(state '.baseline.audit | if .scored then "\(.total) (A 
         fi
         if [[ "$review_checks_ok" == true ]]; then
           rv_label="review-$rv_attempts"
+          # feature 화면 Brief면 deliver가 받은 결과 조건(design.reuse 재사용·design.new만 생성)을 리뷰가 대조한다(#963). 화면 변경이 없으면 프롬프트는 그대로다.
+          [[ "$WORKFLOW" != feature || "$rv_ui" -eq 0 ]] || rv_design="
+$DESIGN_REVIEW_RULE"
           run_node review "$rv_label" "$CONTEXT
 
 You are the review node. Do not edit any file. Review every change since $rv_start (git diff $rv_start, which includes the driver's checkpoint commits, and untracked files) against the approved brief, including its completion-condition map, and against every completion condition of the original request below and of any issue it quotes or links. The driver already ran the required checks and they passed.
@@ -5358,7 +5378,7 @@ else
   printf 'A blocking finding is incorrect or missing behavior, a regression, security or data risk, or a material scope violation.'
 fi) A completion condition of the original request or a quoted or linked issue that the change does not meet is blocking unless the approved brief put it out of scope with a reason, even when the brief left the condition out. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "$rv_label")
+$(review_run_rule "$rv_label")${rv_design}
 $BULK_READ_RULE
 Return only JSON matching the schema.
 
