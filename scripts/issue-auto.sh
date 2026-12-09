@@ -47,16 +47,19 @@ RUNNER_REL=".ai-harness/workflows/workflow-driver.sh"
 int_env() { local v="${!1:-}"; [[ "$v" =~ ^(0|[1-9][0-9]{0,8})$ ]] && printf '%s\n' "$v" || printf '%s\n' "$2"; }
 # 하루 상한 '제한 없음'은 autofix·harvest와 같은 관례로 1000 이상이다.
 DAILY_UNLIMITED=1000
-DAILY_MAX="$(int_env HM_ISSUE_AUTO_DAILY_MAX 5)"
-TIMEOUT_MIN="$(int_env HM_ISSUE_AUTO_TIMEOUT_MIN 120)"
-(( TIMEOUT_MIN > 0 )) || TIMEOUT_MIN=120
-# 실행당 예산: 'unlimited'면 비운다(감시 안 함). 그 밖의 틀린 값은 기본 10.
-BUDGET_USD="${HM_ISSUE_AUTO_BUDGET_USD:-10}"
-if [[ "$BUDGET_USD" == unlimited ]]; then
-  BUDGET_USD=""
-elif [[ ! "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-  BUDGET_USD=10
-fi
+derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다시 계산한다(설정을 다시 읽은 뒤에도 쓴다).
+  DAILY_MAX="$(int_env HM_ISSUE_AUTO_DAILY_MAX 5)"
+  TIMEOUT_MIN="$(int_env HM_ISSUE_AUTO_TIMEOUT_MIN 120)"
+  (( TIMEOUT_MIN > 0 )) || TIMEOUT_MIN=120
+  # 실행당 예산: 'unlimited'면 비운다(감시 안 함). 그 밖의 틀린 값은 기본 10.
+  BUDGET_USD="${HM_ISSUE_AUTO_BUDGET_USD:-10}"
+  if [[ "$BUDGET_USD" == unlimited ]]; then
+    BUDGET_USD=""
+  elif [[ ! "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    BUDGET_USD=10
+  fi
+}
+derive_limits
 POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
 [[ "$POLL_SECONDS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || POLL_SECONDS=5
 # 어댑터 candidates는 오름차순 앞 100건을 돌려준다. 꽉 찬 페이지인지 볼 때 쓴다.
@@ -1194,13 +1197,23 @@ command_worker() {
 }
 
 # 받아 둔 결정 답이 있거나 사용자가 다시 작업 중이면 잇지 않는다 — 다음 정기 회차가 결정 답을 새 런보다 먼저 띄운다.
+# 부모(tick·backfill-due)가 내보낸 환경 값은 낡았을 수 있다(끈 뒤에도 남는다). 설정 파일을 다시 읽어 판단한다.
+# 이어 띄우는 worker는 이 환경을 물려받으므로 새 설정을 본다.
 chain_next() {
-  local rows=""
+  local rows="" key=""
+  for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
+    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES; do
+    unset "$key"
+  done
+  hm_load_config "$HM_DATA_DIR/config"
+  derive_limits
   [[ "${HM_ISSUE_AUTO:-0}" == "1" && -z "${HM_HARVEST_RUNNING:-}" && -z "${HM_INTERNAL_SESSION:-}" ]] || return 0
   ! hm_recently_active "${HM_IDLE_MINUTES:-0}" || return 0
-  state_get | jq -e '[.issues // {} | .[] | select(.status == "needs-decision" and (.resume_args // "") != "")] | length == 0' >/dev/null || return 0
   rows="$(allowed_rows)"
-  [[ -z "$rows" ]] || launch_next "$rows"
+  [[ -n "$rows" ]] || return 0
+  state_get | jq -e --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | .[]
+    | select(.status == "needs-decision" and (.resume_args // "") != "" and ((.project // "") | IN($ps[])))] | length == 0' >/dev/null || return 0
+  launch_next "$rows"
 }
 
 # ── 조회 ─────────────────────────────────────────────────────────────────────

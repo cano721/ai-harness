@@ -985,6 +985,45 @@ assert_eq working "$(ia_rec 42 .status)" "the claimed record is left to its owne
 assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"claimed"' "the lost claim is recorded"
 pass "issue-auto claims a queued record before launching"
 
+# C9(#900) 첫 실행 중 사용자가 끄면(config에서 HM_ISSUE_AUTO 줄 삭제) 부모 환경이 남아 있어도 잇지 않는다.
+ia_reset
+cat >"$IA_STUB/off-hook.sh" <<EOF
+grep -v '^HM_ISSUE_AUTO=' "$IA_DATA/config" >"$IA_DATA/config.new" && mv "$IA_DATA/config.new" "$IA_DATA/config"
+EOF
+ia_mode "$(jq -cn --arg h "bash $IA_STUB/off-hook.sh" '{exit:0, status:"done", pr:"https://github.com/acme/svc/pull/7", hook:$h}')"
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "turning issue-auto off during a run stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue stays queued"
+pass "issue-auto chain re-reads config and stops when turned off"
+
+# C10(#900) 첫 실행 중 허용 저장소 목록에서 빠지면 잇지 않는다.
+ia_reset
+cat >"$IA_STUB/off-hook.sh" <<EOF
+grep -v '^HM_ISSUE_AUTO_REPOS=' "$IA_DATA/config" >"$IA_DATA/config.new" && mv "$IA_DATA/config.new" "$IA_DATA/config"
+EOF
+ia_mode "$(jq -cn --arg h "bash $IA_STUB/off-hook.sh" '{exit:0, status:"done", pr:"https://github.com/acme/svc/pull/7", hook:$h}')"
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "removing the repo during a run stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue stays queued"
+pass "issue-auto chain re-reads the allowed repos"
+
+# C11(#900) 첫 실행 중 하루 상한을 1로 낮추면 잇지 않는다.
+ia_reset
+cat >"$IA_STUB/off-hook.sh" <<EOF
+echo 'HM_ISSUE_AUTO_DAILY_MAX=1' >>"$IA_DATA/config"
+EOF
+ia_mode "$(jq -cn --arg h "bash $IA_STUB/off-hook.sh" '{exit:0, status:"done", pr:"https://github.com/acme/svc/pull/7", hook:$h}')"
+ia_issue 41 alice "" "$ACC" "2026-11-02T00:00:00Z"
+ia_issue 42 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "lowering the daily max during a run stops the chain"
+assert_eq queued "$(ia_rec 42 .status)" "the next issue stays queued"
+pass "issue-auto chain re-reads the daily max"
+
 # C8(#900) 문서: 이슈 감시 절에 이어 실행 동작이 있다.
 auto_doc="$(sed -n '/^## 이슈 감시 큐/,/^## /p' "$ROOT/docs/automation.md")"
 assert_contains "$auto_doc" "**이어 실행**: 실행 하나가 끝나면" "automation doc describes chained runs"
