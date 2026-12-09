@@ -15,6 +15,8 @@ export IA_STUB
 cat >"$IA_STUB/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$IA_STUB/gh.log"
+# gh-hook: 호출 인자를 받는 테스트용 끼움 지점(예: 선행 조회 중 다른 쪽이 기록을 가져가는 경쟁 재현).
+[[ ! -f "$IA_STUB/gh-hook" ]] || bash "$IA_STUB/gh-hook" "$@"
 DB="$IA_STUB/issues.json"
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
@@ -97,6 +99,9 @@ issue set_state "$ref" working
 trace
 c="$(mode cost)"
 printf '{"type":"result","total_cost_usd":%s}\n' "${c:-0}" >"$run/deliver.json"
+# usage: 결과 줄이 사용량 한도로 끝난다. hook: 실행 중에 돌릴 셸 명령(예: 다른 무인 실행의 한도 기록 남기기).
+[[ "$(mode usage)" != true ]] || echo '{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","total_cost_usd":0}'
+[[ -z "$(mode hook)" ]] || bash -c "$(mode hook)"
 status="$(mode status)"; code="$(mode exit)"; pr="$(mode pr)"
 if [[ "$(mode hang)" == true ]]; then
   for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
@@ -153,7 +158,7 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count,gh-hook}
   rm -rf "$IA_DATA/auto-merge"
   touch "$IA_STUB/gh.log" "$IA_STUB/runner.log" "$IA_STUB/comments.log" "$IA_STUB/gh-labels"
   printf '[]\n' >"$IA_STUB/issues.json"
