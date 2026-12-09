@@ -596,14 +596,18 @@ def _lock(d, wait=0.0):
 
 def note_manual(accounts, active, st, d, now):
     """지난 실행의 활성 계정(active_seen)과 지금이 다르면 사람이 직접 바꾼 것 — 최소 유지 시간을 이 시각부터 잰다(#819 규칙 3).
-    실행기의 select는 곧바로 active_seen을 옮기므로 여기에 걸리지 않는다. 첫 실행(active_seen 없음)은 기록만 한다. 재개는 보내지 않는다."""
+    실행기의 select는 곧바로 active_seen을 옮기므로 여기에 걸리지 않는다. 첫 실행(active_seen 없음)은 기록만 한다. 재개는 보내지 않는다.
+    직접 전환이면 {"prev": 이전 계정(없으면 None), "to": 새 계정(없으면 None)}을, 아니면 None을 돌려준다(#947 감시)."""
     seen = st.get("active_seen")
+    manual = None
     if isinstance(active, str) and isinstance(seen, str) and active != seen:
         st["manual_switch_at"] = now
         acct = next((a for a in accounts if a["id"] == active), None)
         record({"kind": "manual", "to": display(acct["name"], acct) if acct else None}, d)
+        manual = {"prev": next((a for a in accounts if a["id"] == seen), None), "to": acct}
     if isinstance(active, str):
         st["active_seen"] = active
+    return manual
 
 
 def _run_locked(cfg, host, d, now):
@@ -620,7 +624,7 @@ def _run_locked(cfg, host, d, now):
         pass
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
-    note_manual(accounts, active, st, d, now)
+    manual = note_manual(accounts, active, st, d, now)
     primary = find_account(accounts, cfg.get("primary"))
     if primary and _known(primary) and _ts(primary.get("usage_resets_at")) is not None:
         st["primary_resets_at"] = primary["usage_resets_at"]
@@ -643,7 +647,8 @@ def _run_locked(cfg, host, d, now):
                 return 0
         cur = next((a for a in accounts if a["id"] == active), None)
         if host.provider.select(target["id"]):
-            st.update({"last_switch_at": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None, "active_seen": target["id"]})
+            st.update({"last_switch_at": now, "watch_since": now, "switch_id": uuid.uuid4().hex[:12], "defer_since": None,
+                       "active_seen": target["id"]})
             if primary and target["id"] == primary["id"]:
                 st["primary_resets_at"] = None
             st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
@@ -664,10 +669,18 @@ def _run_locked(cfg, host, d, now):
                 st["no_target"] = key
         elif why != "최소 유지 시간 안":
             st["no_target"] = None
+    watch = switched and cfg["resume"] and controller and _watches_dialogs(controller)
+    if manual and not switched and cfg["resume"] and controller and _watches_dialogs(controller):
+        # 직접 전환: Orca가 세션을 다시 띄우므로 재개 문구는 없고(targets 빈 목록) 확인 창 감시만 띄운다. last_switch_at은 그대로 둔다(#947).
+        prev, to = manual["prev"], manual["to"]
+        st.update({"switch_id": uuid.uuid4().hex[:12], "watch_since": now})
+        st["resume"] = {"switch_id": st["switch_id"], "targets": [], "sent": [], "skipped": {},
+                        "from_org": prev.get("org") if prev else None, "to_org": to.get("org") if to else None}
+        watch = True
     if cfg["resume"] and controller and st.get("switch_id") and not switched:
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
-    if switched and cfg["resume"] and controller and _watches_dialogs(controller):
+    if watch:
         spawn_owner_watch(st["switch_id"], d)
     return 0
 
