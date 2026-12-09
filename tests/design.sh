@@ -465,6 +465,25 @@ assert_contains "$UX_PARTICLE_OUT" "| text:1 | 결과에 대한 안내 |" "a for
 assert_contains "$UX_PARTICLE_OUT" "| text:2 | 안내를 통해 확인해요 |" "every --text is checked, not only the last"
 assert_contains "$UX_PARTICLE_OUT" "| text:3 | 이것뿐만 아니라 저것도요 |" "뿐만 아니라 after a noun is found"
 assert_contains "$UX_PARTICLE_OUT" "결정적 위반 3건" "a word that only contains the letters (대한민국) is not a finding"
+# 금지 표현 절의 어미 표현은 앞말에 붙어 나와도 잡고 화살표가 있으면 붙은 꼴로 고친다. 용어집 단어는 다른 낱말 안에서 잡지 않는다.
+printf '%s\n' '## 용어집' '| 개념 | 표준어 | 금지어 | 비고 |' '|---|---|---|---|' '| 회원 | 회원 | 유저 | |' \
+  '## 금지 표현' '- 되어졌어요 → 됐어요' '- 하시겠어요' '- 해드릴게요' '- 하실 수 있습니다' >"$UX_ROOT/ending.md"
+set +e; UX_ENDING_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc ending.md \
+  --text '이력서가 저장되어졌어요' --text '삭제하시겠어요?' --text '확인해드릴게요' --text '다운로드하실 수 있습니다' --text '슈퍼유저 권한이에요')"; set -e
+assert_contains "$UX_ENDING_OUT" "| text:1 | 이력서가 저장되어졌어요 | 이력서가 저장됐어요 |" "an attached ending in 금지 표현 is found and replaced in place"
+assert_contains "$UX_ENDING_OUT" "| text:2 | 삭제하시겠어요? |" "하시겠어요 after a verb stem is found"
+assert_contains "$UX_ENDING_OUT" "| text:3 | 확인해드릴게요 |" "해드릴게요 after a verb stem is found"
+assert_contains "$UX_ENDING_OUT" "| text:4 | 다운로드하실 수 있습니다 |" "하실 수 있습니다 after a noun is found"
+assert_contains "$UX_ENDING_OUT" "결정적 위반 4건" "a glossary word inside another word (슈퍼유저) is still not a finding"
+# 명사 항목은 금지 표현·금지어 절에서도 다른 낱말 안(슈퍼유저·본인확인·자동실패)을 잡지 않는다.
+for UX_SEC in '금지 표현' '금지어'; do
+  printf '%s\n' "## $UX_SEC" '- 유저 → 회원' '- 확인 → 보기' '- 실패' '- 되어졌어요 → 됐어요' >"$UX_ROOT/noun.md"
+  set +e; UX_NOUN_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc noun.md \
+    --text '슈퍼유저 권한이에요' --text '본인확인을 해요' --text '자동실패해요' --text '유저를 찾아요' --text '저장되어졌어요')"; set -e
+  assert_contains "$UX_NOUN_OUT" "| text:4 | 유저를 찾아요 | 회원을 찾아요 |" "a standalone noun in $UX_SEC is still replaced"
+  assert_contains "$UX_NOUN_OUT" "| text:5 | 저장되어졌어요 | 저장됐어요 |" "an ending item in $UX_SEC still attaches to the stem"
+  assert_contains "$UX_NOUN_OUT" "결정적 위반 2건" "a noun item in $UX_SEC does not match inside 슈퍼유저·본인확인·자동실패"
+done
 UX_EXTRACT_OUT="$(python3 "$UX_LINT" extract --root "$UX_ROOT")"
 assert_contains "$UX_EXTRACT_OUT" "해요체 문장" "extract reports the ending style split for the builder"
 assert_contains "$UX_EXTRACT_OUT" "a.tsx:" "extract lists copy with its location"

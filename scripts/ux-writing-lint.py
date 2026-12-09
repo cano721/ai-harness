@@ -363,11 +363,16 @@ JOSA_HEAD = re.compile(r"(으로|이랑|을|를|이|가|은|는|과|와|랑|로)
 PARTICLE_HEAD = re.compile(r"^(?:에서|에게|으로|뿐만|에|를|을|와|과|로|의|뿐)\s")
 
 
-def term_pattern(bad):
+# 어미·보조 용언으로 시작하는 금지 표현('되어졌어요', '하시겠어요', '해드릴게요')도 늘 앞말에 붙어 나온다. 명사 항목('유저', '확인')은 해당하지 않는다.
+ENDING_HEAD = re.compile(r"^(?:되어|되었|됐|돼|하시|하실|해드|해주|해 주|드리|드려|시겠|어졌|여졌)")
+
+
+def term_pattern(bad, origin="용어집"):
     """판정과 치환이 함께 쓰는 금지어 경계. 한글은 앞에 한글이 없고 뒤에는 조사·어미만, 영문은 영숫자 경계.
-    조사로 시작하는 금지 표현은 앞말에 붙어 나오므로 앞 경계를 보지 않는다."""
+    명사 항목은 용어집이든 금지 표현 절이든 다른 낱말 안에 든 글자(회원 ⊄ 회원가입, 유저 ⊄ 슈퍼유저)를 잡지 않도록 앞 경계를 지킨다.
+    조사(PARTICLE_HEAD)·어미·보조 용언(ENDING_HEAD)으로 시작하는 표현은 어느 절이든 앞말에 붙어 나오므로 앞 경계를 보지 않는다."""
     if HANGUL.search(bad):
-        head = "" if PARTICLE_HEAD.match(bad) else r"(?<![가-힣])"
+        head = "" if PARTICLE_HEAD.match(bad) or ENDING_HEAD.match(bad) else r"(?<![가-힣])"
         return re.compile(head + re.escape(bad) + r"(" + TERM_SUFFIX + r")(?![가-힣])", re.I)
     # Python의 \b는 한글도 단어 글자로 봐서 'CV를'을 놓친다. 영숫자만 경계로 본다.
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(bad) + r"(?![A-Za-z0-9_])(" + TERM_SUFFIX + r")", re.I)
@@ -409,7 +414,7 @@ def check_segment(seg, rules):
     found = []
     matches = []
     for bad, good, origin in rules["terms"]:
-        matches.extend((m.start(), m.end(), bad, good, origin) for m in term_pattern(bad).finditer(seg))
+        matches.extend((m.start(), m.end(), bad, good, origin) for m in term_pattern(bad, origin).finditer(seg))
     # 겹치면 먼저 시작하고 더 긴 금지어 하나만: '스카웃 제안'이 '스카웃'을 덮는다.
     chosen = {}
     last_end = -1
@@ -421,7 +426,7 @@ def check_segment(seg, rules):
     for (bad, good, origin), starts in chosen.items():
         fix = ""
         if good:
-            fix = term_pattern(bad).sub(
+            fix = term_pattern(bad, origin).sub(
                 lambda m: good + fix_suffix(good, m.group(1)) if m.start() in starts else m.group(0), seg)
         rule = f"{origin}: '{bad}'" + (f" → '{good}'" if good else " 사용 금지")
         found.append((fix, rule))
