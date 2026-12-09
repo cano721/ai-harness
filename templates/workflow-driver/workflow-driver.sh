@@ -137,6 +137,9 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
           resume·approve·revise는 에이전트를 부르기 전에 러너가 멈춘 때의 기준점(HEAD·작업 트리)과 지금을 대조한다.
           바뀌었으면 차이와 남은 검사를 보이고 20으로 멈춘다. 바뀐 것을 이 실행에 넣을 때만 --accept-changes로 기준점을 옮긴다.
           끝난 실행은 기록된 결과를 그대로 두고, approve가 막힌 실행은 승인 대기로 남는다(둘 다 state의 baseline_warning에 남고 status가 보인다)
+  decline [--run <id>] [--reason "<사유>"]              review 수리 동의를 기다리는 실행을 수리하지 않고 끝낸다. 그때까지의 finding을 unresolved.json에 남기고
+                                                        사유(기본 "declined with the decline command")와 함께 user_decision(20)으로 끝난다. 터미널이 없어도 된다.
+                                                        수리 동의 대기가 아닌 실행(Brief 승인 대기·실행 중·끝난 실행)은 상태를 바꾸지 않고 2
   status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
@@ -288,7 +291,7 @@ fi
 
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon ]] || { printf -- '--reason is an option of stop and abandon\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline ]] || { printf -- '--reason is an option of stop, abandon and decline\n' >&2; exit 2; }
 # abandon(#431)은 사유가 이력·지표의 근거라 빈 사유를 받지 않는다. 상태를 읽기 전에 본다.
 [[ "$CMD" != abandon || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs --reason "<why this run is not continued>"\n' >&2; exit 2; }
 # 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
@@ -2218,6 +2221,7 @@ EOF
 
 == 다음 ==
 수리: $how. 위 finding을 고치고 검증·재검토까지 이어 간다
+수리하지 않기: decline --run $RUN_ID [--reason "<사유>"] — 수리하지 않고 위 finding을 검토 결과로 남기고 끝낸다
 수리하지 않으면 여기서 끝난다: 위 finding이 검토 결과다
 EOF
     workspace_hint
@@ -2531,6 +2535,8 @@ route_review() { # node
     # 화면 검증 노드가 없는 그래프(동기화 전)로는 화면을 검증할 수 없다. 코드가 끝났어도 done이 아니다.
     if ! has_edge "$node" no_blocking_findings_ui_affected; then
       local legacy="$UI_UNVERIFIED: the project graph has no ui_review node, so the screens were not verified; nothing was published. Sync the harness (/harness-init --sync), then start a new run or verify the screens and publish by hand"
+      # review는 publish하는 흐름이 아니다(#896). 화면 검토를 하지 않았다는 것과 코드 검토 결과만 밝힌다.
+      [[ "$WORKFLOW" != review ]] || legacy="$UI_UNVERIFIED: the review graph has no ui_review node, so the changed screens were not reviewed (screen review skipped); the code review found no blocking findings. Sync the harness (/harness-init --sync) to add screen review, or review the screens by hand"
       jq -n --arg m "$legacy" '[$m]' >"$RUN/unresolved.json"
       state_set '.node = "user_decision"'
       finish user_decision "$legacy"
@@ -5385,12 +5391,20 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         state_set '.attempts += 1 | .repaired_findings = .findings | if .workflow == "review" then .repaired_all = ((.repaired_all // []) + .findings) else . end'
         fp_now
         before_fix="$FP"
+        # review의 동의 범위는 사람이 본 finding이다(#896). 검증 실패로 다시 수리할 때는 그 finding과 거기서 생긴 검사 실패만 고치게 한정한다.
+        local agreed_scope=""
+        if [[ "$WORKFLOW" == review && -f "$RUN/brief.json" ]]; then
+          agreed_scope="$(jq -r --slurpfile b "$RUN/brief.json" 'if (.repair_checks // [] | length) > 0 then
+            "Fix only the agreed findings below and the check failures caused by fixing them. A check failure outside the agreed scope (unrelated to these findings) must not be fixed; report it in your output instead.\n\nAgreed findings:\n" + ($b[0].findings // [] | tojson) + "\n"
+            else empty end' "$STATE")"
+        fi
         run_node repair "repair-$(state .attempts)" "$CONTEXT
 
 You are the repair node. Fix only these blocking findings. Follow the project test policy. Do not commit, push, create a PR, or change unrelated files; the driver commits checkpoints itself when git_policy allows. $HEAD_RULE
 $NODE_TEST_RULE
 After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
-
+${agreed_scope:+
+$agreed_scope}
 Blocking findings:
 $(state '.findings')
 
@@ -5910,11 +5924,11 @@ case "$CMD" in
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
     wait_run "$WAIT_TIMEOUT"
     ;;
-  resume|approve|revise|status)
+  resume|approve|revise|status|decline)
     [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
     # abandoned 실행(#431)은 끝난 실행이다. 기준점 대조·진행 안내·에이전트보다 먼저 거부해 아무것도 바꾸지 않는다.
     if [[ "$CMD" != status && "$run_status" == abandoned ]]; then
-      printf 'run %s was abandoned at %s; an abandoned run cannot be resumed, approved, or revised — start a new run\n' "$RUN_ID" \
+      printf 'run %s was abandoned at %s; an abandoned run cannot be resumed, approved, revised, or declined — start a new run\n' "$RUN_ID" \
         "$(state '"\(.abandoned.node // .node) (\(.abandoned.at // "")): \(.abandoned.reason // "")"')" >&2
       exit 2
     fi
@@ -6332,6 +6346,18 @@ case "$CMD" in
   resume)
     # 결정 답(#716)은 결정 대기 런만 받는다. 답 없는 resume도 결정 대기를 바꾸지 않고 다시 10으로 끝난다.
     if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
+    ;;
+  decline)
+    # review 수리 동의 대기(#896)만 받는다. 거부는 쓰기를 허락하지 않으므로 터미널을 요구하지 않는다(#894 표시 실행도 같다).
+    if [[ "$run_status" != waiting_approval || -z "$run_awaiting" ]]; then
+      printf 'nothing to decline (node: %s): decline ends a run waiting for repair consent; this run is %s\n' "$run_node" "${run_status:-unknown}" >&2
+      exit 2
+    fi
+    state '.findings' >"$RUN/unresolved.json"
+    jq -r '"blocking findings (not repaired):", (.[] | "- " + (split("\n") | first))' "$RUN/unresolved.json" >&2
+    state_set '.awaiting = null | .node = "user_decision" | .history += [{from: $n, outcome: "repair_declined", to: "user_decision", at: $t, reason: $r}]' \
+      --arg n "$run_node" --arg t "$(now_utc)" --arg r "${REASON:-declined with the decline command}"
+    finish user_decision "repair declined: ${REASON:-declined with the decline command}; the blocking findings above are the review result; see $RUN/unresolved.json"
     ;;
   approve)
     ap_status="" ap_node="" ap_hint=""
