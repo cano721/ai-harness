@@ -15,10 +15,15 @@ ev_count() { # $1=event [$2=reason] [$3=issue]
   jq -Rn --arg e "$1" --arg r "${2:-}" --arg k "${3:-}" '[inputs | fromjson? | objects
     | select(.event == $e and ($r == "" or .reason == $r) and ($k == "" or .issue == $k))] | length' "$IA_RUNS" 2>/dev/null || echo 0
 }
-wait_for() { # $1=설명, 나머지=조건 명령(최대 30초)
-  local what="$1"
+wait_for() { # $1=설명, 나머지=조건 명령(최대 90초 — 병렬 샤드로 붐비는 CI 러너에서 nohup worker 시작이 30초를 넘긴 적이 있다)
+  local what="$1" f=""
   shift
-  for _ in $(seq 1 300); do "$@" && return 0; sleep 0.1; done
+  for _ in $(seq 1 900); do "$@" && return 0; sleep 0.1; done
+  for f in "$IA_ST" "$IA_RUNS" "$IA_STUB/runner.log"; do
+    printf '# --- %s\n' "$f" >&2
+    sed 's/^/# /' "$f" >&2 2>/dev/null || printf '# (없음)\n' >&2
+  done
+  find "$IA_DATA/issue-auto" -maxdepth 2 2>/dev/null | sed 's/^/# /' >&2 || true
   fail "timed out waiting: $what"
 }
 idle() { # 살아 있는 칸 lock도 working 기록도 없다

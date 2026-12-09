@@ -173,4 +173,55 @@ pass "non-Windows platforms keep today's resident behavior"
 assert_contains "$(cat "$ROOT"/changelog.d/618-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#618)" "changelog entry for #618"
 pass "changelog entry for the Windows board (#618)"
 
+# #979: .github/workflows/test.yml의 windows job이 windows-latest Git Bash에서 격리 HOME으로 보드를 띄우고(status.json·Windows 판정),
+# 내 일정 할 일로 msvcrt 잠금을 타고, 끈 뒤 프로세스·포트가 남지 않음을 보며, 실패하면 server.log를 남긴다. 집계 test job이 그 결과를 묶는다.
+bw_ci="$(cat "$ROOT/.github/workflows/test.yml")"
+bw_job="$(sed -n '/^  windows:/,/^  [a-z]/p' <<<"$bw_ci")"
+[[ -n "$bw_job" ]] || fail "test.yml has a windows job"
+for bw_want in windows-latest "shell: bash" HOME HARNESS_METRICS_DIR RUNNER_TEMP \
+  "board.sh open --no-browser" /status.json resident_host "Windows에서는 아직 지원하지 않음" \
+  "board.sh todo" "board.sh stop" tasklist "if: failure()" server.log; do
+  assert_contains "$bw_job" "$bw_want" "windows CI job: $bw_want"
+done
+bw_needs="$(sed -n '/^  test:/,/^  [a-z]/p' <<<"$bw_ci" | sed -nE 's/^    needs:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' | tr -d ' ')"
+[[ ",$bw_needs," == *",windows,"* ]] || fail "the test job needs windows (needs=[$bw_needs])"
+pass "windows CI job opens, checks, and stops the board in Git Bash (#979)"
+
+# #979: Windows CreateProcess는 PATH보다 System32를 먼저 찾아 "bash"가 WSL 런처(System32\bash.exe)로 풀린다 —
+# windows-latest에서 status.sh 출력이 비어 /status.json이 빈 응답으로 끊겼다. 보드 Python은 bash를 platform_compat.bash()로 부른다.
+bw_py "$BW_WIN_PRELUDE"'
+import shutil
+import platform_compat
+seen = []
+shutil.which = lambda cmd, *a, **k: seen.append(cmd) or r"C:\Program Files\Git\usr\bin\bash.exe"
+assert platform_compat.bash() == r"C:\Program Files\Git\usr\bin\bash.exe", platform_compat.bash()
+assert seen and seen[0] == "bash", seen
+shutil.which = lambda cmd, *a, **k: None
+assert platform_compat.bash() == "bash"
+' || fail "platform_compat.bash resolves bash through PATH on Windows"
+bw_py '
+import sys
+sys.path.insert(0, sys.argv[1])
+import platform_compat
+assert platform_compat.bash() == "bash", platform_compat.bash()
+' || fail "platform_compat.bash stays plain bash on macOS and Linux"
+bw_bare="$(grep -nE '\[ *"bash" *,' "$BW_BOARD"/*.py || true)"
+[[ -z "$bw_bare" ]] || fail "board Python runs bash via platform_compat.bash(): $bw_bare"
+pass "board Python resolves bash through PATH on Windows, not the System32 WSL launcher (#979)"
+
+# #979: status.sh가 JSON을 못 내면 server.log에 종료 코드와 stderr를 남긴다(빈 응답만으로는 원인을 못 본다).
+bw_py "$BW_WIN_PRELUDE"'
+import shutil, subprocess
+bs = load_server()
+shutil.which = lambda cmd, *a, **k: None
+subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a[0], 3, "", "jq: command not found\n")
+try:
+    bs._build()
+except RuntimeError as e:
+    assert "rc=3" in str(e) and "jq: command not found" in str(e), e
+else:
+    raise AssertionError("no error")
+' || fail "_build reports status.sh exit code and stderr when stdout is not JSON"
+pass "_build reports status.sh exit code and stderr when stdout is not JSON (#979)"
+
 finish_tests
