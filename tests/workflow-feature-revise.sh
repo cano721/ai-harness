@@ -116,22 +116,28 @@ assert_contains "$(brief_history)" "deliver --next--> review" "deliver is follow
 [[ "$(brief_history)" != *brief_revised* ]] || fail "a late revise request must not return the run to the brief ($(brief_history))"
 pass "revise refuses a request the runner can no longer read"
 
-# mv 뒤 재확인으로도 닫히지 않는 틈(세션 뒤 요청 확인 ~ review 전이 사이)에 쓰인 요청은 review에 들어설 때 드러낸다:
-# 요청 파일을 지우고 progress.log에 반영되지 않았다는 경고를 피드백과 함께 남긴다. 노드 흐름은 그대로다. (#505)
+# 세션 뒤 요청 확인과 review 전이 사이의 틈을 지나 도착한 요청은 review가 조용히 버리지 않는다: 요청 파일이 남아 있으면 review에
+# 들어서며 `finish incomplete`(exit 30)로 멈추고 리뷰 세션·publish를 돌리지 않는다. progress.log에 반영되지 않았다는 경고를
+# 피드백과 함께 남기고 요청 파일은 지운다. 다시 resume하면 review를 이어 간다. (#505, #966)
 new_driver_repo late_request
 FAKE_SCENARIO=bad_review
 driver start --runtime codex --request "add feature"
 say_in_claude "승인"
 driver resume
 assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "review stopped on a broken output"
+LATE_REVIEWS="$(grep -c '^review' "$FAKE_LOG" || true)"
 jq -n '{feedback: "늦게 도착한 피드백", at: "2999-01-01T00:00:00Z"}' >"$(run_dir)/revise-request.json"
 driver resume
-assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "a late request does not change the node flow"
+assert_eq "30:incomplete:review" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "a leftover revise request stops the run at review entry"
+assert_eq "$LATE_REVIEWS" "$(grep -c '^review' "$FAKE_LOG" || true)" "no review session runs while the late request is pending"
 assert_not_file "$(run_dir)/revise-request.json"
 assert_contains "$(<"$(run_dir)/progress.log")" "was not applied" "review warns that the late revise request was not applied"
 assert_contains "$(<"$(run_dir)/progress.log")" "늦게 도착한 피드백" "the warning carries the feedback that was dropped"
 [[ "$(brief_history)" != *brief_revised* ]] || fail "review must not return to the brief for a late request ($(brief_history))"
-pass "review reports a revise request that arrived too late"
+[[ "$(brief_history)" != *"--> publish"* ]] || fail "no publish after a late request ($(brief_history))"
+driver resume
+assert_eq "30:review" "$DRIVER_RC:$(run_state .node)" "the next resume carries on with the review"
+pass "review stops and reports a revise request that arrived too late"
 
 # ps가 시작 시각을 주지 못하는 환경(샌드박스)에서 kill -0이 성공하면 revise는 러너가 살아 있다고 본다. 죽었다고 보면
 # 즉시 경로가 살아 있는 러너의 상태를 덮는다. 가짜 ps(lstart 조회만 빈 출력)는 revise 호출에만 건다. (#505)
@@ -227,5 +233,98 @@ for phrase in "$PR_AREA" "$PR_NOFULL" "$PR_FINAL" "the remote CI is the final ga
 done
 [[ "$(<"$FAKE_LOG.fix.prompt")" != *"$PR_FG"* ]] || fail "the fix prompt does not gain the foreground sentence"
 pass "node test rules and the check split are defined once and every node keeps its instructions"
+
+# #966: deliver 세션이 끝난 뒤 러너가 요청 파일을 확인하고(take_revise_request) go deliver ""로 review에 들어서기까지 사이에
+# 다른 셸이 revise를 부르면, CLI는 state가 아직 deliver/running이라 접수하지만 러너는 그 요청을 읽지 못한 채 review→publish→done 했다
+# (CLI는 0과 "returns to the brief"를 냈다). 경합은 `$FAKE_LOG.bin/git` 래퍼가 만든다: deliver.out이 생긴 뒤의 git 호출을 세어
+# N번째 직전에 revise CLI를 한 번 부르고 rc·출력을 남긴다(고정 sleep 없음, tla/replay/late-revise.sh와 같은 방식).
+# 지점은 REPLAY_FIRE_AT=0으로 센 deliver 뒤 git 호출 순서에 근거한다: 1·2 rev-parse HEAD, 3~5 fp_now(diff HEAD·ls-files·hash-object),
+# 6~ 이미 review 진입 뒤(이때 revise는 "already past deliver"로 거절됨). 1은 요청 확인 전이라 접수되는 대조군이다.
+# git 호출은 모두 마감 표식($RUN/revise-closed)을 쓰기 전이다. 표식을 쓴 뒤 go까지는 git을 부르지 않으므로 그 구간은 jq 래퍼로 친다.
+# ① git 2 = 세션 전 요청 확인 뒤·fp_now 앞, git 5 = fp_now의 마지막 git 호출(표식 전 가장 늦은 git 호출): 반드시 접수되어 Brief로 돌아가야 한다.
+# ② jq = 표식이 생긴 뒤 첫 jq 호출(go의 state_set, 상태가 아직 deliver/running): 표식을 본 CLI가 요청을 회수해 rc=2와 "not applied"를 내고
+#    러너는 Brief로 돌아가지 않는다.
+late_revise_race_case() { # name fire_at [git|jq] → LR_RC, LR_OUT
+  new_driver_repo "$1"
+  mkdir -p "$FAKE_LOG.bin"
+  if [[ "${3:-git}" == jq ]]; then
+    cat >"$FAKE_LOG.bin/jq" <<'EOF'
+#!/usr/bin/env bash
+self_dir="$(cd "$(dirname "$0")" && pwd)"
+clean_path=""
+IFS=: read -r -a path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}"; do
+  [[ "$(cd "$d" 2>/dev/null && pwd)" == "$self_dir" ]] || clean_path="$clean_path:$d"
+done
+PATH="${clean_path#:}"
+real_jq="$(command -v jq)"
+if [[ ! -e "$LR_MARK.fired" ]]; then
+  closed="$(find "$LR_RUNS" -path "*/$LR_REPO_BASE-*/*" -name revise-closed 2>/dev/null | head -n 1)"
+  if [[ -n "$closed" ]]; then
+    touch "$LR_MARK.fired"
+    rc=0
+    bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$LR_REPO" >"$LR_MARK.out" 2>&1 || rc=$?
+    echo "$rc" >"$LR_MARK.rc"
+  fi
+fi
+exec "$real_jq" "$@"
+EOF
+    chmod +x "$FAKE_LOG.bin/jq"
+  fi
+  cat >"$FAKE_LOG.bin/git" <<'EOF'
+#!/usr/bin/env bash
+self_dir="$(cd "$(dirname "$0")" && pwd)"
+clean_path=""
+IFS=: read -r -a path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}"; do
+  [[ "$(cd "$d" 2>/dev/null && pwd)" == "$self_dir" ]] || clean_path="$clean_path:$d"
+done
+PATH="${clean_path#:}"
+real_git="$(command -v git)"
+state="$(find "$LR_RUNS" -path "*/$LR_REPO_BASE-*/*" -name state.json 2>/dev/null | head -n 1)"
+if [[ -n "$state" && -s "${state%/state.json}/deliver.out" && ! -e "$LR_MARK.fired" ]]; then
+  n=$(( $(cat "$LR_MARK.count" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" >"$LR_MARK.count"
+  if [[ "$n" == "$LR_FIRE_AT" ]]; then
+    touch "$LR_MARK.fired"
+    rc=0
+    bash "$FAKE_DRIVER" revise --feedback "CSV 내보내기가 빠졌다" --repo "$LR_REPO" >"$LR_MARK.out" 2>&1 || rc=$?
+    echo "$rc" >"$LR_MARK.rc"
+  fi
+fi
+exec "$real_git" "$@"
+EOF
+  chmod +x "$FAKE_LOG.bin/git"
+  LR_REPO_BASE="$(basename "$DRIVER_REPO")"
+  export LR_RUNS="$DRIVER_TMP/runs" LR_REPO_BASE LR_REPO="$DRIVER_REPO" LR_FIRE_AT="$2" LR_MARK="$TEST_TMP/lr-$1"
+  rm -f "$LR_MARK".*
+  driver start --runtime codex --request "add feature"
+  say_in_claude "승인"
+  PATH="$FAKE_LOG.bin:$PATH" driver resume
+  assert_file "$LR_MARK.fired"
+  LR_RC="$(<"$LR_MARK.rc")"
+  LR_OUT="$(<"$LR_MARK.out")"
+  assert_not_file "$(run_dir)/revise-request.json"
+}
+late_revise_accepted() { # 접수: Brief로 돌아가 새 승인을 기다리고 publish는 돌지 않는다
+  assert_contains "$LR_OUT" "returns to the brief" "revise tells that the run returns to the brief"
+  assert_contains "$(brief_history)" "deliver --brief_revised--> brief" "an accepted revise returns the run to the brief"
+  assert_eq "10:waiting_approval:approval" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "the new brief waits for its own approval"
+  [[ "$(brief_history)" != *"--> publish"* ]] || fail "publish must not run for an accepted revise ($(brief_history))"
+}
+late_revise_race_case late_race_before_marker 2
+assert_eq "0" "$LR_RC" "revise before the runner closes deliver is accepted (rc=0)"
+late_revise_accepted
+late_revise_race_case late_race_last_git 5
+assert_eq "0" "$LR_RC" "revise at the last git call before the marker is accepted (rc=0)"
+late_revise_accepted
+late_revise_race_case late_race_after_marker 0 jq
+assert_eq "2" "$LR_RC" "revise after the runner closed deliver is refused (rc=2)"
+assert_contains "$LR_OUT" "not applied" "a refused revise says the request was not applied"
+[[ "$LR_OUT" != *"returns to the brief"* ]] || fail "a refused revise must not be reported as accepted"
+assert_not_file "$(run_dir)/revise-request.taken"
+[[ "$(brief_history)" != *brief_revised* ]] || fail "a refused revise must not return the run to the brief ($(brief_history))"
+assert_contains "$(brief_history)" "deliver --next--> review" "the runner goes on to review without the withdrawn request"
+pass "a revise racing the end of deliver is either applied or refused, never accepted and dropped"
 
 finish_tests
