@@ -15,7 +15,7 @@
 
 - `fix-bug.md` 1절의 격리 규칙을 그대로 따른다: `HARNESS_METRICS_DIR`·`HM_AUTO_WORKTREE_DIR`·`HM_CLAUDE_SKILLS_DIR`·`HM_CODEX_SKILLS_DIR`를 임시 경로로, 사용자 데이터(`~/.ai-harness`, `~/.claude`)를 지우거나 덮지 않는다. 재현 스크립트·로그는 저장소 밖 임시 폴더에 둔다.
 - 읽어도 되는 근거: `~/.ai-harness/events/*.jsonl`(활동 이벤트), `~/.ai-harness/runs/`(러너 실행 상태·노드 로그), 사용자가 붙인 세션 기록. 대화 내용·식별자를 보고에 옮기지 않는다.
-- 플랫폼 차이(macOS bash 3.2·BSD 도구 vs Linux)를 먼저 의심하고 재현 환경(OS·bash·jq 버전)을 적는다.
+- 재현 환경(OS·bash·jq 버전)을 조사 보고에 기록한다. 판정에 쓸 플랫폼 차이: macOS bash 3.2·BSD 도구 vs Linux.
 
 ## 4. 보고 (report)
 
