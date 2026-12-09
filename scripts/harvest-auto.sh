@@ -113,6 +113,22 @@ forgive_auth_fails() { # $1=marker $2=project $3=batch_id
     "$marker" >"$marker.tmp" 2>/dev/null && mv "$marker.tmp" "$marker"
 }
 
+last_fail_reason() { # $1=project $2=batch_id → 그 batch의 마지막 실패 사유
+  [[ -f "$RUNS_FILE" ]] || return 0
+  jq -Rrn --arg p "$1" --arg b "$(batch_key "$2")" '[inputs | fromjson? | objects
+    | select(.event == "finished" and .project == $p and .batch == $b and .result == "failed")] | last | .reason // empty' \
+    "$RUNS_FILE" 2>/dev/null || true
+}
+
+# 포기한 batch를 큐에서 풀어 그 프로젝트의 다음 batch를 막지 않게 한다(#964). 세션은 검토 완료로 넘어가 같은 batch가 다시 생기지 않는다.
+release_given_up() { # $1=project $2=batch_id $3=marker
+  local fails=0
+  fails="$(jq -r '.fails // 0' "$3" 2>/dev/null || echo 0)"
+  [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+  "$DIR/harvest-queue.sh" give-up --project "$1" --batch-id "$2" --fails "$fails" \
+    --reason "$(last_fail_reason "$1" "$2")" >/dev/null 2>&1 || true
+}
+
 command_trigger() {
   local status="$1" cwd="$2" agent="${3:-}" project="" batch_id="" repo_root="" marker=""
   [[ "${HM_HARVEST_AUTO:-0}" == "1" ]] || return 0
@@ -149,9 +165,12 @@ command_trigger() {
         if (( $(jq -r '.fails // 1' "$marker" 2>/dev/null || echo 1) >= MAX_FAILS )); then
           mark_attempted gave_up
           log_skip "$project" "$batch_id" gave_up
+          release_given_up "$project" "$batch_id" "$marker"
           return 0
         fi
         ;;
+      # 업데이트 전에 포기해 batch가 큐에 남은 상태도 다음 판정에서 푼다.
+      gave_up) release_given_up "$project" "$batch_id" "$marker"; return 0 ;;
       *) return 0 ;;
     esac
   fi
@@ -594,7 +613,8 @@ last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 rev
   local history_file
   history_file="$HM_DATA_DIR/harvest-queue/$(hm_project_key "$1")/review-history.jsonl"
   [[ -f "$history_file" ]] || { printf 'null\n'; return; }
-  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since)] | last // null' "$history_file" 2>/dev/null \
+  # 포기 기록(gave_up)은 실행 결과가 아니다 — 같은 초에 남은 포기 기록을 이번 실행의 검토로 읽지 않는다.
+  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since and (.review.outcome // "") != "gave_up")] | last // null' "$history_file" 2>/dev/null \
     || printf 'null\n'
 }
 

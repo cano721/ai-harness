@@ -926,4 +926,55 @@ assert_contains "$(run_baseline --project service --at 2026-08-01 --yes 2>/dev/n
 assert_eq "5" "$(bl_calls)" "baseline digests past the daily cap"
 pass "LLM session digest baseline before install"
 
+# 포기한 batch가 그 프로젝트의 자동 harvest를 영구히 막지 않는다(#964). 실제 큐로 batch를 만들고 trigger를 반복한다.
+GA_DATA="$TEST_TMP/gave-up-data"
+GA_Q="$GA_DATA/harvest-queue/p-ga-svc"
+ga_event() { # $1=sid
+  mkdir -p "$GA_DATA/events"
+  jq -cn --arg sid "$1" '{kind:"session",v:1,project:"ga-svc",src:"claude",sid:$sid,started:"2026-12-01T00:00:00Z",ended:"2026-12-01T01:00:00Z"}' \
+    >"$GA_DATA/events/claude-$1.jsonl"
+  jq -cn '{kind:"error",n:1}' >>"$GA_DATA/events/claude-$1.jsonl"
+  printf '%s\n' "$GA_DATA/events/claude-$1.jsonl"
+}
+ga_env() {
+  HARNESS_METRICS_DIR="$GA_DATA" HM_HARVEST_SESSION_THRESHOLD=0 HM_HARVEST_ERROR_THRESHOLD=1 HM_HARVEST_ERROR_SESSION_THRESHOLD=1 \
+    HM_HARVEST_CORRECTION_THRESHOLD=0 HM_HARVEST_GUARD_THRESHOLD=0 HM_HARVEST_PERMISSION_THRESHOLD=0 HM_HARVEST_INSIGHT_THRESHOLD=0 \
+    HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_DAILY_MAX=99 HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_FOREGROUND=1 \
+    HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/gave-up-stub.out" "$@"
+}
+ga_queue() { ga_env "$ROOT/scripts/harvest-queue.sh" "$@"; }
+ga_trigger() { ga_env "$ROOT/scripts/harvest-auto.sh" trigger "$1" "$AUTO_REPO" claude; }
+ga_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-12; }
+ga_started() { jq -sr --arg b "$(ga_key "$1")" '[.[] | select(.event=="started" and .batch==$b)] | length' "$GA_DATA/harvest-auto/runs.jsonl"; }
+GA_S1="$(ga_queue record "$(ga_event ga-s1)")"
+GA_B1="$(jq -r '.batch_id' <<<"$GA_S1")"
+GA_M1="$(jq -r '.markers[0]' "$GA_Q/analysis-batch.json")"
+for _ in 1 2 3 4; do AUTO_STUB_MODE=fail ga_trigger "$GA_S1"; done
+assert_eq "3" "$(ga_started "$GA_B1")" "a real failing batch runs three times"
+assert_eq "gave_up" "$(jq -r '.result' "$GA_Q/auto-attempted-batch")" "then the real batch is given up"
+assert_eq "skipped|gave_up|true" "$(jq -sr 'map(select(.event=="skipped")) | last | "\(.event)|\(.reason)|\(.at != null)"' "$GA_DATA/harvest-auto/runs.jsonl")" "the give-up is in the run log"
+assert_not_file "$GA_Q/analysis-batch.json"
+assert_file "$GA_Q/seen/$GA_M1"
+assert_eq "$GA_B1|gave_up|3" "$(jq -sr 'last | "\(.batch_id)|\(.review.outcome)|\(.review.fails)"' "$GA_Q/review-history.jsonl")" "history keeps the given-up batch with its fails"
+[[ "$(jq -sr 'last | .reviewed_at' "$GA_Q/review-history.jsonl")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "given-up record has an ISO time"
+assert_eq "false" "$(ga_queue status --project ga-svc | jq -r '.has_analysis_batch')" "given-up sessions do not form the batch again"
+AUTO_STUB_MODE=fail ga_trigger "$GA_S1"
+assert_eq "3" "$(ga_started "$GA_B1")" "a stale status of the given-up batch does not run it again"
+ga_queue record "$(ga_event ga-s2)" >/dev/null
+GA_S2="$(ga_queue status --project ga-svc)"
+GA_B2="$(jq -r '.batch_id' <<<"$GA_S2")"
+assert_eq "true" "$(jq -r '.has_analysis_batch' <<<"$GA_S2")" "a new session forms a new batch after the give-up"
+[[ "$GA_B2" != "$GA_B1" ]] || fail "the new batch differs from the given-up one"
+AUTO_STUB_MODE=fail ga_trigger "$GA_S2"
+assert_eq "1" "$(ga_started "$GA_B2")" "the new batch runs on the next decision"
+# 업데이트 전에 이미 gave_up으로 멈춘 큐: 다음 trigger가 batch를 풀고 에이전트를 띄우지 않는다.
+jq -cn --arg b "$GA_B2" '{batch_id:$b,at:"2026-01-01T00:00:00Z",result:"gave_up",fails:3,auth_checked:true}' >"$GA_Q/auto-attempted-batch"
+ga_trigger "$GA_S2"
+assert_eq "1" "$(ga_started "$GA_B2")" "a batch already given up is not run"
+assert_not_file "$GA_Q/analysis-batch.json"
+assert_eq "$GA_B2|gave_up" "$(jq -sr 'last | "\(.batch_id)|\(.review.outcome)"' "$GA_Q/review-history.jsonl")" "a queue stuck before the update is released into history"
+ga_queue record "$(ga_event ga-s3)" >/dev/null
+assert_eq "true" "$(ga_queue status --project ga-svc | jq -r '.has_analysis_batch')" "the released queue forms a new batch"
+pass "a given-up harvest batch no longer blocks the project queue"
+
 finish_tests
