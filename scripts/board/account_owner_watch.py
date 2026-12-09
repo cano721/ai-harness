@@ -2,7 +2,7 @@
 """전환 뒤 쉬던 세션의 '다른 계정 세션' 확인 창 감시(#934, 표준 라이브러리만).
 
 자동 전환 뒤 쉬던 세션에 사람이 글을 보내면 Claude Code가 `This session belongs to another account` 창을 띄운다(기본 선택 Exit).
-실행기(account_switch.py)가 전환한 직후 이 모듈을 분리된 프로세스로 띄우고(`--switch-id <id>`), 감시는 다음을 반복한다.
+실행기(account_switch.py)가 자동 전환한 직후, 또는 사람이 직접 바꾼 전환을 다음 실행에서 감지한 뒤(#947) 이 모듈을 분리된 프로세스로 띄우고(`--switch-id <id>`), 감시는 다음을 반복한다.
 
 - 주기(기본 5초, HM_ACCOUNT_OWNER_WATCH_INTERVAL)마다 controller.dialog_refs() 한 번 — Orca CLI `terminal list --json` 1회.
   후보가 있을 때만 세션 목록(work.sh, Orca CLI 아님)으로 대응시키고, 같은 조직이면 accept_account_copy로 그 터미널만 다시 읽어
@@ -10,7 +10,8 @@
 - 건드리지 않는 세션: 세션 목록에 없는 터미널, 실행기 재개 대상(st.resume.targets — #919 경로 몫), 관리 대상이 아닌 계정 폴더와
   폴더에 고정된 계정 세션(이력 owner_copy_skip), 조직이 다르거나 모르는 세션(owner_copy_skip, 세션당 한 번).
 - 끝나는 때: 자동 전환이나 재개가 꺼짐, state.json의 switch_id가 바뀜(다음 전환의 새 감시가 잠금을 이어받음),
-  전환 뒤 1시간(HM_ACCOUNT_OWNER_WATCH_WINDOW) 지남. 잠금 account-switch/owner-watch.lock으로 한 번에 하나만 돈다 —
+  감시 기준 시각(state.json watch_since — 자동 전환 시각 또는 직접 전환 감지 시각, 없으면 last_switch_at) 뒤
+  1시간(HM_ACCOUNT_OWNER_WATCH_WINDOW) 지남. 잠금 account-switch/owner-watch.lock으로 한 번에 하나만 돈다 —
   interval+5초 안에 잠금을 못 잡으면 아무것도 하지 않고 끝난다.
 - 처리 기록은 account-switch/owner-watch.json(600)에만 쓴다. state.json은 읽기만 하고 실행기 잠금을 잡지 않는다.
 - 테스트 이음매: HM_ACCOUNT_OWNER_WATCH_MAX_TICKS(주기 수 상한), HM_ACCOUNT_OWNER_WATCH_SETTLE(수락 뒤 이어졌는지 보는 초, 기본 10).
@@ -74,7 +75,9 @@ def _alive(cfg, st, switch_id, window, now):
         return False
     if st.get("switch_id") != switch_id:
         return False
-    at = sw._ts(st.get("last_switch_at"))
+    at = sw._ts(st.get("watch_since"))
+    if at is None:
+        at = sw._ts(st.get("last_switch_at"))
     return at is not None and now - at <= window
 
 

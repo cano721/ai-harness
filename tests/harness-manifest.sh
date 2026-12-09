@@ -476,4 +476,44 @@ while IFS= read -r MH_PATH; do
 done <<<"$MH_FILES"
 pass "every managed file in this repository matches its recorded content_sha256 (#549)"
 
+# #955 링크된 git worktree(<ws>/worktrees/X-1/acme-web)에서 상대 product_repo.path(../acme-product)는 worktree 옆에 없으므로
+# 메인 worktree 루트 기준으로 한 번 더 찾는다. 그렇게 찾았을 때만 path 줄이 절대 경로이고, 메인 체크아웃 출력은 그대로다.
+WT_JSON='{"product_repo":{"path":"../acme-product","policy_glob":"policies/**/*.md"},"ux_writing":{"rules":"product_repo:ux/rules.md"},"design_system":{"rules":"product_repo:design/rules.md"}}'
+hmf_worktree_ws() { # ws-name
+  local main="$TEST_TMP/$1/acme-web"
+  mkdir -p "$main/.ai-harness"
+  printf '%s\n' "$WT_JSON" >"$main/.ai-harness/harness.json"
+  git -C "$main" init -q
+  git -C "$main" add -A
+  git -C "$main" -c user.email=test@example.com -c user.name=t commit -qm init
+  git -C "$main" worktree add -q -b X-1 "$TEST_TMP/$1/worktrees/X-1/acme-web" 2>/dev/null
+}
+hmf_worktree_ws wt
+mkdir -p "$TEST_TMP/wt/acme-product"
+git -C "$TEST_TMP/wt/acme-product" init -q
+WT_ROOT="$TEST_TMP/wt/worktrees/X-1/acme-web"
+WT_PRODUCT_ABS="$(cd "$TEST_TMP/wt/acme-product" && pwd -P)"
+for sub in product-repo ux-writing design-system; do
+  code=0
+  "$HMF" "$sub" --root "$WT_ROOT" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || code=$?
+  assert_eq 0 "$code" "worktree $sub exit"
+  assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "worktree $sub finds the product repo next to the main worktree"
+done
+hmf_product_repo "$WT_ROOT"
+assert_eq "$WT_PRODUCT_ABS" "$(sed -n 1p "$TEST_TMP/hmf.out")" "worktree product-repo prints the resolved absolute path"
+assert_eq "policies/**/*.md" "$(sed -n 2p "$TEST_TMP/hmf.out")" "worktree product-repo keeps policy_glob"
+hmf_product_repo "$TEST_TMP/wt/acme-web"
+assert_eq "0|../acme-product|" "$hmf_code|$(sed -n 1p "$TEST_TMP/hmf.out")|$(cat "$TEST_TMP/hmf.err")" "main checkout keeps the written relative path"
+pass "product_repo relative path resolves against the main worktree from a linked worktree (#955)"
+
+# #955 worktree 옆에도 메인 worktree 옆에도 기획 저장소가 없으면 지금과 같은 경고 한 줄, exit 0, path는 적힌 값 그대로다.
+hmf_worktree_ws wt-none
+WT_NONE_ROOT="$TEST_TMP/wt-none/worktrees/X-1/acme-web"
+hmf_product_repo "$WT_NONE_ROOT"
+assert_eq 0 "$hmf_code" "worktree without product repo exit"
+assert_eq "../acme-product" "$(sed -n 1p "$TEST_TMP/hmf.out")" "worktree without product repo prints the written path"
+assert_eq 1 "$(grep -c 'harness.json: product_repo.path' "$TEST_TMP/hmf.err")" "worktree without product repo warns once"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "(checked $WT_NONE_ROOT/../acme-product)" "warning names the root-relative path"
+pass "linked worktree without a product repo anywhere keeps the existing warning (#955)"
+
 finish_tests
