@@ -57,6 +57,46 @@ stack_candidates() { # stacks-json
   fi
 }
 
+# 감지된 프레임워크 함정(#886)을 보호 파일(code-conventions.md·reviewer 페르소나)에 넣을 제안으로 낸다. 파일은 쓰지 않는다 —
+# init만 처음 생성할 때 직접 쓰고, sync는 승인 뒤 반영하도록 제안만 한다. 절 제목·타입명이 이미 있는 대상은 사람이 반영하거나
+# 고친 것으로 보고 건너뛴다. 스캐너가 없거나 실패해도 plan은 멈추지 않는다 — 함정 제안은 부가 정보다.
+framework_trap_suggestions() {
+  local detected defs_dir id def_json trap_type found_files target kind names name
+  if ! detected="$("$SYNC_DIR/framework-traps.sh" --root "$root")"; then
+    printf 'warning: framework-traps scan failed; skipping framework_trap suggestions\n' >&2
+    return 0
+  fi
+  defs_dir="${HM_FRAMEWORK_TRAPS_DIR:-$SYNC_DIR/framework-traps}"
+  # reviewer 역할을 기존 에이전트나 스택 역할 세트에 넘겼으면 그 이름들이, 아니면 reviewer가 대상이다.
+  names="$(jq -r '((.roles // {}).reviewer // {}) as $r
+    | if (($r.source // "") | . == "existing" or . == "stack") then ($r.agents // [])[] else "reviewer" end' "$manifest")"
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[a-z0-9][a-z0-9-]*$ && -f "$defs_dir/$id.json" ]] || continue
+    def_json="$(jq -c . "$defs_dir/$id.json" 2>/dev/null)" || continue
+    trap_type="$(jq -r '.detect.type // ""' <<<"$def_json")"
+    found_files="$(jq -c --arg id "$id" '[.[] | select(.id == $id) | .file] | unique' <<<"$detected")"
+    while IFS=$'\t' read -r kind target; do
+      [[ -n "$target" && -f "$root/$target" ]] || continue
+      [[ -z "$trap_type" ]] || ! grep -qF -- "$trap_type" "$root/$target" || continue
+      [[ "$kind" != convention ]] || ! grep -qE '^#{1,6}[[:space:]]*트랜잭션' "$root/$target" || continue
+      jq -cn --arg trap "$id" --argjson files "$found_files" --arg target "$target" --arg kind "$kind" --argjson def "$def_json" '
+        {type:"framework_trap", trap:$trap, title:($def.title // ""), files:$files, target:$target, section:"트랜잭션",
+         text:((if $kind == "convention" then $def.convention else $def.review_check end) // ""),
+         detail:((if $kind == "convention"
+             then "add a \"트랜잭션\" section with this text, citing the detected files"
+             else "add this as a Critical (blocking) check that refers to code-conventions.md \"트랜잭션\"" end)
+           + "; protected file — propose a diff and edit only after user approval")}'
+    done <<<"$(
+      printf 'convention\t.ai-harness/docs/code-conventions.md\n'
+      while IFS= read -r name; do
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+        ! jq -e 'index("claude")' <<<"$integrations" >/dev/null || printf 'review_check\t.claude/agents/%s.md\n' "$name"
+        ! jq -e 'index("codex")' <<<"$integrations" >/dev/null || printf 'review_check\t.codex/agents/%s.toml\n' "$name"
+      done <<<"$names"
+    )"
+  done <<<"$(jq -r '[.[].id] | unique | .[]' <<<"$detected" 2>/dev/null)"
+}
+
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
@@ -194,6 +234,7 @@ case "$command_name" in
             fi
           done | jq -s '.'
     )"
+    suggestions="$(jq -c --argjson traps "$(framework_trap_suggestions | jq -s '.')" '. + $traps' <<<"$suggestions")"
     # 템플릿에서 내린 생성물은 카탈로그를 순회하는 items에 나타나지 않아 낡은 사본이 방치된다.
     # 카탈로그에 없다는 사실만으로는 판단할 수 없다 — .codex/agents/*.toml처럼 init이 관리하지만
     # 카탈로그가 선언한 적 없는 생성물이 있어 살아 있는 파일을 삭제 후보로 올리게 된다.
