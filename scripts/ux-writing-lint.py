@@ -14,7 +14,7 @@ ux_writing.rules를 harness-manifest.sh ux-writing으로 읽고(검증·경고 �
 JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
   - 저장소 상대 경로: <root>/<경로>.
   - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를
-    git show로 읽기만 한다.
+    git show로 읽기만 한다. 기획 저장소 위치는 harness-manifest.sh product-repo의 path 줄(링크된 worktree면 메인 worktree 기준, #955)이다.
     기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
     로컬 기본 경로에 복사본도 있으면 공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
 
@@ -544,9 +544,24 @@ def manifest_rules(root):
     return parts[1], parts[2], manifest
 
 
+def resolve_product_path(root, product_path):
+    """product_repo.path를 harness-manifest.sh product-repo와 같은 규칙(링크된 worktree면 메인 worktree 기준도)으로 해석한다(#955).
+    경고는 manifest_rules가 넘긴 ux-writing stderr 한 번으로 충분해 여기서는 버린다. 호출이 실패하면 root 기준으로 붙인다."""
+    resolved = ""
+    try:
+        res = subprocess.run(["bash", os.path.join(SCRIPTS_DIR, "harness-manifest.sh"), "product-repo", "--root", root],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", timeout=60)
+        if res.returncode == 0:
+            resolved = res.stdout.split("\n", 1)[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    path = resolved or product_path
+    return path if os.path.isabs(path) else os.path.join(root, path)
+
+
 def product_doc(root, product_path, rel):
     """기획 저장소 정본을 읽기만 한다. (기획 저장소 있음, 문서 내용 또는 None)."""
-    product = product_path if os.path.isabs(product_path) else os.path.join(root, product_path)
+    product = resolve_product_path(root, product_path)
     if not os.path.isdir(product) or not git_ok(product, "rev-parse", "--git-dir"):
         return False, None
     # 기획 저장소의 체크아웃·pull 상태에 따라 정본이 달라지지 않게 origin 쪽을 먼저 본다(policy-lookup과 같은 기본 브랜치).

@@ -301,8 +301,20 @@ kill "$OW_HOLDER" 2>/dev/null; wait "$OW_HOLDER" 2>/dev/null || true
 assert_eq "0" "$(ow_count '^list$')" "O6 the second watch does not list"
 pass "O6 only one watch runs at a time"
 
-# O8: 실행기는 재개가 켜진 자동 전환 뒤에만 감시를 띄운다(전환한 switch_id 한 줄).
+# O8: 실행기는 재개가 켜진 자동 전환 뒤에 감시를 띄운다(전환한 switch_id 한 줄). 전환이 없던 실행은 띄우지 않는다.
 ow_run() { ow_env python3 "$ROOT/scripts/board/account_switch.py"; }
+# 사람이 직접 a→b가 아니라 b→a로 바꾼 상태: 지난 실행의 활성 계정(b)과 지금(a)이 다르다. [$1=이전 switch_id] [$2=jq로 덧붙일 식]
+ow_manual_state() {
+  mkdir -p "$(dirname "$OW_STATE")"
+  jq -n --arg sid "${1:-}" '{active_seen:"00000002-0000-4000-8000-000000000001"} + (if $sid == "" then {} else {switch_id:$sid} end)' \
+    | jq "${2:-.}" >"$OW_STATE"
+}
+# 계정 a·b의 organizationUuid: $1·$2
+ow_orgs() {
+  jq --arg oa "$1" --arg ob "$2" '.result.claude.accounts |= map(if .email == "a@example.com" then .organizationUuid = $oa
+    elif .email == "b@example.com" then .organizationUuid = $ob else . end)' "$OW_ACCOUNTS" >"$OW_ACCOUNTS.tmp" && mv "$OW_ACCOUNTS.tmp" "$OW_ACCOUNTS"
+}
+ow_spawns() { if [ -f "$OW_SPAWN" ]; then grep -c . "$OW_SPAWN" || true; else echo 0; fi; }
 ow_reset
 ow_accounts 95 10
 ow_run || fail "O8 runner exits 0"
@@ -315,13 +327,128 @@ ow_run || fail "O8 runner exits 0 with resume off"
 assert_eq "1" "$(ow_count '^select ')" "O8 the runner switched with resume off"
 assert_eq "" "$(cat "$OW_SPAWN" 2>/dev/null)" "O8 no watch when resume is off"
 ow_reset
-mkdir -p "$(dirname "$OW_STATE")"
-echo '{"active_seen":"00000002-0000-4000-8000-000000000001"}' >"$OW_STATE"
+ow_manual_state
 ow_run || fail "O8 runner exits 0 after a manual switch"
 assert_eq "manual" "$(jq -r '.kind' "$OW_HIST")" "O8 the manual switch is noted"
 assert_eq "0" "$(ow_count '^select ')" "O8 no switch by the runner"
-assert_eq "" "$(cat "$OW_SPAWN" 2>/dev/null)" "O8 no watch after a manual switch or a run without a switch"
-pass "O8 the runner spawns the watch only after its own switch with resume on"
+ow_reset
+mkdir -p "$(dirname "$OW_STATE")"
+echo '{"active_seen":"00000001-0000-4000-8000-000000000001"}' >"$OW_STATE"
+ow_run || fail "O8 runner exits 0 without any switch"
+assert_eq "0" "$(ow_spawns)" "O8 no watch for a run without a switch"
+pass "O8 the runner spawns the watch after its own switch with resume on, not on a run without a switch"
+
+# O12: 사람이 직접 바꾼 전환도 resume이 켜져 있으면 감시를 띄운다(#947) — 새 switch_id·빈 targets의 resume·watch_since를 남기고,
+# 실행기 자신의 전환 시각(last_switch_at)과 select는 건드리지 않는다.
+ow_reset
+ow_manual_state old1
+ow_run || fail "O12 runner exits 0 after a manual switch"
+OW_NEW_SID="$(jq -r '.switch_id // ""' "$OW_STATE")"
+assert_eq "1" "$(ow_spawns)" "O12 one watch after a manual switch"
+[ "$OW_NEW_SID" != "old1" ] && [ -n "$OW_NEW_SID" ] || fail "O12 a new switch id is made (actual=$OW_NEW_SID)"
+assert_eq "$OW_NEW_SID" "$(cat "$OW_SPAWN")" "O12 the watch is spawned for the new switch id"
+assert_eq "$OW_NEW_SID" "$(jq -r '.resume.switch_id' "$OW_STATE")" "O12 resume carries the new switch id"
+assert_eq "[]" "$(jq -c '.resume.targets' "$OW_STATE")" "O12 no resume targets"
+assert_eq "false" "$(jq 'has("last_switch_at")' "$OW_STATE")" "O12 last_switch_at stays absent"
+assert_eq "number" "$(jq -r '.watch_since | type' "$OW_STATE")" "O12 watch_since is a number"
+assert_eq "0" "$(ow_count '^select ')" "O12 no switch by the runner"
+ow_reset
+ow_manual_state old1 '.last_switch_at = 1234'
+ow_run || fail "O12 runner exits 0 with an old last_switch_at"
+assert_eq "1234" "$(jq '.last_switch_at' "$OW_STATE")" "O12 last_switch_at is left as it was"
+assert_eq "1" "$(ow_spawns)" "O12 one watch with an old last_switch_at"
+pass "O12 a manual switch with resume on spawns the watch with a new switch id and watch_since"
+
+# O13: resume이 꺼져 있으면 수동 전환에도 감시·resume·새 switch_id를 만들지 않는다.
+ow_reset
+ow_settings false
+ow_manual_state old1
+ow_run || fail "O13 runner exits 0 with resume off"
+assert_eq "manual" "$(jq -r '.kind' "$OW_HIST")" "O13 the manual switch is still noted"
+assert_eq "0" "$(ow_spawns)" "O13 no watch with resume off"
+assert_eq "old1" "$(jq -r '.switch_id' "$OW_STATE")" "O13 no new switch id"
+assert_eq "false" "$(jq 'has("resume")' "$OW_STATE")" "O13 no resume record"
+pass "O13 a manual switch with resume off spawns no watch"
+
+# O14: 첫 실행(active_seen 없음)은 수동 전환이 아니므로 감시를 띄우지 않는다.
+ow_reset
+ow_run || fail "O14 runner exits 0 on the first run"
+assert_eq "0" "$(ow_spawns)" "O14 no watch on the first run"
+assert_eq "false" "$(jq 'has("resume")' "$OW_STATE")" "O14 no resume record on the first run"
+pass "O14 the first run spawns no watch"
+
+# O15: 수동 전환의 from_org·to_org는 이전·새 계정의 조직이다. 같은 조직이면 둘이 같고 비어 있지 않다.
+ow_reset
+ow_orgs "$OW_ORG_A" "$OW_ORG_B"
+ow_manual_state old1
+ow_run || fail "O15 runner exits 0 for other organizations"
+assert_eq "1" "$(ow_spawns)" "O15 the watch is spawned for another organization too"
+assert_eq "$OW_ORG_B" "$(jq -r '.resume.from_org' "$OW_STATE")" "O15 from_org is the previous account organization"
+assert_eq "$OW_ORG_A" "$(jq -r '.resume.to_org' "$OW_STATE")" "O15 to_org is the new account organization"
+ow_reset
+ow_orgs "$OW_ORG_A" "$OW_ORG_A"
+ow_manual_state old1
+ow_run || fail "O15 runner exits 0 for the same organization"
+assert_eq "$OW_ORG_A" "$(jq -r '.resume.from_org' "$OW_STATE")" "O15 from_org is set for the same organization"
+assert_eq "$(jq -r '.resume.from_org' "$OW_STATE")" "$(jq -r '.resume.to_org' "$OW_STATE")" "O15 from_org equals to_org"
+pass "O15 a manual switch records the organizations of both accounts"
+
+# O16: 다른 조직으로의 수동 전환 — 감시는 뜨지만 키를 하나도 보내지 않고 조직 사유만 한 줄 남긴다.
+ow_reset
+ow_orgs "$OW_ORG_A" "$OW_ORG_B"
+ow_manual_state old1
+ow_run || fail "O16 runner exits 0"
+OW_NEW_SID="$(cat "$OW_SPAWN" 2>/dev/null || true)"
+[ -n "$OW_NEW_SID" ] || fail "O16 the watch is spawned for the manual switch"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:dialog
+ow_scr aa "" exit
+OW_SID="$OW_NEW_SID" OW_TICKS=3 ow_watch || fail "O16 watch exits 0"
+[ "$(ow_count '^list$')" -gt 0 ] || fail "O16 the watch lists terminals (it ended at once)"
+assert_eq "0" "$(ow_sends)" "O16 no key for another organization"
+assert_eq "1" "$(ow_hist owner_copy_skip)" "O16 one skip line"
+assert_eq "$OW_WHY_ORG" "$(ow_hist_for owner_copy_skip aa)" "O16 the organization reason"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "O16 the watch after a manual switch to another organization sends no key"
+
+# O17: 감시 기준 시각 — watch_since가 있으면 그것이, 없으면 last_switch_at이 창(1시간) 안인지 정한다.
+OW_G17="$(ow_env python3 - "$ROOT/scripts/board" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_owner_watch as w
+cfg = {"enabled": True, "resume": True}
+now = 1_000_000.0
+def alive(**st): return w._alive(cfg, {"switch_id": "s", **st}, "s", 3600.0, now)
+print("since_fresh=%s" % alive(last_switch_at=now - 7200, watch_since=now - 1800))
+print("since_old=%s" % alive(last_switch_at=now - 10, watch_since=now - 7200))
+print("fallback_fresh=%s" % alive(last_switch_at=now - 10))
+print("fallback_old=%s" % alive(last_switch_at=now - 7200))
+print("none=%s" % alive())
+PY
+)"
+assert_eq "since_fresh=True" "$(grep '^since_fresh=' <<<"$OW_G17")" "O17 a fresh watch_since keeps the watch alive over an old last_switch_at"
+assert_eq "since_old=False" "$(grep '^since_old=' <<<"$OW_G17")" "O17 an old watch_since ends the watch"
+assert_eq "fallback_fresh=True fallback_old=False none=False" "$(grep -E '^(fallback_fresh|fallback_old|none)=' <<<"$OW_G17" | tr '\n' ' ' | sed 's/ $//')" "O17 without watch_since last_switch_at decides"
+pass "O17 the watch window starts at watch_since, else last_switch_at"
+
+# O18: 실행기의 자동 전환도 watch_since를 now로 채운다.
+ow_reset
+ow_accounts 95 10
+ow_run || fail "O18 runner exits 0"
+assert_eq "number" "$(jq -r '.watch_since | type' "$OW_STATE")" "O18 watch_since is a number after the runner's switch"
+assert_eq "$(jq '.last_switch_at' "$OW_STATE")" "$(jq '.watch_since' "$OW_STATE")" "O18 watch_since is the switch time"
+pass "O18 the runner's own switch sets watch_since"
+
+# O19: 같은 실행에서 수동 전환을 감지한 뒤 실행기가 곧바로 자동 전환하면 감시는 한 번만 뜨고 그 id는 실행기 전환의 것이다.
+ow_reset
+ow_accounts 95 10
+ow_manual_state old1
+ow_run || fail "O19 runner exits 0"
+assert_eq "1" "$(ow_count '^select ')" "O19 the runner switched after the manual one"
+assert_eq "1" "$(ow_spawns)" "O19 the watch is spawned once"
+assert_eq "$(jq -r 'select(.kind == "switch") | .switch_id' "$OW_HIST")" "$(cat "$OW_SPAWN")" "O19 the watch id is the runner's switch id"
+assert_eq "$(jq -r '.switch_id' "$OW_STATE")" "$(cat "$OW_SPAWN")" "O19 the state keeps that switch id"
+pass "O19 a manual switch followed by an auto switch spawns one watch"
 
 # O9: 순수 함수 — dialog_handles, 기본 SessionController.dialog_refs, OrcaSessions.dialog_refs의 목록 호출.
 OW_G="$(ow_env python3 - "$ROOT/scripts/board" "$(ow_handle aa)" <<'PY'
@@ -361,7 +488,7 @@ pass "O2 no Enter over Exit in any case"
 # O11: 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_owner_watch.py" "$ROOT/scripts/board/account_switch.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
-  "$ROOT/changelog.d/934-idle-owner-dialog.md" "$ROOT/tests/board-account-owner.sh" >/dev/null || fail "O11 identifier scan passes"
+  "$ROOT/changelog.d/934-idle-owner-dialog.md" "$ROOT/changelog.d/947-manual-switch-owner-watch.md" "$ROOT/tests/board-account-owner.sh" >/dev/null || fail "O11 identifier scan passes"
 pass "O11 identifier scan"
 
 finish_tests
