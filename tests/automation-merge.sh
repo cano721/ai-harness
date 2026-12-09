@@ -197,6 +197,12 @@ assert_eq "non_doc_file:app.js" "$(am_hcheck "$(am_commit code)")" "a harvest PR
 am_branch h-graph
 mkdir -p "$AM_REPO/.ai-harness/workflows" && printf '{}\n' >"$AM_REPO/.ai-harness/workflows/review-graph.json"
 assert_eq "non_doc_file:.ai-harness/workflows/review-graph.json" "$(am_hcheck "$(am_commit graph)")" "a harvest PR touching a graph is refused"
+# 검사 개선안(#971): 1회차 검토를 통과했다고 기록돼도 빌드·검사 파일을 바꾸면 사람이 본다.
+am_branch h-check
+printf -- '- 버전 정합 검사: scripts/check-version.sh\n' >>"$AM_REPO/AGENTS.md"
+printf 'version = "1.0.0"\n' >"$AM_REPO/build.gradle"
+mkdir -p "$AM_REPO/scripts" && printf '#!/usr/bin/env bash\nexit 0\n' >"$AM_REPO/scripts/check-version.sh"
+assert_eq "non_doc_file:build.gradle" "$(am_hcheck "$(am_commit check)" '{"review":{"first_pass":"pass","expected":"같은 유형의 수정 커밋이 git 이력에 다시 나타나지 않음"}}')" "a harvest check proposal changing build files is refused even after a first-pass review"
 am_branch h-many
 for f in a b c d; do printf 'x\n' >"$AM_REPO/.ai-harness/docs/$f.md"; done
 assert_eq "ok" "$(am_hcheck "$(am_commit many)")" "no default file count cap"
