@@ -10,7 +10,8 @@ set -euo pipefail
 #     ux_writing {rules} — UX 라이팅 규칙 문서 위치(#445, rules 규칙은 design_system.rules와 같다),
 #     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
-# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). code_repos 실재는 보지 않는다.
+# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). 상대 경로는 --root 기준, 링크된 worktree면 메인
+# worktree 루트 기준으로도 찾고 그렇게 찾았을 때만 path 줄이 절대 경로다(#955). code_repos 실재는 보지 않는다.
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
 # ux-writing은 rules 한 줄을 같은 형식으로 낸다(필드가 없으면 무출력, 기본값 적용은 소비처 몫). 경고 규칙도 같다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
@@ -167,14 +168,51 @@ path_matches() { # path pattern
   [[ $path == $pat || $path == $base || $path == $base/* ]]
 }
 
-# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 한다. 상대 경로는 --root 기준이다.
-warn_missing_product_repo() { # product_path
-  local product_dir="$1"
-  [[ "$product_dir" == /* ]] || product_dir="$root/$product_dir"
-  if [[ ! -d "$product_dir" ]] || ! git -C "$product_dir" rev-parse --git-dir >/dev/null 2>&1; then
-    printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
-      "$1" "$product_dir" >&2
+is_git_repo_dir() { # dir
+  [[ -d "$1" ]] && git -C "$1" rev-parse --git-dir >/dev/null 2>&1
+}
+
+# --root가 링크된 worktree면 메인 worktree 루트를 낸다. --path-format=absolute(git 2.31+) 대신 cd+pwd -P로 절대화한다.
+# root가 git 저장소가 아니거나 bare 저장소의 worktree이거나 메인 worktree 자신이면 실패한다.
+main_worktree_root() {
+  local common root_abs
+  common="$(git -C "$root" rev-parse --git-common-dir 2>/dev/null)" || return 1
+  [[ "$common" == /* ]] || common="$root/$common"
+  common="$(cd "$common" 2>/dev/null && pwd -P)" || return 1
+  [[ "$(basename "$common")" == .git ]] || return 1
+  root_abs="$(cd "$root" && pwd -P)" || return 1
+  [[ "$(dirname "$common")" != "$root_abs" ]] || return 1
+  dirname "$common"
+}
+
+# product_repo.path를 이 PC의 git 저장소 디렉터리로 해석해 낸다(#955). 절대 경로는 그대로 확인하고, 상대 경로는 --root 기준,
+# 없으면 메인 worktree 루트 기준으로 한 번 더 본다. 메인 worktree 기준으로 찾았을 때만 절대 경로(pwd -P)를 낸다. 못 찾으면 실패.
+resolve_product_repo() { # product_path
+  local main
+  if [[ "$1" == /* ]]; then
+    is_git_repo_dir "$1" || return 1
+    printf '%s\n' "$1"
+    return 0
   fi
+  if is_git_repo_dir "$root/$1"; then
+    printf '%s\n' "$root/$1"
+    return 0
+  fi
+  main="$(main_worktree_root)" || return 1
+  is_git_repo_dir "$main/$1" || return 1
+  (cd "$main/$1" && pwd -P)
+}
+
+warn_product_repo_missing() { # product_path
+  local checked="$1"
+  [[ "$checked" == /* ]] || checked="$root/$checked"
+  printf 'harness.json: product_repo.path: %s is not a git repository on this machine (checked %s); continuing without the product repo\n' \
+    "$1" "$checked" >&2
+}
+
+# product_repo.path가 이 PC에 git 저장소로 없으면 경고만 한다.
+warn_missing_product_repo() { # product_path
+  resolve_product_repo "$1" >/dev/null || warn_product_repo_missing "$1"
 }
 
 command_name="${1:-}"
@@ -244,8 +282,12 @@ case "$command_name" in
     [[ "$kind" != product && "$rest" == *$'\n'* ]] || exit 0
     link="${rest#*$'\n'}"
     product_path="${link%%$'\n'*}"
+    if resolved="$(resolve_product_repo "$product_path")"; then
+      [[ "$product_path" == /* || "$resolved" == "$root/$product_path" ]] || link="$resolved${link#"$product_path"}"
+    else
+      warn_product_repo_missing "$product_path"
+    fi
     printf '%s\n' "$link"
-    warn_missing_product_repo "$product_path"
     ;;
   design-system)
     jq -r '.design_system // empty

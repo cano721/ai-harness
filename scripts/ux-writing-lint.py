@@ -14,9 +14,9 @@ ux_writing.rules를 harness-manifest.sh ux-writing으로 읽고(검증·경고 �
 JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
   - 저장소 상대 경로: <root>/<경로>.
   - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를
-    git show로 읽기만 한다.
+    git show로 읽기만 한다. 기획 저장소 위치는 harness-manifest.sh product-repo의 path 줄(링크된 worktree면 메인 worktree 기준, #955)이다.
     기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
-    로컬 기본 경로에 복사본도 있으면 공통 절(말투·문체·원칙·용어집·금지 표현)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
+    로컬 기본 경로에 복사본도 있으면 공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
 
 종료 코드: 0 위반 없음, 1 위반 있음, 2 잘못된 인자 또는 manifest 위반, 3 규칙 문서 없음(미채점).
 """
@@ -30,8 +30,10 @@ import sys
 
 DEFAULT_DOC = ".ai-harness/docs/ux-writing.md"
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-# 정본과 로컬 복사본의 드리프트를 비교하는 공통 절(section_key로 정규화한 이름)
-COMMON_SECTIONS = ("말투", "문체", "원칙", "용어집", "금지 표현")
+# 문체 절에서 린터가 읽는 종결 어미 줄
+STYLE_LINE = re.compile(r"^\s*[-*]\s*(종결\s*어미|sentence\s*ending)\s*:\s*([^<\s]+)", re.I)
+# 정본과 로컬 복사본의 드리프트를 비교하는 공통 절: (section_key로 정규화한 이름, 비교할 줄 필터 — None이면 절 전체)
+COMMON_SECTIONS = (("말투", None), ("문체", STYLE_LINE), ("원칙", None), ("용어집", None), ("금지 표현", None))
 HANGUL = re.compile(r"[가-힣]")
 LETTER = re.compile(r"[A-Za-z가-힣]")
 QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'|`([^`]*)`")
@@ -129,7 +131,7 @@ def parse_doc_text(text):
 
     style = None
     for line in pick("문체", "language and style", "style"):
-        m = re.match(r"^\s*[-*]\s*(종결\s*어미|sentence\s*ending)\s*:\s*([^<\s]+)", line, re.I)
+        m = STYLE_LINE.match(line)
         if m:
             style = STYLE_ALIASES.get(m.group(2).strip().lower())
     return {"terms": terms, "style": style, "excludes": excludes}
@@ -361,11 +363,16 @@ JOSA_HEAD = re.compile(r"(으로|이랑|을|를|이|가|은|는|과|와|랑|로)
 PARTICLE_HEAD = re.compile(r"^(?:에서|에게|으로|뿐만|에|를|을|와|과|로|의|뿐)\s")
 
 
-def term_pattern(bad):
+# 어미·보조 용언으로 시작하는 금지 표현('되어졌어요', '하시겠어요', '해드릴게요')도 늘 앞말에 붙어 나온다. 명사 항목('유저', '확인')은 해당하지 않는다.
+ENDING_HEAD = re.compile(r"^(?:되어|되었|됐|돼|하시|하실|해드|해주|해 주|드리|드려|시겠|어졌|여졌)")
+
+
+def term_pattern(bad, origin="용어집"):
     """판정과 치환이 함께 쓰는 금지어 경계. 한글은 앞에 한글이 없고 뒤에는 조사·어미만, 영문은 영숫자 경계.
-    조사로 시작하는 금지 표현은 앞말에 붙어 나오므로 앞 경계를 보지 않는다."""
+    명사 항목은 용어집이든 금지 표현 절이든 다른 낱말 안에 든 글자(회원 ⊄ 회원가입, 유저 ⊄ 슈퍼유저)를 잡지 않도록 앞 경계를 지킨다.
+    조사(PARTICLE_HEAD)·어미·보조 용언(ENDING_HEAD)으로 시작하는 표현은 어느 절이든 앞말에 붙어 나오므로 앞 경계를 보지 않는다."""
     if HANGUL.search(bad):
-        head = "" if PARTICLE_HEAD.match(bad) else r"(?<![가-힣])"
+        head = "" if PARTICLE_HEAD.match(bad) or ENDING_HEAD.match(bad) else r"(?<![가-힣])"
         return re.compile(head + re.escape(bad) + r"(" + TERM_SUFFIX + r")(?![가-힣])", re.I)
     # Python의 \b는 한글도 단어 글자로 봐서 'CV를'을 놓친다. 영숫자만 경계로 본다.
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(bad) + r"(?![A-Za-z0-9_])(" + TERM_SUFFIX + r")", re.I)
@@ -407,7 +414,7 @@ def check_segment(seg, rules):
     found = []
     matches = []
     for bad, good, origin in rules["terms"]:
-        matches.extend((m.start(), m.end(), bad, good, origin) for m in term_pattern(bad).finditer(seg))
+        matches.extend((m.start(), m.end(), bad, good, origin) for m in term_pattern(bad, origin).finditer(seg))
     # 겹치면 먼저 시작하고 더 긴 금지어 하나만: '스카웃 제안'이 '스카웃'을 덮는다.
     chosen = {}
     last_end = -1
@@ -419,7 +426,7 @@ def check_segment(seg, rules):
     for (bad, good, origin), starts in chosen.items():
         fix = ""
         if good:
-            fix = term_pattern(bad).sub(
+            fix = term_pattern(bad, origin).sub(
                 lambda m: good + fix_suffix(good, m.group(1)) if m.start() in starts else m.group(0), seg)
         rule = f"{origin}: '{bad}'" + (f" → '{good}'" if good else " 사용 금지")
         found.append((fix, rule))
@@ -542,9 +549,24 @@ def manifest_rules(root):
     return parts[1], parts[2], manifest
 
 
+def resolve_product_path(root, product_path):
+    """product_repo.path를 harness-manifest.sh product-repo와 같은 규칙(링크된 worktree면 메인 worktree 기준도)으로 해석한다(#955).
+    경고는 manifest_rules가 넘긴 ux-writing stderr 한 번으로 충분해 여기서는 버린다. 호출이 실패하면 root 기준으로 붙인다."""
+    resolved = ""
+    try:
+        res = subprocess.run(["bash", os.path.join(SCRIPTS_DIR, "harness-manifest.sh"), "product-repo", "--root", root],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", timeout=60)
+        if res.returncode == 0:
+            resolved = res.stdout.split("\n", 1)[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    path = resolved or product_path
+    return path if os.path.isabs(path) else os.path.join(root, path)
+
+
 def product_doc(root, product_path, rel):
     """기획 저장소 정본을 읽기만 한다. (기획 저장소 있음, 문서 내용 또는 None)."""
-    product = product_path if os.path.isabs(product_path) else os.path.join(root, product_path)
+    product = resolve_product_path(root, product_path)
     if not os.path.isdir(product) or not git_ok(product, "rev-parse", "--git-dir"):
         return False, None
     # 기획 저장소의 체크아웃·pull 상태에 따라 정본이 달라지지 않게 origin 쪽을 먼저 본다(policy-lookup과 같은 기본 브랜치).
@@ -559,13 +581,14 @@ def product_doc(root, product_path, rel):
     return True, (res.stdout if res.returncode == 0 else None)
 
 
-def section_body(lines):
-    return [line.rstrip() for line in lines if line.strip()]
+def section_body(lines, line_filter=None):
+    return [line.rstrip() for line in lines if line.strip() and (line_filter is None or line_filter.match(line))]
 
 
 def warn_drift(canonical, local, label):
     a, b = split_sections(canonical), split_sections(local)
-    differ = [key for key in COMMON_SECTIONS if section_body(a.get(key, [])) != section_body(b.get(key, []))]
+    differ = [key for key, line_filter in COMMON_SECTIONS
+              if section_body(a.get(key, []), line_filter) != section_body(b.get(key, []), line_filter)]
     if differ:
         sys.stderr.write(f"ux-writing: 로컬 복사본 {DEFAULT_DOC}가 정본 {label}과 다릅니다 ({', '.join(differ)})"
                          " — 판정은 정본 기준\n")

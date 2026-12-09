@@ -465,6 +465,25 @@ assert_contains "$UX_PARTICLE_OUT" "| text:1 | 결과에 대한 안내 |" "a for
 assert_contains "$UX_PARTICLE_OUT" "| text:2 | 안내를 통해 확인해요 |" "every --text is checked, not only the last"
 assert_contains "$UX_PARTICLE_OUT" "| text:3 | 이것뿐만 아니라 저것도요 |" "뿐만 아니라 after a noun is found"
 assert_contains "$UX_PARTICLE_OUT" "결정적 위반 3건" "a word that only contains the letters (대한민국) is not a finding"
+# 금지 표현 절의 어미 표현은 앞말에 붙어 나와도 잡고 화살표가 있으면 붙은 꼴로 고친다. 용어집 단어는 다른 낱말 안에서 잡지 않는다.
+printf '%s\n' '## 용어집' '| 개념 | 표준어 | 금지어 | 비고 |' '|---|---|---|---|' '| 회원 | 회원 | 유저 | |' \
+  '## 금지 표현' '- 되어졌어요 → 됐어요' '- 하시겠어요' '- 해드릴게요' '- 하실 수 있습니다' >"$UX_ROOT/ending.md"
+set +e; UX_ENDING_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc ending.md \
+  --text '이력서가 저장되어졌어요' --text '삭제하시겠어요?' --text '확인해드릴게요' --text '다운로드하실 수 있습니다' --text '슈퍼유저 권한이에요')"; set -e
+assert_contains "$UX_ENDING_OUT" "| text:1 | 이력서가 저장되어졌어요 | 이력서가 저장됐어요 |" "an attached ending in 금지 표현 is found and replaced in place"
+assert_contains "$UX_ENDING_OUT" "| text:2 | 삭제하시겠어요? |" "하시겠어요 after a verb stem is found"
+assert_contains "$UX_ENDING_OUT" "| text:3 | 확인해드릴게요 |" "해드릴게요 after a verb stem is found"
+assert_contains "$UX_ENDING_OUT" "| text:4 | 다운로드하실 수 있습니다 |" "하실 수 있습니다 after a noun is found"
+assert_contains "$UX_ENDING_OUT" "결정적 위반 4건" "a glossary word inside another word (슈퍼유저) is still not a finding"
+# 명사 항목은 금지 표현·금지어 절에서도 다른 낱말 안(슈퍼유저·본인확인·자동실패)을 잡지 않는다.
+for UX_SEC in '금지 표현' '금지어'; do
+  printf '%s\n' "## $UX_SEC" '- 유저 → 회원' '- 확인 → 보기' '- 실패' '- 되어졌어요 → 됐어요' >"$UX_ROOT/noun.md"
+  set +e; UX_NOUN_OUT="$(python3 "$UX_LINT" check --root "$UX_ROOT" --doc noun.md \
+    --text '슈퍼유저 권한이에요' --text '본인확인을 해요' --text '자동실패해요' --text '유저를 찾아요' --text '저장되어졌어요')"; set -e
+  assert_contains "$UX_NOUN_OUT" "| text:4 | 유저를 찾아요 | 회원을 찾아요 |" "a standalone noun in $UX_SEC is still replaced"
+  assert_contains "$UX_NOUN_OUT" "| text:5 | 저장되어졌어요 | 저장됐어요 |" "an ending item in $UX_SEC still attaches to the stem"
+  assert_contains "$UX_NOUN_OUT" "결정적 위반 2건" "a noun item in $UX_SEC does not match inside 슈퍼유저·본인확인·자동실패"
+done
 UX_EXTRACT_OUT="$(python3 "$UX_LINT" extract --root "$UX_ROOT")"
 assert_contains "$UX_EXTRACT_OUT" "해요체 문장" "extract reports the ending style split for the builder"
 assert_contains "$UX_EXTRACT_OUT" "a.tsx:" "extract lists copy with its location"
@@ -781,6 +800,22 @@ assert_contains "$uxl_out" "금지 표현: '로그인' → '접속'" "the local 
 assert_eq 1 "$(grep -c 'product_repo.path' <<<"$uxl_err")" "no product repo warns once"
 pass "ux-writing lint falls back to the local document without the product repo (#445)"
 
+# #955 링크된 worktree(<ws>/worktrees/X-1/acme)에서도 메인 worktree 옆 기획 저장소 정본으로 판정하고 경고를 내지 않는다.
+UXL_WT="$TEST_TMP/uxl-wt"
+mkdir -p "$UXL_WT/acme-product"
+git -C "$UXL_WT/acme-product" init -q
+uxl_doc "$UXL_WT/acme-product/ux-writing/b2b.md" '로그인 → 정본문구' 합니다체
+uxl_commit "$UXL_WT/acme-product"
+uxl_manifest "$UXL_WT/acme" "$UXL_PR_JSON"
+git -C "$UXL_WT/acme" init -q
+uxl_commit "$UXL_WT/acme"
+git -C "$UXL_WT/acme" worktree add -q -b X-1 "$UXL_WT/worktrees/X-1/acme" 2>/dev/null
+uxl_check "$UXL_WT/worktrees/X-1/acme" '로그인'
+assert_eq 1 "$uxl_rc" "worktree scores with the product repo canonical document"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '정본문구'" "worktree applies the main worktree sibling product document"
+assert_eq "" "$uxl_err" "worktree prints no product_repo warning"
+pass "ux-writing lint resolves product_repo from a linked worktree (#955)"
+
 # 드리프트: 정본(기획 저장소)과 로컬 복사본의 공통 절이 다르면 stderr 경고 한 줄, 판정·표·--json은 정본 기준이다.
 uxl_doc "$UXL_PR/acme/.ai-harness/docs/ux-writing.md" '로그인 → 접속' 합니다체
 uxl_check "$UXL_PR/acme" '로그인'
@@ -796,6 +831,38 @@ printf '%s\n' '' '## 로컬 메모' '- 복사본에만 있는 절' '   ' >>"$UXL
 uxl_check "$UXL_PR/acme" '로그인'
 assert_eq "" "$uxl_err" "same common sections print no drift warning"
 pass "ux-writing lint warns about local copy drift and scores with the canonical document (#445)"
+
+# 드리프트 비교 줄(#907): 문체 절은 린터가 읽는 '종결 어미:' 줄만 비교한다. 저장소별 예외 줄만 다르면 경고하지 않는다.
+UXL_CANON="$TEST_TMP/uxl-canon.md"
+UXL_LOCAL="$UXL_PR/acme/.ai-harness/docs/ux-writing.md"
+git -C "$UXL_PR/acme-product" show feat/acme:ux-writing/b2b.md >"$UXL_CANON"
+awk '{print} /^- 종결 어미:/{print "- 해요체 예외: src/admin/**"}' "$UXL_CANON" >"$UXL_LOCAL"
+grep -qF -- '- 해요체 예외: src/admin/**' "$UXL_LOCAL" || fail "fixture adds the style exception line"
+uxl_check "$UXL_PR/acme" '로그인'
+assert_eq "" "$uxl_err" "a style exception line alone prints no drift warning"
+pass "ux-writing drift ignores repo-specific lines in the style section (#907)"
+
+# 드리프트 비교 줄(#907): '종결 어미:' 줄이 다르면 절 이름 문체로 경고하고, 판정은 정본(합니다체) 기준이다.
+sed 's/종결 어미: 합니다체/종결 어미: 해요체/' "$UXL_CANON" >"$UXL_LOCAL"
+uxl_check "$UXL_PR/acme" '저장했어요'
+assert_eq 1 "$uxl_rc" "a differing sentence ending keeps the canonical verdict"
+assert_contains "$uxl_out" "종결 어미: 합니다체로 통일" "a differing sentence ending scores with the canonical style"
+assert_contains "$uxl_err" "다릅니다 (문체)" "a differing sentence ending names the style section"
+pass "ux-writing drift compares the sentence ending line of the style section (#907)"
+
+# 드리프트 비교 줄(#907): 다른 공통 절(용어집)이 다르면 그 절 이름으로 경고한다(기존 동작).
+cp "$UXL_CANON" "$UXL_LOCAL"
+printf '%s\n' '## 용어집' '- 회원 → 고객' >>"$UXL_LOCAL"
+uxl_check "$UXL_PR/acme" '로그인'
+assert_contains "$uxl_err" "다릅니다 (용어집)" "a differing glossary names the glossary section"
+pass "ux-writing drift still compares whole common sections (#907)"
+
+# 공통 절 표현(#907): 린터 docstring·audit·builder 스킬이 비교 대상을 같은 글자로 적는다.
+UXL_COMMON='공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)'
+for file in "$UX_AUDIT" "$UX_BUILDER" "$UX_LINT"; do
+  assert_contains "$(<"$file")" "$UXL_COMMON" "common section wording: ${file#"$ROOT"/}"
+done
+pass "ux-writing drift wording matches across the linter and skills (#907)"
 
 # 서비스별 정본: 기획 저장소 한 곳의 b2b(합니다체)·b2c(해요체)를 코드 저장소마다 골라 같은 문구에 다른 결과를 낸다.
 uxl_manifest "$UXL_PR/acme-b2b" "$UXL_PR_JSON"

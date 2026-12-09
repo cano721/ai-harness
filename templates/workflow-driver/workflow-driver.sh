@@ -4,7 +4,8 @@
 #   - release(태그 방식 릴리스, manifest release_policy): plan(버전 확정) → approval → prepare(러너가 origin/<source>에서 릴리스 브랜치를 따고
 #     prepare_cmd·커밋·checks) → publish(PR, base는 release_policy.base) → remote_ci. 개인 단계 merge·deploy면 merge(merge commit만) →
 #     post_merge_verify → release(notes_cmd 노트로 태그·릴리스, 노트가 비면 만들지 않는다) → verify(deploy만) → record → sync(main → develop
-#     ff 판정, 명령은 사람 몫) → done. source가 움직이면 revalidate가 push 전에는 rebase, push 뒤에는 merge로 따라잡고 checks를 다시 돈다.
+#     ff 판정, ff가 안 되면 base → source merge commit 병합 안내, 명령은 사람 몫) → done. prepare가 자른 source 커밋(snapshot)을 그대로 릴리스한다:
+#     그 뒤 source가 움직여도 따라잡거나 checks를 다시 돌리지 않고, publish·merge 직전에 빠진 커밋 수만 .release.source_drift에 기록해 보고한다.
 #     실패는 수리하지 않고 사람에게 넘긴다. 러너는 force push와 source·base 직접 push를 하지 않는다.
 #   - plan(기획 흐름, product-plan 그래프, 별칭 product-plan): intake → research(explorer) → prd → prd_approval(사람) → prototype →
 #     (요청이 원하면) persona_review(reviewer) → policy_apply(policy-sync) → policy_approval(사람) → story(dev-request) → done.
@@ -2780,8 +2781,9 @@ publish() {
 
 You are the publish node of the release graph. The driver cut the release branch $(state .release.branch) from origin/$(state .policy.release.source), committed the release preparation, and ran the checks below; they passed. Deliver it without asking anyone anything:
 - Do not change, add, amend, rebase, or squash any commit: the committed tree must equal the checked one, and the release commits stay as the driver made them.
-- Push the release branch with a normal push that sets its upstream. If a pull request for this branch is already open (the driver caught up with $(state .policy.release.source) after it was opened), push to it and return its URL instead of opening another.
+- Push the release branch with a normal push that sets its upstream. If a pull request for this branch is already open, push to it and return its URL instead of opening another.
 - Otherwise open a pull request from the release branch into $(state .policy.release.base) with the title \"chore: release v$(state .release.version)\", using the PR tool that AGENTS.md and the project workflow name (for example gh pr create --base $(state .policy.release.base)). When an open milestone named v$(state .release.version) exists, set it on the pull request. Put the approved release plan and the checks below in the body.
+- The release ships a snapshot and does not catch up with $(state .policy.release.source). State both in the body: $(release_drift_text)
 - If the plan has a \"결정 사항\" section, copy it unchanged into a PR body section titled \"결정 사항\" so a person can overturn the choices before merging.
 - Never merge (the driver merges later with a merge commit when the delivery level allows), never force-push, and never push to $(state .policy.release.source) or $(state .policy.release.base).
 Return only JSON matching the schema; pr_url is the release pull request.
@@ -4151,13 +4153,34 @@ release_checks() { # label
   save_baseline
   return 0
 }
-# origin/<source>를 받아 와 릴리스 브랜치가 그것을 조상으로 갖는지 본다. 0이면 따라잡아야 한다.
-release_source_moved() { # node
-  local src
-  src="$(state .policy.release.source)"
-  GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$src" >"$RUN/source-fetch.log" 2>&1 </dev/null \
-    || finish incomplete "git fetch origin $src failed before $1; run resume to check again (see $RUN/source-fetch.log)"
-  ! git -C "$REPO" merge-base --is-ancestor "origin/$src" HEAD
+# 릴리스는 prepare가 자른 source 커밋(snapshot)을 그대로 싣는다(#925). source가 그 뒤 움직였는지는 따라잡지 않고 기록만 한다:
+# origin/<source>를 받아 와 snapshot 뒤에 들어온 커밋 수를 .release.source_drift에 남긴다. fetch가 실패해도 런을 멈추지 않는다.
+release_source_drift() { # node
+  local src snap head="" behind="" why=""
+  IFS=$'\037' read -r src snap <<<"$(state_fields '.policy.release.source, (.release.source_commit // "")')"
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$src" >"$RUN/source-fetch.log" 2>&1 </dev/null; then
+    why="git fetch origin $src failed before $1 (see $RUN/source-fetch.log)"
+  elif ! head="$(git -C "$REPO" rev-parse -q --verify "origin/$src^{commit}" 2>/dev/null)" \
+    || ! behind="$(git -C "$REPO" rev-list --count "$snap..origin/$src" 2>/dev/null)"; then
+    why="cannot count the commits on origin/$src after ${snap:0:12}"
+    behind=""
+  fi
+  state_set '.release.source_drift = {source_commit: $s, source_head: (if $h == "" then null else $h end),
+      behind: (if $b == "" then null else ($b | tonumber) end), reason: (if $w == "" then null else $w end), checked_at: $t, node: $n}' \
+    --arg s "$snap" --arg h "$head" --arg b "$behind" --arg w "$why" --arg t "$(now_utc)" --arg n "$1"
+  if [[ -n "$why" ]]; then
+    log "release snapshot ${snap:0:12}: $why; the release goes on"
+  elif ((behind > 0)); then
+    log "release snapshot ${snap:0:12}: $behind commit(s) on origin/$src after it go to the next release"
+  fi
+}
+# 보고·PR 본문용 문장: snapshot 커밋과 그 뒤 source에 들어와 이번 릴리스에서 빠진 커밋 수.
+release_drift_text() {
+  state '.policy.release.source as $src | .release as $r | ($r.source_drift // {}) as $d
+    | "the release commit is \($r.source_commit // "unknown") (the snapshot of origin/\($src) cut by prepare); "
+    + (if ($d | has("behind")) and $d.behind != null then "\($d.behind) commit(s) reached \($src) after it and are not in this release (counted at \($d.node // "publish"))"
+       else "the commits that reached \($src) after it could not be counted" + (if $d.reason then " (\($d.reason))" else "" end) end)
+    + "; they go to the next release."'
 }
 release_plan_prompt() { # latest-version
   local fixed version
@@ -4171,7 +4194,7 @@ release_plan_prompt() { # latest-version
 The release ships origin/$(state .policy.release.source) into $(state .policy.release.base) as the tag $(state .policy.release.tag_prefix)<version>. The latest tag on origin is $(if [[ -n "$1" ]]; then printf '%s%s' "$(state .policy.release.tag_prefix)" "$1"; else printf 'none'; fi). $fixed
 The driver itself cuts $(state .policy.release.branch_prefix)<version> from origin/$(state .policy.release.source), runs the prepare command ($(state '.policy.release.prepare_cmd // "" | if . == "" then "none" else . end')), commits it, and opens the release pull request; the personal delivery level is $(state .release.stage), so the run $(case "$(state .release.stage)" in (pr) printf 'stops at the pull request' ;; (merge) printf 'merges it with a merge commit, tags it with notes, runs the record commands, and reports the main to develop fast-forward' ;; (*) printf 'merges it with a merge commit, tags it with notes, checks the deployment, runs the record commands, and reports the main to develop fast-forward' ;; esac).
 Write the release plan in brief as Markdown: the version and why, what the release contains (the CHANGELOG Unreleased section or pending changelog fragment files such as changelog.d/, or the commits since the latest tag), and anything a person should check before approving.
-Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both after the release commit and again whenever the release branch catches up with the source branch. All commands run from the repository root with bash -c.
+Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both once after the release commit. The release ships that snapshot of the source branch: when the source branch moves later, the release branch does not catch up and the checks do not run again; the commits it misses go to the next release. All commands run from the repository root with bash -c.
 $CHECK_FORMAT_RULE" "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
 approval is auto: no person reads this plan before the release branch is cut, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one and record it in decisions as {question, choice, rationale}.
 Put in needs_human only what a person alone can decide, such as a version that breaks the documented rule. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
@@ -4245,38 +4268,22 @@ release_prepare() {
   fi
   go prepare prepared
 }
-# source가 움직였다: push 전에는 rebase, push 뒤에는 merge(force push를 피한다)로 따라잡고 checks만 다시 돈다.
-# prepare_cmd는 다시 돌리지 않는다: 재실행에 안전하다는 보장이 없고 릴리스 커밋이 이미 확정했다.
-release_revalidate() {
-  local src branch from method files rc=0 n
-  release_require_approval revalidate
-  src="$(state .policy.release.source)"
-  branch="$(state .release.branch)"
-  from="$(git -C "$REPO" rev-parse HEAD)"
-  fp_invalidate
-  if [[ -n "$(GIT_TERMINAL_PROMPT=0 git -C "$REPO" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null </dev/null)" ]]; then
-    method=merge
-    GIT_EDITOR=true git -C "$REPO" merge --no-edit "origin/$src" >"$RUN/revalidate.log" 2>&1 || rc=$?
-  else
-    method=rebase
-    GIT_EDITOR=true git -C "$REPO" rebase "origin/$src" >"$RUN/revalidate.log" 2>&1 || rc=$?
+# 이전 버전 러너가 revalidate(따라잡기)에서 멈춘 런을 이어 간다(#925): 따라잡지 않고 snapshot 그대로 publish로 간다.
+# 진행 중인 rebase·merge가 남아 있으면 먼저 abort한다. 새 그래프에는 revalidate 노드가 없으므로 전이(go)를 거치지 않는다.
+release_resume_legacy_revalidate() {
+  local gd
+  gd="$(git -C "$REPO" rev-parse --absolute-git-dir)"
+  if [[ -e "$gd/rebase-merge" || -e "$gd/rebase-apply" ]]; then
+    git -C "$REPO" rebase --abort >>"$RUN/revalidate.log" 2>&1 || true
+    fp_invalidate
   fi
-  if ((rc != 0)); then
-    files="$(git -c core.quotepath=false -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null | head -n 20 | paste -sd ',' - | sed 's/,/, /g')"
-    git -C "$REPO" "$method" --abort >>"$RUN/revalidate.log" 2>&1 || true
-    release_fail revalidate catch_up_failed "origin/$src moved and the release branch cannot catch up with a $method: conflict in ${files:-(see $RUN/revalidate.log)}; the $method was aborted. Resolve it on $src with a feature pull request, then start the release again"
-    return
+  if [[ -e "$gd/MERGE_HEAD" ]]; then
+    git -C "$REPO" merge --abort >>"$RUN/revalidate.log" 2>&1 || true
+    fp_invalidate
   fi
-  state_set '.head = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
-  n="$(state '.release.revalidated // [] | length')"
-  if ! release_checks "revalidate-$n"; then
-    release_fail revalidate catch_up_failed "after catching up with origin/$src: $(<"$RUN/release-step.why")"
-    return
-  fi
-  state_set '.release.revalidated = ((.release.revalidated // []) + [{from: $f, to: $h, method: $m, source_commit: $s, at: $t}])' \
-    --arg f "$from" --arg h "$(git -C "$REPO" rev-parse HEAD)" --arg m "$method" --arg s "$(git -C "$REPO" rev-parse "origin/$src")" --arg t "$(now_utc)"
-  log "caught up with origin/$src by $method; prepare_cmd was not run again; checks passed again"
-  go revalidate caught_up
+  state_set '.node = "publish" | .history += [{from: "revalidate", outcome: "resumed_as_snapshot", to: "publish", at: $t}]' --arg t "$(now_utc)"
+  GO_NODE=publish
+  log "resumed a run stopped at revalidate: the release ships the snapshot $(state '.release.source_commit // "" | .[:12]') without catching up; going to publish"
 }
 # 태그·릴리스 발행. 노트가 비거나 노트 명령이 실패하면 아무것도 만들지 않는다. 같은 태그가 있으면 다시 만들지 않는다.
 release_publish() {
@@ -4365,19 +4372,26 @@ release_record() {
   go record recorded
 }
 # main → develop 동기화는 사람이 한다. 러너는 ff 가능 여부를 판정하고 실행할 명령만 남긴다.
+# ff가 안 되면(snapshot 뒤 source가 움직였다) base → source를 merge commit으로 병합하는 PR 명령과 git 명령을 남긴다(#925).
+# 러너는 그 PR을 열지 않는다: 무인 병합이 squash로 넣을 수 있어 사람이 merge commit을 고르게 한다.
 release_sync() {
-  local src base
+  local src base tag local_cmd pr_cmd
   src="$(state .policy.release.source)"
   base="$(state .policy.release.base)"
+  tag="$(state .release.tag)"
   if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$src" "$base" >"$RUN/sync-fetch.log" 2>&1 </dev/null; then
     state_set '.release.sync = {fast_forward: null, reason: $r, command: $c}' --arg r "git fetch failed, so the fast-forward was not checked (see $RUN/sync-fetch.log)" \
       --arg c "git fetch origin && git switch $src && git merge --ff-only origin/$base && git push origin $src"
   elif git -C "$REPO" merge-base --is-ancestor "origin/$src" "origin/$base"; then
     state_set '.release.sync = {fast_forward: true, command: $c}' --arg c "git switch $src && git merge --ff-only origin/$base && git push origin $src"
   else
-    state_set '.release.sync = {fast_forward: false, reason: $r, command: $c}' \
-      --arg r "origin/$src has commits that are not in origin/$base, so $src cannot fast-forward to the release" \
-      --arg c "git switch $src && git merge --no-ff origin/$base && git push origin $src"
+    local_cmd="git switch $src && git merge --no-ff origin/$base && git push origin $src"
+    pr_cmd="$local_cmd"
+    [[ "$(pr_provider "$(state '.publish.pr_url // ""')")" != github ]] \
+      || pr_cmd="gh pr create --base $src --head $base --title \"chore: sync $base into $src after $tag\" --body \"Merge $base back into $src after $tag with a merge commit (never squash).\" && gh pr merge <PR> --merge"
+    state_set '.release.sync = {fast_forward: false, reason: $r, command: $c, local_command: $l}' \
+      --arg r "origin/$src has commits that are not in origin/$base, so $src cannot fast-forward to the release; merge $base into $src with a merge commit (never squash)" \
+      --arg c "$pr_cmd" --arg l "$local_cmd"
   fi
   go sync ""
 }
@@ -4394,11 +4408,15 @@ release_finish() {
   finish "done" "$(state '.release as $r | "release \($r.tag) (stage \($r.stage))"
     + (if ($r.pr_url // "") != "" then "; PR: " + $r.pr_url else "" end)
     + (if .remote_ci then "; remote CI: " + .remote_ci.status else "" end)
+    + (if $r.source_commit then "; released snapshot " + $r.source_commit[:12] + (($r.source_drift // {}).behind as $b
+        | if $b == null then " (commits on origin/" + .policy.release.source + " after it not counted)"
+          else ", \($b) commit(s) on origin/" + .policy.release.source + " after it go to the next release" end) else "" end)
     + (if $r.merge_commit then "; merged: " + $r.merge_commit[:12] + " (" + (.merge.method // "merge") + ")" else "" end)
     + (if $r.published then "; released: " + $r.published.tag + " (" + $r.published.status + ")" else "" end)
     + (if $r.verify then "; verify: " + $r.verify.status else "" end)
     + (if $r.record then "; record: \($r.record | length) command(s)" else "" end)
-    + (if $r.sync then "; sync (run by a person): " + $r.sync.command + (if $r.sync.reason then " — " + $r.sync.reason else "" end) else "" end)
+    + (if $r.sync then "; sync (run by a person): " + $r.sync.command + (if $r.sync.reason then " — " + $r.sync.reason else "" end)
+        + (if ($r.sync.local_command // "") != "" and $r.sync.local_command != $r.sync.command then "; without the PR tool: " + $r.sync.local_command else "" end) else "" end)
     + (if $r.stopped_because then "; stopped: " + $r.stopped_because else "" end)')"
 }
 
@@ -5104,7 +5122,7 @@ $(brief_context)"
         ;;
       plan) release_plan ;;
       prepare) release_prepare ;;
-      revalidate) release_revalidate ;;
+      revalidate) release_resume_legacy_revalidate ;;
       release) release_publish ;;
       record) release_record ;;
       sync) release_sync ;;
@@ -5412,22 +5430,16 @@ $(brief_context)"
         fi
         ;;
       publish)
-        # 릴리스: push·PR 전에 source가 움직였으면 따라잡고 checks를 다시 돈다.
-        if [[ "$WORKFLOW" == release ]] && release_source_moved publish; then
-          go publish source_moved
-          continue
-        fi
+        # 릴리스: snapshot을 그대로 싣는다. source가 움직였으면 빠진 커밋 수만 기록한다(#925).
+        [[ "$WORKFLOW" != release ]] || release_source_drift publish
         publish
         ;;
       remote_ci)
         remote_ci
         ;;
       merge)
-        # 릴리스: 병합 요청 전에 source가 움직였으면 merge로 따라잡고 checks·push·원격 CI를 다시 거친다.
-        if [[ "$WORKFLOW" == release && "$(state '.merge.requested // false')" != true ]] && release_source_moved merge; then
-          go merge source_moved
-          continue
-        fi
+        # 릴리스: 병합 직전에도 따라잡지 않고 빠진 커밋 수만 최신 값으로 다시 기록한다(#925).
+        [[ "$WORKFLOW" != release || "$(state '.merge.requested // false')" == true ]] || release_source_drift merge
         merge
         ;;
       sync_base)
@@ -6243,9 +6255,12 @@ case "$CMD" in
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
       + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
       + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
-    [[ "$(state '.release // null')" == null ]] || state '.release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
+    [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
-      + (if .sync then "\nsync (run by a person): " + .sync.command else "" end)'
+      + (if .source_commit then "\nreleased snapshot \(.source_commit[:12])" + ((.source_drift // {}).behind as $b
+          | if $b == null then "" else "; \($b) commit(s) on origin/\($src) after it go to the next release" end) else "" end)
+      + (if .sync then "\nsync (run by a person): " + .sync.command + (if .sync.fast_forward == false then " — " + (.sync.reason // "")
+          + (if (.sync.local_command // "") != "" and .sync.local_command != .sync.command then "; without the PR tool: " + .sync.local_command else "" end) else "" end) else "" end)'
     [[ "$(state .status)" == waiting_approval && -f "$RUN/brief.json" ]] && print_brief
     if [[ "$run_status" == waiting_decision && -f "$RUN/decisions.json" ]]; then decisions_text; cat "$RUN/decisions-comment.md"; fi
     # 가장 최근 검사의 명령별 결과와 소요 시간(#513). 전체 이력은 progress.log에 있다.

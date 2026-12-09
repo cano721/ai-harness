@@ -9,7 +9,7 @@
 
 ## 2. 검증 명령
 
-plan이 낼 `checks`(릴리스 커밋마다, develop이 움직여 따라잡을 때마다):
+plan이 낼 `checks`(릴리스 커밋 뒤 한 번. 릴리스는 prepare가 자른 develop 시점이라 그 뒤 develop이 움직여도 따라잡지 않고 다시 돌리지 않는다):
 
 ```bash
 scripts/release-prep.sh --check
@@ -39,4 +39,4 @@ npx --yes shellcheck -S style -x scripts/*.sh scripts/board/*.sh tests/*.sh
 - 노트: `scripts/changelog-section.sh <version>`(= `notes_cmd`) + `--generate-notes`(PR 목록). 노트가 비면 태그를 만들지 않는다 — 노트 없이 태그만 오르면 `release` 워크플로가 실패한다.
 - 확인(단계 `deploy`): `scripts/release-verify.sh <version>`(= `verify_cmd`) — 태그 `v<x.y.z>`의 `release` 워크플로가 성공했고 `origin/main`의 `release.json`이 그 버전인지. 진행 중이면 실패하고 러너가 60분까지 resume으로 다시 본다.
 - 기록: `scripts/release-milestone.sh <version>`(= `record_cmds`) — 마일스톤 `v<x.y.z>`를 닫고 다음 MINOR(`v<x>.<y+1>.0`)가 없으면 연다.
-- 동기화: 러너는 `develop`에 push하지 않는다. 보고에 남긴 `git switch develop && git merge --ff-only origin/main && git push origin develop`을 사람이 실행한다. ff가 거부되면 릴리스를 squash로 병합했거나 `develop`이 그 뒤 움직였다는 뜻이다.
+- 동기화: 러너는 `develop`·`main`에 push하지 않고 PR도 열지 않는다. ff가 되면 보고에 남긴 `git switch develop && git merge --ff-only origin/main && git push origin develop`을 사람이 실행한다. 릴리스 snapshot 뒤 `develop`이 움직여 ff가 안 되면 보고에 남긴 main → develop 병합 PR(`gh pr create --base develop --head main --title "chore: sync main into develop after v<x.y.z>" …` 뒤 `gh pr merge <PR> --merge`)을 merge commit으로 넣는다 — squash하면 `main`이 `develop`의 조상이 되지 않아 다음 동기화도 갈라진다. PR 없이 하려면 `git switch develop && git merge --no-ff origin/main && git push origin develop`. 이 병합이 릴리스 커밋이 지운 `changelog.d/` 조각을 `develop`에서도 지워 다음 릴리스에 다시 실리지 않는다. 보고와 PR 본문의 "빠진 커밋 N개"는 다음 릴리스에 실린다.
