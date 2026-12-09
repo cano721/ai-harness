@@ -1100,4 +1100,45 @@ done
 assert_not_file "$EXPORT_DIR/x.json"
 pass "stats export/import option conflicts"
 
+# 자동 harvest가 포기한 batch(#964): give-up은 그 batch만 풀고 세션을 검토 완료로 넘기며 이력에 gave_up으로 남긴다.
+GU_DATA="$TEST_TMP/give-up-data"
+GU_Q="$GU_DATA/harvest-queue/p-gu-svc"
+gu_event() { # $1=sid
+  mkdir -p "$GU_DATA/events"
+  jq -cn --arg sid "$1" '{kind:"session",v:1,project:"gu-svc",src:"claude",sid:$sid,started:"2026-12-01T00:00:00Z",ended:"2026-12-01T01:00:00Z"}' \
+    >"$GU_DATA/events/claude-$1.jsonl"
+  jq -cn '{kind:"error",n:1}' >>"$GU_DATA/events/claude-$1.jsonl"
+  printf '%s\n' "$GU_DATA/events/claude-$1.jsonl"
+}
+gu_queue() {
+  HARNESS_METRICS_DIR="$GU_DATA" HM_HARVEST_SESSION_THRESHOLD=0 HM_HARVEST_ERROR_THRESHOLD=1 HM_HARVEST_ERROR_SESSION_THRESHOLD=1 \
+    HM_HARVEST_CORRECTION_THRESHOLD=0 HM_HARVEST_GUARD_THRESHOLD=0 HM_HARVEST_PERMISSION_THRESHOLD=0 HM_HARVEST_INSIGHT_THRESHOLD=0 \
+    "$ROOT/scripts/harvest-queue.sh" "$@"
+}
+GU_B1="$(gu_queue record "$(gu_event gu-s1)" | jq -r '.batch_id')"
+[[ -n "$GU_B1" && "$GU_B1" != null ]] || fail "give-up fixture builds a batch"
+GU_MARKER="$(jq -r '.markers[0]' "$GU_Q/analysis-batch.json")"
+printf '%s\n' '{"v":1,"batch_id":"x"}' >"$GU_Q/notified-analysis-batch"
+GU_OUT="$(gu_queue give-up --project gu-svc --batch-id other-batch --fails 3)"
+assert_eq "true|$GU_B1" "$(jq -r '"\(.has_analysis_batch)|\(.batch_id)"' <<<"$GU_OUT")" "give-up for another batch prints the current batch"
+assert_file "$GU_Q/analysis-batch.json"
+assert_file "$GU_Q/sessions/$GU_MARKER"
+assert_not_file "$GU_Q/review-history.jsonl"
+GU_OUT="$(gu_queue give-up --project gu-svc --batch-id "$GU_B1" --fails 3 --reason agent_error)"
+assert_eq "false" "$(jq -r '.has_analysis_batch' <<<"$GU_OUT")" "give-up releases the batch and the sessions do not form it again"
+assert_not_file "$GU_Q/analysis-batch.json"
+assert_not_file "$GU_Q/notified-analysis-batch"
+assert_not_file "$GU_Q/sessions/$GU_MARKER"
+assert_file "$GU_Q/seen/$GU_MARKER"
+assert_not_file "$GU_Q/last-reviewed.json"
+assert_eq "1" "$(wc -l <"$GU_Q/review-history.jsonl" | tr -d ' ')" "give-up writes one history record"
+assert_eq "$GU_B1|gave_up|3|agent_error" "$(jq -r '"\(.batch_id)|\(.review.outcome)|\(.review.fails)|\(.review.reason)"' "$GU_Q/review-history.jsonl")" "the record names the batch, outcome, fails and reason"
+[[ "$(jq -r '.reviewed_at' "$GU_Q/review-history.jsonl")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "give-up record has an ISO time"
+gu_queue give-up --project gu-svc --batch-id "$GU_B1" --fails 3 >/dev/null
+assert_eq "1" "$(wc -l <"$GU_Q/review-history.jsonl" | tr -d ' ')" "a second give-up does not duplicate history"
+GU_B2="$(gu_queue record "$(gu_event gu-s2)" | jq -r '.batch_id')"
+[[ -n "$GU_B2" && "$GU_B2" != null && "$GU_B2" != "$GU_B1" ]] || fail "a new session forms a new batch after give-up: $GU_B2"
+assert_eq "2" "$(gu_queue give-up --project gu-svc 2>/dev/null; echo $?)" "give-up without a batch id is a usage error"
+pass "harvest-queue give-up releases only the named batch"
+
 finish_tests
