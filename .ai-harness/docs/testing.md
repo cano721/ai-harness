@@ -63,3 +63,7 @@ scripts/release-prep.sh --check                                          # 버�
 ## 평가(evals)는 별개
 
 `evals/<skill>/<case>/`는 Skill 평가 과제, `evals/ab/`는 `scripts/ab.sh` A/B 실험 과제다. 회귀 테스트가 아니므로 `tests/`를 대신하지 않는다. 과제를 추가하면 `evals/ab/README.md` 절차를 따른다.
+
+## 러너 형식 모델(tla)은 별개
+
+`tla/FeatureRunner.tla`는 feature 러너의 승인·deliver·revise·repair·sync_base 구간을 실행 순서 전체에 대해 검사하는 TLA+ 모델이다. `tests/run.sh`·CI는 돌리지 않는다(TLC는 사용자 JDK와 저장소 밖 `tla2tools.jar`, `TLA2TOOLS=<jar> bash tla/check.sh`). **`templates/workflow-driver/workflow-driver.sh`의 승인·deliver·revise·repair·sync_base 구간이나 `feature-delivery-graph.json`의 전이·한도를 바꾸는 PR은 `feature-runner-model` 스킬(`.claude/skills/`·`.agents/skills/`)로 모델과 대조한다** — 닿은 행을 모델에 반영하고 기본 설정·`--mutations`가 통과하는지 본다. 반례 재현 스크립트는 `tla/replay/`에 두고 `tests/`에 넣지 않는다(영역으로 잡혀 CI가 돈다).
