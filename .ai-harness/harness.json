@@ -24,7 +24,7 @@
       "template_version": "0.123.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "a990a230180b401538c415bf3def2d7487fb4e2ac48428e36a325dc0d9aecf40",
+      "content_sha256": "92e903e5b0211ea211f54d4e26028e70d1c82a78e003990ed2c5fd5ab514b5b0",
       "template_version": "0.123.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {

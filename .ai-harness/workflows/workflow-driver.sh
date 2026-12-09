@@ -124,6 +124,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
           [--guard <file>]                              노드 세션 권한 경계(JSON: allow·disallow·unset_env·settings·branch_prefix). 무인 autofix가 넘긴다.
                                                         claude 런타임만 받고, state에 남아 resume·approve·revise도 같은 제한을 쓴다. guard 실행은 무인 실행이 아니다
           [--version <x.y.z>]                           release만: 릴리스할 버전. 없으면 plan 노드가 제안한다. release는 --request를 생략할 수 있다
+          [--base <branch>]                             PR 대상 브랜치(release 제외). 로컬에 origin/<branch>가 있어야 한다(없으면 git fetch origin).
+                                                        없으면 merge_policy.base → 작업 브랜치를 딴 통합 브랜치(develop·origin/HEAD·main·master·release/*·hotfix/*
+                                                        중 HEAD에만 있는 커밋이 가장 적은 것) → origin/develop·origin/HEAD·main·master 순으로 start 때 정해
+                                                        state .policy.base에 남긴다. 기준이 main·master인데 작업 브랜치가 다른 통합 브랜치에서 갈라졌으면
+                                                        publish가 push 전에 멈춘다. PR의 실제 대상은 호스트 응답으로 다시 읽어 다르면 사람에게 넘긴다
   revise  --feedback "<바꿀 점>"                         승인 대기 중인 Brief를 피드백으로 다시 만든다. 그래프에 deliver → brief(brief_revised)가 있으면
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
@@ -557,7 +562,19 @@ if [[ "$CMD" == revert-check ]]; then
   jq -r '.[].message' <<<"$rc_found"
   exit 1
 fi
-[[ -z "$REVERT_BASE$REVERT_SINCE$REVERT_ISSUES" ]] || { printf -- '--base, --since, and --issue are options of revert-check\n' >&2; exit 2; }
+[[ -z "$REVERT_SINCE$REVERT_ISSUES" ]] || { printf -- '--since and --issue are options of revert-check\n' >&2; exit 2; }
+[[ -z "$REVERT_BASE" || "$CMD" == start ]] || { printf -- '--base is an option of start and revert-check\n' >&2; exit 2; }
+# start --base(#957): 런의 PR 대상 브랜치. 형태와 로컬 origin ref를 런을 만들기 전에 본다(fetch하지 않는다).
+if [[ -n "$REVERT_BASE" ]]; then
+  [[ "$WORKFLOW" != release ]] || { printf -- '--base is not an option of start --workflow release; the release uses release_policy.base\n' >&2; exit 2; }
+  if [[ ! "$REVERT_BASE" =~ ^[A-Za-z0-9._/-]+$ || "$REVERT_BASE" == -* || "$REVERT_BASE" == *..* ]] \
+    || ! git check-ref-format --branch "$REVERT_BASE" >/dev/null 2>&1; then
+    printf -- '--base must be a branch name (letters, digits, . _ / -; not starting with - and without ..), not %s\n' "$REVERT_BASE" >&2
+    exit 2
+  fi
+  git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$REVERT_BASE^{commit}" >/dev/null 2>&1 \
+    || { printf -- '--base: origin/%s not found; run git fetch origin first\n' "$REVERT_BASE" >&2; exit 2; }
+fi
 
 # 실행 상태는 저장소 밖에 둔다. 저장소 안에 쓰면 읽기 전용 노드의 지문 비교가 무의미해진다.
 RUNS_ROOT="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}"
@@ -1138,7 +1155,7 @@ issue_comment() { # ref status message
           elif ($m.out_of_scope_reason // "" | test("\\S")) then {c: $c, met: false, why: ("범위 밖: " + $m.out_of_scope_reason)}
           else {c: $c, met: false, why: "대조 근거 없음"} end] as $rows
     | "## ai-harness 런 결과\n\n- 결과: \($st) — \($msg)\n- 런: \(.run_id) (\(.workflow))\n"
-      + (if (.publish.pr_url // "") != "" then "- PR: \(.publish.pr_url)\n" else "" end)
+      + (if (.publish.pr_url // "") != "" then "- PR: \(.publish.pr_url)" + (if (.publish.destination // "") != "" then " → " + .publish.destination elif (.publish.base // "") != "" then " → " + .publish.base + " (destination not verified)" else "" end) + "\n" else "" end)
       + "\n### 수용 기준 대조\n\n"
       + (if ($rows | length) == 0 then "- 이슈에 수용 기준이 없어 대조하지 않았다"
          else $rows | map("- \(.c) — \(if .met then "충족" else "미충족" end): \(.why)") | join("\n") end)
@@ -1220,15 +1237,70 @@ read_head() {
   if REPO_HEAD_OUT="$(git -C "$REPO" rev-parse HEAD 2>/dev/null)"; then REPO_HEAD="$REPO_HEAD_OUT"; else REPO_HEAD="${REPO_HEAD_OUT:+$REPO_HEAD_OUT$'\n'}none"; fi
 }
 
+# 런 기준 브랜치(#957): PR 대상·되돌림 검사·따라잡기·병합 기준이 같은 값을 쓴다. 이 러너는 다른 저장소에 복사돼 돌므로
+# scripts/lib.sh의 hm_resolve_base를 source하지 못해 같은 순서를 여기에 따로 둔다. fetch하지 않고 로컬 origin ref만 본다.
+# fork_scan: 통합 브랜치 후보마다 HEAD에만 있는 커밋 수(merge-base..HEAD)를 센다. 후보 순서는 첫 인자 · develop · origin/HEAD 대상 ·
+# main · master · origin/release/* · origin/hotfix/*(이름순)이고, 가장 적은 후보 중 앞의 것이 FORK_BEST다. 다른 기능 브랜치는 후보가 아니다.
+FORK_BEST="" FORK_LIST=""
+fork_scan() { # 앞세울 후보 → FORK_BEST·FORK_LIST("<수> <브랜치>" 줄)
+  local refs head c n best_n="" seen=" "
+  FORK_BEST="" FORK_LIST=""
+  git -C "$REPO" rev-parse -q --verify HEAD >/dev/null 2>&1 || return 0
+  refs=$'\n'"$(git -C "$REPO" for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin/ 2>/dev/null || true)"$'\n'
+  head="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  while IFS= read -r c; do
+    [[ -n "$c" && "$c" != HEAD && "$seen" != *" $c "* && "$refs" == *$'\n'"$c"$'\n'* ]] || continue
+    seen+="$c "
+    n="$(git -C "$REPO" rev-list --count "refs/remotes/origin/$c..HEAD" 2>/dev/null)" || continue
+    FORK_LIST+="$n $c"$'\n'
+    if [[ -z "$best_n" ]] || ((n < best_n)); then best_n="$n" FORK_BEST="$c"; fi
+  done <<<"$(printf '%s\n' "$1" develop "${head#origin/}" main master; grep -E '^(release|hotfix)/' <<<"$refs" | LC_ALL=C sort || true)"
+}
+# 우선순위: start --base(flag) → merge_policy.base(저장소가 정한 값) → 작업 브랜치를 딴 기준(fork) →
+# origin/develop · origin/HEAD · main · master 중 있는 것(fallback, 없으면 origin/HEAD가 가리키는 이름). origin/HEAD만으로 정하는 것은 마지막 폴백이다.
+RUN_BASE="" RUN_BASE_SOURCE=""
+resolve_run_base() { # --base 값 merge_policy.base → RUN_BASE·RUN_BASE_SOURCE(flag|merge_policy|fork|fallback, 못 정하면 둘 다 빈 값)
+  local head c
+  RUN_BASE="$1" RUN_BASE_SOURCE=flag
+  [[ -z "$RUN_BASE" ]] || return 0
+  RUN_BASE="$2" RUN_BASE_SOURCE=merge_policy
+  [[ -z "$RUN_BASE" ]] || return 0
+  fork_scan ""
+  RUN_BASE="$FORK_BEST" RUN_BASE_SOURCE=fork
+  [[ -z "$RUN_BASE" ]] || return 0
+  RUN_BASE_SOURCE=fallback
+  head="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  head="${head#origin/}"
+  for c in develop ${head:+"$head"} main master; do
+    git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$c^{commit}" >/dev/null 2>&1 || continue
+    RUN_BASE="$c"
+    return 0
+  done
+  RUN_BASE="$head"
+  [[ -n "$RUN_BASE" ]] || RUN_BASE_SOURCE=""
+}
+# 운영 브랜치 가드(#957): 런 기준이 main·master인데 다른 통합 후보가 HEAD에 더 가깝다(작업 브랜치가 그 브랜치에서 갈라졌다)면
+# 문제 문구를 낸다. 그대로 PR을 열면 그 브랜치의 미출시 커밋이 운영 브랜치로 섞인다. 기준 ref가 로컬에 없으면 보지 않는다.
+prod_base_problem() { # run_base → 문제 문구(없으면 빈 출력)
+  local own="" n c best_n="" best=""
+  [[ "$1" == main || "$1" == master ]] || return 0
+  fork_scan "$1"
+  while read -r n c; do
+    [[ -n "$c" ]] || continue
+    if [[ "$c" == "$1" ]]; then own="$n"
+    elif [[ -z "$best_n" ]] || ((n < best_n)); then best_n="$n" best="$c"; fi
+  done <<<"$FORK_LIST"
+  if [[ -z "$own" || -z "$best_n" ]] || ((best_n >= own)); then return 0; fi
+  printf 'the base branch is %s, but the work branch forked from %s (%s commit(s) not on origin/%s, %s not on origin/%s); a pull request into %s would ship the unreleased commits of %s. Start the run again with start --base %s, or move the work onto origin/%s' \
+    "$1" "$best" "$best_n" "$best" "$own" "$1" "$1" "$best" "$best" "$1"
+}
+
 # 시작 때 뒤처진 작업 브랜치를 기준 브랜치로 fast-forward한다(#653). 에이전트가 base를 merge하면 guard_head가 런을 끝내므로
 # 러너가 안전할 때만 따라잡는다: 깨끗한 트리 · origin/<base>에 없는 자기 커밋 0개 · 뒤처짐. fetch하지 않고 로컬 origin/<base> ref만 본다.
-# 기준은 merge_policy.base → origin/HEAD. 못 정하거나 detached·기준 브랜치 자체면 건너뛴다. ff가 실패해도 HEAD는 그대로고 런은 이어 간다.
+# 기준은 런 기준 브랜치(RUN_BASE, #957). 못 정하거나 detached·기준 브랜치 자체면 건너뛴다. ff가 실패해도 HEAD는 그대로고 런은 이어 간다.
 start_catch_up() {
-  local base branch ahead behind old new
+  local base="${RUN_BASE:-}" branch ahead behind old new
   [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || "$WORKFLOW" == polish ]] || return 0
-  base="${manifest_base:-}"
-  [[ -n "$base" ]] || base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-  base="${base#origin/}"
   [[ -n "$base" ]] && git -C "$REPO" rev-parse --quiet --verify "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1 || return 0
   branch="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   [[ -n "$branch" && "$branch" != "$base" ]] || return 0
@@ -2590,7 +2662,7 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
 # 기능 publish의 git·PR 조작(#309). 모델은 브랜치 이름·커밋 메시지·PR 제목·본문만 JSON으로 내고, 러너가 모델 밖에서
 # 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
 # 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
-PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_FAIL="" PUB_OUT=""
+PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT=""
 pub_classify() { # stderr-file → authentication | git metadata write | other
   if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
     echo authentication
@@ -2645,13 +2717,17 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 
     done
   } >"$RUN/pr-body.md"
 }
-pub_open_pr() { # branch base title milestone → PUB_PR_URL. guard pr_tool → origin bitbucket.org면 REST API → 그 밖은 gh. 열린 PR이 있으면 그것을 쓴다
+# PR을 찾거나 만든 뒤 호스트가 답한 대상 브랜치(destination)를 PUB_PR_DEST에 둔다(#957). 모르면 빈 값이다(pr_tool이 base를 주지 않은 경우 등).
+pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. guard pr_tool → origin bitbucket.org면 REST API → 그 밖은 gh. 열린 PR이 있으면 그것을 쓴다
   local branch="$1" base="$2" title="$3" milestone="$4" tool="" origin slug args=() body="$RUN/pr-body.md"
+  PUB_PR_DEST=""
   [[ "$GUARD_JSON" == null ]] || tool="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
   origin="$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)"
   if [[ -n "$tool" ]]; then
     pub_step "PR lookup" pub_in_repo "$tool" --list-open || return 1
-    PUB_PR_URL="$(jq -r --arg b "$branch" 'select(.head? == $b) | .url // empty' <<<"$PUB_OUT" 2>/dev/null | head -n 1 || true)"
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -rs --arg b "$branch" 'first(.[] | objects | select(.head? == $b) | select((.url // "") != ""))
+      // {} | [(.url // ""), (.base // "" | tostring)] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
+    [[ -n "$PUB_PR_DEST" || -z "$PUB_PR_URL" ]] || log "publish: $tool --list-open gave no base for $PUB_PR_URL; the destination is not verified"
     [[ -z "$PUB_PR_URL" ]] || return 0
     args=(--ready)
     [[ -z "$base" ]] || args+=(--base "$base")
@@ -2660,15 +2736,15 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL. guard pr_tool → 
     slug="$(repo_slug "$origin")"
     slug="${slug#bitbucket.org/}"
     pub_step "PR lookup" bb_api GET "$slug/pullrequests?q=$(jq -rn --arg b "$branch" '"source.branch.name=\"\($b)\" AND state=\"OPEN\"" | @uri')" || return 1
-    PUB_PR_URL="$(jq -r '.values[0].links.html.href // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.values[0] // {} | [(.links.html.href // ""), (.destination.branch.name // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
     [[ -z "$PUB_PR_URL" ]] || return 0
     pub_step "PR create" bb_api POST "$slug/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
       '{title: $t, description: $d, source: {branch: {name: $s}}, close_source_branch: false} + (if $b == "" then {} else {destination: {branch: {name: $b}}} end)')" || return 1
-    PUB_PR_URL="$(jq -r '.links.html.href // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '[(.links.html.href // ""), (.destination.branch.name // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
     return 0
   else
-    pub_step "PR lookup" pub_in_repo gh pr list --head "$branch" --state open --json url || return 1
-    PUB_PR_URL="$(jq -r '.[0].url // empty' <<<"$PUB_OUT" 2>/dev/null || true)"
+    pub_step "PR lookup" pub_in_repo gh pr list --head "$branch" --state open --json url,baseRefName || return 1
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.[0] // {} | [(.url // ""), (.baseRefName // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
     [[ -z "$PUB_PR_URL" ]] || return 0
     [[ -z "$base" ]] || args+=(--base "$base")
     args+=(--head "$branch" --title "$title" --body-file "$body")
@@ -2676,6 +2752,14 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL. guard pr_tool → 
     pub_step "PR create" pub_in_repo gh pr create "${args[@]}" || return 1
   fi
   PUB_PR_URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$PUB_OUT" | tail -n 1 || true)"
+  # gh pr create는 대상을 출력하지 않는다 — 만든 PR을 다시 읽는다. 읽지 못하면 막지 않고 미검증으로 둔다.
+  [[ -z "$tool" && -n "$PUB_PR_URL" ]] || return 0
+  if pub_step "PR destination" pub_in_repo gh pr view "$PUB_PR_URL" --json baseRefName; then
+    PUB_PR_DEST="$(jq -r '.baseRefName // ""' <<<"$PUB_OUT" 2>/dev/null || true)"
+  else
+    log "publish: cannot read the destination of $PUB_PR_URL ($PUB_FAIL); the destination is not verified"
+    PUB_FAIL=""
+  fi
 }
 publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
   local policy="$1" base="$RV_BASE" pv pub_branch="" pub_title="" pub_body="" pub_msg="" pub_milestone=""
@@ -2763,9 +2847,9 @@ publish() {
     go publish changed_after_review
     return
   fi
-  local approved start_head head_now head_pre="" rv_merge_base rv_since rv_issues fork_pre fork_post is_ref is_src is_id is_line=""
-  IFS=$'\037' read -r policy approved rv_merge_base is_ref is_src is_id rv_since rv_issues \
-    <<<"$(state_fields '(.policy.git // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.merge.base // ""),
+  local approved start_head head_now head_pre="" run_base rv_since rv_issues fork_pre fork_post is_ref is_src is_id is_line="" prod_problem
+  IFS=$'\037' read -r policy approved run_base is_ref is_src is_id rv_since rv_issues \
+    <<<"$(state_fields '(.policy.git // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.base.branch // ""),
       (.issue.ref // ""), (.issue.source // ""), (.issue.id // ""), '"$RV_STATE_JQ")"
   case "$policy" in
     pr-only|direct|merge) ;;
@@ -2793,11 +2877,27 @@ $(checks_ran_text)
 $(brief_context)" "$PUBLISH_SCHEMA"
   else
   # 리뷰한 HEAD가 이미 base 변경을 되돌렸으면(deliver·repair가 base를 들인 뒤 남의 조각을 지운 경우 등) 세션을 띄우지 않고 push하지 않는다(#601).
+  # 런 기준(#957)이 없는 옛 런은 start와 같은 규칙으로 지금 정한다(병합 정책 base가 있으면 그 값).
+  if [[ -z "$run_base" ]]; then
+    run_base="$(state '.policy.merge.base // ""')"
+    [[ -n "$run_base" ]] || run_base="$(jq -r '.merge_policy.base // ""' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
+    resolve_run_base "" "$run_base"
+    run_base="$RUN_BASE"
+    log "publish: this run has no recorded base branch; using ${run_base:-none} (${RUN_BASE_SOURCE:-unresolved})"
+  fi
   head_pre="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)"
-  revert_scan "$head_pre" "$rv_merge_base" "$rv_since" "$rv_issues"
+  revert_scan "$head_pre" "$run_base" "$rv_since" "$rv_issues"
   if [[ "$RV_PROBLEMS" != "[]" ]]; then
     state_set '.findings = $p | .publish = {revert_check: '"$RV_JQ"', problems: $p}' --argjson p "$RV_PROBLEMS" "${RV_ARGS[@]}"
     log "refused to publish: the reviewed head reverts recent base changes ($(jq -r 'join("; ")' <<<"$RV_PROBLEMS"))"
+    go publish publish_failed
+    return
+  fi
+  # 운영 브랜치 가드(#957): 세션을 띄우지 않고 push·PR도 하지 않는다.
+  prod_problem="$(prod_base_problem "$run_base")"
+  if [[ -n "$prod_problem" ]]; then
+    state_set '.findings = [$m] | .publish = {base: $b, problems: [$m]}' --arg m "$prod_problem" --arg b "$run_base"
+    log "refused to publish: $prod_problem"
     go publish publish_failed
     return
   fi
@@ -2853,10 +2953,16 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
     || problems="$(jq -c '. + ["HEAD is not pushed to its upstream"]' <<<"$problems")"
   [[ "$policy" == direct || -n "$pr_url" ]] \
     || problems="$(jq -c --arg g "$policy" '. + ["git_policy \($g) requires a pull request, but pr_url is empty"]' <<<"$problems")"
+  # 호스트가 답한 PR 대상이 런 기준과 다르면(이미 열려 있던 PR 포함) 사람에게 넘긴다(#957). 대상을 모르면 막지 않는다.
+  local pr_dest=""
+  [[ "$WORKFLOW" == release ]] || pr_dest="$PUB_PR_DEST"
+  [[ -z "$pr_url" || -z "$pr_dest" || -z "$run_base" || "$pr_dest" == "$run_base" ]] \
+    || problems="$(jq -c --arg u "$pr_url" --arg d "$pr_dest" --arg b "$run_base" \
+      '. + ["the pull request \($u) targets \($d), but the base branch of this run is \($b); change the pull request base to \($b) on the host (or close it), then resume or start again with start --base \($d) if \($d) is right"]' <<<"$problems")"
   # 세션 뒤 HEAD를 새로 가져온 base와 다시 대조하고, fork 지점이 리뷰한 HEAD의 것과 같은지 본다(#594: 트리가 같아도 base를 되돌린다).
   local rv_filter="" rv_args=()
   if [[ "$WORKFLOW" != release ]]; then
-    revert_scan "$head_now" "$rv_merge_base" "$rv_since" "$rv_issues"
+    revert_scan "$head_now" "$run_base" "$rv_since" "$rv_issues"
     [[ "$RV_PROBLEMS" == "[]" ]] || problems="$(jq -c --argjson r "$RV_PROBLEMS" '. + $r' <<<"$problems")"
     if [[ -z "$RV_SKIPPED$RV_ERROR" && -n "$head_pre" ]]; then
       fork_pre="$(git -C "$REPO" merge-base "$head_pre" "origin/$RV_BASE" 2>/dev/null || true)"
@@ -2882,8 +2988,9 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
       log "issue: no commit of this run references $is_pat"
     fi
   fi
-  save_baseline --have-head '.head = $h | .branch = $b | .publish = {pr_url: $u, branch: $b, problems: $p, pushed_at: $t}'"$rv_filter" --arg t "$(now_utc)" \
-    --arg h "$head_now" --arg u "$pr_url" ${rv_args[@]+"${rv_args[@]}"} \
+  save_baseline --have-head '.head = $h | .branch = $b | .publish = {pr_url: $u, branch: $b, problems: $p, pushed_at: $t}
+    | if $rb == "" then . else .publish.base = $rb | .publish.destination = (if $pd == "" then null else $pd end) end'"$rv_filter" --arg t "$(now_utc)" \
+    --arg h "$head_now" --arg u "$pr_url" --arg rb "${run_base:-}" --arg pd "$pr_dest" ${rv_args[@]+"${rv_args[@]}"} \
     --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD)" --argjson p "$problems"
   if [[ "$problems" == "[]" ]]; then
     # 이슈에 PR을 잇고(Jira는 원격 링크) pr-open으로 표시한다. 실패해도 log만 남긴다.
@@ -4536,7 +4643,7 @@ execute() {
           if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
             finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')"
           fi
-          finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url elif .publish.skipped then "; " + .publish.skipped else "" end),
+          finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url + (if (.publish.destination // "") != "" then " → " + .publish.destination elif (.publish.base // "") != "" then " → " + .publish.base + " (destination not verified)" else "" end) elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
           elif (.publish // {} | has("pr_url")) then "; remote CI: unverified — the project graph has no remote_ci node; sync the harness (/harness-init --sync)" else "" end),
           (if .merge.commit then "; merged: " + .merge.commit[:12] + " (" + .merge.method + ")"
@@ -5707,6 +5814,8 @@ case "$CMD" in
     # 쓰기는 노드마다 하는 지문 비교가 막는다.
     commits_workflow=1
     [[ "$WORKFLOW" != review && "$WORKFLOW" != investigate && "$WORKFLOW" != plan ]] || commits_workflow=""
+    # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
+    [[ "$WORKFLOW" == release ]] || resolve_run_base "$REVERT_BASE" "$manifest_base"
     if [[ "$manifest_has_approval" == true ]]; then
       notices="$(jq -c '. + [".ai-harness/harness.json approval is ignored; set HM_APPROVAL or HM_APPROVAL_REPOS in ~/.ai-harness/config (/ai-harness:setup)"]' <<<"$notices")"
     fi
@@ -5730,8 +5839,7 @@ case "$CMD" in
       rd_reason="" rd_level=""
       read -r rd_level _ <<<"$(delivery_level)" || true
       rd_branch="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-      rd_base="$manifest_base"
-      [[ -n "$rd_base" ]] || { rd_base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"; rd_base="${rd_base#origin/}"; }
+      rd_base="$RUN_BASE"
       if [[ "$rd_level" != merge && "$rd_level" != deploy ]]; then
         rd_reason="the delivery level is ${rd_level:-not set} (merge or deploy delivers a review)"
       elif [[ "$git_policy" != pr-only ]]; then
@@ -5741,7 +5849,7 @@ case "$CMD" in
       elif [[ -z "$rd_branch" ]]; then
         rd_reason="HEAD is detached, not a work branch"
       elif [[ -z "$rd_base" ]]; then
-        rd_reason="no base branch (merge_policy.base or origin/HEAD) to deliver to"
+        rd_reason="no base branch (start --base, merge_policy.base, or an origin branch) to deliver to"
       elif [[ "$rd_branch" == "$rd_base" ]]; then
         rd_reason="HEAD is the base branch $rd_base, not a work branch"
       elif [[ "$REQUEST" =~ /(pull|pull-requests|merge_requests)/[0-9]+ ]]; then
@@ -5787,9 +5895,16 @@ case "$CMD" in
           ;;
       esac
       if [[ "$git_policy" == pr-only || "$git_policy" == merge ]]; then
+        # origin의 기본 브랜치와, start --base·fork 감지로 정한 런 기준(#957)을 막는다. merge_policy.base 위에서 시작하는 런은
+        # 예전처럼 publish가 그 커밋에서 작업 브랜치를 새로 딴다.
         base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-        [[ -z "$base" || "$(git -C "$REPO" rev-parse --abbrev-ref HEAD)" != "${base#origin/}" ]] \
-          || { printf 'git_policy %s: start on a work branch or worktree, not the base branch %s\n' "$(jq -r '.git_policy // ""' "$REPO/.ai-harness/harness.json")" "${base#origin/}" >&2; exit 2; }
+        current_branch="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+        guarded_base=""
+        [[ "$RUN_BASE_SOURCE" != flag && "$RUN_BASE_SOURCE" != fork ]] || guarded_base="$RUN_BASE"
+        for guarded_base in "$guarded_base" "${base#origin/}"; do
+          [[ -z "$guarded_base" || "$current_branch" != "$guarded_base" ]] \
+            || { printf 'git_policy %s: start on a work branch or worktree, not the base branch %s\n' "$(jq -r '.git_policy // ""' "$REPO/.ai-harness/harness.json")" "$guarded_base" >&2; exit 2; }
+        done
       fi
     fi
     # 병합 조건과 병합 후 검증은 시작 때 정한다. 실행 중 설정·manifest가 바뀌어도 시작 때의 정책을 따른다.
@@ -5818,11 +5933,11 @@ case "$CMD" in
           "$(jq -c '.deploy_timeout_minutes' <<<"$merge_policy")" >&2; exit 2; }
     fi
     if [[ "$merge_policy" != null ]]; then
-      # 병합할 수 있는 기준 브랜치. manifest에 없으면 origin의 기본 브랜치로 정하고, 둘 다 없으면 시작하지 않는다.
-      if [[ "$(jq -r .base <<<"$merge_policy")" == "" ]]; then
-        base="$(git -C "$REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-        [[ -n "$base" ]] || { printf 'delivery level %s: set merge_policy.base in .ai-harness/harness.json or the origin default branch (git remote set-head origin --auto) so the runner knows which branch it may merge into\n' "$level" >&2; exit 2; }
-        merge_policy="$(jq -c --arg b "${base#origin/}" '.base = $b' <<<"$merge_policy")"
+      # 병합할 수 있는 기준 브랜치. start --base가 manifest 값을 덮고, manifest에 없으면 런 기준(#957)으로 정하고, 둘 다 없으면 시작하지 않는다.
+      # 릴리스는 release_policy.base를 그대로 쓴다.
+      if [[ "$WORKFLOW" != release ]] && { [[ -n "$REVERT_BASE" ]] || [[ "$(jq -r .base <<<"$merge_policy")" == "" ]]; }; then
+        [[ -n "$RUN_BASE" ]] || { printf 'delivery level %s: set merge_policy.base in .ai-harness/harness.json, pass start --base, or fetch the origin branches so the runner knows which branch it may merge into\n' "$level" >&2; exit 2; }
+        merge_policy="$(jq -c --arg b "$RUN_BASE" '.base = $b' <<<"$merge_policy")"
       fi
       # 검증 순서는 고정이다: 병합 커밋의 CI → 배포 → 스모크 → 재발 추적 등록.
       merge_policy="$(jq -c '.verify |= [("target_ci", "deploy", "smoke", "monitor") as $s | select(index($s)) | $s]' <<<"$merge_policy")"
@@ -5877,7 +5992,7 @@ case "$CMD" in
       --arg br "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" \
       --arg origin "$(git -C "$REPO" remote get-url origin 2>/dev/null || true)" \
       --arg common "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)" \
-      --argjson cli "$cli_checks_json" \
+      --argjson cli "$cli_checks_json" --arg rb "$RUN_BASE" --arg rb_src "$RUN_BASE_SOURCE" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" \
@@ -5886,7 +6001,7 @@ case "$CMD" in
         origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
           merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
-          + (if $guard == null then {} else {guard:$guard} end)),
+          + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:{branch:$rb, source:$rb_src}} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
