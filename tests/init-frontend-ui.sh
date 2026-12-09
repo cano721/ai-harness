@@ -153,4 +153,27 @@ for RT_ITEM in "렌더 대상" "다른 엔진으로 대신 렌더링했다" "선
 done
 pass "harness-init and the ui-review contract declare and keep the render target (#678)"
 
+
+# 앱 실행·Doctor·기능 지도·부수효과 증명(#973): ui.md가 기동·점검·시드 절을 갖고, 기능 지도는 진입점마다 검증 상태를 남기며, 계약은 진입점 누락·부수효과·Doctor·실패 로그를 다룬다.
+FM_INIT="$(<"$ROOT/skills/harness-init/SKILL.md")"
+for FM_ITEM in "## 앱 실행" "## Doctor" "## 시드 핸들" "단독 기동" "준비 판정" "종료" "읽기 전용" "features/" "끝까지 몰아 본 뒤에만" "미증명"; do
+  assert_contains "$FM_INIT" "$FM_ITEM" "harness-init ui.md and feature map guidance covers: $FM_ITEM"
+done
+FM_TREE="$(grep -n 'features/' "$ROOT/skills/harness-init/SKILL.md" | grep 'README.md' || true)"
+[[ -n "$FM_TREE" ]] || fail "harness-init tree lists features/ with README.md"
+FM_UIR="$(<"$ROOT/templates/ui-review/SKILL.md")"
+FM_SECTION="$(awk '/^## 기능 지도/{f=1; print; next} /^## /{f=0} f' "$ROOT/templates/ui-review/SKILL.md")"
+[[ -n "$FM_SECTION" ]] || fail "ui-review contract has a ## 기능 지도 section"
+for FM_ITEM in "하위 기능 ID" "화면" "HTTP" "CLI" "명령" "관찰할 결과" "함정" "검증 상태: 증명됨" "검증 상태: 미증명"; do
+  assert_contains "$FM_SECTION" "$FM_ITEM" "feature map format covers: $FM_ITEM"
+done
+assert_contains "$(awk '/^## 무엇이 우선하는가/{f=1; next} /^## /{f=0} f' "$ROOT/templates/ui-review/SKILL.md")" ".ai-harness/docs/features/" "the priority list includes the feature map"
+FM_UNVERIFIED="$(grep -F "| \`unverified\` |" "$ROOT/templates/ui-review/SKILL.md" || true)"
+assert_contains "$FM_UNVERIFIED" "진입점" "unverified covers a missing entry point from the feature map"
+for FM_ITEM in "저장 값" "반대편 화면" "외부 접속" "이름이 아니라 관찰" "첫 조작 전" "실패 뒤" "cleanup 전" "증거 폴더로 복사" "화면 진입점만 몰았다" "모의 이름이 있다" "지도에 증명됨이라 적혀 있다" "| 부수효과 |" "| Doctor |"; do
+  assert_contains "$FM_UIR" "$FM_ITEM" "ui-review contract covers: $FM_ITEM"
+done
+assert_eq "0" "$(jq '[.artifacts[] | select(.path | test("skills/verify(/|$)"))] | length' "$ROOT/templates/managed-files.json")" "no generated skill shadows the built-in /verify"
+pass "harness-init and the ui-review contract cover app start, Doctor, feature maps, and side-effect proof (#973)"
+
 finish_tests
