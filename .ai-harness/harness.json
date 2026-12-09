@@ -24,7 +24,7 @@
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "f70ad3e924b6116e9f64e29f07ec9b4a0f2d9c7987a01b2a7e2ff78dd13e2415",
+      "content_sha256": "c0c96c17c90db4e9ec888e069173a8bf5df440023f7ce471330ecfed5ecb4b03",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -40,32 +40,32 @@
       "template_version": "0.124.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "1d86d9e0ec764aefba85f3b6977f7651600022f7ed676923bf858b450c331891",
+      "content_sha256": "222791bc7428b82f29fcad69648f14d6a135e15cc066d5690a7a6f27e44b6be0",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "4aa98d813dc668beead8dec7c155a1031047cdb9f7f5903621ec2bfdd8fba305",
+      "content_sha256": "ba8650d7152d364c06e882de37bd12d48d0153127900f841918949742efda1ad",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "0f9693ad051c1eba10fcd3db28013437c58183b05f258d4a15963878a9575ccb",
+      "content_sha256": "06a75f3d5e099604947a3e514ac95e3233f86648f68044cef449e5ba9f911cb9",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "9d10bf3d9ffa4516f670f16b3c4758945a78621219818c24c62fa1e3ae7c8977",
+      "content_sha256": "9d83f183b3bd4218fe54d5972c960427b90455824b1f8cb6584503d61a440427",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "174aebc341da23ab77cf6fbb72e0eaceb9c09bf712172327abfee34d725a07b0",
+      "content_sha256": "504d5ad1124a33707d1864d968e3cd2923bc18e458aff66383c00213685b4ab6",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "1db8159fdd36d1a761407ee7ccec49935a3c3ef36ded81f71335bc5e7573200c",
+      "content_sha256": "1a373a17685d988838dbf9c5a39e6c329885c18325a94facd2d0ad502e39ef48",
       "template_version": "0.124.0",
       "renderer": 1
     },
@@ -74,12 +74,12 @@
       "template_version": "0.124.0"
     },
     ".agents/skills/investigate/SKILL.md": {
-      "content_sha256": "1659e662225d95774309f01eba340f0f42b6c2898844a0975c93e725e99d6833",
+      "content_sha256": "550c0b35b5ae5447af5e0d0615d02ba408c9a3a7ca576cc689a7b16693e5c24b",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/investigate.md": {
-      "content_sha256": "2fdba03d3f1441f6460e6a5fd2a429171efaaf7b1ded20c7e1420ba988857b5b",
+      "content_sha256": "e4b37366b3553dcc6704547aef3115fa3f1f66e2d7e6fc367e71de6cae5f1214",
       "template_version": "0.124.0",
       "renderer": 1
     },
@@ -156,12 +156,12 @@
       "template_version": "0.124.0"
     },
     ".agents/skills/design-polish/SKILL.md": {
-      "content_sha256": "01b1303ca2d8751085e1b74d051a40360dc84e763da54db91623d3ecd9b57629",
+      "content_sha256": "6fd7e8960812516306a0d09a2a55256f1fba39767669f66154692a48eb256586",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/design-polish.md": {
-      "content_sha256": "0d990ff0ed487f6f84af21cfc61d480899142385ea0519c461d5b3d6c4f8a76a",
+      "content_sha256": "91fa5f27e6dccb22f132bfd9232d9c7553847c0e5c39bb279431690d667847eb",
       "template_version": "0.124.0",
       "renderer": 1
     },
@@ -170,14 +170,18 @@
       "template_version": "0.124.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "8fda29a9d893fb3cee044ea91cf6347da9f12d09ccff9c5363b5b99cced2bc46",
+      "content_sha256": "e4c05cb24bff0c0f588987bdaa782b4a9f589fddcb8307dbe19e34a91ba06663",
       "template_version": "0.124.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
-      "content_sha256": "db23548acb7d7be21a40da588fd14e47e0c7c60e685b90a2a175153b91c868a1",
+      "content_sha256": "762e95bc3e144b63d8390ef750b1ce4cb9c5ff3c01c727934d06dc22bebef7dd",
       "template_version": "0.124.0",
       "renderer": 1
+    },
+    ".ai-harness/workflows/runner-control.md": {
+      "content_sha256": "8e1e7d1e41eead86ae40c2940ef747dea49cad4f578bbe286a3743836eb300f0",
+      "template_version": "0.124.0"
     }
   },
   "release_policy": {
