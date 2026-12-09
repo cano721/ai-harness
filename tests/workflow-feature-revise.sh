@@ -241,10 +241,12 @@ pass "node test rules and the check split are defined once and every node keeps 
 # 지점은 REPLAY_FIRE_AT=0으로 센 deliver 뒤 git 호출 순서에 근거한다: 1·2 rev-parse HEAD, 3~5 fp_now(diff HEAD·ls-files·hash-object),
 # 6~ 이미 review 진입 뒤(이때 revise는 "already past deliver"로 거절됨). 1은 요청 확인 전이라 접수되는 대조군이다.
 # git 호출은 모두 마감 표식($RUN/revise-closed)을 쓰기 전이다. 표식을 쓴 뒤 go까지는 git을 부르지 않으므로 그 구간은 jq 래퍼로 친다.
-# ① git 2 = 세션 전 요청 확인 뒤·fp_now 앞, git 5 = fp_now의 마지막 git 호출(표식 전 가장 늦은 git 호출): 반드시 접수되어 Brief로 돌아가야 한다.
+# ① git 2 = 세션 전 요청 확인 뒤·fp_now 앞, hash = fp_now 지문 파이프라인 끝의 `git hash-object --stdin`(표식 전 가장 늦은 git 호출):
+#    반드시 접수되어 Brief로 돌아가야 한다. 지문 파이프라인(diff·ls-files·hash-object)은 git을 동시에 띄우므로 순번으로 세면 카운터가
+#    증가분을 잃어 발사 지점이 review 뒤로 밀린다 — 그 지점은 순번 대신 명령으로 고른다.
 # ② jq = 표식이 생긴 뒤 첫 jq 호출(go의 state_set, 상태가 아직 deliver/running): 표식을 본 CLI가 요청을 회수해 rc=2와 "not applied"를 내고
 #    러너는 Brief로 돌아가지 않는다.
-late_revise_race_case() { # name fire_at [git|jq] → LR_RC, LR_OUT
+late_revise_race_case() { # name fire_at(git 순번 또는 hash) [git|jq] → LR_RC, LR_OUT
   new_driver_repo "$1"
   mkdir -p "$FAKE_LOG.bin"
   if [[ "${3:-git}" == jq ]]; then
@@ -283,8 +285,12 @@ PATH="${clean_path#:}"
 real_git="$(command -v git)"
 state="$(find "$LR_RUNS" -path "*/$LR_REPO_BASE-*/*" -name state.json 2>/dev/null | head -n 1)"
 if [[ -n "$state" && -s "${state%/state.json}/deliver.out" && ! -e "$LR_MARK.fired" ]]; then
-  n=$(( $(cat "$LR_MARK.count" 2>/dev/null || echo 0) + 1 ))
-  echo "$n" >"$LR_MARK.count"
+  if [[ "$LR_FIRE_AT" == hash ]]; then
+    [[ "$*" == "hash-object --stdin" ]] && n=hash || n=""
+  else
+    n=$(( $(cat "$LR_MARK.count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$LR_MARK.count"
+  fi
   if [[ "$n" == "$LR_FIRE_AT" ]]; then
     touch "$LR_MARK.fired"
     rc=0
@@ -315,7 +321,7 @@ late_revise_accepted() { # 접수: Brief로 돌아가 새 승인을 기다리고
 late_revise_race_case late_race_before_marker 2
 assert_eq "0" "$LR_RC" "revise before the runner closes deliver is accepted (rc=0)"
 late_revise_accepted
-late_revise_race_case late_race_last_git 5
+late_revise_race_case late_race_last_git hash
 assert_eq "0" "$LR_RC" "revise at the last git call before the marker is accepted (rc=0)"
 late_revise_accepted
 late_revise_race_case late_race_after_marker 0 jq
