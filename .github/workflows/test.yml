@@ -35,9 +35,80 @@ jobs:
       - name: Regression tests
         timeout-minutes: 15
         run: bash tests/run.sh --shard ${{ matrix.shard }}/4
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolated HOME and data dir
+        run: |
+          base="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$base/home" "$base/metrics"
+          echo "HOME=$base/home" >> "$GITHUB_ENV"
+          echo "HARNESS_METRICS_DIR=$base/metrics" >> "$GITHUB_ENV"
+      - name: Open board
+        run: |
+          out="$(bash scripts/board/board.sh open --no-browser)"
+          echo "$out"
+          jq -e '.running == true' <<<"$out" >/dev/null
+          url="$(jq -r .url <<<"$out")"
+          token="${url##*t=}"
+          token="${token%%&*}"
+          if [ -z "$token" ] || [ "$token" = "$url" ]; then
+            echo "no token in board url: $url"
+            exit 1
+          fi
+          {
+            echo "BOARD_PORT_OPEN=$(jq -r .port <<<"$out")"
+            echo "BOARD_PID=$(jq -r .pid <<<"$out")"
+            echo "BOARD_TOKEN=$token"
+          } >> "$GITHUB_ENV"
+      - name: status.json
+        run: |
+          code="$(curl -sS -o "$RUNNER_TEMP/status.json" -w '%{http_code}' "http://127.0.0.1:$BOARD_PORT_OPEN/status.json?t=$BOARD_TOKEN")"
+          echo "HTTP $code"
+          [ "$code" = 200 ]
+          jq -e . "$RUNNER_TEMP/status.json" >/dev/null
+      - name: Windows notice in resident_host
+        run: |
+          jq '.resident_host' "$RUNNER_TEMP/status.json"
+          jq -r '.resident_host.message' "$RUNNER_TEMP/status.json" | grep -F 'Windows에서는 아직 지원하지 않음'
+          jq -e '.resident_host.readonly == true' "$RUNNER_TEMP/status.json" >/dev/null
+      - name: Agenda file lock (msvcrt)
+        run: |
+          text="windows CI lock check $GITHUB_RUN_ID"
+          bash scripts/board/board.sh todo add "$text"
+          list="$(bash scripts/board/board.sh todo list)"
+          echo "$list"
+          grep -F "$text" <<<"$list"
+      - name: Stop board
+        run: |
+          out="$(bash scripts/board/board.sh stop)"
+          echo "$out"
+          jq -e '.stopped == true' <<<"$out" >/dev/null
+          tasks="$(MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $BOARD_PID" /NH)"
+          echo "$tasks"
+          if grep -qi python <<<"$tasks"; then
+            echo "board server pid $BOARD_PID is still running"
+            exit 1
+          fi
+          if curl -sS --max-time 5 -o /dev/null "http://127.0.0.1:$BOARD_PORT_OPEN/"; then
+            echo "port $BOARD_PORT_OPEN still answers"
+            exit 1
+          fi
+      - name: Server log on failure
+        if: failure()
+        run: |
+          for f in "$HARNESS_METRICS_DIR/board/server.log" "$HARNESS_METRICS_DIR/board/server.json"; do
+            echo "----- $f -----"
+            if [ -f "$f" ]; then cat "$f"; else echo "(없음)"; fi
+          done
   test:
     runs-on: ubuntu-latest
-    needs: [lint, shard]
+    needs: [lint, shard, windows]
     if: always()
     timeout-minutes: 5
     steps:

@@ -173,4 +173,18 @@ pass "non-Windows platforms keep today's resident behavior"
 assert_contains "$(cat "$ROOT"/changelog.d/618-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#618)" "changelog entry for #618"
 pass "changelog entry for the Windows board (#618)"
 
+# #979: .github/workflows/test.yml의 windows job이 windows-latest Git Bash에서 격리 HOME으로 보드를 띄우고(status.json·Windows 판정),
+# 내 일정 할 일로 msvcrt 잠금을 타고, 끈 뒤 프로세스·포트가 남지 않음을 보며, 실패하면 server.log를 남긴다. 집계 test job이 그 결과를 묶는다.
+bw_ci="$(cat "$ROOT/.github/workflows/test.yml")"
+bw_job="$(sed -n '/^  windows:/,/^  [a-z]/p' <<<"$bw_ci")"
+[[ -n "$bw_job" ]] || fail "test.yml has a windows job"
+for bw_want in windows-latest "shell: bash" HOME HARNESS_METRICS_DIR RUNNER_TEMP \
+  "board.sh open --no-browser" /status.json resident_host "Windows에서는 아직 지원하지 않음" \
+  "board.sh todo" "board.sh stop" tasklist "if: failure()" server.log; do
+  assert_contains "$bw_job" "$bw_want" "windows CI job: $bw_want"
+done
+bw_needs="$(sed -n '/^  test:/,/^  [a-z]/p' <<<"$bw_ci" | sed -nE 's/^    needs:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' | tr -d ' ')"
+[[ ",$bw_needs," == *",windows,"* ]] || fail "the test job needs windows (needs=[$bw_needs])"
+pass "windows CI job opens, checks, and stops the board in Git Bash (#979)"
+
 finish_tests
