@@ -660,4 +660,28 @@ assert_contains "$TM_README" "\`impeccable\`(비평)" "README polish row keeps i
 assert_contains "$(grep '^| 랜딩·소개 |' "$ROOT/docs/skills.md")" "\`design-references\`" "README landing row lists design-references"
 pass "design skill map defines design terms and design-polish leads polishing (#514)"
 
+# #970 harness-init은 모든 reviewer 생성물에 "경계 밖 영향" 기본 절을 넣고, docs 모순은 docs-updater Mode A로 넘긴다.
+BI_SKILL="$(<"$ROOT/skills/harness-init/SKILL.md")"
+for BI_TOKEN in '경계 밖 영향' '1 주장' '2 file:line' '3 실패 경로 추적' '4 실제 코드 실행' '5 실행 중인 앱 재현' 'unproven' 'Cleared' \
+  '원시 타입 기본값' '메시지 큐 페이로드' 'feature flag' 'git -C <path> show <ref>:<file>' 'related_repos' 'harness-manifest.sh related-repos' \
+  'docs-updater: Mode A — <docs 파일:줄>' 'reviewer가 넘긴 docs 모순 문단을 Mode A 입력으로 받는다'; do
+  assert_contains "$BI_SKILL" "$BI_TOKEN" "harness-init reviewer boundary rule: $BI_TOKEN"
+done
+BI_SYNC="$(sed -n '/저장소 종류 필드 검증/,/후속 제안(.suggestions.)/p' "$ROOT/skills/harness-init/SKILL.md")"
+assert_contains "$BI_SYNC" '경계 밖 영향' "sync proposes the boundary section for existing reviewers"
+pass "harness-init adds the boundary impact section to every reviewer (#970)"
+
+# #970 이 저장소 reviewer 페르소나의 경계 밖 영향 절과 보고, docs-updater Mode A의 reviewer 입력.
+BI_REVIEWER="$(<"$ROOT/.ai-harness/agents/reviewer.md")"
+for BI_TOKEN in '## 경계 밖 영향' '1 주장' '2 file:line' '3 실패 경로 추적' '4 실제 코드 실행' '5 실행 중인 앱 재현' 'unproven' 'Cleared' \
+  '.ai-harness/docs' 'docs-updater' 'related-repos'; do
+  assert_contains "$BI_REVIEWER" "$BI_TOKEN" "reviewer persona: $BI_TOKEN"
+done
+BI_REPORT="$(sed -n '/^## 보고/,$p' "$ROOT/.ai-harness/agents/reviewer.md")"
+assert_contains "$BI_REPORT" 'Cleared' "reviewer report lists Cleared"
+assert_contains "$BI_REPORT" 'unproven' "reviewer report marks unproven"
+BI_MODE_A="$(sed -n '/^## Mode A/,/^## Mode B/p' "$ROOT/.ai-harness/agents/docs-updater.md")"
+assert_contains "$BI_MODE_A" 'reviewer가 넘긴 docs 모순 문단' "docs-updater Mode A takes reviewer input"
+pass "this repository's reviewer and docs-updater carry the boundary impact rule (#970)"
+
 finish_tests
