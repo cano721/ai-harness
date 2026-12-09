@@ -24,7 +24,7 @@
       "template_version": "0.108.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "31ffe81151e67276af567bc89d8bbe4f01fe17a683d360ad5dd4cc3303ed6a2d",
+      "content_sha256": "ea4f83b092d899c23b0acb6f234945590a8447dcf6028270c3ac348df266731b",
       "template_version": "0.108.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -166,16 +166,16 @@
       "renderer": 1
     },
     ".ai-harness/workflows/release-graph.json": {
-      "content_sha256": "9c220df0d8eb456fb5e9f40866688da0cf7b74cc3b6dee1cf72947fc34c3af3c",
+      "content_sha256": "6ab0e19381b8d3f0c4c117f5a6decd84607207df4cdeee69c807bdb1ddd71580",
       "template_version": "0.119.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "1bdb21ab1174263ff79cf396e8c041d891fd1927c129026a9871b8bc8d7948fc",
+      "content_sha256": "8fda29a9d893fb3cee044ea91cf6347da9f12d09ccff9c5363b5b99cced2bc46",
       "template_version": "0.108.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
-      "content_sha256": "74a2ba89849ed9b98db54fb632da37f3cc4a4a7d2b0b473e4d0322c7ea1e9f65",
+      "content_sha256": "db23548acb7d7be21a40da588fd14e47e0c7c60e685b90a2a175153b91c868a1",
       "template_version": "0.108.0",
       "renderer": 1
     }

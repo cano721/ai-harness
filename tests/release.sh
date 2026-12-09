@@ -398,6 +398,37 @@ for FRAG_DOC in AGENTS.md CONTRIBUTING.md .ai-harness/workflows/implement-featur
 done
 pass "contributor instructions point at changelog fragments"
 
+# H(#925): 릴리스는 snapshot을 싣고, develop이 그 뒤 움직이면 main → develop을 merge commit으로 동기화한다.
+# 릴리스 커밋이 지운 조각은 병합 뒤 develop에서도 지워지고, snapshot 뒤 develop에 들어온 조각만 다음 릴리스에 실린다.
+SNAP="$TEST_TMP/snapshot-sync"
+make_fragment_fixture "$SNAP"
+printf '### 새 기능\n\n- A 기능 (#1)\n' >"$SNAP/changelog.d/1-a.md"
+git -C "$SNAP" init -q
+git -C "$SNAP" config user.email test@example.com && git -C "$SNAP" config user.name test
+git -C "$SNAP" checkout -q -b develop
+git -C "$SNAP" add -A && git -C "$SNAP" commit -qm "feat: a (#1)"
+git -C "$SNAP" branch main
+git -C "$SNAP" checkout -q -b release/v1.3.0
+"$ROOT/scripts/release-prep.sh" 1.3.0 --date 2026-02-02 --root "$SNAP" >/dev/null || fail "release-prep prepares the snapshot"
+git -C "$SNAP" add -A && git -C "$SNAP" commit -qm "chore: release v1.3.0"
+git -C "$SNAP" checkout -q develop
+printf '### 버그 수정\n\n- B 수정 (#2)\n' >"$SNAP/changelog.d/2-b.md"
+git -C "$SNAP" add -A && git -C "$SNAP" commit -qm "fix: b (#2)"
+git -C "$SNAP" checkout -q main
+git -C "$SNAP" merge -q --no-ff --no-edit release/v1.3.0 || fail "the release merges into main"
+git -C "$SNAP" checkout -q develop
+git -C "$SNAP" merge -q --no-ff --no-edit main >/dev/null 2>&1 || fail "main merges into the moved develop without a conflict"
+assert_eq "" "$(git -C "$SNAP" status --porcelain)" "nothing is left unmerged after the sync"
+assert_not_file "$SNAP/changelog.d/1-a.md"
+assert_file "$SNAP/changelog.d/2-b.md"
+assert_eq "1" "$(grep -c '^## v1.3.0 ' "$SNAP/CHANGELOG.md")" "the released section appears once after the sync"
+"$ROOT/scripts/release-prep.sh" 1.4.0 --date 2026-03-03 --root "$SNAP" >/dev/null || fail "the next release prepares after the sync"
+SNAP_NEXT="$(awk '/^## v1\.4\.0 /{f=1; next} /^## v/{f=0} f' "$SNAP/CHANGELOG.md")"
+assert_contains "$SNAP_NEXT" "B 수정 (#2)" "the next release carries the fragment added after the snapshot"
+case "$SNAP_NEXT" in *"A 기능"*) fail "the next release does not carry the already released fragment again" ;; esac
+assert_eq "1" "$(grep -c 'A 기능 (#1)' "$SNAP/CHANGELOG.md")" "the released entry stays in its own section only"
+pass "main to develop merge commit sync drops released fragments"
+
 finish_tests
 
 # 릴리스 기록: 마일스톤이 한 페이지(100개)를 넘어도 지난 마일스톤을 닫고 다음 것을 중복으로 열지 않는다 (#723)

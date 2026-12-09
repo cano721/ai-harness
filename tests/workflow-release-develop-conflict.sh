@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — release 워크플로(#493): merge commit만 허용·develop 이동 충돌·그래프 계약·release-verify
+# 회귀 테스트 — 그래프 러너 — release 워크플로(#493): merge commit만 허용·그래프 계약(snapshot 릴리스, #925)·release-verify
 # 실행: bash tests/run.sh workflow-release-develop-conflict
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -7,22 +7,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 # shellcheck source=tests/lib-release.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-release.sh"
-
-rel_repo rel_move_conflict '.' merge
-FAKE_ON_REMOTE_CI="$(move_develop_cmd VERSION 9.9.9)" driver start --runtime codex --workflow release --version 1.3.0
-assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a conflicting develop commit goes to a person"
-assert_contains "$DRIVER_OUT" "VERSION" "the conflicting file is named"
-assert_eq "" "$(git -C "$DRIVER_REPO" status --porcelain)" "the working tree is clean after the abort"
-assert_not_file "$(git -C "$DRIVER_REPO" rev-parse --git-path MERGE_HEAD)"
-assert_not_file "$(git -C "$DRIVER_REPO" rev-parse --git-path rebase-merge)"
-assert_eq "0" "$(grep -c '^gh merge' "$FAKE_LOG" || true)" "nothing is merged after a conflict"
-rel_repo rel_move_conflict_before
-printf '[ -f %q ] || { touch %q; %s; }\n' "$DRIVER_TMP/moved-cb" "$DRIVER_TMP/moved-cb" "$(move_develop_cmd VERSION 9.9.9)" >"$DRIVER_TMP/move-cb.sh"
-FAKE_CHECK="bash $DRIVER_TMP/move-cb.sh" driver start --runtime codex --workflow release --version 1.3.0
-assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a conflicting rebase goes to a person"
-assert_eq "" "$(git -C "$DRIVER_REPO" status --porcelain)" "the working tree is clean after the rebase abort"
-[[ ! -d "$(git -C "$DRIVER_REPO" rev-parse --git-path rebase-merge)" && ! -d "$(git -C "$DRIVER_REPO" rev-parse --git-path rebase-apply)" ]] || fail "no rebase is left in progress"
-pass "release revalidates when develop moves"
 
 # 6. merge commit만: 호스트가 squash를 허용해도 --merge, merge commit이 허용되지 않으면 병합 호출 없이 사람에게.
 rel_repo rel_method_all '.' merge
@@ -37,8 +21,17 @@ pass "release merges only with a merge commit"
 
 # 10. 그래프 계약과 검증 스크립트.
 bash "$ROOT/scripts/validate-release-graph.sh" "$RELEASE_GRAPH" >/dev/null || fail "the release graph is valid"
-jq 'del(.nodes.revalidate)' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
-if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph without revalidate is invalid"; fi
+# snapshot 릴리스(#925): 따라잡기 노드나 source_moved 전이가 있거나 snapshot·sync 불변식이 빠진 그래프는 무효다.
+jq '.nodes.revalidate = {"write": true, "actor": "driver", "output": "caught_up_branch"}' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
+if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph with a revalidate node is invalid"; fi
+jq '.transitions += [{"from":"publish","to":"user_decision","when":"source_moved"}]' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
+if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph with a source_moved transition is invalid"; fi
+jq '.invariants |= map(select(startswith("The release ships the source commit cut by prepare") | not))' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
+if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph without the snapshot invariant is invalid"; fi
+jq '.invariants |= map(select(startswith("Neither an agent nor the driver force-pushes") | not))' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
+if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph without the sync invariant is invalid"; fi
+jq '.invariants |= map(if startswith("Neither an agent nor the driver force-pushes") then "Neither an agent nor the driver force-pushes or pushes to the source or base branch: the main to develop fast-forward is left to a person as a command in the report." else . end)' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
+if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph with the old fast-forward-only sync invariant is invalid"; fi
 jq '.transitions += [{"from":"plan","to":"prepare","when":"x"}]' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
 if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph that writes before approval is invalid"; fi
 jq '.invariants |= map(select(startswith("No tag or release") | not))' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
