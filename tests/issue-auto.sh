@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 이슈 감시 큐(scripts/issue-auto.sh, #715): configure·candidates·run·status·runs, 출처별 커서(UTC Z·100건 페이지),
-# 메타데이터만 쓰는 대상 판정(허용 작성자·harness:auto·skip·진행 상태·retry), harness: 라벨 전이, 동시 실행 1·하루 상한·
+# 메타데이터만 쓰는 대상 판정(허용 작성자·harness:auto·skip·진행 상태·retry), harness: 라벨 전이, 기본 1칸 실행·하루 상한·
 # 사용량 휴지, 실행당 예산, 조치 단계(triage·pr·merge), backfill-due worker 연결, issue 스킬 문구.
 # 실제 GitHub·러너는 부르지 않는다: 상태를 가진 가짜 gh(PATH, 없는 라벨은 붙이지 못함), 가짜 저장소(로컬 bare origin)에
 # 커밋한 가짜 러너, 임시 HOME·HARNESS_METRICS_DIR로 격리한다. 사용자의 ~/.ai-harness/config는 읽지도 쓰지도 않는다.
@@ -690,7 +690,7 @@ ia_source '{"exclude_labels":["wip"],"priority_labels":["p0"],"state_labels":{"w
 st="$(ia status)"
 assert_eq '["wip"]|["p0"]|in-progress|harness:queued' "$(jq -r '.sources[0] | "\(.exclude_labels | tojson)|\(.priority_labels | tojson)|\(.state_labels.working)|\(.state_labels.queued)"' <<<"$st")" "status shows configured values"
 assert_eq "$(jq -c '.sources[0] | {exclude_labels, priority_labels, state_labels}' <<<"$st")" "$(ia candidates | jq -c 'select(.settings) | .settings')" "candidates shows the same settings"
-assert_eq '["actions","authors","budget_usd","config","daily_max","daily_unlimited","default_action","on","repos","timeout_min"]' "$(ia configure | jq -c 'keys')" "personal config keys do not change"
+assert_eq '["actions","authors","budget_usd","concurrency","config","daily_max","daily_unlimited","default_action","on","repos","timeout_min"]' "$(ia configure | jq -c 'keys')" "personal config keys do not change"
 if grep -rEn 'HM_ISSUE_AUTO_(EXCLUDE|PRIORITY|STATE)' "$ROOT/scripts"; then fail "no personal label settings"; fi
 pass "issue-auto status and candidates show the label settings in use"
 

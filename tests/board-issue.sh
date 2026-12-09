@@ -153,6 +153,19 @@ assert_eq "false|false" "$(jq -r '"\(.on)|\(.merge)"' <<<"$(bi_get)")" "off and 
 [[ "$(cat "$BI_DATA/config")" != *HM_ISSUE_AUTO_MERGE* ]] || fail "merge off removes the line"
 pass "board configure writes issue-auto settings and keeps other lines and the mode"
 
+# A6(#901) 동시 실행 수: configure는 1~4 정수만 받아 --concurrency로 넘기고(bool·문자열·범위 밖은 400), GET이 concurrency·runner_slots_busy를 싣는다.
+cp "$BI_DATA/config" "$BI_T/config.before"
+for bad in '{"concurrency":5}' '{"concurrency":0}' '{"concurrency":true}' '{"concurrency":"2"}' '{"concurrency":1.5}'; do
+  assert_eq 400 "$(bi_post configure "$bad")" "concurrency $bad is 400"
+done
+cmp -s "$BI_T/config.before" "$BI_DATA/config" || fail "a rejected concurrency leaves the config as it was"
+assert_eq 1 "$(jq -r '.concurrency' <<<"$(bi_get)")" "GET shows the default concurrency"
+assert_eq 200 "$(bi_post configure '{"concurrency":2}')" "configure accepts concurrency 2 ($(cat "$BI_T/resp"))"
+assert_contains "$(cat "$BI_DATA/config")" 'HM_ISSUE_AUTO_CONCURRENCY="2"' "concurrency goes through issue-auto.sh configure --concurrency"
+BI_GET="$(bi_get)"
+assert_eq "2|0" "$(jq -r '"\(.concurrency)|\(.runner_slots_busy)"' <<<"$BI_GET")" "GET shows concurrency and busy slots ($BI_GET)"
+pass "board configure sets the issue-auto concurrency"
+
 # T13(#777) GET /api/issue-auto: status의 sources(저장소별 적용 중인 라벨 설정·설정 오류)와 대기열 항목의 우선순위·선행 대기 사유를 싣는다.
 # 화면은 읽기 전용 '라벨 설정'(iaLabelSettings)만 그리고 편집 컨트롤·쓰기 요청이 없다.
 BI_SRC_OK="$BI_T/src-ok"; BI_SRC_BAD="$BI_T/src-bad"
@@ -257,6 +270,7 @@ if command -v node >/dev/null 2>&1; then
       ["budgetUnl", { budget: "unlimited" }, (d) => d.budget_usd === "unlimited"],
       ["actions", { actions: { acme: "merge" } }, (d) => d.actions.acme === "merge" && d.actions.beta === "triage"],
       ["merge", { merge: true }, (d) => d.merge === true],
+      ["concurrency", { concurrency: 3 }, (d) => d.concurrency === 3],
       ["on", { on: true }, (d) => d.on === true],
       ["authors", { authors: ["bob", "carol"] }, (d) => JSON.stringify(d.authors) === "[\\"bob\\",\\"carol\\"]"],
     ];
@@ -288,7 +302,7 @@ if command -v node >/dev/null 2>&1; then
   assert_contains "$BI_OUT" "a2.afterStale=10" "the stale in-flight response does not revert the new value ($BI_OUT)"
   assert_contains "$BI_OUT" "a2.reread=1" "the stale response is dropped and read again ($BI_OUT)"
   assert_contains "$BI_OUT" "a2.final=10" "the re-read matches the new server value ($BI_OUT)"
-  for k in daily10 dailyUnl budget budgetUnl actions merge on authors; do
+  for k in daily10 dailyUnl budget budgetUnl actions merge concurrency on authors; do
     assert_contains "$BI_OUT" "b.$k=true" "iaConfigure($k) applies the value before the GET returns ($BI_OUT)"
   done
   assert_contains "$BI_OUT" "c.unchanged=true" "a failed configure leaves iaData untouched ($BI_OUT)"
@@ -300,6 +314,48 @@ else
   assert_contains "$BI_TPL" "iaGen" "static: loadIssueAuto drops only responses older than a saved change"
 fi
 pass "board issue-auto settings apply optimistically and drop only stale responses"
+
+# A6(#901) 설정 > 이슈 감시 묶음: '하루 상한' 바로 뒤 '동시 실행' 행(set-ia-concurrency)이 1~4 segment로 그려진다.
+# 기본 1이면 강조·경고가 없고, 2 이상이면 기본값이 아니라는 강조와 부하·사용량·PR 충돌 attention 설명이 붙는다. 고르면 {concurrency:n}을 저장한다.
+BI_SET="$(sed -n '/^  function issueAutoSettings() {/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+assert_contains "$BI_SET" "set-ia-concurrency" "the issue-auto settings have a concurrency row"
+if command -v node >/dev/null 2>&1; then
+  BI_OUT="$(BI_JS="$BI_SET" node -e 'eval(process.env.BI_JS + `
+    const node = () => ({ children: [], append(...xs) { this.children.push(...xs); }, setAttribute() {} });
+    const el = () => node(), icon = () => null, notice = () => node(), errorBox = () => node(), skeleton = () => node();
+    let rows = [], saved = [];
+    const settingRow = (id, name, descs, control, changed) => { rows.push({ id, name, descs, control, changed }); return node(); };
+    const segment = (id, options, cur, onPick) => ({ seg: id, options, cur, onPick });
+    const descLine = (text, tone) => ({ text, tone });
+    const sameVal = (a, b) => String(a) === String(b);
+    const withCur = (o) => o, customField = () => node(), fieldError = () => null, iaCheck = () => true;
+    const IA_ACTIONS = [], IA_ACTION_DESC = {}, loadIssueAuto = () => {}, iaConfigure = (b) => { saved.push(b); };
+    let iaErr = null, iaFieldErr = {}, iaData;
+    const base = { on: true, repos: [], actions: {}, default_action: "pr", daily_max: 5, daily_unlimited: false, budget_usd: 10, authors: [], merge: false };
+    const out = [];
+    for (const c of [undefined, 1, 2, 4]) {
+      rows = []; iaData = Object.assign({}, base, c === undefined ? {} : { concurrency: c });
+      issueAutoSettings();
+      const i = rows.findIndex((r) => r.id === "set-ia-concurrency"), r = rows[i];
+      if (!r) { out.push("missing"); continue; }
+      const warn = r.descs.some((d) => d && d.tone === "attention");
+      out.push(c + ":after=" + rows[i - 1].id + ",opts=" + r.control.options.map((o) => o[0]).join("") + ",cur=" + r.control.cur + ",changed=" + r.changed + ",warn=" + warn
+        + ",defaultText=" + r.descs.some((d) => typeof d === "string" && d.includes("기본값 1")));
+      if (warn) out.push(c + ":warnText=" + r.descs.find((d) => d && d.tone === "attention").text);
+      if (c === 2) r.control.onPick(3);
+    }
+    out.push("saved=" + JSON.stringify(saved));
+    console.log(out.join("\\n"));`)' 2>&1 || true)"
+  assert_contains "$BI_OUT" "undefined:after=set-ia-daily,opts=1234,cur=1,changed=false,warn=false,defaultText=true" "no setting shows 1 without highlight ($BI_OUT)"
+  assert_contains "$BI_OUT" "1:after=set-ia-daily,opts=1234,cur=1,changed=false,warn=false" "1 has no highlight or warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "2:after=set-ia-daily,opts=1234,cur=2,changed=true,warn=true" "2 is highlighted with a warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "4:after=set-ia-daily,opts=1234,cur=4,changed=true,warn=true" "4 is highlighted with a warning ($BI_OUT)"
+  for w in 부하 사용량 충돌; do
+    assert_contains "$(grep '^2:warnText=' <<<"$BI_OUT")" "$w" "the warning names $w ($BI_OUT)"
+  done
+  assert_contains "$BI_OUT" 'saved=[{"concurrency":3}]' "picking a segment saves the concurrency ($BI_OUT)"
+fi
+pass "board settings show the issue-auto concurrency row"
 
 assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
 finish_tests

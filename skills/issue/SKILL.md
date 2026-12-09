@@ -75,17 +75,18 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
    | 감시할 저장소(project_id, 쉼표 구분)? | `--repos <id,...>` | 지금 저장소 |
    | 저장소별 조치 단계? `triage`(조사 코멘트만, 코드 변경 없음)·`pr`(PR까지)·`merge`(PR까지 간 뒤 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 자동 병합 관문에 넣음 — 꺼져 있으면 `pr`과 같고 기록만 남김) | `--action <id>=triage\|pr\|merge` | `pr` |
    | 하루 시작 상한? (`unlimited`면 제한 없음) | `--daily-max N` / `unlimited` | 5 |
+   | 동시에 처리할 이슈 수(1~4)? 2 이상이면 이 컴퓨터의 CPU·메모리·clone 디스크 부하가 늘고, 사용량 한도에 더 빨리 닿고, 같은 저장소 PR끼리 충돌할 수 있다고 함께 알린다. 하루 상한은 모든 칸 합계 | `--concurrency N` | 1 |
    | 실행당 예산(USD)? (Claude 런타임 노드 비용 합계로 감시, codex는 비용 정보가 없어 시간 상한만) | `--budget X` / `unlimited` | 10 |
    | 허용 작성자(쉼표 구분, GitHub login·Jira accountId — 표시 이름 아님, 비우면 `harness:auto` 라벨만 처리)? | `--authors <id,...>` | 비움 |
    | 실행 시간 상한(분)? | `--timeout-min N` | 120 |
 
-   고른 값을 한 번에 쓴다: `$ROOT/scripts/issue-auto.sh configure --on --repos <id> --action <id>=pr --daily-max 5 --budget 10 [--authors <login>]`. 값이 하나라도 틀리면 아무것도 쓰지 않고 exit 2로 끝난다 — 메시지를 보여 주고 다시 묻는다.
+   고른 값을 한 번에 쓴다: `$ROOT/scripts/issue-auto.sh configure --on --repos <id> --action <id>=pr --daily-max 5 --concurrency 1 --budget 10 [--authors <login>]`. 값이 하나라도 틀리면 아무것도 쓰지 않고 exit 2로 끝난다 — 메시지를 보여 주고 다시 묻는다.
 3. GitHub 저장소면 제어 라벨(`harness:auto`·`harness:skip`·`harness:retry`)이 있는지 `gh label list`로 확인하고, 없는 것이 있으면 목록을 보여 주고 **사용자 확인 뒤** `$ROOT/scripts/issue-auto.sh configure --ensure-labels`로 만든다. 상태 라벨 8개는 만들지 않는다 — 처음 쓸 때 어댑터 `set_state`가 만든다. Jira 라벨은 붙일 때 생기므로 만들지 않는다.
 4. 첫 실행은 커서를 지금으로 잡는다. 켜기 전에 있던 이슈는 `harness:auto`(또는 `harness:retry`)를 붙여 갱신될 때 잡힌다고 알린다. `$ROOT/scripts/issue-auto.sh candidates`로 지금 대상·제외와 사유를 미리 보여 줄 수 있다(라벨·커서·코멘트를 쓰지 않는다).
 
 ### status
 
-`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다. 결정 질문이 없는 needs-decision(러너 exit 20·승인 대기)은 원인을 고친 뒤 `harness:retry`를 붙이면 최신 기준 브랜치의 새 런으로 다시 처리된다(멈춤 코멘트에도 적힌다)는 것도 사용자에게 알린다. 열린 결정 질문(`waiting_decision`)은 retry로 버리지 않고 아래 `/harness` 답으로만 잇는다.
+`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·동시 실행(사용 중인 칸 `runner_slots_busy` / 설정 `config.concurrency`)·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다. 결정 질문이 없는 needs-decision(러너 exit 20·승인 대기)은 원인을 고친 뒤 `harness:retry`를 붙이면 최신 기준 브랜치의 새 런으로 다시 처리된다(멈춤 코멘트에도 적힌다)는 것도 사용자에게 알린다. 열린 결정 질문(`waiting_decision`)은 retry로 버리지 않고 아래 `/harness` 답으로만 잇는다.
 
 ### 결정 답하기 (/harness 코멘트)
 
@@ -105,7 +106,7 @@ Harness Board(`/ai-harness:board`)도 같은 상태를 보인다. GitHub을 다�
 
 - **하네스 동작 탭 '이슈 감시' 절**: 감시 켜짐·마지막 확인 시각·오늘 시작 수/하루 상한·오늘 비용·실행당 예산, 저장소별 커서(멈춤 표시), 대기 큐(이슈 제목·키·들어온 사유), 처리 이력(결과·PR·소요 시간).
 - **작업 현황의 이슈 런 카드**: 출처 이슈 링크와, `waiting_decision` 런이면 열린 결정마다 선택지 버튼(추천안 ★)·"추천안으로 모두 답하기". 의존 결정은 앞 결정에 답한 뒤 열린다. 감시 큐가 띄운 런은 `issue-auto.sh answer --run <id> --decide D1=A --decided-by board`로 `/harness` 코멘트와 같은 경로(다음 회차 또는 비어 있으면 바로 `resume`)를 타고, 큐 밖 이슈 런은 그 clone에서 `workflow-driver.sh resume --decide … --decided-by board`로 잇는다. 결정 기록의 답한 사람은 `board`다.
-- **하네스 설정 > 하네스 동작 '이슈 감시' 묶음**: 감시 켜기, 저장소별 조치 단계(분류만·PR까지·병합까지), 하루 상한, 실행당 예산, 허용 작성자, 무인 병합(`HM_ISSUE_AUTO_MERGE`). 값 검증은 `issue-auto.sh configure`와 같다. 감시 저장소 목록은 위 setup에서 바꾼다.
+- **하네스 설정 > 하네스 동작 '이슈 감시' 묶음**: 감시 켜기, 저장소별 조치 단계(분류만·PR까지·병합까지), 하루 상한, 동시 실행(1~4), 실행당 예산, 허용 작성자, 무인 병합(`HM_ISSUE_AUTO_MERGE`). 값 검증은 `issue-auto.sh configure`와 같다. 감시 저장소 목록은 위 setup에서 바꾼다.
 - 새 처리 결과(처리 완료·결정 필요·실패)는 보드 토스트로, 보드를 열지 않았으면 다음 세션 시작 알림(`issue-auto.sh notify`)으로 한 번 알린다.
 
 ### runs
