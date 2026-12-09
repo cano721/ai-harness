@@ -3758,14 +3758,21 @@ review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
 
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
 APP_SERVER_RULE="App server: start any server with the tool's background run, not with &, nohup, or setsid inside the command, and poll the port or a health URL with a time limit instead of ending your turn to wait for it. Reuse a server already running for this working tree instead of starting another on the same port. Before you finish, stop the whole process group of every server you started (TERM, a few seconds, then KILL) and confirm no process of that group is left; a free port does not mean it stopped, because dev workers close the port and survive TERM."
-NODE_TEST_RULE="Tests: the driver runs the broad regression itself after you finish (the checks it lists); do not run the full suite yourself. Run only the tests for the areas you changed (for example bash tests/run.sh <area> where the project has it) in the foreground and wait for them to finish. Never start tests or other long-running commands in the background and end your reply while they are still running."
+# 노드 테스트 규칙의 공통 문장(#962): NODE_TEST_RULE(deliver·repair)과 FULL_REGRESSION_RULE(fix)이 같은 정의를 쓴다.
+TEST_SCOPE_RULE="Run only the tests for the areas you changed (for example bash tests/run.sh <area> where the project has it)"
+NO_FULL_SUITE_RULE="Do not run the full regression suite yourself"
+FINAL_CHECKS_RULE="the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
+NODE_TEST_RULE="Tests: the driver runs the broad regression itself after you finish (the checks it lists). $NO_FULL_SUITE_RULE. $TEST_SCOPE_RULE in the foreground and wait for them to finish. Never start tests or other long-running commands in the background and end your reply while they are still running."
 # 한 번 렌더링해 판정하는 노드(ui_review·measure)만 운영 빌드를 우선한다. 재현은 dev 전용 동작일 수 있어 붙이지 않는다.
 APP_BUILD_RULE="For a one-shot render prefer the project's production build and start/preview commands over a dev server: a dev server holds the compiler and grows with every page. Use a dev server only when the project documents no production start or you iterate on fixes. Do not build into an output folder a running dev server uses (for example .next), and keep build output in ignored paths; if git status shows a change after the build, restore it before you finish."
 # 렌더 대상(#678): 사용자가 보는 엔진으로 검증한다. 선언한 엔진을 못 쓰면 다른 엔진으로 대신하지 않고 미검증으로 드러낸다.
 RENDER_TARGET_RULE="Render target: .ai-harness/docs/ui.md declares per screen the engine users actually see it in (chromium, webkit, or firefox through Playwright; simulator:<device> or emulator:<device> for native screens). When ui.md declares none for a screen, use chromium and say so in the summary. With Playwright pick the engine (for example launchBrowser({ engine: \"webkit\" }) in scripts/landing-browser.mjs when the project has it, or playwright.webkit). If the declared engine is not installed or does not start, do not render in another engine instead: install it only with the user's approval (for example npx playwright install webkit), otherwise report the screen as unverified (unmeasured in a measure) with that reason."
 
 # 구현 노드(deliver·fix)가 전체 회귀를 직접 돌리지 않게 한다(#513). 전체 회귀는 리뷰 뒤 final_checks로 드라이버가 한 번 돈다.
-FULL_REGRESSION_RULE="Tests while you work: run only the tests for the areas your Red/Green steps target. Do not run the full regression suite yourself; the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
+# deliver는 NODE_TEST_RULE과 FINAL_CHECKS_RULE만 받아 겹친 문장을 한 번만 받는다(#962).
+FULL_REGRESSION_RULE="Tests: $TEST_SCOPE_RULE. $NO_FULL_SUITE_RULE; $FINAL_CHECKS_RULE"
+# Brief의 검증 명령 분할 설명(#962): bug-fix·feature Brief가 같이 쓴다.
+CHECK_SPLIT_RULE="Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c."
 # checks가 테스트 실행기의 병렬 옵션에 드라이버가 넘기는 동시 실행 수를 쓰게 한다(#513).
 TEST_JOBS_RULE="The driver decides the test runner's concurrency and exports it as \$HM_TEST_JOBS to every check. When the runner reads HM_TEST_JOBS itself (as a tests/run.sh does when -j is absent), leave its parallelism option out of checks and final_checks; otherwise pass it \"\${HM_TEST_JOBS:-2}\" (for example -n, --workers, --parallel), never a literal number."
 # checks 항목이 bash -c로 그대로 실행되는 명령 한 줄이게 한다(#376). 백틱은 명령 치환이 되어 exit 127 같은 거짓 실패를 낸다.
@@ -3792,7 +3799,7 @@ brief_prompt() {
   if [[ "$WORKFLOW" == bug-fix ]]; then
     role="You are the brief node of the bug-fix graph. Do not edit any file.
 Write a Bug Fix Brief in Markdown: observed and expected behavior, impact, the reproduction evidence below, the cause hypothesis and what would prove it wrong, the regression verification the project test policy calls for (a regression test, or equivalent evidence when the policy allows it), and the smallest change scope.
-Put the exact shell commands that must pass before the fix is done in checks and final_checks; the regression check goes in checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+Put the exact shell commands that must pass before the fix is done in checks and final_checks; the regression check goes in checks. $CHECK_SPLIT_RULE
 $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
@@ -3810,7 +3817,7 @@ $(cat "$RUN/reproduce.out")"
   else
     role="You are the brief node of the feature-delivery graph. Do not edit any file.
 Write an Implementation Brief in Markdown: scope, out of scope, observable acceptance cases, expected change areas, and verification.
-Put the exact shell commands that must pass before the feature is done in checks and final_checks. Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c.
+Put the exact shell commands that must pass before the feature is done in checks and final_checks. $CHECK_SPLIT_RULE
 $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
@@ -5022,7 +5029,7 @@ $dl_choice"
 You are the deliver node. Implement the approved Implementation Brief below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
-$FULL_REGRESSION_RULE$dl_design
+Beyond these checks, $FINAL_CHECKS_RULE$dl_design
 Return a concise summary of changed areas and the commands you ran.
 
 $(brief_context)"
