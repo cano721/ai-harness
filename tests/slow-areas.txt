@@ -42,7 +42,6 @@ workflow-merge-host
 init-frontend-ui
 design-landing-capture
 board-status
-workflow-release-revalidate
 workflow-merge-sync-covered
 init-sync-stacks
 automation-chain-guard
