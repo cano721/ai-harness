@@ -1030,4 +1030,16 @@ assert_contains "$auto_doc" "**이어 실행**: 실행 하나가 끝나면" "aut
 assert_contains "$auto_doc" "받아 둔 결정 답" "automation doc names the pending-answer stop"
 pass "docs describe issue-auto chained runs"
 
+# 러너가 첫 폴링보다 먼저 끝나도 결정 대기 기록에 runner_dir가 남는다 — 이어 실행(답 반영)이 그 경로로 런을 찾는다.
+# 폴링 간격을 러너 실행 시간보다 길게 줘 부하 때만 나던 경쟁을 그대로 재현한다.
+ia_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+ia_issue 151 alice "" "$ACC"
+IA_POLL_SECONDS=2 ia run >/dev/null 2>&1
+assert_eq needs-decision "$(ia_rec 151 .status)" "the run waits for decisions"
+rdir="$(ia_rec 151 .runner_dir)"
+[[ "$rdir" != null && -d "$rdir" ]] || fail "a runner that ends before the first poll still records runner_dir ($rdir)"
+assert_eq "$(ia_rec 151 .run_id)" "$(basename "$rdir")" "runner_dir belongs to the recorded run"
+pass "issue-auto records runner_dir when the runner ends before the first poll"
+
 finish_tests
