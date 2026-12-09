@@ -11,7 +11,10 @@
   무인 병합(HM_ISSUE_AUTO_MERGE)은 settings.write_user_config(다른 줄·권한 보존)로 쓴다.
 - 외부 프로세스는 subprocess 인자 배열로만 부른다. 셸 문자열을 만들지 않는다.
 """
-import glob, json, os, re, subprocess
+import glob, json, os, re, subprocess, sys
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # 파일 경로로 따로 불러도 형제 모듈을 찾게
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(DIR, ".."))
@@ -36,7 +39,7 @@ def _child_env():
 
 def _run(args, timeout):
     try:
-        out = subprocess.run(["bash", ISSUE_AUTO_SH, *args], capture_output=True, text=True, timeout=timeout,
+        out = subprocess.run([hplatform.bash(), ISSUE_AUTO_SH, *args], capture_output=True, text=True, timeout=timeout,
                              env=_child_env(), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return "timeout", "", f"{timeout}초 안에 끝나지 않았습니다"
@@ -304,7 +307,7 @@ class Store:
             return 409, {"ok": False, "message": "이 런의 저장소에서 러너를 찾지 못했습니다. 터미널에서 resume --decide로 답하세요."}
         try:
             with open(os.path.join(rdir, "board-resume.log"), "ab") as logf:
-                subprocess.Popen(["bash", driver, "resume", "--run", run, "--repo", repo, *args, "--decided-by", "board"],
+                subprocess.Popen([hplatform.bash(), driver, "resume", "--run", run, "--repo", repo, *args, "--decided-by", "board"],
                                  cwd=repo, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True, close_fds=True)
         except OSError as e:
