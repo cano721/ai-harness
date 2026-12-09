@@ -58,19 +58,89 @@ PORT_LAST="$PORT"
 
 conf_field() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$CONF" 2>/dev/null || true; }
 
+# Windows(Git Bash·MSYS·Cygwin)인지. 플랫폼은 런처와 같은 테스트 손잡이(BOARD_LAUNCHER_PLATFORM)로 본다.
+is_windows() {
+  case "${BOARD_LAUNCHER_PLATFORM:-$(uname -s)}" in
+    MINGW* | MSYS* | CYGWIN*) return 0 ;;
+  esac
+  return 1
+}
+
+# 보드가 쓸 python 3.9 이상(#618): python3 → python → py -3 순으로 실제로 돌려 보고 처음 성공한 것을 BOARD_PY 배열에 둔다.
+# 실행만 해 보는 이유: Windows의 Microsoft Store 스텁 python.exe는 PATH에 있지만 실행하면 실패한다.
+BOARD_PY=()
+BOARD_PY_FOUND=0
+board_python() {
+  ((BOARD_PY_FOUND)) && return 0
+  local cand
+  for cand in python3 python "py -3"; do
+    command -v "${cand%% *}" >/dev/null 2>&1 || continue
+    read -r -a BOARD_PY <<<"$cand"
+    if "${BOARD_PY[@]}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      BOARD_PY_FOUND=1
+      return 0
+    fi
+  done
+  die "python 3.9 이상을 찾지 못했습니다 (python3·python·py -3)"
+}
+
+# Windows의 pid는 os.getpid()가 준 Windows pid라 kill -0·ps(MSYS pid)로 볼 수 없다 — tasklist의 이미지 이름이 python이면 참.
+# MSYS2_ARG_CONV_EXCL은 /FI·/PID 같은 옵션을 Git Bash가 경로로 바꾸지 않게 막는다.
+win_pid_alive() {
+  local line image
+  line="$(MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $1" /FO CSV /NH 2>/dev/null | head -n 1)" || return 1
+  image="${line%%,*}"
+  image="$(printf '%s' "${image//\"/}" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
+  case "$image" in
+    python*.exe | py.exe) return 0 ;;
+  esac
+  return 1
+}
+
 # server.json의 pid가 살아 있고 그 프로세스가 보드 서버일 때만 참. pid 재사용으로 남의 프로세스를 보드로 착각하지 않게.
+# Windows는 명령줄까지 보지 못해 python 프로세스인지만 본다 — command_open이 server.json의 root·url로 한 번 더 거른다.
 board_pid() {
   local pid
   [[ -f "$CONF" ]] || return 1
   pid="$(conf_field pid)"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  ps -o command= -p "$pid" 2>/dev/null | grep -q 'board-server\.py' || return 1
+  if is_windows; then
+    win_pid_alive "$pid" || return 1
+  else
+    kill -0 "$pid" 2>/dev/null || return 1
+    ps -o command= -p "$pid" 2>/dev/null | grep -q 'board-server\.py' || return 1
+  fi
   printf '%s\n' "$pid"
 }
 
+# 비교용 Windows 경로 열쇠: 구분자는 /, 대소문자 무시, 끝 / 제거. MSYS /c/x·Cygwin /cygdrive/c/x는 c:/x로 맞춘다.
+win_path_key() {
+  local p="${1//\\//}"
+  case "$p" in
+    /cygdrive/[a-zA-Z]/*) p="${p:10:1}:${p:11}" ;;
+    /[a-zA-Z]/*) p="${p:1:1}:${p:2}" ;;
+  esac
+  printf '%s' "${p%/}" | tr '[:upper:]' '[:lower:]'
+}
+
+# server.json의 root가 이 board.sh 폴더인지. Windows python은 root를 C:\…로 남기고 DIR은 MSYS 경로(/c/…)라
+# 그대로 비교하면 늘 달라 매번 서버를 끄고 다시 띄운다 — cygpath -m(있으면)으로 DIR을 바꾸고 열쇠로 비교한다.
+same_board_root() {
+  local root dir="$DIR"
+  root="$(conf_field root)"
+  if ! is_windows; then
+    [[ "$root" == "$DIR" ]]
+    return
+  fi
+  if command -v cygpath >/dev/null 2>&1; then
+    dir="$(cygpath -m "$DIR" 2>/dev/null)" || dir="$DIR"
+    [[ -n "$dir" ]] || dir="$DIR"
+  fi
+  [[ -n "$root" && "$(win_path_key "$root")" == "$(win_path_key "$dir")" ]]
+}
+
 port_busy() { # 127.0.0.1:port에 누가 받고 있으면 참
-  python3 -I -c 'import socket, sys
+  "${BOARD_PY[@]}" -I -c 'import socket, sys
 s = socket.socket(); s.settimeout(1)
 sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$1"
 }
@@ -84,10 +154,18 @@ port_holder() { # 사람이 읽을 점유 프로세스 설명(알 수 없으면 
 # open -a가 reopen 이벤트를 보내 기존 창이 앞으로 오고, 꺼져 있으면 새로 뜬 앱이 shim `open --app`으로 같은 서버를 다시 쓴다.
 # shim `--app`은 board.sh open --no-browser를 부르므로 여기로 되돌아오지 않는다(재귀 없음).
 # 창 앱이 없거나 applet이거나 macOS가 아니거나 open -a가 실패하면 브라우저로 연다. 플랫폼은 install과 같은 테스트 손잡이로 본다.
+# Windows(#618)는 cmd.exe의 start로 기본 브라우저를 열고, 안 되면 explorer.exe에 주소를 넘긴다(explorer는 성공해도 1을 낸다).
 open_board() { # url
   [[ "${BOARD_NO_BROWSER:-0}" == 1 ]] && return 0
   local platform="${BOARD_LAUNCHER_PLATFORM:-$(uname -s)}"
-  if [[ "$platform" == Darwin ]] && command -v open >/dev/null 2>&1; then
+  if is_windows; then
+    if command -v cmd.exe >/dev/null 2>&1 && MSYS2_ARG_CONV_EXCL='*' cmd.exe /c start "" "$1" >/dev/null 2>&1; then
+      return 0
+    fi
+    if command -v explorer.exe >/dev/null 2>&1; then
+      explorer.exe "$1" >/dev/null 2>&1 || true
+    fi
+  elif [[ "$platform" == Darwin ]] && command -v open >/dev/null 2>&1; then
     if [[ "$(launcher_kind)" == window ]] && open -a "$LAUNCHER_APP" >/dev/null 2>&1; then
       return 0
     fi
@@ -121,7 +199,7 @@ command_open() {
   refresh_hook_copy || true
   # 다른 플러그인 폴더(업데이트 전 버전)에서 뜬 서버는 새 버전 화면·버전 바뀜 안내(#439)를 못 보인다 — 끄고 이 버전으로 띄운다.
   # 상주 세션은 따로 사는 호스트(#364)가 쥐므로 보드를 다시 띄워도 이어진다.
-  if pid="$(board_pid)" && [[ "$(conf_field root)" != "$DIR" ]]; then
+  if pid="$(board_pid)" && ! same_board_root; then
     command_stop >/dev/null
   fi
   if pid="$(board_pid)"; then
@@ -164,10 +242,15 @@ command_open() {
     [[ -n "$key" ]] && unset_cfg+=(-u "$key")
   done <<<"$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(HM_[A-Z0-9_]*)=.*/\2/p' "$HM_DATA_DIR/config" 2>/dev/null | sort -u)"
   # 새 세션으로 떼어 띄운다: 이 명령을 부른 셸·에이전트 턴이 끝나도 서버는 남는다.
-  env ${unset_cfg[@]+"${unset_cfg[@]}"} BOARD_PORT="$port" BOARD_PORT_LAST="$PORT_LAST" HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I -c 'import subprocess, sys
+  # Windows Popen은 start_new_session을 무시해 Git Bash 창을 닫으면 서버도 죽는다 — creationflags로 떼어 낸다(#618).
+  env ${unset_cfg[@]+"${unset_cfg[@]}"} BOARD_PORT="$port" BOARD_PORT_LAST="$PORT_LAST" HARNESS_METRICS_DIR="$HM_DATA_DIR" "${BOARD_PY[@]}" -I -c 'import subprocess, sys
 log = open(sys.argv[2], "ab")
+if sys.platform == "win32":
+    kw = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+else:
+    kw = {"start_new_session": True}
 subprocess.Popen([sys.executable, "-B", sys.argv[1], "--no-open"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                 start_new_session=True, close_fds=True)' "$DIR/board-server.py" "$BOARD_DIR/server.log"
+                 close_fds=True, **kw)' "$DIR/board-server.py" "$BOARD_DIR/server.log"
   for ((i = 0; i < 100; i++)); do
     conf_port="$(conf_field port)"
     if pid="$(board_pid)" && [[ "$conf_port" =~ ^[0-9]+$ ]] && ((conf_port >= PORT && conf_port <= PORT_LAST)) && [[ -n "$(conf_field url)" ]]; then
@@ -189,6 +272,17 @@ command_stop() {
     jq -cn '{running: false, stopped: false}'
     return 0
   fi
+  if is_windows; then # Windows pid는 kill로 닿지 않는다 — taskkill로 서버와 자식까지 끝낸다
+    MSYS2_ARG_CONV_EXCL='*' taskkill /PID "$pid" /T /F >/dev/null 2>&1 || true
+    for ((i = 0; i < 50; i++)); do
+      win_pid_alive "$pid" || break
+      sleep 0.1
+    done
+    win_pid_alive "$pid" && die "보드 서버(pid $pid)가 5초 안에 끝나지 않았습니다."
+    rm -f "$CONF"
+    jq -cn --argjson pid "$pid" '{running: false, stopped: true, pid: $pid}'
+    return 0
+  fi
   kill -TERM "$pid" 2>/dev/null || true
   for ((i = 0; i < 50; i++)); do
     kill -0 "$pid" 2>/dev/null || break
@@ -203,6 +297,10 @@ command_stop() {
 # 다음 호스트가 뜰 때(보드가 열려 있으면 곧바로) 같은 id로 --resume해 이어 쥔다.
 command_host_stop() {
   local info="$BOARD_DIR/host/host.json" pid i
+  if is_windows; then # Windows에서는 상주 세션 호스트를 띄우지 않는다(#618)
+    jq -cn '{host: false, stopped: false}'
+    return 0
+  fi
   pid="$(jq -r '.pid // empty | tostring' "$info" 2>/dev/null || true)"
   if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null \
     || ! ps -o command= -p "$pid" 2>/dev/null | grep -q 'resident_host\.py'; then
@@ -228,7 +326,8 @@ command_status() {
 }
 
 # ---- 권한 훅 연결: /ai-harness:setup이 사용자에게 물은 뒤에만 부른다 ----
-hook_command() { printf 'python3 "%s"' "$HOOK_COPY"; }
+# 보드와 같은 python(board_python)을 쓴다 — python3이면 예전과 같은 문자열, Windows에서는 py -3 "<경로>"처럼 된다.
+hook_command() { printf '%s "%s"' "${BOARD_PY[*]}" "$HOOK_COPY"; }
 
 settings_ok() {
   [[ ! -f "$CLAUDE_SETTINGS" ]] || jq -e 'type == "object"' "$CLAUDE_SETTINGS" >/dev/null 2>&1 \
@@ -665,7 +764,7 @@ command_todo() {
     done|delete) [[ $# -eq 2 && -n "$2" ]] || usage ;;
     *) usage ;;
   esac
-  HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I "$DIR/agenda.py" todo "$@"
+  HARNESS_METRICS_DIR="$HM_DATA_DIR" "${BOARD_PY[@]}" -I "$DIR/agenda.py" todo "$@"
 }
 
 # 아침 요약 글(#539): 정기 작업이 stdin으로 남기고 보드가 '내 일정' 맨 위에 보인다. 검사는 agenda.py가 한다.
@@ -674,16 +773,19 @@ command_brief() {
     set | show) ;;
     *) usage ;;
   esac
-  HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I "$DIR/agenda.py" brief "$@"
+  HARNESS_METRICS_DIR="$HM_DATA_DIR" "${BOARD_PY[@]}" -I "$DIR/agenda.py" brief "$@"
 }
 
 command_agenda() {
   [[ $# -eq 1 && "$1" == summary ]] || usage
-  HARNESS_METRICS_DIR="$HM_DATA_DIR" python3 -I "$DIR/agenda.py" agenda summary
+  HARNESS_METRICS_DIR="$HM_DATA_DIR" "${BOARD_PY[@]}" -I "$DIR/agenda.py" agenda summary
 }
 
 cmd="${1:-open}"
 (($#)) && shift
+case "$cmd" in
+  open | hook | todo | brief | agenda) board_python ;;
+esac
 case "$cmd" in
   open) command_open "$@" ;;
   view) command_view "$@" ;;

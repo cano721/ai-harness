@@ -14,7 +14,7 @@ br_real() { python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))'
 BR_NEW_SCRIPT="$(br_real "$ROOT/scripts/board/resident_host.py")"
 BR_OLD="$BR_T/oldplugin/scripts/board"
 mkdir -p "$BR_OLD"
-cp "$ROOT/scripts/board/resident_host.py" "$ROOT/scripts/board/resident.py" "$BR_OLD/"
+cp "$ROOT/scripts/board/resident_host.py" "$ROOT/scripts/board/resident.py" "$ROOT/scripts/board/platform_compat.py" "$BR_OLD/"
 br_old_host() { # 옛 경로(기본 BR_OLD, 인자로 다른 사본)에서 호스트를 띄우고 BR_OLD_PID에 남긴다
   env PATH="$ROOT/tests/fixtures/board-resident:$PATH" HARNESS_METRICS_DIR="$BR_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$BR_T/projects" \
     BOARD_STUB_LOG="$BR_LOG" BOARD_HOST_IDLE=60 python3 -I "${1:-$BR_OLD}/resident_host.py" >>"$BR_T/oldhost.log" 2>&1 &
@@ -106,7 +106,7 @@ pass "host-stop hands open sessions to the next host"
 # proto가 다른 옛 호스트도 세션이 모두 idle이면 읽기 전용으로 남기지 않고 바꾼다.
 BR_OLD0="$BR_T/oldproto0/scripts/board"
 mkdir -p "$BR_OLD0"
-cp "$ROOT/scripts/board/resident.py" "$BR_OLD0/"
+cp "$ROOT/scripts/board/resident.py" "$ROOT/scripts/board/platform_compat.py" "$BR_OLD0/"
 sed 's/^PROTO = 1/PROTO = 0/' "$ROOT/scripts/board/resident_host.py" >"$BR_OLD0/resident_host.py"
 br_old_host "$BR_OLD0"
 assert_eq "0" "$(jq -r '.proto' "$BR_HOST_JSON")" "the old copy runs a different protocol"

@@ -19,9 +19,10 @@
   같은 id로 --resume해 이어 쥔다(proto와 무관). 진행 중·대기 중이거나 state가 없는 세션이 있으면 미루고 "업데이트 적용 대기"를
   보이며(proto가 같을 때만 그동안 계속 쓴다) 5초마다 다시 본다. 사람이 끄려면 `board.sh host-stop`.
 """
-import fcntl, hashlib, json, os, secrets, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, secrets, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 import resident as hresident  # noqa: E402
 
 SCRIPT = os.path.realpath(__file__)
@@ -149,7 +150,7 @@ class Host:
                 self.paths.sock = os.path.join(tempfile.mkdtemp(prefix=f"ai-harness-{os.getuid()}-"), "host.sock")
         lockf = open(self.paths.lock, "a")
         try:
-            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hplatform.lock(lockf, blocking=False)
         except OSError:
             return 0  # 다른 호스트가 이미 떠 있다
         self._lockf = lockf
@@ -170,7 +171,7 @@ class Host:
                        "proto": PROTO, "version": plugin_version(), "script": SCRIPT}, f)
         os.replace(tmp, self.paths.info)
         signal.signal(signal.SIGTERM, lambda *_: self.stop(term=True))
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        hplatform.ignore_sighup()
         threading.Thread(target=self._resume, daemon=True).start()
         threading.Thread(target=self._idle_watch, daemon=True).start()
         while True:
@@ -312,12 +313,16 @@ class HostClient:
         if self._started:
             return
         self._started = True
+        if hplatform.is_windows():  # 상주 세션 호스트는 유닉스 소켓·POSIX 프로세스 그룹에 기대 Windows에서는 띄우지 않는다(#618)
+            return
         self.wanted = bool(self._info()) or self._resumable()
         threading.Thread(target=self._subscribe_loop, daemon=True).start()
 
     # ---- 연결 ----
     def _info(self):
         """host.json의 pid가 살아 있고 그 프로세스가 이 호스트일 때만(재부팅 뒤 재사용된 pid를 호스트로 보지 않게)."""
+        if hplatform.is_windows():  # os.kill(pid, 0)은 Windows에서 Ctrl-C 이벤트를 보낸다 — 호스트도 없다
+            return None
         info = _load_json(self.paths.info)
         if not info or not isinstance(info.get("pid"), int) or not isinstance(info.get("token"), str):
             return None
@@ -418,7 +423,9 @@ class HostClient:
             time.sleep(0.05)
 
     def notice(self):
-        """보드 화면에 보일 안내(옛 호스트 교체 대기) 또는 None."""
+        """보드 화면에 보일 안내(옛 호스트 교체 대기·Windows 미지원) 또는 None."""
+        if hplatform.is_windows():
+            return {"message": f"{hplatform.UNSUPPORTED} — 상주 세션·터미널 보내기", "version": None, "readonly": True}
         s = self._stale
         return {"message": s["message"], "version": s["version"], "readonly": not s["keep"]} if s else None
 
@@ -573,6 +580,8 @@ class HostClient:
         return self._safe({"op": "end", "id": item_id})
 
     def _safe(self, req):
+        if hplatform.is_windows():
+            return hplatform.unsupported("상주 세션")
         try:
             return self._call(req, spawn=True)
         except (OSError, ValueError) as e:

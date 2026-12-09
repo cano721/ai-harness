@@ -77,7 +77,7 @@ POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 �
 127.0.0.1에만 묶고, 실행마다 새 URL 토큰·Origin·Host(DNS rebinding)를 검사한다. 권한 훅 엔드포인트는 별도 토큰을 쓴다.
 상태 파일은 플러그인 경로가 아니라 $HARNESS_METRICS_DIR/board/에 둔다 — 플러그인이 업데이트돼도 그대로 이어 쓴다.
 """
-import atexit, base64, errno, fcntl, glob, hashlib, json, os, pty, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, termios, threading, time, unicodedata, webbrowser
+import atexit, base64, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, threading, time, unicodedata, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,6 +85,7 @@ from urllib.parse import quote, urlparse, parse_qs
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402  fcntl·pty·termios는 Windows에 없어 쓰는 곳(_attach_send)에서 import한다(#618)
 import groups
 import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
@@ -2394,7 +2395,12 @@ def _pty_write(fd, data, seconds=10.0, out=None):
 
 def _detach(proc):
     """붙은 클라이언트만 끝낸다(세션 프로세스는 따로 산다 — 실측: SIGHUP·SIGTERM·SIGKILL 모두 같은 pid로 이어 감).
-    보드 서버는 SIGHUP을 무시하므로 자식이 그 설정을 물려받아도 끝나게 SIGTERM·SIGKILL로 이어 간다."""
+    보드 서버는 SIGHUP을 무시하므로 자식이 그 설정을 물려받아도 끝나게 SIGTERM·SIGKILL로 이어 간다.
+    Windows에는 SIGHUP·SIGKILL·killpg가 없어 taskkill /T /F(실패하면 Popen.kill)로 끝낸다."""
+    if sys.platform == "win32":
+        hplatform.kill_tree(proc)
+        proc.wait()
+        return
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
@@ -2492,6 +2498,9 @@ def send_to_running_bg(item, text):
 
 
 def _attach_send(item, text, body, short, hint, path):
+    if hplatform.is_windows():  # claude attach를 PTY로 붙이는 길은 POSIX 전용(#618)
+        return hplatform.unsupported("터미널 보내기")
+    import fcntl, pty, termios
     st = _live_status(item)
     if st != "idle":
         return {"ok": False, "message": _status_hint(st, short)}
@@ -3193,7 +3202,7 @@ if __name__ == "__main__":
     if IDLE_EXIT:
         threading.Thread(target=idle_watch, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    hplatform.ignore_sighup()
     if sys.stdout.isatty():  # board.sh가 띄우면 주소는 server.json(0600)으로만 전한다 — 로그에 토큰을 남기지 않는다
         print(url, flush=True)
     if "--no-open" not in sys.argv:

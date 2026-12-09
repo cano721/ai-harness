@@ -503,4 +503,104 @@ assert_eq "installed|$FH_ISO/board/bin/open-board" \
 assert_contains "$(cat "$ROOT"/changelog.d/686-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#686)" "changelog entry for #686"
 pass "an isolated board does not rebuild the user window app"
 
+# Windows(Git Bash·MSYS·Cygwin, #618): 브라우저는 cmd.exe /c start "" <url>, 없거나 실패하면 explorer.exe <url>로 연다.
+# server.json의 pid는 Windows pid라 생존 확인·끄기는 tasklist·taskkill로 한다. 가짜 tasklist는 진짜 프로세스이거나
+# 표시 파일이 있는 pid를 python.exe로 보이고, 가짜 taskkill은 인자를 남기고 그 pid를 끝낸다. 가짜 ps는 불리면 기록한다.
+BW_T="$BOARD_T/windows"
+BW_BIN="$BW_T/bin"
+BW_EXPLORER_ONLY="$BW_T/explorer-only"
+BW_ALIVE="$BW_T/alive"
+mkdir -p "$BW_BIN" "$BW_EXPLORER_ONLY" "$BW_ALIVE"
+cat >"$BW_BIN/cmd.exe" <<EOF
+#!/bin/bash
+printf '[%s]' "\$@" >>"$BW_T/cmd.log"; printf '\n' >>"$BW_T/cmd.log"
+EOF
+for d in "$BW_BIN" "$BW_EXPLORER_ONLY"; do
+  cat >"$d/explorer.exe" <<EOF
+#!/bin/bash
+printf '[%s]' "\$@" >>"$BW_T/explorer.log"; printf '\n' >>"$BW_T/explorer.log"
+exit 1
+EOF
+done
+cat >"$BW_T/tasklist" <<EOF
+#!/bin/bash
+pid=""
+while ((\$#)); do
+  if [[ "\$1" == /FI ]]; then pid="\${2##* }"; shift; fi
+  shift
+done
+if [[ -f "$BW_ALIVE/\$pid" ]] || kill -0 "\$pid" 2>/dev/null; then
+  printf '"python.exe","%s","Console","1","10,000 K"\r\n' "\$pid"
+else
+  printf 'INFO: No tasks are running which match the specified criteria.\r\n'
+fi
+EOF
+cat >"$BW_T/taskkill" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$BW_T/taskkill.log"
+rm -f "$BW_ALIVE/\$2"
+kill -TERM "\$2" 2>/dev/null
+exit 0
+EOF
+cat >"$BW_T/ps" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$BW_T/ps.log"
+exit 1
+EOF
+chmod +x "$BW_BIN/cmd.exe" "$BW_BIN/explorer.exe" "$BW_EXPLORER_ONLY/explorer.exe" "$BW_T/tasklist" "$BW_T/taskkill" "$BW_T/ps"
+bw_reset() { bo_reset; rm -f "$BW_T"/*.log; }
+# AC1: 세 가지 Windows uname 모두 cmd.exe를 한 번 부르고 open·xdg-open은 부르지 않는다.
+for BW_PLATFORM in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0; do
+  bw_reset
+  BO_OUT="$(PATH="$BW_BIN:$BW_T:$PATH" BO_PLATFORM="$BW_PLATFORM" board_open_sh open)" || fail "open on $BW_PLATFORM exits 0"
+  assert_eq "[/c][start][][$(jq -r '.url' <<<"$BO_OUT")]" "$(cat "$BW_T/cmd.log")" "open on $BW_PLATFORM calls cmd.exe /c start \"\" <url> once"
+  assert_eq "|" "$(<"$BO_LOG")|$(<"$BO_XLOG")" "open on $BW_PLATFORM does not call open or xdg-open"
+  assert_not_file "$BW_T/explorer.log"
+done
+# AC2: cmd.exe가 없으면 explorer.exe <url>, explorer가 1을 내도 open은 exit 0.
+bw_reset
+BO_OUT="$(PATH="$BW_EXPLORER_ONLY:$BW_T:$PATH" BO_PLATFORM=MINGW64_NT-10.0 board_open_sh open)" || fail "open with only explorer.exe exits 0"
+assert_eq "[$(jq -r '.url' <<<"$BO_OUT")]" "$(cat "$BW_T/explorer.log")" "open without cmd.exe falls back to explorer.exe <url>"
+# AC7: Windows에서 status는 tasklist로 pid를 보고, stop은 taskkill /PID <pid> /T /F로 끈다(ps·kill 불가 pid로 확인).
+bw_reset
+BW_PID=4999999
+touch "$BW_ALIVE/$BW_PID"
+mkdir -p "$BOARD_DATA/board"
+jq -cn --argjson pid "$BW_PID" --argjson port "$BOARD_PORT_T" --arg root "$ROOT/scripts/board" \
+  '{pid: $pid, port: $port, url: "http://127.0.0.1:\($port)/?t=x", root: $root}' >"$BOARD_DATA/board/server.json"
+bw_win() { PATH="$BW_T:$PATH" BO_PLATFORM=MINGW64_NT-10.0 board_open_sh "$@"; }
+assert_eq "true|$BW_PID" "$(bw_win status | jq -r '"\(.running)|\(.pid)"')" "status on Windows sees the server pid through tasklist"
+assert_eq "false|true|$BW_PID" "$(bw_win stop | jq -r '"\(.running)|\(.stopped)|\(.pid)"')" "stop on Windows reports the stopped server"
+assert_eq "/PID $BW_PID /T /F" "$(cat "$BW_T/taskkill.log")" "stop on Windows calls taskkill /PID <pid> /T /F"
+assert_not_file "$BOARD_DATA/board/server.json"
+assert_not_file "$BW_T/ps.log"
+assert_eq "false|false" "$(bw_win host-stop | jq -r '"\(.host)|\(.stopped)"')" "host-stop on Windows reports no host"
+# Windows python은 server.json root를 C:\…로 남기고 board.sh의 DIR은 MSYS 경로다. 가짜 cygpath -m이 DIR을 C:/… 로 바꿀 때
+# 구분자·대소문자만 다른 root면 떠 있는 서버를 그대로 쓰고(taskkill 없음), 다른 폴더면 끄고 다시 띄운다.
+BW_CYG="$BW_T/cygpath-bin"
+mkdir -p "$BW_CYG"
+cat >"$BW_CYG/cygpath" <<EOF
+#!/bin/bash
+[[ "\$1" == -m && "\$2" == "$ROOT/scripts/board" ]] || exit 1
+printf '%s\n' 'C:/Work/AI-Harness/scripts/board'
+EOF
+chmod +x "$BW_CYG/cygpath"
+bw_win_conf() { # root
+  touch "$BW_ALIVE/$BW_PID"
+  jq -cn --argjson pid "$BW_PID" --argjson port "$BOARD_PORT_T" --arg root "$1" \
+    '{pid: $pid, port: $port, url: "http://127.0.0.1:\($port)/?t=x", root: $root}' >"$BOARD_DATA/board/server.json"
+}
+bw_reset
+bw_win_conf "c:\\work\\ai-harness\\scripts\\board\\"
+BO_OUT="$(PATH="$BW_CYG:$BW_BIN:$BW_T:$PATH" BO_PLATFORM=MINGW64_NT-10.0 board_open_sh open)" || fail "open reusing a Windows-path root exits 0"
+assert_eq "true|$BW_PID" "$(jq -r '"\(.reused)|\(.pid)"' <<<"$BO_OUT")" "open on Windows reuses the server whose root is the same folder in Windows form"
+assert_not_file "$BW_T/taskkill.log"
+bw_reset
+bw_win_conf 'C:\Old\ai-harness\scripts\board'
+BO_OUT="$(PATH="$BW_CYG:$BW_BIN:$BW_T:$PATH" BO_PLATFORM=MINGW64_NT-10.0 board_open_sh open)" || fail "open replacing a server from another folder exits 0"
+assert_eq "false" "$(jq -r '.reused' <<<"$BO_OUT")" "open on Windows restarts a server from another plugin folder"
+assert_eq "/PID $BW_PID /T /F" "$(cat "$BW_T/taskkill.log")" "the server from another folder is stopped with taskkill"
+bw_win stop >/dev/null
+pass "harness board opens, checks and stops on Windows through cmd.exe, tasklist and taskkill (#618)"
+
 finish_tests
