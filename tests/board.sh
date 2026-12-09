@@ -645,4 +645,42 @@ assert_eq "1" "$(jq -r --arg s "$BC_PARENT" '[.items[] | select(.sid == $s)] | l
 assert_eq "true" "$(board_sh stop | jq -r '.stopped')" "the coordinating-session board stops"
 pass "board keeps a coordinating parent session as an ended item whose transcript opens, across refreshes"
 
+# Windows(#618) python 해석: python3 → python → py -3 순으로 실제로 돌려 보고 처음 성공한 것을 쓴다. Store 스텁(python.exe)은
+# PATH에 있지만 실행하면 실패하므로 건너뛴다. 권한 훅 명령과 agenda.py 호출도 같은 해석 결과를 쓴다.
+# python이 없는 PATH는 기본 도구 폴더를 링크로 모은 뒤 python 이름만 지워 만든다.
+BW_T="$BOARD_T/win-python"
+BW_BASE="$BW_T/base"
+mkdir -p "$BW_BASE" "$BW_T/py" "$BW_T/bad"
+for d in "$(dirname "$(command -v jq)")" /usr/bin /bin; do
+  ln -s "$d"/* "$BW_BASE"/ 2>/dev/null || true
+done
+rm -f "$BW_BASE"/python* "$BW_BASE"/py "$BW_BASE"/pydoc*
+BW_REAL_PY="$(python3 -I -c 'import sys; print(sys.executable)')"
+printf '#!/bin/bash\nexit 9\n' >"$BW_T/py/python"
+cat >"$BW_T/py/py" <<EOF
+#!/bin/bash
+[[ "\${1:-}" == -3 ]] || exit 9
+shift
+exec $(printf '%q' "$BW_REAL_PY") "\$@"
+EOF
+printf '#!/bin/bash\nexit 9\n' >"$BW_T/bad/python"
+printf '#!/bin/bash\nexit 9\n' >"$BW_T/bad/py"
+chmod +x "$BW_T/py/python" "$BW_T/py/py" "$BW_T/bad/python" "$BW_T/bad/py"
+BW_HOOK_CMD() { jq -r '[.hooks.PermissionRequest[]?.hooks[]?.command] | last // empty' "$BOARD_T/settings.json"; }
+# 기본 환경(python3 있음)에서는 훅 명령이 예전과 바이트 단위로 같다.
+board_sh hook on >/dev/null || fail "hook on with python3 exits 0"
+assert_eq "python3 \"$BOARD_DATA/board/bin/permission-hook.py\"" "$(BW_HOOK_CMD)" "hook command stays python3 \"<copy>\" when python3 exists"
+board_sh hook off >/dev/null
+# python3 없음, python은 Store 스텁처럼 실패, py -3만 동작 → py -3을 쓴다.
+PATH="$BW_T/py:$BW_BASE" board_sh hook on >/dev/null || fail "hook on through py -3 exits 0"
+assert_eq "py -3 \"$BOARD_DATA/board/bin/permission-hook.py\"" "$(BW_HOOK_CMD)" "hook command uses py -3 when python3 is missing and python is a store stub"
+PATH="$BW_T/py:$BW_BASE" board_sh hook off >/dev/null
+assert_eq "" "$(BW_HOOK_CMD)" "hook off through py -3 removes the py -3 command"
+PATH="$BW_T/py:$BW_BASE" board_sh todo add "windows py todo" >/dev/null || fail "todo add runs agenda.py through py -3"
+assert_contains "$(board_sh todo list)" "windows py todo" "the todo written through py -3 is stored"
+# 쓸 수 있는 후보가 없으면 open은 exit 1과 안내를 낸다.
+if PATH="$BW_T/bad:$BW_BASE" board_sh open >/dev/null 2>"$BW_T/open.err"; then fail "open without a usable python exits 1"; fi
+assert_contains "$(<"$BW_T/open.err")" "python 3.9 이상을 찾지 못했습니다" "open names the missing python 3.9"
+pass "board resolves python3, python, then py -3 and skips a store stub (#618)"
+
 finish_tests
