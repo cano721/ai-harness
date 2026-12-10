@@ -8,8 +8,9 @@
 # - issue scope(#717)는 이슈 감시 큐의 merge 단계 PR이다. 러너 결과로 계산한 수용 기준 대조(--acceptance), 적힌 경우의 크기 상한,
 #   고정 금지 경로(버전·CI·훅·하네스 정책·보안), 추가·수정만·일반 파일 모드를 로컬 git 객체(--objects clone)로 판정하고,
 #   코드 변경 검토자용 독립 리뷰를 통과해야 대기열에 넣는다. 호스트 조건은 sync·harvest와 같은 sweep 코드다.
-# - 내용 판정(check)은 PR을 연 직후 로컬 git 객체로 한다. 통과하면 대기열에 넣고, 병합은 정기 sweep이 LLM 없이
-#   PR 호스트 상태(같은 head·원격 CI 통과·충돌 없음·사람 활동 없음)를 확인한 뒤에 한다.
+# - 내용 판정(check)은 PR을 연 직후 로컬 git 객체로 한다. 통과하면 대기열에 넣고, 병합은 sweep이 LLM 없이
+#   PR 호스트 상태(같은 head·원격 CI 통과·충돌 없음·사람 활동 없음)를 확인한 뒤에 한다. 이슈 감시 큐 worker는 관문 통과 직후
+#   sweep --pr로 그 PR 하나만 바로 시도하고(#1061), 조건이 아직 안 맞거나 lock을 못 잡으면 정기 sweep이 이어서 처리한다.
 # - head가 기준 브랜치를 포함하지 않으면(판정할 때, 또는 대기 중 호스트가 BEHIND라 하거나 병합이 거절됐을 때) PR 호스트에서
 #   브랜치를 갱신(GitHub)하고 새 head로 다시 판정한다. sweep은 이때 PR 변경분이 리뷰한 것과 다를 때만 리뷰를 다시 돌린다(#916).
 # - 독립 리뷰가 일시 오류(사용량 한도·로그인 만료·시간 제한·실행 실패)로 판정을 못 내면 사람에게 넘기지 않고 review_pending으로
@@ -45,7 +46,7 @@ usage:
                         [--result <outcome>] [--review <json>] [--acceptance <json>] [--objects <git dir>]
                         # stdout 한 줄: auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off
                         # --objects: head 객체가 있는 clone(내용 판정·리뷰). pending repo·origin·정책값은 --repo에서 읽는다.
-  auto-merge.sh sweep      # 대기 중인 PR의 호스트 상태를 보고 병합하거나 사람에게 넘긴다
+  auto-merge.sh sweep [--pr <url>]  # 대기 중인 PR의 호스트 상태를 보고 병합하거나 사람에게 넘긴다. --pr이면 그 PR 하나만
   auto-merge.sh notify     # SessionStart: 지난 알림 뒤 자동 병합·사람 확인 필요 PR
 EOF
   exit 2
@@ -1012,29 +1013,47 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   esac
 }
 
-command_sweep() {
-  local file="" outcome="" item="" mc=""
+# 대기열 파일 하나를 처리한다. 정기 sweep과 단일 PR sweep(--pr)이 같은 병합 규칙·기록 흐름을 쓰게 한 곳에 둔다.
+sweep_file() { # $1=pending 파일 (sweep.lock을 쥔 채로 부른다)
+  local file="$1" outcome="" item="" mc=""
+  [[ -f "$file" ]] || return 0
+  outcome="$(sweep_one "$file")"
+  [[ -n "$outcome" ]] || return 0
+  # 다시 판정하다 독립 리뷰가 탈락시켰으면 review_gate가 이미 기록했다.
+  item="$(cat "$file")"
+  rm -f "$(update_count_file "$(jq -r '.pr' <<<"$item")")"
+  [[ "$outcome" != recorded ]] || { rm -f "$file"; return 0; }
+  if [[ "$outcome" == merged || "$outcome" == merged_head_mismatch ]]; then
+    mc="$(pr_cmd --status "$(jq -r '.pr' <<<"$item")" 2>/dev/null | jq -r '.merge_commit // empty' 2>/dev/null)"
+    # 병합됐지만 병합된 head가 판정한 커밋과 다르면 사유를 남겨 알림에 드러낸다.
+    record auto_merged "$(jq -r '.project' <<<"$item")" "$(jq -r '.scope' <<<"$item")" "$(jq -r '.pr' <<<"$item")" \
+      "$([[ "$outcome" == merged ]] || echo head_mismatch)" "$mc"
+  else
+    record auto_merge_skipped "$(jq -r '.project' <<<"$item")" "$(jq -r '.scope' <<<"$item")" "$(jq -r '.pr' <<<"$item")" "$outcome"
+  fi
+  rm -f "$file"
+}
+
+command_sweep() { # [--pr <url>] — 있으면 그 PR의 대기열 파일 하나만(#1061)
+  local file="" pr=""
+  while (( $# )); do
+    case "$1" in
+      --pr) [[ $# -ge 2 && -n "$2" ]] || usage; pr="$2"; shift 2 ;;
+      *) usage ;;
+    esac
+  done
   [[ -d "$PENDING_DIR" ]] || return 0
+  [[ -z "$pr" || -f "$PENDING_DIR/$(pr_key "$pr").json" ]] || return 0
   # 여러 hook이 동시에 sweep해도 같은 PR을 두 번 병합하지 않게 한다. 다른 sweep이 돌고 있으면 그쪽에 맡긴다.
   hm_acquire_lock "$AM_DIR/sweep.lock" 1 || return 0
-  for file in "$PENDING_DIR"/*.json; do
-    [[ -f "$file" ]] || continue
-    outcome="$(sweep_one "$file")"
-    [[ -n "$outcome" ]] || continue
-    # 다시 판정하다 독립 리뷰가 탈락시켰으면 review_gate가 이미 기록했다.
-    item="$(cat "$file")"
-    rm -f "$(update_count_file "$(jq -r '.pr' <<<"$item")")"
-    [[ "$outcome" != recorded ]] || { rm -f "$file"; continue; }
-    if [[ "$outcome" == merged || "$outcome" == merged_head_mismatch ]]; then
-      mc="$(pr_cmd --status "$(jq -r '.pr' <<<"$item")" 2>/dev/null | jq -r '.merge_commit // empty' 2>/dev/null)"
-      # 병합됐지만 병합된 head가 판정한 커밋과 다르면 사유를 남겨 알림에 드러낸다.
-      record auto_merged "$(jq -r '.project' <<<"$item")" "$(jq -r '.scope' <<<"$item")" "$(jq -r '.pr' <<<"$item")" \
-        "$([[ "$outcome" == merged ]] || echo head_mismatch)" "$mc"
-    else
-      record auto_merge_skipped "$(jq -r '.project' <<<"$item")" "$(jq -r '.scope' <<<"$item")" "$(jq -r '.pr' <<<"$item")" "$outcome"
-    fi
-    rm -f "$file"
-  done
+  if [[ -n "$pr" ]]; then
+    # lock을 쥔 뒤 다시 본다 — 먼저 돈 sweep이 처리해 지웠으면 sweep_file이 건너뛴다.
+    sweep_file "$PENDING_DIR/$(pr_key "$pr").json"
+  else
+    for file in "$PENDING_DIR"/*.json; do
+      sweep_file "$file"
+    done
+  fi
   hm_release_lock "$AM_DIR/sweep.lock"
 }
 
@@ -1092,7 +1111,7 @@ command_notify() {
 case "${1:-}" in
   check) shift; command_check "$@" ;;
   enqueue) shift; am_tmp_init; command_enqueue "$@" ;;
-  sweep) shift; am_tmp_init; command_sweep ;;
+  sweep) shift; am_tmp_init; command_sweep "$@" ;;
   notify) shift; command_notify ;;
   *) usage ;;
 esac

@@ -8,7 +8,8 @@
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
 #   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
-#   병합은 auto-merge sweep(호스트 조건)이 한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
+#   병합은 auto-merge sweep(호스트 조건)이 한다 — 통과 직후 worker가 그 PR만 바로 sweep하고(#1061), 조건이 아직 안 맞으면 정기 sweep이
+#   이어서 처리한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
 #   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
@@ -523,16 +524,20 @@ issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, me
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
         | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
 }
-# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
-merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
-  local head="" base="" result="improved" acc=""
+auto_merge() { # auto-merge.sh(테스트는 HM_AUTO_MERGE_CMD)에 인자를 그대로 넘긴다
   local -a cmd=("$DIR/auto-merge.sh")
   [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a cmd <<<"$HM_AUTO_MERGE_CMD"
+  "${cmd[@]}" "$@"
+}
+# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
+# auto_merge_queued면 worker가 이어서 merge_sweep_now로 그 PR만 바로 sweep한다(#1061).
+merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
+  local head="" base="" result="improved" acc=""
   head="$(git -C "$3" rev-parse HEAD 2>/dev/null)"
   base="$(git -C "$3" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || base="$7"
   [[ "$5" == 0 ]] || result="runner_exit_$5"
   acc="$(issue_acceptance "$8" "$9")"
-  "${cmd[@]}" enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
+  auto_merge enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
     --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
 }
 merge_gate_text() { # $1=reason [$2=PR — 독립 리뷰 탈락이면 지적 요약을 붙인다]
@@ -600,6 +605,17 @@ gate_poll() { # $1=key $2=project $3=id $4=repo $5=pr
     --arg mc "$mc" --argjson e "$(date +%s)" || return 0
   log_event "$2" auto_merged "$1" "$(jq -cn --arg u "$5" --arg mc "$mc" --arg r "$reason" '{pr:$u, merge_commit:$mc} + (if $r == "" then {} else {reason:$r} end)')"
   verify_merged "$1" "$2" "$3" "$4" "$5"
+}
+
+# 관문 통과 직후(#1061): 다음 정기 회차를 기다리지 않고 그 PR만 sweep한다. 정기 sweep과 같은 lock·병합 규칙이고,
+# lock을 못 잡았거나 조건이 아직 안 맞으면(CI 진행 중 등) 결론이 없으니 merge-queued 그대로 두고 다음 tick의 gate_poll에 맡긴다.
+# 결론(auto_merged·auto_merge_skipped)이 남았으면 같은 worker에서 gate_poll로 이어 간다(verifying → 병합 뒤 검증, 또는 needs-review).
+merge_sweep_now() { # $1=key $2=project $3=id $4=repo $5=pr $6=log
+  local event="" reason="" mc=""
+  auto_merge sweep --pr "$5" >/dev/null 2>>"$6" </dev/null || true
+  IFS=$'\037' read -r event reason mc <<<"$(gate_event "$5")"
+  [[ "$event" == auto_merged || "$event" == auto_merge_skipped ]] || return 0
+  gate_poll "$1" "$2" "$3" "$4" "$5"
 }
 
 # 개인 자동화 단계(driver와 같은 규칙): HM_DELIVERY_LEVEL_REPOS의 <project>=<단계> > HM_DELIVERY_LEVEL.
@@ -1402,6 +1418,7 @@ command_worker() {
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
+  [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
