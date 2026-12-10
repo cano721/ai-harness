@@ -73,7 +73,15 @@ hm_run_with_timeout() {
   # 파이프로 받은 입력이 그대로 간다(실측: LLM 정리가 10-12부터 빈 입력을 받아 findings가 늘 0건).
   "$@" <&0 &
   pid=$!
-  ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 10; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
+  (
+    s=""
+    trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & s=$!; wait "$s"
+    kill -TERM "$pid" 2>/dev/null
+    sleep 10 & s=$!; wait "$s"
+    kill -KILL "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
   kill "$watchdog" 2>/dev/null || true
