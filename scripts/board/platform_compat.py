@@ -6,7 +6,7 @@
 - 파일 잠금·프로세스 끝내기는 실제 sys.platform만 본다: 손잡이로는 msvcrt·taskkill을 흉내 낼 수 없다.
   fcntl은 POSIX에만, msvcrt는 Windows에만 있어 import 시점에 나눈다.
 """
-import os, signal, subprocess, sys
+import os, shutil, signal, subprocess, sys
 
 if sys.platform == "win32":
     import msvcrt
@@ -27,6 +27,14 @@ def is_windows():
 
 def unsupported(feature):
     return {"ok": False, "message": f"{UNSUPPORTED} — {feature}"}
+
+
+def bash():
+    """하위 스크립트를 돌릴 bash. Windows CreateProcess는 PATH보다 System32를 먼저 찾아 "bash"가 WSL 런처로 풀리므로(#979)
+    PATH 순서대로 찾는 shutil.which 결과(Git Bash의 bash.exe)를 쓴다."""
+    if sys.platform == "win32":
+        return shutil.which("bash") or "bash"
+    return "bash"
 
 
 def ignore_sighup():

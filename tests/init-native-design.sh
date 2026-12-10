@@ -513,10 +513,13 @@ DRIVER_SRC="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
 rule_nodes() { awk -v rule="\$$1" 'match($0, /You are the [a-z_]+ node/) { node = substr($0, RSTART + 12, RLENGTH - 17) } $0 == rule { print node }' "$ROOT/templates/workflow-driver/workflow-driver.sh" | sort | paste -sd' ' -; }
 assert_eq "design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
 assert_eq "measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot render prompts prefer a production build"
-assert_contains "$DRIVER_SRC" "the tool's background run, not with &, nohup, or setsid" "the runner rule starts servers in the background run"
-assert_contains "$DRIVER_SRC" "Reuse a server already running for this working tree" "the runner rule reuses a running server"
-assert_contains "$DRIVER_SRC" "stop the whole process group" "the runner rule stops the process group"
-assert_contains "$DRIVER_SRC" "a free port does not mean it stopped" "the runner rule does not trust a free port"
+# 규칙은 결과 조건(그룹이 남지 않음)·러너 확인·nohup/setsid 금지만 담고, 재사용·폴링·종료 절차는 에이전트에 맡긴다(#963).
+APP_SERVER_LINE="$(grep '^APP_SERVER_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
+assert_contains "$APP_SERVER_LINE" "no process group of a server it started is left running" "the runner rule states the end condition"
+assert_contains "$APP_SERVER_LINE" "the driver checks the node's process group after the node ends" "the runner rule says the driver checks"
+assert_contains "$APP_SERVER_LINE" "Do not start a server with nohup or setsid" "the runner rule forbids nohup and setsid"
+assert_contains "$APP_SERVER_LINE" "a free port does not mean it stopped" "the runner rule does not trust a free port"
+case "$APP_SERVER_LINE" in *"Reuse a server"*|*"poll the port"*|*"then KILL"*) fail "the runner rule gives no reuse, polling, or stop procedure" ;; esac
 assert_contains "$DRIVER_SRC" "prefer the project's production build" "the runner rule prefers a production build"
 assert_contains "$DRIVER_SRC" "keep build output in ignored paths" "the runner keeps build output out of the change check"
 pass "ui review server lifecycle"
@@ -673,5 +676,29 @@ assert_contains "$TM_README" "| \`/design-polish\` |" "README polish row is led 
 assert_contains "$TM_README" "\`impeccable\`(비평)" "README polish row keeps impeccable as critique"
 assert_contains "$(grep '^| 랜딩·소개 |' "$ROOT/docs/skills.md")" "\`design-references\`" "README landing row lists design-references"
 pass "design skill map defines design terms and design-polish leads polishing (#514)"
+
+# #970 harness-init은 모든 reviewer 생성물에 "경계 밖 영향" 기본 절을 넣고, docs 모순은 docs-updater Mode A로 넘긴다.
+BI_SKILL="$(<"$ROOT/skills/harness-init/SKILL.md")"
+for BI_TOKEN in '경계 밖 영향' '1 주장' '2 file:line' '3 실패 경로 추적' '4 실제 코드 실행' '5 실행 중인 앱 재현' 'unproven' 'Cleared' \
+  '원시 타입 기본값' '메시지 큐 페이로드' 'feature flag' 'git -C <path> show <ref>:<file>' 'related_repos' 'harness-manifest.sh related-repos' \
+  'docs-updater: Mode A — <docs 파일:줄>' 'reviewer가 넘긴 docs 모순 문단을 Mode A 입력으로 받는다'; do
+  assert_contains "$BI_SKILL" "$BI_TOKEN" "harness-init reviewer boundary rule: $BI_TOKEN"
+done
+BI_SYNC="$(sed -n '/저장소 종류 필드 검증/,/후속 제안(.suggestions.)/p' "$ROOT/skills/harness-init/SKILL.md")"
+assert_contains "$BI_SYNC" '경계 밖 영향' "sync proposes the boundary section for existing reviewers"
+pass "harness-init adds the boundary impact section to every reviewer (#970)"
+
+# #970 이 저장소 reviewer 페르소나의 경계 밖 영향 절과 보고, docs-updater Mode A의 reviewer 입력.
+BI_REVIEWER="$(<"$ROOT/.ai-harness/agents/reviewer.md")"
+for BI_TOKEN in '## 경계 밖 영향' '1 주장' '2 file:line' '3 실패 경로 추적' '4 실제 코드 실행' '5 실행 중인 앱 재현' 'unproven' 'Cleared' \
+  '.ai-harness/docs' 'docs-updater' 'related-repos'; do
+  assert_contains "$BI_REVIEWER" "$BI_TOKEN" "reviewer persona: $BI_TOKEN"
+done
+BI_REPORT="$(sed -n '/^## 보고/,$p' "$ROOT/.ai-harness/agents/reviewer.md")"
+assert_contains "$BI_REPORT" 'Cleared' "reviewer report lists Cleared"
+assert_contains "$BI_REPORT" 'unproven' "reviewer report marks unproven"
+BI_MODE_A="$(sed -n '/^## Mode A/,/^## Mode B/p' "$ROOT/.ai-harness/agents/docs-updater.md")"
+assert_contains "$BI_MODE_A" 'reviewer가 넘긴 docs 모순 문단' "docs-updater Mode A takes reviewer input"
+pass "this repository's reviewer and docs-updater carry the boundary impact rule (#970)"
 
 finish_tests

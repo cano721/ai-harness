@@ -39,8 +39,10 @@ assert_contains "$DS_MD" "$(printf '새로 만들 것:\n- 반려 사유 입력 �
 case "$DS_MD" in *"## 화면 검증 시나리오"*"## 디자인"*) ;; *) fail "the design section follows the UI scenarios" ;; esac
 DS_PROMPT="$(<"$FAKE_LOG.deliver.prompt")"
 assert_contains "$DS_PROMPT" "$DS_GUIDE ($DS_PLUGIN/skills/design-screen/SKILL.md)" "deliver names the design-screen skill and its path"
-assert_contains "$DS_PROMPT" "Read the design system and the sibling screens first" "deliver reads the design system and sibling screens first"
-assert_contains "$DS_PROMPT" "reuse existing tokens and components" "deliver reuses tokens"
+# 작업 순서(먼저 읽기)는 지시하지 않고 결과 조건만 준다: design.reuse를 재사용하고 design.new만 새로 만든다. 리뷰가 대조한다(#963).
+case "$DS_PROMPT" in *"Read the design system and the sibling screens first"*) fail "deliver is not told what to read first" ;; esac
+assert_contains "$DS_PROMPT" "The result reuses what the brief's design section lists under design.reuse and creates only what it lists under design.new" "deliver gets the design result condition"
+assert_contains "$DS_PROMPT" "the review node compares the diff with both lists" "deliver knows the review checks the design lists"
 [[ "$(<"$FAKE_LOG.brief.prompt")" == *"design.direction"* ]] || fail "the brief node is asked for the design section"
 # 프로젝트 안의 스킬이 플러그인 사본보다 먼저다.
 new_driver_repo ui_design_local
@@ -80,6 +82,21 @@ driver start --runtime codex --workflow release --version 1.3.0
 jq -e '(.required | index("design")) or .properties.design' "$(ds_run_file release-plan-schema.json)" >/dev/null \
   && fail "the release plan schema has no design"
 pass "AC7: only the feature brief schema has design"
+
+# (e) design.reuse/design.new 대조는 feature review 노드가 한다(#963). 화면 Brief 런의 review 프롬프트에만 대조 문장이 있고,
+# 화면 변경이 없는 런의 review 프롬프트에는 없다. 가짜 review가 디자인 불일치 blocking finding을 내면 러너가 그것을 findings로 repair에 넘긴다.
+DS_REVIEW_RULE="Compare the diff with the approved brief's design section"
+case "$(<"$DRIVER_TMP/ds_plain.log.review.prompt")" in *"$DS_REVIEW_RULE"*|*design.reuse*) fail "a run without UI scenarios has no design comparison in its review prompt" ;; esac
+assert_contains "$(<"$DRIVER_TMP/ui_design_skill.log.review.prompt")" "$DS_REVIEW_RULE" "a UI run's review compares the diff with the design section"
+DS_RV="$(<"$DRIVER_TMP/ui_design_skill.log.review.prompt")"
+assert_contains "$DS_RV" "design.reuse" "the review names design.reuse"
+assert_contains "$DS_RV" "design.new" "the review names design.new"
+assert_contains "$DS_RV" "is a blocking finding" "a design mismatch is a blocking finding"
+HOME="$DS_EMPTY/home" HM_PLUGIN_ROOT="$DS_PLUGIN" start_and_approve ui_design_mismatch
+assert_eq "0:done:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a design mismatch goes through one repair and then finishes"
+assert_eq "1" "$(grep -c '^repair ' "$FAKE_LOG")" "the repair node ran once"
+assert_contains "$(<"$FAKE_LOG.repair.prompt")" "design: src/components/reject-table.css creates a new table instead of design.reuse src/components/table.css" "the design finding reaches repair through findings"
+pass "AC-4(#963): the review compares the diff with design.reuse/design.new only on UI runs and a mismatch is a blocking finding"
 
 cmp -s "$DRIVER" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the generated runner copy matches the template"
 pass "AC6: the generated runner copy is byte-identical to the template"

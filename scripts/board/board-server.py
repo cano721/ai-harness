@@ -291,8 +291,11 @@ def _build(cached=False):
     env.pop("BOARD_CACHE_SECONDS", None)
     if cached:
         env["BOARD_CACHE_SECONDS"] = str(max(1, int(FULL_REFRESH)))
-    out = subprocess.run(["bash", os.path.join(DIR, "status.sh")], capture_output=True, text=True, timeout=90, env=env)
-    data = json.loads(out.stdout)
+    out = subprocess.run([hplatform.bash(), os.path.join(DIR, "status.sh")], capture_output=True, text=True, timeout=90, env=env)
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        raise RuntimeError(f"status.sh가 JSON을 내지 않음(rc={out.returncode}): {(out.stderr or '')[-800:]}") from None
     try:
         groups.annotate(data["items"], os.path.join(DATA, "board", "links.json"))
         # 묶음 단위 정리(#674): 모두 끝나고 BOARD_DONE_HOURS(work.sh와 같은 기본 48)보다 오래된 묶음만 통째로 뺀다
@@ -1649,7 +1652,7 @@ def account_switch_save(req):
     except Exception as e:  # 되돌림 실패가 저장 응답을 깨지 않게
         res["revert"] = {"reverted": False, "message": f"기본 계정으로 되돌리지 못했습니다: {e}"}
     try:
-        out = subprocess.run(["bash", hautofix.SCHEDULE_SH, "install-account-switch"], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([hplatform.bash(), hautofix.SCHEDULE_SH, "install-account-switch"], capture_output=True, text=True, timeout=60)
         res["schedule"] = {"install_rc": out.returncode, "install": ((out.stdout or "") + (out.stderr or "")).strip()[-600:]}
         if out.returncode != 0:
             res["message"] = "설정을 저장했습니다. 정기 실행 등록은 아래 안내를 확인하십시오."
@@ -2767,7 +2770,7 @@ def run_action(item, action, req):
                 else f"{item['project']} {item['title']}")
         return new_bg(item["repo"], prompt_for(item), name=name)
     if action == "harvest_now":
-        out = subprocess.run(["bash", os.path.join(DIR, "board-actions.sh"), "harvest-now", item["project"]],
+        out = subprocess.run([hplatform.bash(), os.path.join(DIR, "board-actions.sh"), "harvest-now", item["project"]],
                              capture_output=True, text=True, timeout=120)
         try:
             return json.loads(out.stdout.strip().splitlines()[-1])
