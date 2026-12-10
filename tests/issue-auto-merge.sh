@@ -289,4 +289,33 @@ ia run >/dev/null 2>&1
 case "$(cat "$IA_STUB/comments-full.log")" in *"독립 리뷰 지적"*) fail "no review findings for a size skip" ;; esac
 pass "issue-auto needs-review comment carries the independent review findings"
 
+# IA-11(#1058). 독립 리뷰가 일시 오류라 auto-merge가 PR을 review_pending으로 대기열에 남기면(auto_merge_review_pending <사유>)
+# 사람에게 넘기지 않고 queued로 다룬다: 기록 merge-queued, 라벨 pr-open, 관문 코멘트 없음. pending이 있는 동안 다음 회차도 기다린다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_review_pending independent_review_error:usage_limit' >"$IA_STUB/am-reply"
+ia_issue 160 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:pr-open"]' "$(ia_labels 160)" "a review-pending PR keeps pr-open"
+assert_eq "merge-queued" "$(ia_rec 160 .status)" "a review-pending PR is recorded merge-queued"
+assert_eq 0 "$(grep -c . "$IA_STUB/comments-full.log" || true)" "no gate comment while the review is pending"
+fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq queued "$(jq -r .merge_gate <<<"$fin")" "finished records merge_gate queued for a pending review"
+ia_am_record auto_merge_review_pending independent_review_error:usage_limit
+mkdir -p "$IA_DATA/auto-merge/pending"
+touch "$IA_DATA/auto-merge/pending/$(printf '%s' "$IA_PR" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:pr-open"]|merge-queued' "$(ia_labels 160)|$(ia_rec 160 .status)" "the next round keeps waiting while the pending file exists"
+assert_eq 0 "$(grep -c . "$IA_STUB/comments-full.log" || true)" "still no gate comment on the next round"
+pass "issue-auto treats auto_merge_review_pending as queued"
+
+# IA-12(#1058). 재시도를 포기했다는 기록(auto_merge_skipped independent_review_error:<원인>)이 오면 그때 needs-review와 사유 코멘트로 넘긴다.
+ia_queued 161 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merge_skipped independent_review_error:error
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]|needs-review' "$(ia_labels 161)|$(ia_rec 161 .status)" "a given-up review retry goes to human review"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "자동 병합 조건 미충족: independent_review_error:error" "the give-up reason is commented"
+pass "issue-auto hands a PR to a person only when the review retry is given up"
+
 finish_tests

@@ -594,6 +594,7 @@ pass "issue scope guard name patterns skip tests, changelog fragments and docs"
 
 # AM-I7(#869): 독립 리뷰 판정 본문을 PR별 파일로 남기고 skip 기록에 경로·지적 요약을 넣는다.
 # 시간 초과·예산 초과·실행 오류·판정 없음은 independent_review_failed가 아니라 independent_review_error:<원인>이다.
+# 일시 오류(error·timeout·unavailable)는 건너뛰지 않고 review_pending으로 대기열에 남기며(#1058), budget·no_verdict는 바로 사람에게 넘긴다.
 cat >"$TEST_TMP/am-review-869" <<'STUB'
 #!/usr/bin/env bash
 in="$(cat)"
@@ -620,11 +621,13 @@ assert_contains "$(cat "$AM_RF")" "https://github.com/acme/am/pull/301" "the rev
 AM_RS="$(am_runs 'last | .review_summary // ""')"
 assert_contains "$AM_RS" "테스트 약화" "the skip record carries the verdict reason"
 assert_contains "$AM_RS" "tests/a.sh: 단언을 지웠다" "the skip record carries the findings"
-AM_REVIEW_MODE=crash am_irev https://github.com/acme/am/pull/302 >/dev/null
-AM_RF2="$(am_runs 'last | .review_file // ""')"
+am_pfile() { printf '%s/auto-merge/pending/%s.json' "$AM_DATA" "$(printf '%s' "$1" | shasum | cut -c1-16)"; }
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(AM_REVIEW_MODE=crash am_irev https://github.com/acme/am/pull/302)" "a crashing review is an error that stays queued, not a fail"
+AM_RF2="$AM_DATA/auto-merge/reviews/$(printf '%s' https://github.com/acme/am/pull/302 | shasum | cut -c1-16)-${AM_OBJ_HEAD:0:12}.md"
+assert_file "$AM_RF2"
 [[ "$AM_RF2" != "$AM_RF" ]] || fail "each PR gets its own review file"
-assert_eq "independent_review_error:error" "$(am_runs 'last | .reason')" "a crashing review is an error, not a fail"
-assert_eq "auto_merge_skipped independent_review_error:timeout" "$(AM_REVIEW_MODE=sleep HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC=1 am_irev https://github.com/acme/am/pull/303)" "a review timeout is recorded as such"
+assert_eq "true" "$(jq -r '.review_pending' "$(am_pfile https://github.com/acme/am/pull/302)")" "a crashing review leaves a review_pending entry"
+assert_eq "auto_merge_review_pending independent_review_error:timeout" "$(AM_REVIEW_MODE=sleep HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC=1 am_irev https://github.com/acme/am/pull/303)" "a review timeout stays queued as such"
 assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_REVIEW_MODE=noverdict am_irev https://github.com/acme/am/pull/304)" "output without a verdict line is an error"
 # 예산 초과: claude -p --output-format json의 result subtype error_max_budget_usd.
 mkdir -p "$TEST_TMP/am-claude-bin"
@@ -635,7 +638,8 @@ exit 1
 STUB
 chmod +x "$TEST_TMP/am-claude-bin/claude"
 assert_eq "auto_merge_skipped independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such"
-assert_eq "$AM_PEND0" "$(am_pending)" "no review error queues the PR"
+assert_eq "$((AM_PEND0 + 2))" "$(am_pending)" "only the transient errors (error, timeout) leave a pending entry; budget and no_verdict do not"
+rm -f "$(am_pfile https://github.com/acme/am/pull/302)" "$(am_pfile https://github.com/acme/am/pull/303)"
 pass "independent review keeps its verdict body and tells errors from fails"
 
 # AM-R1(#903·#916): 리뷰는 diff를 프롬프트에 넣지 않고 리뷰 세션이 읽을 수 있는 파일(--add-dir로 허용한 임시 디렉터리)로 넘긴다.
@@ -1027,5 +1031,164 @@ assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base o
   --acceptance "$AM_ACC" --result improved --no-base-check)" "AC11 a PR behind the base is judged against its fork point"
 git -C "$AM_REPO" checkout -q -f develop
 pass "AM-I9 issue and sync share the manifest gate"
+
+# AM-RR(#1058): 독립 리뷰가 일시 오류(한도·로그인 만료·시간 제한·세션 시작 실패)면 PR을 사람에게 넘기지 않고 review_pending으로 대기열에 남긴다.
+# sweep이 휴지(usage backoff·자기 마지막 오류)를 확인한 뒤 다시 리뷰하고, 통과하면 같은 sweep에서 CI·병합으로 간다. 재시도는 최대 3회,
+# 판정 탈락(independent_review_failed)은 바로 사람에게 넘긴다. 호스트 head가 바뀌었으면 새 head로 처음부터 다시 판정한다.
+# 리뷰는 실제 claude 경로(가짜 claude를 PATH 앞에)로 돌려 한도 오류 문구의 세분류(usage_limit)까지 본다. 가짜 claude의 모드는 파일이라 sweep 사이에 바꾼다.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$AMU/remote.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/acme/am-objects.git
+AMR_BIN="$TEST_TMP/am-claude-retry"
+mkdir -p "$AMR_BIN"
+cat >"$AMR_BIN/claude" <<'STUB'
+#!/usr/bin/env bash
+in="$(cat)"
+printf 'call\n' >>"$AMR_CALLS"
+df="$(sed -n 's/^diff 파일: //p' <<<"$in" | head -n 1)"
+if [[ -n "$df" && -f "$df" ]]; then cp "$df" "$AMR_DIFF"; else : >"$AMR_DIFF"; fi
+token="$(grep -o 'AUTO_MERGE_REVIEW [a-z0-9]\{16\} pass' <<<"$in" | head -n 1 | cut -d' ' -f2)"
+nonces="$("$AM_NONCES" <<<"$in")"
+case "$(cat "$AMR_MODE" 2>/dev/null || echo pass)" in
+  pass) jq -cn --arg r "$(printf '문제 없음\nAUTO_MERGE_REVIEW %s pass %s' "$token" "$nonces")" '{type:"result",subtype:"success",result:$r}' ;;
+  fail) jq -cn --arg r "$(printf '결론: 테스트가 약해졌다\nAUTO_MERGE_REVIEW %s fail 테스트 약화' "$token")" '{type:"result",subtype:"success",result:$r}' ;;
+  limit) printf '%s\n' "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 3pm\"}"; exit 1 ;;
+  crash) echo boom >&2; exit 3 ;;
+  sleep) exec sleep 5 ;;
+esac
+STUB
+chmod +x "$AMR_BIN/claude"
+export AMR_MODE="$TEST_TMP/amr-mode" AMR_CALLS="$TEST_TMP/amr-calls" AMR_DIFF="$TEST_TMP/amr-diff"
+amr_mode() { printf '%s\n' "$1" >"$AMR_MODE"; }
+amr() { # auto-merge.sh 인자... — 휴지 시간은 AMR_BACKOFF(기본 0), 리뷰 시간 제한은 AMR_TIMEOUT
+  TMPDIR="$AMU/tmp" PATH="$AMR_BIN:$PATH" HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_REVIEW_CMD="" HM_LLM_BACKOFF_HOURS="${AMR_BACKOFF:-0}" \
+    HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC="${AMR_TIMEOUT:-}" HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
+    "$ROOT/scripts/auto-merge.sh" "$@"
+}
+amr_pr() { printf 'https://github.com/acme/am/pull/%s' "$1"; }
+amr_enqueue() { # id head → stdout 마지막 줄
+  amr enqueue --project am-svc --scope issue --repo "$AMU/remote" --objects "$AMU/obj" --base origin/develop --head "$2" --pr "$(amr_pr "$1")" \
+    --since "$AM_SINCE" --result improved --acceptance "$AM_ACC" | tail -n 1
+}
+amr_start() { # data-name → 새 데이터 디렉토리·호출 기록·병합 기록
+  AM_DATA="$TEST_TMP/am-retry-$1"
+  : >"$AMR_CALLS"; : >"$AMU/state/merged.log"; : >"$AMU/state/update.log"
+}
+amr_p() { jq -r "$2" "$(am_pfile "$(amr_pr "$1")")"; }
+amr_calls() { wc -l <"$AMR_CALLS" | tr -d ' '; }
+amr_count() { am_runs "[.[] | select(.event == \"$1\")] | length"; }
+amr_rfile() { printf '%s/auto-merge/reviews/%s-%s.md' "$AM_DATA" "$(printf '%s' "$(amr_pr "$1")" | shasum | cut -c1-16)" "${2:0:12}"; }
+AM_MERGED="$AMU/state/merged.log"
+
+# (a) 한도 오류 → 대기열 유지(skip 기록 없음) → 다음 sweep에서 리뷰 통과·CI success면 병합
+amr_start a
+AMR_HA="$(amu_pr 601)"
+amr_mode limit
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_enqueue 601 "$AMR_HA")" "a usage limit error keeps the PR queued as review pending"
+assert_eq "1" "$(am_pending)" "the review-pending PR leaves one pending entry"
+assert_eq "true|0|usage_limit" "$(amr_p 601 '"\(.review_pending)|\(.review_retries)|\(.review_error)"')" "the entry records the review pending state, retries and cause"
+assert_eq "$AMR_HA" "$(amr_p 601 .head)" "the entry keeps the judged head"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "no skip is recorded for a transient review error"
+assert_eq "auto_merge_review_pending" "$(am_runs 'last | .event')" "the pending review is recorded"
+amr_mode pass
+assert_eq "" "$(amr sweep)" "the sweep prints nothing for the retried PR"
+assert_eq "$(amr_pr 601)|$AMR_HA|default" "$(cat "$AM_MERGED")" "a passing re-review merges the pinned head in the same sweep"
+assert_eq "0" "$(am_pending)" "the merged PR leaves the queue"
+assert_eq "auto_merged" "$(am_runs 'last | .event')" "the merge is recorded"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "no skip along the way"
+assert_eq "2" "$(amr_calls)" "the review ran once at enqueue and once in the sweep"
+assert_contains "$(cat "$(amr_rfile 601 "$AMR_HA")")" "- 결과: pass" "the review file now holds the passing verdict"
+pass "a usage-limit review error stays queued and merges after a passing re-review"
+
+# (b) 일시 오류가 계속되면 재시도 3회 동안 pending을 유지하고, 세 번째 재시도 뒤에는 마지막 원인으로 사람에게 넘긴다
+amr_start b
+AMR_HB="$(amu_pr 602)"
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(amr_enqueue 602 "$AMR_HB")" "a crashing review stays queued"
+assert_eq "0|1" "$(amr_p 602 '"\(.review_retries)"')|$(am_pending)" "no retry is counted at enqueue"
+assert_eq "" "$(amr sweep)" "retry 1 prints nothing"
+assert_eq "1|true|1|2" "$(amr_p 602 '"\(.review_retries)|\(.review_pending)"')|$(am_pending)|$(amr_calls)" "retry 1 keeps the entry and counts"
+assert_eq "" "$(amr sweep)" "retry 2 prints nothing"
+assert_eq "2|true|1|3" "$(amr_p 602 '"\(.review_retries)|\(.review_pending)"')|$(am_pending)|$(amr_calls)" "retry 2 keeps the entry and counts"
+amr_mode sleep
+assert_eq "" "$(AMR_TIMEOUT=1 amr sweep)" "the third retry prints nothing"
+assert_eq "0" "$(am_pending)" "the entry is dropped after the third failed retry"
+assert_eq "4" "$(amr_calls)" "the review ran at enqueue and in three retries"
+assert_eq "auto_merge_skipped|independent_review_error:timeout" "$(am_runs 'last | "\(.event)|\(.reason)"')" "the give-up reason names the last cause"
+assert_eq "1" "$(amr_count auto_merge_skipped)" "the give-up is recorded once"
+assert_eq "" "$(amr sweep)" "nothing is left to retry"
+assert_eq "4" "$(amr_calls)" "no review after the give-up"
+assert_eq "" "$(cat "$AM_MERGED")" "a PR whose review never passed is never merged"
+pass "a persistent transient review error is retried three times and then handed to a person"
+
+# (c) 판정 탈락은 enqueue에서도 재시도 중에도 바로 사람에게 넘긴다(대기열 없음)
+amr_start c
+AMR_HC="$(amu_pr 603)"
+amr_mode fail
+assert_eq "auto_merge_skipped independent_review_failed" "$(amr_enqueue 603 "$AMR_HC")" "a fail verdict is handed over at once"
+assert_eq "0|0" "$(am_pending)|$(amr_count auto_merge_review_pending)" "a fail verdict leaves no pending entry"
+AMR_HC2="$(amu_pr 604)"
+amr_mode limit
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_enqueue 604 "$AMR_HC2")" "PR 604 waits on a limit error"
+amr_mode fail
+assert_eq "" "$(amr sweep)" "a failing retry prints nothing"
+assert_eq "auto_merge_skipped|independent_review_failed" "$(am_runs 'last | "\(.event)|\(.reason)"')" "a failing retry is handed over as a failed review"
+assert_eq "0" "$(am_pending)" "the failed PR leaves the queue"
+assert_eq "1" "$(am_runs '[.[] | select(.event == "auto_merge_skipped" and (.artifact | endswith("/604")))] | length')" "the failed retry is recorded once"
+assert_eq "" "$(cat "$AM_MERGED")" "a failed review is never merged"
+pass "a fail verdict goes to a person at once, also during a retry"
+
+# (d) 재시도 중 호스트 head가 바뀌면 새 head로 다시 판정·리뷰한다
+amr_start d
+AMR_HD="$(amu_pr 605)"
+amr_mode limit
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_enqueue 605 "$AMR_HD")" "PR 605 waits on a limit error"
+git -C "$AMU/obj" checkout -q pr-605
+printf 'export const w605 = 2;\n' >"$AMU/obj/src/g605.js"
+git -C "$AMU/obj" add -A && git -C "$AMU/obj" commit -q -m "pr 605 again"
+git -C "$AMU/obj" push -q origin pr-605 2>/dev/null
+AMR_HD2="$(git -C "$AMU/obj" rev-parse HEAD)"
+[[ "$AMR_HD2" != "$AMR_HD" ]] || fail "the host head must change for this test"
+jq --arg h "$AMR_HD2" '.head = $h | .ci = "pending"' "$AMU/state/605.json" >"$AMU/p.json" && mv "$AMU/p.json" "$AMU/state/605.json"
+amr_mode pass
+assert_eq "" "$(amr sweep)" "the retry after a head change prints nothing"
+assert_eq "$AMR_HD2" "$(amr_p 605 .head)" "the entry pins the new head"
+assert_eq "false|null" "$(amr_p 605 '"\(.review_pending // false)|\(.review_error // null)"')" "a passing re-review releases review_pending"
+assert_file "$(amr_rfile 605 "$AMR_HD2")"
+assert_contains "$(cat "$(amr_rfile 605 "$AMR_HD2")")" "- head: $AMR_HD2" "the review file belongs to the new head"
+assert_contains "$(cat "$AMR_DIFF")" "export const w605 = 2;" "the new head's change is what the review read"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "a moved head is judged again, not dropped"
+assert_eq "" "$(cat "$AM_MERGED")" "the new head waits for its CI"
+amu_status 605 "$AMR_HD2" false
+assert_eq "" "$(amr sweep)" "the next sweep prints nothing"
+assert_eq "$(amr_pr 605)|$AMR_HD2|default" "$(cat "$AM_MERGED")" "the new head is merged once its CI passes"
+pass "a head change during the retry is judged and reviewed again"
+
+# (e) 휴지 중이면 리뷰 명령을 부르지 않고 재시도 횟수도 늘리지 않는다 — usage backoff, 자기 마지막 오류(usage_limit)가 한도 시간 안인 경우
+amr_start e1
+AMR_HE="$(amu_pr 606)"
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(amr_enqueue 606 "$AMR_HE")" "PR 606 waits on an error"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",reason:"usage_limit"}' >>"$AM_DATA/harvest-auto/runs.jsonl"
+amr_mode pass
+AMR_CALLS_E="$(amr_calls)"
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep inside the usage backoff prints nothing"
+assert_eq "$AMR_CALLS_E" "$(amr_calls)" "the review command is not called during the usage backoff"
+assert_eq "0|true|1" "$(amr_p 606 '"\(.review_retries)|\(.review_pending)"')|$(am_pending)" "waiting does not count as a retry"
+assert_eq "" "$(cat "$AM_MERGED")" "nothing is merged while waiting"
+amr_start e2
+AMR_HE2="$(amu_pr 607)"
+amr_mode limit
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(AMR_BACKOFF=5 amr_enqueue 607 "$AMR_HE2")" "PR 607 waits on a limit error"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep within the hours of its own limit error prints nothing"
+assert_eq "1" "$(amr_calls)" "the review command is not called within the backoff hours of its own limit error"
+assert_eq "0|true|1" "$(amr_p 607 '"\(.review_retries)|\(.review_pending)"')|$(am_pending)" "waiting on its own limit error does not count as a retry"
+pend="$(am_pfile "$(amr_pr 607)")"
+jq '.review_at = "2026-01-01T00:00:00Z"' "$pend" >"$pend.tmp" && mv "$pend.tmp" "$pend"
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after the backoff hours prints nothing"
+assert_eq "2" "$(amr_calls)" "the review runs again once the backoff hours have passed"
+assert_eq "$(amr_pr 607)|$AMR_HE2|default" "$(cat "$AM_MERGED")" "and a passing retry merges"
+assert_eq "" "$(ls -A "$AMU/tmp")" "temporary review directories are removed"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+pass "a review retry waits during the usage backoff without spending a retry"
 
 finish_tests
