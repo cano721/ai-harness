@@ -121,10 +121,10 @@ jq -e '(.required | index("design_options")) or .properties.design_options' "$(d
   && fail "the bug-fix brief schema has no design_options"
 rel_repo do_schema_release
 driver start --runtime codex --workflow release --version 1.3.0
-jq -e '(.required | index("design_options")) or .properties.design_options' "$(do_run_dir)/release-plan-schema.json" >/dev/null \
-  && fail "the release plan schema has no design_options"
-jq -e '(.required | index("restatement")) or (.required | index("external_evidence")) or .properties.restatement or .properties.external_evidence' "$(do_run_dir)/release-plan-schema.json" >/dev/null \
-  && fail "the release plan schema has no restatement or external_evidence (#967)"
+# release plan은 러너가 쓴다(#1027): 모델 스키마가 없고 brief.json에 design_options·restatement·external_evidence가 없다.
+[[ ! -e "$(do_run_dir)/release-plan-schema.json" ]] || fail "the release run writes no plan schema"
+jq -e 'has("design_options") or has("restatement") or has("external_evidence")' "$(do_run_dir)/brief.json" >/dev/null \
+  && fail "the release plan has no design_options, restatement, or external_evidence (#967)"
 cmp -s "$DRIVER" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the generated runner copy matches the template"
 cmp -s "$FEATURE_GRAPH" "$ROOT/.ai-harness/workflows/feature-delivery-graph.json" || fail "the generated graph copy matches the template"
 jq -e '.nodes.design_options == {"write": false, "actor": "agent", "browser": true, "output": "design_option_captures"}' "$FEATURE_GRAPH" >/dev/null \

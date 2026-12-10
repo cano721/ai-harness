@@ -17,7 +17,6 @@ while (($#)); do
 done
 prompt="$(cat)"
 case "$prompt" in
-  *"You are the plan node"*) node=plan ;;
   *"You are the measure node"*) node=measure ;;
   *"You are the diagnose node"*) node=diagnose ;;
   *"You are the discover node"*) node=discover ;;
@@ -138,17 +137,6 @@ case "$node:$scenario" in
   persona_review:*) printf 'persona A: coupon field is hidden\n' >"$out" ;;
   policy_apply:*) mkdir -p policies; printf '# 쿠폰\nround %s\n' "$(date +%s%N)" >policies/checkout.md; printf 'policies/checkout.md: coupon rule added; code differs at src/coupon.ts:1\n' >"$out" ;;
   story:*) mkdir -p stories; printf '# 쿠폰 적용\n' >stories/checkout-coupon.md; printf 'stories/checkout-coupon.md\n' >"$out" ;;
-  # release plan: FAKE_RELEASE_VERSION(기본 1.3.0)을 제안한다. 검증 명령은 FAKE_CHECK.
-  plan:*)
-    if [[ -n "$auto" ]]; then
-      jq -n --arg v "${FAKE_RELEASE_VERSION:-1.3.0}" --arg c "$check" '{version:$v, brief:"# Release plan\n- Unreleased has a new feature", checks:[$c], final_checks:[], decisions:[], needs_human:[]}' >"$out"
-    else
-      jq -n --arg v "${FAKE_RELEASE_VERSION:-1.3.0}" --arg c "$check" '{version:$v, brief:"# Release plan\n- Unreleased has a new feature", checks:[$c], final_checks:[], open_questions:[]}' >"$out"
-    fi ;;
-  # release publish: 러너가 만든 릴리스 브랜치를 그대로 일반 push한다(이미 열린 PR이면 같은 URL).
-  publish:rel_*)
-    git push -q -u origin HEAD 2>/dev/null
-    jq -n --arg b "$(git rev-parse --abbrev-ref HEAD)" '{summary:"opened", branch:$b, pr_url:"https://github.com/acme/app/pull/7"}' >"$out" ;;
   diagnose:polish_nothing) jq -n '{summary:"ok", items:[], needs_decision:[]}' >"$out" ;;
   diagnose:*) jq -n '{summary:"두 가지", needs_decision:["빈 상태 문구를 바꿀지"], items:[
     {id:"P1", severity:"major", title:"카드 사이 간격이 형제 화면과 다르다", evidence:["board-1280-light.png", "docs/design-system.md ## 레이아웃"], fix:"--space-2로 맞춘다", mechanical:false},
