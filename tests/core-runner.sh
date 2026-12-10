@@ -143,6 +143,30 @@ HM_TEST_JOBS=1 bash "$SHARD_FIXTURE/tests/run.sh" --shard >"$TEST_TMP/shard-bad.
 assert_eq "2" "$shard_rc" "--shard without a value is rejected"
 pass "run.sh --shard splits the selected areas into disjoint shards"
 
+# tests/area-times.txt(<영역> <초>)가 있으면 --shard는 소요 내림차순으로 합이 가장 작은 샤드에 넣는다(greedy LPT).
+# 라운드로빈이면 샤드 합이 크게 갈리는 배치(10·6·4·3·3)도 13·13으로 맞는다. 기록 없는 영역은 기록값의 중앙값으로 친다. (#1028)
+TIMED_FIXTURE="$TEST_TMP/shard-timed"
+mkdir -p "$TIMED_FIXTURE/tests"
+cp "$SHARD_FIXTURE/tests/"*.sh "$SHARD_FIXTURE/tests/slow-areas.txt" "$TIMED_FIXTURE/tests/"
+printf '# 실측\ns1 10\ns2 6\n\ns3 4 # 주석\ns4 3\ns5 3\n' >"$TIMED_FIXTURE/tests/area-times.txt"
+shard_secs() { # areas...
+  local a total=0
+  for a in "$@"; do total=$((total + $(sed -nE "s/^$a ([0-9]+).*/\\1/p" "$TIMED_FIXTURE/tests/area-times.txt"))); done
+  printf '%s' "$total"
+}
+one="$(HM_TEST_JOBS=1 bash "$TIMED_FIXTURE/tests/run.sh" --shard 1/2 2>&1)" || fail "timed --shard 1/2 passes: $one"
+two="$(HM_TEST_JOBS=1 bash "$TIMED_FIXTURE/tests/run.sh" --shard 2/2 2>&1)" || fail "timed --shard 2/2 passes: $two"
+# shellcheck disable=SC2046  # 영역 이름을 단어로 나눠 넘긴다
+assert_eq "13 13" "$(shard_secs $(shard_areas "$one")) $(shard_secs $(shard_areas "$two"))" "timed shards have equal sums"
+assert_eq "" "$(comm -12 <(shard_areas "$one") <(shard_areas "$two") | tr '\n' ' ')" "timed shards do not overlap"
+assert_eq "s1 s2 s3 s4 s5 " "$( { shard_areas "$one"; shard_areas "$two"; } | sort | tr '\n' ' ')" "timed shards together cover every area"
+printf '#!/usr/bin/env bash\nprintf "ok 1 - s6\\n"\n' >"$TIMED_FIXTURE/tests/s6.sh"
+one="$(HM_TEST_JOBS=1 bash "$TIMED_FIXTURE/tests/run.sh" --shard 1/2 2>&1)" || fail "timed --shard 1/2 with an unrecorded area passes: $one"
+two="$(HM_TEST_JOBS=1 bash "$TIMED_FIXTURE/tests/run.sh" --shard 2/2 2>&1)" || fail "timed --shard 2/2 with an unrecorded area passes: $two"
+assert_eq "" "$(comm -12 <(shard_areas "$one") <(shard_areas "$two") | tr '\n' ' ')" "an unrecorded area lands in one shard only"
+assert_eq "s1 s2 s3 s4 s5 s6 " "$( { shard_areas "$one"; shard_areas "$two"; } | sort | tr '\n' ' ')" "an unrecorded area still lands in a shard"
+pass "run.sh --shard balances shards by the recorded area times"
+
 # CI는 lint job과 shard matrix 샤드로 나뉜다: matrix shard 목록은 1..N이고 run.sh --shard가 같은 N을 쓴다. (#556)
 CI_YML="$ROOT/.github/workflows/test.yml"
 shard_line="$(grep -E -- '--shard \$\{\{ *matrix\.shard *\}\}/[0-9]+' "$CI_YML" || true)"
@@ -154,6 +178,32 @@ lint_job="$(sed -n '/^  lint:/,/^  [a-z]/p' "$CI_YML")"
 assert_contains "$lint_job" "bash -n" "the lint job checks bash syntax"
 assert_contains "$lint_job" "shellcheck -x" "the lint job runs shellcheck"
 pass "CI shards the regression tests with a separate lint job"
+
+# lint job의 ShellCheck step은 파일별로 병렬로 돌아도 대상(scripts/*.sh scripts/board/*.sh tests/*.sh)과
+# 수준(-x, 심각도·제외 옵션 없음)이 그대로여야 하고, 파일 하나라도 실패하면 step이 실패해야 한다. (#1028)
+sc_run="$(sed -n '/^  lint:/,/^  [a-z]/p' "$CI_YML" | sed -n '/name: ShellCheck/,/name:/p' | sed -nE 's/^[[:space:]]*run:[[:space:]]*(.*)$/\1/p')"
+[[ -n "$sc_run" ]] || fail "the lint job has a one-line ShellCheck run step"
+SC_STUB="$TEST_TMP/shellcheck-stub"
+mkdir -p "$SC_STUB"
+cat >"$SC_STUB/shellcheck" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SC_LOG"
+case " $* " in *" $SC_FAIL_FILE "*) exit 1 ;; esac
+exit 0
+EOF
+chmod +x "$SC_STUB/shellcheck"
+sc_rc=0
+(cd "$ROOT" && SC_LOG="$TEST_TMP/sc.log" SC_FAIL_FILE="" PATH="$SC_STUB:$PATH" bash -c "$sc_run") >/dev/null 2>&1 || sc_rc=$?
+assert_eq "0" "$sc_rc" "the ShellCheck step passes when every file passes"
+sc_files="$(sed -E 's/^-x //' "$TEST_TMP/sc.log" | sort)"
+assert_eq "$(cd "$ROOT" && printf '%s\n' scripts/*.sh scripts/board/*.sh tests/*.sh | sort)" "$sc_files" "the ShellCheck step checks exactly the glob's files, one per call"
+assert_eq "$(wc -l <"$TEST_TMP/sc.log" | tr -d ' ')" "$(grep -c '^-x [^ ]*$' "$TEST_TMP/sc.log")" "every ShellCheck call passes -x and one file"
+[[ "$sc_run" != *" -S"* && "$sc_run" != *--severity* && "$sc_run" != *" -e "* && "$sc_run" != *--exclude* ]] || fail "the ShellCheck step adds no severity or exclude option: $sc_run"
+assert_contains "$sc_run" "getconf _NPROCESSORS_ONLN" "the ShellCheck step runs files in parallel by CPU count"
+sc_rc=0
+(cd "$ROOT" && SC_LOG="$TEST_TMP/sc-fail.log" SC_FAIL_FILE="tests/core-runner.sh" PATH="$SC_STUB:$PATH" bash -c "$sc_run") >/dev/null 2>&1 || sc_rc=$?
+[[ "$sc_rc" != 0 ]] || fail "the ShellCheck step fails when one file fails"
+pass "CI ShellCheck runs per file in parallel with the same targets and level"
 
 # 브랜치 보호의 필수 체크는 집계 job `test` 하나다: matrix job은 `test`가 아니고, `test`는 if: always()로
 # 워크플로의 다른 모든 job을 needs로 묶어 success가 아닌 결과를 실패로 본다. (#572)
