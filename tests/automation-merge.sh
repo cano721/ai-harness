@@ -447,9 +447,10 @@ am_base_with issue-lines '.auto_merge.issue_max_lines = 50'
 am_on issue-lines i-cap-lines && mkdir -p "$AM_REPO/src" && seq 1 51 >"$AM_REPO/src/long.js"
 assert_eq "too_many_lines:51" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/issue-lines --scope issue --head "$(am_commit icaplines)" --acceptance "$AM_ACC")" "a repo line cap is enforced"
 # 금지 경로: 버전·릴리스·CI·훅·하네스 정책·보안 이름
-for AM_P in .claude-plugin/plugin.json release.json CHANGELOG.md .github/workflows/x.yml hooks/x.sh scripts/foo-guard.sh CODEOWNERS .env docs/CODEOWNERS; do
+for AM_P in .claude-plugin/plugin.json release.json CHANGELOG.md .github/workflows/x.yml hooks/x.sh scripts/foo-guard.sh CODEOWNERS .env docs/CODEOWNERS .claude/settings.json .claude/settings.local.json .codex/config.toml; do
   am_branch "i-prot-$(printf '%s' "$AM_P" | tr -c 'a-zA-Z0-9' '-')"
   mkdir -p "$AM_REPO/$(dirname "$AM_P")" && printf 'x\n' >"$AM_REPO/$AM_P"
+  git -C "$AM_REPO" add -f "$AM_P"  # 사용자 전역 ignore가 .claude/settings.local.json을 숨길 수 있다
   assert_eq "protected_path:$AM_P" "$(am_icheck "$(am_commit "prot $AM_P")")" "a change to $AM_P needs a person"
 done
 am_branch i-prot-manifest && am_manifest '.git_policy = "merge"'
@@ -910,5 +911,56 @@ assert_eq "updated https://github.com/acme/svc/pull/3" "$(PATH="$AMU/gh:$PATH" "
 AMU_RC=0; AMU_GH_UPDATE=conflict PATH="$AMU/gh:$PATH" "$ROOT/scripts/open-pr.sh" --update-branch https://github.com/acme/svc/pull/3 >/dev/null 2>&1 || AMU_RC=$?
 assert_eq "9" "$AMU_RC" "an update conflict exits 9"
 pass "open-pr.sh --update-branch"
+
+# AM-I8(#983): 생성물 사본과 그 managed_files 해시·template_version만 함께 고친 issue PR은 harness.json 보호 경로로 막지 않는다.
+# 해시가 head 파일과 다르면 경로를 밝혀 거부하고, 항목 추가·삭제·managed_files 밖 키 변경·깨진 JSON은 지금처럼 보호 경로로 막는다.
+AM_X=".ai-harness/workflows/x.sh"
+git -C "$AM_REPO" checkout -q -B i983-base develop && mkdir -p "$AM_REPO/.ai-harness/workflows"
+printf 'echo base\n' >"$AM_REPO/$AM_X"
+am_manifest ".managed_files[\"$AM_X\"] = {content_sha256:\"$(am_sha "$AM_REPO/$AM_X")\",template_version:\"1.0.0\"}"
+git -C "$AM_REPO" add -A && git -C "$AM_REPO" commit -q -m i983-base
+git -C "$AM_REPO" update-ref refs/remotes/origin/i983-base i983-base
+am_i983() { "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/i983-base --scope issue --head "$1" --acceptance "$AM_ACC" --result improved; }
+am_i983_edit() { # branch [extra-jq] → x.sh 내용을 바꾸고 해시를 실제 값으로 맞춘 뒤 extra-jq를 더 적용해 커밋
+  am_on i983-base "$1" && printf 'echo %s\n' "$1" >"$AM_REPO/$AM_X"
+  am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\" | ${2:-.}"
+  am_commit "$1"
+}
+# C1·C2: 해시만, 해시와 template_version을 함께
+assert_eq "ok" "$(am_i983 "$(am_i983_edit i983-c1)")" "a copy with its recorded hash only is not a protected change"
+assert_eq "ok" "$(am_i983 "$(am_i983_edit i983-c2 ".managed_files[\"$AM_X\"].template_version = \"1.1.0\"")")" "the template_version may change with the hash"
+# C3·C3b: 기록 해시가 head 파일과 다르다
+assert_eq "manifest_hash_mismatch:$AM_X" "$(am_i983 "$(am_i983_edit i983-c3 ".managed_files[\"$AM_X\"].content_sha256 = \"deadbeef\"")")" "a wrong recorded hash names the file"
+am_on i983-base i983-c3b && printf 'echo hand\n' >"$AM_REPO/$AM_X" && am_manifest ".managed_files[\"$AM_X\"].template_version = \"1.1.0\""
+assert_eq "manifest_hash_mismatch:$AM_X" "$(am_i983 "$(am_commit i983-c3b)")" "a template_version change is checked against the head file too"
+# C4·C5: 항목 추가·삭제
+am_on i983-base i983-c4 && printf 'echo y\n' >"$AM_REPO/.ai-harness/workflows/y.sh"
+am_manifest ".managed_files[\".ai-harness/workflows/y.sh\"] = {content_sha256:\"$(am_sha "$AM_REPO/.ai-harness/workflows/y.sh")\"}"
+assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c4)")" "adding a managed entry needs a person"
+am_on i983-base i983-c5 && am_manifest ".managed_files = {}" && printf 'echo c5\n' >"$AM_REPO/$AM_X"
+assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c5)")" "removing a managed entry needs a person"
+# C6: managed_files 밖 키는 해시가 맞아도 하나만 바뀌어도 막는다
+for AM_K in '.merge_policy.smoke_cmd = "true"' '.edit_guard = "off"' '.git_policy = "merge"' '.harness_version = "9.9.9"'; do
+  assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_i983_edit "i983-c6-$(printf '%s' "$AM_K" | tr -c '[:lower:]' '-')" "$AM_K")")" "$AM_K with a matching hash needs a person"
+done
+# C7: 깨진 JSON
+am_on i983-base i983-c7 && printf '{"managed_files":\n' >"$AM_REPO/.ai-harness/harness.json"
+assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c7)")" "a broken head manifest needs a person"
+# C8: 손으로 고친 생성물의 해시만 새로 적는 PR(파일은 그대로)은 sync 보호를 끄므로 막는다
+am_on i983-base i983-hand && printf 'echo hand\n' >"$AM_REPO/$AM_X" && am_commit i983-hand >/dev/null
+git -C "$AM_REPO" update-ref refs/remotes/origin/i983-hand i983-hand
+am_on i983-hand i983-c8 && am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\""
+assert_eq "manifest_hash_changed_without_file:$AM_X" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/i983-hand --scope issue --head "$(am_commit i983-c8)" --acceptance "$AM_ACC" --result improved)" "a hash-only change for an untouched file is refused"
+# 항목 값이 객체가 아니면 정규화가 실패하므로 막는다
+am_on i983-base i983-scalar && am_manifest ".managed_files[\"$AM_X\"] = \"x\""
+assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-scalar)")" "a non-object managed entry needs a person"
+# 대소문자가 다른 변형은 정확 일치 분기를 타지 않는다
+# (macOS 파일시스템은 대소문자를 가리지 않으므로 작업 트리를 거치지 않고 인덱스에 직접 넣는다)
+am_on i983-base i983-case
+git -C "$AM_REPO" -c core.ignorecase=false update-index --add --cacheinfo "100644,$(printf '{}\n' | git -C "$AM_REPO" hash-object -w --stdin),.AI-HARNESS/harness.json"
+git -C "$AM_REPO" commit -q -m i983-case
+assert_eq "protected_path:.AI-HARNESS/harness.json" "$(am_i983 "$(git -C "$AM_REPO" rev-parse HEAD)")" "a case variant of the manifest path stays protected"
+git -C "$AM_REPO" checkout -q -f develop
+pass "AM-I8 issue PR with managed_files hash-only manifest changes"
 
 finish_tests
