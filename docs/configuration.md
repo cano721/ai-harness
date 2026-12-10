@@ -83,7 +83,7 @@ HM_ISSUE_AUTO=0                  # 1이면 이슈 감시 큐: tick마다 허용 
 HM_ISSUE_AUTO_REPOS=             # 이슈 감시 큐 대상 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
 HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 HM_ISSUE_AUTO_MERGE=1일 때만 자동 병합 관문에 넣고, 꺼져 있으면 pr과 같음
 HM_ISSUE_AUTO_DAILY_MAX=5        # 하루 시작 상한. 0 = 하루 0회, 1000 이상(unlimited) = 제한 없음
-HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~4, 틀리면 1). 칸마다 issue-auto/running(.<n>).lock. 하루 상한은 칸 합계. 2 이상은 로컬 CPU·메모리·clone 디스크 부하, 사용량 한도에 더 빨리 닿음, 같은 저장소 PR끼리 충돌·base sync 증가
+HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~5, 틀리면 1). 칸마다 issue-auto/running(.<n>).lock. 하루 상한은 칸 합계. 2 이상은 로컬 CPU·메모리·clone 디스크 부하, 사용량 한도에 더 빨리 닿음, 같은 저장소 PR끼리 충돌·base sync 증가
 HM_ISSUE_AUTO_BUDGET_USD=10      # 실행당 예산(노드 로그 total_cost_usd 합계, codex는 비용 정보 없음). unlimited = 감시 안 함
 HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login·Jira accountId). 비면 harness:auto 라벨 이슈만 처리
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
@@ -289,6 +289,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
   - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
   - `entrypoints`는 init(인터뷰 답)만 쓰고 sync는 보존합니다. 위치를 바꾸려면 이 필드만 고치고 다음 sync의 orphan 정리를 따릅니다. Codex 진입점(`.agents/skills/*`)과 `.claude/agents`·`.claude/skills`는 영향받지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
+- **`product_repo`가 러너에 주는 효과(#1004)**: feature·bug-fix 러너는 start 때 기획 저장소와 읽을 브랜치(같은 이름 브랜치, 없으면 `origin/HEAD` 기본 브랜치, 그것도 없으면 기획 저장소의 현재 브랜치)·커밋을 정해 Brief에 근거 정책 절(`policy_refs`: 파일·절 제목·브랜치·커밋, 또는 `none`과 한 줄 이유)을 요구하고, 비어 있으면 승인 전에 다시 요청합니다. review는 그 절과 diff의 값을 대조하고, 정책 쪽 변경이 필요하면 PR 본문의 `## 정책 변경 제안`으로 남깁니다. 기획 저장소가 이 PC에 없으면 그 사실만 Brief에 적고 진행합니다([워크플로](workflows.md) "근거 정책").
   - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
   - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.
   - docs-updater: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 정책 쪽 변경을 제안합니다. 정책 저장소에는 쓰지 않습니다.

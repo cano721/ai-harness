@@ -7,7 +7,7 @@
 - 결정 답: 서버가 먼저 런 ID·알려진 런·열린 결정·옵션 key·자유 서술 제약을 검사한다. 이슈 감시 기록의 런은 issue-auto.sh answer
   (같은 lock·기록·라벨 경로)로, 사람이 start --issue로 띄운 이슈 런은 그 저장소의 driver resume --decide ... --decided-by board를
   detached로 띄운다(출력은 런 폴더 로그). 보드 요청은 resume이 도는 동안 막히지 않는다.
-- 설정: 감시 켜기·조치 단계·상한·동시 실행 수(1~4)·예산·허용 작성자는 issue-auto.sh configure(값 검증·원자적 쓰기의 단일 작성자),
+- 설정: 감시 켜기·조치 단계·상한·동시 실행 수(1~5)·예산·허용 작성자는 issue-auto.sh configure(값 검증·원자적 쓰기의 단일 작성자),
   무인 병합(HM_ISSUE_AUTO_MERGE)은 settings.write_user_config(다른 줄·권한 보존)로 쓴다.
 - 외부 프로세스는 subprocess 인자 배열로만 부른다. 셸 문자열을 만들지 않는다.
 """
@@ -29,7 +29,7 @@ DECIDES_MAX = 20
 ACTIONS = ("triage", "pr", "merge")
 HISTORY_EVENTS = ("finished", "needs_info", "merged", "post_merge_verified", "post_merge_failed", "pr_closed")
 CONFIG_KEYS = ("on", "actions", "daily_max", "concurrency", "budget", "authors", "merge")
-CONCURRENCY_MAX = 4  # issue-auto.sh의 SLOT_MAX와 같다
+CONCURRENCY_MAX = 5  # issue-auto.sh의 SLOT_MAX와 같다
 
 
 def _child_env():

@@ -29,7 +29,9 @@ stack_candidates() { # stacks-json
   files="$(screen_files)"
   if ! jq -e 'index("ui")' <<<"$stacks" >/dev/null; then
     # 서버 렌더링 템플릿, 단일 HTML 화면(서버·빌드 없이 여는 보드·리포트 등), 웹 프론트 의존성.
-    ui="$(grep -E '(^|/)templates/.*\.(html?|jinja2?|j2)$|(^|/)src/main/resources/templates/|\.jsp$|(^|/)app/views/.*\.erb$|(^|/)resources/views/.*\.blade\.php$|\.html?$' <<<"$files" | LC_ALL=C sort | head -n 5 || true)"
+    # 서버 메일·알림·보고서 템플릿은 화면이 아니다 — head 앞에서 빼야 화면 근거가 잘리지 않는다.
+    ui="$(grep -E '(^|/)templates/.*\.(html?|jinja2?|j2)$|(^|/)src/main/resources/templates/|\.jsp$|(^|/)app/views/.*\.erb$|(^|/)resources/views/.*\.blade\.php$|\.html?$' <<<"$files" \
+      | { grep -viE '(^|/)templates/(mails?|emails?|notifications?|sms|reports?)/|(^|/)[^/]*mail[^/]*$' || true; } | LC_ALL=C sort | head -n 5 || true)"
     while IFS= read -r pkg; do
       [[ -n "$pkg" && -f "$root/$pkg" ]] || continue
       jq -e '((.dependencies // {}) + (.devDependencies // {})) as $d

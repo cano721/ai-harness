@@ -153,15 +153,18 @@ assert_eq "false|false" "$(jq -r '"\(.on)|\(.merge)"' <<<"$(bi_get)")" "off and 
 [[ "$(cat "$BI_DATA/config")" != *HM_ISSUE_AUTO_MERGE* ]] || fail "merge off removes the line"
 pass "board configure writes issue-auto settings and keeps other lines and the mode"
 
-# A6(#901) 동시 실행 수: configure는 1~4 정수만 받아 --concurrency로 넘기고(bool·문자열·범위 밖은 400), GET이 concurrency·runner_slots_busy를 싣는다.
+# A6(#901) 동시 실행 수: configure는 1~5 정수만 받아 --concurrency로 넘기고(bool·문자열·범위 밖은 400), GET이 concurrency·runner_slots_busy를 싣는다.
 cp "$BI_DATA/config" "$BI_T/config.before"
-for bad in '{"concurrency":5}' '{"concurrency":0}' '{"concurrency":true}' '{"concurrency":"2"}' '{"concurrency":1.5}'; do
+for bad in '{"concurrency":6}' '{"concurrency":0}' '{"concurrency":true}' '{"concurrency":"2"}' '{"concurrency":1.5}'; do
   assert_eq 400 "$(bi_post configure "$bad")" "concurrency $bad is 400"
 done
 cmp -s "$BI_T/config.before" "$BI_DATA/config" || fail "a rejected concurrency leaves the config as it was"
 assert_eq 1 "$(jq -r '.concurrency' <<<"$(bi_get)")" "GET shows the default concurrency"
 assert_eq 200 "$(bi_post configure '{"concurrency":2}')" "configure accepts concurrency 2 ($(cat "$BI_T/resp"))"
 assert_contains "$(cat "$BI_DATA/config")" 'HM_ISSUE_AUTO_CONCURRENCY="2"' "concurrency goes through issue-auto.sh configure --concurrency"
+assert_eq 200 "$(bi_post configure '{"concurrency":5}')" "configure accepts concurrency 5 ($(cat "$BI_T/resp"))"
+assert_contains "$(cat "$BI_DATA/config")" 'HM_ISSUE_AUTO_CONCURRENCY="5"' "concurrency 5 is written"
+assert_eq 200 "$(bi_post configure '{"concurrency":2}')" "configure sets concurrency back to 2 ($(cat "$BI_T/resp"))"
 BI_GET="$(bi_get)"
 assert_eq "2|0" "$(jq -r '"\(.concurrency)|\(.runner_slots_busy)"' <<<"$BI_GET")" "GET shows concurrency and busy slots ($BI_GET)"
 pass "board configure sets the issue-auto concurrency"
@@ -315,7 +318,7 @@ else
 fi
 pass "board issue-auto settings apply optimistically and drop only stale responses"
 
-# A6(#901) 설정 > 이슈 감시 묶음: '하루 상한' 바로 뒤 '동시 실행' 행(set-ia-concurrency)이 1~4 segment로 그려진다.
+# A6(#901) 설정 > 이슈 감시 묶음: '하루 상한' 바로 뒤 '동시 실행' 행(set-ia-concurrency)이 1~5 segment로 그려진다.
 # 기본 1이면 강조·경고가 없고, 2 이상이면 기본값이 아니라는 강조와 부하·사용량·PR 충돌 attention 설명이 붙는다. 고르면 {concurrency:n}을 저장한다.
 BI_SET="$(sed -n '/^  function issueAutoSettings() {/,/^  }$/p' "$ROOT/scripts/board/template.html")"
 assert_contains "$BI_SET" "set-ia-concurrency" "the issue-auto settings have a concurrency row"
@@ -333,7 +336,7 @@ if command -v node >/dev/null 2>&1; then
     let iaErr = null, iaFieldErr = {}, iaData;
     const base = { on: true, repos: [], actions: {}, default_action: "pr", daily_max: 5, daily_unlimited: false, budget_usd: 10, authors: [], merge: false };
     const out = [];
-    for (const c of [undefined, 1, 2, 4]) {
+    for (const c of [undefined, 1, 2, 4, 5]) {
       rows = []; iaData = Object.assign({}, base, c === undefined ? {} : { concurrency: c });
       issueAutoSettings();
       const i = rows.findIndex((r) => r.id === "set-ia-concurrency"), r = rows[i];
@@ -346,10 +349,11 @@ if command -v node >/dev/null 2>&1; then
     }
     out.push("saved=" + JSON.stringify(saved));
     console.log(out.join("\\n"));`)' 2>&1 || true)"
-  assert_contains "$BI_OUT" "undefined:after=set-ia-daily,opts=1234,cur=1,changed=false,warn=false,defaultText=true" "no setting shows 1 without highlight ($BI_OUT)"
-  assert_contains "$BI_OUT" "1:after=set-ia-daily,opts=1234,cur=1,changed=false,warn=false" "1 has no highlight or warning ($BI_OUT)"
-  assert_contains "$BI_OUT" "2:after=set-ia-daily,opts=1234,cur=2,changed=true,warn=true" "2 is highlighted with a warning ($BI_OUT)"
-  assert_contains "$BI_OUT" "4:after=set-ia-daily,opts=1234,cur=4,changed=true,warn=true" "4 is highlighted with a warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "undefined:after=set-ia-daily,opts=12345,cur=1,changed=false,warn=false,defaultText=true" "no setting shows 1 without highlight ($BI_OUT)"
+  assert_contains "$BI_OUT" "1:after=set-ia-daily,opts=12345,cur=1,changed=false,warn=false" "1 has no highlight or warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "2:after=set-ia-daily,opts=12345,cur=2,changed=true,warn=true" "2 is highlighted with a warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "4:after=set-ia-daily,opts=12345,cur=4,changed=true,warn=true" "4 is highlighted with a warning ($BI_OUT)"
+  assert_contains "$BI_OUT" "5:after=set-ia-daily,opts=12345,cur=5,changed=true,warn=true" "5 is highlighted with a warning ($BI_OUT)"
   for w in 부하 사용량 충돌; do
     assert_contains "$(grep '^2:warnText=' <<<"$BI_OUT")" "$w" "the warning names $w ($BI_OUT)"
   done
