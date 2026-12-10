@@ -43,6 +43,7 @@
 | 디자인 시스템 위치: `design_system` | `harness.json` `design_system`: `{rules, package, tokens}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서). 있으면 design-audit·design-screen·design-system-builder가 `## 디자인 점검`보다 먼저 이 위치를 읽는다(`harness-manifest.sh design-system`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 | UX 라이팅 규칙 위치: `ux_writing` | `harness.json` `ux_writing`: `{rules}`(두 종류 공통). `rules`는 상대 경로 또는 `product_repo:<경로>`(기획 저장소 안 문서), 생략하면 `.ai-harness/docs/ux-writing.md`. `ux-writing-lint.py`·ux-writing-audit·ux-writing-builder가 이 위치를 읽는다(`harness-manifest.sh ux-writing`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 | 하네스 진입점 위치: `entrypoints` | `harness.json` `entrypoints`: `{claude: ".claude/commands" \| "none"}`(두 종류 공통). `"none"`이면 `.claude/commands/*` 진입점을 만들지 않고 sync가 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled` orphan), AGENTS.md에 러너 직접 시작 명령(`workflow-driver.sh start --workflow ...`)을 싣는다. `.claude-plugin/plugin.json`이 `.claude/commands`를 내보낼 때 init이 묻는다([설정](configuration.md#repo-kind)) | 팀(PR) |
+| 같은 계약을 쓰는 다른 저장소: `related_repos` | `harness.json` `related_repos`: `[{name, path, contract_paths}]`(두 종류 공통, `contract_paths`는 선택). 있으면 reviewer가 경계 밖 영향을 볼 때 그 저장소의 계약 경로를 `git -C <path> show <ref>:<file>`로 읽기만 하고, 없거나 경로가 이 PC에 없으면 그 위험을 `unproven`으로 표시한다(`harness-manifest.sh related-repos`, [설정](configuration.md#repo-kind)) | 팀(PR) |
 
 <a id="feature-delivery"></a>
 
