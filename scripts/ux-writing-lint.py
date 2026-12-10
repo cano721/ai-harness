@@ -13,8 +13,10 @@ ux-writing-audit 스킬의 LLM 검토 몫이다(#293). 같은 입력이면 같�
 ux_writing.rules를 harness-manifest.sh ux-writing으로 읽고(검증·경고 규칙의 단일 출처), 그 키가 없으면(manifest가 없거나
 JSON이 아니어도) 기본 경로 .ai-harness/docs/ux-writing.md다.
   - 저장소 상대 경로: <root>/<경로>.
-  - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를
-    git show로 읽기만 한다. 기획 저장소 위치는 harness-manifest.sh product-repo의 path 줄(링크된 worktree면 메인 worktree 기준, #955)이다.
+  - product_repo:<경로>: 기획 저장소에서 코드 저장소와 같은 이름의 브랜치(origin 먼저), 없으면 코드 저장소 기준 브랜치
+    (upstream 추적 설정, 없으면 러너 fork_scan과 같은 갈라진 통합·release·hotfix 브랜치)와 같은 이름의 브랜치(#1009),
+    그것도 없으면 기본 브랜치(origin/HEAD, 없으면 HEAD)를 git show로 읽기만 한다. 읽은 ref는 표시 경로
+    product_repo:<경로> @ <ref>로 출력에 남는다. 기획 저장소 위치는 harness-manifest.sh product-repo의 path 줄(링크된 worktree면 메인 worktree 기준, #955)이다.
     기획 저장소가 이 PC에 없으면 로컬 기본 경로로 대체하고, 그 ref에 문서가 없으면 미채점이다.
     로컬 기본 경로에 복사본도 있으면 공통 절(말투·원칙·용어집·금지 표현 절 전체와 문체 절의 종결 어미: 줄)이 다를 때 stderr에 경고한다 — 판정은 정본 기준.
 
@@ -564,21 +566,65 @@ def resolve_product_path(root, product_path):
     return path if os.path.isabs(path) else os.path.join(root, path)
 
 
+def git_out(root, *args):
+    res = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=30)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def code_base_branch(root, name):
+    """코드 저장소 기준 브랜치 이름(#1009). fetch 없이 upstream 추적 설정 → 러너 fork_scan과 같은 갈라진 브랜치 판정 순이다.
+    fork 후보는 develop · origin/HEAD 대상 · main · master · origin/release/* · origin/hotfix/*(이름순) 중 origin에 있는 것이고,
+    지금 브랜치와 같은 이름의 release/hotfix는 뺀다. <후보>..HEAD 커밋 수가 가장 적은 후보가 둘 이상이면 정하지 않는다."""
+    if not name:
+        return ""
+    upstream = git_out(root, "for-each-ref", "--format=%(upstream)", f"refs/heads/{name}")
+    if upstream.startswith("refs/remotes/"):
+        upstream = upstream[len("refs/remotes/"):].partition("/")[2]
+    elif upstream.startswith("refs/heads/"):
+        upstream = upstream[len("refs/heads/"):]
+    if upstream and upstream != name:
+        return upstream
+    remote = git_out(root, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/").splitlines()
+    head = git_out(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    head = head[len("origin/"):] if head.startswith("origin/") else head
+    order = ["develop", head, "main", "master"] + sorted(
+        (r for r in remote if r.startswith(("release/", "hotfix/"))), key=lambda r: r.encode())
+    best, best_n, tie, seen = "", None, False, set()
+    for c in order:
+        if not c or c == "HEAD" or c in seen or c not in remote:
+            continue
+        seen.add(c)
+        if c == name and c.startswith(("release/", "hotfix/")):
+            continue
+        count = git_out(root, "rev-list", "--count", f"refs/remotes/origin/{c}..HEAD")
+        if not count.isdigit():
+            continue
+        n = int(count)
+        if best_n is None or n < best_n:
+            best, best_n, tie = c, n, False
+        elif n == best_n:
+            tie = True
+    return "" if tie else best
+
+
 def product_doc(root, product_path, rel):
-    """기획 저장소 정본을 읽기만 한다. (기획 저장소 있음, 문서 내용 또는 None)."""
+    """기획 저장소 정본을 읽기만 한다. (기획 저장소 있음, 문서 내용 또는 None, 읽은 ref 표시 이름)."""
     product = resolve_product_path(root, product_path)
     if not os.path.isdir(product) or not git_ok(product, "rev-parse", "--git-dir"):
-        return False, None
+        return False, None, ""
     # 기획 저장소의 체크아웃·pull 상태에 따라 정본이 달라지지 않게 origin 쪽을 먼저 본다(policy-lookup과 같은 기본 브랜치).
-    branch = subprocess.run(["git", "-C", root, "symbolic-ref", "--short", "-q", "HEAD"],
-                            capture_output=True, text=True, timeout=30)
-    name = branch.stdout.strip() if branch.returncode == 0 else ""
+    # 같은 이름 브랜치가 없으면 기본 브랜치로 가기 전에 코드 저장소 기준 브랜치 이름으로 한 번 더 찾는다(#1009).
+    name = git_out(root, "symbolic-ref", "--short", "-q", "HEAD")
     candidates = [f"refs/remotes/origin/{name}", f"refs/heads/{name}"] if name else []
+    base = code_base_branch(root, name)
+    if base:
+        candidates += [f"refs/remotes/origin/{base}", f"refs/heads/{base}"]
     candidates += ["refs/remotes/origin/HEAD", "HEAD"]
     ref = next(c for c in candidates if git_ok(product, "rev-parse", "--verify", "-q", f"{c}^{{commit}}"))
+    shown = git_out(product, "rev-parse", "--abbrev-ref", ref) or ref
     res = subprocess.run(["git", "-C", product, "show", f"{ref}:{rel}"],
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    return True, (res.stdout if res.returncode == 0 else None)
+    return True, (res.stdout if res.returncode == 0 else None), shown
 
 
 def section_body(lines, line_filter=None):
@@ -608,13 +654,13 @@ def resolve_doc(args, root):
     if source != "product_repo":
         return rel, read_file(os.path.join(root, rel))
     local = read_file(os.path.join(root, DEFAULT_DOC))
-    exists, text = product_doc(root, str((manifest.get("product_repo") or {}).get("path", "")), rel)
+    exists, text, ref = product_doc(root, str((manifest.get("product_repo") or {}).get("path", "")), rel)
     if not exists:
         return DEFAULT_DOC, local
     label = f"product_repo:{rel}"
     if text is not None and local is not None:
         warn_drift(text, local, label)
-    return label, text
+    return f"{label} @ {ref}", text
 
 
 def cmd_check(args):
@@ -697,9 +743,12 @@ def cmd_check(args):
         for seg in segments(line, ext):
             for fix, rule in check_segment(seg, rules):
                 findings.append({"where": where, "text": seg, "fix": fix, "rule": rule})
+    product = doc_rel.startswith("product_repo:")
     if args.json:
-        print(json.dumps({"scored": True, "rules": {"terms": len(rules["terms"]), "style": rules["style"]},
-                          "findings": findings}, ensure_ascii=False, indent=2))
+        out = {"scored": True, "rules": {"terms": len(rules["terms"]), "style": rules["style"]}, "findings": findings}
+        if product:
+            out["doc"] = doc_rel
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print("| 위치 | 원문 | 수정안 | 위반 규칙 |")
         print("|---|---|---|---|")
@@ -707,6 +756,8 @@ def cmd_check(args):
             print(f"| {cell(f['where'])} | {cell(f['text'])} | {cell(f['fix'])} | {cell(f['rule'])} |")
         style = {"polite": "해요체", "formal": "합니다체"}.get(rules["style"], "지정 안 함")
         print(f"\n결정적 위반 {len(findings)}건 (용어 규칙 {len(rules['terms'])}개, 종결 어미 {style})")
+        if product:
+            print(f"규칙 문서: {doc_rel}")
     return 1 if findings else 0
 
 
