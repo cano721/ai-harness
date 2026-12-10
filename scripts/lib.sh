@@ -265,6 +265,38 @@ hm_short_key() { # $1=project
   printf '%s\n' "$key"
 }
 
+# 무인 자동화가 만드는 작업 clone(issue-auto issue-·issue-verify-, autofix-, harvest <key>-<epoch>)의 경로면
+# 폴더 이름에 든 원본 프로젝트 키(hm_short_key)를 출력한다. clone 아래 하위 폴더도 같다.
+hm_auto_clone_key() { # $1=cwd
+  local dir="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}" rest="${1%/}/" name=""
+  dir="${dir%/}"
+  case "$rest" in
+    "$dir"/?*) rest="${rest#"$dir"/}" ;;
+    */ai-harness/worktrees/?*) rest="${rest#*/ai-harness/worktrees/}" ;;
+    *) return 1 ;;
+  esac
+  name="${rest%%/*}"
+  if [[ "$name" =~ ^issue-verify-(p-.+)-[0-9]{9,}-[0-9]+$ ]] || [[ "$name" =~ ^issue-(p-.+)-[0-9]{9,}-[0-9]+$ ]] \
+    || [[ "$name" =~ ^autofix-(p-.+)-[0-9]{9,}-[A-Za-z0-9]{6}$ ]] || [[ "$name" =~ ^(p-.+)-[0-9]{9,}$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+# 무인 clone 경로의 원본 프로젝트 ID. clone이 아니면 1, 키가 해시로 줄어 되돌릴 수 없으면 2.
+hm_auto_clone_project() { # $1=cwd
+  local key="" enc="" project=""
+  key="$(hm_auto_clone_key "$1")" || return 1
+  # hm_short_key가 60자를 넘는 키를 줄인 형태(앞 40자-해시 12자)는 원래 이름을 알 수 없다.
+  [[ ${#key} -eq 53 && "$key" =~ -[0-9a-f]{12}$ ]] && return 2
+  enc="${key#p-}"
+  [[ -n "$enc" && "$enc" =~ ^[A-Za-z0-9._~%-]+$ ]] || return 2
+  project="$(printf '%b' "${enc//%/\\x}")"
+  [[ -n "$project" && "$(hm_project_key "$project")" == "$key" ]] || return 2
+  printf '%s\n' "$project"
+}
+
 # 개인 설정(~/.ai-harness/config)의 키만 바꾼다: 그 키의 기존 줄을 지우고 끝에 KEY="VALUE"를 단다(빈 값은 지우기만).
 # 다른 줄·주석·권한은 그대로 두고 임시 파일로 바꿔 쓴다 — 보드 settings.py write_user_config와 같은 규칙.
 # 값은 hm_load_config가 그대로 읽을 수 있어야 하므로 큰따옴표·줄바꿈을 받지 않는다.
@@ -498,6 +530,12 @@ project_id_for_cwd_raw() {
       printf '%s\n' "$project_id"
       return
     fi
+  fi
+
+  # 지워진 무인 작업 clone은 폴더 이름에 원본 프로젝트 키가 들어 있다 — 임시 이름을 새 프로젝트로 만들지 않는다(#1053).
+  if project_id="$(hm_auto_clone_project "$cwd")"; then
+    printf '%s\n' "$project_id"
+    return
   fi
 
   leaf="${cwd%/}"
