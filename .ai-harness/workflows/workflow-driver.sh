@@ -78,6 +78,9 @@
 #   - 화면 검증: 화면 시나리오(ui_scenarios)가 있으면 리뷰 뒤 ui_review 노드가 ui-review 계약대로 화면을 실제로 렌더링·조작한다.
 #     캡처는 실행 디렉터리의 ui-review-<시도>/에 남는다. 주요 문제는 repair로 돌아가 다시 리뷰·ui_review를 거치고,
 #     검증하지 못하면 done이 아니라 사람에게 미검증으로 넘긴다.
+#   - 화면 밖 동작 검증(#974): feature·bug-fix Brief의 behavior_checks(HTTP·CLI 진입점)가 있으면 리뷰 뒤(ui_review 앞) behavior_review 노드가
+#     ui.md대로 앱을 띄우고 플러그인 scripts/behavior-probe.sh로 진입점을 몰아 증거를 실행 디렉터리의 behavior-review-<시도>/에 남긴다.
+#     주요 문제는 repair로, 몰지 못하면(헬퍼 없음 포함) done이 아니라 사람에게 미검증으로 넘긴다.
 #   - 런타임: 노드 세션을 띄울 CLI는 start의 --runtime > 사용자 설정 HM_RUNTIME_REPOS(저장소별) > HM_RUNTIME > 자동 선택(default_runtime) 순이다.
 #     어디서 부르든 개인이 고른 CLI로 돌게 하려고 설정이 부른 세션보다 앞선다. 설정이 고른 CLI가 없으면 조용히 바꾸지 않고 멈춘다.
 #     고른 출처는 run state의 policy.runtime_source에 남고, resume·approve·revise는 start 때의 런타임을 그대로 쓴다.
@@ -2939,10 +2942,11 @@ review_delivery_go() { # node outcome [jq-filter [jq args...]]
 
 # 리뷰 노드(review·classify·re_review)의 출구. findings·needs_user_decision·ui_scenarios는 상태에 있다.
 route_review() { # node
-  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver reread=""
-  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부를 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
-  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
-    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head), (.review_delivery.eligible // false)')"
+  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver n_behavior reread=""
+  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부, 화면 밖 동작 검증 수(#974)를 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
+  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver n_behavior <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
+    (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head), (.review_delivery.eligible // false),
+    (.behavior_checks // [] | length)')"
   if [[ "$n_findings" -eq 0 && "$n_final" -gt 0 ]]; then
     final_gate || true
     # final_gate가 고친 상태(findings 등)로 화면 백스톱과 출구를 판정한다.
@@ -2970,6 +2974,15 @@ route_review() { # node
         ;;
       *) go "$node" "$(edge_when "$node" repair)" ;;
     esac
+  elif [[ "$n_behavior" -gt 0 ]]; then
+    # 화면 밖 동작 검증(#974)은 화면 검증보다 먼저 돈다(behavior_review → ui_review). 노드가 없는 그래프(동기화 전)로는 몰 수 없으니 done이 아니다.
+    if ! has_edge "$node" no_blocking_findings_behavior_affected; then
+      local legacy="$BEHAVIOR_UNVERIFIED: the project graph has no behavior_review node, so the HTTP and CLI entry points in behavior_checks were not driven; nothing was published. Sync the harness (/harness-init --sync), then start a new run or drive them and publish by hand"
+      jq -n --arg m "$legacy" '[$m]' >"$RUN/unresolved.json"
+      state_set '.node = "user_decision"'
+      finish user_decision "$legacy"
+    fi
+    go "$node" no_blocking_findings_behavior_affected
   elif [[ "$n_ui" -gt 0 ]]; then
     # 화면 검증 노드가 없는 그래프(동기화 전)로는 화면을 검증할 수 없다. 코드가 끝났어도 done이 아니다.
     if ! has_edge "$node" no_blocking_findings_ui_affected; then
@@ -3103,11 +3116,15 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 + (GitHub 이슈) Closes + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
   local sec
   {
-    printf '%s\n' "$1"
-    if [[ "$2" == github ]] && ! grep -qE "(^|[^A-Za-z0-9_])Closes #$3([^0-9]|\$)" <<<"$1"; then printf '\nCloses #%s\n' "$3"; fi
+    if [[ "$2" == github ]]; then
+      printf 'Closes #%s\n\n' "$3"
+      grep -vE "^[[:space:]]*Closes #$3[[:space:]]*\$" <<<"$1" || true
+    else
+      printf '%s\n' "$1"
+    fi
     for sec in "원문 근거 재진술" "근거 정책" "결정 사항" "결정 기록" "디자인 시안" "검증하지 못한 증거"; do
       sec="$(brief_section "$sec")"
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
@@ -3384,7 +3401,7 @@ $(brief_context)" "$PUBLISH_SCHEMA"
   # 이슈 런(#714)은 PR과 커밋에 이슈 참조를 넣게 한다. 브랜치·커밋의 Jira 키는 어댑터 link_pr의 commit_hint(키 그대로)와 같다.
   if [[ "$is_src" == github ]]; then
     is_line="
-- This run works on issue #$is_id: put \"Closes #$is_id\" in body and end commit_message's subject line and title with \"(#$is_id)\"."
+- This run works on issue #$is_id: the runner puts \"Closes #$is_id\" on the first line of the PR body, so body need not include it; end commit_message's subject line and title with \"(#$is_id)\"."
   elif [[ -n "$is_src" ]]; then
     is_line="
 - This run works on issue $is_id: put $is_id in title, body, and commit_message, and use $is_id in branch."
@@ -4355,6 +4372,7 @@ PUBLISH_TEXT_SCHEMA="$RUN/publish-text-schema.json"
 REMOTE_CI_SCHEMA="$RUN/remote-ci-schema.json"
 SYNC_BASE_SCHEMA="$RUN/sync-base-schema.json"
 UI_REVIEW_SCHEMA="$RUN/ui-review-schema.json"
+BEHAVIOR_REVIEW_SCHEMA="$RUN/behavior-review-schema.json"
 MEASURE_SCHEMA="$RUN/measure-schema.json"
 DIAGNOSE_SCHEMA="$RUN/diagnose-schema.json"
 POLISH_REVIEW_SCHEMA="$RUN/polish-review-schema.json"
@@ -4366,6 +4384,9 @@ LAYOUT_PROBE="$RUN/layout-probe.js"
 LAYOUT_PROBE_ID="layout-probe/1"
 
 UI_SCENARIO_RULE="If the change alters what users see or operate (markup, styles, server-rendered templates, user-facing text, or the behavior of buttons, links, disclosures, forms, and dialogs), put one entry per scenario in ui_scenarios: the user role, entry -> key action -> success check -> return, the states to see (default and collapsed, empty, error, permission), the viewports and themes the project supports, and the mockup source (file, frame, or node) when a mockup exists. Follow the analysis step of the project ui-review skill (.agents/skills/ui-review or .claude/skills/ui-review) when it exists. Leave ui_scenarios empty for changes users cannot see."
+# 화면 밖 동작 검증(#974): feature·bug-fix Brief만 behavior_checks를 낸다. behavior_review 노드가 진입점마다 앱에 대고 실행한다.
+BEHAVIOR_CHECK_RULE="behavior_checks: if the change alters an HTTP response, a CLI output or exit code, or a stored value, put one entry per entry point: id (a short unique name of letters, digits, ., _ or -; it names the evidence folder), kind (http or cli), feature_id (the feature map ID from .ai-harness/docs/features/ when the entry point is listed there, otherwise an empty string), command (the HTTP request with method and loopback URL, or the CLI command line), expect (the response, output, or exit code to observe), and side_effect_check (how to observe the side effect, such as re-reading the stored value, or none: <reason> when there is none). After review the driver starts the app as .ai-harness/docs/ui.md says and drives each entry. Leave behavior_checks empty for changes that alter none of these."
+BEHAVIOR_UNVERIFIED="implementation done, behavior unverified"
 # 화면 변경 Brief의 디자인 절(#881): ui_scenarios가 있을 때만 채운다. 개념은 design-screen 스킬 2절(Siblings·Design system mapping·gap)과 같다.
 DESIGN_RULE="design: when ui_scenarios is not empty, fill design the way the design-screen skill briefs a screen (siblings, design system mapping, gaps). design.direction: the design direction, naming the sibling screens to match and the design system source it follows. design.reuse: the existing components, tokens, and sibling screens to reuse, one entry each with its path. design.new: only what has no existing counterpart and must be created, one entry each with the reason. When ui_scenarios is empty, leave design.direction an empty string and design.reuse and design.new empty."
 # 새 화면 시안(#882): 이웃 화면이 없는 새 화면일 때만 시안 2~3개와 추천을 낸다. 러너가 design_options 노드에서 그리게 하고, 사람 실행은 DESIGN 결정으로 묻는다.
@@ -4421,11 +4442,14 @@ cause_location: tests only when the cause is in the tests themselves (tests/**),
 The driver rejects a brief whose impact is empty, a defensive fix without data_origin, \"저장소 밖\" without evidence after the colon, a defensive fix with an in-repository origin and origin_action none, or origin_action followup without followups, and asks for it again."
 
 # 기획 저장소 연결(#1004): manifest product_repo.path를 이 PC의 git 저장소로 해석한다(#955 규칙 — 절대 경로는 그대로, 상대 경로는
-# 저장소 루트 기준, 없으면 메인 worktree 루트 기준). 읽을 ref는 같은 이름 브랜치(로컬 → origin) → origin 기본 브랜치 → 기획 저장소의
-# 현재 브랜치 순이다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
+# 저장소 루트 기준, 없으면 메인 worktree 루트 기준). 읽을 ref는 같은 이름 브랜치(로컬 → origin) → 코드 저장소 런 기준 브랜치
+# (RUN_BASE, 로컬 → origin, #1009) → origin 기본 브랜치 → 기획 저장소의 현재 브랜치 순이다. 기준 브랜치가 기획 저장소 기본 브랜치와
+# 같은 이름이면 기본 브랜치로 읽은 것으로 남긴다. 시작 HEAD가 detached이거나 RUN_BASE와 같으면 작업 브랜치가 아직 없으므로 앞의 두
+# 단계를 건너뛰고 기본 브랜치(origin/HEAD)를 읽어 fallback=start로 남긴다(#1060, 없으면 현재 브랜치). 기획 저장소에는 읽기만 한다
+# (브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
 product_git_dir() { [[ -d "$1" ]] && git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
-product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.product JSON
-  local path="$1" dir="" common main work branch="" commit="" fallback=""
+product_repo_facts() { # manifest-path policy-glob run-base → stdout: 상태 .policy.product JSON
+  local path="$1" base="${3-}" dir="" common main work branch="" commit="" fallback="" default="" base_ok=1 started=
   if [[ "$path" == /* ]]; then
     if product_git_dir "$path"; then dir="$path"; fi
   elif product_git_dir "$REPO/$path"; then
@@ -4438,15 +4462,29 @@ product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.pr
     fi
   fi
   work="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  [[ -n "$work" && "$work" != "$base" ]] || started=1
   if [[ -n "$dir" ]]; then
-    if [[ -n "$work" ]] && git -C "$dir" rev-parse --verify --quiet "refs/heads/$work^{commit}" >/dev/null 2>&1; then
+    if [[ -n "$started" ]]; then
+      default="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      if [[ -n "$default" ]]; then
+        branch="$default" fallback="start"
+      else
+        fallback="head"
+        branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || printf HEAD)"
+      fi
+    elif git -C "$dir" rev-parse --verify --quiet "refs/heads/$work^{commit}" >/dev/null 2>&1; then
       branch="$work"
-    elif [[ -n "$work" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$work^{commit}" >/dev/null 2>&1; then
+    elif git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$work^{commit}" >/dev/null 2>&1; then
       branch="origin/$work"
     else
-      branch="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-      if [[ -n "$branch" ]]; then
-        fallback="default"
+      default="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      [[ -n "$base" && "origin/$base" != "$default" ]] || base_ok=""
+      if [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/heads/$base^{commit}" >/dev/null 2>&1; then
+        branch="$base" fallback="base"
+      elif [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1; then
+        branch="origin/$base" fallback="base"
+      elif [[ -n "$default" ]]; then
+        branch="$default" fallback="default"
       else
         fallback="head"
         branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || printf HEAD)"
@@ -4454,15 +4492,15 @@ product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.pr
     fi
     commit="$(git -C "$dir" rev-parse --verify --quiet "$branch^{commit}" 2>/dev/null || true)"
   fi
-  jq -cn --arg p "$path" --arg g "$2" --arg d "$dir" --arg w "$work" --arg b "$branch" --arg c "$commit" --arg f "$fallback" \
-    '{path: $p, policy_glob: $g, dir: $d, found: ($d != ""), work_branch: $w, branch: $b, commit: $c, fallback: $f}'
+  jq -cn --arg p "$path" --arg g "$2" --arg d "$dir" --arg w "$work" --arg b "$branch" --arg c "$commit" --arg f "$fallback" --arg base "$base" \
+    '{path: $p, policy_glob: $g, dir: $d, found: ($d != ""), work_branch: $w, base_branch: $base, branch: $b, commit: $c, fallback: $f}'
 }
 # 상태 .policy.product를 PRODUCT_* 변수로 펼치고, Brief·review 프롬프트 규칙(POLICY_REFS_RULE·POLICY_REVIEW_RULE)과
 # brief.md "## 근거 정책" 절 머리(PRODUCT_FACTS_MD)를 만든다. product_repo가 없으면 부르지 않는다(jq를 더 띄우지 않는다).
 PRODUCT_PATH="" PRODUCT_GLOB="" PRODUCT_DIR="" PRODUCT_FOUND="" PRODUCT_WORK="" PRODUCT_BRANCH="" PRODUCT_COMMIT="" PRODUCT_FALLBACK=""
 POLICY_REFS_RULE="" POLICY_REVIEW_RULE="" PRODUCT_FACTS_MD=""
 product_load() {
-  local work fact
+  local work fact qdir sq="'" esc="'\\''"
   IFS=$'\037' read -r PRODUCT_PATH PRODUCT_GLOB PRODUCT_DIR PRODUCT_FOUND PRODUCT_WORK PRODUCT_BRANCH PRODUCT_COMMIT PRODUCT_FALLBACK \
     <<<"$(json_fields '(.path // ""), (.policy_glob // ""), (.dir // ""), (.found // false), (.work_branch // ""), (.branch // ""), (.commit // ""), (.fallback // "")' "$PRODUCT_JSON")"
   if [[ "$PRODUCT_FOUND" != true ]]; then
@@ -4472,10 +4510,19 @@ product_load() {
     return 0
   fi
   work="${PRODUCT_WORK:-(detached HEAD)}"
+  qdir="'${PRODUCT_DIR//$sq/$esc}'"
   PRODUCT_FACTS_MD="기획 저장소: $PRODUCT_DIR
 읽은 브랜치: $PRODUCT_BRANCH @ ${PRODUCT_COMMIT:0:12}"
   fact="The driver reads branch $PRODUCT_BRANCH at commit ${PRODUCT_COMMIT:-(none)}"
   case "$PRODUCT_FALLBACK" in
+    start)
+      PRODUCT_FACTS_MD+="
+시작 HEAD ${work}가 기준 브랜치이거나 detached라 같은 이름 대신 기본 브랜치 ${PRODUCT_BRANCH}로 읽음"
+      fact+=": the run started on $work, which is the code base branch or a detached HEAD rather than a work branch, so the driver skipped the same-name branch and read the product repository's default branch" ;;
+    base)
+      PRODUCT_FACTS_MD+="
+같은 이름 브랜치 $work 없음 → 기준 브랜치 ${PRODUCT_BRANCH}로 읽음"
+      fact+=": the product repository has no branch named $work, so the driver read the code base branch" ;;
     default)
       PRODUCT_FACTS_MD+="
 같은 이름 브랜치 $work 없음 → 기본 브랜치 ${PRODUCT_BRANCH}로 떨어짐"
@@ -4485,8 +4532,8 @@ product_load() {
 같은 이름 브랜치 $work 없음 → 기본 브랜치(origin/HEAD)를 찾지 못해 현재 브랜치 ${PRODUCT_BRANCH}로 떨어짐"
       fact+=": the product repository has no branch named $work and no origin/HEAD, so the driver fell back to its current branch" ;;
   esac
-  POLICY_REFS_RULE="policy_refs: this code repository follows the service policies in the product repository $PRODUCT_DIR (product_repo in .ai-harness/harness.json, policy files $PRODUCT_GLOB). $fact. Read the policies that govern what this change shows or enforces with git -C $PRODUCT_DIR show $PRODUCT_BRANCH:<path> (git -C $PRODUCT_DIR ls-tree -r --name-only $PRODUCT_BRANCH lists the files). Only read there: do not create, check out, or fetch a branch in the product repository. In policy_refs.refs put one entry per policy section the change relies on: file (the path inside the product repository), section (the section heading), branch \"$PRODUCT_BRANCH\", commit \"$PRODUCT_COMMIT\"; then leave none_reason an empty string. When the change touches no user-visible rule or value (limits, amounts, periods, state names, display conditions), leave refs empty and give a one-line reason in none_reason. The driver rejects a brief without policy_refs, with neither refs nor none_reason, or with an entry whose file or section is empty, and asks for it again."
-  POLICY_REVIEW_RULE="Policy: compare the diff with the approved brief's ## 근거 정책 section. Read each policy section it lists with git -C $PRODUCT_DIR show $PRODUCT_BRANCH:<file> (read only) and compare the user-visible values the diff sets or shows (limits, amounts, periods, state names, display conditions) with that section. A value that differs from the policy is a blocking finding; name the code file, the policy file and section, and both values. When the policy itself should change rather than the code, do not raise a finding: put one line per proposal in policy_proposals as \"<policy file>:<section> · 근거(<code file:line>) · <proposed policy change>\". Leave policy_proposals empty otherwise."
+  POLICY_REFS_RULE="policy_refs: this code repository follows the service policies in the product repository $PRODUCT_DIR (product_repo in .ai-harness/harness.json, policy files $PRODUCT_GLOB). $fact. Read the policies that govern what this change shows or enforces with git -C $qdir show $PRODUCT_BRANCH:<path> (git -C $qdir ls-tree -r --name-only $PRODUCT_BRANCH lists the files). Only read there: do not create, check out, or fetch a branch in the product repository. In policy_refs.refs put one entry per policy section the change relies on: file (the path inside the product repository), section (the section heading), branch \"$PRODUCT_BRANCH\", commit \"$PRODUCT_COMMIT\"; then leave none_reason an empty string. When the change touches no user-visible rule or value (limits, amounts, periods, state names, display conditions), leave refs empty and give a one-line reason in none_reason. The driver rejects a brief without policy_refs, with neither refs nor none_reason, or with an entry whose file or section is empty, and asks for it again."
+  POLICY_REVIEW_RULE="Policy: compare the diff with the approved brief's ## 근거 정책 section. Read each policy section it lists with git -C $qdir show $PRODUCT_BRANCH:<file> (read only) and compare the user-visible values the diff sets or shows (limits, amounts, periods, state names, display conditions) with that section. A value that differs from the policy is a blocking finding; name the code file, the policy file and section, and both values. When the policy itself should change rather than the code, do not raise a finding: put one line per proposal in policy_proposals as \"<policy file>:<section> · 근거(<code file:line>) · <proposed policy change>\". Leave policy_proposals empty otherwise."
 }
 
 # brief 노드가 state_vars로 한 번에 읽어 둔 bp_*(request·approval·feedback·revised·start_head)를 쓴다(#640).
@@ -4542,6 +4589,8 @@ This run comes from an issue: copy each acceptance criterion of the issue verbat
   # 기획 저장소 연결(#1004)이 있는 런만 근거 정책 규칙을 붙인다. 없으면 프롬프트는 그대로다.
   [[ -z "$POLICY_REFS_RULE" ]] || role+="
 $POLICY_REFS_RULE"
+  [[ "$WORKFLOW" != feature && "$WORKFLOW" != bug-fix ]] || role+="
+$BEHAVIOR_CHECK_RULE"
   printf '%s\n\n%s\n%s\n%s\n\n%s\n%s' "$CONTEXT" "$role" "$UI_SCENARIO_RULE" "$(if [[ "$bp_approval" == auto ]]; then cat <<'EOF'
 approval is auto: no person reads this brief before the change is made, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one, write the brief to follow it, and record it in decisions as {question, choice, rationale}.
 Put in needs_human only what a person alone can decide: a product judgment that changes the scope of the request; a hard-to-reverse choice such as deleting data, a migration, creating or dropping an index, or a deployment; a write to an external system. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
@@ -5253,11 +5302,14 @@ execute() {
             + (if (.post_merge // {} | length) > 0 then "; after merge: " + ([.post_merge | to_entries[] | select(.value | type == "object") | .key + " " + .value.status + (if .value.note then " (" + .value.note + ")" else "" end)] | join(", ")) else "" end)
           elif .merge.skipped then "; merge: not done — " + .merge.skipped else "" end),
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
+          (if .behavior_review.status == "verified" then "; behavior: verified — " + .behavior_review.summary
+          elif (.behavior_checks // [] | length) > 0 then "; behavior: unverified — " + (.behavior_review.summary // "the project graph has no behavior_review node; sync the harness (/harness-init --sync)") else "" end),
           (if .ui_review then "; UI: verified — " + .ui_review.summary
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
+             + (if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -5478,6 +5530,11 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           and ((has("restatement") | not) or (.restatement | type) == "string")
           and ((has("external_evidence") | not) or ((.external_evidence | type) == "array"
             and all(.external_evidence[]; type == "object" and (.evidence | type) == "string" and ((.check // "") | type) == "string")))
+          and ((has("behavior_checks") | not) or ((.behavior_checks | type) == "array"
+            and all(.behavior_checks[]; type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) and (.id | contains("..") | not)
+              and (.kind | IN("http", "cli")) and ((.feature_id // "") | type) == "string" and (.command | type) == "string"
+              and (.expect | type) == "string" and (.side_effect_check | type) == "string")
+            and (.behavior_checks | map(.id) | length) == (.behavior_checks | map(.id) | unique | length)))
           and ((.ask // []) | type == "array" and all(.[]; (.id | type) == "string" and (.id | test("^[A-Za-z][A-Za-z0-9_-]*$")) and (.id | ascii_downcase) != "all"
             and (.question | type) == "string" and (.options | type) == "array"
             and all(.options[]; (.key | type) == "string" and (.key | test("^\\S+$")) and (.text | type) == "string")
@@ -5538,6 +5595,8 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
             | join("\n")) else "" end
           + if (.ui_scenarios // [] | length) > 0
           then "\n\n## 화면 검증 시나리오\n\n" + (.ui_scenarios | map("- " + .) | join("\n")) else "" end
+          + if (.behavior_checks // [] | length) > 0
+          then "\n\n## 화면 밖 동작 검증\n\n" + (.behavior_checks | map("- \(.id) (\(.kind)\(if ((.feature_id // "") | test("\\S")) then " · " + .feature_id else "" end)): `\(.command)` → \(.expect) · 부수효과: \(.side_effect_check)") | join("\n")) else "" end
           + (.design // {} | if ((.direction // "") | test("\\S")) or (.reuse // [] | length) > 0 or (.new // [] | length) > 0
             then "\n\n## 디자인\n\n방향: " + (if ((.direction // "") | test("\\S")) then .direction else "없음" end)
               + "\n\n재사용할 컴포넌트·토큰:\n" + (if (.reuse // [] | length) > 0 then (.reuse | map("- " + .) | join("\n")) else "없음" end)
@@ -5613,6 +5672,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           | .final_checks = (($bf_b[0].final_checks // []) | map(select(length > 0)) | unique) - .checks
           | .final_checked_tree = null
           | .ui_scenarios = ($bf_b[0].ui_scenarios // [] | map(select(length > 0))) | .ui_scenarios_forced = false
+          | .behavior_checks = ($bf_b[0].behavior_checks // []) | .behavior_review = null
           | .design_options = (if $bf_new then $bf_b[0].design_options | {options: [.options[] | {key, title, summary}], recommended, reason: (.reason // "")} else null end)
           | .design_choice = null
           | .presented_at = $bf_t | .feedback = null | .approval = null' b_at
@@ -6180,6 +6240,108 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           go ui_review "$(edge_when ui_review user_decision)"
         fi
         ;;
+      behavior_review)
+        # 화면 밖 동작 검증(#974): Brief의 behavior_checks를 ui.md대로 띄운 앱에 대고 플러그인 헬퍼(scripts/behavior-probe.sh)로 몰아
+        # 요청·응답·종료 코드·저장 값을 behavior-review-<시도>/<id>/에 남긴다. 저장소는 바꾸지 않는다(읽기 노드의 지문 비교가 막는다).
+        # verified는 id마다 기록·종료 코드(또는 status)·부수효과 관찰·실제로 있는 증거 파일이 있을 때만 믿는다 — ui_review의 captures_present와 같은 규칙이다.
+        local bh_label bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
+        IFS=$'\037' read -r bh_label bh_ui <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length)')"
+        bh_ev="$RUN/$bh_label"
+        # resume이 같은 시도를 다시 돌 때 이전 증거가 이번 근거로 섞이지 않게 한다.
+        rm -rf "${RUN:?}/$bh_label"
+        mkdir -p "$bh_ev"
+        bh_helper="$(plugin_root)"
+        bh_helper="${bh_helper:+$bh_helper/scripts/behavior-probe.sh}"
+        if [[ -z "$bh_helper" || ! -f "$bh_helper" ]]; then
+          # 헬퍼 없이 몰게 하면 증거 형식이 제각각이다. 세션을 띄우지 않고 사람에게 넘긴다.
+          bh_res="the behavior probe helper ${bh_helper:-scripts/behavior-probe.sh} of the ai-harness plugin was not found, so no entry point was driven; set HM_PLUGIN_ROOT to the plugin folder or install the ai-harness plugin"
+          log "$bh_label: $bh_res"
+          go behavior_review "$(edge_when behavior_review user_decision)" '.behavior_review = {status: "unverified", summary: $bh_s, evidence_dir: $bh_e}
+            | .findings = [$bh_s, "evidence: " + $bh_e] | .needs_user_decision = false' --arg bh_s "$bh_res" --arg bh_e "$bh_ev"
+          continue
+        fi
+        # ui.md의 앱 실행·Doctor·시드 핸들 절(harness-init이 실측으로 두는 절)을 프롬프트에 그대로 싣는다. 없으면 노드가 문서를 직접 읽는다.
+        [[ ! -f "$REPO/.ai-harness/docs/ui.md" ]] || bh_uimd="$(awk '/^## /{ on = ($0 ~ /^## (앱 실행|Doctor|시드 핸들)[[:space:]]*$/) } on' "$REPO/.ai-harness/docs/ui.md")"
+        # 명령 예시의 경로는 셸 인용해 둔다(플러그인·실행 디렉터리 경로에 공백이 있을 수 있다).
+        bh_q="$(printf '%q' "$bh_helper")" bh_evq="$(printf '%q' "$bh_ev")"
+        run_node behavior_review "$bh_label" "$CONTEXT
+
+You are the behavior_review node. Do not edit, create, or delete any file in the repository. A code review found no blocking findings. You verify the behavior outside the screen: drive every entry point below (an HTTP request or a CLI command) against the running app and observe its result and its side effect, not a mock's name.
+Behavior probe helper: $bh_helper
+Use it for every step and keep all evidence under $bh_ev:
+- Start the app the way the ## 앱 실행 (app-run) section of .ai-harness/docs/ui.md says (start command, readiness check, environment, seed, login), with the local or test configuration it documents, never production credentials: bash $bh_q start --dir $bh_evq [--ready-url http://127.0.0.1:<port>/<path>] [--timeout N] -- <start command>. Skip it only for a CLI entry point that needs no running app.
+- Run the Doctor check from the ## Doctor section of .ai-harness/docs/ui.md before the first entry point and again after a failure: bash $bh_q doctor --dir $bh_evq -- <doctor command>. If ui.md has no ## Doctor section, proceed without it and say so in summary; that alone does not make the result unverified.
+- An http entry point: bash $bh_q http --dir $bh_evq --name <id> --method <METHOD> --url <loopback URL> [--data-file <file under $bh_ev>] [--header 'Name: value']...
+- A cli entry point: bash $bh_q cli --dir $bh_evq --name <id> -- <command...>
+- Re-read the stored value a side effect check names: bash $bh_q cli --dir $bh_evq --name <id>.stored -- <query command> (or http --name <id>.stored).
+- Stop the app before you finish: bash $bh_q stop --dir $bh_evq
+Send requests only to loopback addresses (localhost, 127.0.0.1, [::1]); the helper refuses any other host, and no request may leak to an external host. Point anything the app writes (database files, uploads, logs) at $bh_ev or a temporary directory: a new file in the repository stops the run. Copy the logs of a failed attempt into $bh_ev before cleanup.
+$APP_SERVER_RULE
+$APP_BUILD_RULE
+Report one checks entry per id below: observed (what you saw), exit_code (the CLI exit code or the HTTP status), side_effect_observed (what re-reading the stored value showed; leave it empty only when the side effect check says none:), and evidence (the files the helper wrote, relative to $bh_ev, for example <id>/response.body or <id>/exit_code).
+status: verified when you drove every entry point, each matched its expectation, and nothing is left in unverified; issues when an entry point does not behave as expected (one blocking_findings entry each, with its evidence path); unverified when you could not start the app, could not drive an entry point, or could not observe a side effect it names.
+Return only JSON matching the schema.
+$(if [[ -n "$bh_uimd" ]]; then printf '\nApp-run, Doctor, and seed sections of .ai-harness/docs/ui.md:\n%s\n' "$bh_uimd"; fi)
+Behavior checks:
+$(state '.behavior_checks | map("- id: \(.id) (\(.kind)\(if (.feature_id // "") != "" then ", feature " + .feature_id else "" end))\n  command: \(.command)\n  expect: \(.expect)\n  side effect check: \(.side_effect_check)") | join("\n")')
+
+$(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
+        # 앱을 끄지 않고 끝났으면 헬퍼로 그 그룹을 끈다(헬퍼가 노드 프로세스 그룹 밖의 자기 그룹으로 띄운다).
+        while IFS= read -r bh_p; do
+          [[ -z "$bh_p" ]] || bash "$bh_helper" stop --dir "$(dirname "$bh_p")" >/dev/null 2>&1 || log "$bh_label: could not stop the app started in $(dirname "$bh_p")"
+        done <<<"$(find "$bh_ev" -name app.pid -type f 2>/dev/null)"
+        bh_out="$RUN/$bh_label.out"
+        # 판정 재료를 jq 한 번에 낸다: 첫 줄 S<TAB>상태<TAB>blocking 수<TAB>unverified 수, 이어서 G<TAB>빈틈, E<TAB>id<TAB>증거 경로.
+        bh_res="$(jq -r --slurpfile st "$STATE" 'if (.status | IN("verified", "issues", "unverified")) and (.checks | type) == "array"
+            and (.blocking_findings | type) == "array" and (.unverified | type) == "array" then
+            . as $o | "S\t\(.status)\t\(.blocking_findings | length)\t\(.unverified | length)",
+            (($st[0].behavior_checks // [])[] | .id as $i | . as $w | ([$o.checks[] | select(.id == $i)] | first) as $c
+              | if $c == null then "G\t\($i): no record"
+                else (if (($c.exit_code // "") | tostring | test("\\S")) then empty else "G\t\($i): no exit code or status" end),
+                  (if ($w.side_effect_check | test("^\\s*none:"; "i")) or (($c.side_effect_observed // "") | test("\\S")) then empty
+                   else "G\t\($i): no side effect observed (\($w.side_effect_check))" end),
+                  (if (($c.evidence // []) | length) == 0 then "G\t\($i): no evidence file" else empty end) end),
+            (.checks[] | .id as $i | (.evidence // [])[] | "E\t\($i)\t\(.)")
+          else empty end' "$bh_out" 2>/dev/null)" || bh_res=""
+        [[ "$bh_res" == S$'\t'* ]] || finish incomplete "behavior_review output does not match the schema; the change is not done ($bh_out)"
+        IFS=$'\t' read -r _ bh_status bh_nb bh_nu <<<"${bh_res%%$'\n'*}"
+        if [[ "$bh_status" == verified ]]; then
+          while IFS=$'\t' read -r bh_kind bh_a bh_b; do
+            case "$bh_kind" in
+              G) bh_gaps+="$bh_a${bh_b:+ $bh_b}"$'\n' ;;
+              E)
+                bh_p="$bh_b"
+                if [[ -z "$bh_p" || "$bh_p" == *..* ]]; then
+                  bh_gaps+="$bh_a: ${bh_p:-(empty path)}: not a path inside the evidence directory"$'\n'
+                  continue
+                fi
+                [[ "$bh_p" == /* ]] || bh_p="$bh_ev/$bh_p"
+                case "$bh_p" in
+                  "$bh_ev"/?*) [[ -f "$bh_p" ]] || bh_gaps+="$bh_a: $bh_b: missing"$'\n' ;;
+                  *) bh_gaps+="$bh_a: $bh_b: outside the evidence directory"$'\n' ;;
+                esac ;;
+            esac
+          done <<<"$bh_res"
+        fi
+        if [[ "$bh_status" == verified && -z "$bh_gaps" && "$bh_nb" -eq 0 && "$bh_nu" -eq 0 ]]; then
+          bh_to=behavior_verified
+          [[ "$bh_ui" -eq 0 ]] || bh_to=behavior_verified_ui_affected
+          go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t' \
+            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)"
+        elif [[ "$bh_status" == issues && "$bh_nb" -gt 0 ]]; then
+          go behavior_review "$(edge_when behavior_review repair)" '.behavior_review = {status: "issues", summary: $r[0].summary, evidence_dir: $bh_e}
+            | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' \
+            --slurpfile r "$bh_out" --arg bh_e "$bh_ev"
+        else
+          # 몰지 못했거나, 문제만 적고 발견이 없거나, verified인데 기록·증거가 빠졌으면 사람에게 넘긴다. 빠진 id와 경로를 finding에 남긴다.
+          go behavior_review "$(edge_when behavior_review user_decision)" '($bh_g | split("\n") | map(select(. != ""))) as $gaps | ($r[0].status == "verified") as $v
+            | .behavior_review = {status: "unverified", evidence_dir: $bh_e,
+                summary: ((if $v then "reported verified without a record and evidence for every check: " else "" end) + ($r[0].summary | sub("\\s+\\z"; ""))
+                  + (if ($gaps | length) > 0 then " — failed: " + ($gaps | join("; ")) else "" end))}
+            | .findings = ($r[0].blocking_findings + $r[0].unverified + $gaps + ["evidence: " + $bh_e]) | .needs_user_decision = false' \
+            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_g "$bh_gaps"
+        fi
+        ;;
       repair)
         local before_fix denied
         # 수리 한도·제품 판단으로 사람에게 넘기는 엣지는 그래프가 정한다(review는 re_review가 한도를 본다).
@@ -6514,10 +6676,13 @@ case "$CMD" in
       ([.ui_review | objects | .accept_substitute][0] | if type == "string" then [.] elif type == "array" then map(strings) else [] end
         | map(select(test("\\S"))) | unique | tojson)] | map(tostring) | join("\u001f")' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
     git_policy="$manifest_git_policy"
+    # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
+    # 기획 저장소 브랜치 선택(#1009)이 이 값을 쓰므로 product 사실보다 먼저 정한다.
+    [[ "$WORKFLOW" == release ]] || resolve_run_base "$REVERT_BASE" "$manifest_base"
     # 기획 저장소(#1004)는 feature·bug-fix만 쓴다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음).
     product_json=null
     if [[ -n "$manifest_product_path" ]] && [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]]; then
-      product_json="$(product_repo_facts "$manifest_product_path" "$manifest_product_glob")"
+      product_json="$(product_repo_facts "$manifest_product_path" "$manifest_product_glob" "$RUN_BASE")"
     fi
     PRODUCT_JSON="$product_json"
     # 저장소 차원의 "병합까지"는 없다. 예전 git_policy merge는 pr-only와 같은 PR 범위로 읽고, 저장소 merge_policy와 개인 HM_MERGE_*의
@@ -6527,8 +6692,6 @@ case "$CMD" in
     # 쓰기는 노드마다 하는 지문 비교가 막는다.
     commits_workflow=1
     [[ "$WORKFLOW" != review && "$WORKFLOW" != investigate && "$WORKFLOW" != plan ]] || commits_workflow=""
-    # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
-    [[ "$WORKFLOW" == release ]] || resolve_run_base "$REVERT_BASE" "$manifest_base"
     if [[ "$manifest_has_approval" == true ]]; then
       notices="$(jq -c '. + [".ai-harness/harness.json approval is ignored; set HM_APPROVAL or HM_APPROVAL_REPOS in ~/.ai-harness/config (/ai-harness:setup)"]' <<<"$notices")"
     fi
@@ -6797,8 +6960,11 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","design_options","acceptance_map","decisions","needs_human","ask","restatement","external_evidence"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","decisions","needs_human","ask","restatement","external_evidence"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "behavior_checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","feature_id","command","expect","side_effect_check"],
+   "properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["http","cli"]},"feature_id":{"type":"string"},"command":{"type":"string"},
+    "expect":{"type":"string"},"side_effect_check":{"type":"string"}}}},
   "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
    "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "design_options":{"type":"object","additionalProperties":false,"required":["new_screen","options","recommended","reason"],
@@ -6820,8 +6986,11 @@ if [[ "$run_approval" == auto ]]; then
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","design","design_options","acceptance_map","open_questions","ask","restatement","external_evidence"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","open_questions","ask","restatement","external_evidence"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
+  "behavior_checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","feature_id","command","expect","side_effect_check"],
+   "properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["http","cli"]},"feature_id":{"type":"string"},"command":{"type":"string"},
+    "expect":{"type":"string"},"side_effect_check":{"type":"string"}}}},
   "design":{"type":"object","additionalProperties":false,"required":["direction","reuse","new"],
    "properties":{"direction":{"type":"string"},"reuse":{"type":"array","items":{"type":"string"}},"new":{"type":"array","items":{"type":"string"}}}},
   "design_options":{"type":"object","additionalProperties":false,"required":["new_screen","options","recommended","reason"],
@@ -6859,6 +7028,9 @@ if [[ "$PRODUCT_JSON" != null ]]; then
         properties: {file: {type: "string"}, section: {type: "string"}, branch: {type: "string"}, commit: {type: "string"}}}}}}' \
     "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"
 fi
+# 화면 밖 동작 검증(behavior_checks, #974)은 feature·bug-fix Brief만 낸다. 다른 워크플로에서만 jq로 빼서 feature 경로의 jq 호출 수를 늘리지 않는다.
+[[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || { jq '.required -= ["behavior_checks"] | del(.properties.behavior_checks)' \
+  "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"; }
 # release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·새 화면 시안·완료 조건 대응표·결정 묻기·원문 근거 재진술·외부 증거는 없다 — 이슈가 아니라 버전·노트를 승인한다).
 [[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "design_options", "acceptance_map", "ask", "restatement", "external_evidence"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.design_options, .properties.acceptance_map, .properties.ask, .properties.restatement, .properties.external_evidence) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
@@ -6913,6 +7085,15 @@ cat >"$UI_REVIEW_SCHEMA" <<'EOF'
     "substitute":{"type":"object","additionalProperties":false,"required":["kind","diff"],"properties":{"kind":{"type":"string"},"diff":{"type":"number"}}}}}},
   "blocking_findings":{"type":"array","items":{"type":"string"}},"non_blocking_findings":{"type":"array","items":{"type":"string"}},
   "unverified":{"type":"array","items":{"type":"string"}}}}
+EOF
+# 화면 밖 동작 검증(#974): Brief의 id마다 관찰·종료 코드(또는 HTTP status)·부수효과 관찰·증거 파일(증거 폴더 기준 상대 경로)을 낸다.
+[[ "$WORKFLOW" != feature && "$WORKFLOW" != bug-fix ]] || cat >"$BEHAVIOR_REVIEW_SCHEMA" <<'EOF'
+{"type":"object","additionalProperties":false,"required":["status","summary","checks","blocking_findings","unverified"],
+ "properties":{"status":{"type":"string","enum":["verified","issues","unverified"]},"summary":{"type":"string"},
+  "checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","observed","exit_code","side_effect_observed","evidence"],
+   "properties":{"id":{"type":"string"},"observed":{"type":"string"},"exit_code":{"type":"string"},"side_effect_observed":{"type":"string"},
+    "evidence":{"type":"array","items":{"type":"string"}}}}},
+  "blocking_findings":{"type":"array","items":{"type":"string"}},"unverified":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$MEASURE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","screens","rules","audit","checks","unmeasured"],

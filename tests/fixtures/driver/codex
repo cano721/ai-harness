@@ -34,6 +34,7 @@ case "$prompt" in
   *"You are the deliver node"*) node=deliver ;;
   *"You are the review node"*) node=review ;;
   *"You are the ui_review node"*) node=ui_review ;;
+  *"You are the behavior_review node"*) node=behavior_review ;;
   *"You are the design_options node"*) node=design_options ;;
   *"You are the repair node"*) node=repair ;;
   *"You are the publish node"*) node=publish ;;
@@ -307,6 +308,12 @@ case "$node:$scenario" in
     design:{direction:"이웃 화면이 없어 docs/design-system.md 토큰만 따른다", reuse:["--color-danger 토큰 — 반려 버튼"], new:["승인 대기 화면 전체 — 이웃 화면이 없다"]},
     design_options:{new_screen:true, options:$o, recommended:(if ($o | length) > 1 then "B" else "A" end), reason:"반려 사유를 요청 옆에서 바로 쓴다"}}
     + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
+  # 화면 밖 동작 검증(#974): behavior_*는 CLI 진입점 하나를 behavior_checks로 낸다. behavior_ui는 화면 시나리오도 낸다.
+  brief:behavior_*) ui='[]'
+    [[ "$scenario" == behavior_ui ]] && ui='["심사자: 승인 대기 목록 진입 -> 반려 -> 반려됨 확인 (데스크톱, 라이트)"]'
+    jq -n --arg c "$check" --argjson ui "$ui" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], ui_scenarios:$ui,
+      behavior_checks:[{id:"export", kind:"cli", feature_id:"F-EXPORT", command:"app export --out orders.csv",
+        expect:"exit 0 and orders.csv starts with the header id,total", side_effect_check:"read orders.csv back (stored value)"}]}' >"$out" ;;
   brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
   brief:*)
@@ -534,6 +541,25 @@ case "$node:$scenario" in
       not_renderable_reason:"", alternative_verification:"", substitute:{kind:"storybook", diff:$d}}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:*) [[ -n "$adddir" ]] && echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"모든 시나리오를 렌더링·조작했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  # 화면 밖 동작 검증(#974): 프롬프트가 준 헬퍼로 CLI 진입점과 저장 값 재조회를 실제로 돌려 증거 폴더($adddir)에 남긴다.
+  # behavior_issues_once는 첫 시도에 blocking을 내고 수리 뒤에는 통과한다. hollow는 기록이 없고, fake_evidence는 없는 파일을 증거로 적는다.
+  behavior_review:behavior_unverified) jq -n '{status:"unverified", summary:"앱을 띄우지 못했다", checks:[], blocking_findings:[], unverified:["export: ui.md에 실행 명령이 없다"]}' >"$out" ;;
+  behavior_review:behavior_hollow) jq -n '{status:"verified", summary:"looks fine", checks:[], blocking_findings:[], unverified:[]}' >"$out" ;;
+  behavior_review:behavior_fake_evidence) jq -n '{status:"verified", summary:"ok", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"",
+    evidence:["export/response.body"]}], blocking_findings:[], unverified:[]}' >"$out" ;;
+  behavior_review:*)
+    helper="$(sed -n 's/^Behavior probe helper: //p' <<<"$prompt" | head -n 1)"
+    if [[ "$scenario" == behavior_issues_once && ! -f "$FAKE_LOG.behavior_failed" ]]; then
+      touch "$FAKE_LOG.behavior_failed"
+      bash "$helper" cli --dir "$adddir" --name export -- sh -c 'echo "no orders" >&2; exit 1'
+      jq -n '{status:"issues", summary:"export fails", checks:[{id:"export", observed:"no orders", exit_code:"1", side_effect_observed:"no file", evidence:["export/stderr", "export/exit_code"]}],
+        blocking_findings:["export exits 1 on an empty order list (export/exit_code)"], unverified:[]}' >"$out"
+    else
+      bash "$helper" cli --dir "$adddir" --name export -- printf 'exported\n'
+      bash "$helper" cli --dir "$adddir" --name export.stored -- printf 'id,total\n'
+      jq -n '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+        evidence:["export/command.txt", "export/stdout", "export/exit_code", "export.stored/stdout"]}], blocking_findings:[], unverified:[]}' >"$out"
+    fi ;;
   *) exit 1 ;;
 esac
 # bug-fix Brief(#729): 러너가 준 스키마에 impact가 있으면 영향·데이터 출처 필드를 채운다(기본은 방어 수정 아님).

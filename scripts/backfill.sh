@@ -175,8 +175,12 @@ if [[ "$(sed -n '1p' "$relabel_state" 2>/dev/null)" != "$relabel_since" ]]; then
     [[ -n "$transcript" && -f "$transcript" ]] && continue
     # 경로가 사라졌거나 git·workspace로 판정되지 않으면 폴더 이름 휴리스틱뿐이라, 추출 당시 git으로 얻은
     # 올바른 이름을 덮어쓸 수 있다. 확실히 판정되는 경우만 고친다.
-    [[ -d "$cwd" ]] || continue
-    [[ -f "$cwd/.ai-harness/workspace.json" ]] || git -C "$cwd" rev-parse --show-toplevel >/dev/null 2>&1 || continue
+    # 지워진 무인 작업 clone은 폴더 이름의 원본 키로 확실히 판정된다(#1053).
+    if [[ -d "$cwd" ]]; then
+      [[ -f "$cwd/.ai-harness/workspace.json" ]] || git -C "$cwd" rev-parse --show-toplevel >/dev/null 2>&1 || continue
+    else
+      hm_auto_clone_project "$cwd" >/dev/null || continue
+    fi
     new_project="$(project_id_for_cwd "$cwd")"
     [[ -n "$new_project" && "$new_project" != "$old_project" ]] || continue
     tmp="$(mktemp "${ev%/*}/.relabel.XXXXXX")"
