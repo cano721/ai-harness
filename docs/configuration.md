@@ -249,6 +249,9 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 
 // 두 종류 공통(선택): 같은 계약을 쓰는 다른 저장소
 "related_repos": [{ "name": "acme-api", "path": "../acme-api", "contract_paths": ["src/main/java/com/acme/api/dto"] }]
+
+// 두 종류 공통(선택): 의도된 구성으로 인정한 프레임워크 함정
+"framework_traps": { "acknowledged": [{ "id": "chained-transaction-manager", "reason": "여러 데이터소스를 한 트랜잭션으로 묶는 의도된 구성" }] }
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -262,6 +265,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 | `ux_writing` | 모두 | UX 라이팅 규칙 문서 위치(#445). `rules`가 꼭 있는 객체이고, `rules` 규칙은 `design_system.rules`와 같습니다 — 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), 빈 값·앞의 `/`·`..` 세그먼트는 쓸 수 없습니다. 생략하면 `.ai-harness/docs/ux-writing.md`입니다 |
 | `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
 | `related_repos` | 모두 | 같은 계약(API·DTO·메시지·DB)을 쓰는 다른 저장소 목록(#970). 원소는 `{name, path, contract_paths}` 객체이고, `name`·`path`는 빈 문자열이 아닌 문자열로 필수, `name`은 겹칠 수 없습니다. `contract_paths`는 선택이고 그 저장소 안 상대 경로 배열입니다(빈 값·앞의 `/`·`..` 세그먼트 불가) |
+| `framework_traps` | 모두 | 의도된 구성으로 인정한 프레임워크 함정(#1008). `{acknowledged: [{id, reason}]}` — `id`는 함정 정의 폴더(`scripts/framework-traps/<id>.json`, `HM_FRAMEWORK_TRAPS_DIR`로 바꿀 수 있음)에 있는 이름이어야 하고 겹칠 수 없으며, `reason`은 공백만이 아닌 문자열로 필수입니다. 인정된 함정은 `--sync` 계획이 `framework_trap`으로 제안하지 않고 `acknowledged_traps`에 사유와 함께 보고합니다(보고 표에는 `인정됨(<사유>)`). 이 구성을 바꾸는 변경을 잡는 reviewer 체크는 사람이 둘 수 있고 sync는 그것을 위반으로 보지 않습니다. `/harness-init`·sync는 이 필드를 쓰지 않고 보존합니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.

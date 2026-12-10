@@ -138,4 +138,41 @@ for phrase in 'framework-traps.sh --root .' '### 트랜잭션' 'JPA 외 저장�
 done
 pass "harness-init documents framework trap conventions and sync suggestions"
 
+# 인정된 함정(#1008)은 제안하지 않고 acknowledged_traps에 사유와 함께 싣는다. manifest는 바꾸지 않는다.
+plan_out() { # dir
+  "$SYNC" plan --root "$1" --catalog "$CATALOG" || fail "plan exit $? for $1"
+}
+ACK_MANIFEST='{"level":"standard","integrations":["claude"],"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":"multi datasource by design"}]}}'
+P="$(trap_project ack "$ACK_MANIFEST")"
+add_chained "$P"
+MANIFEST_BEFORE="$(cat "$P/.ai-harness/harness.json")"
+OUT="$(plan_out "$P")"
+assert_eq 0 "$(jq '[.suggestions[] | select(.type == "framework_trap")] | length' <<<"$OUT")" "acknowledged trap is not suggested"
+assert_eq 1 "$(jq '.acknowledged_traps | length' <<<"$OUT")" "one acknowledged_traps entry"
+assert_eq "chained-transaction-manager|multi datasource by design|[\"$JAVA_REL\"]|$(jq -r .title "$TRAP_DEF")" \
+  "$(jq -r '.acknowledged_traps[0] | "\(.trap)|\(.reason)|\(.files | tojson)|\(.title)"' <<<"$OUT")" "acknowledged_traps entry fields"
+assert_eq "$MANIFEST_BEFORE" "$(cat "$P/.ai-harness/harness.json")" "plan leaves manifest unchanged with acknowledged traps"
+pass "plan reports acknowledged traps instead of suggesting them"
+
+P="$(trap_project ack-none)"
+add_chained "$P"
+OUT="$(plan_out "$P")"
+assert_eq "2|[]" "$(jq -r '"\([.suggestions[] | select(.type == "framework_trap")] | length)|\(.acknowledged_traps | tojson)"' <<<"$OUT")" "unacknowledged trap keeps suggestions and empty acknowledged_traps"
+P="$(trap_project ack-undetected "$ACK_MANIFEST")"
+assert_eq "[]" "$(plan_out "$P" | jq -c .acknowledged_traps)" "undetected acknowledged trap is not reported"
+P="$(trap_project ack-blank '{"level":"standard","integrations":["claude"],"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":" "}]}}')"
+add_chained "$P"
+OUT="$(plan_out "$P")"
+assert_eq "2|[]" "$(jq -r '"\([.suggestions[] | select(.type == "framework_trap")] | length)|\(.acknowledged_traps | tojson)"' <<<"$OUT")" "blank reason is not an acknowledgement"
+P="$(trap_project ack-bad-shape '{"level":"standard","integrations":["claude"],"framework_traps":["chained-transaction-manager"]}')"
+add_chained "$P"
+assert_eq 2 "$(plan_out "$P" | jq '[.suggestions[] | select(.type == "framework_trap")] | length')" "malformed framework_traps keeps suggestions"
+pass "plan only honours well-formed acknowledgements of detected traps"
+
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
+for phrase in '`acknowledged_traps`' '인정됨(<사유>)' 'framework_traps.acknowledged'; do
+  assert_contains "$HARNESS_INIT_CONTENT" "$phrase" "harness-init acknowledged trap rule: $phrase"
+done
+pass "harness-init documents acknowledged framework traps"
+
 finish_tests

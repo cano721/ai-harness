@@ -60,8 +60,11 @@ stack_candidates() { # stacks-json
 # 감지된 프레임워크 함정(#886)을 보호 파일(code-conventions.md·reviewer 페르소나)에 넣을 제안으로 낸다. 파일은 쓰지 않는다 —
 # init만 처음 생성할 때 직접 쓰고, sync는 승인 뒤 반영하도록 제안만 한다. 절 제목·타입명이 이미 있는 대상은 사람이 반영하거나
 # 고친 것으로 보고 건너뛴다. 스캐너가 없거나 실패해도 plan은 멈추지 않는다 — 함정 제안은 부가 정보다.
+# manifest framework_traps.acknowledged(#1008)에 비어 있지 않은 reason과 함께 있는 함정은 제안하지 않고
+# {type:"acknowledged_trap"} 한 건으로 낸다(호출부가 acknowledged_traps로 옮긴다). 형식이 틀린 인정 항목은 인정으로 보지 않는다 —
+# 위반 보고는 harness-manifest.sh validate가 맡는다.
 framework_trap_suggestions() {
-  local detected defs_dir id def_json trap_type found_files target kind names name
+  local detected defs_dir id def_json trap_type found_files target kind names name reason
   if ! detected="$("$SYNC_DIR/framework-traps.sh" --root "$root")"; then
     printf 'warning: framework-traps scan failed; skipping framework_trap suggestions\n' >&2
     return 0
@@ -75,6 +78,15 @@ framework_trap_suggestions() {
     def_json="$(jq -c . "$defs_dir/$id.json" 2>/dev/null)" || continue
     trap_type="$(jq -r '.detect.type // ""' <<<"$def_json")"
     found_files="$(jq -c --arg id "$id" '[.[] | select(.id == $id) | .file] | unique' <<<"$detected")"
+    reason="$(jq -r --arg id "$id" '(.framework_traps? // {}) | (if type == "object" then .acknowledged else null end)
+      | (if type == "array" then . else [] end)
+      | [.[] | objects | select(.id == $id and (.reason | type) == "string" and (.reason | gsub("\\s"; "") | length) > 0)]
+      | first.reason // ""' "$manifest")"
+    if [[ -n "$reason" ]]; then
+      jq -cn --arg trap "$id" --argjson files "$found_files" --arg reason "$reason" --argjson def "$def_json" \
+        '{type:"acknowledged_trap", trap:$trap, title:($def.title // ""), reason:$reason, files:$files}'
+      continue
+    fi
     while IFS=$'\t' read -r kind target; do
       [[ -n "$target" && -f "$root/$target" ]] || continue
       [[ -z "$trap_type" ]] || ! grep -qF -- "$trap_type" "$root/$target" || continue
@@ -242,7 +254,9 @@ case "$command_name" in
             fi
           done | jq -s '.'
     )"
-    suggestions="$(jq -c --argjson traps "$(framework_trap_suggestions | jq -s '.')" '. + $traps' <<<"$suggestions")"
+    trap_results="$(framework_trap_suggestions | jq -s '.')"
+    suggestions="$(jq -c --argjson traps "$trap_results" '. + [$traps[] | select(.type == "framework_trap")]' <<<"$suggestions")"
+    acknowledged_traps="$(jq -c '[.[] | select(.type == "acknowledged_trap") | del(.type)]' <<<"$trap_results")"
     # 템플릿에서 내린 생성물은 카탈로그를 순회하는 items에 나타나지 않아 낡은 사본이 방치된다.
     # 카탈로그에 없다는 사실만으로는 판단할 수 없다 — .codex/agents/*.toml처럼 init이 관리하지만
     # 카탈로그가 선언한 적 없는 생성물이 있어 살아 있는 파일을 삭제 후보로 올리게 된다.
@@ -308,10 +322,11 @@ case "$command_name" in
     )"
     candidates="$(stack_candidates "$stacks" | jq -s '.')"
     jq -n --argjson items "$plan_items" --argjson suggestions "$suggestions" --argjson retired "$retired" \
-      --argjson orphaned "$orphaned" --argjson candidates "$candidates" \
+      --argjson orphaned "$orphaned" --argjson candidates "$candidates" --argjson acknowledged_traps "$acknowledged_traps" \
       '{items: $items,
         counts: ($items | group_by(.action) | map({key: .[0].action, value: length}) | from_entries),
         suggestions: $suggestions,
+        acknowledged_traps: $acknowledged_traps,
         retired: $retired,
         orphaned: $orphaned,
         stack_candidates: $candidates}'
