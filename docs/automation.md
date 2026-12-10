@@ -220,6 +220,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`) / `needs-review`+사유 코멘트 |
 | 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
+| 러너 merge 노드 병합 뒤 검증 통과(사람이 띄운 `--issue` 런) | `done`+이슈 닫음(러너가 결과 코멘트 뒤 처리, 닫기 미지원 출처는 `done` 라벨만, 이미 닫혔으면 그대로) |
 | exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume`·`harness:retry` 안내 코멘트(clone은 이어 가기용으로 남김) |
 | exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김) |
 | `needs-decision`(결정 질문 없음: exit 20·승인 대기)에 `harness:retry`+갱신 | `queued`(사유 `retry`) — 남은 clone을 지우고 최신 기준 브랜치의 새 clone·새 런으로 시작(옛 런은 resume하지 않음). 열린 결정 질문(`waiting_decision`·`decision_rejected`)은 retry로 버리지 않고 `needs-decision` 유지 |

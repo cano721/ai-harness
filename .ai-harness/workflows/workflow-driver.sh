@@ -1168,18 +1168,35 @@ issue_comment() { # ref status message
   fi
 }
 
+# 러너가 병합하고 병합 뒤 검증까지 통과한 이슈 런(#998)은 이슈를 done으로 바꾸고 닫는다. 기본이 아닌 브랜치 병합은 Closes #N이 닫지 않는다.
+# close의 종료 코드로 미지원(5)과 그 밖 실패를 나누므로 issue_write가 아니라 어댑터를 직접 부른다. 어떤 결과도 런 결과를 바꾸지 않는다.
+issue_close() { # ref
+  local out="" rc=0
+  issue_write set_state "$1" "done" || true
+  out="$(issue_adapter close "$1" 2>&1)" || rc=$?
+  case "$rc" in
+    0) if [[ "$out" == *'"already"'* ]]; then log "issue: $1 already closed"; else log "issue: closed $1"; fi ;;
+    5) log "issue: close not supported for $1 (done label only)" ;;
+    *) log "issue: close failed for $1: ${out//$'\n'/ }"; return 0 ;;
+  esac
+  state_set '.issue.closed_at = $t' --arg t "$(now_utc)"
+}
+
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" is_ref="" is_done=""
+  local message="$2" code merged="" notes="" is_ref="" is_done="" is_closed=""
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
-  # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트 여부도 같은 jq로 읽는다(#640, #714).
+  # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
   [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
-    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")'
+    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
+    'is_closed=(.issue.closed_at // "")'
   message+="${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
   if [[ -n "$is_ref" && -z "$is_done" && "$1" != baseline_changed ]]; then issue_comment "$is_ref" "$1" "$message"; fi
+  # 병합 커밋이 있는 done은 그래프상 post_merge_verified를 거친 것뿐이다.
+  if [[ "$1" == "done" && "$code" == 0 && -n "$merged" && -n "$is_ref" && -z "$is_closed" ]]; then issue_close "$is_ref"; fi
   if [[ "$code" == 0 && -n "$merged" ]]; then
     cd "$HOME" 2>/dev/null || true
     cleanup_merged_worktree
