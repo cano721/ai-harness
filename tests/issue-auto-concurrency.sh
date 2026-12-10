@@ -154,7 +154,7 @@ assert_contains "$(cat "$ROOT/docs/automation.md")" 'issue-auto/running.<n>.lock
 conf_line="$(grep '^HM_ISSUE_AUTO_CONCURRENCY=' "$ROOT/docs/configuration.md")"
 for w in 1~4 부하 사용량 충돌; do assert_contains "$conf_line" "$w" "configuration line mentions $w"; done
 assert_contains "$(cat "$ROOT/skills/issue/SKILL.md")" "--concurrency" "the issue skill shows the configure flag"
-assert_contains "$(cat "$ROOT"/changelog.d/901-*.md 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
+assert_contains "$(cat "$ROOT"/changelog.d/901-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
 pass "docs describe the issue-auto concurrency setting"
 
 finish_tests
