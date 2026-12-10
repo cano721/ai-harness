@@ -4534,10 +4534,12 @@ The driver rejects a brief whose impact is empty, a defensive fix without data_o
 # 기획 저장소 연결(#1004): manifest product_repo.path를 이 PC의 git 저장소로 해석한다(#955 규칙 — 절대 경로는 그대로, 상대 경로는
 # 저장소 루트 기준, 없으면 메인 worktree 루트 기준). 읽을 ref는 같은 이름 브랜치(로컬 → origin) → 코드 저장소 런 기준 브랜치
 # (RUN_BASE, 로컬 → origin, #1009) → origin 기본 브랜치 → 기획 저장소의 현재 브랜치 순이다. 기준 브랜치가 기획 저장소 기본 브랜치와
-# 같은 이름이면 기본 브랜치로 읽은 것으로 남긴다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
+# 같은 이름이면 기본 브랜치로 읽은 것으로 남긴다. 시작 HEAD가 detached이거나 RUN_BASE와 같으면 작업 브랜치가 아직 없으므로 앞의 두
+# 단계를 건너뛰고 기본 브랜치(origin/HEAD)를 읽어 fallback=start로 남긴다(#1060, 없으면 현재 브랜치). 기획 저장소에는 읽기만 한다
+# (브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
 product_git_dir() { [[ -d "$1" ]] && git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
 product_repo_facts() { # manifest-path policy-glob run-base → stdout: 상태 .policy.product JSON
-  local path="$1" base="${3-}" dir="" common main work branch="" commit="" fallback="" default="" base_ok=1
+  local path="$1" base="${3-}" dir="" common main work branch="" commit="" fallback="" default="" base_ok=1 started=
   if [[ "$path" == /* ]]; then
     if product_git_dir "$path"; then dir="$path"; fi
   elif product_git_dir "$REPO/$path"; then
@@ -4550,14 +4552,23 @@ product_repo_facts() { # manifest-path policy-glob run-base → stdout: 상태 .
     fi
   fi
   work="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  [[ -n "$work" && "$work" != "$base" ]] || started=1
   if [[ -n "$dir" ]]; then
-    if [[ -n "$work" ]] && git -C "$dir" rev-parse --verify --quiet "refs/heads/$work^{commit}" >/dev/null 2>&1; then
+    if [[ -n "$started" ]]; then
+      default="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      if [[ -n "$default" ]]; then
+        branch="$default" fallback="start"
+      else
+        fallback="head"
+        branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || printf HEAD)"
+      fi
+    elif git -C "$dir" rev-parse --verify --quiet "refs/heads/$work^{commit}" >/dev/null 2>&1; then
       branch="$work"
-    elif [[ -n "$work" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$work^{commit}" >/dev/null 2>&1; then
+    elif git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$work^{commit}" >/dev/null 2>&1; then
       branch="origin/$work"
     else
       default="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-      [[ -n "$base" && "$base" != "$work" && "origin/$base" != "$default" ]] || base_ok=""
+      [[ -n "$base" && "origin/$base" != "$default" ]] || base_ok=""
       if [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/heads/$base^{commit}" >/dev/null 2>&1; then
         branch="$base" fallback="base"
       elif [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1; then
@@ -4579,7 +4590,7 @@ product_repo_facts() { # manifest-path policy-glob run-base → stdout: 상태 .
 PRODUCT_PATH="" PRODUCT_GLOB="" PRODUCT_DIR="" PRODUCT_FOUND="" PRODUCT_WORK="" PRODUCT_BRANCH="" PRODUCT_COMMIT="" PRODUCT_FALLBACK=""
 POLICY_REFS_RULE="" POLICY_REVIEW_RULE="" PRODUCT_FACTS_MD=""
 product_load() {
-  local work fact
+  local work fact qdir sq="'" esc="'\\''"
   IFS=$'\037' read -r PRODUCT_PATH PRODUCT_GLOB PRODUCT_DIR PRODUCT_FOUND PRODUCT_WORK PRODUCT_BRANCH PRODUCT_COMMIT PRODUCT_FALLBACK \
     <<<"$(json_fields '(.path // ""), (.policy_glob // ""), (.dir // ""), (.found // false), (.work_branch // ""), (.branch // ""), (.commit // ""), (.fallback // "")' "$PRODUCT_JSON")"
   if [[ "$PRODUCT_FOUND" != true ]]; then
@@ -4589,10 +4600,15 @@ product_load() {
     return 0
   fi
   work="${PRODUCT_WORK:-(detached HEAD)}"
+  qdir="'${PRODUCT_DIR//$sq/$esc}'"
   PRODUCT_FACTS_MD="기획 저장소: $PRODUCT_DIR
 읽은 브랜치: $PRODUCT_BRANCH @ ${PRODUCT_COMMIT:0:12}"
   fact="The driver reads branch $PRODUCT_BRANCH at commit ${PRODUCT_COMMIT:-(none)}"
   case "$PRODUCT_FALLBACK" in
+    start)
+      PRODUCT_FACTS_MD+="
+시작 HEAD ${work}가 기준 브랜치이거나 detached라 같은 이름 대신 기본 브랜치 ${PRODUCT_BRANCH}로 읽음"
+      fact+=": the run started on $work, which is the code base branch or a detached HEAD rather than a work branch, so the driver skipped the same-name branch and read the product repository's default branch" ;;
     base)
       PRODUCT_FACTS_MD+="
 같은 이름 브랜치 $work 없음 → 기준 브랜치 ${PRODUCT_BRANCH}로 읽음"
@@ -4606,8 +4622,8 @@ product_load() {
 같은 이름 브랜치 $work 없음 → 기본 브랜치(origin/HEAD)를 찾지 못해 현재 브랜치 ${PRODUCT_BRANCH}로 떨어짐"
       fact+=": the product repository has no branch named $work and no origin/HEAD, so the driver fell back to its current branch" ;;
   esac
-  POLICY_REFS_RULE="policy_refs: this code repository follows the service policies in the product repository $PRODUCT_DIR (product_repo in .ai-harness/harness.json, policy files $PRODUCT_GLOB). $fact. Read the policies that govern what this change shows or enforces with git -C $PRODUCT_DIR show $PRODUCT_BRANCH:<path> (git -C $PRODUCT_DIR ls-tree -r --name-only $PRODUCT_BRANCH lists the files). Only read there: do not create, check out, or fetch a branch in the product repository. In policy_refs.refs put one entry per policy section the change relies on: file (the path inside the product repository), section (the section heading), branch \"$PRODUCT_BRANCH\", commit \"$PRODUCT_COMMIT\"; then leave none_reason an empty string. When the change touches no user-visible rule or value (limits, amounts, periods, state names, display conditions), leave refs empty and give a one-line reason in none_reason. The driver rejects a brief without policy_refs, with neither refs nor none_reason, or with an entry whose file or section is empty, and asks for it again."
-  POLICY_REVIEW_RULE="Policy: compare the diff with the approved brief's ## 근거 정책 section. Read each policy section it lists with git -C $PRODUCT_DIR show $PRODUCT_BRANCH:<file> (read only) and compare the user-visible values the diff sets or shows (limits, amounts, periods, state names, display conditions) with that section. A value that differs from the policy is a blocking finding; name the code file, the policy file and section, and both values. When the policy itself should change rather than the code, do not raise a finding: put one line per proposal in policy_proposals as \"<policy file>:<section> · 근거(<code file:line>) · <proposed policy change>\". Leave policy_proposals empty otherwise."
+  POLICY_REFS_RULE="policy_refs: this code repository follows the service policies in the product repository $PRODUCT_DIR (product_repo in .ai-harness/harness.json, policy files $PRODUCT_GLOB). $fact. Read the policies that govern what this change shows or enforces with git -C $qdir show $PRODUCT_BRANCH:<path> (git -C $qdir ls-tree -r --name-only $PRODUCT_BRANCH lists the files). Only read there: do not create, check out, or fetch a branch in the product repository. In policy_refs.refs put one entry per policy section the change relies on: file (the path inside the product repository), section (the section heading), branch \"$PRODUCT_BRANCH\", commit \"$PRODUCT_COMMIT\"; then leave none_reason an empty string. When the change touches no user-visible rule or value (limits, amounts, periods, state names, display conditions), leave refs empty and give a one-line reason in none_reason. The driver rejects a brief without policy_refs, with neither refs nor none_reason, or with an entry whose file or section is empty, and asks for it again."
+  POLICY_REVIEW_RULE="Policy: compare the diff with the approved brief's ## 근거 정책 section. Read each policy section it lists with git -C $qdir show $PRODUCT_BRANCH:<file> (read only) and compare the user-visible values the diff sets or shows (limits, amounts, periods, state names, display conditions) with that section. A value that differs from the policy is a blocking finding; name the code file, the policy file and section, and both values. When the policy itself should change rather than the code, do not raise a finding: put one line per proposal in policy_proposals as \"<policy file>:<section> · 근거(<code file:line>) · <proposed policy change>\". Leave policy_proposals empty otherwise."
 }
 
 # brief 노드가 state_vars로 한 번에 읽어 둔 bp_*(request·approval·feedback·revised·start_head)를 쓴다(#640).
