@@ -49,16 +49,17 @@ with_timeout() { # $1=출력 파일, 나머지=명령. 성공하면 종료 코�
   pid=$!
   # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
   (
-    s=""
-    trap 'kill "$s" 2>/dev/null; exit 0' TERM
-    sleep "${BOARD_AGENTS_TIMEOUT:-20}" & s=$!; wait "$s"
+    sleep "${BOARD_AGENTS_TIMEOUT:-20}" & wait $!
     kill -TERM "$pid" 2>/dev/null
-    sleep 3 & s=$!; wait "$s"
+    sleep 3 & wait $!
     kill -KILL "$pid" 2>/dev/null
   ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
-  kill "$watchdog" 2>/dev/null || true
+  # 서브셸을 멈춰 더 fork하지 못하게 한 뒤 그 자식을 모두 끄고 서브셸을 끈다 — trap은 `sleep &` 직후 신호에 sleep을 놓쳤다(#1076).
+  kill -STOP "$watchdog" 2>/dev/null || true
+  pkill -KILL -P "$watchdog" 2>/dev/null || true
+  kill -KILL "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
   return "$rc"
 }
