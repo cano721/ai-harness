@@ -68,7 +68,7 @@ reap_test_boards() {
 start_test_guardian() {
   case "$TEST_TMP" in */ai-harness-tests.*) ;; *) return 0 ;; esac
   # shellcheck disable=SC2016  # 본문은 감시자 bash가 펼친다
-  local body='TEST_TMP="$2"
+  local guardian_src='TEST_TMP="$2"
 while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
 [ -d "$TEST_TMP" ] || exit 0
 trap "" TERM
@@ -77,7 +77,7 @@ pkill -f "$TEST_TMP" 2>/dev/null
 find "$TEST_TMP" -depth -delete 2>/dev/null
 exit 0'
   ( bash -c "$(declare -f reap_test_boards)
-$body" ai-harness-test-guardian "$$" "$TEST_TMP" </dev/null >/dev/null 2>&1 & )
+$guardian_src" ai-harness-test-guardian "$$" "$TEST_TMP" </dev/null >/dev/null 2>&1 & )
 }
 
 cleanup() {
