@@ -331,6 +331,8 @@ case "$node:$scenario" in
     printf 'delivered\n' >"$out" ;;
   deliver:commit) echo v1 >feature.txt; git add feature.txt; git commit -qm sneaky; printf 'done\n' >"$out" ;;
   deliver:screen_backstop_nonascii) mkdir -p 화면; echo '<p>목록</p>' >화면/목록.html; printf 'delivered\n' >"$out" ;;
+  # 강제 ui_review(#952): Brief가 화면 시나리오를 비웠는데 화면 파일 둘이 바뀐다.
+  deliver:forced_*) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; echo '<p>목록</p>' >templates/list.html; printf 'delivered\n' >"$out" ;;
   deliver:screen_backstop) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; printf 'delivered\n' >"$out" ;;
   # 되돌림 검사(#601): deliver가 런 도중 develop을 merge하고(커밋은 러너 체크포인트가 한다) 그 develop이 추가한 남의 조각을 지운다.
   deliver:stale_deliver_fragment*)
@@ -469,6 +471,9 @@ case "$node:$scenario" in
     jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"", captures:["default.png"], result:"ok", not_renderable_reason:"", alternative_verification:""}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:ui_webkit) echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"창 앱과 같은 엔진으로 렌더링했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"webkit", captures:["default.png"], result:"ok", not_renderable_reason:"", alternative_verification:""}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  # #952: 강제 실행에서 ui_review가 화면 둘을 시나리오 하나로 묶거나(forced_ok), 하나도 기록하지 않거나(forced_none), 캡처 파일 없이 기록한다(forced_nocapture).
+  ui_review:forced_none) jq -n '{status:"verified", summary:"looks fine", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  ui_review:forced_nocapture) jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"승인 화면 묶음", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["shots/forced-952.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:*) [[ -n "$adddir" ]] && echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"모든 시나리오를 렌더링·조작했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   *) exit 1 ;;
@@ -481,4 +486,11 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   [[ -n "${FAKE_BUG_BRIEF_ONCE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over='{}'
   jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
+# 원문 근거 재진술·외부 증거(#967): FAKE_BRIEF_EXTRA(JSON 객체)가 Brief 출력 위를 덮는다(키가 null이면 그 키를 지운다 — 두 필드가 없는 예전 출력).
+# FAKE_BRIEF_EXTRA_REWRITE가 있으면 러너가 다시 요청한 Brief(Revise it with this feedback)에는 그 값을 대신 덮는다.
+if [[ "$node" == brief && -n "${FAKE_BRIEF_EXTRA:-}" ]]; then
+  over="$FAKE_BRIEF_EXTRA"
+  [[ -n "${FAKE_BRIEF_EXTRA_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over="$FAKE_BRIEF_EXTRA_REWRITE"
+  jq --argjson o "$over" '. + $o | with_entries(select(.value != null))' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi
