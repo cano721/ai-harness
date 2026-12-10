@@ -1806,6 +1806,21 @@ guard_load() {
   done <<<"$(jq -r '(.allow[] | "A\t" + .), (.disallow[] | "D\t" + .), (.unset_env[] | "U\t" + .), ("S\t" + (.settings | tojson))' <<<"$GUARD_JSON")"
   GUARD_LOADED=1
 }
+# 저장소 허용 규칙(#1036): 무인 실행의 worktree는 Claude Code가 신뢰하지 않아 .claude/settings.json의 permissions.allow를 버린다.
+# start가 시작 커밋에서 읽어 state .policy.repo_allow에 고정한 목록을 Bash를 여는 claude 노드의 --allowedTools 뒤에 붙인다.
+# 작업 트리 파일은 다시 읽지 않는다 — 외부 입력을 읽은 쓰기 노드가 settings를 고쳐 다음 세션 권한을 넓히지 못하게.
+# guard 실행은 가드를 무력화하는 항목(괄호 없는 도구 전체 허용, Bash(*)·Bash(:*)처럼 와일드카드뿐인 지정자)을 뺀다.
+REPO_ALLOW=() REPO_ALLOW_LOADED=""
+repo_allow_load() {
+  [[ -z "$REPO_ALLOW_LOADED" ]] || return 0
+  local v
+  while IFS= read -r v; do
+    [[ -n "$v" ]] && REPO_ALLOW+=("$v")
+  done <<<"$(jq -r --argjson g "$([[ "$GUARD_JSON" != null ]] && echo true || echo false)" \
+    '(.policy.repo_allow // [])[] | select(type == "string" and length > 0 and (test("[\n\r]") | not))
+      | select(($g | not) or (test("^[^()]+\\(.*\\)$") and (test("^[^()]+\\([*:[:space:]]*\\)$") | not)))' "$STATE")"
+  REPO_ALLOW_LOADED=1
+}
 # guard 실행에서 러너가 bash -c로 돌릴 검사 명령(Brief의 checks·final_checks)도 노드 세션과 같은 Bash 허용 목록 안이어야 한다.
 # Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 목록 밖 명령은 정책 승인이나 러너 실행으로 통과시키지 않는다.
 # 셸 제어 문자(; & | < > ` $ 괄호 줄바꿈)가 든 명령은 패턴의 *가 그 뒤를 삼키지 못하게 목록 밖으로 본다.
@@ -2097,17 +2112,23 @@ run_agent() {
         else
           args+=(--tools "Read,Grep,Glob,Bash")
         fi
+        repo_allow_load
         args+=(--permission-mode dontAsk --allowedTools "${GUARD_ALLOW[@]}")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
         local deny=("${GUARD_DISALLOW[@]}")
         # 읽기 노드는 허용 목록의 커밋·브랜치·push·PR 열기도 거부한다(거부가 허용보다 우선) — 리뷰가 판정 전에 내보내지 않게.
         [[ "$writable" == true || "$network" == true ]] || deny+=("${READ_NODE_DENY[@]}")
         ((${#deny[@]} == 0)) || args+=(--disallowedTools "${deny[@]}")
         args+=(--settings "$GUARD_SETTINGS")
       elif [[ "$writable" == true ]]; then
+        repo_allow_load
         args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent" --permission-mode acceptEdits --allowedTools "Bash")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
       elif [[ "$commands" == true ]]; then
         # 재현·원격 CI 조회·화면 검증은 명령이 필요하다. 작업 트리를 바꾸면 run_node의 지문 비교가 멈춘다.
+        repo_allow_load
         args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --allowedTools "Bash")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
         # 네트워크 노드(원격 CI 조회·병합)는 gh 쓰기가 일이다. 그 밖의 명령 실행 읽기 노드는 git 상태·원격 쓰기를 미리 거부한다.
         [[ "$network" == true ]] || args+=(--disallowedTools "${READ_NODE_DENY[@]}")
       else
@@ -6758,6 +6779,11 @@ case "$CMD" in
     fi
     # --check 하나는 줄바꿈이 들어 있어도 원소 하나로 남긴다(#549). run_checks가 원소 하나를 bash -c 한 번으로 돌린다.
     cli_checks_json='[]'
+    # 저장소 허용 규칙(#1036)은 시작 커밋에서 한 번 읽는다. 파일이 없거나 JSON이 깨졌으면 빈 목록으로 시작한다.
+    repo_allow_json="$(git -C "$REPO" show HEAD:.claude/settings.json 2>/dev/null \
+      | jq -c '[.permissions.allow // [] | if type == "array" then .[] else empty end | select(type == "string" and length > 0 and (test("[\n\r]") | not))]' 2>/dev/null)" \
+      || repo_allow_json='[]'
+    [[ -n "$repo_allow_json" ]] || repo_allow_json='[]'
     ((${#CLI_CHECKS[@]} == 0)) || cli_checks_json="$(jq -nc '$ARGS.positional' --args "${CLI_CHECKS[@]}")"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
@@ -6770,12 +6796,12 @@ case "$CMD" in
       --argjson cli "$cli_checks_json" --arg rb "$RUN_BASE" --arg rb_src "$RUN_BASE_SOURCE" --arg rb_tie "$RUN_FORK_AMBIGUOUS" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
-      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --argjson repo_allow "$repo_allow_json" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
         origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
-          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
+          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate, repo_allow:$repo_allow}
           + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:({branch:$rb, source:$rb_src} + (if $rb_tie == "" then {} else {fork_tie:($rb_tie | split(" "))} end))} end)
           + (if $prod == null then {} else {product:$prod} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
