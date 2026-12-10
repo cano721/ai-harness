@@ -502,7 +502,7 @@ issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, me
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
         | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
 }
-# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_skipped <reason> | auto_merge_off).
+# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
 merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
   local head="" base="" result="improved" acc=""
   local -a cmd=("$DIR/auto-merge.sh")
@@ -1286,6 +1286,8 @@ command_worker() {
         gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file")"
         case "$gate_res" in
           auto_merge_queued) gate=queued ;;
+          # 독립 리뷰 일시 오류로 재시도 대기(#1058): 사람에게 넘기지 않는다. 재시도를 포기하면 sweep이 auto_merge_skipped를 남겨 gate_poll이 넘긴다.
+          "auto_merge_review_pending "*) gate=queued ;;
           "auto_merge_skipped "*) gate=skipped gate_reason="${gate_res#auto_merge_skipped }" ;;
           *) gate=error gate_reason="${gate_res:-no_result}" ;;
         esac
