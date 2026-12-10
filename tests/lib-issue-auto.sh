@@ -8,7 +8,7 @@ IA_DATA="$TEST_TMP/ia-data"
 IA_HOME="$TEST_TMP/ia-home"
 IA_ORIGIN="$TEST_TMP/ia-origin.git"
 IA_REPO="$TEST_TMP/ia-repo"
-mkdir -p "$IA_STUB/bin" "$IA_DATA" "$IA_HOME"
+mkdir -p "$IA_STUB/bin" "$IA_STUB/cpu" "$IA_DATA" "$IA_HOME"
 export IA_STUB
 
 # ── 가짜 gh: issues.json(이슈 목록)·gh-labels(저장소 라벨)·prs.json(PR 상태)을 읽고 쓴다 ──
@@ -78,6 +78,8 @@ printf '%s\n' "$*" >>"$IA_STUB/runner.log"
 cmd="$1"; shift
 if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
 printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
+# HM_TEST_JOBS는 받았을 때만 남긴다(동시 실행 1이면 worker가 더하지 않는다, #1041).
+[[ -z "${HM_TEST_JOBS+x}" ]] || printf 'HM_TEST_JOBS=%s\n' "$HM_TEST_JOBS" >>"$IA_STUB/runner-env.log"
 mode() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$IA_STUB/runner-mode.json" 2>/dev/null; }
 ref=""; req=""; rid=""
 while (( $# > 0 )); do
@@ -151,14 +153,19 @@ ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
     -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
-    -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES \
-    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/bin:$PATH" \
+    -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
 # shellcheck disable=SC2120  # 추가 줄은 영역 파일이 넘긴다
 ia_conf() { # 기본 설정 + 추가 줄
   { printf 'HM_ISSUE_AUTO=1\nHM_ISSUE_AUTO_REPOS=acme\nHM_ISSUE_AUTO_AUTHORS=alice\n'; printf '%s\n' "$@"; } >"$IA_DATA/config"
+}
+# CPU 수 흉내: $IA_STUB/cpu의 getconf 스텁(ia가 PATH 맨 앞에 둔다). 인자가 없으면 스텁을 지워 실제 값으로 돌린다.
+ia_ncpu() {
+  rm -f "$IA_STUB/cpu/getconf"
+  [[ -z "${1:-}" ]] || { printf '#!/usr/bin/env bash\nprintf "%s\\n"\n' "$1" >"$IA_STUB/cpu/getconf"; chmod +x "$IA_STUB/cpu/getconf"; }
 }
 ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로

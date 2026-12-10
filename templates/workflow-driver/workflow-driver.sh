@@ -2195,13 +2195,21 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
   fi
 }
 
-# 검사 프로세스에 넘기는 테스트 동시 실행 수(HM_TEST_JOBS, #513). 사용자 설정이 1 이상의 정수가 아니면 max(1, min(ncpu/2, 6)).
+# 검사 프로세스에 넘기는 테스트 동시 실행 수(HM_TEST_JOBS, #513). 러너 환경의 HM_TEST_JOBS(이슈 감시 worker가 칸마다 나눠 넘긴다, #1041),
+# 사용자 설정 순으로 1 이상의 정수인 첫 값을 쓰고, 둘 다 아니면 max(1, min(ncpu/2, 6)).
 # 테스트 실행기가 병렬 옵션의 기본값으로 읽거나, Brief의 checks가 그 옵션에 넘긴다. 러너는 명령 문자열을 고쳐 쓰지 않는다.
 # 값은 이 프로세스에서 한 번 정해 CHECK_JOBS에 둔다(잘못된 설정 안내도 한 번). 서브셸에서 부르지 않는다.
 CHECK_JOBS=""
 resolve_check_jobs() {
   local value ncpu
   if [[ -z "$CHECK_JOBS" ]]; then
+    value="${HM_TEST_JOBS:-}"
+    while [[ "$value" == 0* && "$value" != 0 ]]; do value="${value#0}"; done
+    if [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+      CHECK_JOBS="$value"
+      return 0
+    fi
+    [[ -z "${HM_TEST_JOBS:-}" ]] || log "HM_TEST_JOBS (env) is not a positive integer; falling back to the user config or the default"
     value="$(user_config HM_TEST_JOBS)"
     while [[ "$value" == 0* && "$value" != 0 ]]; do value="${value#0}"; done
     if [[ "$value" =~ ^[1-9][0-9]*$ ]]; then

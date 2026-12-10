@@ -83,7 +83,7 @@ HM_ISSUE_AUTO=0                  # 1이면 이슈 감시 큐: tick마다 허용 
 HM_ISSUE_AUTO_REPOS=             # 이슈 감시 큐 대상 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
 HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 HM_ISSUE_AUTO_MERGE=1일 때만 자동 병합 관문에 넣고, 꺼져 있으면 pr과 같음
 HM_ISSUE_AUTO_DAILY_MAX=5        # 하루 시작 상한. 0 = 하루 0회, 1000 이상(unlimited) = 제한 없음
-HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~4, 틀리면 1). 칸마다 issue-auto/running(.<n>).lock. 하루 상한은 칸 합계. 2 이상은 로컬 CPU·메모리·clone 디스크 부하, 사용량 한도에 더 빨리 닿음, 같은 저장소 PR끼리 충돌·base sync 증가
+HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~5, 틀리면 1). 칸마다 issue-auto/running(.<n>).lock. 하루 상한은 칸 합계. 2 이상은 로컬 CPU·메모리·clone 디스크 부하, 사용량 한도에 더 빨리 닿음, 같은 저장소 PR끼리 충돌·base sync 증가
 HM_ISSUE_AUTO_BUDGET_USD=10      # 실행당 예산(노드 로그 total_cost_usd 합계, codex는 비용 정보 없음). unlimited = 감시 안 함
 HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login·Jira accountId). 비면 harness:auto 라벨 이슈만 처리
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
