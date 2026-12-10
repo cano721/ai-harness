@@ -171,7 +171,7 @@ assert_contains "$PS_USAGE" "  ps      [--all]" "usage lists ps"
 assert_contains "$PS_USAGE" "watch --once" "usage lists watch --once"
 assert_contains "$PS_USAGE" "HM_RUN_QUIET_MINUTES" "usage names the quiet threshold"
 assert_contains "$PS_USAGE" "HM_WAIT_LOG_SECONDS" "usage names the waiting line interval"
-for doc in "$FEATURE_SKILL" "$ROOT/docs/workflows.md"; do
+for doc in "$ROOT/templates/workflow-driver/runner-control.md" "$ROOT/docs/workflows.md"; do
   assert_contains "$(<"$doc")" "workflow-driver.sh ps" "$(basename "$doc") mentions ps"
   assert_contains "$(<"$doc")" "watch --once" "$(basename "$doc") mentions watch --once"
 done

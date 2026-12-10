@@ -330,7 +330,7 @@ def collect_sessions(controller=None):
         items = _read_json(path) or []
     else:
         try:
-            out = subprocess.run(["bash", os.path.join(DIR, "work.sh")], capture_output=True, text=True, timeout=90)
+            out = subprocess.run([hplatform.bash(), os.path.join(DIR, "work.sh")], capture_output=True, text=True, timeout=90)
             items = json.loads(out.stdout or "[]")
         except (OSError, subprocess.SubprocessError, ValueError):
             return []

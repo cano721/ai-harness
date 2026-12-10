@@ -21,7 +21,18 @@ assert_contains "$(<"$FAKE_LOG.diagnose.prompt")" "Every layout check issue abov
 driver_tty_approve
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .node)" "a target screen that keeps its empty band never passes, even when the audit and the review pass"
 assert_contains "$(run_state '.findings | join(";")')" "layout (target board · 1280 · light): empty-band" "the driver blocks the pass on the layout issue"
-assert_contains "$(<"$FAKE_LOG.review.prompt")" "Look at each capture first for empty bands" "the reviewer looks for bands, overflow, and clipping first"
+# 보는 순서는 지시하지 않고 결함 목록과 sticky·fixed 오탐 설명만 남긴다(#963). diagnose도 같다.
+PL_REVIEW="$(<"$FAKE_LOG.review.prompt")"
+PL_DIAGNOSE="$(<"$FAKE_LOG.diagnose.prompt")"
+for PL_P in "$PL_REVIEW" "$PL_DIAGNOSE"; do
+  case "$PL_P" in *"then for the rest"*|*"before judging anything else"*|*"capture first for"*) fail "polish prompts give no viewing order" ;; esac
+  assert_contains "$PL_P" "empty band" "the prompt names empty bands as a defect"
+  assert_contains "$PL_P" "horizontal overflow" "the prompt names horizontal overflow as a defect"
+  assert_contains "$PL_P" "clipped or cut-off" "the prompt names clipped elements as a defect"
+  assert_contains "$PL_P" "sticky or fixed element" "the prompt keeps the sticky or fixed false-positive note"
+done
+assert_contains "$PL_REVIEW" "a row or column stretched with no content" "the review explains what an empty band is"
+assert_contains "$PL_REVIEW" "A defect that was already in the baseline capture is still a defect on a target screen" "a baseline defect is still a defect"
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "found
 - target board · 1280 · light: empty-band" "the reviewer gets the layout issues after the fix"
 # probe 자체: 실제 브라우저에서 깨진 페이지는 잡고 정상 패턴(sticky 사이드바·가로 스크롤 탭·말줄임·접힌 영역·줄 수 제한·

@@ -15,12 +15,12 @@
 
 - `fix-bug.md` 1절의 격리 규칙을 그대로 따른다: `HARNESS_METRICS_DIR`·`HM_AUTO_WORKTREE_DIR`·`HM_CLAUDE_SKILLS_DIR`·`HM_CODEX_SKILLS_DIR`를 임시 경로로, 사용자 데이터(`~/.ai-harness`, `~/.claude`)를 지우거나 덮지 않는다. 재현 스크립트·로그는 저장소 밖 임시 폴더에 둔다.
 - 읽어도 되는 근거: `~/.ai-harness/events/*.jsonl`(활동 이벤트), `~/.ai-harness/runs/`(러너 실행 상태·노드 로그), 사용자가 붙인 세션 기록. 대화 내용·식별자를 보고에 옮기지 않는다.
-- 플랫폼 차이(macOS bash 3.2·BSD 도구 vs Linux)를 먼저 의심하고 재현 환경(OS·bash·jq 버전)을 적는다.
+- 재현 환경(OS·bash·jq 버전)을 조사 보고에 기록한다. 판정에 쓸 플랫폼 차이: macOS bash 3.2·BSD 도구 vs Linux.
 
 ## 4. 보고 (report)
 
 - 위치: `~/.ai-harness/investigations/ai-harness/<YYYYMMDD-HHMM>-<요약>.md`. 이슈 댓글 초안은 같은 이름에 `.comment.md`를 붙인다. 공개 저장소이므로 초안에 회사·개인 식별자를 넣지 않는다.
-- 러너로 실행하면 `bash .ai-harness/workflows/workflow-driver.sh start --workflow investigate --request "<증상 또는 이슈>"` — 러너가 위 위치에 보고와 초안을 쓰고, 수정이 필요하면 아래 bug-fix 시작 명령을 출력한다. 실행 중인 런은 `workflow-driver.sh stop [--run <id>]`로만 멈춘다(그 런이 기록한 프로세스만 끈다). `pkill`·`killall`·`pgrep -f` 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다. 러너를 세션과 분리해(nohup 등) 띄웠으면 끝을 `workflow-driver.sh wait [--run <id>]`로 기다린다(도구의 백그라운드 실행으로 돌려 완료 알림을 받는다). `pgrep -f`·명령줄 패턴으로 기다리지 않는다 — 감시 명령 자신과 다른 실행이 같은 패턴에 걸린다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)은 `status`에 보이고 `resume`으로 잇는다.
+- 러너로 실행하면 `bash .ai-harness/workflows/workflow-driver.sh start --workflow investigate --request "<증상 또는 이슈>"` — 러너가 위 위치에 보고와 초안을 쓰고, 수정이 필요하면 아래 bug-fix 시작 명령을 출력한다. 실행 중인 런을 멈추거나 기다리거나 이을 때는 `.ai-harness/workflows/runner-control.md`를 따르고, stop·wait 전에 그 파일을 Read한다.
 - 수정이 필요하면 `/fix-bug <보고 파일>` 또는 `bash .ai-harness/workflows/workflow-driver.sh start --workflow bug-fix --request "<요약>" --investigation <보고 파일>`로 넘긴다.
 
 ## 5. 이슈 트래커

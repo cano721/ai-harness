@@ -52,6 +52,12 @@ case "$prompt" in
 esac
 printf '%s %s schema=%s%s%s\n' "$node" "$sandbox" "${schema:+yes}" "${net:+ net=yes}" "${adddir:+ add-dir=yes}" >>"$FAKE_LOG"
 cd "$dir"
+# 노드 그룹 안에 남는 프로세스(#963): FAKE_LEFTOVER_NODE 노드는 출력을 닫은 셸을 같은 그룹에 남기고 끝난다. pid를 $FAKE_LOG.leftover.pid에 적는다.
+# 인자에 $FAKE_LOG(테스트 임시 폴더 아래)를 둬 러너가 못 끄더라도 영역 정리가 끈다.
+if [[ -n "${FAKE_LEFTOVER_NODE:-}" && "$node" == "$FAKE_LEFTOVER_NODE" ]]; then
+  bash -c 'sleep 120; :' "$FAKE_LOG" >/dev/null 2>&1 </dev/null &
+  printf '%s\n' "$!" >>"$FAKE_LOG.leftover.pid"
+fi
 scenario="${FAKE_SCENARIO:-ok}"
 check="${FAKE_CHECK:-true}"
 # FAKE_CHECK_REWRITE: 러너가 Brief를 다시 요청하면(Revise it with this feedback) 검증 명령을 이 값으로 고친다(#376).
@@ -403,6 +409,14 @@ case "$node:$scenario" in
       jq -n '{summary:"x", blocking_findings:["completion condition CSV export not met"], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
   review:fp_review_edits) echo edited >scratch.txt; jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
+  # 디자인 절 대조(#963): 첫 리뷰는 design.reuse 대신 새로 만든 표를 blocking finding으로 낸다. repair 뒤에는 깨끗하다.
+  review:ui_design_mismatch)
+    if [[ -f "$FAKE_LOG.design_mismatch" ]]; then
+      jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+    else
+      touch "$FAKE_LOG.design_mismatch"
+      jq -n '{summary:"x", blocking_findings:["design: src/components/reject-table.css creates a new table instead of design.reuse src/components/table.css"], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+    fi ;;
   review:review_blocks) jq -n '{summary:"x", blocking_findings:["missing case"], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   review:decision|review:is_decision) jq -n '{summary:"x", blocking_findings:["pricing rule unclear"], non_blocking_findings:[], needs_user_decision:true}' >"$out" ;;
   review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
