@@ -76,7 +76,7 @@
 - **비용 제한**: batch당 1회, 하루 `HM_HARVEST_AUTO_DAILY_MAX`회(기본 2), 동시 1개, 실행당 `HM_HARVEST_AUTO_BUDGET_USD`(기본 5, `unlimited`면 상한 없음, sync와 공용, Claude만)
 - **재귀 방지**: 자동 실행 세션은 `HM_HARVEST_RUNNING=1`·`HM_INTERNAL_SESSION=1`로 표시되어 그 안에서 다시 harvest를 띄우거나 수집되지 않습니다
 - **제거도 개선입니다**: 없는 경로·명령을 가리키거나 코드와 모순되는 줄, 교정을 유발한 규칙, 여러 파일에 반복된 지시, 사용 0회 자산을 제거 후보로 봅니다("최근 재발 없음"은 제거 근거가 아닙니다). 무인 실행은 줄 단위 제거까지만 draft PR로 내고, 파일·관리 생성물 삭제는 사람에게 넘깁니다. 개인 지침 블록의 자동 규칙은 블록 밖에 같은 문구가 생기면(`auto-apply.sh duplicates`) 되돌립니다
-- **검사 개선안**: 무인 실행은 대상 저장소의 검사·빌드를 돌릴 수 없어 검사 증명을 만들지 못합니다. 그래서 검사 개선안은 적용하지 않고 근거 커밋과 검사 초안만 보고한 뒤 `left_for_user`로 끝내 batch를 수동 `/harvest`로 넘깁니다
+- **검사 개선안**: 무인 실행은 대상 저장소의 검사·빌드를 돌릴 수 없어 검사 증명을 만들지 못합니다. 그래서 검사 개선안은 적용하지 않고 근거 커밋과 검사 초안만 보고합니다(PR이 열리면 본문 `## 사람이 할 검사 승격` 절). 이것 때문에 batch를 남기지 않고 나머지 개선안을 처리한 뒤 검토 완료로 표시합니다 — git 근거는 매 회차 다시 나오므로 batch를 남기면 무인 harvest가 계속 멈춥니다. 검사 승격은 사람이 수동 `/harvest`로 진행합니다
 - **기록**: `~/.ai-harness/harvest-auto/runs.jsonl`에 `started`/`finished`/`skipped`(사유), 결과(`improved`·`partial`(sync 일부 적용)·`no-change`·`left_for_user`·`failed`), 비용, PR URL을 남기고, 실행별 출력은 `logs/`(최근 50개)에 둡니다. `scripts/harvest-auto.sh runs`로 최근 기록을 봅니다
 
 `/harvest`는 batch와 30/90일 baseline을 분리해 비교한 뒤 아래 중 하나를 결론으로 남깁니다.

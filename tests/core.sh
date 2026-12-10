@@ -526,7 +526,7 @@ assert_contains "$HARVEST_CONTENT" "## 규칙 → 강제 수단" "harvest keeps 
 assert_contains "$HARVEST_CONTENT" "검사·lint·CI가 강제하는 불변식과 같은 내용의 문장 규칙" "prose rules duplicated by a check are removal candidates"
 assert_contains "$HARVEST_CONTENT" "검사 개선안(빌드·CI·검사 스크립트를 바꾸는 PR)에는 \`--first-pass\`를 주지 않는다" "check proposals stay out of auto-merge"
 assert_contains "$HARVEST_CONTENT" "검사 개선안을 적용하지 않는다" "unattended harvest does not apply check proposals"
-assert_contains "$(awk '/검사 개선안을 적용하지 않는다/' "$ROOT/skills/harvest/SKILL.md")" "\`left_for_user\`" "unattended check proposals end as left_for_user"
+assert_contains "$(awk '/검사 개선안을 적용하지 않는다/' "$ROOT/skills/harvest/SKILL.md")" "\`left_for_user\`로 끝내거나 \`mark-reviewed\`를 미루지 않는다" "unattended check proposals do not hold the batch"
 REVIEWER_CONTENT="$(<"$REVIEWER_AGENT")"
 assert_contains "$REVIEWER_CONTENT" "검사 증명" "harvest reviewer judges check proofs"
 assert_contains "$REVIEWER_CONTENT" "과거 실수 커밋에서 실패한 출력" "reviewer knows proof 1"

@@ -23,7 +23,7 @@ description: 에이전트 활동 기록 기반 하네스 자동 개선. 축적�
 - 페르소나(`.claude/agents/`)·커맨드 등 **`.claude/` 아래 파일은 Edit/Write로 고칠 수 없다** — Claude Code가 보호 경로로 막는다. 고친 전체 내용을 저장소 안의 임시 경로(`.ai-harness-stage/<이름>`)에 Write한 뒤 `$ROOT/scripts/place-claude-file.sh --root . --from .ai-harness-stage/<이름> --to .claude/<경로>`로 옮긴다. settings·hook은 이 경로로도 바꿀 수 없으니 개선안 보고로 남긴다.
 - PR 본문 파일도 `.ai-harness-stage/`에 쓴다 — 데이터 디렉토리(`~/.ai-harness`)는 쓰기가 막혀 있다. 이 경로는 커밋하지 않으며 worktree와 함께 지워진다.
 - **제거도 같은 draft PR로 낸다** — 단 **줄 단위 제거**(규칙 한 줄, 문서의 낡은 문장·표 행)만이다. 파일 삭제(문서·워크플로·페르소나 통째)와 관리 생성물(`harness.json`의 `managed_files`) 제거는 `left_for_user`로 남긴다 — 사람이 `/harness-init`의 `exclude`로 처리해야 다음 동기화가 되살리지 않는다.
-- 허용 명령으로는 대상 저장소의 검사·빌드를 돌릴 수 없어 7단계 검사 증명을 만들 수 없다. 그래서 무인 실행은 검사 개선안을 적용하지 않는다 — 근거 커밋 해시와 검사 초안(명령·판정할 불변식·실패 메시지)을 보고하고 `left_for_user`로 끝내며 `mark-reviewed`하지 않는다 — batch가 남아 사람이 `/harvest`로 이어받는다.
+- 허용 명령으로는 대상 저장소의 검사·빌드를 돌릴 수 없어 7단계 검사 증명을 만들 수 없다. 그래서 무인 실행은 검사 개선안을 적용하지 않는다 — 근거 커밋 해시와 검사 초안(명령·판정할 불변식·실패 메시지)을 보고만 한다(다른 개선안으로 PR을 열면 본문 `## 사람이 할 검사 승격` 절에, 아니면 결과 줄 이유에). 이것 때문에 `left_for_user`로 끝내거나 `mark-reviewed`를 미루지 않는다 — git 근거는 매 회차 같은 12개월 이력에서 다시 나오므로, batch를 남기면 같은 검사 개선안이 다음 무인 실행마다 batch를 다시 멈춘다. 나머지 개선안은 평소대로 처리하고 `mark-reviewed`한다.
 - 변경을 적용한 뒤 커밋 전에 **6.5단계 독립 검토**를 `git diff`로 돌린다. 사람이 PR을 보기 전에 문구가 근거보다 넓은 개선안을 거르는 단계다.
 - 마지막 출력은 결과 한 줄(`improved <PR URL>` / `no-change <이유>` / `left_for_user <이유>`).
 
