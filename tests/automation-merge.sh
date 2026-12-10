@@ -1188,7 +1188,55 @@ assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after the backoff hours print
 assert_eq "2" "$(amr_calls)" "the review runs again once the backoff hours have passed"
 assert_eq "$(amr_pr 607)|$AMR_HE2|default" "$(cat "$AM_MERGED")" "and a passing retry merges"
 assert_eq "" "$(ls -A "$AMU/tmp")" "temporary review directories are removed"
-unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 pass "a review retry waits during the usage backoff without spending a retry"
+
+# (e3) 마지막 시도 뒤 로그인 만료로 끝난 무인 실행이 있으면 기다리되, 그 뒤 다른 실행이 정상으로 끝났거나(다시 로그인)
+# 그 기록이 HM_LLM_BACKOFF_HOURS보다 오래되면 다시 리뷰한다 — 재로그인 뒤 영원히 기다리지 않는다.
+amr_start e3
+AMR_HE3="$(amu_pr 608)"
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(AMR_BACKOFF=5 amr_enqueue 608 "$AMR_HE3")" "PR 608 waits on an error"
+mkdir -p "$AM_DATA/issue-auto"
+AMR_NOW="$(date -u +%s)"
+amr_iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+jq -cn --arg at "$(amr_iso $((AMR_NOW + 60)))" '{at:$at,event:"finished",reason:"auth_expired"}' >>"$AM_DATA/issue-auto/runs.jsonl"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after a login expiry prints nothing"
+assert_eq "1" "$(amr_calls)" "the review is not retried while the login is still expired"
+assert_eq "0|true" "$(amr_p 608 '"\(.review_retries)|\(.review_pending)"')" "waiting on a login expiry does not count as a retry"
+jq -cn --arg at "$(amr_iso $((AMR_NOW + 120)))" '{at:$at,event:"finished",reason:""}' >>"$AM_DATA/issue-auto/runs.jsonl"
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after a later run finished normally prints nothing"
+assert_eq "2" "$(amr_calls)" "the review is retried once a later unattended run finished after the login expiry"
+assert_eq "$(amr_pr 608)|$AMR_HE3|default" "$(cat "$AM_MERGED")" "and a passing retry after re-login merges"
+amr_start e4
+AMR_HE4="$(amu_pr 609)"
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(AMR_BACKOFF=5 amr_enqueue 609 "$AMR_HE4")" "PR 609 waits on an error"
+pend="$(am_pfile "$(amr_pr 609)")"
+jq '.review_at = "2026-01-01T00:00:00Z"' "$pend" >"$pend.tmp" && mv "$pend.tmp" "$pend"
+mkdir -p "$AM_DATA/issue-auto"
+jq -cn '{at:"2026-01-02T00:00:00Z",event:"finished",reason:"auth_expired"}' >>"$AM_DATA/issue-auto/runs.jsonl"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after an old login expiry prints nothing"
+assert_eq "2" "$(amr_calls)" "a login expiry older than the backoff hours does not hold the retry forever"
+assert_eq "$(amr_pr 609)|$AMR_HE4|default" "$(cat "$AM_MERGED")" "the retry after an old login expiry merges"
+pass "a review retry waits on a login expiry only until it recovers"
+
+# (e5) 휴지가 다른 무인 실행 때문에 이어져도 기다린 시간이 병합 대기 시간(wait_hours)을 넘으면 마지막 원인으로 사람에게 넘긴다.
+amr_start e5
+AMR_HE5="$(amu_pr 610)"
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(AMR_BACKOFF=5 amr_enqueue 610 "$AMR_HE5")" "PR 610 waits on an error"
+pend="$(am_pfile "$(amr_pr 610)")"
+jq '.review_at = "2026-01-01T00:00:00Z"' "$pend" >"$pend.tmp" && mv "$pend.tmp" "$pend"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",reason:"usage_limit"}' >>"$AM_DATA/harvest-auto/runs.jsonl"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep that gives up a long wait prints nothing"
+assert_eq "1" "$(amr_calls)" "no review runs during the backoff"
+assert_eq "0" "$(am_pending)" "the entry is dropped once the wait exceeds wait_hours"
+assert_eq "auto_merge_skipped|independent_review_error:error" "$(am_runs '[.[] | select(.event == "auto_merge_skipped")] | last | "\(.event)|\(.reason)"')" "the give-up names the last cause"
+assert_eq "" "$(cat "$AM_MERGED")" "a PR whose review never passed is never merged"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+pass "a review retry gives up once the wait exceeds wait_hours"
 
 finish_tests

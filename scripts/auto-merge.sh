@@ -847,14 +847,27 @@ sweep_revalidate() { # file
 }
 
 # review_pending(#1058): 독립 리뷰가 일시 오류로 판정을 못 낸 PR을 다시 리뷰한다. sweep_one이 호스트 상태(열림·대상 브랜치·이 실행·
-# 사람 활동·충돌)를 확인한 뒤 부른다. 사용량 한도 휴지 중이거나, 마지막 시도 뒤 로그인 만료로 끝난 무인 실행이 있거나, 자기 마지막
-# 오류가 한도·로그인 만료이고 그 뒤로 HM_LLM_BACKOFF_HOURS가 지나지 않았으면 아무것도 하지 않고 기다린다(재시도 횟수를 쓰지 않는다).
+# 사람 활동·충돌)를 확인한 뒤 부른다. 사용량 한도 휴지 중이거나, 마지막 시도 뒤 로그인 만료로 끝난 무인 실행이 아직 회복되지 않았거나(auth_wait),
+# 자기 마지막 오류가 한도·로그인 만료이고 그 뒤로 HM_LLM_BACKOFF_HOURS가 지나지 않았으면 기다린다(재시도 횟수를 쓰지 않는다).
+# 기다린 시간이 병합 대기 시간(wait_seconds)을 넘으면 independent_review_error:<마지막 원인>으로 사람에게 넘긴다.
 # 호스트 head가 바뀌었거나 뒤처졌으면 새 head로 처음부터 다시 판정한다(내용 판정·독립 리뷰 모두, 뒤처짐은 update_branch 규칙).
 # 재시도는 REVIEW_RETRY_MAX회까지이고 마지막 재시도도 일시 오류면 independent_review_error:<원인>으로 사람에게 넘긴다.
 # 결과: 0이면 리뷰 통과 — 대기열 항목을 갱신했고 RETRY_HEAD(호스트가 지금 가리키는 head)로 같은 sweep의 CI·병합 단계를 이어 간다.
 # 1이면 이번 sweep은 여기서 끝 — 처리가 끝났으면 사유(리뷰 탈락·재시도 포기는 이미 기록해 "recorded")를, 기다리면 아무것도 출력하지 않는다.
 RETRY_HEAD=""
-sweep_retry_review() { # file host_status_json
+# 마지막 시도($1) 뒤 무인 실행이 로그인 만료로 끝났고 아직 회복하지 않았으면 참. 회복은 그 뒤 다른 이유로(정상 포함) 끝난 무인 실행이
+# 있거나, 로그인 만료 기록이 $2시간보다 오래된 것으로 본다 — 다시 로그인한 뒤 다른 무인 실행이 없어도 영원히 기다리지 않는다.
+auth_wait() { # since hours
+  local since="$1" hours="$2" cutoff="" f="" last=""
+  [[ -n "$since" ]] && (( hours > 0 )) || return 1
+  cutoff="$(epoch_iso $(( $(date -u +%s) - hours * 3600 )))"
+  [[ ! "$cutoff" > "$since" ]] || since="$cutoff"
+  last="$(while IFS= read -r f; do [[ ! -f "$f" ]] || cat "$f"; done < <(hm_unattended_runs_files) \
+    | jq -Rrn --arg since "$since" \
+      '[inputs | fromjson? | objects | select(.event == "finished" and (.at // "") >= $since)] | sort_by(.at) | last | .reason // empty' 2>/dev/null)"
+  [[ "$last" == auth_expired ]]
+}
+sweep_retry_review() { # file host_status_json wait_seconds
   local item="" project="" scope="" pr="" head="" repo="" base="" url="" acc="" now_head="" behind="" src="" fresh="" key=""
   local retries=0 err="" tried_at="" hours="" grc=0 hold=1 rejudge=0 update=0
   RETRY_HEAD="" JUDGE_TMP=""
@@ -867,10 +880,12 @@ sweep_retry_review() { # file host_status_json
   err="$(jq -r '.review_error // empty' <<<"$item")"; tried_at="$(jq -r '.review_at // .at // empty' <<<"$item")"
   hours="${HM_LLM_BACKOFF_HOURS:-5}"; [[ "$hours" =~ ^[0-9]{1,6}$ ]] || hours=5
   hours=$((10#$hours))
-  if hm_in_usage_backoff "$hours"; then return 1; fi
-  if [[ -n "$tried_at" ]] && hm_auth_expired_since "$tried_at"; then return 1; fi
-  if [[ "$err" == usage_limit || "$err" == auth_expired ]] && (( hours > 0 )); then
-    (( $(date -u +%s) - $(iso_epoch "$tried_at" || echo 0) >= hours * 3600 )) || return 1
+  if hm_in_usage_backoff "$hours" || auth_wait "$tried_at" "$hours" \
+    || { [[ "$err" == usage_limit || "$err" == auth_expired ]] && (( hours > 0 )) \
+      && (( $(date -u +%s) - $(iso_epoch "$tried_at" || echo 0) < hours * 3600 )); }; then
+    # 휴지가 다른 무인 실행 때문에 계속 이어져도 병합 대기 시간(wait_hours)을 넘기면 마지막 원인으로 사람에게 넘긴다.
+    (( $(date -u +%s) - $(iso_epoch "$tried_at" || date -u +%s) <= ${3:-0} )) || echo "independent_review_error:${err:-error}"
+    return 1
   fi
   now_head="$(jq -r '.head // empty' <<<"$2")"
   behind="$(jq -r '.behind // false' <<<"$2")"
@@ -967,7 +982,7 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   [[ "$(jq -r '.mergeable // "unknown"' <<<"$st")" != conflicting ]] || { echo "conflict"; return; }
   # 리뷰를 통과하기 전에는 병합 단계로 가지 않는다. 통과하면 같은 sweep에서 CI·병합 단계로 이어 간다.
   if [[ "$review_pending" == true ]]; then
-    sweep_retry_review "$1" "$st" || return
+    sweep_retry_review "$1" "$st" "$wait_s" || return
     head="$RETRY_HEAD" age=0
   fi
   # 기준 브랜치에 뒤처져 병합할 수 없으면(브랜치 보호가 최신 브랜치를 요구) 갱신하고 새 head로 다시 판정한다(#916).
