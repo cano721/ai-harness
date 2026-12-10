@@ -33,8 +33,6 @@ def has_coverage($k): ((.coverage // []) | index($k)) != null;
 # 보관 정책상 재추출되지 않으므로 집계 때 캐시 제외 입력으로 맞춘다.
 def tok_in_norm: if .src=="codex" and (has_coverage("context") | not)
   then ([(.tok_in // 0) - (.cache_read // 0), 0] | max) else (.tok_in // 0) end;
-def median: sort | if length==0 then null else .[length/2 | floor] end;
-def ratio_pct($a; $b): if $b==0 then "-" else "\($a*100/$b | round)% (\($a)/\($b))" end;
 def implementation_persona: test("(developer|implementer|test-engineer)$");
 
 . as $all

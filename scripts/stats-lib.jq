@@ -1,4 +1,4 @@
-# stats.jq·stats-export.jq 공용 정의. 리포트와 export가 같은 세션·같은 코드 편집 판정을 쓰게 한 곳에 둔다.
+# stats.jq·stats-export.jq·stats-runs.jq 공용 정의. 리포트와 export가 같은 세션·같은 코드 편집 판정을 쓰게 한 곳에 둔다.
 
 # 자동 harvest가 띄운 내부 세션은 프로젝트 작업이 아니므로 신호·사용량 통계에서 뺀다.
 def report_session($cutoff; $until; $project):
@@ -18,3 +18,7 @@ def code_file:
     and ($p | test("(^|/)(\\.ai-harness|\\.claude|scratchpad|memory)/") | not)
     and ($name | test("\\.(md|yml|yaml|json|toml|properties|gradle|kts|lock)$") | not)
     and ($name | test("^(dockerfile|jenkinsfile)(\\..+)?$|\\.(dockerfile|jenkinsfile)$") | not);
+
+# 짝수 개면 위쪽 값을 고른다.
+def median: sort | if length==0 then null else .[length/2 | floor] end;
+def ratio_pct($a; $b): if $b==0 then "-" else "\($a*100/$b | round)% (\($a)/\($b))" end;

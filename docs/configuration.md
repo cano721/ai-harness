@@ -127,7 +127,7 @@ HM_IMPACT_HINT_DAYS=30
 
 ## 덮어도 계속 돌리기 keep-awake (macOS, 선택)
 
-러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
+러너가 도는 동안, 그리고 무인 자동화(issue-auto·harvest-auto 등)를 켜 둔 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
 
 ```bash
 bash <plugin>/scripts/setup.sh keep-awake install   # 설치
@@ -137,9 +137,9 @@ bash <plugin>/scripts/setup.sh keep-awake remove    # 제거
 
 - **왜 pmset인가**: `caffeinate`는 열린 덮개에서의 유휴 잠자기만 막고, 덮개를 닫을 때의 잠자기(외부 모니터 없이)는 막지 못합니다. 이것은 root 권한이 필요한 `pmset -a disablesleep 1`로만 막을 수 있습니다.
 - **허용 범위**: `install`이 `/etc/sudoers.d/ai-harness-keep-awake`에 `/usr/bin/pmset -a disablesleep 0`과 `/usr/bin/pmset -a disablesleep 1` 두 명령만 비밀번호 없이 허용하는 규칙을 둡니다. `visudo -cf`로 먼저 검증하고 통과할 때만 0440 root:wheel로 설치합니다. 첫 줄 `# ai-harness:managed keep-awake`가 표식이며, 표식 없는 같은 이름 파일은 건드리지 않습니다.
-- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`, 모두 끝나면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다.
-- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌아도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리합니다.
-- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다. sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
+- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`을 겁니다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent `com.ai-harness.backfill`이 등록돼 있으면 유지합니다 — 자동화의 새 러너는 이 정기 실행이 띄우므로, 잠들면 덮개를 열 때까지 자동화가 멈추기 때문입니다. 둘 다 아니면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다. `status` JSON의 `runners`는 살아 있는 러너 수, `scheduled`는 자동화 유지 조건(설정 켬 + 정기 실행 등록)이 맞는지를 보입니다.
+- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌거나 자동화가 켜져 있어도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리하고, 그때도 러너나 자동화로 유지할 이유가 있으면 새 부팅 기준으로 다시 기록하고 겁니다.
+- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다(`idle`은 러너도 자동화 유지 조건도 없을 때, `orphan`은 이전 부팅의 기록을 정리했을 때). sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
 - **제거**: `setup.sh keep-awake remove`가 켜 둔 설정을 되돌리고 LaunchAgent와 표식 있는 sudoers 조각을 지웁니다.
 - 고르지 않으면 sudoers·LaunchAgent·`pmset` 호출이 전혀 생기지 않습니다. Linux·Windows는 지원하지 않는다는 안내만 냅니다.
 

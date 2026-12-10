@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# macOS opt-in: 러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 `pmset -a disablesleep 1`을 걸고, 끝나면 되돌린다.
+# macOS opt-in: 러너가 도는 동안, 또는 무인 자동화(issue-auto·harvest-auto 등)가 켜져 있고 정기 실행(backfill LaunchAgent)이
+# 등록돼 있는 동안 노트북 덮개를 닫아도 잠들지 않게 `pmset -a disablesleep 1`을 걸고, 둘 다 아니면 되돌린다.
+# 자동화의 새 러너는 정기 tick이 띄우므로, 러너가 0이라고 잠들면 덮개를 열 때까지 자동화가 멈춘다.
 # caffeinate는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 pmset disablesleep을 쓴다. 권한은 사용자가 고를 때만
 # 이 두 명령만 허용하는 sudoers 조각(visudo 검증·0440 root:wheel)으로 준다. 조각이 곧 opt-in 표식이다 — 없으면 아무것도 하지 않는다.
-# LaunchAgent가 60초마다·로그인 때 tick을 불러 살아 있는 러너 수로 상태를 다시 맞춘다(러너 템플릿은 건드리지 않는다).
+# LaunchAgent가 60초마다·로그인 때 tick을 불러 살아 있는 러너 수와 자동화 설정으로 상태를 다시 맞춘다(러너 템플릿은 건드리지 않는다).
+# 배터리 하한·과열이면 어느 유지 사유든 되돌린다.
 # ai-harness가 켠 1만 소유 기록(owner.json)으로 표시해 끈다 — 다른 도구가 켠 1은 건드리지 않는다.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
 usage: keep-awake.sh status | install | remove | tick
-  status   설치 여부·현재 SleepDisabled·소유 기록·살아 있는 러너 수를 JSON 한 줄로 낸다 (파일을 만들지 않음)
+  status   설치 여부·현재 SleepDisabled·소유 기록·살아 있는 러너 수·자동화 유지 여부(scheduled)를 JSON 한 줄로 낸다 (파일을 만들지 않음)
   install  sudoers 조각(pmset -a disablesleep 0|1만 허용)을 visudo 검증 뒤 설치하고 LaunchAgent를 등록한다 (sudo 비밀번호 필요)
   remove   켜 둔 disablesleep을 되돌리고 LaunchAgent와 ai-harness가 설치한 sudoers 조각을 지운다
-  tick     살아 있는 러너 수로 disablesleep을 다시 맞춘다 (LaunchAgent가 60초마다·로그인 때 부른다)
+  tick     러너가 있거나 무인 자동화가 켜져 있고 backfill LaunchAgent가 있으면 disablesleep 1을 유지하고, 아니면 되돌린다
+           (배터리 하한·과열이면 되돌림. LaunchAgent가 60초마다·로그인 때 부른다)
 EOF
   exit 2
 }
@@ -96,6 +100,13 @@ count_runners() {
   echo "$n"
 }
 
+# 무인 자동화가 켜져 있고 정기 실행(backfill LaunchAgent)이 등록돼 있으면 참.
+# 플래그 목록은 backfill-due.sh의 LLM 단계 판정식과 같게 유지한다 — 한쪽을 바꾸면 다른 쪽도 바꾼다.
+scheduled_active() {
+  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" || "${HM_ISSUE_AUTO:-0}" == "1" ]] || return 1
+  [[ -f "$AGENTS_DIR/com.ai-harness.backfill.plist" ]]
+}
+
 set_sleep() { # 0|1 → sudo -n 성공이면 0. 실패하면 sudo-denied를 남긴다.
   if sudo -n "$PMSET" -a disablesleep "$1" >/dev/null 2>&1; then return 0; fi
   log_line "sudo-denied disablesleep $1"
@@ -123,14 +134,19 @@ command_tick() {
   st="$(sudoers_state 0)"
   [[ "$st" == absent || "$st" == foreign ]] && return 0
   runners="$(count_runners)"
-  value="$(sleep_disabled)"
-  if ((runners > 0)); then
+  if ((runners > 0)) || scheduled_active; then
     r="$(hold_reason)"
     if [[ -n "$r" ]]; then
       IFS=$'\t' read -r reason detail <<<"$r"
       release "$reason" "$detail"
       return 0
     fi
+    # 재부팅 전 기록이 남아 있으면 정리한 뒤 이 부팅 기준으로 다시 건다.
+    if [[ -f "$OWNER" ]]; then
+      boot="$(jq -r '.boot // ""' "$OWNER" 2>/dev/null || true)"
+      [[ "$boot" == "$(boot_id)" ]] || release orphan
+    fi
+    value="$(sleep_disabled)"
     [[ "$value" == 0 ]] || return 0 # 이미 1: 우리가 켰으면 유지, 남이 켰으면 기록하지 않는다
     # 기록을 먼저 쓴다 — 켠 직후 죽어도 다음 tick이 기록을 보고 정리한다.
     mkdir -p "$KA_DIR"
@@ -144,17 +160,18 @@ command_tick() {
 }
 
 command_status() {
-  local st installed=false agent=false sd=null owned=false last=""
+  local st installed=false agent=false sd=null owned=false last="" scheduled=false
   st="$(sudoers_state 0)"
   [[ "$st" == absent || "$st" == foreign ]] || installed=true
   [[ -f "$PLIST" ]] && agent=true
   [[ -f "$OWNER" ]] && owned=true
+  scheduled_active && scheduled=true
   [[ "$installed" == true ]] && sd="$(sleep_disabled)"
   [[ -f "$LOG" ]] && last="$(grep -Eo 'reason=[a-z-]+' "$LOG" | tail -n 1 | cut -d= -f2 || true)"
   jq -cn --arg platform "$PLATFORM" --argjson installed "$installed" --argjson agent "$agent" --argjson sd "$sd" \
-    --argjson owned "$owned" --argjson runners "$(count_runners)" --arg last "$last" \
+    --argjson owned "$owned" --argjson runners "$(count_runners)" --argjson scheduled "$scheduled" --arg last "$last" \
     '{name:"keep-awake", platform:$platform, installed:$installed, agent:$agent,
-      sleep_disabled:(if $sd == null then null else ($sd == 1) end), owned:$owned, runners:$runners,
+      sleep_disabled:(if $sd == null then null else ($sd == 1) end), owned:$owned, runners:$runners, scheduled:$scheduled,
       last_reason:(if $last == "" then null else $last end)}'
 }
 
