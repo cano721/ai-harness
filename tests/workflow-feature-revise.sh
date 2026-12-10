@@ -84,6 +84,23 @@ FAKE_CHECK="$JOBS_CHECK" PATH="$JOBS_CPU:$PATH" driver resume
 assert_eq "0" "$DRIVER_RC" "an invalid HM_TEST_JOBS does not stop the run"
 assert_eq "6" "$(<"$JOBS_FILE")" "an invalid HM_TEST_JOBS falls back to the default (12 CPUs give 6)"
 assert_contains "$(<"$(run_dir)/progress.log")" "HM_TEST_JOBS in $DRIVER_TMP/data/config is not a positive integer" "an invalid HM_TEST_JOBS is reported once in the log"
+# C7·C8(#1041): 러너 환경의 HM_TEST_JOBS(이슈 감시 worker가 칸마다 나눠 넘긴다)가 config보다 먼저다.
+# 환경 값이 1 이상 정수가 아니면 로그 한 줄을 남기고 config, config도 없으면 기본값으로 돌아간다.
+jobs_env_case() { # $1=이름 $2=환경 값 $3=config 줄(빈 값=config 없음) $4=기대 값 $5=설명
+  new_driver_repo "$1"
+  printf '%s' "${3:+$3$'\n'}" >"$DRIVER_TMP/data/config"
+  FAKE_CHECK="$JOBS_CHECK" driver start --runtime codex --request "add feature"
+  say_in_claude "승인"
+  fake_ncpu 12
+  HM_TEST_JOBS="$2" FAKE_CHECK="$JOBS_CHECK" PATH="$JOBS_CPU:$PATH" driver resume
+  assert_eq "0:$4" "$DRIVER_RC:$(<"$JOBS_FILE")" "$5"
+}
+jobs_env_case check_jobs_env 3 'HM_TEST_JOBS=5' 3 "HM_TEST_JOBS in the runner env wins over the config"
+jobs_env_case check_jobs_env_zero_pad 03 'HM_TEST_JOBS=5' 3 "a zero-padded env HM_TEST_JOBS is read as an integer"
+jobs_env_case check_jobs_env_bad x 'HM_TEST_JOBS=5' 5 "an invalid env HM_TEST_JOBS falls back to the config"
+assert_contains "$(<"$(run_dir)/progress.log")" "HM_TEST_JOBS (env) is not a positive integer" "an invalid env HM_TEST_JOBS is reported in the log"
+jobs_env_case check_jobs_env_zero 0 'HM_TEST_JOBS=5' 5 "env HM_TEST_JOBS=0 falls back to the config"
+jobs_env_case check_jobs_env_noconf x '' 6 "an invalid env HM_TEST_JOBS without a config falls back to the default (12 CPUs give 6)"
 : >"$DRIVER_TMP/data/config"
 pass "the runner passes HM_TEST_JOBS to every check"
 

@@ -22,7 +22,7 @@
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
-# 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~4)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
+# 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~5)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
 # autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
@@ -41,12 +41,30 @@ PENDING_DIR="$IA_DIR/pending"
 # 이슈 감시 런은 칸마다 하나다(HM_ISSUE_AUTO_CONCURRENCY 칸, 최대 SLOT_MAX). 칸 1은 예전 이름 running.lock 그대로라 기본 1의 동작·기록이 같다.
 # lock은 이슈 감시 전용이라 자동 harvest·sync·autofix와 따로 돈다.
 RUN_LOCK="$IA_DIR/running.lock"
-SLOT_MAX=4
+SLOT_MAX=5
 WORK_TREES_DIR="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
 case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees" ;; esac
 RUNNER_REL=".ai-harness/workflows/workflow-driver.sh"
 # 0으로 시작하는 수(08·01000)는 bash 산술이 8진수로 읽으므로 받지 않는다.
 int_env() { local v="${!1:-}"; [[ "$v" =~ ^(0|[1-9][0-9]{0,8})$ ]] && printf '%s\n' "$v" || printf '%s\n' "$2"; }
+# 칸별 테스트 동시 실행 수(#1041): 칸이 여럿이면 칸마다 tests/run.sh가 전체 CPU 몫으로 돌지 않게 전체를 칸 수로 나눈다(최소 1).
+# 전체는 환경의 HM_TEST_JOBS(hm_load_config가 사용자 config에서 올린 값, 선행 0은 뗀다), 아니면 러너 기본값 max(1, min(ncpu/2, 6)).
+slot_test_jobs() {
+  local total="${HM_TEST_JOBS:-}" ncpu per
+  while [[ "$total" == 0* && "$total" != 0 ]]; do total="${total#0}"; done
+  if [[ ! "$total" =~ ^[1-9][0-9]*$ ]]; then
+    ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+    [[ "$ncpu" =~ ^[0-9]+$ ]] || ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    [[ "$ncpu" =~ ^[0-9]+$ ]] || ncpu="$(nproc 2>/dev/null || true)"
+    [[ "$ncpu" =~ ^[0-9]+$ ]] || ncpu=1
+    total=$((ncpu / 2))
+    ((total <= 6)) || total=6
+    ((total >= 1)) || total=1
+  fi
+  per=$((total / CONCURRENCY))
+  ((per >= 1)) || per=1
+  printf '%s\n' "$per"
+}
 # 하루 상한 '제한 없음'은 autofix·harvest와 같은 관례로 1000 이상이다.
 DAILY_UNLIMITED=1000
 derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다시 계산한다(설정을 다시 읽은 뒤에도 쓴다).
@@ -76,7 +94,7 @@ usage() {
   cat >&2 <<'EOF'
 usage:
   issue-auto.sh configure [--on|--off] [--repos <id,...>] [--action <id>=triage|pr|merge]... [--daily-max N|unlimited]
-                          [--concurrency 1-4] [--budget USD|unlimited] [--authors <id,...>] [--timeout-min N] [--ensure-labels]
+                          [--concurrency 1-5] [--budget USD|unlimited] [--authors <id,...>] [--timeout-min N] [--ensure-labels]
                                      # 설정을 ~/.ai-harness/config에 쓴다(인자 없으면 현재 값만 보여 준다)
   issue-auto.sh candidates [--project <id>]   # 읽기 전용 미리보기: 저장소마다 대상·제외와 사유(라벨·커서·코멘트를 쓰지 않음)
   issue-auto.sh run                  # tick 한 회차(HM_ISSUE_AUTO=1일 때): 동기화 → 후보 판정 → 빈 칸만큼 큐에서 실행
@@ -1060,7 +1078,7 @@ decision_text() { # $1=exit $2=run id
 
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
-  local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
+  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}'
   local -a args=()
@@ -1162,8 +1180,11 @@ command_worker() {
 
   if [[ -z "$fail" ]]; then
     head_before="$(git -C "$work_dir" rev-parse HEAD 2>/dev/null)"
+    # 동시 실행 1이면 실행 env를 예전 그대로 둔다(#1041).
+    jobs_env=()
+    ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
     (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
-      HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
+      ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
       if [[ -z "$RUNNER_ID" ]]; then
@@ -1452,7 +1473,7 @@ command_configure() {
         [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "--timeout-min은 1~99999 정수(분)입니다" >&2; exit 2; }
         set+=(HM_ISSUE_AUTO_TIMEOUT_MIN "$2") ;;
       --concurrency)
-        [[ "$2" =~ ^[1-4]$ ]] || { echo "--concurrency는 1~4 정수입니다(동시에 처리할 이슈 수)" >&2; exit 2; }
+        [[ "$2" =~ ^[1-5]$ ]] || { echo "--concurrency는 1~5 정수입니다(동시에 처리할 이슈 수)" >&2; exit 2; }
         set+=(HM_ISSUE_AUTO_CONCURRENCY "$2") ;;
       *) usage ;;
     esac
