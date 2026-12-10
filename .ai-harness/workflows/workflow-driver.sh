@@ -2245,6 +2245,9 @@ is_narrow_regression() {
   done
   ((narrow && !expect_jobs))
 }
+# 원격 CI 관문(#1065): 영역 이름만 적은 좁은 검사(--changed·--fast 없음)와 --changed 검사를 가른다.
+is_area_regression() { is_narrow_regression "$1" && [[ ! "$1" =~ [[:space:]]--(changed|fast)([[:space:]]|$) ]]; }
+is_changed_regression() { is_narrow_regression "$1" && [[ "$1" =~ [[:space:]]--changed([[:space:]]|$) ]]; }
 # 실패한 tests/run.sh 검사를 실패 영역만 한 번 다시 돌릴 명령(#981). 로그의 마지막 `# FAILED:` 줄에서 `(N passed)`를 뗀 낱말이
 # 모두 영역 이름 꼴일 때만 낸다 — 로그 내용이 명령으로 풀리지 않게 낱말을 검증한다. 다른 명령·옵션이 붙은 run.sh(--lint 등)는 빈 값.
 rerun_command() { # command log → 재실행 명령 또는 빈 값
@@ -2280,12 +2283,12 @@ failure_excerpt() { # log
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
   local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
-  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args
+  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args gate="local" area="" left=""
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
   eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
     | ($rc_source | reduce .[] as \$command ([]; if index(\$command) then . else . + [\$command] end)) as \$c
-    | \"has_passes=\" + (\$p | tostring) + \" cmds_json=\" + (\$c | tojson | @sh) + \" cmds=(\" + (\$c | map(@sh) | join(\" \")) + \")\"" "$STATE")"
+    | \"has_passes=\" + (\$p | tostring) + \" gate=\" + ((.policy.final_gate // \"local\") | @sh) + \" cmds_json=\" + (\$c | tojson | @sh) + \" cmds=(\" + (\$c | map(@sh) | join(\" \")) + \")\"" "$STATE")"
   # guard 실행(#710): 허용 목록 밖 검사 명령은 사람이 직접 승인한 Brief에서만 돌린다. 정책 승인·승인 없음이면 하나도 돌리지 않고 사람에게 넘긴다.
   if [[ "$GUARD_JSON" != null ]]; then
     local gaps
@@ -2297,6 +2300,13 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   for cmd in ${cmds[@]+"${cmds[@]}"}; do
     if is_full_regression "$cmd"; then full="$cmd"; break; fi
   done
+  # 원격 CI가 최종 관문이면 push한 커밋의 전체 회귀를 CI가 돈다. 같은 목록에 영역 이름 검사가 있으면 공용 파일 하나로
+  # 수십 영역까지 넓어지는 --changed는 로컬에서 돌리지 않는다(#1065). 영역 검사가 없으면 --changed가 유일한 테스트 근거라 돈다.
+  if [[ "$gate" == remote_ci && -z "$full" ]]; then
+    for cmd in ${cmds[@]+"${cmds[@]}"}; do
+      if is_area_regression "$cmd"; then area="$cmd"; break; fi
+    done
+  fi
   resolve_check_jobs
   tree=""
   for cmd in ${cmds[@]+"${cmds[@]}"}; do
@@ -2306,6 +2316,13 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       results+=" + [{command:\$rs_c$i, exit:0, tail:\"\", seconds:0, skipped:\"covered\", covered_by:\$rs_f$i}]"
       result_args+=(--arg "rs_c$i" "$cmd" --arg "rs_f$i" "$full")
       log "check skipped (covered by $full): $cmd"
+      continue
+    fi
+    if [[ -n "$area" ]] && is_changed_regression "$cmd"; then
+      results+=" + [{command:\$rs_c$i, exit:0, tail:\"\", seconds:0, skipped:\"remote_ci\", narrowed_to:\$rs_f$i}]"
+      result_args+=(--arg "rs_c$i" "$cmd" --arg "rs_f$i" "$area")
+      left+="$cmd"$'\n'
+      log "check left to remote CI (named areas ran locally: $area): $cmd"
       continue
     fi
     # 같은 트리에서 러너가 이미 통과시킨 같은 명령은 다시 돌리지 않는다(실패·트리를 바꾼 실행은 기록하지 않는다).
@@ -2371,7 +2388,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   else
     printf '[]\n' >"$RUN/$label.checks.json"
   fi
-  state_filter='.last_checks = $l' state_args=(--arg l "$label")
+  state_filter='.last_checks = $l | .checks_left_to_ci = ($lc | split("\n") | map(select(length > 0)))' state_args=(--arg l "$label" --arg lc "$left")
   if [[ -n "$passes" ]]; then
     state_filter=".check_passes = ((.check_passes // [])$passes | unique) | $state_filter"
     state_args+=("${pass_args[@]}")
@@ -2823,7 +2840,9 @@ final_gate() { # → 통과(또는 넓은 검사 없음)면 0, 실패면 finding
 
 # publish 프롬프트에 싣는 검사: 드라이버가 실제로 돌린 것과 원격 CI에 맡긴 것을 나눈다(#557).
 checks_ran_text() {
-  state 'if .policy.final_gate == "remote_ci" then "Checks the driver ran: " + (.checks | join(" ; "))
+  state 'if .policy.final_gate == "remote_ci" then (.checks_left_to_ci // []) as $left
+      | "Checks the driver ran: " + (.checks - $left | join(" ; "))
+      + (if ($left | length) > 0 then "\nChecks left to remote CI: " + ($left | join(" ; ")) else "" end)
       + (if (.final_checks // [] | length) > 0 then "\nFinal checks left to remote CI: " + (.final_checks | join(" ; ")) else "" end)
     else "Checks the driver ran: " + (.checks + (.final_checks // []) | join(" ; ")) end'
 }
