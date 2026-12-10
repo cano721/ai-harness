@@ -629,4 +629,48 @@ assert_contains "$(sed -n '2,14p' "$ROOT/scripts/impact.sh")" "--control" "impac
 assert_contains "$IMPACT_SKILL_CONTENT" "--control" "harness-impact mentions --control"
 pass "impact compare without --control is unchanged"
 
+# render (#872, scripts/impact-evidence.jq control_view): compare 결과에 control이 있을 때만 리포트에 대조군 보조 표를 싣는다. 표시값은 render가 jq로 미리 계산해
+# const CONTROL에 넣고, 경고만 있으면 한 줄 문구만, 없으면 null이다. 대조군은 리포트의 다른 부분을 바꾸지 않는다.
+ctl_render() { # name json-or-file → html 경로
+  local src="$2" html="$TEST_TMP/ctl-$1.html"
+  if [[ ! -f "$src" ]]; then printf '%s\n' "$src" >"$TEST_TMP/ctl-$1.json"; src="$TEST_TMP/ctl-$1.json"; fi
+  HARNESS_METRICS_DIR="$CTL_DATA" "$ROOT/scripts/impact.sh" render --data "$src" --out "$html" >/dev/null
+  printf '%s\n' "$html"
+}
+ctl_view() { sed -n 's/^const CONTROL = \(.*\);$/\1/p' "$1"; }
+ctl_rest() { grep -v -e '^const DATA = ' -e '^const CONTROL = ' "$1"; }
+CTL_HTML="$(ctl_render full "$CTL_JSON")"
+CTL_V="$(ctl_view "$CTL_HTML")"
+assert_eq "true false 23 2" "$(jq -r '"\(.rows | type == "array") \(has("warning")) \(.sessions) \(.projects)"' <<<"$CTL_V")" \
+  "report control view has rows and counts"
+assert_eq "60 30 30 false" "$(jq -r '.rows[] | select(.label == "세션 시간 (분, 중앙값) · claude-opus-5-5") | "\(.target) \(.control) \(.diff) \(.low_sample)"' <<<"$CTL_V")" \
+  "report control row carries target, control and diff"
+assert_eq "null true" "$(jq -r '.rows[] | select(.label == "세션 시간 (분, 중앙값) · claude-sonnet-5-5") | "\(.diff) \(.low_sample)"' <<<"$CTL_V")" \
+  "a model without diff is marked low_sample"
+assert_eq "6" "$(jq -r '.rows | length' <<<"$CTL_V")" "report control has three metrics per target model"
+case "$(cat "$CTL_HTML")" in *"$CTL_PROJ"/c*) fail "report must not carry control project paths" ;; esac
+CTL_NOCTL_HTML="$(ctl_render noctl "$(jq -c 'del(.control)' <<<"$CTL_JSON")")"
+assert_eq "null" "$(ctl_view "$CTL_NOCTL_HTML")" "report without control key embeds null"
+assert_eq "$(ctl_rest "$CTL_NOCTL_HTML")" "$(ctl_rest "$CTL_HTML")" "control changes only the DATA and CONTROL lines"
+assert_eq "null" "$(ctl_view "$(ctl_render plain "$CTL_PLAIN")")" "compare without --control renders CONTROL null"
+assert_eq "null" "$(ctl_view "$(ctl_render data "$IMPACT_DATA_FILE")")" "existing report data renders CONTROL null"
+pass "impact render shows control rows only when compare has control"
+
+CTL_LOW_HTML="$(ctl_render low "$CTL_LOW_JSON")"
+CTL_LOW_V="$(ctl_view "$CTL_LOW_HTML")"
+assert_eq "string false" "$(jq -r '"\(.warning | type) \(has("rows"))"' <<<"$CTL_LOW_V")" "a low-sample control renders a warning only"
+CTL_LOW_MSG="$(jq -r '.warning' <<<"$CTL_LOW_V")"
+assert_contains "$CTL_LOW_MSG" "5" "control warning names the session count"
+assert_contains "$CTL_LOW_MSG" "20" "control warning names the threshold"
+assert_eq "1" "$(printf '%s\n' "$CTL_LOW_MSG" | wc -l | tr -d ' ')" "control warning is one line"
+assert_eq "$(ctl_rest "$(ctl_render lownoctl "$(jq -c 'del(.control)' <<<"$CTL_LOW_JSON")")")" "$(ctl_rest "$CTL_LOW_HTML")" \
+  "a control warning changes only the DATA and CONTROL lines"
+HARNESS_METRICS_DIR="$CTL_DATA" "$ROOT/scripts/impact.sh" render --ab "$TEST_TMP/ab.json" --out "$TEST_TMP/ctl-ab.html" >/dev/null
+assert_eq "null" "$(ctl_view "$TEST_TMP/ctl-ab.html")" "A/B-only report renders CONTROL null"
+CTL_TPL="$(<"$ROOT/skills/harness-impact/report-template.html")"
+assert_contains "$CTL_TPL" "const CONTROL = /*__IMPACT_CONTROL__*/null;" "template has the control placeholder"
+assert_contains "$CTL_TPL" "대조군과 비교 (보조 지표)" "template draws the control table"
+assert_contains "$IMPACT_SKILL_CONTENT" "대조군 보조 표" "harness-impact says where the report shows the control"
+pass "impact render warns in one line on a small control group"
+
 finish_tests
