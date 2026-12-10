@@ -1184,6 +1184,26 @@ assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --p
 assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --project other)" "러너 런 없음" "--project drops runs of other repos"
 pass "stats runner run table"
 
+# review 워크플로는 inspect → classify로 가고 첫 라운드 판정은 classify outcome(blocking_findings*·no_blocking_findings*)에 남는다.
+RUNS_RV_DATA="$TEST_TMP/runs-rv-data"
+mkdir -p "$RUNS_RV_DATA/events"
+cp "$RUNS_DATA/events/claude-s1.jsonl" "$RUNS_RV_DATA/events/"
+write_run_state "$RUNS_RV_DATA" rv1 review "done" 2026-11-05T00:00:00Z "" '[
+  {"from":"inspect","outcome":"inspected","to":"classify"},
+  {"from":"classify","outcome":"blocking_findings_and_repair_authorized","to":"repair"},
+  {"from":"repair","outcome":"repaired","to":"re_review"},
+  {"from":"re_review","outcome":"no_blocking_findings","to":"done"}]'
+write_run_state "$RUNS_RV_DATA" rv2 review "done" 2026-11-06T00:00:00Z "" '[
+  {"from":"inspect","outcome":"inspected","to":"classify"},
+  {"from":"classify","outcome":"no_blocking_findings_and_delivery","to":"publish"}]'
+write_run_state "$RUNS_RV_DATA" rv3 review user_decision 2026-11-07T00:00:00Z "" '[
+  {"from":"inspect","outcome":"inspected","to":"classify"},
+  {"from":"classify","outcome":"blocking_findings_need_user_decision","to":"user_decision"}]'
+RUNS_RV_STATS="$(HARNESS_METRICS_DIR="$RUNS_RV_DATA" "$ROOT/scripts/stats.sh")" || fail "stats with review workflow runs exits 0"
+assert_contains "$RUNS_RV_STATS" "| review | 3 | 67% (2/3) | 33% (1/3) | 0% (0/3) | 0% (0/3) | 0 | - | 67% (2/3) |" "review workflow row counts first classify verdict"
+assert_contains "$RUNS_RV_STATS" "| 전체 | 3 |" "review workflow runs enter the total row"
+pass "stats runner run table counts review workflow classify verdicts"
+
 # worktree에서 돈 런도 events와 같은 저장소 이름으로 --project에 잡힌다: 살아 있는 worktree는 common-dir, 지운 worktree는 기록된 origin·git_common_dir.
 RUNS_WT_DATA="$TEST_TMP/runs-wt-data"
 RUNS_WT_SRC="$TEST_TMP/runs-wt-src/acme-wt"
