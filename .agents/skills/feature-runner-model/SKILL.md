@@ -15,7 +15,7 @@ The model is `tla/FeatureRunner.tla`. It checks every order of runner steps, age
 | `AutoApprovalSound` | Auto-policy approves only a brief with empty needs_human, no open_questions, and every completion condition mapped. | An unattended run ships a choice only a person may make. |
 | `WithinLimits` | attempts ≤ limits.max_repair_attempts, brief_rewrites ≤ max_brief_rewrites, base_syncs ≤ max_base_syncs. | A limit is exceeded silently. |
 | `RunnerStops` (liveness) | Every stretch in which the runner process runs ends: in a terminal node or by exiting to wait for a person. | The runner loops forever, burning model calls. |
-| `AcceptedReviseHonored` (known violation #966, separate config) | A revise the CLI answered with exit 0 sends the run back to the brief. | The person's change is dropped and the old brief is published. |
+| `AcceptedReviseHonored` | A revise the CLI answered with exit 0 sends the run back to the brief. | The person's change is dropped and the old brief is published. |
 
 ## Does my change touch the verified code?
 
@@ -26,11 +26,11 @@ Coverage at the sync commit (anchors survive line drift; search them with Grep).
 | `Approved` | `run_node()` `rn_approved`; `publish()` `approved`; `sync_base()` brief_hash compare; `approval)` case `a_approved` | 1911, 2768, 3364, 4938 |
 | `Brief` | `brief)` case: `.approval = null`, `state_defer '.brief_hash` | 4749-4893 (4876, 4885) |
 | `ApprovalNode` | `approval)` case (needs_human 4941, open_questions 4943, coverage gap 4945-4960, auto-policy 4964-4972, wait 4991-4996) | 4927-4998 |
-| `DeliverEnter` / `DeliverSessionEnd` / `DeliverFinish` | `deliver)` case, `take_revise_request()` | 5000-5038, 1343-1353 |
-| `Review` | `warn_late_revise_request()` call, `route_review()` | 5148, 1355-1363, 2502-2550 |
+| `DeliverEnter` / `DeliverSessionEnd` / `DeliverFinish` / `DeliverClose` / `DeliverLeave` | `deliver)` case (`REVISE_CLOSED` marker), `take_revise_request()`, `go()` marker removal | 5000-5038, 1343-1353 (#966 adds the marker and the last check after it) |
+| `Review` | `stop_on_late_revise_request()` call, `route_review()` | 5148, 1355-1363, 2502-2550 |
 | `Repair` | `repair)` case, `note_check_failure()` | 5376-5430, 2135-2156 |
 | `Publish` / `RemoteCI` / `Merge` / `SyncBase` | `publish()`, `remote_ci()`, `merge()`, `sync_base()` | 2756-2778, 2902-2990, 3167-3290, 3357-3460 |
-| `PersonRevises*` / `PersonApproves` | `revise)` command; `approve)` command, `record_approval()` | 6287-6346; 6362, 2377 |
+| `PersonRevises*` / `ReviseRecheck` / `PersonApproves` | `revise)` command (marker, mv withdraw, `revise-request.dropped` id); `approve)` command, `record_approval()` | 6287-6346; 6362, 2377 |
 | graph | `templates/implement-feature/references/feature-delivery-graph.json` `transitions`, `limits` | whole file |
 
 Run `git diff 307a262..HEAD -- templates/workflow-driver/workflow-driver.sh templates/implement-feature/references/feature-delivery-graph.json` and check whether a hunk falls in a row above. If none does, the model still describes the code; stop here.
@@ -43,7 +43,7 @@ Needs a JDK (11+) and `tla2tools.jar` from the TLA+ release `v1.8.0` (`https://g
 export TLA2TOOLS=~/.cache/tla2tools.jar
 bash tla/check.sh                                 # auto approval, merge level — must pass (~3 s, 33,806 states)
 bash tla/check.sh tla/FeatureRunner-human.cfg     # human approval, no merge — must pass
-bash tla/check.sh tla/Finding-966-LateRevise.cfg  # known violation #966 — fails until #966 is fixed
+bash tla/check.sh tla/Finding-966-LateRevise.cfg  # #966 regression config — must pass
 bash tla/check.sh --mutations                     # every line must say DETECTED (~10 s)
 ```
 
@@ -59,9 +59,9 @@ For a counterexample, write its steps as runner events and replay them on the re
 
 If the replay does not show the bug, treat the model as wrong: fix the action, not the property. Never weaken a property or remove it from a config to make the check pass; a real bug stays reported in a `tla/Finding-<issue>-*.cfg` and an issue.
 
-## Known violation
+## Fixed finding #966
 
-`AcceptedReviseHonored` fails — issue #966. Deliver checks `revise-request.json` once after the session (`take_revise_request`, 5029), then runs `fp_now`, `checkpoint` and `go deliver ""` (5035-5038). A `revise` CLI call in that window writes the request, re-reads node=deliver/status=running, and exits 0 saying the run "returns to the brief" (6304-6316); review then deletes the request (`warn_late_revise_request`, 5148) and the run publishes the old brief. The comment above `warn_late_revise_request` knows of the window; the CLI's answer does not. When #966 is fixed, mirror the fix into the model, confirm `tla/Finding-966-LateRevise.cfg` passes, and move `AcceptedReviseHonored` into `tla/FeatureRunner.cfg`.
+`AcceptedReviseHonored` used to fail: a `revise` CLI call between deliver's post-session check and `go deliver ""` was answered with exit 0 while review dropped the request and the run published the old brief. The fix, mirrored in the model: deliver makes the marker `$RUN/revise-closed` after its checkpoint and only then checks the request a last time (`DeliverFinish` / `DeliverClose`); `go` removes the marker (`DeliverLeave`). The runner claims the request and the CLI withdraws it with `mv`, so exactly one wins. The CLI reads the marker before the state (`ReviseRecheck`); on a lost withdraw it answers exit 0 unless review moved the request to `revise-request.dropped` with the CLI's id. Review stops the run (incomplete) when a request is still there. `AcceptedReviseHonored` is in both main configs; `tla/Finding-966-LateRevise.cfg` stays as the regression config, and three mutations in `tla/FeatureRunner.mutations` cover the handshake.
 
 ## Sync commit
 
