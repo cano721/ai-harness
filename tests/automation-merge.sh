@@ -1239,4 +1239,61 @@ assert_eq "" "$(cat "$AM_MERGED")" "a PR whose review never passed is never merg
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 pass "a review retry gives up once the wait exceeds wait_hours"
 
+# AM-P(#1061) sweep --pr <url>: 그 PR 하나만 같은 lock·sweep_one·기록 흐름으로 처리한다. 이슈 감시 큐 worker가 관문 통과 직후 부른다.
+AM_DATA="$TEST_TMP/am-sweep-pr"
+export AM_PR_STATE_DIR="$TEST_TMP/am-sweep-pr-state" AM_PR_LOG="$TEST_TMP/am-sweep-pr-merged"
+mkdir -p "$AM_PR_STATE_DIR"
+amp() { HM_SYNC_AUTO_MERGE=1 am "$@"; }
+amp_pr() { printf 'https://github.com/acme/am/pull/%s' "$1"; }
+amp_merged() { cat "$AM_PR_LOG" 2>/dev/null; }
+am_sync_enqueue "$(amp_pr 51)" >/dev/null
+am_sync_enqueue "$(amp_pr 52)" >/dev/null
+am_state 51; am_state 52
+amp sweep --pr "$(amp_pr 51)"
+assert_eq "$(amp_pr 51)|$AM_SYNC_OK|squash" "$(amp_merged)" "AM-P1 sweep --pr merges only that PR"
+assert_eq "auto_merged" "$(jq -sr --arg pr "$(amp_pr 51)" '[.[] | select(.artifact == $pr)] | last | .event' "$AM_DATA/harvest-auto/runs.jsonl")" "AM-P1 the merge is recorded"
+assert_not_file "$(am_pfile "$(amp_pr 51)")"
+assert_file "$(am_pfile "$(amp_pr 52)")"
+assert_eq "0" "$(jq -sr --arg pr "$(amp_pr 52)" '[.[] | select(.artifact == $pr and (.event == "auto_merged" or .event == "auto_merge_skipped"))] | length' "$AM_DATA/harvest-auto/runs.jsonl")" "AM-P1 the other PR is untouched"
+pass "AM-P1 sweep --pr handles only the named PR"
+
+# AM-P2 CI 진행 중이면 기록·병합 없이 대기열에 남는다.
+am_sync_enqueue "$(amp_pr 53)" >/dev/null
+am_state 53 "$AM_SYNC_OK" '.ci = "pending"'
+: >"$AM_PR_LOG"
+amp sweep --pr "$(amp_pr 53)"
+assert_eq "" "$(amp_merged)" "AM-P2 pending CI does not merge"
+assert_file "$(am_pfile "$(amp_pr 53)")"
+assert_eq "0" "$(jq -sr --arg pr "$(amp_pr 53)" '[.[] | select(.artifact == $pr and (.event == "auto_merged" or .event == "auto_merge_skipped"))] | length' "$AM_DATA/harvest-auto/runs.jsonl")" "AM-P2 no conclusion is recorded"
+pass "AM-P2 sweep --pr leaves a PR with pending CI queued"
+
+# AM-P3 겹침: (a) sweep --pr 뒤 정기 sweep, (b) 다른 sweep이 lock을 쥔 동안 sweep --pr → 아무것도 안 함, 뒤의 정기 sweep이 병합. 병합은 1회.
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+: >"$AM_PR_LOG"
+am_sync_enqueue "$(amp_pr 54)" >/dev/null
+am_state 54
+amp sweep --pr "$(amp_pr 54)"
+amp sweep
+assert_eq "$(amp_pr 54)|$AM_SYNC_OK|squash" "$(amp_merged)" "AM-P3a a periodic sweep after sweep --pr does not merge again"
+: >"$AM_PR_LOG"
+am_sync_enqueue "$(amp_pr 55)" >/dev/null
+am_state 55
+mkdir -p "$AM_DATA/auto-merge/sweep.lock"
+printf '%s\n' "$$" >"$AM_DATA/auto-merge/sweep.lock/pid"
+amp sweep --pr "$(amp_pr 55)"
+assert_eq "" "$(amp_merged)" "AM-P3b sweep --pr does nothing while another sweep holds the lock"
+assert_file "$(am_pfile "$(amp_pr 55)")"
+find "$AM_DATA/auto-merge/sweep.lock" -depth -delete
+amp sweep
+amp sweep --pr "$(amp_pr 55)"
+assert_eq "$(amp_pr 55)|$AM_SYNC_OK|squash" "$(amp_merged)" "AM-P3b the periodic sweep merges once"
+pass "AM-P3 sweep --pr and the periodic sweep merge a PR once"
+
+# AM-P4 인자 오류는 usage(exit 2).
+rc=0; amp sweep --pr >/dev/null 2>&1 || rc=$?
+assert_eq "2" "$rc" "AM-P4 sweep --pr without a value"
+rc=0; amp sweep --x >/dev/null 2>&1 || rc=$?
+assert_eq "2" "$rc" "AM-P4 sweep with an unknown argument"
+pass "AM-P4 sweep rejects bad arguments"
+
 finish_tests

@@ -160,6 +160,8 @@ assert_contains "$(<"$FAKE_LOG.publish.prompt")" "결정 기록" "publish is tol
 DEC_RECORD="$(awk '$0 == "## 결정 기록" { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN_DIR/brief.md")"
 assert_contains "$(<"$FAKE_LOG.pr-body")" "$DEC_RECORD" "the runner copies the decision record unchanged into the PR body"
 assert_contains "$(<"$FAKE_LOG.pr-body")" "Closes #42" "the PR body closes the issue"
+assert_eq "Closes #42" "$(head -n 1 "$FAKE_LOG.pr-body")" "Closes #42 is the first line of the PR body (#1023)"
+assert_contains "$(tail -n +2 "$FAKE_LOG.pr-body")" "$(jq -r '.body' "$RUN_DIR/publish.out" | grep -v '^[[:space:]]*Closes #42[[:space:]]*$' | grep -m 1 .)" "the model body follows the Closes line"
 assert_eq "feat: add feature (#42)" "$(git -C "$DRIVER_REPO" log -1 --format=%s)" "the commit subject ends with the issue reference"
 assert_eq "false:feat/add-feature:https://example.test/pr/7" "$(run_state '"\(.issue.reference_missing):\(.publish.branch):\(.publish.pr_url)"')" "the issue reference, branch, and PR are recorded"
 assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(git -C "$DRIVER_REPO" rev-parse '@{upstream}')" "the work branch is pushed"
