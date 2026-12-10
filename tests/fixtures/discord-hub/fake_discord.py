@@ -25,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 LOCK = threading.Lock()
+# Gateway 스레드(heartbeat ACK)와 제어 요청 스레드가 같은 소켓에 쓴다. 조각 메시지 사이에 다른 데이터 프레임이 끼지 않게 송신을 묶는다.
+SEND_LOCK = threading.RLock()
 STATE = {"conn": 0, "sock": None, "seq": 0, "ack": True, "used": {}, "ids": 9000}
 ARGS = None
 
@@ -48,7 +50,8 @@ def frame(opcode, payload, fin=True):
 
 
 def send_json(sock, payload):
-    sock.sendall(frame(1, json.dumps(payload).encode("utf-8")))
+    with SEND_LOCK:
+        sock.sendall(frame(1, json.dumps(payload).encode("utf-8")))
 
 
 def dispatch(sock, kind, data):
@@ -200,10 +203,11 @@ class Handler(BaseHTTPRequestHandler):
             STATE["seq"] += 1
             raw = json.dumps(dict(body, op=0, s=STATE["seq"])).encode("utf-8")
             half = len(raw) // 2
-            sock.sendall(frame(1, raw[:half], fin=False))
-            sock.sendall(frame(9, b"ping-mid"))
-            time.sleep(0.05)
-            sock.sendall(frame(0, raw[half:]))
+            with SEND_LOCK:
+                sock.sendall(frame(1, raw[:half], fin=False))
+                sock.sendall(frame(9, b"ping-mid"))
+                time.sleep(0.05)
+                sock.sendall(frame(0, raw[half:]))
         elif path == "/_ctl/close":
             sock.sendall(frame(8, struct.pack(">H", int(body["code"]))))
             sock.close()
