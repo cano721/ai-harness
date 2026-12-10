@@ -92,3 +92,8 @@ as_host_repo() { # host/owner/repo → origin을 그 호스트 주소로 두고 
   git -C "$DRIVER_REPO" config remote.origin.url "https://$1.git"
   git -C "$DRIVER_REPO" config "url.$DRIVER_TMP/remote-$FAKE_SCENARIO.git.insteadOf" "https://$1.git"
 }
+# review(#895): 러너는 기준 쪽 문서에 그대로 있는 검사 명령만 실행한다. 가짜 scope가 AGENTS.md를 출처로 내는 명령(${FAKE_CHECK:-true})을 기준 커밋에 적는다.
+commit_review_doc() {
+  printf '%s\n' "${FAKE_CHECK:-true}" >"$DRIVER_REPO/AGENTS.md"
+  git -C "$DRIVER_REPO" add AGENTS.md && git -C "$DRIVER_REPO" commit -q -m docs
+}

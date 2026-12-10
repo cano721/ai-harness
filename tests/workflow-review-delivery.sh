@@ -13,6 +13,7 @@ REVIEW_GRAPH_TEMPLATE="$ROOT/templates/review/references/review-graph.json"
 rvd_run() {
   local scenario="$1" level="$2" request="${3:-review my work branch}" on_base="${4:-}" graph="${5:-}"
   new_driver_repo "$scenario"
+  commit_review_doc
   with_policy pr-only auto
   as_host_repo github.com/acme/app
   jq '.merge_policy = {base: "main", verify: ["target_ci"]}' "$DRIVER_REPO/.ai-harness/harness.json" >"$DRIVER_REPO/m.json" \
