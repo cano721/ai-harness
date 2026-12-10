@@ -1152,7 +1152,7 @@ ia_lost 404 "" full
 ia sync >/dev/null 2>&1
 assert_eq working "$(ia_rec 404 .status)" "sync keeps a resumable record working"
 assert_eq 0 "$(ia_resumes)" "sync never resumes"
-assert_eq 0 "$(grep -c '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null || true)" "sync logs no failure for a resumable record"
+assert_eq 0 "$(cat "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null | grep -c '"event":"finished"' || true)" "sync logs no failure for a resumable record"
 mkdir -p "$IA_DATA/harvest-auto"
 jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >"$IA_DATA/harvest-auto/runs.jsonl"
 ia run >/dev/null 2>&1
