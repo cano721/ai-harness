@@ -15,6 +15,12 @@ Answer in the language of the request.
 
 ## 1. Preflight — choose the target, stop rather than improvise
 
+**Surface first.** One repository can hold several product surfaces (an admin web, a customer web, a mobile web) with their own rules, token mode, and frame. Run `$ROOT/scripts/harness-manifest.sh design-surfaces --root .`; each line is `<id><TAB><label><TAB><aliases>` (aliases comma-separated).
+
+- **Lines printed**: match the request against each surface's `label` and `aliases` (and `id`). When none matches or more than one does, ask once which surface, listing the labels; when the user said not to ask, stop rather than guess. Then run `harness-manifest.sh design-system --root . --surface <id>` and use its lines everywhere below in place of the plain `design-system` output: `rules` decides the rule document, `tokens_mode` is how the tokens apply (for example `data-mode="<tokens_mode>"` on the root element), and `package` and `viewport` give the frame. Name the surface in the brief and the report.
+- **Do not mix** surfaces: never take one surface's rules, token mode, frame, siblings, or viewport into another surface's screen. A sibling screen counts only when it belongs to the same surface.
+- **Without `surfaces`** (no lines), skip this step; the path below is unchanged.
+
 | Input | Where | If missing |
 |---|---|---|
 | **Rule document** | The path the user gives; else manifest `design_system.rules` (`$ROOT/scripts/harness-manifest.sh design-system --root .` — `rules<TAB>repo<TAB><path>` is in this repository; `rules<TAB>product_repo<TAB><path>` is in the product repository, read only with `git -C <product> show <branch>:<path>` using the `product-repo` path and branch rule); else `.ai-harness/docs/frontend.md`/`ui.md` `## 디자인 점검`; else `docs/design-system.md`, `DESIGN.md`. If the manifest and `## 디자인 점검` name different paths, use the manifest and report the difference. Without `design_system`, the order is unchanged | If `design-system` warns that the product repository is missing (`harness.json: product_repo.path: ...`), fall through to the next step and say so in the report. With a Figma library or code tokens present, offer to extract a `draft` document with `design-system-builder` and say every score is against a draft. With neither, stop and offer `design-system-builder`. |
@@ -42,7 +48,7 @@ Before the brief, read `### 서비스` at the top of the rule document's `## 원
 
 Write a short brief and show it. Ask at most three questions, each with a recommended default, only for what the requirement and the rule document do not answer. When the user said not to ask, take the defaults and list them as assumptions.
 
-- **Target** from step 1, and where the screen will live (Figma file and page, or route and source path).
+- **Target** from step 1 (and the surface, when the manifest has `surfaces`), and where the screen will live (Figma file and page, or route and source path).
 - **Screen class** from `## 레이아웃` (list, detail, form, intro…). It fixes the skeleton.
 - **Siblings** from `## 형제 목록`. For Figma, look for their frames in the target file, then in the spec's file (planning files often hold the neighboring screens), then the code reference screen. For code, the sibling pages' source and the reference screen. The new screen matches them in the places the list names.
 - **Mode or theme** for each library collection with several modes, or each theme the token file defines, from the rule document or the spec.
@@ -89,7 +95,7 @@ build → independent audit → fix violations, highest deduction first → inde
 
 End with, in this order:
 
-1. Where the screen is: the Figma section link (`figma.com/design/<fileKey>/…?node-id=…`) and frames, or the route, the address of each state, and the files created or changed.
+1. The surface (`id` and `label`, and whether a label, an alias, or the user's answer chose it) when the manifest has `surfaces`. Where the screen is: the Figma section link (`figma.com/design/<fileKey>/…?node-id=…`) and frames, or the route, the address of each state, and the files created or changed.
 2. The final audit in the rubric's output contract, plus each round's score in one line (`1차 78 → 2차 88 → 3차 93`), and whether the audits were independent. `규칙 결정 필요` items are the union across all rounds, not only the last one.
 3. **Differences from the spec mockup** (when the spec is a mockup), using the design handoff kinds unchanged — Matched, Adjusted, Missing, Conflicting, Added without approval — plus a separate list of spec elements the design system has no component or token for.
 4. Gaps proposed as `제안 / …`, `자산 필요 / …` placeholders, skipped states with the reason, and `스펙 미정` choices, and service-level facts proposed for `### 서비스`.

@@ -6,7 +6,9 @@ set -euo pipefail
 #     guards(template-check·commit-issue-key·protected-push의 부분집합, 생략은 []), node_skills{policy_apply, story}(#798, plan 그래프 노드 스킬
 #     덮어쓰기, 둘 다 선택·비어 있지 않은 문자열)} — kind:"product"에서만, 켠 가드는 필요한 필드가 있어야 한다
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
-#   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768),
+#   두 종류 공통: design_system {rules, package, tokens, surfaces} — 디자인 규칙 문서·패키지·토큰 위치(#768),
+#     surfaces (#1033) [{id, label, aliases, rules, tokens_mode, package, menu, viewport}] — 한 저장소의 제품 표면별 값(id만 필수·중복 불가,
+#     빠진 rules·package는 최상위 값을 물려받고 tokens는 늘 최상위 값, menu는 저장소 안 JSON 데이터 파일 상대 경로),
 #     ux_writing {rules} — UX 라이팅 규칙 문서 위치(#445, rules 규칙은 design_system.rules와 같다),
 #     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다,
 #     related_repos (#970) [{name, path, contract_paths}] — 같은 계약을 쓰는 다른 저장소(name·path 필수, name 중복 불가, contract_paths는
@@ -15,6 +17,8 @@ set -euo pipefail
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). 상대 경로는 --root 기준, 링크된 worktree면 메인
 # worktree 루트 기준으로도 찾고 그렇게 찾았을 때만 path 줄이 절대 경로다(#955). code_repos 실재는 보지 않는다.
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
+# --surface <id>를 주면 그 표면의 상속을 풀어 같은 줄을 내고 값이 있는 tokens_mode·menu·viewport 줄을 덧붙인다(없는 id는 exit 1).
+# --surface가 없으면 surfaces가 있어도 최상위 값만 낸다. design-surfaces는 표면마다 id<TAB>label<TAB>aliases(쉼표로 이음) 줄을 낸다.
 # ux-writing은 rules 한 줄을 같은 형식으로 낸다(필드가 없으면 무출력, 기본값 적용은 소비처 몫). 경고 규칙도 같다.
 # related-repos는 저장소마다 repo<TAB>name<TAB>path 줄과 이어서 contract<TAB>name<TAB>contract_path 줄을 낸다. path는 product-repo와
 # 같은 규칙으로 해석하고, 이 PC에 git 저장소로 없으면 그 저장소는 stdout에 내지 않고 stderr 경고 한 줄 뒤 진행한다(exit 0).
@@ -26,7 +30,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system|ux-writing|related-repos> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos> --root <project-root> [--path <relative-path>] [--surface <id> (design-system only)]\n' "$0" >&2
   exit 2
 }
 
@@ -112,8 +116,8 @@ def violations:
          end)
        else empty end),
       (if has("design_system") then
-        (if (.design_system | type) != "object" or (.design_system | (has("rules") or has("package") or has("tokens")) | not)
-          then "design_system: must be an object with at least one of rules, package, tokens"
+        (if (.design_system | type) != "object" or (.design_system | (has("rules") or has("package") or has("tokens") or has("surfaces")) | not)
+          then "design_system: must be an object with at least one of rules, package, tokens, surfaces"
          else
            ($kind == "code" and has("product_repo")) as $linked
            | .design_system
@@ -126,6 +130,28 @@ def violations:
                   | "design_system.tokens: invalid entry \(tojson) (non-empty relative path, no product_repo: prefix)")
                 elif (.tokens | type) == "string" and (.tokens | relpath) and (.tokens | startswith("product_repo:") | not) then empty
                 else "design_system.tokens: must be a relative path or a non-empty array of relative paths (got \(.tokens | tojson))" end)
+              else empty end),
+             (if has("surfaces") then
+               (if (.surfaces | type) != "array" or (.surfaces | length) == 0
+                 then "design_system.surfaces: must be a non-empty array of {id, label, aliases, rules, tokens_mode, package, menu, viewport}"
+                else .surfaces as $ss
+                  | $ss | to_entries[]
+                  | .key as $i | "design_system.surfaces[\(.key)]" as $at | .value
+                  | if type != "object" then "\($at): must be an object {id, label, aliases, rules, tokens_mode, package, menu, viewport}"
+                    else
+                      (if (.id | nonempty) then empty else "\($at).id: required non-empty string" end),
+                      (if (.id | nonempty) and ([$ss[:$i][] | objects | select(.id == $ss[$i].id)] | length) > 0
+                        then "\($at).id: duplicate id \(.id | tojson)" else empty end),
+                      (if has("rules") then rules_violations("\($at).rules"; $linked) else empty end),
+                      (("label", "tokens_mode", "package", "viewport") as $f
+                        | select(has($f) and (.[$f] | nonempty | not)) | "\($at).\($f): must be a non-empty string"),
+                      (if has("aliases") and ((.aliases | type) != "array" or (.aliases | any(nonempty | not)))
+                        then "\($at).aliases: must be an array of non-empty strings" else empty end),
+                      (if has("menu") and ((.menu | relpath | not) or (.menu | startswith("product_repo:")))
+                        then "\($at).menu: invalid path \(.menu | tojson) (non-empty relative path, no leading / or .. segment, no product_repo: prefix)"
+                        else empty end)
+                    end
+                end)
               else empty end)
          end)
        else empty end),
@@ -248,15 +274,18 @@ display_repo_path() { # written resolved
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo|design-system|ux-writing|related-repos) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos) ;; *) usage ;; esac
 
 root=""
 path=""
 has_path=false
+surface=""
+has_surface=false
 while (($#)); do
   case "$1" in
     --root) (($# >= 2)) || usage; root="$2"; shift 2 ;;
     --path) (($# >= 2)) || usage; path="$2"; has_path=true; shift 2 ;;
+    --surface) (($# >= 2)) || usage; surface="$2"; has_surface=true; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -265,6 +294,9 @@ if [[ "$command_name" == classify ]]; then
   [[ "$has_path" == true && -n "$path" ]] || usage
 else
   [[ "$has_path" == false ]] || usage
+fi
+if [[ "$has_surface" == true ]]; then
+  [[ "$command_name" == design-system && -n "$surface" ]] || usage
 fi
 
 manifest="$root/.ai-harness/harness.json"
@@ -320,16 +352,33 @@ case "$command_name" in
     printf '%s\n' "$link"
     ;;
   design-system)
-    jq -r '.design_system // empty
-      | (if has("rules") then
+    if [[ "$has_surface" == true ]] \
+      && ! jq -e --arg s "$surface" '(.design_system.surfaces // []) | any(.id == $s)' "$manifest" >/dev/null; then
+      printf 'harness.json: design_system.surfaces: unknown surface "%s"\n' "$surface" >&2
+      exit 1
+    fi
+    ds_out="$(jq -r --arg s "$surface" '
+      def lines:
+        (if has("rules") then
            if (.rules | startswith("product_repo:")) then "rules\tproduct_repo\t\(.rules | ltrimstr("product_repo:"))"
            else "rules\trepo\t\(.rules)" end
          else empty end),
         (if has("package") then "package\t\(.package)" else empty end),
-        (if has("tokens") then (.tokens | if type == "array" then .[] else . end | "tokens\t\(.)") else empty end)' "$manifest"
-    if jq -e '(.design_system.rules // "") | startswith("product_repo:")' "$manifest" >/dev/null; then
+        (if has("tokens") then (.tokens | if type == "array" then .[] else . end | "tokens\t\(.)") else empty end);
+      .design_system // empty
+      | if $s == "" then lines
+        else . as $top | (.surfaces[] | select(.id == $s)) as $sf
+          | ($top | with_entries(select(.key | IN("rules", "package", "tokens")))
+             + ($sf | with_entries(select(.key | IN("rules", "package")))) | lines),
+            ($sf | ("tokens_mode", "menu", "viewport") as $f | select(has($f)) | "\($f)\t\(.[$f])")
+        end' "$manifest")"
+    [[ -z "$ds_out" ]] || printf '%s\n' "$ds_out"
+    if [[ "$ds_out" == rules$'\t'product_repo$'\t'* ]]; then
       warn_missing_product_repo "$(jq -r '.product_repo.path' "$manifest")"
     fi
+    ;;
+  design-surfaces)
+    jq -r '(.design_system.surfaces // [])[] | "\(.id)\t\(.label // "")\t\((.aliases // []) | join(","))"' "$manifest"
     ;;
   ux-writing)
     ux_rules="$(jq -r '.ux_writing.rules // empty' "$manifest")"
