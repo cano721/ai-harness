@@ -15,6 +15,9 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 전환 규칙의 빈틈(#819): 기본 계정 사용량을 모르면 리셋 시각이 지났을 때 복귀, 보조 계정이 모두 차면 전환 임계값 미만인 기본 계정으로
   복귀, 사람이 직접 바꾼 계정도 최소 유지 시간 적용(state의 active_seen과 다르면 감지), 사용량 유효 시간(stale_after_minutes, 기본 30분)을
   넘긴 사용량은 모름, 보드에서 켬 → 끔으로 저장하면 보조 계정에서 기본 계정으로 되돌림(revert_on_disable).
+- 판정 사용량(#1047): 세 임계값(switch_at·secondary_max·return_below)은 5시간 사용량(계정 항목의 usage_5h, 없으면 usage)으로 본다.
+  주간 사용량(usage_weekly, 모델별 주간 포함 최댓값)은 안전선 weekly_max(비면 90)로만 거른다 — 주간이 안전선 이상인 계정으로는 옮기지 않고,
+  지금 계정이 닿으면 5시간 여유와 상관없이 옮긴다. 주간 값을 모르면 거르지 않는다. 전환·건너뜀 이력에 판정에 쓴 두 값을 남긴다.
 - 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
 - 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록·지난 실행의 활성 계정 ID
@@ -53,7 +56,9 @@ WHY_OTHER_ORG = "다른 조직 계정의 대화라 복사 확인 창을 그대�
 WHY_DIALOG_FAILED = "복사 확인 창을 처리하지 못함"
 NO_TARGET = ("옮길 보조 계정이 없음", "옮길 다음 보조 계정이 없음")  # 전환이 필요한데 옮길 곳이 없는 decide 사유 — 이력에 한 번 남긴다
 HISTORY_KEEP = 200
-PCT_KEYS = ("switch_at", "secondary_max", "return_below")
+PCT_KEYS = ("switch_at", "secondary_max", "return_below", "weekly_max")
+REQUIRED_PCT_KEYS = ("switch_at", "secondary_max", "return_below")  # 켤 때 필수 — weekly_max는 비면 기본값
+DEFAULT_WEEKLY_MAX = 90  # weekly_max가 비었을 때: 주간 사용량이 이 값 이상인 계정은 옮길 곳이 아니다(#1047)
 MAX_HOLD_MINUTES = 1440
 DEFAULT_STALE_MINUTES = 30  # stale_after_minutes가 비었을 때: 마지막 갱신 뒤 이만큼 지난 사용량은 모름(#819)
 STALE_MINUTES = (5, 1440)
@@ -149,7 +154,8 @@ def validate(raw):
     if out["primary"] and out["primary"].lower() in low:
         return None, {"field": "secondaries", "message": "기본 계정을 보조 계정으로 함께 고를 수 없습니다."}
     out["secondaries"] = secs
-    names = {"switch_at": "전환 임계값", "secondary_max": "보조 계정 사용 임계값", "return_below": "기본 계정 복귀 임계값"}
+    names = {"switch_at": "전환 임계값", "secondary_max": "보조 계정 사용 임계값", "return_below": "기본 계정 복귀 임계값",
+             "weekly_max": "주간 사용량 안전선"}
     for key in PCT_KEYS:
         v = raw.get(key)
         if _blank(v):
@@ -183,7 +189,7 @@ def validate(raw):
             return None, {"field": "primary", "message": "자동 전환을 켜려면 기본 계정을 고르십시오."}
         if not secs:
             return None, {"field": "secondaries", "message": "자동 전환을 켜려면 보조 계정을 하나 이상 고르십시오."}
-        for key in (*PCT_KEYS, "min_hold_minutes"):
+        for key in (*REQUIRED_PCT_KEYS, "min_hold_minutes"):
             if out[key] is None:
                 label = names.get(key, "최소 유지 시간")
                 return None, {"field": key, "message": f"자동 전환을 켜려면 {label}을 입력하십시오."}
@@ -266,14 +272,49 @@ def _ts(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def _five(a):
+    """판정에 쓰는 5시간 사용량 — usage_5h, 없으면(5시간 창을 모르는 제공자·응답) usage."""
+    v = a.get("usage_5h")
+    return v if v is not None else a["usage"]
+
+
 def _known(a):
-    return a["usage"] is not None and not a.get("usage_stale")
+    return _five(a) is not None and not a.get("usage_stale")
+
+
+def _weekly(a):
+    return None if a.get("usage_stale") else a.get("usage_weekly")
+
+
+def _weekly_max(cfg):
+    v = cfg.get("weekly_max")
+    return DEFAULT_WEEKLY_MAX if v is None else v
+
+
+def _usage_note(a):
+    """이력에 남길 판정 사용량 {five_hour, weekly} — 모르면 null."""
+    if not a:
+        return None
+    return {"five_hour": _five(a) if _known(a) else None, "weekly": _weekly(a)}
+
+
+def _candidates_note(cfg, accounts, active_id):
+    """건너뜀 이력에 남길 후보 보조 계정들의 판정 사용량 — 이름은 display()로 가린다."""
+    secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a and a["id"] != active_id]
+    return [{"name": display(a["name"], a), **_usage_note(a)} for a in secs]
+
+
+def _reset_5h(a):
+    """기본 계정 복귀 판단에 쓰는 리셋 시각 — 5시간 창의 것, 없으면 usage를 정한 창의 것."""
+    r = _ts(a.get("usage_5h_resets_at"))
+    return r if r is not None else _ts(a.get("usage_resets_at"))
 
 
 def decide(cfg, accounts, active_id, st, now):
     """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는(None·stale) 계정은 전환 근거로 쓰지 않는다. 옮길 곳은 사용량을 알고
     여유 있는 보조 계정 → (보조 계정 소진 시) 전환 임계값 미만인 기본 계정 → 로그인된 사용량 모름 보조 계정 순으로 고른다(#905).
-    다시 로그인해야 하는 계정과 사용량을 알고 임계값 이상인 계정으로는 옮기지 않는다. 기본 계정 복귀의 예외: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
+    다시 로그인해야 하는 계정과 사용량을 알고 임계값 이상인 계정으로는 옮기지 않는다. 임계값은 5시간 사용량(_five)으로 보고, 주간 사용량이
+    weekly_max 이상인 계정은 옮길 곳에서 빼며 지금 계정이 그렇으면 5시간 여유와 상관없이 옮긴다(#1047, 주간 값을 모르면 거르지 않음). 기본 계정 복귀의 예외: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
     지났을 때 돌아간다(#819 규칙 1). 최소 유지 시간은 실행기의 전환과 사람이 직접 바꾼 시각 중 늦은 쪽부터 잰다(규칙 3)."""
     primary = find_account(accounts, cfg.get("primary"))
     secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a]
@@ -284,43 +325,54 @@ def decide(cfg, accounts, active_id, st, now):
     if marks and now - max(marks) < hold:
         return None, "최소 유지 시간 안"
 
+    wmax = _weekly_max(cfg)
+
+    def weekly_over(a):
+        w = _weekly(a)
+        return w is not None and w >= wmax
+
     def usable(a):
-        return _known(a) and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
+        return _known(a) and not a["needs_sign_in"] and _five(a) < cfg["secondary_max"] and not weekly_over(a)
 
     def fallback(a):
         return not a["needs_sign_in"] and not _known(a)
 
     if active_id == primary["id"]:
-        if not _known(primary) or primary["usage"] < cfg["switch_at"]:
+        if weekly_over(primary):
+            why = "기본 계정 주간 사용량이 주간 안전선 이상"
+        elif not _known(primary) or _five(primary) < cfg["switch_at"]:
             return None, "기본 계정 사용량이 전환 임계값 미만이거나 알 수 없음"
+        else:
+            why = "기본 계정 사용량이 전환 임계값 이상"
         for a in secs:
             if usable(a):
-                return a, "기본 계정 사용량이 전환 임계값 이상"
+                return a, why
         for a in secs:
             if fallback(a):
-                return a, "기본 계정 사용량이 전환 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+                return a, f"{why}, 사용량을 모르는 보조 계정으로 옮김"
         return None, NO_TARGET[0]
     idx = next((i for i, a in enumerate(secs) if a["id"] == active_id), None)
     if idx is None:
         return None, "현재 계정이 기본·보조 계정이 아님"
     if not primary["needs_sign_in"]:
-        if _known(primary) and primary["usage"] < cfg["return_below"]:
+        if _known(primary) and _five(primary) < cfg["return_below"] and not weekly_over(primary):
             return primary, "기본 계정 사용량이 복귀 임계값 미만"
         if not _known(primary):
-            reset = _ts(primary.get("usage_resets_at"))
+            reset = _reset_5h(primary)
             reset = reset if reset is not None else _ts(st.get("primary_resets_at"))
             if reset is not None and reset <= now:
                 return primary, "기본 계정 사용량을 모르지만 리셋 시각이 지남"
     cur = secs[idx]
-    if _known(cur) and cur["usage"] >= cfg["secondary_max"]:
+    if _known(cur) and (_five(cur) >= cfg["secondary_max"] or weekly_over(cur)):
+        why = "보조 계정 주간 사용량이 주간 안전선 이상" if weekly_over(cur) else "보조 계정 사용량이 보조 사용 임계값 이상"
         for a in secs[idx + 1:] + secs[:idx]:
             if usable(a):
-                return a, "보조 계정 사용량이 보조 사용 임계값 이상"
-        if _known(primary) and not primary["needs_sign_in"] and primary["usage"] < cfg["switch_at"]:
+                return a, why
+        if _known(primary) and not primary["needs_sign_in"] and _five(primary) < cfg["switch_at"] and not weekly_over(primary):
             return primary, "보조 계정이 모두 소진, 기본 계정 사용량이 전환 임계값 미만"
         for a in secs[idx + 1:] + secs[:idx]:
             if fallback(a):
-                return a, "보조 계정 사용량이 보조 사용 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+                return a, f"{why}, 사용량을 모르는 보조 계정으로 옮김"
         return None, NO_TARGET[1]
     return None, "전환 조건 아님"
 
@@ -630,8 +682,8 @@ def _run_locked(cfg, host, d, now):
     note_missing(cfg, accounts, st, d)
     manual = note_manual(accounts, active, st, d, now)
     primary = find_account(accounts, cfg.get("primary"))
-    if primary and _known(primary) and _ts(primary.get("usage_resets_at")) is not None:
-        st["primary_resets_at"] = primary["usage_resets_at"]
+    if primary and _known(primary) and _reset_5h(primary) is not None:
+        st["primary_resets_at"] = _reset_5h(primary)
     target, why = decide(cfg, accounts, active, st, now)
     switched = False
     if target:
@@ -660,16 +712,20 @@ def _run_locked(cfg, host, d, now):
                             "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
-                    "to": display(target["name"], target), "reason": why}, d)
+                    "to": display(target["name"], target), "reason": why,
+                    "from_usage": _usage_note(cur), "to_usage": _usage_note(target)}, d)
             st["no_target"] = None
         else:
-            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패"}, d)
+            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패",
+                    "from_usage": _usage_note(cur), "candidates": _candidates_note(cfg, accounts, active)}, d)
     else:
         st["defer_since"] = None
         if why in NO_TARGET:
             key = f"{active}|{why}"
             if st.get("no_target") != key:
-                record({"kind": "skip", "reason": why}, d)
+                cur = next((a for a in accounts if a["id"] == active), None)
+                record({"kind": "skip", "reason": why, "from_usage": _usage_note(cur),
+                        "candidates": _candidates_note(cfg, accounts, active)}, d)
                 st["no_target"] = key
         elif why != "최소 유지 시간 안":
             st["no_target"] = None

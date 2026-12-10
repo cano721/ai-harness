@@ -698,13 +698,14 @@ as_run || fail "runner run"
 assert_eq "account select $AS_ID_A" "$(grep '^account select' "$AS_LOG")" "the first run is not a manual pick"
 pass "R3c first run is not a manual pick"
 
-# R4(규칙 4): usedPercent가 숫자인 창(모델별 주간 한도 fableWeekly 등)은 모두 사용량에 넣고, usedPercent 없는 객체는 무시한다.
+# R4(규칙 4): usedPercent가 숫자인 창(모델별 주간 한도 fableWeekly 등)은 주간 최댓값(weekly)에 넣고, usedPercent 없는 객체는 무시한다(#1047).
+# 5시간 여유가 있어도 모델별 주간 창이 안전선(기본 90)을 넘으면 쓰던 보조 계정에서 옮긴다.
 as_reset
-as_accounts a 10/10 10 10
+as_accounts b 50 10/10 10/10
 as_settings true 0
-as_model '.accounts[0].rate.extra = {fableWeekly: {usedPercent: 85}}'
+as_model '.accounts[1].rate.extra = {fableWeekly: {usedPercent: 95}}'
 as_run || fail "runner run"
-assert_eq "account select 00000002-0000-4000-8000-000000000001" "$(grep '^account select' "$AS_LOG")" "a model weekly window crosses the threshold"
+assert_eq "account select 00000003-0000-4000-8000-000000000001" "$(grep '^account select' "$AS_LOG")" "a model weekly window over the weekly safety line moves the current account"
 AS_R4="$(python3 -I -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -712,10 +713,11 @@ import account_host_orca as o
 u = o.usage_of({"status": "ok", "session": {"usedPercent": 10}, "weekly": {"usedPercent": 10},
                 "fableWeekly": {"usedPercent": 85, "resetsAt": 1700000000000}, "usageMetadata": {"resetsAt": 1}}, 0, None)
 v = o.usage_of({"status": "ok", "session": {"usedPercent": 10}, "usageMetadata": {"readingAccount": {}}}, 0, None)
-print(u["usage"], int(u["resets_at"]), u["stale"], v["usage"], v["resets_at"])
+print(u["usage"], int(u["resets_at"]), u["stale"], v["usage"], v["resets_at"],
+      u.get("session"), u.get("weekly"), int(u.get("weekly_resets_at") or 0), v.get("session"), v.get("weekly"))
 ' "$ROOT/scripts/board")"
-assert_eq "85 1700000000 False 10 None" "$AS_R4" "usage_of reads every window with a numeric usedPercent"
-pass "R4 model windows count, other objects are ignored"
+assert_eq "85 1700000000 False 10 None 10 85 1700000000 10 None" "$AS_R4" "usage_of puts model windows into weekly and ignores objects without usedPercent"
+pass "R4 model windows count toward weekly, other objects are ignored"
 
 # R5(규칙 5): updatedAt이 사용량 유효 시간보다 오래되면 모름(→ 규칙 1). 키가 없으면 30분.
 as_reset
@@ -1104,6 +1106,183 @@ printf 'HM_STATUSLINE_ACCOUNT=1\n' >"$AS_DATA/config"
 assert_eq "true|on|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "config 1 keeps the account on"
 rm -rf "$AS_SL_DIR"; rm -f "$AS_DATA/config"
 pass "B1 the account view reports the statusline account state"
+
+# #1047 계정 자동 전환 판정은 5시간(session) 사용량과 주간(session 아닌 창 최댓값) 사용량을 따로 본다.
+# shellcheck disable=SC2016  # as_model·as_cfg_set은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+{
+# W1: usage_of는 session 창(값·리셋)과 session 아닌 창들의 최댓값(값·리셋, 모델별 주간 포함)을 따로 돌려주고, 기존 usage·resets_at(전체 최댓값)은 그대로다.
+# 값을 믿을 수 없으면(stale·status가 ok 아님) 새 값도 모두 None이다.
+AS_W1="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_host_orca as o
+def e(v):
+    return None if v is None else int(v)
+def show(u):
+    return [u.get(k) for k in ("usage", "session", "weekly")] + [e(u.get(k)) for k in ("resets_at", "session_resets_at", "weekly_resets_at")]
+ok = o.usage_of({"status": "ok", "session": {"usedPercent": 20, "resetsAt": 1700000100},
+                 "weekly": {"usedPercent": 40, "resetsAt": 1700000200},
+                 "fableWeekly": {"usedPercent": 85, "resetsAt": 1700000300}}, 0, None)
+only = o.usage_of({"status": "ok", "session": {"usedPercent": 20, "resetsAt": 1700000100}}, 0, None)
+old = o.usage_of({"status": "ok", "updatedAt": 1000, "session": {"usedPercent": 20}, "weekly": {"usedPercent": 40}}, 10000, 60)
+bad = o.usage_of({"status": "rate_limited", "session": {"usedPercent": 20}, "weekly": {"usedPercent": 40}}, 0, None)
+for u in (ok, only, old, bad):
+    print(show(u))
+' "$ROOT/scripts/board")"
+assert_eq "[85, 20, 85, 1700000300, 1700000100, 1700000300]
+[20, 20, None, 1700000100, 1700000100, None]
+[None, None, None, None, None, None]
+[None, None, None, None, None, None]" "$AS_W1" "usage_of splits the session window from the weekly maximum and drops both when unreliable"
+pass "W1 usage_of returns session and weekly separately"
+
+# W2: 5시간 여유가 있어도 쓰던 보조 계정의 주간 사용량이 안전선(기본 90) 이상이면 다른 계정으로 옮긴다.
+as_reset
+as_accounts b 50 5/92 10/10
+as_settings true 0
+as_cfg_set '.secondary_max = 95'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a current account over the weekly safety line moves although the 5-hour usage is low"
+pass "W2 weekly over the line moves the current account"
+
+# W3: 주간 사용량이 안전선 이상인 보조 계정은 5시간이 여유로워도 옮길 후보에서 뺀다.
+as_reset
+as_accounts a 96 10/92 10/10
+as_settings true 0
+as_cfg_set '.secondary_max = 95'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_C" "$(grep '^account select' "$AS_LOG")" "a secondary over the weekly safety line is not a destination"
+pass "W3 weekly over the line excludes a candidate"
+
+# W4: 쓰던 보조 계정이 소진됐어도 기본 계정 주간 사용량이 안전선 이상이면 5시간이 여유로워도 기본 계정으로 돌아가지 않는다.
+as_reset
+as_accounts b 10/50 95/10 95/10
+as_settings true 0
+as_cfg_set '.weekly_max = 40'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "the primary over the weekly safety line is not a return target"
+pass "W4 exhausted secondaries do not return to a primary over the weekly line"
+
+# W5: 보조 계정을 쓰는 중 기본 계정의 5시간이 복귀 임계값 미만이어도 주간이 안전선 이상이면 돌아가지 않는다.
+as_reset
+as_accounts b 10/65 10/10 10/10
+as_settings true 0
+as_cfg_set '.weekly_max = 60 | .return_below = 70'
+as_run || fail "runner run"
+assert_eq "0" "$(as_selects)" "the primary is not a return target over the weekly safety line"
+pass "W5 primary over the weekly line is not a return target"
+
+# W6: 5시간만 전환 임계값 이상이고 주간은 여유로우면 기존대로 전환한다(특성 고정).
+as_reset
+as_accounts a 85/40 10/10 10/10
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_B" "$(grep '^account select' "$AS_LOG")" "5-hour usage at the switch line with a low weekly usage switches"
+pass "W6 5-hour over the line with low weekly switches"
+
+# W7: 실측 사례 — 기본 5시간 96, 보조 주간이 보조 사용 임계값(60)을 넘어도 5시간이 낮고 주간이 안전선 미만이면 옮길 곳이 된다.
+as_reset
+as_accounts a 96/70 10/61 5/62
+as_settings true 0
+as_cfg_set '.secondary_max = 60'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_B" "$(grep '^account select' "$AS_LOG")" "the first secondary with a low 5-hour usage and a weekly usage under the safety line is chosen"
+assert_eq "0" "$(as_skips)" "no skip is recorded"
+pass "W7 judgement follows 5-hour usage, not the weekly maximum"
+
+# W8: 5시간 값이 없는 응답(session 창 없음)은 기존 usage로 판정한다(특성 고정).
+as_reset
+as_accounts a 10 10/10 10/10
+as_settings true 0
+as_model '.accounts[0].rate = {status: "ok", weekly: 85}'
+as_run || fail "runner run"
+assert_eq "account select $AS_ID_B" "$(grep '^account select' "$AS_LOG")" "without a session window the old usage decides"
+pass "W8 no session window falls back to usage"
+
+# W9: weekly_max 검증 — 0~100 밖·정수 아님은 field weekly_max로 거절한다.
+AS_W9="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_switch as S
+base = {"enabled": False, "primary": "", "secondaries": [], "switch_at": 80, "secondary_max": 90, "return_below": 30, "min_hold_minutes": 0}
+for v in (150, -1, "abc", 1.5):
+    out, err = S.validate({**base, "weekly_max": v})
+    print(repr(v), out is None, (err or {}).get("field"), "0부터 100 사이의 정수" in (err or {}).get("message", ""))
+' "$ROOT/scripts/board")"
+assert_eq "150 True weekly_max True
+-1 True weekly_max True
+'abc' True weekly_max True
+1.5 True weekly_max True" "$AS_W9" "an out-of-range or non-integer weekly_max is refused"
+pass "W9 weekly_max is validated"
+
+# W10: weekly_max가 없거나 비어 있으면 None으로 저장하고(판정은 기본 90), 값이 있으면 그대로 저장하며, 자동 전환을 켤 때도 필수가 아니다.
+AS_W10="$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import account_switch as S
+base = {"enabled": False, "primary": "", "secondaries": [], "switch_at": 80, "secondary_max": 90, "return_below": 30, "min_hold_minutes": 0}
+on = {**base, "enabled": True, "primary": "a@example.com", "secondaries": ["b@example.com"]}
+def kept(raw):
+    out, err = S.validate(raw)
+    return err, (out or {}).get("weekly_max", "MISSING")
+print(kept(base))
+print(kept({**base, "weekly_max": ""}))
+print(kept({**base, "weekly_max": 80}))
+print(kept(on))
+print(getattr(S, "DEFAULT_WEEKLY_MAX", None), "weekly_max" in getattr(S, "PCT_KEYS", ()))
+' "$ROOT/scripts/board")"
+assert_eq "(None, None)
+(None, None)
+(None, 80)
+(None, None)
+90 True" "$AS_W10" "a missing or blank weekly_max is stored as None, a value is kept, and enabling does not require it"
+pass "W10 weekly_max is optional"
+
+# W11: 전환 이력에 판정한 5시간·주간 사용량(from_usage·to_usage)을 남긴다.
+as_reset
+as_accounts a 96/70 10/61 5/62
+as_settings true 0
+as_run || fail "runner run"
+assert_eq '[{"five_hour":96,"weekly":70},{"five_hour":10,"weekly":61}]' \
+  "$(jq -cS 'select(.kind == "switch") | [.from_usage, .to_usage]' "$AS_HIST")" "the switch entry records both accounts' 5-hour and weekly usage"
+pass "W11 switch history records usage"
+
+# W12: 옮길 곳이 없어 남기는 skip에 쓰던 계정 사용량(from_usage)과 후보 계정별 사용량(candidates, 이름은 가림)을 남긴다.
+as_reset
+as_accounts a 96/70 95/10 95/20
+as_settings true 0
+as_run || fail "runner run"
+assert_eq "1" "$(as_skips)" "one skip is recorded"
+assert_eq '{"five_hour":96,"weekly":70}' "$(jq -cS 'select(.kind == "skip") | .from_usage' "$AS_HIST")" "the skip records the current account usage"
+assert_eq '{"five_hour":95,"weekly":10}|{"five_hour":95,"weekly":20}' \
+  "$(jq -cS 'select(.kind == "skip") | .candidates | (map(select(.name == "b***@example.com")) | .[0] | {five_hour, weekly}), (map(select(.name == "acme-work")) | .[0] | {five_hour, weekly})' "$AS_HIST" | paste -sd'|' -)" "the skip lists the candidates with masked names"
+case "$(<"$AS_HIST")" in *"b@example.com"*) fail "the history masks the candidate email" ;; esac
+pass "W12 skip history records current and candidate usage"
+
+# W13: 계정 선택이 실패해 남기는 skip에도 쓰던 계정 사용량(from_usage)과 후보(candidates)가 있다.
+cat >"$AS_T/orca-fail" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1 \$2" == "account select" ]]; then echo '{"ok":false}'; exit 1; fi
+exec "$AS_BIN/orca" "\$@"
+EOF
+chmod +x "$AS_T/orca-fail"
+as_reset
+as_accounts a 96/70 10/10 10/10
+as_settings true 0
+AS_ORCA="$AS_T/orca-fail" as_run || fail "runner run"
+assert_eq "계정 선택 실패" "$(jq -r 'select(.kind == "skip") | .reason' "$AS_HIST")" "the failed select is recorded as a skip"
+assert_eq '{"five_hour":96,"weekly":70}' "$(jq -cS 'select(.kind == "skip") | .from_usage' "$AS_HIST")" "the failed-select skip records the current account usage"
+assert_eq "true" "$(jq -r 'select(.kind == "skip") | (.candidates | length) > 0' "$AS_HIST")" "the failed-select skip lists candidates"
+pass "W13 select-failure skip records usage"
+
+# W14: 보조 계정을 쓰는 동안 기억하는 기본 계정 리셋 시각(primary_resets_at)은 주간 창이 아니라 5시간 창의 리셋이다.
+as_reset
+as_accounts b 50/60 10/10 10/10
+as_settings true 0
+as_model '.accounts[0].rate.sessionResetsAt = 1900000000 | .accounts[0].rate.weeklyResetsAt = 1900500000'
+as_run || fail "runner run"
+assert_eq "1900000000" "$(jq -r '.primary_resets_at' "$AS_STATE")" "the remembered primary reset time is the 5-hour window's"
+pass "W14 primary_resets_at prefers the 5-hour reset"
+}
 
 # B2(#912): 개인 탭의 '상태 표시줄에 지금 계정 보이기' 행과 꺼짐 안내 문구.
 AS_TPL="$(<"$ROOT/scripts/board/template.html")"
