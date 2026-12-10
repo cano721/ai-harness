@@ -1270,14 +1270,16 @@ issue_close() { # ref
 }
 
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" is_ref="" is_done="" is_closed=""
+  local message="$2" code merged="" notes="" is_ref="" is_done="" flaky="" is_closed=""
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
   # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
+  # 재실행으로 통과한 흔들림 의심 검사(#981)도 결과·이슈 코멘트에 남겨 숨기지 않는다.
   [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
     'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
+    'flaky=((.flaky_suspects // []) | map("; flaky suspected: " + .command + " (rerun " + .rerun + " passed)") | unique | join(""))' \
     'is_closed=(.issue.closed_at // "")'
-  message+="${notes:-}"
+  message+="${flaky:-}${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
@@ -2211,10 +2213,42 @@ is_narrow_regression() {
   done
   ((narrow && !expect_jobs))
 }
+# 실패한 tests/run.sh 검사를 실패 영역만 한 번 다시 돌릴 명령(#981). 로그의 마지막 `# FAILED:` 줄에서 `(N passed)`를 뗀 낱말이
+# 모두 영역 이름 꼴일 때만 낸다 — 로그 내용이 명령으로 풀리지 않게 낱말을 검증한다. 다른 명령·옵션이 붙은 run.sh(--lint 등)는 빈 값.
+rerun_command() { # command log → 재실행 명령 또는 빈 값
+  local line words word
+  is_full_regression "$1" || is_narrow_regression "$1" || return 0
+  line="$(grep '^# FAILED:' "$2" | tail -n 1)" || return 0
+  line="${line#\# FAILED:}"
+  if [[ "$line" =~ ^(.*)\([0-9]+\ passed\)[[:space:]]*$ ]]; then line="${BASH_REMATCH[1]}"; fi
+  read -r -a words <<<"$line"
+  ((${#words[@]})) || return 0
+  for word in "${words[@]}"; do
+    [[ "$word" =~ ^[A-Za-z0-9_.-]+$ && "$word" != -* ]] || return 0
+  done
+  printf 'bash tests/run.sh %s\n' "${words[*]}"
+}
+# repair에 넘길 실패 줄 발췌(#981): FAIL:·not ok·# FAILED: 줄과 앞뒤 3줄, 겹치면 합치고 끊긴 자리에 `...`, 최대 60줄. 맞는 줄이 없으면 꼬리 40줄.
+failure_excerpt() { # log
+  awk '{ line[NR] = $0 }
+    /FAIL:|not ok|# FAILED:/ { for (i = NR - 3; i <= NR + 3; i++) keep[i] = 1 }
+    END {
+      n = 0; last = 0
+      for (i = 1; i <= NR; i++) {
+        if (!(i in keep)) continue
+        if (n >= 60) exit
+        if (last && i > last + 1) { print "..."; if (++n >= 60) exit }
+        print line[i]; n++; last = i
+      }
+      if (last) exit
+      for (i = (NR > 40 ? NR - 39 : 1); i <= NR; i++) print line[i]
+    }' "$1"
+}
 
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
   local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
+  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
   eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
@@ -2252,10 +2286,11 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     fi
     rc=0
     start="$SECONDS"
-    run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$RUN/$label.check$i.log" 2>&1 </dev/null || rc=$?
+    check_log="$RUN/$label.check$i.log"
+    run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$check_log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
     results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}"
-    result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$RUN/$label.check$i.log")")
+    result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$check_log")")
     # 명령 없음(exit 127)은 대개 백틱·설명이 섞인 항목이다(#376). command·tail은 그대로 둬 check_signature의 같은 실패 판정을 바꾸지 않는다.
     hint=""
     if ((rc == 127)); then
@@ -2263,14 +2298,35 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       results+=" + {hint:\$rs_h$i}"
       result_args+=(--arg "rs_h$i" "$hint")
     fi
+    # 실패한 tests/run.sh 검사는 실패 영역만 한 번 다시 돈다(#981). 재실행이 통과하면 흔들림 의심으로 통과시키고 tail은 원래 로그 그대로 둔다.
+    rerun="" rerun_rc=0
+    if ((rc != 0)); then
+      log "check failed: $cmd (exit $rc, ${seconds}s)${hint:+; $hint}"
+      rerun="$(rerun_command "$cmd" "$check_log")"
+    fi
+    if [[ -n "$rerun" ]]; then
+      run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$rerun" >"$RUN/$label.check$i.rerun.log" 2>&1 </dev/null || rerun_rc=$?
+      results+=" + {rerun:{command:\$rs_rc$i, exit:\$rs_rx$i, log:\$rs_rl$i}}"
+      result_args+=(--arg "rs_rc$i" "$rerun" --argjson "rs_rx$i" "$rerun_rc" --arg "rs_rl$i" "$RUN/$label.check$i.rerun.log")
+    fi
+    if [[ -n "$rerun" ]] && ((rerun_rc == 0)); then
+      results+=" + {first_exit:\$rs_x$i, exit:0, flaky_suspected:true}"
+      log "check rerun passed: $rerun — flaky suspected: $cmd (first run exit $rc)"
+      flaky+=" + [{label: \$fs_l, command: \$fs_c$i, rerun: \$fs_r$i, log: \$fs_g$i}]"
+      flaky_args+=(--arg "fs_c$i" "$cmd" --arg "fs_r$i" "$rerun" --arg "fs_g$i" "$check_log")
+    elif ((rc != 0)); then
+      failed=1
+      [[ -z "$rerun" ]] || log "check rerun failed: $rerun (exit $rerun_rc) — $cmd"
+      # repair가 받을 실패 줄 발췌와 전체 로그 경로. tail은 check_signature가 쓰므로 바꾸지 않는다.
+      results+=" + {log:\$rs_l$i, excerpt:\$rs_e$i}"
+      result_args+=(--arg "rs_l$i" "$check_log" --arg "rs_e$i" "$(failure_excerpt "$check_log")")
+    fi
     results+="]"
     after="$(worktree_tree 2>/dev/null || true)"
-    if ((rc != 0)); then
-      failed=1
-      log "check failed: $cmd (exit $rc, ${seconds}s)${hint:+; $hint}"
-    else
+    if ((rc == 0)); then
       log "check passed: $cmd (${seconds}s)"
       # 통과 기록은 끝에서 last_checks와 한 번에 쓴다. 명령은 중복을 뺐으므로 이 반복 안의 재사용 판정에는 영향이 없다.
+      # 재실행으로 통과한 명령은 기록하지 않는다 — 한 번에 통과한 적이 없으니 다음 라운드에 다시 돈다.
       if [[ -n "$tree" && "$after" == "$tree" ]]; then
         passes+=" + [{tree: \$cp_t$i, command: \$cp_c$i}]"
         pass_args+=(--arg "cp_t$i" "$tree" --arg "cp_c$i" "$cmd")
@@ -2283,11 +2339,16 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   else
     printf '[]\n' >"$RUN/$label.checks.json"
   fi
+  state_filter='.last_checks = $l' state_args=(--arg l "$label")
   if [[ -n "$passes" ]]; then
-    state_set ".check_passes = ((.check_passes // [])$passes | unique) | .last_checks = \$l" --arg l "$label" "${pass_args[@]}"
-  else
-    state_set '.last_checks = $l' --arg l "$label"
+    state_filter=".check_passes = ((.check_passes // [])$passes | unique) | $state_filter"
+    state_args+=("${pass_args[@]}")
   fi
+  if [[ -n "$flaky" ]]; then
+    state_filter=".flaky_suspects = ((.flaky_suspects // [])$flaky) | $state_filter"
+    state_args+=(--arg fs_l "$label" "${flaky_args[@]}")
+  fi
+  state_set "$state_filter" "${state_args[@]}"
   return "$failed"
 }
 
@@ -2325,8 +2386,12 @@ dependency_failure_location() { # checks.json → 위치(쉼표 구분) 또는 �
   printf '%s\n' "$locations" | head -n 3 | paste -sd ',' - | sed 's/,/, /g'
 }
 
+# repair에 넘기는 실패 내용(#981): 명령·종료 코드, 전체 로그 경로, 재실행도 실패했으면 그 명령·로그, 실패 줄 발췌(없으면 출력 꼬리).
 check_findings() {
-  jq -c '[.[] | select(.exit != 0) | "required check failed: \(.command) (exit \(.exit))\n\(.tail)"]' "$RUN/$1.checks.json"
+  jq -c '[.[] | select(.exit != 0) | "required check failed: \(.command) (exit \(.exit))"
+    + (if .log then "\nfull log: \(.log)" else "" end)
+    + (if .rerun then "\nrerun: \(.rerun.command) also failed (exit \(.rerun.exit), log \(.rerun.log))" else "" end)
+    + "\n\(.excerpt // .tail)"]' "$RUN/$1.checks.json"
 }
 
 failed_check_commands() { jq -c '[.[] | select(.exit != 0) | .command] | reduce .[] as $c ([]; if index($c) then . else . + [$c] end)' "$1"; }
