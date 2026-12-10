@@ -25,6 +25,24 @@ assert_eq "0" "$("$ROOT/scripts/harness-sync-state.sh" plan --root "$STACK_ROOT"
 assert_contains "$(<"$ROOT/skills/harness-init/SKILL.md")" "stack_candidates" "harness init reports stack candidates in sync"
 pass "sync plan proposes ui and design-system stacks it can enable"
 
+# 서버 메일·알림 템플릿(src/main/resources/templates/mail 등)은 화면이 아니므로 ui 후보 근거에서 빠져야 한다 (#1007).
+MAIL_ROOT="$TEST_TMP/stack-mail-templates"
+MAIL_TPL="$MAIL_ROOT/src/main/resources/templates"
+mkdir -p "$MAIL_ROOT/.ai-harness" "$MAIL_TPL/mail"
+printf '%s\n' '{"project_id":"stack-mail-templates","level":"standard","integrations":["codex"],"stacks":[]}' >"$MAIL_ROOT/.ai-harness/harness.json"
+printf '%s\n' '<p>welcome</p>' >"$MAIL_TPL/mail/welcome.html"
+MAIL_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$MAIL_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq "" "$(jq -r '.stack_candidates[] | select(.stack=="ui") | .evidence | join(",")' <<<"$MAIL_PLAN")" "mail template alone is not ui evidence"
+mkdir -p "$MAIL_TPL/admin" "$MAIL_TPL/notification" "$MAIL_TPL/user"
+printf '%s\n' '<p>admin</p>' >"$MAIL_TPL/admin/index.html"
+MAIL_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$MAIL_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq "src/main/resources/templates/admin/index.html" "$(jq -r '.stack_candidates[] | select(.stack=="ui") | .evidence | join(",")' <<<"$MAIL_PLAN")" "an admin screen template is ui evidence"
+printf '%s\n' '<p>alert</p>' >"$MAIL_TPL/notification/alert.html"
+printf '%s\n' '<p>welcome</p>' >"$MAIL_TPL/user/WelcomeEmail.html"
+MAIL_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$MAIL_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq "src/main/resources/templates/admin/index.html" "$(jq -r '.stack_candidates[] | select(.stack=="ui") | .evidence | join(",")' <<<"$MAIL_PLAN")" "mail, notification and *Email templates are excluded next to a screen"
+pass "server mail and notification templates are not ui candidate evidence (#1007)"
+
 # 프론트 판단 Skill: templates로 옮겨 전역 노출을 끊고, stack 게이트로 프론트 프로젝트에서만 생성한다.
 for fs in declarative-code frontend-testing no-unnecessary-effects frontend-fundamentals feature-sliced-design; do
   assert_file "$ROOT/templates/$fs/SKILL.md"
