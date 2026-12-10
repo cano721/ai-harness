@@ -3036,11 +3036,15 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 + (GitHub 이슈) Closes + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
   local sec
   {
-    printf '%s\n' "$1"
-    if [[ "$2" == github ]] && ! grep -qE "(^|[^A-Za-z0-9_])Closes #$3([^0-9]|\$)" <<<"$1"; then printf '\nCloses #%s\n' "$3"; fi
+    if [[ "$2" == github ]]; then
+      printf 'Closes #%s\n\n' "$3"
+      grep -vE "^[[:space:]]*Closes #$3[[:space:]]*\$" <<<"$1" || true
+    else
+      printf '%s\n' "$1"
+    fi
     for sec in "원문 근거 재진술" "근거 정책" "결정 사항" "결정 기록" "디자인 시안" "검증하지 못한 증거"; do
       sec="$(brief_section "$sec")"
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
@@ -3312,7 +3316,7 @@ $(brief_context)" "$PUBLISH_SCHEMA"
   # 이슈 런(#714)은 PR과 커밋에 이슈 참조를 넣게 한다. 브랜치·커밋의 Jira 키는 어댑터 link_pr의 commit_hint(키 그대로)와 같다.
   if [[ "$is_src" == github ]]; then
     is_line="
-- This run works on issue #$is_id: put \"Closes #$is_id\" in body and end commit_message's subject line and title with \"(#$is_id)\"."
+- This run works on issue #$is_id: the runner puts \"Closes #$is_id\" on the first line of the PR body, so body need not include it; end commit_message's subject line and title with \"(#$is_id)\"."
   elif [[ -n "$is_src" ]]; then
     is_line="
 - This run works on issue $is_id: put $is_id in title, body, and commit_message, and use $is_id in branch."
