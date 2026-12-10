@@ -68,7 +68,8 @@ class SessionController:
         return False
 
     def accept_account_copy(self, ref):
-        """확인 창에서 '복사 후 계속'을 고르고 창이 닫혔으면 True. 커서를 확인하지 못하면 Enter를 보내지 않고 False."""
+        """확인 창에서 '복사 후 계속'을 고르고(이어지는 두 번째 확인 창이 있으면 그것도 넘기고) 창이 모두 닫혔으면 True.
+        커서를 확인하지 못하면 Enter를 보내지 않고 False."""
         return False
 
     def dialog_refs(self):

@@ -16,13 +16,13 @@
 - 처리 기록은 account-switch/owner-watch.json(600)에만 쓴다. state.json은 읽기만 하고 실행기 잠금을 잡지 않는다.
 - 테스트 이음매: HM_ACCOUNT_OWNER_WATCH_MAX_TICKS(주기 수 상한), HM_ACCOUNT_OWNER_WATCH_SETTLE(수락 뒤 이어졌는지 보는 초, 기본 10).
 """
-import fcntl
 import os
 import sys
 import time
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DIR)
+import platform_compat as hplatform  # noqa: E402
 import account_host  # noqa: E402
 import account_switch as sw  # noqa: E402
 import session_state  # noqa: E402
@@ -44,7 +44,7 @@ def _lock(d, wait):
     deadline = time.time() + wait
     while True:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hplatform.lock(lock, blocking=False)
             return lock
         except OSError:
             if time.time() >= deadline:

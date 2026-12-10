@@ -33,11 +33,12 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개 대상은 이 실행기 몫이다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
-import fcntl, json, os, re, subprocess, sys, tempfile, time, uuid
+import json, os, re, subprocess, sys, tempfile, time, uuid
 from datetime import datetime, timezone
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DIR)
+import platform_compat as hplatform  # noqa: E402
 import asks  # noqa: E402
 import account_host  # noqa: E402
 import session_state  # noqa: E402
@@ -329,7 +330,7 @@ def collect_sessions(controller=None):
         items = _read_json(path) or []
     else:
         try:
-            out = subprocess.run(["bash", os.path.join(DIR, "work.sh")], capture_output=True, text=True, timeout=90)
+            out = subprocess.run([hplatform.bash(), os.path.join(DIR, "work.sh")], capture_output=True, text=True, timeout=90)
             items = json.loads(out.stdout or "[]")
         except (OSError, subprocess.SubprocessError, ValueError):
             return []
@@ -585,7 +586,7 @@ def _lock(d, wait=0.0):
     deadline = time.time() + wait
     while True:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hplatform.lock(lock, blocking=False)
             return lock
         except OSError:
             if time.time() >= deadline:
@@ -699,7 +700,7 @@ def spawn_owner_watch(switch_id, d=None):
                 f.write(switch_id + "\n")
             return
         subprocess.Popen([sys.executable, os.path.join(DIR, "account_owner_watch.py"), "--switch-id", switch_id],
-                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         **hplatform.detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True)
     except (OSError, ValueError):
         pass

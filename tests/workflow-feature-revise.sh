@@ -67,7 +67,7 @@ FAKE_CHECK="$JOBS_CHECK" PATH="$JOBS_CPU:$PATH" start_and_approve check_jobs_def
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a run whose check records HM_TEST_JOBS reaches done"
 assert_eq "6" "$(<"$JOBS_FILE")" "16 CPUs give checks the capped default HM_TEST_JOBS=6"
 assert_contains "$(<"$FAKE_LOG.brief.prompt")" "\$HM_TEST_JOBS" "the brief node is told to pass HM_TEST_JOBS to the test runner's parallelism option"
-assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "run only the tests for the areas your Red/Green steps target" "deliver runs only the Red/Green target areas"
+assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "Run only the tests for the areas you changed" "deliver runs only the changed areas"
 assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI" "deliver is told who runs the full regression"
 new_driver_repo check_jobs_config
 printf 'HM_TEST_JOBS=3\n' >"$DRIVER_TMP/data/config"
@@ -181,5 +181,51 @@ assert_eq "1" "$(run_state '[.history[] | select(.outcome == "brief_revised")] |
 assert_contains "$(brief_history)" "deliver --next--> review" "the next deliver goes on to review"
 cmp -s "$FAKE_LOG.revise" "$FAKE_LOG.revise.before" || fail "the brief was revised again after resume"
 pass "revise at a stopped run takes in a leftover revise request"
+
+# 노드 테스트 규칙의 겹친 문장(영역 테스트만·전체 회귀 금지)은 한 번만 정의하고, Brief의 검증 명령 분할 설명은 bug-fix·feature가
+# 같은 상수를 쓴다. 합친 뒤에도 노드마다 받는 지시 항목은 그대로다 — deliver는 금지 문장을 한 번만 받고, fix는 포그라운드
+# 문장이 없고, repair는 final_checks 문장이 없다. 금지 사항·검사 형식·거부 조건이 빠지지 않는다. (#962)
+PR_DRIVER="$ROOT/templates/workflow-driver/workflow-driver.sh"
+pr_count() { grep -oF "$1" "$2" | wc -l | tr -d ' '; } # phrase file → 나온 횟수
+PR_AREA="Run only the tests for the areas you changed"
+PR_NOFULL="Do not run the full regression suite yourself"
+PR_FG="in the foreground and wait for them to finish"
+PR_BG="Never start tests or other long-running commands in the background"
+PR_CHECKS="the driver itself runs these checks"
+PR_FINAL="the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI"
+PR_SPLIT="Split the verification commands in two. checks: fast, targeted commands for the changed area (its tests, lint, a type check); they run before every review round and after every repair. final_checks: the project's broad commands that it asks to run once before a pull request (a full regression suite, a full build); the driver runs them once, after a review finds nothing blocking. When the run pushes to a repository with remote CI, the remote CI is the final gate and the driver leaves final_checks to it instead of running them locally; list them anyway, because they still run locally where there is no remote CI. Do not repeat a command in both. When the project draws no such line or the broad check is fast, put everything in checks and leave final_checks empty. All commands run from the repository root with bash -c."
+assert_eq "1" "$(pr_count 'Split the verification commands in two' "$PR_DRIVER")" "the check split paragraph is defined once in the driver"
+assert_eq "1" "$(pr_count "$PR_NOFULL" "$PR_DRIVER")" "the full-regression prohibition is defined once in the driver"
+assert_eq "1" "$(pr_count "$PR_AREA" "$PR_DRIVER")" "the changed-area test sentence is defined once in the driver"
+assert_eq "0" "$(pr_count 'do not run the full suite yourself' "$PR_DRIVER")" "the old duplicate prohibition is gone"
+start_and_approve prompt_rules_feature --check "grep -q fixed feature.txt"
+assert_eq "0:done:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a feature run with one repair reaches done"
+PR_BRIEF="$(<"$FAKE_LOG.brief.prompt")"
+for phrase in "$PR_SPLIT" "The driver rejects a brief or release plan with any other item before approval" "exports it as \$HM_TEST_JOBS to every check" \
+  "compares against the merge base: git diff --quiet origin/<base>...HEAD -- <files> (three dots)"; do
+  assert_contains "$PR_BRIEF" "$phrase" "the feature brief prompt keeps: ${phrase:0:60}"
+done
+for phrase in "$PR_AREA" "$PR_NOFULL" "$PR_FG" "$PR_BG" "$PR_CHECKS" "$PR_FINAL" "the remote CI is the final gate"; do
+  assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "$phrase" "the deliver prompt keeps: $phrase"
+done
+assert_eq "1:1" "$(pr_count "$PR_NOFULL" "$FAKE_LOG.deliver.prompt"):$(pr_count 'the tests for the areas' "$FAKE_LOG.deliver.prompt")" "the deliver prompt says each overlapping test sentence once"
+for phrase in "$PR_CHECKS" "$PR_NOFULL" "$PR_AREA" "tests/run.sh <area>" "$PR_FG" "$PR_BG"; do
+  assert_contains "$(<"$FAKE_LOG.repair.prompt")" "$phrase" "the repair prompt keeps: $phrase"
+done
+[[ "$(<"$FAKE_LOG.repair.prompt")" != *"(final_checks) once"* ]] || fail "the repair prompt does not gain the final_checks sentence"
+new_driver_repo prompt_rules_bugfix
+with_policy pr-only auto
+driver start --workflow bug-fix --runtime codex --request "total ignores tax"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a bug-fix run reaches done"
+PR_BRIEF="$(<"$FAKE_LOG.brief.prompt")"
+for phrase in "the regression check goes in checks. $PR_SPLIT" "The driver rejects a brief or release plan with any other item before approval" "exports it as \$HM_TEST_JOBS to every check" \
+  "compares against the merge base: git diff --quiet origin/<base>...HEAD -- <files> (three dots)" "The driver rejects a brief whose impact is empty"; do
+  assert_contains "$PR_BRIEF" "$phrase" "the bug-fix brief prompt keeps: ${phrase:0:60}"
+done
+for phrase in "$PR_AREA" "$PR_NOFULL" "$PR_FINAL" "the remote CI is the final gate" "$PR_CHECKS"; do
+  assert_contains "$(<"$FAKE_LOG.fix.prompt")" "$phrase" "the fix prompt keeps: $phrase"
+done
+[[ "$(<"$FAKE_LOG.fix.prompt")" != *"$PR_FG"* ]] || fail "the fix prompt does not gain the foreground sentence"
+pass "node test rules and the check split are defined once and every node keeps its instructions"
 
 finish_tests

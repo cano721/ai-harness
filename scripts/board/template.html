@@ -4126,6 +4126,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       if ('on' in body) D.on = !!body.on;
       if ('merge' in body) D.merge = !!body.merge;
       if ('daily_max' in body) { D.daily_unlimited = body.daily_max === 'unlimited'; if (!D.daily_unlimited) D.daily_max = Number(body.daily_max); }
+      if ('concurrency' in body) D.concurrency = Number(body.concurrency);
       if ('budget' in body) D.budget_usd = body.budget === 'unlimited' ? 'unlimited' : Number(body.budget);
       if ('authors' in body) D.authors = [...body.authors];
       if (body.actions) D.actions = { ...(D.actions || {}), ...body.actions };
@@ -4148,7 +4149,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     loadIssueAuto(false);
     const D = iaData, rows = el('div', 'ds-rows');
     if (iaErr) sec.append(notice('danger', `이슈 감시 설정을 새로 읽지 못했습니다. ${iaErr}`));
-    rows.append(settingRow('set-ia-on', '이슈 감시', [D.on ? '허용한 저장소의 새 이슈 가운데 허용 작성자가 쓴 것이나 자동 처리 라벨이 붙은 것을 정기 실행마다 하나씩 처리합니다. 기본값 끔.' : '켜면 허용한 저장소의 새 이슈를 큐에 넣고 처리합니다. 꺼도 이미 연 PR의 상태는 계속 봅니다. 기본값 끔.'],
+    rows.append(settingRow('set-ia-on', '이슈 감시', [D.on ? '허용한 저장소의 새 이슈 가운데 허용 작성자가 쓴 것이나 자동 처리 라벨이 붙은 것을 정기 실행마다 동시 실행 수만큼 처리합니다. 기본값 끔.' : '켜면 허용한 저장소의 새 이슈를 큐에 넣고 처리합니다. 꺼도 이미 연 PR의 상태는 계속 봅니다. 기본값 끔.'],
       segment('set-ia-on', [[false, '끔'], [true, '켬']], !!D.on, (k) => iaConfigure({ on: k === true || k === 'true' })), !!D.on));
     const repos = D.repos || [];
     if (!repos.length) rows.append(settingRow('set-ia-repos', '감시 저장소', ['감시할 저장소가 아직 없습니다. 저장소에서 /ai-harness:issue setup으로 감시 저장소를 정하면 여기서 저장소마다 조치 단계를 고를 수 있습니다.'], null, false));
@@ -4164,6 +4165,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       [segment('set-ia-daily', withCur([[1, '1회'], [3, '3회'], [5, '5회'], [10, '10회'], ['unlimited', '제한 없음']], dcur, (n) => `${n}회`), dcur, (k) => iaConfigure({ daily_max: k }, 'set-ia-daily-in')),
         customField('set-ia-daily-in', '하루 상한(회) 직접 입력', '회', '예: 20', 'numeric', (v) => { if (iaCheck('set-ia-daily-in', /^(0|[1-9]\d{0,5})$/.test(v), '하루 상한은 0 이상의 정수로 적어 주세요.')) iaConfigure({ daily_max: Number(v) }, 'set-ia-daily-in'); }),
         fieldError('set-ia-daily-in')], !sameVal(dcur, 5)));
+    const ccur = D.concurrency || 1;
+    rows.append(settingRow('set-ia-concurrency', '동시 실행', ['한 번에 처리하는 이슈 수입니다. 하루 상한은 모든 실행을 합쳐 셉니다. 기본값 1.',
+      ccur > 1 ? descLine('2 이상 — 이 컴퓨터의 CPU·메모리·작업 clone 디스크 부하가 그만큼 늘고, 사용량 한도에 더 빨리 닿으며, 같은 저장소의 PR끼리 충돌하거나 기준 브랜치 맞추기가 잦아질 수 있습니다.', 'attention') : ''],
+      segment('set-ia-concurrency', [[1, '1'], [2, '2'], [3, '3'], [4, '4']], ccur, (k) => iaConfigure({ concurrency: Number(k) })), !sameVal(ccur, 1)));
     const bcur = D.budget_usd;
     rows.append(settingRow('set-ia-budget', '실행당 예산', ['이슈 하나를 처리하는 한 번의 비용 상한입니다. 넘으면 그 실행을 멈추고 실패로 알립니다. 기본값 10 USD.',
       bcur === 'unlimited' ? descLine('제한 없음 — 한 실행이 길어지면 비용이 크게 늘 수 있습니다(시간 제한만 남음).', 'attention') : ''],

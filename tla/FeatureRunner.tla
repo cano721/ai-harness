@@ -1,0 +1,270 @@
+---- MODULE FeatureRunner ----
+(* The graph runner of the feature workflow: one runner process walks the
+   nodes of feature-delivery-graph.json, and people act on the run from other
+   shells (approve, revise, resume).
+
+   Source followed (line numbers at the sync commit in
+   .claude/skills/feature-runner-model/SKILL.md):
+     templates/implement-feature/references/feature-delivery-graph.json
+                                                  transitions, limits
+     templates/workflow-driver/workflow-driver.sh
+       1343-1353  take_revise_request
+       1355-1363  warn_late_revise_request
+       1663-1677  go: only declared transitions
+       1908-1933  run_node: write node needs approval of the current brief
+       2756-2778  publish: approval guard
+       2902-2990  remote_ci outcomes, base_merged_outside
+       3167-3290  merge outcomes
+       3357-3368  sync_base: approval guard, max_base_syncs
+       4749-4893  brief node: new brief_hash, .approval = null (4876)
+       4927-4998  approval node: human / auto-policy / rewrite / coverage
+       5000-5038  deliver: revise checks before and after the session
+       5148       review entry drops a late revise request
+       5376-5430  repair: max_repair_attempts, required checks
+       2135-2156  note_check_failure: max_identical_repair_failures
+       6287-6346  revise command (CLI from another shell)
+       6362       approve command, record_approval 2377
+
+   Method adapted from pstack (github.com/michael-denyer/pstack-claude, MIT):
+   create-formal-verification-skill and statechart. See THIRD-PARTY-LICENSES.md.
+
+   One action is one stretch of runner code with no agent session and no
+   other-shell write inside it. An agent session (deliver) is split into
+   enter / session / post because the revise CLI can act while it runs.
+
+   Abstractions and assumptions:
+   B1  brief_hash is the brief version number: each brief node run yields a
+       new hash. (The real hash covers brief.md and the checks; the brief node
+       also clears .approval at 4876, so an equal hash changes nothing.)
+   B2  An agent output is a free choice: brief flags, findings, check result,
+       CI result, merge result.
+   B3  People act only through approve / revise / resume, at most MaxHuman
+       times in all. A revise at the approval node is modelled only while
+       the run waits there (the runner has exited).
+   B4  Not modelled: decisions (#716 ask/decisions_rewrite), the guard
+       allow-list gate (same effect as needs_human: wait for a person),
+       merge waiting for host approvals (runner exits, resume retries),
+       post-merge notify watcher, final_gate/ui_backstop, polish/review/
+       bug-fix workflows, review_delivery_go (review workflow only).
+*)
+EXTENDS Naturals
+
+CONSTANTS AutoMode,          \* policy.approval resolves to auto (HM_APPROVAL[_REPOS])
+          MergeLevel,        \* delivery level merge/deploy: remote_ci -> merge allowed
+          MaxRepair,         \* limits.max_repair_attempts
+          MaxBriefRewrites,  \* limits.max_brief_rewrites
+          MaxBaseSyncs,      \* limits.max_base_syncs
+          MaxHuman           \* environment bound on approve/revise/resume actions
+
+Writes    == {"deliver", "repair", "publish", "sync_base"}     \* graph nodes with write: true
+Terminals == {"done", "user_decision", "incomplete", "invariant_violation"}
+
+VARIABLES
+  node,          \* state.node
+  status,        \* "running" | "waiting" (runner exited, waiting_approval)
+  dphase,        \* deliver: "enter" | "session" | "post"
+  briefVer,      \* brief_hash (B1)
+  approval,      \* .approval.brief_hash, 0 = null
+  nh, oq, gap,   \* current brief: needs_human non-empty, open_questions non-empty, coverage_gap
+  rewrites,      \* .brief_rewrites
+  attempts,      \* .attempts
+  needsUD,       \* .needs_user_decision
+  baseSyncs,     \* length(.base_syncs)
+  reqFile,       \* $RUN/revise-request.json exists
+  human,         \* people actions used (B3)
+  \* history, for the properties only
+  approvedVers,  \* brief versions that got an approval event (approve or auto-policy)
+  autoUnsound,   \* auto-policy approved a brief with needs_human/open_questions/gap
+  accepted,      \* a revise CLI returned 0 and its request is not yet applied
+  lostRevise     \* an accepted revise request was dropped without returning to brief
+
+vars == <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts,
+          needsUD, baseSyncs, reqFile, human, approvedVers, autoUnsound, accepted, lostRevise>>
+
+Approved == approval = briefVer /\ approval # 0     \* 1911, 2768, 3364, 4938
+
+Init == /\ node = "discover" /\ status = "running" /\ dphase = "enter"
+        /\ briefVer = 0 /\ approval = 0 /\ nh = FALSE /\ oq = FALSE /\ gap = FALSE
+        /\ rewrites = 0 /\ attempts = 0 /\ needsUD = FALSE /\ baseSyncs = 0
+        /\ reqFile = FALSE /\ human = 0
+        /\ approvedVers = {} /\ autoUnsound = FALSE /\ accepted = FALSE /\ lostRevise = FALSE
+
+Run == status = "running"
+Go(to) == node' = to                                   \* go(): 1663-1677
+History == <<approvedVers, autoUnsound, accepted, lostRevise>>
+
+\* ---- runner ----
+Discover ==
+  /\ Run /\ node = "discover" /\ Go("brief")
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+\* brief node 4749-4893: new hash, approval cleared (4876), free agent output.
+Brief ==
+  /\ Run /\ node = "brief"
+  /\ briefVer' = briefVer + 1 /\ approval' = 0                          \* 4885, 4876
+  /\ nh' \in BOOLEAN /\ oq' \in BOOLEAN /\ gap' \in BOOLEAN
+  /\ \E newScreen \in BOOLEAN : Go(IF newScreen THEN "design_options" ELSE "approval")  \* 4888-4892
+  /\ UNCHANGED <<status, dphase, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+DesignOptions ==
+  /\ Run /\ node = "design_options"
+  /\ \E drawn \in BOOLEAN : Go(IF drawn THEN "approval" ELSE "user_decision")   \* 4919-4924
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+\* approval node 4927-4998.
+ApprovalNode ==
+  /\ Run /\ node = "approval"
+  /\ IF Approved
+       THEN Go("deliver") /\ dphase' = "enter"                            \* 4988-4990
+            /\ UNCHANGED <<status, rewrites, approval, approvedVers, autoUnsound>>
+     ELSE IF AutoMode /\ ~nh /\ ~oq /\ gap                               \* 4944-4960
+       THEN IF rewrites < MaxBriefRewrites
+              THEN rewrites' = rewrites + 1 /\ Go("brief")                \* 4947-4952
+                   /\ UNCHANGED <<status, dphase, approval, approvedVers, autoUnsound>>
+              ELSE Go("user_decision")                                    \* 4953-4955
+                   /\ UNCHANGED <<status, dphase, rewrites, approval, approvedVers, autoUnsound>>
+     ELSE IF AutoMode /\ ~nh /\ ~oq /\ ~gap                              \* 4964-4972
+       THEN approval' = briefVer /\ approvedVers' = approvedVers \cup {briefVer}
+            /\ autoUnsound' = (autoUnsound \/ nh \/ oq \/ gap)
+            /\ Go("deliver") /\ dphase' = "enter"
+            /\ UNCHANGED <<status, rewrites>>
+     ELSE status' = "waiting"                                             \* 4991-4996: exit 10
+          /\ UNCHANGED <<node, dphase, rewrites, approval, approvedVers, autoUnsound>>
+  /\ UNCHANGED <<briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, human, accepted, lostRevise>>
+
+\* take_revise_request 1343-1353: feedback in, rewrites reset, back to brief.
+TakeRevise == /\ reqFile' = FALSE /\ accepted' = FALSE /\ rewrites' = 0 /\ Go("brief")
+
+\* deliver 5000-5005: a request left before the node starts.
+DeliverEnter ==
+  /\ Run /\ node = "deliver" /\ dphase = "enter"
+  /\ IF reqFile
+       THEN TakeRevise /\ UNCHANGED <<dphase, approval, lostRevise>>
+     ELSE IF ~Approved                                                    \* run_node 1925-1926
+       THEN Go("invariant_violation") /\ UNCHANGED <<dphase, reqFile, accepted, rewrites, approval, lostRevise>>
+     ELSE dphase' = "session" /\ UNCHANGED <<node, reqFile, accepted, rewrites, approval, lostRevise>>
+  /\ UNCHANGED <<status, briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound>>
+
+\* deliver 5029-5034: the session ended; a request written during it is taken.
+DeliverSessionEnd ==
+  /\ Run /\ node = "deliver" /\ dphase = "session"
+  /\ IF reqFile
+       THEN TakeRevise /\ UNCHANGED <<dphase>>
+       ELSE dphase' = "post" /\ UNCHANGED <<node, reqFile, accepted, rewrites>>
+  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise>>
+
+\* deliver 5035-5038: fp_now, checkpoint (git), go deliver "" -> review.
+DeliverFinish ==
+  /\ Run /\ node = "deliver" /\ dphase = "post"
+  /\ \E changed \in BOOLEAN : Go(IF changed THEN "review" ELSE "incomplete")   \* 5036
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+\* review: 5148 drops a late request, then route_review 2502-2550.
+Review ==
+  /\ Run /\ node = "review"
+  /\ reqFile' = FALSE /\ accepted' = FALSE
+  /\ lostRevise' = (lostRevise \/ accepted)
+  /\ \E findings \in BOOLEAN, ui \in BOOLEAN :
+       Go(IF findings THEN "repair" ELSE IF ui THEN "ui_review" ELSE "publish")
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound>>
+
+UIReview ==
+  /\ Run /\ node = "ui_review"
+  /\ \E to \in {"publish", "repair", "user_decision"} : Go(to)
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+\* repair 5376-5430, with note_check_failure 2135-2156 for the streak limit.
+Repair ==
+  /\ Run /\ node = "repair"
+  /\ IF needsUD \/ attempts >= MaxRepair
+       THEN Go("user_decision") /\ UNCHANGED <<attempts, needsUD>>             \* 5379-5389
+     ELSE IF ~Approved
+       THEN Go("invariant_violation") /\ UNCHANGED <<attempts, needsUD>>       \* run_node 1925
+     ELSE /\ attempts' = attempts + 1                                          \* 5391
+          /\ \E pass \in BOOLEAN, stall \in BOOLEAN :
+               IF pass THEN Go("review") /\ needsUD' = FALSE                   \* 5424-5427
+               ELSE Go("repair") /\ needsUD' = stall                           \* 5429, 2149-2150
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, baseSyncs, reqFile, human, History>>
+
+Publish ==
+  /\ Run /\ node = "publish"
+  /\ IF ~Approved THEN Go("invariant_violation")                               \* 2777-2778
+     ELSE \E ok \in BOOLEAN : Go(IF ok THEN "remote_ci" ELSE "user_decision")
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+RemoteCI ==
+  /\ Run /\ node = "remote_ci"
+  /\ \E to \in {"repair", "user_decision"} \cup
+               (IF MergeLevel THEN {"merge", "sync_base"} ELSE {"done"}) :     \* 2934, 2986-2988
+       /\ Go(to)
+       /\ needsUD' = IF to = "repair" THEN FALSE ELSE needsUD                    \* 2980
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History>>
+
+Merge ==
+  /\ Run /\ node = "merge"
+  /\ \E to \in {"post_merge_verify", "sync_base", "user_decision"} : Go(to)    \* 3287-3290
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+SyncBase ==
+  /\ Run /\ node = "sync_base"
+  /\ IF ~Approved THEN Go("invariant_violation") /\ UNCHANGED baseSyncs         \* 3364-3365
+     ELSE IF baseSyncs >= MaxBaseSyncs THEN Go("user_decision") /\ UNCHANGED baseSyncs  \* 3366-3368
+     ELSE baseSyncs' = baseSyncs + 1 /\ \E ok \in BOOLEAN : Go(IF ok THEN "remote_ci" ELSE "user_decision")
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, reqFile, human, History>>
+
+PostMerge ==
+  /\ Run /\ node = "post_merge_verify"
+  /\ \E to \in {"done", "user_decision"} : Go(to)
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History>>
+
+Runner == Discover \/ Brief \/ DesignOptions \/ ApprovalNode \/ DeliverEnter \/ DeliverSessionEnd
+          \/ DeliverFinish \/ Review \/ UIReview \/ Repair \/ Publish \/ RemoteCI \/ Merge \/ SyncBase \/ PostMerge
+
+\* ---- people, from another shell ----
+\* approve + resume: the transcript/terminal approval is recorded for the current hash (2377-2380).
+PersonApproves ==
+  /\ status = "waiting" /\ node = "approval" /\ human < MaxHuman
+  /\ human' = human + 1 /\ status' = "running"
+  /\ approval' = briefVer /\ approvedVers' = approvedVers \cup {briefVer}
+  /\ UNCHANGED <<node, dphase, briefVer, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, autoUnsound, accepted, lostRevise>>
+
+\* revise at the approval node while waiting: 6290-6291, 6343-6344.
+PersonRevisesAtApproval ==
+  /\ status = "waiting" /\ node = "approval" /\ human < MaxHuman
+  /\ human' = human + 1 /\ status' = "running" /\ rewrites' = 0 /\ Go("brief")
+  /\ UNCHANGED <<dphase, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, History>>
+
+\* revise while deliver runs: 6304-6316. The CLI writes the request file, re-reads
+\* node/status, and returns 0 ("returns to the brief") when they are unchanged.
+PersonRevisesDuringDeliver ==
+  /\ Run /\ node = "deliver" /\ human < MaxHuman
+  /\ human' = human + 1 /\ reqFile' = TRUE /\ accepted' = TRUE
+  /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, approvedVers, autoUnsound, lostRevise>>
+
+People == PersonApproves \/ PersonRevisesAtApproval \/ PersonRevisesDuringDeliver
+
+\* A finished or waiting run stays put (no TLC deadlock on valid end states).
+Ended == node \in Terminals \/ status = "waiting"
+Halt == Ended /\ UNCHANGED vars
+
+Next == Runner \/ People \/ Halt
+Spec == Init /\ [][Next]_vars /\ WF_vars(Runner)
+
+\* ---- properties ----
+TypeOK == /\ node \in {"discover", "brief", "design_options", "approval", "deliver", "review", "ui_review",
+                       "repair", "publish", "remote_ci", "merge", "sync_base", "post_merge_verify"} \cup Terminals
+          /\ status \in {"running", "waiting"} /\ dphase \in {"enter", "session", "post"}
+
+\* (a) A write node only runs for a brief that got an approval event.
+WriteOnlyAfterApproval == (Run /\ node \in Writes) => briefVer \in approvedVers
+\* (a) auto-policy approves only a brief with nothing for a person and full coverage.
+AutoApprovalSound == ~autoUnsound
+\* (b) counters stay within graph limits.
+WithinLimits == attempts <= MaxRepair /\ rewrites <= MaxBriefRewrites /\ baseSyncs <= MaxBaseSyncs
+\* (c) A revise the CLI accepted is never dropped: the run goes back to the brief.
+\* Known violation (#966): checked only by Finding-966-LateRevise.cfg until fixed.
+AcceptedReviseHonored == ~lostRevise
+
+\* (b) The runner process never runs forever: every running stretch ends.
+RunnerStops == [](Run => <>(~Run \/ node \in Terminals))
+====

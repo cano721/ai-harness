@@ -7,11 +7,14 @@
 - 결정 답: 서버가 먼저 런 ID·알려진 런·열린 결정·옵션 key·자유 서술 제약을 검사한다. 이슈 감시 기록의 런은 issue-auto.sh answer
   (같은 lock·기록·라벨 경로)로, 사람이 start --issue로 띄운 이슈 런은 그 저장소의 driver resume --decide ... --decided-by board를
   detached로 띄운다(출력은 런 폴더 로그). 보드 요청은 resume이 도는 동안 막히지 않는다.
-- 설정: 감시 켜기·조치 단계·상한·예산·허용 작성자는 issue-auto.sh configure(값 검증·원자적 쓰기의 단일 작성자),
+- 설정: 감시 켜기·조치 단계·상한·동시 실행 수(1~4)·예산·허용 작성자는 issue-auto.sh configure(값 검증·원자적 쓰기의 단일 작성자),
   무인 병합(HM_ISSUE_AUTO_MERGE)은 settings.write_user_config(다른 줄·권한 보존)로 쓴다.
 - 외부 프로세스는 subprocess 인자 배열로만 부른다. 셸 문자열을 만들지 않는다.
 """
-import glob, json, os, re, subprocess
+import glob, json, os, re, subprocess, sys
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # 파일 경로로 따로 불러도 형제 모듈을 찾게
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(DIR, ".."))
@@ -25,7 +28,8 @@ TEXT_MAX = 500
 DECIDES_MAX = 20
 ACTIONS = ("triage", "pr", "merge")
 HISTORY_EVENTS = ("finished", "needs_info", "merged", "post_merge_verified", "post_merge_failed", "pr_closed")
-CONFIG_KEYS = ("on", "actions", "daily_max", "budget", "authors", "merge")
+CONFIG_KEYS = ("on", "actions", "daily_max", "concurrency", "budget", "authors", "merge")
+CONCURRENCY_MAX = 4  # issue-auto.sh의 SLOT_MAX와 같다
 
 
 def _child_env():
@@ -35,7 +39,7 @@ def _child_env():
 
 def _run(args, timeout):
     try:
-        out = subprocess.run(["bash", ISSUE_AUTO_SH, *args], capture_output=True, text=True, timeout=timeout,
+        out = subprocess.run([hplatform.bash(), ISSUE_AUTO_SH, *args], capture_output=True, text=True, timeout=timeout,
                              env=_child_env(), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return "timeout", "", f"{timeout}초 안에 끝나지 않았습니다"
@@ -180,9 +184,11 @@ class Store:
         return {"ok": True, "on": bool(cfg.get("on")), "last_tick": st.get("last_tick"), "repos": cfg.get("repos") or [],
                 "actions": cfg.get("actions") or {}, "default_action": cfg.get("default_action") or "pr",
                 "daily_max": cfg.get("daily_max"), "daily_unlimited": bool(cfg.get("daily_unlimited")),
+                "concurrency": _num(cfg.get("concurrency")) or 1,
                 "budget_usd": cfg.get("budget_usd"), "authors": cfg.get("authors") or [], "merge": merge,
                 "started_today": st.get("started_today") or 0, "cost_today_usd": _num(st.get("cost_today_usd")) or 0,
-                "runner_lock_busy": bool(st.get("runner_lock_busy")), "cursors": cursors, **lists,
+                "runner_lock_busy": bool(st.get("runner_lock_busy")), "runner_slots_busy": _num(st.get("runner_slots_busy")) or 0,
+                "cursors": cursors, **lists,
                 "sources": [x for x in (_source(e) for e in (st.get("sources") or [])) if x],
                 "history": history, "runs_error": None if rc == 0 else (_last_line(rerr) or "실행 기록을 읽지 못했습니다")}
 
@@ -301,7 +307,7 @@ class Store:
             return 409, {"ok": False, "message": "이 런의 저장소에서 러너를 찾지 못했습니다. 터미널에서 resume --decide로 답하세요."}
         try:
             with open(os.path.join(rdir, "board-resume.log"), "ab") as logf:
-                subprocess.Popen(["bash", driver, "resume", "--run", run, "--repo", repo, *args, "--decided-by", "board"],
+                subprocess.Popen([hplatform.bash(), driver, "resume", "--run", run, "--repo", repo, *args, "--decided-by", "board"],
                                  cwd=repo, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True, close_fds=True)
         except OSError as e:
@@ -333,6 +339,11 @@ class Store:
             if isinstance(v, bool) or not isinstance(v, (str, int, float)):
                 return 400, {"ok": False, "message": "하루 상한은 0 이상의 정수나 무제한입니다." if key == "daily_max" else "예산은 0보다 큰 USD나 무제한입니다."}
             args += [flag, str(v)]
+        if "concurrency" in req:
+            v = req["concurrency"]
+            if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= CONCURRENCY_MAX:
+                return 400, {"ok": False, "message": f"동시 실행은 1~{CONCURRENCY_MAX} 정수입니다."}
+            args += ["--concurrency", str(v)]
         if "authors" in req:
             v = req["authors"]
             if isinstance(v, list) and all(isinstance(a, str) for a in v):

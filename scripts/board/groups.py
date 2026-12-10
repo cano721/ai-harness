@@ -12,8 +12,11 @@
    부모를 못 찾은 무인 러너는 하네스 동작(section harness)으로 보낸다. 같은 묶음 안 같은 러너 폴더의 재실행은
    가장 나중 run 하나로 접고 앞선 run은 history로 옮긴다.
 """
-import glob, json, os, re, shutil, subprocess, threading, time
+import glob, json, os, re, shutil, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 HANDLE = re.compile(r"term_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BG = re.compile(r"backgrounded · ([0-9a-f]{8})")
@@ -61,8 +64,8 @@ class Store:
 
 
 def _handles_of(pids):
-    """살아 있는 프로세스 환경변수에서 Orca 터미널 ID를 읽는다."""
-    if not pids:
+    """살아 있는 프로세스 환경변수에서 Orca 터미널 ID를 읽는다. Windows에는 ps eww가 없어 빈 결과(#618)."""
+    if not pids or hplatform.is_windows():
         return {}
     out = subprocess.run(["ps", "eww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
                          capture_output=True, text=True, timeout=5).stdout

@@ -55,10 +55,12 @@
 설정 세션 지시문(setup_prompt())은 서버가 만든다: 소스 선언의 setup_prompt를 고정 머리말·꼬리말(비밀 값은 대화로 받지 않음)로
 감싼다. 없으면 None — 화면은 setup_hint만 펼친다. 플러그인 구글 소스는 공용 클라이언트(#519)로 준비물이 없어 설정 세션이 없다.
 """
-import base64, fcntl, glob, json, os, re, secrets, signal, subprocess, sys, threading, time
+import base64, glob, json, os, re, secrets, signal, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 
 DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, DIR)
+import platform_compat as hplatform  # noqa: E402
 BUILTIN_DIR = os.path.join(DIR, "agenda")
 KINDS = ("event", "reply", "todo")
 KIND_ALIAS = {"message": "reply"}  # 이슈 초안의 이름도 받는다
@@ -175,11 +177,11 @@ class _FileLock:
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        hplatform.lock(self.fd)
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        hplatform.unlock(self.fd)
         os.close(self.fd)
 
 
@@ -517,19 +519,25 @@ class Store:
         first = os.path.join(src["folder"], argv[0])
         if not os.path.isabs(argv[0]) and os.path.exists(first):
             argv[0] = first
+        win = sys.platform == "win32"
+        if win and argv[0] == "python3":  # 매니페스트의 python3가 Windows에 없을 수 있다 — 보드를 띄운(해석된) python을 쓴다
+            argv[0] = sys.executable
         try:  # 자기 프로세스 그룹으로 띄워, 시간 초과면 손자 프로세스까지 끈다(파이프를 쥔 손자가 기다림을 늘리지 않게)
             p = subprocess.Popen(argv + list(extra), cwd=src["folder"], env=self._env(),
                                  stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **hplatform.detach_kwargs())
         except OSError as e:
             return None, "", f"명령을 실행하지 못했습니다({e.strerror or e})."
         try:
             out, err = p.communicate(input=stdin_text, timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            if win:
+                hplatform.kill_tree(p)
+            else:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             p.communicate()
             return None, "", f"{int(timeout)}초 안에 끝나지 않았습니다."
         if p.returncode != 0:

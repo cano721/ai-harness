@@ -15,8 +15,12 @@
 - 계정 확인 창(#919): Claude Code는 다른 계정이 만든 세션에 메시지를 보내면 `This session belongs to another account` 창을 띄우고
   기본 선택이 `Exit Claude Code`다. 화면에서 이 문구와 `and continue`로 끝나는 메뉴 줄을 함께 보면 창으로 본다.
   고를 때는 화살표 이스케이프를 `--enter` 없이 보내 커서를 옮기고, 커서가 그 줄에 온 것을 다시 읽어 확인한 뒤에만 `\r`을 보낸다.
+- 두 번째 확인 창(#980): 최근 Claude Code는 복사를 고르면 `Copy this session to <계정> (<조직>)?` 창을 한 번 더 띄우고
+  기본 선택이 `Go Back`이다. 마지막 그 문구 뒤에 `❯`를 뗀 내용이 정확히 `Continue`·`Go Back`인 줄이 함께 보이면 kind="copy" 창으로 보고,
+  첫 창과 같은 방법으로 `Continue`를 고른다. 두 창이 모두 사라져야 성공이다. 이 창이 없는 이전 Claude Code도 그대로 동작한다.
 - 창 후보(#934): `terminal list --json`의 result.terminals[]마다 handle과 preview(화면 끝 몇 줄, 실측: 줄바꿈이 든 문자열 300자 안팎)가
   있다. preview에 확인 문구가 있거나, 문구가 잘려 나가도 메뉴의 `Exit Claude Code`와 `and continue` 줄이 함께 보이면 후보다.
+  두 번째 창은 preview에 `Copy this session to`와 `Go Back`이 함께 보이면 후보다.
   후보는 화면을 다시 읽어 account_dialog로 확인하므로 넓게 잡아도 키를 잘못 보내지 않는다.
 """
 import json
@@ -34,6 +38,9 @@ PROMPT_CHARS = ("❯", ">")
 DIALOG_TEXT = "This session belongs to another account"
 DIALOG_ACCEPT_SUFFIX = "and continue"
 DIALOG_EXIT_TEXT = "Exit Claude Code"
+COPY_DIALOG_TEXT = "Copy this session to"
+COPY_CONTINUE = "Continue"
+COPY_BACK = "Go Back"
 KEY_DOWN, KEY_UP, KEY_ENTER = "\x1b[B", "\x1b[A", "\r"
 SETTLE_FIRST = 0.3      # 보낸 뒤 첫 화면을 읽기 전 대기(초) — 창이 그려질 틈
 SETTLE_STEP = 0.4       # 이후 다시 읽는 간격(초)
@@ -110,18 +117,42 @@ def _line(ln):
     return ln.strip().strip("│").strip()
 
 
-def account_dialog(tail):
-    """화면 tail(줄 목록) → 계정 확인 창이면 {cursor, accept}(❯ 줄·`and continue` 줄의 인덱스, 커서를 못 찾으면 cursor=None),
-    아니면 None. 순수 함수. 마지막 확인 문구 뒤에 `and continue`로 끝나는 줄이 있어야 창으로 본다."""
-    lines = [_line(ln) if isinstance(ln, str) else "" for ln in tail or []]
+def _menu_item(ln):
+    return ln[1:].strip() if ln.startswith("❯") else ln
+
+
+def _owner_dialog(lines):
     msg = max((i for i, ln in enumerate(lines) if DIALOG_TEXT in ln), default=None)
     if msg is None:
         return None
     accept = next((i for i in range(msg + 1, len(lines)) if lines[i].endswith(DIALOG_ACCEPT_SUFFIX)), None)
     if accept is None:
         return None
+    return msg, accept
+
+
+def _copy_dialog(lines):
+    msg = max((i for i, ln in enumerate(lines) if COPY_DIALOG_TEXT in ln), default=None)
+    if msg is None:
+        return None
+    items = [_menu_item(lines[i]) for i in range(msg + 1, len(lines))]
+    if COPY_CONTINUE not in items or COPY_BACK not in items:
+        return None
+    return msg, msg + 1 + items.index(COPY_CONTINUE)
+
+
+def account_dialog(tail):
+    """화면 tail(줄 목록) → 계정 확인 창이면 {kind, cursor, accept}, 아니면 None. 순수 함수.
+    kind="owner"는 첫 창(마지막 확인 문구 뒤에 `and continue`로 끝나는 줄), kind="copy"는 두 번째 창(마지막 `Copy this session to`
+    뒤에 `Continue`·`Go Back` 줄)이다. 둘 다 보이면 화면에서 더 아래에 있는 창을 고른다. accept는 고를 줄, cursor는 ❯ 줄의 인덱스
+    (못 찾으면 None)."""
+    lines = [_line(ln) if isinstance(ln, str) else "" for ln in tail or []]
+    found = [(m, kind) for m, kind in ((_owner_dialog(lines), "owner"), (_copy_dialog(lines), "copy")) if m]
+    if not found:
+        return None
+    (msg, accept), kind = max(found, key=lambda f: f[0][0])
     cursor = next((i for i in range(msg + 1, len(lines)) if lines[i].startswith("❯")), None)
-    return {"cursor": cursor, "accept": accept}
+    return {"kind": kind, "cursor": cursor, "accept": accept}
 
 
 def dialog_handles(res):
@@ -141,7 +172,8 @@ def dialog_handles(res):
             pv = "\n".join(x for x in pv if isinstance(x, str))
         if not isinstance(pv, str):
             continue
-        if DIALOG_TEXT in pv or (DIALOG_EXIT_TEXT in pv and DIALOG_ACCEPT_SUFFIX in pv):
+        if (DIALOG_TEXT in pv or (DIALOG_EXIT_TEXT in pv and DIALOG_ACCEPT_SUFFIX in pv)
+                or (COPY_DIALOG_TEXT in pv and COPY_BACK in pv)):
             out.append(t["handle"])
     return out
 
@@ -293,21 +325,38 @@ class OrcaSessions(account_host.SessionController):
             time.sleep(SETTLE_STEP)
             waited += SETTLE_STEP
 
+    def _choose(self, ref, dlg):
+        """dlg 창의 accept 줄로 커서를 옮기고, 그 줄에 온 것을 다시 읽어 확인한 뒤에만 Enter. 보냈으면 True."""
+        if dlg["cursor"] is None:
+            return False
+        kind, step = dlg["kind"], dlg["accept"] - dlg["cursor"]
+        for _ in range(abs(step)):
+            if not self._key(ref, KEY_DOWN if step > 0 else KEY_UP):
+                return False
+        if not self._settle(ref, lambda d: bool(d) and d["kind"] == kind and d["cursor"] == d["accept"]):
+            return False
+        return self._key(ref, KEY_ENTER)
+
     def accept_account_copy(self, ref):
+        """첫 창이면 복사를 고르고, 이어 두 번째 창이 뜨면(또는 처음부터 떠 있으면) Continue를 한 번 고른다. 두 창이 모두 사라져야 True."""
         read, dlg = self._dialog(ref)
         if not read:
             return False
         if not dlg:
             return True
-        if dlg["cursor"] is None:
-            return False
-        step = dlg["accept"] - dlg["cursor"]
-        for _ in range(abs(step)):
-            if not self._key(ref, KEY_DOWN if step > 0 else KEY_UP):
+        if dlg["kind"] == "owner":
+            if not self._choose(ref, dlg):
                 return False
-        if not self._settle(ref, lambda d: bool(d) and d["cursor"] == d["accept"]):
-            return False
-        if not self._key(ref, KEY_ENTER):
+            if not self._settle(ref, lambda d: d is None or d["kind"] == "copy"):
+                return False
+            read, dlg = self._dialog(ref)
+            if not read:
+                return False
+            if not dlg:
+                return True
+            if dlg["kind"] != "copy":
+                return False
+        if not self._choose(ref, dlg):
             return False
         return self._settle(ref, lambda d: d is None)
 

@@ -24,7 +24,7 @@ mkdir -p "$OW_BIN" "$OW_DATA" "$OW_SCREENS"
 # 가짜 orca. $OW_KEYLOG 한 줄씩:
 #  - terminal list → `list`, 응답은 $OW_LIST(없으면 터미널 없음).
 #  - terminal read → `read <핸들>`, 응답은 $screens/<핸들>.json(없으면 빈 프롬프트 화면).
-#  - terminal send → `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|none>`(전송 시점 화면 기준).
+#  - terminal send → `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|continue|goback|none>`(전송 시점 화면 기준).
 #    send를 받으면 $screens/<핸들>.on-<kind>.json이 있으면 그 파일로 화면을 바꾸고 지운다(한 번만).
 #  - account list → $OW_ACCOUNTS, account select → `select <id>`와 활성 계정 이동.
 cat >"$OW_BIN/orca" <<EOF
@@ -52,8 +52,8 @@ case "$1 $2" in
     h="$(arg --terminal "$@")"; t="$(arg --text "$@")"; en=0; dlg=0; cur=none; scr="$screens/$h.json"
     for a in "$@"; do [[ "$a" == --enter ]] && en=1; done
     if [[ -f "$scr" ]]; then
-      jq -e '[.result.terminal.tail[]? | select(contains("This session belongs to another account"))] | length > 0' "$scr" >/dev/null && dlg=1
-      cur="$(jq -r '[.result.terminal.tail[]? | select(test("^\\s*❯"))] | (.[0] // "") | if . == "" then "none" elif endswith("and continue") then "copy" else "exit" end' "$scr")"
+      jq -e '[.result.terminal.tail[]? | select(contains("This session belongs to another account") or contains("Copy this session to"))] | length > 0' "$scr" >/dev/null && dlg=1
+      cur="$(jq -r '[.result.terminal.tail[]? | select(test("^\\s*❯"))] | (.[0] // "") | if . == "" then "none" elif endswith("and continue") then "copy" elif contains("Go Back") then "goback" elif (sub("^\\s*❯\\s*"; "") == "Continue") then "continue" else "exit" end' "$scr")"
     fi
     case "$t" in
       $'\r') k=cr ;;
@@ -63,7 +63,8 @@ case "$1 $2" in
       *) k=text ;;
     esac
     echo "$h kind=$k enter=$en dialog=$dlg cursor=$cur" >>"$keylog"
-    if [[ -f "$screens/$h.on-$k.json" ]]; then mv "$screens/$h.on-$k.json" "$scr"; fi
+    if [[ -f "$screens/$h.on-$k.json" ]]; then mv "$screens/$h.on-$k.json" "$scr"
+      [[ -f "$screens/$h.on-$k.next.json" ]] && mv "$screens/$h.on-$k.next.json" "$screens/$h.on-$k.json"; fi
     echo '{"ok":true,"result":{}}' ;;
   *) echo '{"ok":true,"result":{}}' ;;
 esac
@@ -123,7 +124,7 @@ ow_session() {
   jq -cn --arg h "$(ow_handle "$1")" --argjson extra "$extra" \
     '{section:"work", kind:"agent", live:true, status:"idle", state:"done", host_ref:$h, config_dir:null} + $extra'
 }
-# 터미널 목록: 인자마다 `<끝 두 자리>:<dialog|plain|dialog-list|menu|none>` — none은 preview 없음
+# 터미널 목록: 인자마다 `<끝 두 자리>:<dialog|plain|dialog-list|menu|second|none>` — none은 preview 없음, second는 두 번째(복사 확인) 창
 ow_list() {
   local spec n kind
   for spec in "$@"; do
@@ -133,10 +134,11 @@ ow_list() {
       + (if $k == "dialog" then {preview: ("…\n" + $m + "\n\n❯ 1. Exit Claude Code\n  2. Copy to b@example.com and continue")}
          elif $k == "dialog-list" then {preview: [$m, "", "❯ 1. Exit Claude Code"]}
          elif $k == "menu" then {preview: "❯ 1. Exit Claude Code\n  2. Copy to b@example.com and continue"}
+         elif $k == "second" then {preview: "…\nCopy this session to b@example.com (Example Org)?\n\n  Continue\n❯ Go Back"}
          elif $k == "plain" then {preview: "  done.\n❯ "} else {} end)'
   done | jq -s '{ok:true, result:{terminals:.}}' >"$OW_LIST"
 }
-# 화면: $1=핸들 끝 두 자리 $2=파일 접미사(""·.on-down·.on-cr) $3=exit|copy|nocursor|prompt
+# 화면: $1=핸들 끝 두 자리 $2=파일 접미사(""·.on-down·.on-cr) $3=exit|copy|nocursor|goback|continue|prompt
 ow_scr() {
   local f
   f="$OW_SCREENS/$(ow_handle "$1")$2.json"
@@ -144,6 +146,8 @@ ow_scr() {
     exit) jq -cn --arg m "$OW_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","❯ 1. Exit Claude Code","  2. Copy to b@example.com and continue"]}}}' >"$f" ;;
     copy) jq -cn --arg m "$OW_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","  1. Exit Claude Code","❯ 2. Copy to b@example.com and continue"]}}}' >"$f" ;;
     nocursor) jq -cn --arg m "$OW_DLG_MSG" '{ok:true,result:{terminal:{status:"running",tail:[$m,"","  1. Exit Claude Code","  2. Copy to b@example.com and continue"]}}}' >"$f" ;;
+    goback) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["Copy this session to b@example.com (Example Org)?","  Continue","❯ Go Back"]}}}' >"$f" ;;
+    continue) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["Copy this session to b@example.com (Example Org)?","❯ Continue","  Go Back"]}}}' >"$f" ;;
     *) jq -cn '{ok:true,result:{terminal:{status:"running",tail:["  done.","❯ "]}}}' >"$f" ;;
   esac
 }
@@ -166,7 +170,7 @@ ow_count() { grep -c "$1" "$OW_KEYLOG" || true; }
 ow_kind() { grep -c " kind=$1 " "$OW_KEYLOG" || true; }
 ow_sends() { grep -c ' kind=' "$OW_KEYLOG" || true; }
 # 창이 보이는 화면에서 보낸 --enter·문구, 또는 커서가 Copy 줄이 아닌 화면에서 보낸 \r의 수
-ow_violations() { grep 'dialog=1' "$OW_KEYLOG" | grep -cE 'enter=1|kind=text|kind=cr .*cursor=(exit|none)' || true; }
+ow_violations() { grep 'dialog=1' "$OW_KEYLOG" | grep -cE 'enter=1|kind=text|kind=cr .*cursor=(exit|none|goback)' || true; }
 ow_hist() { [ -f "$OW_HIST" ] || { echo 0; return; }; jq -s --arg k "$1" '[.[] | select(.kind == $k)] | length' "$OW_HIST"; }
 ow_hist_for() { [ -f "$OW_HIST" ] || return 0; jq -r --arg k "$1" --arg t "$2" 'select(.kind == $k and (.terminal | endswith($t))) | .reason // .continued' "$OW_HIST"; }
 OW_VIOLATIONS=0
@@ -480,6 +484,82 @@ assert_eq "nopreview=[] notext=[] badhandle=[]" "$(grep -E '^(nopreview|notext|b
 assert_eq "broken=null noterms=null none=null" "$(grep -E '^(broken|noterms|none)=' <<<"$OW_G" | tr '\n' ' ' | sed 's/ $//')" "O9 a broken answer yields None"
 assert_eq "base=[] unreadable=null" "$(grep -E '^(base|unreadable)=' <<<"$OW_G" | tr '\n' ' ' | sed 's/ $//')" "O9 the default controller has no dialogs, an unreadable list is None"
 pass "O9 dialog handles from the terminal list"
+
+# O20(#980): 같은 조직 — 첫 창에서 Copy를 고르면 Claude Code가 두 번째 창(`Copy this session to …?`, 커서 Go Back)을 띄운다.
+# 커서를 Continue로 올리고 확인한 뒤에야 성공이다(Go Back에 Enter를 보내면 세션이 그대로 멈춘다).
+ow_reset
+ow_state "$OW_ORG_A" "$OW_ORG_A"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:dialog
+OW_H_AA="$(ow_handle aa)"
+ow_scr aa "" exit; ow_scr aa .on-down copy; ow_scr aa .on-cr goback; ow_scr aa .on-cr.next prompt; ow_scr aa .on-up continue
+OW_TICKS=3 ow_watch || fail "O20 watch exits 0"
+assert_eq "1" "$(ow_kind down)" "O20 the cursor moves to the Copy line once"
+assert_eq "1" "$(ow_kind up)" "O20 the cursor moves up to Continue once"
+assert_eq "2" "$(ow_kind cr)" "O20 one confirm on Copy and one on Continue"
+assert_eq "0" "$(ow_violations)" "O20 no Enter over Exit or Go Back"
+assert_eq "1" "$(ow_hist owner_copy)" "O20 one owner_copy in history"
+assert_eq "0" "$(ow_hist owner_copy_skip)" "O20 no skip in history"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "O20 the second copy dialog is moved to Continue before it is confirmed"
+
+# O21(#980): 감시 시작 때 이미 두 번째 창이 떠 있어도(목록 preview에 두 번째 창 문구만 있음) 후보로 잡고 Continue로 넘긴다.
+ow_reset
+ow_state "$OW_ORG_A" "$OW_ORG_A"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:second
+ow_scr aa "" goback; ow_scr aa .on-up continue; ow_scr aa .on-cr prompt
+OW_TICKS=3 ow_watch || fail "O21 watch exits 0"
+assert_eq "1" "$(ow_kind up)" "O21 the cursor moves up to Continue once"
+assert_eq "1" "$(ow_kind cr)" "O21 one confirm on Continue"
+assert_eq "0" "$(ow_kind down)" "O21 no first-dialog key"
+assert_eq "0" "$(ow_violations)" "O21 no Enter over Go Back"
+assert_eq "1" "$(ow_hist owner_copy)" "O21 owner_copy is recorded"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "O21 a terminal that already shows the second dialog is picked up and continued"
+
+# O22(#980): 두 번째 창이 남으면(Continue로 올렸는데 확인 뒤에도 창이 있음) 성공으로 기록하지 않고 처리 실패 사유를 남긴다.
+ow_reset
+ow_state "$OW_ORG_A" "$OW_ORG_A"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:dialog
+ow_scr aa "" exit; ow_scr aa .on-down copy; ow_scr aa .on-cr goback
+OW_TICKS=3 ow_watch || fail "O22 watch exits 0"
+assert_eq "0" "$(ow_hist owner_copy)" "O22 no owner_copy ok while the second dialog stays"
+assert_eq "1" "$(ow_hist owner_copy_skip)" "O22 one skip line"
+assert_eq "$OW_WHY_FAIL" "$(ow_hist_for owner_copy_skip aa)" "O22 the failure reason, not the organization one"
+assert_eq "0" "$(ow_violations)" "O22 no Enter over Go Back"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "O22 a second dialog that stays is a failure, not a success"
+
+# O23(#980): 다른 조직이면 두 번째 창에도 키 0개, 조직 사유만 한 줄.
+ow_reset
+ow_state "$OW_ORG_A" "$OW_ORG_B"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:second
+ow_scr aa "" goback
+OW_TICKS=3 ow_watch || fail "O23 watch exits 0"
+assert_eq "0" "$(ow_sends)" "O23 no key for another organization"
+assert_eq "$OW_WHY_ORG" "$(ow_hist_for owner_copy_skip aa)" "O23 the organization reason"
+assert_eq "0" "$(ow_hist owner_copy)" "O23 no owner_copy"
+pass "O23 the second dialog of another organization gets no key"
+
+# O24(#980): 순수 함수 — dialog_handles가 두 번째 창 preview(`Copy this session to`+`Go Back`)를 후보로 잡는다.
+OW_G24="$(ow_env python3 - "$ROOT/scripts/board" "$(ow_handle aa)" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import account_host_orca as o
+h = sys.argv[2]
+def lst(*terms): return {"ok": True, "result": {"terminals": list(terms)}}
+S = "Copy this session to b@example.com (Example Org)?\n  Continue\n❯ Go Back"
+print("second=%s" % json.dumps(o.dialog_handles(lst({"handle": h, "preview": S}))))
+print("second_list=%s" % json.dumps(o.dialog_handles(lst({"handle": h, "preview": S.split("\n")}))))
+print("copy_only=%s" % json.dumps(o.dialog_handles(lst({"handle": h, "preview": "Copy this session to b@example.com (Example Org)?"}))))
+PY
+)"
+assert_eq "second=[\"$OW_H_AA\"] second_list=[\"$OW_H_AA\"]" "$(grep -E '^(second|second_list)=' <<<"$OW_G24" | tr '\n' ' ' | sed 's/ $//')" "O24 the second dialog preview yields the handle"
+assert_eq "copy_only=[]" "$(grep '^copy_only=' <<<"$OW_G24")" "O24 the question line alone is not a dialog"
+pass "O24 dialog handles include the second dialog"
 
 # O2(전체): 모든 케이스에서 창 위 위반 0건.
 assert_eq "0" "$OW_VIOLATIONS" "O2 no violation across cases"

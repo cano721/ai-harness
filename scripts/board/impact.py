@@ -6,8 +6,11 @@
 - 실패(설치일 모름 exit 3 등)는 이유와 함께 그날 하루 기억한다. 같은 날 자동으로 다시 돌리지 않는다.
 - 판정은 impact.sh view가 /harness-impact가 보관한 마지막 매칭으로 낸다. 보드는 판정 규칙을 갖지 않는다.
 """
-import hashlib, json, os, re, subprocess, threading, time
+import hashlib, json, os, re, subprocess, sys, threading, time
 from datetime import date, datetime, timezone
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # 파일 경로로 따로 불러도 형제 모듈을 찾게
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 IMPACT_SH = os.environ.get("BOARD_IMPACT_SH") or os.path.join(DIR, "..", "impact.sh")
@@ -135,7 +138,7 @@ class Store:
                     self.running.pop(repo, None)
 
     def _compute(self, repo):
-        args = ["bash", IMPACT_SH, "compare", "--root", repo]
+        args = [hplatform.bash(), IMPACT_SH, "compare", "--root", repo]
         author = _author(repo)
         if author:
             args += ["--author", author]
@@ -179,7 +182,7 @@ class Store:
         tmp = f"{cache_path}.view.{os.getpid()}.{threading.get_ident()}"
         try:
             _write(tmp, cached.get("data") or {})
-            out = subprocess.run(["bash", IMPACT_SH, "view", "--data", tmp], capture_output=True, text=True, timeout=60,
+            out = subprocess.run([hplatform.bash(), IMPACT_SH, "view", "--data", tmp], capture_output=True, text=True, timeout=60,
                                  env={**os.environ, "HARNESS_METRICS_DIR": self.data}, stdin=subprocess.DEVNULL)
         finally:
             try:
@@ -223,7 +226,7 @@ class Store:
         env = {**os.environ, "HARNESS_METRICS_DIR": self.data}
         try:
             _write(tmp, data)
-            args = ["bash", IMPACT_SH, "render", "--data", tmp]
+            args = [hplatform.bash(), IMPACT_SH, "render", "--data", tmp]
             hl = (self._view(latest)["data"].get("highlights") or {}).get("file")
             if hl and os.path.isfile(hl):
                 args += ["--highlights", hl]

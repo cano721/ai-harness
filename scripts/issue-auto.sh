@@ -22,8 +22,8 @@
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
-# 실행은 한 번에 하나(이슈 감시 전용 running.lock — autofix·harvest와 따로 돈다)이며, 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를
-# HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
+# 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~4)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
+# autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,8 +38,10 @@ TICK_LOCK="$IA_DIR/.tick.lock"
 RUNS_FILE="$IA_DIR/runs.jsonl"
 LOG_DIR="$IA_DIR/logs"
 PENDING_DIR="$IA_DIR/pending"
-# 이슈 감시 런은 한 번에 하나다. lock은 이슈 감시 전용이라 자동 harvest·sync·autofix와 따로 돈다.
+# 이슈 감시 런은 칸마다 하나다(HM_ISSUE_AUTO_CONCURRENCY 칸, 최대 SLOT_MAX). 칸 1은 예전 이름 running.lock 그대로라 기본 1의 동작·기록이 같다.
+# lock은 이슈 감시 전용이라 자동 harvest·sync·autofix와 따로 돈다.
 RUN_LOCK="$IA_DIR/running.lock"
+SLOT_MAX=4
 WORK_TREES_DIR="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
 case "$WORK_TREES_DIR/" in "$HM_DATA_DIR"/*) WORK_TREES_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees" ;; esac
 RUNNER_REL=".ai-harness/workflows/workflow-driver.sh"
@@ -49,6 +51,9 @@ int_env() { local v="${!1:-}"; [[ "$v" =~ ^(0|[1-9][0-9]{0,8})$ ]] && printf '%s
 DAILY_UNLIMITED=1000
 derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다시 계산한다(설정을 다시 읽은 뒤에도 쓴다).
   DAILY_MAX="$(int_env HM_ISSUE_AUTO_DAILY_MAX 5)"
+  # 동시 실행 수: 틀리거나 범위 밖이면 동시 실행을 늘리지 않는 쪽(1)으로 간다.
+  CONCURRENCY="$(int_env HM_ISSUE_AUTO_CONCURRENCY 1)"
+  (( CONCURRENCY >= 1 && CONCURRENCY <= SLOT_MAX )) || CONCURRENCY=1
   TIMEOUT_MIN="$(int_env HM_ISSUE_AUTO_TIMEOUT_MIN 120)"
   (( TIMEOUT_MIN > 0 )) || TIMEOUT_MIN=120
   # 실행당 예산: 'unlimited'면 비운다(감시 안 함). 그 밖의 틀린 값은 기본 10.
@@ -71,10 +76,10 @@ usage() {
   cat >&2 <<'EOF'
 usage:
   issue-auto.sh configure [--on|--off] [--repos <id,...>] [--action <id>=triage|pr|merge]... [--daily-max N|unlimited]
-                          [--budget USD|unlimited] [--authors <id,...>] [--timeout-min N] [--ensure-labels]
+                          [--concurrency 1-4] [--budget USD|unlimited] [--authors <id,...>] [--timeout-min N] [--ensure-labels]
                                      # 설정을 ~/.ai-harness/config에 쓴다(인자 없으면 현재 값만 보여 준다)
   issue-auto.sh candidates [--project <id>]   # 읽기 전용 미리보기: 저장소마다 대상·제외와 사유(라벨·커서·코멘트를 쓰지 않음)
-  issue-auto.sh run                  # tick 한 회차(HM_ISSUE_AUTO=1일 때): 동기화 → 후보 판정 → 큐에서 하나 실행
+  issue-auto.sh run                  # tick 한 회차(HM_ISSUE_AUTO=1일 때): 동기화 → 후보 판정 → 빈 칸만큼 큐에서 실행
   issue-auto.sh sync                 # 동기화만(HM_ISSUE_AUTO=1일 때, LLM 없음): 진행 기록·PR 상태와 기록 없는 상태 라벨 이슈를 맞춘다
   issue-auto.sh status               # 설정·큐·진행 중·오늘 시작 수·커서
   issue-auto.sh runs [--limit N]     # 실행 기록(runs.jsonl)
@@ -103,13 +108,17 @@ issue_ref_json() { # $1=title $2=url
 EMPTY_STATE='{"cursors":{},"issues":{}}'
 state_get() { jq -c '.' "$STATE_FILE" 2>/dev/null || printf '%s\n' "$EMPTY_STATE"; }
 # 상태 갱신은 tick과 worker가 겹칠 수 있어 lock 안에서 읽고 쓴다. $1=jq filter, 나머지는 jq 인자.
-state_update() {
-  local filter="$1" rc=0
+state_write() { # state lock을 잡은 쪽만 부른다
+  local filter="$1"
   shift
+  { [[ -s "$STATE_FILE" ]] && cat "$STATE_FILE" || printf '%s\n' "$EMPTY_STATE"; } \
+    | jq --arg now "$(now_iso)" "$@" "$filter" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+state_update() {
+  local rc=0
   mkdir -p "$IA_DIR" 2>/dev/null || return 1
   hm_acquire_lock "$STATE_LOCK" 250 || { printf 'state lock 실패: %s\n' "$STATE_FILE" >&2; return 1; }
-  { [[ -s "$STATE_FILE" ]] && cat "$STATE_FILE" || printf '%s\n' "$EMPTY_STATE"; } \
-    | jq --arg now "$(now_iso)" "$@" "$filter" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE" || rc=1
+  state_write "$@" || rc=1
   hm_release_lock "$STATE_LOCK"
   return "$rc"
 }
@@ -703,7 +712,38 @@ cost_today() {
   jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
     | .cost_usd? | numbers] | add // 0' "$RUNS_FILE" 2>/dev/null || printf '0\n'
 }
-lock_busy() { [[ -d "$RUN_LOCK" ]] && alive "$(sed -n '1p' "$RUN_LOCK/pid" 2>/dev/null)"; }
+# 실행 칸: 칸 n의 lock 경로와 살아 있는 칸 lock의 pid. 설정을 낮춘 직후 상한 밖 칸에서 도는 실행도 세도록 1~SLOT_MAX를 모두 본다.
+slot_lock() { if [[ "$1" == 1 ]]; then printf '%s\n' "$RUN_LOCK"; else printf '%s\n' "$IA_DIR/running.$1.lock"; fi; }
+slot_pids() {
+  local n=0 p=""
+  for (( n = 1; n <= SLOT_MAX; n++ )); do
+    p="$(sed -n '1p' "$(slot_lock "$n")/pid" 2>/dev/null)"
+    ! alive "$p" || printf '%s\n' "$p"
+  done
+}
+# 클레임(launch_pending)은 worker가 칸을 잡고 started·resumed를 남길 때까지 기록에 남는다. pid가 없는 클레임은 띄우는 중이라 잠깐(5분)만 센다.
+PENDING_JQ='(.issues // {})[] | select(.status == "working" and (.launch_pending // "") != "")'
+# 사용 중인 칸 = 살아 있는 칸 lock + 클레임했지만 아직 칸을 잡지 않은 working 기록(칸을 잡은 worker는 pid로 한 번만 센다).
+slots_used() {
+  local pids="" pend="" p="" n=0
+  pids="$(slot_pids)"
+  n="$(printf '%s' "$pids" | grep -c . || true)"
+  pend="$(state_get | jq -r "$PENDING_JQ"' | if .worker_pid == null
+    then (if (now - ((.launched_at // "") | fromdateiso8601? // 0)) < 300 then "-" else empty end) else (.worker_pid | tostring) end')"
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$p" == - ]] || { alive "$p" && ! grep -qx "$p" <<<"$pids"; }; then n=$(( n + 1 )); fi
+  done <<<"$pend"
+  printf '%s\n' "$n"
+}
+free_slots() { local f=0; f=$(( CONCURRENCY - $(slots_used) )); (( f > 0 )) || f=0; printf '%s\n' "$f"; }
+lock_busy() { [[ "$(free_slots)" == 0 ]]; }
+# 하루 상한 미리 보기(lock 밖): 클레임했지만 started 전인 새 실행 + 오늘 started. 기록을 먼저 읽는다 — worker는 started를 남긴 뒤 클레임을 지운다.
+daily_used() {
+  local pend=0
+  pend="$(state_get | jq "[$PENDING_JQ"' | select(.launch_pending | startswith("start"))] | length')"
+  printf '%s\n' "$(( ${pend:-0} + $(started_today) ))"
+}
 
 # 선행 확인: 기록의 depends_on을 어댑터 status로 본다. 출력: 대기 사유(없으면 빈 줄) \037 대기 참조 JSON 배열.
 # 열린 선행 → waiting_on:<첫 참조>, 읽지 못한 선행(권한·삭제·지원 안 함) → dependency_unreadable:<첫 참조>(이쪽이 먼저).
@@ -723,18 +763,42 @@ deps_wait() { # $1=repo $2=depends_on JSON 배열
     elif ($o | length) > 0 then "waiting_on:" + $o[0] else "" end), ($o + $u | tojson)] | join("\u001f")'
 }
 
-# 비교-교체 클레임: 기록 status가 $2일 때만 state lock 안에서 working으로 바꾼다. 이미 다른 쪽이 가져갔으면 1.
-claim_record() { # $1=key $2=기대 status
-  local rc=0
-  state_update 'if (.issues[$key].status // "") == $want
-    then .issues[$key] += {status:"working", launched_at:$now, worker_pid:null, at:$now} else error("claimed") end' \
-    --arg key "$1" --arg want "$2" 2>/dev/null || rc=1
-  return "$rc"
+# 비교-교체 클레임: 기록 status가 $2일 때만 state lock 안에서 working으로 바꾸고 클레임 표시(launch_pending=$3)를 남긴다.
+# 새 시작(start)은 같은 임계 구역에서 하루 상한을 본다: 오늘 started 수 + 클레임했지만 아직 started를 남기지 않은 새 실행(모든 칸 합계).
+# 0 클레임, 1 다른 쪽이 이미 가져감, 3 하루 상한.
+claim_record() { # $1=key $2=기대 status $3=start|resume
+  local rc=0 started=0 err=""
+  mkdir -p "$IA_DIR" 2>/dev/null || return 1
+  hm_acquire_lock "$STATE_LOCK" 250 || return 1
+  if [[ "$3" == start ]] && (( DAILY_MAX < DAILY_UNLIMITED )); then started="$(started_today)"; fi
+  err="$(state_write 'if (.issues[$key].status // "") != $want then error("claimed")
+    elif $kind == "start" and $max < $unl
+      and ($started + ([(.issues // {})[] | select(.status == "working" and ((.launch_pending // "") | startswith("start")))] | length)) >= $max
+      then error("daily_max")
+    else .issues[$key] += {status:"working", launched_at:$now, worker_pid:null, launch_pending:$kind, at:$now} end' \
+    --arg key "$1" --arg want "$2" --arg kind "$3" --argjson started "${started:-0}" --argjson max "$DAILY_MAX" --argjson unl "$DAILY_UNLIMITED" 2>&1 >/dev/null)" || rc=1
+  hm_release_lock "$STATE_LOCK"
+  (( rc == 0 )) && return 0
+  [[ "$err" != *daily_max* ]] || return 3
+  return 1
+}
+# worker가 클레임한 기록을 맡는다(state lock 안 비교-교체). 같은 기록에 worker가 둘 붙어도 표시를 먼저 가져간 쪽만 돈다.
+# 클레임 표시가 없는 기록은 업데이트 전 launcher가 띄운 자기 기록(worker_pid가 비었거나 자기 pid)일 때만 맡는다.
+own_record() { # $1=key
+  state_update '(.issues[$key] // {}) as $r | ($r.launch_pending // "") as $lp
+    | if ($r.status // "") == "working" and (($lp | IN("start", "resume")) or ($lp == "" and (($r.worker_pid // null) | . == null or . == $pid)))
+      then .issues[$key] += ({worker_pid:$pid} + (if $lp == "" then {} else {launch_pending:($lp + "@" + ($pid | tostring))} end))
+      else error("owned") end' --arg key "$1" --argjson pid "$$" 2>/dev/null
+}
+# 칸을 못 잡았거나 시작할 수 없을 때 기록을 $2 상태로 되돌리고 클레임 표시를 지운다.
+unclaim() { # $1=key $2=status
+  state_update '.issues[$key] = ((.issues[$key] // {}) + {status:$s, worker_pid:null, at:$now} | del(.launch_pending))' --arg key "$1" --arg s "$2" || true
 }
 
 # 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
-launch_next() { # $1=허용 저장소 rows
-  local rows="$1" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand=""
+# 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
+launch_next() { # $1=허용 저장소 rows [$2=quiet]
+  local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0
   while IFS=$'\037' read -r cand project deps prev; do
     [[ -n "$cand" ]] || continue
     if [[ "$deps" != "[]" && -n "$deps" ]]; then
@@ -756,18 +820,21 @@ launch_next() { # $1=허용 저장소 rows
     | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))]
     | sort_by([(.value.priority_rank // 1000000), (.value.queued_at // "")])[]
     | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // "")] | join("\u001f")')"
-  [[ -n "$key" ]] || return 0
+  [[ -n "$key" ]] || return 1
   # 시작 전 한도는 상태를 바꾸지 않는다 — 이슈는 queued에 남고 다음 회차에 다시 고른다.
-  if (( DAILY_MAX < DAILY_UNLIMITED && $(started_today) >= DAILY_MAX )); then log_event "$project" skipped "$key" '{"reason":"daily_max"}'; return 0; fi
-  if lock_busy; then log_event "$project" skipped "$key" '{"reason":"busy"}'; return 0; fi
-  if hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}"; then log_event "$project" skipped "$key" '{"reason":"usage_backoff"}'; return 0; fi
+  if (( DAILY_MAX < DAILY_UNLIMITED && $(daily_used) >= DAILY_MAX )); then log_event "$project" skipped "$key" '{"reason":"daily_max"}'; return 1; fi
+  if lock_busy; then [[ -n "$quiet" ]] || log_event "$project" skipped "$key" '{"reason":"busy"}'; return 1; fi
+  if hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}"; then log_event "$project" skipped "$key" '{"reason":"usage_backoff"}'; return 1; fi
   if [[ -n "${HM_LLM_TICK_STARTED_AT:-}" ]] && hm_auth_expired_since "$HM_LLM_TICK_STARTED_AT"; then
     log_event "$project" skipped "$key" '{"reason":"auth_expired"}'
-    return 0
+    return 1
   fi
-  # 다음 회차가 같은 이슈를 또 띄우지 않게 띄우기 전에 working으로 표시한다(worker가 lock을 못 잡으면 queued로 되돌린다).
-  # 이어 가는 worker와 정기 회차가 같은 후보를 동시에 고를 수 있어 queued일 때만 바꾼다 — 지면 띄우지 않는다.
-  if ! claim_record "$key" queued; then log_event "$project" skipped "$key" '{"reason":"claimed"}'; return 0; fi
+  # 다음 회차가 같은 이슈를 또 띄우지 않게 띄우기 전에 working으로 표시한다(worker가 칸을 못 잡으면 queued로 되돌린다).
+  # 이어 가는 worker·정기 회차·다른 칸이 같은 후보를 동시에 고를 수 있어 queued일 때만 바꾼다 — 지면 띄우지 않는다.
+  # 하루 상한은 이 클레임과 같은 임계 구역에서 모든 칸을 합쳐 다시 본다.
+  claim_record "$key" queued start || rc=$?
+  if (( rc == 3 )); then log_event "$project" skipped "$key" '{"reason":"daily_max"}'; return 1; fi
+  if (( rc != 0 )); then log_event "$project" skipped "$key" '{"reason":"claimed"}'; return 1; fi
   if [[ "${HM_ISSUE_AUTO_FOREGROUND:-0}" == "1" ]]; then
     "$DIR/issue-auto.sh" worker "$key"
   else
@@ -775,6 +842,7 @@ launch_next() { # $1=허용 저장소 rows
     rec_set "$key" '{worker_pid:$pid}' --argjson pid "$!" || true
     disown 2>/dev/null || true
   fi
+  return 0
 }
 
 TICK_ROWS=""
@@ -800,14 +868,24 @@ command_sync() {
 }
 
 command_tick() {
-  local rows="" row=""
+  local rows="" row="" free=0 i=0
   tick_begin || return 0
   rows="$TICK_ROWS"
   sync_records "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
-  # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다 — 같은 lock을 쓰므로 한 회차에 하나만 돈다.
-  collect_decisions "$rows" || launch_next "$rows"
+  # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다. 그다음 회차 시작 때의 빈 칸 수만큼 큐의 새 런을 띄우고,
+  # 후보가 없거나 한도에 걸리면 멈춘다. 빈 칸이 없을 때만 skipped busy를 한 번 남긴다(기본 1칸의 기록이 예전과 같다).
+  free="$(free_slots)"
+  if collect_decisions "$rows"; then
+    free=$(( free - 1 ))
+    (( free > 0 )) || return 0
+  elif (( free == 0 )); then
+    launch_next "$rows" || true
+    return 0
+  fi
+  for (( i = 0; i < free; i++ )); do launch_next "$rows" quiet || break; done
+  return 0
 }
 
 # ── 결정 답 수집(#716) ───────────────────────────────────────────────────────
@@ -884,7 +962,7 @@ collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으�
 }
 # 결정 답 resume: 라벨은 바꾸지 않는다(러너가 모든 결정이 확정됐을 때만 working으로 바꾼다). 기록만 working으로 두어 다음 회차가 겹치지 않게 한다.
 launch_resume() { # $1=key
-  claim_record "$1" needs-decision || return 0
+  claim_record "$1" needs-decision resume || return 0
   if [[ "${HM_ISSUE_AUTO_FOREGROUND:-0}" == "1" ]]; then
     "$DIR/issue-auto.sh" worker "$1"
   else
@@ -959,9 +1037,12 @@ command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
+  local slot=0 n=0 slot_json='{}'
   local -a args=()
   rec="$(rec_get "$key")"
   [[ "$(jq -r '.status // ""' <<<"$rec")" == working ]] || return 0
+  # 같은 기록에 worker가 둘 붙으면(칸이 여러 개일 때) 클레임을 먼저 가져간 쪽만 돈다. 진 쪽은 아무것도 남기지 않고 끝난다.
+  own_record "$key" || return 0
   project="$(jq -r '.project' <<<"$rec")"; id="$(jq -r '.id' <<<"$rec")"; type="$(jq -r '.type // "feature"' <<<"$rec")"
   [[ "$type" == bug-fix ]] || type=feature
   # 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
@@ -970,23 +1051,30 @@ command_worker() {
   row="$(allowed_rows "$project" | head -n 1)"
   repo="$(jq -r '.repo // empty' <<<"$row" 2>/dev/null)"
   if [[ -z "$repo" ]]; then
-    rec_set "$key" '{status:"queued", worker_pid:null}' || true
+    unclaim "$key" queued
     log_event "$project" skipped "$key" '{"reason":"repo_not_allowed"}'
     return 0
   fi
-  mkdir -p "$LOG_DIR" "${RUN_LOCK%/*}"
-  if ! hm_acquire_lock "$RUN_LOCK" 1; then
+  mkdir -p "$LOG_DIR" "$IA_DIR"
+  # 1..CONCURRENCY 칸을 차례로 잡아 본다. 설정을 낮춘 뒤 상한 밖 칸은 잡지 않는다.
+  for (( n = 1; n <= CONCURRENCY; n++ )); do
+    if hm_acquire_lock "$(slot_lock "$n")" 1; then slot="$n"; break; fi
+  done
+  if (( slot == 0 )); then
     # 결정 답은 이미 커서를 지나 읽었으므로 버리지 않는다 — needs-decision으로 되돌리고 다음 회차가 같은 인자 파일로 다시 띄운다.
     if [[ -n "$resume_file" ]]; then
-      rec_set "$key" '{status:"needs-decision", worker_pid:null}' || true
+      unclaim "$key" needs-decision
       log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'
       return 0
     fi
-    rec_set "$key" '{status:"queued", worker_pid:null}' || true
+    unclaim "$key" queued
     log_event "$project" skipped "$key" '{"reason":"busy"}'
     return 0
   fi
-  trap 'hm_release_lock "$RUN_LOCK"' EXIT
+  SLOT_LOCK="$(slot_lock "$slot")"
+  trap 'hm_release_lock "$SLOT_LOCK"' EXIT
+  # 칸 번호는 칸이 여러 개일 때만 기록에 남긴다(기본 1의 기록은 예전과 같다).
+  if (( CONCURRENCY > 1 )); then slot_json="{\"slot\":$slot}"; fi
   source_info "$repo" || PREFIX="harness:"
   action="$(action_for "$project")"
   [[ "$action" != merge ]] || merge_gate=true
@@ -995,15 +1083,18 @@ command_worker() {
   start_epoch="$(date +%s)"
   start_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
+  # 이벤트를 먼저 남기고 클레임 표시를 지운다 — 하루 상한 검사가 그 사이 시작을 덜 세지 않는다.
   if [[ -n "$resume_file" ]]; then
     # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다.
-    rec_set "$key" '{worker_pid:$pid, log:$l, resume_args:null}' --argjson pid "$$" --arg l "$log_file" || true
-    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" '{runner_run:$r, log:$l}')"
+    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" --argjson s "$slot_json" '{runner_run:$r, log:$l} + $s')"
+    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, log:$l, resume_args:null} + $s + {at:$now} | del(.launch_pending))' \
+      --arg key "$key" --argjson pid "$$" --arg l "$log_file" --argjson s "$slot_json" || true
   else
-    rec_set "$key" '{worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null}' \
-      --argjson pid "$$" --arg a "$action" --arg l "$log_file" || true
-    log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" \
-      '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end)')"
+    log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" --argjson s "$slot_json" \
+      '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end) + $s')"
+    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null} + $s + {at:$now}
+        | del(.launch_pending))' \
+      --arg key "$key" --argjson pid "$$" --arg a "$action" --arg l "$log_file" --argjson s "$slot_json" || true
   fi
 
   RUNNER_ID="" RUNNER_DIR="" rc=0
@@ -1188,11 +1279,11 @@ command_worker() {
     "$DIR/health.sh" success issue_auto >/dev/null 2>&1 || true
   fi
   prune_logs
-  # 이어 실행(#900): 사용량 한도·로그인 만료로 되돌린 실행이 아니면 lock을 놓고 큐의 다음 후보를 바로 띄운다.
+  # 이어 실행(#900): 사용량 한도·로그인 만료로 되돌린 실행이 아니면 자기 칸의 lock을 놓고 큐의 다음 후보를 바로 띄운다(빈 자기 칸만큼 한 번).
   # 고르는 순서·선행 대기·시작 전 한도(daily_max·busy·usage_backoff·auth_expired)는 정기 회차와 같은 launch_next다.
   [[ "$next" != queued ]] || return 0
   trap - EXIT
-  hm_release_lock "$RUN_LOCK"
+  hm_release_lock "$SLOT_LOCK"
   chain_next
 }
 
@@ -1201,7 +1292,7 @@ command_worker() {
 # 이어 띄우는 worker는 이 환경을 물려받으므로 새 설정을 본다.
 chain_next() {
   local rows="" key=""
-  for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
+  for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES; do
     unset "$key"
   done
@@ -1213,7 +1304,7 @@ chain_next() {
   [[ -n "$rows" ]] || return 0
   state_get | jq -e --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | .[]
     | select(.status == "needs-decision" and (.resume_args // "") != "" and ((.project // "") | IN($ps[])))] | length == 0' >/dev/null || return 0
-  launch_next "$rows"
+  launch_next "$rows" || true
 }
 
 # ── 조회 ─────────────────────────────────────────────────────────────────────
@@ -1258,12 +1349,12 @@ command_candidates() {
 config_show() {
   jq -cn --arg on "${HM_ISSUE_AUTO:-0}" --argjson repos "$(list_json "${HM_ISSUE_AUTO_REPOS:-}")" --arg actions "${HM_ISSUE_ACTION_REPOS:-}" \
     --arg daily "${HM_ISSUE_AUTO_DAILY_MAX:-}" --arg budget "${HM_ISSUE_AUTO_BUDGET_USD:-}" --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" \
-    --arg timeout "${HM_ISSUE_AUTO_TIMEOUT_MIN:-}" --arg config "$HM_DATA_DIR/config" --argjson unlimited "$DAILY_UNLIMITED" '
+    --arg timeout "${HM_ISSUE_AUTO_TIMEOUT_MIN:-}" --arg config "$HM_DATA_DIR/config" --argjson unlimited "$DAILY_UNLIMITED" --argjson conc "$CONCURRENCY" '
     def num($v; $d): if $v == "" then $d else ($v | tonumber? // $d) end;
     num($daily; 5) as $dm
     | {on: ($on == "1"), repos: $repos,
        actions: ([$actions | splits("[,[:space:]]+") | select(contains("=")) | capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v}] | add // {}),
-       default_action: "pr", daily_max: $dm, daily_unlimited: ($dm >= $unlimited),
+       default_action: "pr", daily_max: $dm, daily_unlimited: ($dm >= $unlimited), concurrency: $conc,
        budget_usd: (if $budget == "unlimited" then "unlimited" else num($budget; 10) end),
        authors: $authors, timeout_min: num($timeout; 120), config: $config}'
 }
@@ -1327,6 +1418,9 @@ command_configure() {
       --timeout-min)
         [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "--timeout-min은 1~99999 정수(분)입니다" >&2; exit 2; }
         set+=(HM_ISSUE_AUTO_TIMEOUT_MIN "$2") ;;
+      --concurrency)
+        [[ "$2" =~ ^[1-4]$ ]] || { echo "--concurrency는 1~4 정수입니다(동시에 처리할 이슈 수)" >&2; exit 2; }
+        set+=(HM_ISSUE_AUTO_CONCURRENCY "$2") ;;
       *) usage ;;
     esac
     shift 2
@@ -1337,6 +1431,7 @@ command_configure() {
     hm_load_config "$HM_DATA_DIR/config"
     # 지운 키는 위 로드가 비우지 않으므로 여기서 비운다.
     for (( i = 0; i < ${#set[@]}; i += 2 )); do [[ -n "${set[i+1]}" ]] || unset "${set[i]}"; done
+    derive_limits
   fi
   config_show
   [[ -z "$ensure" ]] || ensure_labels
@@ -1361,15 +1456,17 @@ sources_json() {
 }
 
 command_status() {
-  local st="" busy=false
+  local st="" busy=false slots=0
   st="$(state_get)"
-  if lock_busy; then busy=true; fi
-  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson cost "$(cost_today)" \
+  # runner_lock_busy는 칸이 하나라도 사용 중이면 true(기본 1에서 예전 의미와 같다). 칸 수는 runner_slots_busy로 따로 낸다.
+  slots="$(slot_pids | grep -c . || true)"
+  (( ${slots:-0} == 0 )) || busy=true
+  jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson slots "${slots:-0}" --argjson cost "$(cost_today)" \
     --argjson sources "$(sources_json)" '
     def ref: {title, url} | with_entries(select((.value // "") != ""));
     def opt($k): if (.[$k] // null) == null or .[$k] == [] or .[$k] == "" then {} else {($k): .[$k]} end;
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
-    | {config: $cfg, started_today: $today, runner_lock_busy: $lock,
+    | {config: $cfg, started_today: $today, runner_lock_busy: $lock, runner_slots_busy: $slots,
        last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources,
        queue: ($all | map(select(.status == "queued")) | sort_by([(.priority_rank // 1000000), (.queued_at // "")])
          | map({key, queued_at, reason} + ref + opt("priority_label") + opt("waiting_on") + opt("wait_reason"))),

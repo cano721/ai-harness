@@ -111,19 +111,31 @@ assert_eq "2" "$DRIVER_RC" "stop without a run exits 2"
 pass "stop rejects --reason elsewhere and a missing run"
 
 # 5. 실행 지침이 stop을 쓰고 패턴 kill을 금지한다. 분리해 띄운 러너는 wait으로 기다리고 pgrep -f로 기다리지 않는다(#704).
-for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-polish,release}/SKILL.md "$ROOT/skills/harness-init/SKILL.md"; do
-  assert_contains "$(<"$f")" "workflow-driver.sh stop" "$f tells agents to stop a run with stop"
-  assert_contains "$(<"$f")" "pkill" "$f forbids pattern kill"
-  assert_contains "$(<"$f")" "workflow-driver.sh wait" "$f tells agents to wait for a detached run with wait"
-  assert_contains "$(<"$f")" "pgrep -f" "$f forbids waiting by pattern"
+# 그 안내는 관리 파일 runner-control.md 한 곳에만 있고, 워크플로 진입점·harness-init·생성 문서는 그 파일을 가리킨다(#962).
+RC_SRC="$ROOT/templates/workflow-driver/runner-control.md"
+assert_file "$RC_SRC" "the runner control guide exists"
+for phrase in "workflow-driver.sh stop" "pkill" "killall" "pgrep -f" "workflow-driver.sh wait" "124" "resume" "stale" " ps" "watch --once" "HM_RUN_QUIET_MINUTES" "exit 2" \
+  "TERM then KILL after 5 seconds" "quiet:" "--all"; do
+  assert_contains "$(<"$RC_SRC")" "$phrase" "runner-control.md covers: $phrase"
 done
+for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-polish,release}/SKILL.md "$ROOT/skills/harness-init/SKILL.md" \
+  "$ROOT"/.ai-harness/workflows/{implement-feature,fix-bug,review,investigate,design-polish,release}.md; do
+  assert_contains "$(<"$f")" ".ai-harness/workflows/runner-control.md" "$f points to the runner control guide"
+  [[ "$(<"$f")" != *"To stop a running"* ]] || fail "$f does not repeat the stop paragraph"
+  [[ "$(<"$f")" != *"pkill"* ]] || fail "$f does not repeat the pattern-kill prohibition"
+done
+assert_eq "copy:standard:templates/workflow-driver/runner-control.md" \
+  "$(jq -r '.artifacts[] | select(.path == ".ai-harness/workflows/runner-control.md") | "\(.mode):\(.level):\(.source)"' "$ROOT/templates/managed-files.json")" "the catalog places runner-control.md as a standard copy"
+cmp -s "$RC_SRC" "$ROOT/.ai-harness/workflows/runner-control.md" || fail "the installed runner control guide matches the template"
+RC_SHA="$({ shasum -a 256 "$RC_SRC" 2>/dev/null || sha256sum "$RC_SRC"; } | awk '{print $1}')"
+assert_eq "$RC_SHA" "$(jq -r '.managed_files[".ai-harness/workflows/runner-control.md"].content_sha256' "$ROOT/.ai-harness/harness.json")" "harness.json records the runner control guide hash"
 assert_contains "$(<"$ROOT/docs/workflows.md")" "workflow-driver.sh wait" "docs/workflows.md lists the wait command"
 assert_contains "$(<"$ROOT/docs/workflows.md")" "124" "docs/workflows.md lists the wait timeout code"
 for w in SIGTTIN /dev/tty GIT_TERMINAL_PROMPT=0; do
   assert_contains "$(<"$ROOT/docs/workflows.md")" "$w" "docs/workflows.md names $w for checks that open the terminal (#507)"
 done
 cmp -s "$ROOT/templates/workflow-driver/workflow-driver.sh" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the installed runner copy matches the template"
-pass "adapters and delegation guide tell agents to use stop, not pattern kill, and to wait with wait"
+pass "runner-control.md tells agents to use stop, not pattern kill, and to wait with wait; the rest point to it"
 
 # 6. 러너가 자기 그룹의 리더(pgid == pid)면 stop이 그 그룹과 노드 자식 그룹을 끄고, 띄운 쪽 셸은 살아남는다(#507).
 # set -m 서브셸에서 단순 명령(env … bash 러너)을 백그라운드 job으로 띄워야 그 pid가 그룹 리더가 된다 — 함수로 띄우면 러너가 그 서브셸의 자식이 된다.
