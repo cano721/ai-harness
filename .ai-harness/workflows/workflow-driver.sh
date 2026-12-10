@@ -2586,6 +2586,7 @@ await_repair() { # node edge
 }
 
 # Brief가 화면 시나리오를 놓쳤는데 화면 파일이 바뀌었으면 파일마다 시나리오를 넣는다.
+# 강제 실행 표시(.ui_scenarios_forced, #952)를 같이 남긴다 — ui_review 판정은 이 목록이 아니라 ui_review가 기록한 시나리오를 기준으로 삼는다.
 ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review가 방금 읽은 값) → 시나리오를 넣었으면 0
   local ui_files
   [[ "$1" -eq 0 && "$2" -eq 0 ]] || return 1
@@ -2593,7 +2594,8 @@ ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review�
   [[ -n "$ui_files" ]] || return 1
   log "no UI scenarios were listed, but screen files changed; verifying them anyway"
   state_set '.ui_scenarios = ($f | split("\n") | map(select(length > 0)
-    | "Screen rendered by \(.): open the page that uses it; derive the user role, entry -> key action -> success check -> return, and the states from the brief or review scope"))' --arg f "$ui_files"
+    | "Screen rendered by \(.): open the page that uses it; derive the user role, entry -> key action -> success check -> return, and the states from the brief or review scope"))
+    | .ui_scenarios_forced = true' --arg f "$ui_files"
 }
 
 # 넓은 검사(final_checks, #462): 라운드마다 돌리지 않고 리뷰가 blocking 없이 끝난 트리에서 한 번만 돌린다(feature·bug-fix의 brief만 낸다).
@@ -2715,7 +2717,8 @@ review_output() { # out-file → 상태의 findings·needs_user_decision(·ui_sc
   jq -e '(.blocking_findings | type) == "array" and (.needs_user_decision | type) == "boolean"' "$1" >/dev/null 2>&1 \
     || finish incomplete "review output does not match the schema; the change is not done ($1)"
   state_set '.findings = $r[0].blocking_findings | .needs_user_decision = $r[0].needs_user_decision
-    | if ($r[0].ui_scenarios | type) == "array" then .ui_scenarios = ($r[0].ui_scenarios | map(select(length > 0))) else . end' --slurpfile r "$1"
+    | if ($r[0].ui_scenarios | type) == "array" then .ui_scenarios = ($r[0].ui_scenarios | map(select(length > 0)))
+        | if (.ui_scenarios | length) > 0 then .ui_scenarios_forced = false else . end else . end' --slurpfile r "$1"
 }
 
 # 되돌림 검사(#601): head를 새로 가져온 origin/<base>와 대조한다. 결과는 전역 RV_*에 둔다(깨끗한 경로에서 jq를 띄우지 않는다 — #569).
@@ -5085,7 +5088,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         local b_filter='.checks = ([.cli_checks[], $bf_b[0].checks[]] | map(select(length > 0)) | unique)
           | .final_checks = (($bf_b[0].final_checks // []) | map(select(length > 0)) | unique) - .checks
           | .final_checked_tree = null
-          | .ui_scenarios = ($bf_b[0].ui_scenarios // [] | map(select(length > 0)))
+          | .ui_scenarios = ($bf_b[0].ui_scenarios // [] | map(select(length > 0))) | .ui_scenarios_forced = false
           | .design_options = (if $bf_new then $bf_b[0].design_options | {options: [.options[] | {key, title, summary}], recommended, reason: (.reason // "")} else null end)
           | .design_choice = null
           | .presented_at = $bf_t | .feedback = null | .approval = null' b_at
@@ -5556,10 +5559,19 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         # 검증하지 못했는데 문제만 적은 경우도 사람에게 넘긴다. issues인데 발견 사항이 비면 검증 근거가 없는 것이다.
         # verified는 발견 없음·미검증 없음·시나리오마다 조작 기록이 있을 때만 믿는다. 기록 없는 verified는 근거 없는 통과다.
         # 브라우저로 렌더링할 수 없는 시나리오는 캡처 대신 이유와 대체 검증을 남긴다(#592). 걸린 이유는 시나리오·경로별로 남긴다(#606).
+        # 기준 목록(#952): Brief(또는 리뷰)가 준 시나리오면 그 개수만큼 기록이 있어야 한다. 러너가 강제로 넣은 목록이면
+        # ui_review가 기록한 시나리오가 기준이라 개수를 비교하지 않고, 하나도 없을 때만 따로 멈춘다.
         local ui_gaps=""
         if [[ "$(state .ui_review.status)" == verified ]]; then
-          ui_gaps="$(jq -r --argjson n "$(state '.ui_scenarios | length')" '
-            (if (.scenarios | length) < $n then ["\(.scenarios | length)/\($n) scenarios recorded"] else [] end)
+          ui_gaps="$(jq -r --slurpfile st "$STATE" '
+            ($st[0].ui_scenarios // []) as $want | ($want | length) as $n
+            | [.scenarios[] | .scenario // "" | tostring] as $got
+            | (if ($st[0].ui_scenarios_forced // false) then
+                (if (.scenarios | length) == 0 then ["forced ui_review recorded no scenarios"] else [] end)
+              elif (.scenarios | length) < $n then
+                [$want[] | . as $w | select(any($got[]; . == $w or startswith($w)) | not)] as $miss
+                | ["\(.scenarios | length)/\($n) scenarios recorded" + (if ($miss | length) > 0 then "; no record for: " + ($miss | join("; ")) else "" end)]
+              else [] end)
             + [.scenarios[] | select((.captures | length) == 0
                 and (((.not_renderable_reason // "") == "") or ((.alternative_verification // "") == "")))
               | "\(.scenario): no capture and no reason with an alternative verification"]
@@ -5592,13 +5604,18 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           fi
         else
           state_set '($g | split("\n") | map(select(. != ""))) as $gaps
+            | ($r[0].status == "verified") as $v
+            | ("basis: " + (if (.ui_scenarios_forced // false) then "ui_review" else "brief" end)) as $basis
             | .ui_review.status = "unverified"
-            | .ui_review.summary = (if $r[0].status == "verified" then "reported verified without a record for every scenario or with unverified items: " else "" end + ($r[0].summary | sub("\\s+\\z"; ""))
-              + (if $r[0].status == "verified" then
+            | .ui_review.summary = (if $v then
+                  (if (.ui_scenarios_forced // false) and ($r[0].scenarios | length) == 0 then "forced ui_review recorded no scenarios: "
+                   else "reported verified without a record for every scenario or with unverified items: " end)
+                else "" end + ($r[0].summary | sub("\\s+\\z"; ""))
+              + (if $v then
                   ([$r[0].blocking_findings[] | "blocking: " + .] + [$r[0].unverified[] | "unverified: " + .] + $gaps) as $why
-                  | if ($why | length) > 0 then " — failed: " + ($why | join("; ")) else "" end
+                  | " — " + (if ($why | length) > 0 then "failed: " + ($why | join("; ")) + "; " else "" end) + $basis
                 else "" end))
-            | .findings = ($r[0].blocking_findings + $r[0].unverified + $gaps + [$e])' --slurpfile r "$ui_out" --arg e "evidence: $evidence" --arg g "$ui_gaps"
+            | .findings = ($r[0].blocking_findings + $r[0].unverified + $gaps + (if $v then [$basis] else [] end) + [$e])' --slurpfile r "$ui_out" --arg e "evidence: $evidence" --arg g "$ui_gaps"
           go ui_review "$(edge_when ui_review user_decision)"
         fi
         ;;
