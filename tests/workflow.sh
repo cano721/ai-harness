@@ -545,4 +545,27 @@ code=0; "$ROOT/scripts/validate-product-plan-graph.sh" >/dev/null 2>&1 || code=$
 assert_eq 2 "$code" "product-plan graph validator needs a graph path"
 pass "product-plan graph keeps two human gates and its role and skill mapping"
 
+
+# interrogate(#969): 두 그래프에 선택형 읽기 노드와 전이 5개가 있고, 검증기는 쓰기 노드·다른 진입·invariant 누락을 거부하며 노드가 없는 예전 그래프는 받는다.
+IQ_BAD="$TEST_TMP/interrogate-invalid.json"
+for pair in "validate-feature-graph.sh:$FEATURE_GRAPH" "validate-bug-fix-graph.sh:$BUG_FIX_GRAPH"; do
+  IQ_VALIDATOR="${pair%%:*}" IQ_GRAPH="${pair#*:}"
+  "$ROOT/scripts/$IQ_VALIDATOR" "$IQ_GRAPH" >/dev/null || fail "$IQ_VALIDATOR accepts the graph with interrogate"
+  assert_eq "false" "$(jq -r '.nodes.interrogate.write' "$IQ_GRAPH")" "$IQ_VALIDATOR: interrogate is read-only"
+  assert_eq "2" "$(jq -r '.limits.max_interrogations' "$IQ_GRAPH")" "$IQ_VALIDATOR: the interrogate round limit is 2"
+  assert_eq "interrogate>publish:no_verified_findings interrogate>repair:verified_findings interrogate>user_decision:interrogate_unverified_or_limit_reached review>interrogate:no_blocking_findings_interrogate ui_review>interrogate:ui_verified_interrogate" \
+    "$(jq -r '[.transitions[] | select(.from == "interrogate" or .to == "interrogate") | "\(.from)>\(.to):\(.when)"] | sort | join(" ")' "$IQ_GRAPH")" "$IQ_VALIDATOR: interrogate transitions"
+  for mutation in '.nodes.interrogate.write = true' '.transitions += [{"from": "deliver", "to": "interrogate", "when": "x"}]' \
+    '.invariants |= map(select(test("interrogate") | not))'; do
+    jq "$mutation" "$IQ_GRAPH" >"$IQ_BAD"
+    code=0; "$ROOT/scripts/$IQ_VALIDATOR" "$IQ_BAD" >/dev/null 2>"$TEST_TMP/iq-validator.err" || code=$?
+    [[ "$code" -ne 0 ]] || fail "$IQ_VALIDATOR rejects: $mutation"
+    assert_contains "$(<"$TEST_TMP/iq-validator.err")" "invalid interrogate node" "$IQ_VALIDATOR names the reason for: $mutation"
+  done
+  jq 'del(.nodes.interrogate) | .transitions |= map(select(.from != "interrogate" and .to != "interrogate")) | del(.limits.max_interrogations)
+    | .invariants |= map(select(test("interrogate") | not))' "$IQ_GRAPH" >"$IQ_BAD"
+  "$ROOT/scripts/$IQ_VALIDATOR" "$IQ_BAD" >/dev/null || fail "$IQ_VALIDATOR accepts an older graph without interrogate"
+done
+pass "interrogate node and transitions in both graphs; validators reject unsafe variants and accept older graphs (#969)"
+
 finish_tests

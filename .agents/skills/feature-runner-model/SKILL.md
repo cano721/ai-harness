@@ -29,6 +29,7 @@ Coverage at the sync commit (anchors survive line drift; search them with Grep).
 | `DeliverEnter` / `DeliverSessionEnd` / `DeliverFinish` / `DeliverClose` / `DeliverLeave` | `deliver)` case (`REVISE_CLOSED` marker), `take_revise_request()`, `go()` marker removal | 5000-5038, 1343-1353 (#966 adds the marker and the last check after it) |
 | `Review` | `stop_on_late_revise_request()` call, `route_review()` | 5148, 1355-1363, 2502-2550 |
 | `Repair` | `repair)` case, `note_check_failure()` | 5376-5430, 2135-2156 |
+| `Interrogate` (#969, optional; constants `InterrogateOn`, `MaxInterrogations`) | `interrogate_node()`, `IQ_STATE_JQ` in `route_review()` and the `ui_review)` case | added after the sync commit (anchors only) |
 | `Publish` / `RemoteCI` / `Merge` / `SyncBase` | `publish()`, `remote_ci()`, `merge()`, `sync_base()` | 2756-2778, 2902-2990, 3167-3290, 3357-3460 |
 | `PersonRevises*` / `ReviseRecheck` / `PersonApproves` | `revise)` command (marker, mv withdraw, `revise-request.dropped` id); `approve)` command, `record_approval()` | 6287-6346; 6362, 2377 |
 | graph | `templates/implement-feature/references/feature-delivery-graph.json` `transitions`, `limits` | whole file |

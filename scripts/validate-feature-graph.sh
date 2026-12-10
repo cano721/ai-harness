@@ -56,7 +56,8 @@ if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then
   has_transition ui_review repair ui_issues
   has_transition ui_review user_decision ui_unverified
   jq -e '.nodes.ui_review.write == false and .nodes.ui_review.browser == true and (.invariants | any(test("ui_review")))
-    and ([.transitions[] | select(.from == "ui_review" and .to != "repair" and .to != "user_decision")] | all(.when == "ui_verified" and .to == "publish"))
+    and ([.transitions[] | select(.from == "ui_review" and .to != "repair" and .to != "user_decision")]
+      | all((.when == "ui_verified" and .to == "publish") or (.when == "ui_verified_interrogate" and .to == "interrogate")))
     and ([.transitions[] | select(.from == "ui_review") | .when] | length == (unique | length))' "$graph_path" >/dev/null || {
     printf 'invalid ui_review node\n' >&2
     exit 1
@@ -72,6 +73,22 @@ if jq -e '(.nodes | has("design_options")) or any(.transitions[]; .from == "desi
     and ([.transitions[] | select(.to == "design_options") | .from] | unique == ["brief"])
     and ([.transitions[] | select(.from == "design_options") | .to] | unique == ["approval", "user_decision"])' "$graph_path" >/dev/null || {
     printf 'invalid design_options node\n' >&2
+    exit 1
+  }
+fi
+
+# interrogate는 선택 노드다(#969). 있으면 review·ui_review 통과 뒤에만 닿는 읽기 노드이고 publish·repair·user_decision으로만 나간다.
+# 없는 예전 그래프는 그대로 받는다.
+if jq -e '(.nodes | has("interrogate")) or any(.transitions[]; .from == "interrogate" or .to == "interrogate")' "$graph_path" >/dev/null; then
+  has_transition review interrogate no_blocking_findings_interrogate
+  has_transition interrogate publish no_verified_findings
+  has_transition interrogate repair verified_findings
+  has_transition interrogate user_decision interrogate_unverified_or_limit_reached
+  jq -e '.nodes.interrogate.write == false
+    and (.invariants | any(test("interrogate")))
+    and ([.transitions[] | select(.to == "interrogate") | .from] | unique | . - ["review", "ui_review"] | length == 0)
+    and ([.transitions[] | select(.from == "interrogate") | .to] | unique == ["publish", "repair", "user_decision"])' "$graph_path" >/dev/null || {
+    printf 'invalid interrogate node: write must be false, only review and ui_review lead to it, it leads only to publish, repair, and user_decision, and an invariant must name it\n' >&2
     exit 1
   }
 fi
