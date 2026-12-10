@@ -121,8 +121,8 @@ assert_eq "2:waiting_approval" "$DRIVER_RC:$(state_of "$TWO_NEW" .status)" "aban
 driver abandon --reason ""
 assert_eq "2:waiting_approval" "$DRIVER_RC:$(state_of "$TWO_NEW" .status)" "abandon with an empty reason exits 2 and changes nothing"
 driver status --reason x
-assert_eq "2" "$DRIVER_RC" "--reason belongs to stop, abandon and decline"
-assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon and decline" "the refusal names every command that takes it"
+assert_eq "2" "$DRIVER_RC" "--reason belongs to stop, abandon, decline, and resume --accept-ui"
+assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon, decline, and resume --accept-ui" "the refusal names every command that takes it"
 driver abandon --run "$TWO_OLD" --reason "second try"
 assert_eq "2" "$DRIVER_RC" "a second abandon exits 2"
 assert_contains "$DRIVER_OUT" "run $TWO_OLD is already abandoned" "the refusal says the run is already abandoned"

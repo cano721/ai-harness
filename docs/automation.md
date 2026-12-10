@@ -249,3 +249,19 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **보안 경계**: 대상 판정은 후보의 메타데이터(작성자·라벨)만 씁니다. 대상이 아닌 이슈는 본문을 쓰지 않고 fetch·라벨·코멘트·러너 호출 없이 처리 기록에 `ignored`(사유)만 남깁니다. 본문은 러너가 데이터 블록으로 읽고 그 안의 지시를 따르지 않습니다. `harness:auto`는 그 라벨을 붙일 수 있는 저장소 권한(GitHub triage 이상)을 허용으로 보고, 누가 붙였는지 타임라인은 확인하지 않습니다 — Jira는 라벨 편집 권한이 넓으니 그 경우 허용 작성자 목록을 쓰세요. 허용 작성자는 바뀌지 않는 식별자로 비교합니다: GitHub는 login, Jira는 보고자 `accountId`(표시 이름은 사용자가 바꿀 수 있고 고유하지 않아 쓰지 않습니다), command 출처는 이슈 객체의 `author_id`(없으면 허용 작성자로 판정하지 않음). 무인 러너는 병합하지 않습니다. 감시는 폴링이며 웹훅은 쓰지 않습니다.
 - **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`을, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
 
+<a id="approval-auto-gates"></a>
+
+## approval auto가 대신하는 게이트와 대신하지 않는 게이트
+
+개인 설정 `HM_APPROVAL=auto`(또는 `HM_APPROVAL_REPOS`의 `<project_id>=auto`)는 Brief 승인만 대신합니다. review에서는 수리 범위 동의를 대신합니다. 아래 "대신하지 않는" 멈춤은 승인 모드와 상관없이 사람이 정하고, 러너는 멈출 때와 `status`에 "approval auto는 Brief 승인만 대신한다. 이 멈춤은 <기준점 변경 수용 / UI 미검증 수용>이라 사람이 정한다"와 이어 갈 명령을 같이 냅니다(#926).
+
+| 게이트 | approval auto | 멈춤 상태(exit) | 이어 갈 명령 | 이유 |
+|---|---|---|---|---|
+| Brief 승인(feature·bug-fix·polish) | 대신한다 | 멈추지 않음. `needs_human`·열린 질문이 있거나 완료 조건 대응표가 비면 `waiting_approval`(10) | — | 갈린 판단은 Brief `decisions`에 추천안·근거로 남고, 사람에게 물을 것이 없을 때만 그래프의 `auto_approved_by_policy` 엣지로 통과합니다 |
+| review 수리 범위 동의 | 대신한다 | 멈추지 않음 | — | 동의 범위는 inspect가 낸 blocking finding입니다. 전달 대상 review는 개인 단계(`merge`·`deploy`)가 전달 동의입니다 |
+| 기준점 변경 수용 | 대신하지 않는다 | `baseline_changed`(20) | `resume --accept-changes`(받지 않으려면 변경을 되돌린 뒤 `resume`) | 러너가 멈춘 뒤 생긴 커밋·수정은 이 실행의 검증·리뷰를 거치지 않았습니다. 이 실행에 넣을 변경인지는 바꾼 사람이 압니다 |
+| UI 미검증 수용 | 대신하지 않는다 | `user_decision`(20), `ui_review`가 unverified이고 blocking finding 0개 | 터미널에서 `resume --accept-ui [--reason "<사유>"]` | 렌더링·조작으로 확인하지 못한 화면을 다른 증거로 받아들일지는 사람 판단입니다. 수용하면 publish부터 그래프대로 잇고 state·`progress.log`·PR 본문에 항목과 사유를 남깁니다. Brief 승인 뒤 노드는 Bash로 대화 기록을 바꿀 수 있어 터미널 확인만 받습니다(대화의 `승인`은 읽지 않음). UI blocking finding으로 멈춘 실행은 수용하지 않고 repair로 고칩니다 |
+| plan 확정(`prd_approval`·`policy_approval`) | 대신하지 않는다 | `waiting_approval`(10) | 대화에 `승인` 뒤 `resume`(터미널이면 `approve`), 고칠 점은 `revise --feedback` | PRD와 정책 반영은 기획 결정이라 승인 모드와 상관없이 늘 멈춥니다 |
+| `ask` 결정 | 대신하지 않는다 | `waiting_decision`(10) | `resume --decide <ID>=<KEY>`(이슈 런은 `/harness <ID> <KEY>` 코멘트) | Brief가 사람에게 물은 결정은 시간이 지나도 기본값으로 확정하지 않습니다 |
+| `needs_human` | 대신하지 않는다 | `waiting_approval`(10) | 대화에 `승인` 뒤 `resume`(터미널이면 `approve`) | 범위를 바꾸는 제품 판단·되돌리기 어려운 선택·외부 시스템 쓰기는 사람이 승인합니다 |
+| 표시된 실행(#894)의 사람 승인 | 대신하지 않는다 | `waiting_approval`(10) | 터미널에서 `approve` | 승인 전에 Bash 노드가 돈 실행은 대화 기록을 바꿀 수 있었으므로, 사람이 승인해야 할 때 터미널 확인만 받습니다([터미널 전용 승인](workflows.md#terminal-only-approval)) |

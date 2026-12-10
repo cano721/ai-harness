@@ -143,7 +143,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   revise  --feedback "<바꿀 점>"                         승인 대기 중인 Brief를 피드백으로 다시 만든다. 그래프에 deliver → brief(brief_revised)가 있으면
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
-  resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다
+  resume  [--accept-changes | --accept-ui [--reason "<사유>"]]  승인을 확인하고 멈춘 노드부터 이어 간다
+          --accept-ui                                   UI 미검증(ui_unverified)으로 user_decision에 멈춘 실행의 ui_review 증거를 사람이 수용하고
+                                                        publish부터 그래프대로 잇는다(#926). 터미널(/dev/tty)에서 [y/N] 확인을 받고, 대화의 "승인"은 받지 않는다 —
+                                                        터미널이 없거나 y가 아니면 상태를 바꾸지 않고 20. 대상이 아닌 실행(다른 멈춤·UI blocking finding·
+                                                        publish로 잇지 않는 review)은 상태를 바꾸지 않고 2. 수용 사실과 사유는 state·progress.log·PR 본문에 남는다
           [--decide <ID>=<KEY|답>]... [--decided-by <출처>]  결정 대기(waiting_decision)에 답한다. KEY가 옵션 key와 같으면(대소문자 무시) 그 옵션,
                                                         아니면 자유 서술 답이다. all=recommended는 지금 열린 결정 중 추천안이 있는 것 전부(명시한 ID가 우선).
                                                         --decided-by는 답한 곳(기본 terminal, 이슈 감시는 issue:<author_id>). 알 수 없는 id·아직 묻지 않은 결정·
@@ -227,6 +231,7 @@ MONITOR_ERROR=""
 GUARD_FILE=""
 INVESTIGATION_FILE=""
 ACCEPT_CHANGES=""
+ACCEPT_UI=""
 SELECT=""
 REASON=""
 WAIT_TIMEOUT=""
@@ -252,6 +257,7 @@ while (($#)); do
     --request-file) [[ $# -ge 2 && -f "$2" ]] || usage; REQUEST="$(<"$2")"; REQUEST_GIVEN=1; shift 2 ;;
     --feedback) [[ $# -ge 2 ]] || usage; FEEDBACK="$2"; shift 2 ;;
     --accept-changes) ACCEPT_CHANGES=1; shift ;;
+    --accept-ui) ACCEPT_UI=1; shift ;;
     --select) [[ $# -ge 2 && -n "$2" ]] || usage; SELECT="$2"; shift 2 ;;
     --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; shift 2 ;;
     --timeout) [[ $# -ge 2 && -n "$2" ]] || usage; WAIT_TIMEOUT="$2"; shift 2 ;;
@@ -308,7 +314,12 @@ fi
 
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline ]] || { printf -- '--reason is an option of stop, abandon and decline\n' >&2; exit 2; }
+# UI 미검증 수용(#926)은 resume에서만 받는다. approve는 Brief 승인 대기 전용이다. 사유는 수용과 함께일 때만 resume이 받는다.
+[[ -z "$ACCEPT_UI" || "$CMD" == resume ]] || { printf -- '--accept-ui is an option of resume (accepts a ui_unverified stop from a terminal)\n' >&2; exit 2; }
+[[ -z "$ACCEPT_UI" || ( -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ) ]] \
+  || { printf -- '--accept-ui goes alone with resume: not with --accept-changes or --decide\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && -n "$ACCEPT_UI" ) ]] \
+  || { printf -- '--reason is an option of stop, abandon, decline, and resume --accept-ui\n' >&2; exit 2; }
 # abandon(#431)은 사유가 이력·지표의 근거라 빈 사유를 받지 않는다. 상태를 읽기 전에 본다.
 [[ "$CMD" != abandon || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs --reason "<why this run is not continued>"\n' >&2; exit 2; }
 # 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
@@ -1276,7 +1287,7 @@ issue_close() { # ref
   state_set '.issue.closed_at = $t' --arg t "$(now_utc)"
 }
 
-finish() { # status message — 종료 코드는 status_exit_code가 정한다
+finish() { # status message [note] — 종료 코드는 status_exit_code가 정한다. note(여러 줄)는 결과 줄 다음 진행 줄로만 남긴다(상태 .message에는 넣지 않는다)
   local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed=""
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
@@ -1298,6 +1309,9 @@ finish() { # status message — 종료 코드는 status_exit_code가 정한다
     cleanup_merged_worktree
   fi
   log "$1: $message"
+  if [[ -n "${3:-}" ]]; then
+    while IFS= read -r line; do log "$line"; done <<<"$3"
+  fi
   log "run: $RUN_ID ($RUN)"
   exit "$code"
 }
@@ -1710,13 +1724,89 @@ check_baseline() {
     fi
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
     if [[ "$(state .status)" == running ]]; then
-      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
+      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)" "$(gate_note baseline)"
     fi
-    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
+    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)" "$(gate_note baseline)"
   fi
   state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
   save_baseline
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
+}
+
+# approval auto가 대신하지 않는 멈춤(#926)의 설명과 이어 갈 명령 두 줄. 승인 모드와 상관없이 멈춤 결과와 status에 낸다.
+gate_note() { # baseline|ui
+  case "$1" in
+    baseline) printf 'approval auto는 Brief 승인만 대신한다. 이 멈춤은 기준점 변경 수용이라 사람이 정한다\n이어 가기: resume --accept-changes (받지 않으려면 변경을 되돌린 뒤 resume)' ;;
+    ui) printf 'approval auto는 Brief 승인만 대신한다. 이 멈춤은 UI 미검증 수용이라 사람이 정한다\n이어 가기: 터미널에서 resume --accept-ui [--reason "<사유>"] (대화의 "승인"은 받지 않는다)' ;;
+  esac
+}
+
+# resume --accept-ui(#926)가 수용하는 어긋난 항목: ui_review가 남긴 finding에서 증거 경로·기준 목록 표시를 뺀 것(없으면 요약).
+ACC_ITEMS_JQ='([(.findings // [])[] | strings | select((startswith("evidence: ") or startswith("basis: ")) | not)]
+  | if length == 0 then [(.ui_review.summary // "") | tostring] else . end)'
+# 수용 대상 판정. ACC_WHY에 거부 이유 한 줄(대상이면 빈 값)을, ACC_ITEMS("; "로 이음)·ACC_EVIDENCE를 채운다. 서브셸 없이 부른다.
+# 대상: user_decision에 멈췄고 마지막 전이가 ui_review → user_decision이며 ui_review가 unverified이고 blocking finding이 0개,
+# 그래프에 ui_review → publish 엣지가 있고 review는 전달 대상(review_delivery.eligible)이다. 상태를 쓰지 않는다.
+ACC_WHY="" ACC_ITEMS="" ACC_EVIDENCE=""
+ui_accept_refusal() { # [stopping — 멈추는 중이라 status가 아직 user_decision이 아니다]
+  local st node last ui blocking eligible
+  ACC_WHY=""
+  IFS=$'\037' read -r st node last ui blocking eligible ACC_EVIDENCE ACC_ITEMS <<<"$(state_fields '(.status // ""), (.node // ""),
+    ((.history // [])[-1] // {} | "\(.from // "")>\(.to // "")"), (.ui_review.status // ""), (.ui_review.blocking // ""),
+    (.review_delivery.eligible // false), (.ui_review.evidence_dir // ""), ('"$ACC_ITEMS_JQ"' | map(gsub("[\r\n\u001f]+"; " ")) | join("; "))')"
+  if [[ "$node" != user_decision || ( "$st" != user_decision && "${1:-}" != stopping ) ]]; then
+    ACC_WHY="the run is not stopped at user_decision (node ${node:-?}, status ${st:-?})"
+  elif [[ "$last" != "ui_review>user_decision" ]]; then
+    ACC_WHY="the run did not stop at ui_review (last transition $last)"
+  elif [[ "$ui" == issues ]]; then
+    ACC_WHY="ui_review found blocking UI findings (status issues); a blocking finding is fixed through repair, not accepted"
+  elif [[ "$ui" != unverified ]]; then
+    ACC_WHY="ui_review status is ${ui:-none}, not unverified"
+  elif [[ -z "$blocking" ]]; then
+    ACC_WHY="ui_review did not record its blocking finding count (a run from an older runner); start a new run"
+  elif [[ "$blocking" != 0 ]]; then
+    ACC_WHY="ui_review reported $blocking blocking UI finding(s); a blocking finding is fixed through repair, not accepted"
+  elif [[ -z "$(edge_when ui_review publish)" ]]; then
+    ACC_WHY="the $WORKFLOW graph has no ui_review -> publish edge; sync the harness (/harness-init --sync)"
+  elif [[ "$WORKFLOW" == review && "$eligible" != true ]]; then
+    ACC_WHY="this review run does not deliver (no publish to continue to); an unverified screen review is never done"
+  fi
+}
+# 대상이 아니면 상태를 바꾸지 않고 2로 끝낸다. resume이 기준점 대조·상태 쓰기 전에 부른다.
+accept_ui_check() {
+  ui_accept_refusal
+  [[ -z "$ACC_WHY" ]] || { printf 'nothing to accept (node: %s): %s; resume --accept-ui accepts a ui_unverified stop only\n' "$run_node" "$ACC_WHY" >&2; exit 2; }
+}
+# 터미널 확인 뒤 수용을 기록하고 publish부터 잇게 한다. 터미널이 없거나 y가 아니면 상태를 바꾸지 않고 user_decision(20)으로 끝난다.
+# 대화 기록(transcript)은 어떤 경우에도 읽지 않는다 — Brief 승인 뒤의 노드는 Bash로 그 기록을 바꿀 수 있었다(#894와 같은 이유).
+accept_ui() {
+  local answer="" at reason_text
+  if ! (exec 3<>/dev/tty) 2>/dev/null; then
+    printf 'resume --accept-ui needs a terminal: 터미널에서 resume --accept-ui로 수용한다. 대화의 "승인"은 받지 않는다\n' >&2
+    exit "$(status_exit_code user_decision)"
+  fi
+  reason_text="${REASON:-사유 미기재}"
+  exec 3<>/dev/tty
+  printf '== UI 미검증 수용 · run %s ==\n\n어긋난 항목: %s\n증거: %s\n사유: %s\n\nAccept these unverified UI items and continue to publish? [y/N] ' \
+    "$RUN_ID" "$ACC_ITEMS" "${ACC_EVIDENCE:-(none)}" "$reason_text" >&3
+  IFS= read -r answer <&3 || true
+  exec 3>&-
+  [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]] || { log "UI 미검증 항목을 수용하지 않았다; the run stays at user_decision"; exit "$(status_exit_code user_decision)"; }
+  at="$(now_utc)"
+  local acc_filter='.reviewed_tree = $acc_tree | .ui_review.accepted = {source: "terminal", at: $acc_at, reason: $acc_reason, items: '"$ACC_ITEMS_JQ"'}
+    | .node = "publish" | .awaiting = null | .history += [{from: "user_decision", outcome: "ui_unverified_accepted", to: "publish", at: $acc_at, reason: $acc_reason}]'
+  if [[ "$WORKFLOW" == review ]]; then
+    # review는 승인 Brief가 없다. review_delivery_go와 같은 전달 Brief·승인 기록을 남긴다 — publish의 승인 불변식은 그대로다.
+    review_delivery_brief
+    state_set "$acc_filter | $RD_APPROVAL_JQ" --arg acc_tree "$(worktree_tree)" --arg acc_at "$at" --arg acc_reason "$REASON" \
+      --arg rd_h "$RD_HASH" --arg rd_t "$at" --arg rd_l "$RD_LEVEL" --arg rd_b "$RUN/brief.md"
+    log "approved by delivery-level ($RD_LEVEL)"
+  else
+    state_set "$acc_filter" --arg acc_tree "$(worktree_tree)" --arg acc_at "$at" --arg acc_reason "$REASON"
+  fi
+  log "UI 미검증 항목을 사람이 수용함: ${ACC_ITEMS}·${reason_text} (resume --accept-ui)"
+  log "user_decision --ui_unverified_accepted--> publish"
+  run_node=publish
 }
 
 # 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive·child_alive는 ps 분기 앞(파일 위쪽)에 있다.
@@ -2852,22 +2942,29 @@ checks_ran_text() {
 # review 전달(#701): 검토 통과를 publish로 잇는다. review 런에는 승인 Brief가 없으므로 brief.md를 검토 범위·수리한 finding·전달 단계로
 # 다시 쓰고, 개인 단계 설정(merge·deploy)을 근거로 그 brief_hash에 승인(source delivery-level)을 남긴다 — publish·sync_base의 승인 불변식은 그대로다.
 # 수리 동의(await_repair)는 이것과 따로 HM_APPROVAL을 따른다.
-review_delivery_go() { # node outcome [jq-filter [jq args...]]
-  local node="$1" outcome="$2" pre=. rd_level rd_fixed rd_checks rd_hash
-  shift 2
-  if (($#)); then pre="$1"; shift; fi
-  state_vars 'rd_level=(.policy.delivery.level // .review_delivery.level // "")' \
+# 전달 Brief(brief.md)를 쓰고 RD_LEVEL·RD_HASH를 채운다. 승인 기록은 RD_APPROVAL_JQ($rd_h·$rd_t·$rd_l·$rd_b)로 같은 쓰기에 넣는다.
+RD_LEVEL="" RD_HASH=""
+RD_APPROVAL_JQ='.brief_hash = $rd_h | .presented_at = $rd_t
+  | .approval = {source: "delivery-level", level: $rd_l, at: $rd_t, brief: $rd_b, brief_hash: $rd_h, recorded_at: $rd_t}'
+review_delivery_brief() {
+  local rd_fixed rd_checks
+  state_vars 'RD_LEVEL=(.policy.delivery.level // .review_delivery.level // "")' \
     'rd_fixed=((.repaired_all // []) | if length == 0 then "- 없음" else map("- " + (split("\n") | first)) | unique | join("\n") end)' \
     'rd_checks=(.checks | map("- " + .) | join("\n"))'
   {
-    printf '## 전달: 개인 단계 %s\n\n검토를 통과한 현재 작업 브랜치를 PR·원격 CI·병합·병합 뒤 검증까지 잇는다. 개인 자동화 단계 설정이 이 전달의 동의다.\n\n' "$rd_level"
+    printf '## 전달: 개인 단계 %s\n\n검토를 통과한 현재 작업 브랜치를 PR·원격 CI·병합·병합 뒤 검증까지 잇는다. 개인 자동화 단계 설정이 이 전달의 동의다.\n\n' "$RD_LEVEL"
     printf '## 검토 범위\n\n%s\n\n## 수리한 blocking finding\n\n%s\n\n## 드라이버가 돌린 검증\n\n%s\n' "$(<"$RUN/scope.md")" "$rd_fixed" "$rd_checks"
   } >"$RUN/brief.md"
-  rd_hash="$(git hash-object "$RUN/brief.md")"
-  go "$node" "$outcome" "($pre) | .brief_hash = \$rd_h | .presented_at = \$rd_t
-    | .approval = {source: \"delivery-level\", level: \$rd_l, at: \$rd_t, brief: \$rd_b, brief_hash: \$rd_h, recorded_at: \$rd_t}" \
-    "$@" --arg rd_h "$rd_hash" --arg rd_t "$(now_utc)" --arg rd_l "$rd_level" --arg rd_b "$RUN/brief.md"
-  log "approved by delivery-level ($rd_level)"
+  RD_HASH="$(git hash-object "$RUN/brief.md")"
+}
+review_delivery_go() { # node outcome [jq-filter [jq args...]]
+  local node="$1" outcome="$2" pre=.
+  shift 2
+  if (($#)); then pre="$1"; shift; fi
+  review_delivery_brief
+  go "$node" "$outcome" "($pre) | $RD_APPROVAL_JQ" \
+    "$@" --arg rd_h "$RD_HASH" --arg rd_t "$(now_utc)" --arg rd_l "$RD_LEVEL" --arg rd_b "$RUN/brief.md"
+  log "approved by delivery-level ($RD_LEVEL)"
 }
 
 # 리뷰 노드(review·classify·re_review)의 출구. findings·needs_user_decision·ui_scenarios는 상태에 있다.
@@ -3036,7 +3133,8 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 + (GitHub 이슈) Closes + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
+PUB_UI_ACCEPTED=""
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 + (GitHub 이슈) Closes + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UI 미검증 수용)
   local sec
   {
     printf '%s\n' "$1"
@@ -3047,6 +3145,7 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: 모델 본문 
     done
     sec="$(policy_proposals_section)"
     [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    [[ -z "$PUB_UI_ACCEPTED" ]] || printf '\n## UI 미검증 수용\n\n%s (resume --accept-ui)\n' "$PUB_UI_ACCEPTED"
   } >"$RUN/pr-body.md"
 }
 # review가 낸 정책 변경 제안(#1004)을 "## 정책 변경 제안" 절로. product_repo가 없거나 제안이 없으면 빈 값이고 jq를 띄우지 않는다.
@@ -3256,9 +3355,12 @@ publish() {
     return
   fi
   local approved start_head head_now head_pre="" run_base rv_since rv_issues fork_pre fork_post is_ref is_src is_id is_line="" prod_problem
-  IFS=$'\037' read -r policy approved run_base is_ref is_src is_id rv_since rv_issues \
+  # 사람이 수용한 UI 미검증 항목(#926)은 PR 본문 절로 옮긴다(pub_pr_body). 같은 jq로 읽는다.
+  IFS=$'\037' read -r policy approved run_base is_ref is_src is_id rv_since rv_issues PUB_UI_ACCEPTED \
     <<<"$(state_fields '(.policy.git // ""), ((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.base.branch // ""),
-      (.issue.ref // ""), (.issue.source // ""), (.issue.id // ""), '"$RV_STATE_JQ")"
+      (.issue.ref // ""), (.issue.source // ""), (.issue.id // ""), '"$RV_STATE_JQ"', (.ui_review.accepted // null
+        | if . == null then "" else "UI 미검증 항목을 사람이 수용함: " + (.items | join("; ")) + "·" + (if (.reason // "") == "" then "사유 미기재" else .reason end)
+          | gsub("[\r\n\u001f]+"; " ") end)')"
   case "$policy" in
     pr-only|direct|merge) ;;
     *)
@@ -5181,11 +5283,20 @@ execute() {
             + (if (.post_merge // {} | length) > 0 then "; after merge: " + ([.post_merge | to_entries[] | select(.value | type == "object") | .key + " " + .value.status + (if .value.note then " (" + .value.note + ")" else "" end)] | join(", ")) else "" end)
           elif .merge.skipped then "; merge: not done — " + .merge.skipped else "" end),
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
-          (if .ui_review then "; UI: verified — " + .ui_review.summary
+          (if .ui_review.accepted then "; UI: unverified items accepted by a person (resume --accept-ui) — " + (.ui_review.accepted.items | join("; ")) + "·" + (if (.ui_review.accepted.reason // "") == "" then "사유 미기재" else .ui_review.accepted.reason end)
+          elif .ui_review then "; UI: verified — " + .ui_review.summary
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
+           # UI 미검증 멈춤(#926)이 사람이 수용할 수 있는 것이면 "손으로 publish" 대신 resume --accept-ui를 안내한다.
+           local ud_accept="" ud_note=""
+           if [[ "$node" == user_decision ]]; then
+             ui_accept_refusal stopping
+             [[ -n "$ACC_WHY" ]] || { ud_accept=1; ud_note="$(gate_note ui)"; }
+           fi
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg acc "$ud_accept" 'if .ui_review.accepted then " (UI unverified items accepted by a person: " + (.ui_review.accepted.items | join("; ")) + ")"
+             elif .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir
+               + (if $acc == "1" then "; nothing was published)" else "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" end) else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" "$ud_note" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -6020,7 +6131,8 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         ui_out="$RUN/$ui_label.out"
         jq -e '(.status | IN("verified", "issues", "unverified")) and (.blocking_findings | type) == "array" and (.unverified | type) == "array"' "$ui_out" >/dev/null 2>&1 \
           || finish incomplete "ui_review output does not match the schema; the change is not done ($ui_out)"
-        state_set '.ui_review = ($r[0] | {status, summary, unverified, evidence_dir: $e,
+        # blocking은 원 출력의 blocking finding 수다. verified인데 blocking이 있어 unverified로 내려간 실행을 resume --accept-ui가 거부한다(#926).
+        state_set '.ui_review = ($r[0] | {status, summary, unverified, evidence_dir: $e, blocking: (.blocking_findings | length),
           engines: ([.scenarios[]? | select((.not_renderable_reason // "") == "") | .engine // "" | select(. != "")] | unique)})' --slurpfile r "$ui_out" --arg e "$evidence"
         # 검증하지 못했는데 문제만 적은 경우도 사람에게 넘긴다. issues인데 발견 사항이 비면 검증 근거가 없는 것이다.
         # verified는 발견 없음·미검증 없음·시나리오마다 조작 기록이 있을 때만 믿는다. 기록 없는 verified는 근거 없는 통과다.
@@ -6672,6 +6784,8 @@ case "$CMD" in
       printf 'run %s: the runner is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.child_pgid)" "$RUN_ID" >&2
       exit 2
     fi
+    # UI 미검증 수용(#926)은 대상 실행인지 상태를 쓰기 전에(진행 안내·기준점 대조보다 먼저) 본다.
+    [[ -z "$ACCEPT_UI" ]] || accept_ui_check
     ;;
   *) usage ;;
 esac
@@ -7011,7 +7125,8 @@ case "$CMD" in
           + (if .status == "running" and $alive == "1" and ($now - $a) >= $qm * 60 then "\nquiet: \(($now - $a) / 60 | floor) min without a progress line" else "" end) end)
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
       + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
-      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
+      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)
+      + (if .status == "baseline_changed" then "\n" + $gate_baseline else "" end)' --arg gate_baseline "$(gate_note baseline)" "$STATE"
     [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if .source_commit then "\nreleased snapshot \(.source_commit[:12])" + ((.source_drift // {}).behind as $b
@@ -7019,6 +7134,11 @@ case "$CMD" in
       + (if .sync then "\nsync (run by a person): " + .sync.command + (if .sync.fast_forward == false then " — " + (.sync.reason // "")
           + (if (.sync.local_command // "") != "" and .sync.local_command != .sync.command then "; without the PR tool: " + .sync.local_command else "" end) else "" end) else "" end)'
     [[ "$(state .status)" == waiting_approval && -f "$RUN/brief.json" ]] && print_brief
+    # UI 미검증 멈춤(#926): 사람이 수용할 수 있으면 설명과 이어 갈 명령을 낸다.
+    if [[ "$run_status" == user_decision ]]; then
+      ui_accept_refusal
+      [[ -n "$ACC_WHY" ]] || { gate_note ui; printf '\n'; }
+    fi
     if [[ "$run_status" == waiting_decision && -f "$RUN/decisions.json" ]]; then decisions_text; cat "$RUN/decisions-comment.md"; fi
     # 가장 최근 검사의 명령별 결과와 소요 시간(#513). 전체 이력은 progress.log에 있다.
     latest_checks="$(state '.last_checks // ""')"
@@ -7122,6 +7242,8 @@ case "$CMD" in
   resume)
     # 결정 답(#716)은 결정 대기 런만 받는다. 답 없는 resume도 결정 대기를 바꾸지 않고 다시 10으로 끝난다.
     if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
+    # UI 미검증 수용(#926): 기준점 대조를 통과한 뒤 터미널 확인을 받고 publish부터 잇는다.
+    [[ -z "$ACCEPT_UI" ]] || accept_ui
     ;;
   decline)
     # review 수리 동의 대기(#896)만 받는다. 거부는 쓰기를 허락하지 않으므로 터미널을 요구하지 않는다(#894 표시 실행도 같다).

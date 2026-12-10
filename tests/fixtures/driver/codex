@@ -201,6 +201,7 @@ case "$node:$scenario" in
   scope:*) jq -n --arg c "$check" --argjson o "${FAKE_SCOPE_CHECKS:-null}" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"],
     checks:($o // [{command:$c, source:"AGENTS.md"}]), target:"local"}' >"$out" ;;
   inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:"feature.txt:1 has no case for empty input"}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
+  inspect:rvd_acc_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_clean*|inspect:scope_bad_base) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
@@ -293,6 +294,10 @@ case "$node:$scenario" in
     {criterion:"내보낸 파일에 주문 번호가 들어간다", covered_by:"feature.txt exists (checks)", out_of_scope_reason:""},
     {criterion:"큰 목록은 백그라운드로 만든다", covered_by:"", out_of_scope_reason:"후속 이슈에서 다룬다"}]}' >"$out" ;;
   # 디자인 절(#881): 화면이 바뀌는 Brief가 design(방향·재사용·새로 만들 것)을 채운다. 받은 스키마(auto·human)를 따른다.
+  # UI 미검증 수용(#926): *acc_* 시나리오는 화면 시나리오가 있는 Brief를 낸다(approval auto면 auto 필드도).
+  brief:*acc_*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
+    ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인 (데스크톱·390px, 라이트)"]}
+    + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
   brief:ui_design*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (데스크톱, 라이트)"],
     design:{direction:"승인 목록 이웃 화면(src/pages/approvals.html)과 docs/design-system.md 표 패턴을 따른다",
@@ -515,6 +520,16 @@ case "$node:$scenario" in
   # #952: 강제 실행에서 ui_review가 화면 둘을 시나리오 하나로 묶거나(forced_ok), 하나도 기록하지 않거나(forced_none), 캡처 파일 없이 기록한다(forced_nocapture).
   ui_review:forced_none) jq -n '{status:"verified", summary:"looks fine", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:forced_nocapture) jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"승인 화면 묶음", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["shots/forced-952.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  # UI 미검증 수용(#926): acc_unverified는 blocking 없이 390px를 확인하지 못했다. acc_blocking은 verified라고 했지만 blocking finding이 있다
+  # (러너가 unverified로 내린다). acc_issues는 blocking finding이 있는 issues다.
+  ui_review:*acc_unverified*) echo capture >"$adddir/default.png"
+    jq -n '{status:"unverified", summary:"데스크톱은 확인했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}],
+      blocking_findings:[], non_blocking_findings:[], unverified:["390px: 브라우저 에뮬레이션 실패"]}' >"$out" ;;
+  ui_review:*acc_blocking*) echo capture >"$adddir/default.png"
+    jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}],
+      blocking_findings:["반려 버튼이 키보드로 닿지 않는다"], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  ui_review:*acc_issues*) jq -n '{status:"issues", summary:"반려가 보이지 않는다", scenarios:[], non_blocking_findings:[], unverified:[],
+      blocking_findings:["반려하기가 일반 텍스트처럼 보인다"]}' >"$out" ;;
   ui_review:*) [[ -n "$adddir" ]] && echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"모든 시나리오를 렌더링·조작했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   *) exit 1 ;;

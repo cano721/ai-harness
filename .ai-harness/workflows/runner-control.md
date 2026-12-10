@@ -14,6 +14,8 @@ When you start the runner detached from the session (nohup and the like), wait f
 
 `status` shows a stopped run and a run cut off outside the runner (`stale`); continue either with `resume`. `resume`, `approve`, and `revise` refuse a run whose runner is still alive (exit 2).
 
+Approval auto stands in only for the brief approval (review: the repair scope). Two stops stay with a person, and the runner says so with the command that continues: a repository change since the run stopped (`baseline_changed`, `resume --accept-changes`) and an unverified UI (`user_decision` with `ui_review` unverified, `resume --accept-ui [--reason "<reason>"]` from a terminal only — without a terminal it changes nothing and exits 20, and a "승인" in the conversation does not count). Do not run either on your own.
+
 ## Check progress
 
 To check progress from another worktree or session, `bash .ai-harness/workflows/workflow-driver.sh ps` lists the runs of every repository on this machine (add `--all` for finished ones) with node, elapsed time, last progress line, and whether the runner is alive. For a progress check that ends, use `watch --once [--lines N]` (the last N progress lines, 50 by default) instead of `watch`, which follows until Ctrl+C. To judge whether a running run is stuck, read `status`: it shows how long the node and the last progress line are, and a `quiet:` line when a live runner wrote no progress line for `HM_RUN_QUIET_MINUTES` (10 by default).
