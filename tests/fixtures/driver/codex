@@ -339,7 +339,7 @@ case "$node:$scenario" in
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
-  #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다.
+  #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다. FAKE_PUBLISH_MILESTONE은 milestone 값(기본 빈 값)이다.
   #   이슈 런이면 GitHub는 제목·커밋 끝 (#N)과 본문 Closes #N, Jira는 키를 넣는다.
   #   rvd_tree: 세션 도중 검토하지 않은 파일이 생긴다(커밋 트리 ≠ 검토한 트리). pub_ref_lock: 작업 브랜치 ref 잠금 파일이 생긴다(git 메타데이터 쓰기 실패).
   publish:*)
@@ -358,8 +358,8 @@ case "$node:$scenario" in
     if [[ -n "${FAKE_PUBLISH_OUT:-}" ]]; then
       printf '%s\n' "$FAKE_PUBLISH_OUT" >"$out"
     else
-      jq -n --arg b "$pb" --arg s "$subj" --arg body "$body" \
-        '{summary:"pull request text", branch:$b, title:$s, body:$body, commit_message:($s + "\n\nAdds feature.txt."), milestone:""}' >"$out"
+      jq -n --arg b "$pb" --arg s "$subj" --arg body "$body" --arg ms "${FAKE_PUBLISH_MILESTONE:-}" \
+        '{summary:"pull request text", branch:$b, title:$s, body:$body, commit_message:($s + "\n\nAdds feature.txt."), milestone:$ms}' >"$out"
     fi ;;
   remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
     if [[ -f "$FAKE_LOG.ci_failed" ]]; then
