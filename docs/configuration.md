@@ -127,7 +127,7 @@ HM_IMPACT_HINT_DAYS=30
 
 ## 덮어도 계속 돌리기 keep-awake (macOS, 선택)
 
-러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
+러너가 도는 동안, 그리고 무인 자동화(issue-auto·harvest-auto 등)를 켜 둔 동안 노트북 덮개를 닫아도 잠들지 않게 합니다. `/ai-harness:setup`에서 고르거나 터미널에서 직접 설치합니다. sudo 비밀번호가 필요하므로 에이전트가 대신 실행하지 않습니다.
 
 ```bash
 bash <plugin>/scripts/setup.sh keep-awake install   # 설치
@@ -137,9 +137,9 @@ bash <plugin>/scripts/setup.sh keep-awake remove    # 제거
 
 - **왜 pmset인가**: `caffeinate`는 열린 덮개에서의 유휴 잠자기만 막고, 덮개를 닫을 때의 잠자기(외부 모니터 없이)는 막지 못합니다. 이것은 root 권한이 필요한 `pmset -a disablesleep 1`로만 막을 수 있습니다.
 - **허용 범위**: `install`이 `/etc/sudoers.d/ai-harness-keep-awake`에 `/usr/bin/pmset -a disablesleep 0`과 `/usr/bin/pmset -a disablesleep 1` 두 명령만 비밀번호 없이 허용하는 규칙을 둡니다. `visudo -cf`로 먼저 검증하고 통과할 때만 0440 root:wheel로 설치합니다. 첫 줄 `# ai-harness:managed keep-awake`가 표식이며, 표식 없는 같은 이름 파일은 건드리지 않습니다.
-- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`, 모두 끝나면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다.
-- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌아도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리합니다.
-- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다. sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
+- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`을 겁니다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent `com.ai-harness.backfill`이 등록돼 있으면 유지합니다 — 자동화의 새 러너는 이 정기 실행이 띄우므로, 잠들면 덮개를 열 때까지 자동화가 멈추기 때문입니다. 둘 다 아니면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다. `status` JSON의 `runners`는 살아 있는 러너 수, `scheduled`는 자동화 유지 조건(설정 켬 + 정기 실행 등록)이 맞는지를 보입니다.
+- **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌거나 자동화가 켜져 있어도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리하고, 그때도 러너나 자동화로 유지할 이유가 있으면 새 부팅 기준으로 다시 기록하고 겁니다.
+- **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다(`idle`은 러너도 자동화 유지 조건도 없을 때, `orphan`은 이전 부팅의 기록을 정리했을 때). sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
 - **제거**: `setup.sh keep-awake remove`가 켜 둔 설정을 되돌리고 LaunchAgent와 표식 있는 sudoers 조각을 지웁니다.
 - 고르지 않으면 sudoers·LaunchAgent·`pmset` 호출이 전혀 생기지 않습니다. Linux·Windows는 지원하지 않는다는 안내만 냅니다.
 
@@ -236,6 +236,9 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 
 // 두 종류 공통(선택): Claude 진입점 위치
 "entrypoints": { "claude": "none" }
+
+// 두 종류 공통(선택): 같은 계약을 쓰는 다른 저장소
+"related_repos": [{ "name": "acme-api", "path": "../acme-api", "contract_paths": ["src/main/java/com/acme/api/dto"] }]
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -248,10 +251,12 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 | `design_system` | 모두 | `rules`·`package`·`tokens` 중 하나 이상을 가진 객체. `rules`는 디자인 규칙 문서의 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), `package`는 디자인 시스템 패키지 이름(빈 문자열 불가), `tokens`는 토큰 파일 상대 경로 또는 그 배열(`product_repo:` 접두어 불가). 경로에 앞의 `/`·`..` 세그먼트는 쓸 수 없습니다 |
 | `ux_writing` | 모두 | UX 라이팅 규칙 문서 위치(#445). `rules`가 꼭 있는 객체이고, `rules` 규칙은 `design_system.rules`와 같습니다 — 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), 빈 값·앞의 `/`·`..` 세그먼트는 쓸 수 없습니다. 생략하면 `.ai-harness/docs/ux-writing.md`입니다 |
 | `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
+| `related_repos` | 모두 | 같은 계약(API·DTO·메시지·DB)을 쓰는 다른 저장소 목록(#970). 원소는 `{name, path, contract_paths}` 객체이고, `name`·`path`는 빈 문자열이 아닌 문자열로 필수, `name`은 겹칠 수 없습니다. `contract_paths`는 선택이고 그 저장소 안 상대 경로 배열입니다(빈 값·앞의 `/`·`..` 세그먼트 불가) |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **검증·판정**: `scripts/harness-manifest.sh validate --root <저장소>`는 위반마다 stderr에 `harness.json: <필드>: <이유>` 한 줄을 내고 exit 1, 없으면 아무것도 내지 않고 exit 0입니다. `kind --root <저장소>`는 `code`|`product`, `classify --root <저장소> --path <상대 경로>`는 `code`|`policy`를 냅니다. 이 셋은 형식만 보며 `code_repos`·`product_repo.path`가 실제로 있는지는 보지 않습니다.
 - **기획 저장소 연결 읽기**: `scripts/harness-manifest.sh product-repo --root <저장소>`는 `product_repo`가 있으면 `path`·`policy_glob`·`branch`(생략 시 `same-as-code`) 세 줄을 내고, 없거나 기획 저장소면 아무것도 내지 않습니다(exit 0). 상대 `path`는 저장소 루트 기준이고, 거기서 못 찾으면 메인 worktree 루트 기준으로 한 번 더 찾습니다(링크된 git worktree에서 작업할 때, #955). `path` 줄은 적힌 값 그대로이고, 메인 worktree 기준으로 찾았을 때만 찾은 절대 경로입니다. 두 곳 모두 이 PC에 없거나 git 저장소가 아니면 stderr에 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다.
+- **다른 저장소 읽기**: `scripts/harness-manifest.sh related-repos --root <저장소>`는 `related_repos`의 저장소마다 `repo<TAB><name><TAB><path>` 줄과 이어서 `contract<TAB><name><TAB><contract_path>` 줄을 냅니다. `path`는 `product-repo`와 같은 규칙(절대 경로, 저장소 루트 기준, 못 찾으면 메인 worktree 루트 기준이고 그때만 찾은 절대 경로)으로 해석합니다. 이 PC에 git 저장소로 없는 저장소는 stdout에 내지 않고 stderr에 `harness.json: related_repos.path: <path> is not a git repository on this machine (checked …); continuing without <name>` 한 줄을 낸 뒤 exit 0으로 진행합니다. 필드가 없으면 아무것도 내지 않고(exit 0), manifest가 잘못되면 `validate`와 같은 위반으로 exit 1입니다. 리뷰어(reviewer 페르소나의 "경계 밖 영향" 절)는 이 경로에서 `contract_paths`를 `git -C <path> show <ref>:<file>`로 읽기만 합니다 — 체크아웃·쓰기는 하지 않습니다. `related_repos`가 없거나 경로가 이 PC에 없으면 다른 저장소 위험을 `unproven`으로 표시합니다. `/harness-init`·sync는 이 필드를 묻거나 쓰지 않고 보존하며, sync는 `validate` 위반만 보고합니다.
 - **디자인 시스템 위치 읽기**: `scripts/harness-manifest.sh design-system --root <저장소>`는 `design_system`이 있으면 탭으로 구분한 줄을 냅니다 — `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>`, `package<TAB><이름>`, `tokens<TAB><경로>`(배열이면 원소마다 한 줄). 없으면 아무것도 내지 않습니다(exit 0). `rules`가 `product_repo:`이고 기획 저장소를 `product-repo`와 같은 규칙(저장소 루트 기준, 없으면 메인 worktree 루트 기준)으로 찾지 못하면 같은 `harness.json: product_repo.path: ...` 경고 한 줄만 내고 exit 0으로 진행합니다. 기획 저장소 안 규칙 문서는 `product_repo`의 `branch` 규칙(같은 이름 브랜치, 없으면 기본 브랜치)으로 `git -C <product> show <branch>:<path>`로 읽기만 합니다.
 - **디자인 스킬이 읽는 순서**: design-audit·design-screen·design-system-builder는 규칙 문서를 사용자가 준 경로 → `design_system.rules` → `ui.md`·`frontend.md`의 `## 디자인 점검` → `docs/design-system.md`·`DESIGN.md` 순서로 찾고, `tokens`·`package`를 토큰 파일과 공유 컴포넌트를 찾을 위치로 씁니다(`package`는 설치된 의존성, 예: `node_modules/<package>`). manifest와 `## 디자인 점검`의 경로가 다르면 manifest를 쓰고 그 차이를 보고합니다. 기획 저장소가 없다는 경고가 나면 다음 단계로 내려가고 보고서에 적습니다. design-system-builder는 기획 저장소 안 규칙 문서와 `package`를 고치지 않고 변경안을 인계로 남깁니다. `design_system`이 없으면 지금과 같습니다.
 - **UX 라이팅 규칙 위치 읽기**: `scripts/harness-manifest.sh ux-writing --root <저장소>`는 `ux_writing`이 있으면 `rules<TAB>repo<TAB><경로>` 또는 `rules<TAB>product_repo<TAB><기획 저장소 안 경로>` 한 줄을 내고, 없으면 아무것도 내지 않습니다(exit 0, 기본 경로는 소비처가 정합니다). 기획 저장소를 찾는 규칙(저장소 루트 기준, 없으면 메인 worktree 루트 기준)과 못 찾았을 때의 경고는 `design-system`과 같습니다. `ux-writing-lint.py`도 `product-repo`의 `path` 줄로 기획 저장소를 찾습니다.

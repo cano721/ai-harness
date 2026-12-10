@@ -26,15 +26,23 @@ wait_for() { # $1=설명, 나머지=조건 명령(최대 90초 — 병렬 샤드
   find "$IA_DATA/issue-auto" -maxdepth 2 2>/dev/null | sed 's/^/# /' >&2 || true
   fail "timed out waiting: $what"
 }
-idle() { # 살아 있는 칸 lock도 working 기록도 없다
+idle() { # 칸 lock·상태 lock·회차 lock 디렉토리도 working 기록도 없다
+  # pid만 보면 안 된다: worker는 끝에서 hm_release_lock(find -depth -delete)으로 pid 파일부터 지우므로, pid가 사라진 순간에도
+  # lock 디렉토리 정리가 남아 다음 ia_reset의 rm -rf와 겹친다("Directory not empty"). lock은 worker의 마지막 동작이라 디렉토리가 사라질 때까지 기다린다.
   local n=""
-  for n in running.lock running.2.lock running.3.lock running.4.lock; do ! lock_alive "$n" || return 1; done
+  for n in running.lock running.2.lock running.3.lock running.4.lock .state.lock .tick.lock; do [[ ! -e "$IA_DATA/issue-auto/$n" ]] || return 1; done
   [[ "$(count_status working)" == 0 ]]
 }
 started_is() { [[ "$(ev_count started)" == "$1" ]]; }
 slots_held() { lock_alive running.lock && lock_alive running.2.lock && [[ "$(count_status working)" == 2 ]]; }
 pending_cleared() { [[ "$(jq -r --arg k "acme#$1" '.issues[$k] | has("launch_pending")' "$IA_ST")" == false ]]; }
-stop_all() { touch "$IA_STUB/stop-requested"; wait_for "every run finishes after the stop signal" idle; }
+# 멈춘 worker는 칸 lock을 놓은 뒤 설정을 다시 읽고 큐의 다음 이슈를 이어 띄운다(chain_next). lock 해제와 다음 클레임 사이에 idle이
+# 참이 되면 다음 ia_reset이 새 worker가 쓰는 issue-auto 폴더를 지우다 실패하므로, 멈추기 전에 감시를 꺼 이어 실행을 막는다.
+stop_all() {
+  printf 'HM_ISSUE_AUTO=0\n' >>"$IA_DATA/config"
+  touch "$IA_STUB/stop-requested"
+  wait_for "every run finishes after the stop signal" idle
+}
 
 # A5(#901) configure --concurrency: 1~4 정수만 받고, 틀리면 exit 2와 아무것도 바꾸지 않는다. 설정이 없으면 1이다.
 ia_reset
@@ -154,7 +162,7 @@ assert_contains "$(cat "$ROOT/docs/automation.md")" 'issue-auto/running.<n>.lock
 conf_line="$(grep '^HM_ISSUE_AUTO_CONCURRENCY=' "$ROOT/docs/configuration.md")"
 for w in 1~4 부하 사용량 충돌; do assert_contains "$conf_line" "$w" "configuration line mentions $w"; done
 assert_contains "$(cat "$ROOT/skills/issue/SKILL.md")" "--concurrency" "the issue skill shows the configure flag"
-assert_contains "$(cat "$ROOT"/changelog.d/901-*.md 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
+assert_contains "$(cat "$ROOT"/changelog.d/901-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
 pass "docs describe the issue-auto concurrency setting"
 
 finish_tests
