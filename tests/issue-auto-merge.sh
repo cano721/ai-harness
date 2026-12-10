@@ -299,7 +299,7 @@ ia_issue 160 alice "" "$ACC"
 ia run >/dev/null 2>&1
 assert_eq '["harness:pr-open"]' "$(ia_labels 160)" "a review-pending PR keeps pr-open"
 assert_eq "merge-queued" "$(ia_rec 160 .status)" "a review-pending PR is recorded merge-queued"
-assert_eq 0 "$(grep -c . "$IA_STUB/comments-full.log" || true)" "no gate comment while the review is pending"
+assert_eq 0 "$(cat "$IA_STUB/comments-full.log" 2>/dev/null | grep -c . || true)" "no gate comment while the review is pending"
 fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
 assert_eq queued "$(jq -r .merge_gate <<<"$fin")" "finished records merge_gate queued for a pending review"
 ia_am_record auto_merge_review_pending independent_review_error:usage_limit
@@ -307,7 +307,7 @@ mkdir -p "$IA_DATA/auto-merge/pending"
 touch "$IA_DATA/auto-merge/pending/$(printf '%s' "$IA_PR" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
 ia run >/dev/null 2>&1
 assert_eq '["harness:pr-open"]|merge-queued' "$(ia_labels 160)|$(ia_rec 160 .status)" "the next round keeps waiting while the pending file exists"
-assert_eq 0 "$(grep -c . "$IA_STUB/comments-full.log" || true)" "still no gate comment on the next round"
+assert_eq 0 "$(cat "$IA_STUB/comments-full.log" 2>/dev/null | grep -c . || true)" "still no gate comment on the next round"
 pass "issue-auto treats auto_merge_review_pending as queued"
 
 # IA-12(#1058). 재시도를 포기했다는 기록(auto_merge_skipped independent_review_error:<원인>)이 오면 그때 needs-review와 사유 코멘트로 넘긴다.

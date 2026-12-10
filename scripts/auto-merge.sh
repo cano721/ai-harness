@@ -12,7 +12,9 @@
 #   PR 호스트 상태(같은 head·원격 CI 통과·충돌 없음·사람 활동 없음)를 확인한 뒤에 한다.
 # - head가 기준 브랜치를 포함하지 않으면(판정할 때, 또는 대기 중 호스트가 BEHIND라 하거나 병합이 거절됐을 때) PR 호스트에서
 #   브랜치를 갱신(GitHub)하고 새 head로 다시 판정한다. sweep은 이때 PR 변경분이 리뷰한 것과 다를 때만 리뷰를 다시 돌린다(#916).
-# - 판정·병합 결과는 harvest-auto runs.jsonl에 auto_merge_queued / auto_merged / auto_merge_skipped로 남는다. 되돌리기는 하지 않는다.
+# - 독립 리뷰가 일시 오류(사용량 한도·로그인 만료·시간 제한·실행 실패)로 판정을 못 내면 사람에게 넘기지 않고 review_pending으로
+#   대기열에 남긴다(#1058). sweep이 휴지를 지킨 뒤 최대 REVIEW_RETRY_MAX회 다시 리뷰하고, 통과하기 전에는 병합하지 않는다.
+# - 판정·병합 결과는 harvest-auto runs.jsonl에 auto_merge_queued / auto_merge_review_pending / auto_merged / auto_merge_skipped로 남는다. 되돌리기는 하지 않는다.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +43,7 @@ usage:
                       [--acceptance <json>] [--objects <git dir>]
   auto-merge.sh enqueue --project <id> --scope sync|project|issue --repo <root> --base <ref> --head <sha> --pr <url> --since <실행 시작 UTC>
                         [--result <outcome>] [--review <json>] [--acceptance <json>] [--objects <git dir>]
-                        # stdout 한 줄: auto_merge_queued | auto_merge_skipped <reason> | auto_merge_off
+                        # stdout 한 줄: auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off
                         # --objects: head 객체가 있는 clone(내용 판정·리뷰). pending repo·origin·정책값은 --repo에서 읽는다.
   auto-merge.sh sweep      # 대기 중인 PR의 호스트 상태를 보고 병합하거나 사람에게 넘긴다
   auto-merge.sh notify     # SessionStart: 지난 알림 뒤 자동 병합·사람 확인 필요 PR
@@ -469,7 +471,7 @@ review_timeout() { # diff_lines
   blocks=$(( ($1 + 99) / 100 ))
   printf '%s\n' "$(( 600 + blocks * 30 ))"
 }
-# 결과: 0 pass, 1 fail 판정, 2 판정 못 함(REVIEW_ERR: timeout|budget|error|no_verdict|unavailable).
+# 결과: 0 pass, 1 fail 판정, 2 판정 못 함(REVIEW_ERR: timeout|budget|error|no_verdict|unavailable|usage_limit|auth_expired).
 # REVIEW_OUT은 리뷰가 낸 본문(결론·지적), REVIEW_SECS는 이번 시간 제한이다. 호출한 쪽이 PR별 파일로 남긴다.
 REVIEW_OUT="" REVIEW_ERR="" REVIEW_SECS=""
 independent_review() { # repo base head [docs|issue] [acceptance]
@@ -481,7 +483,7 @@ independent_review() { # repo base head [docs|issue] [acceptance]
   return "$rc"
 }
 run_review() { # dir repo base head [docs|issue] [acceptance]
-  local dir="$1" repo="$2" base="$3" head="$4" kind="${5:-docs}" acceptance="${6:-null}" token="" prompt="" raw="" verdict="" rc=0 subtype=""
+  local dir="$1" repo="$2" base="$3" head="$4" kind="${5:-docs}" acceptance="${6:-null}" token="" prompt="" raw="" verdict="" rc=0 subtype="" cause=""
   local diff_file="$1/pr.diff" lines=0 secs="" markers=0
   local -a budget=()
   token="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 16)"
@@ -515,9 +517,18 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
         ${budget[@]+"${budget[@]}"} --output-format json 2>/dev/null)" || rc=$?
     REVIEW_OUT="$(jq -Rrn '[inputs | fromjson? | objects | select(.type == "result") | .result // empty] | last // empty' <<<"$raw")"
     subtype="$(jq -Rrn '[inputs | fromjson? | objects | select(.type == "result") | .subtype // empty] | last // empty' <<<"$raw")"
+    # 사용량 한도·로그인 만료는 다음 sweep이 휴지를 지킨 뒤 다시 리뷰할 수 있게 따로 가른다(#1058). 분류는 fail-reason.jq를 먼저 쓰고,
+    # api_error 없이 "hit your … limit" 문구만 있는 결과 줄은 이 리뷰 분류 안에서만 한도로 본다(공용 분류는 바꾸지 않는다).
+    cause="$(jq -Rrn -L "$DIR" 'include "fail-reason";
+      [inputs | fromjson? | objects | select(.type == "result")] | last
+      | if . == null then empty else (fail_reason // "") as $r
+        | if $r == "usage_limit" or $r == "auth_expired" then $r
+          elif .is_error == true and ((.result // "") | tostring | test("hit your .*limit"; "i")) then "usage_limit"
+          else empty end end' <<<"$raw" 2>/dev/null)"
   fi
   # hm_run_with_timeout은 시간이 지나면 TERM(143), 그래도 남으면 KILL(137)로 끝낸다.
   if [[ "$subtype" == *budget* ]]; then REVIEW_ERR=budget; return 2; fi
+  if [[ "$cause" == usage_limit || "$cause" == auth_expired ]]; then REVIEW_ERR="$cause"; return 2; fi
   case "$rc" in
     0) ;;
     124|137|143) REVIEW_ERR=timeout; return 2 ;;
@@ -531,9 +542,15 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
   [[ "$verdict" != "AUTO_MERGE_REVIEW $token pass"* ]] || { REVIEW_ERR=no_verdict; return 2; }
   return 1
 }
-# 독립 리뷰를 돌려 판정 본문을 PR별 파일로 남긴다. 통과가 아니면 skip을 기록하고 1을 돌려준다.
-review_gate() { # project scope pr head repo base [docs|issue] [acceptance]
+# 일시 오류(#1058): 같은 diff를 나중에 다시 돌리면 판정이 나올 수 있는 원인. budget(설정 한도)·no_verdict(끝까지 읽었다는 증명 없음)는 아니다.
+REVIEW_RETRY_MAX=3
+review_err_transient() { case "$1" in error|timeout|unavailable|usage_limit|auth_expired) return 0 ;; esac; return 1; }
+# 독립 리뷰를 돌려 판정 본문을 PR별 파일(REVIEW_FILE)로 남긴다. 통과가 아니면 skip을 기록하고 1을 돌려준다.
+# hold=1이면 일시 오류는 skip을 기록하지 않고 3을 돌려준다 — 호출한 쪽이 review_pending으로 대기열에 남긴다.
+REVIEW_FILE=""
+review_gate() { # project scope pr head repo base [docs|issue] [acceptance] [hold]
   local project="$1" scope="$2" pr="$3" head="$4" rc=0 file="" result="" reason="" summary=""
+  REVIEW_FILE=""
   independent_review "$5" "$6" "$4" "${7:-docs}" "${8:-null}" || rc=$?
   case "$rc" in
     0) result=pass ;;
@@ -545,7 +562,9 @@ review_gate() { # project scope pr head repo base [docs|issue] [acceptance]
   file="$REVIEWS_DIR/$(pr_key "$pr")-${head:0:12}.md"
   printf '# 독립 리뷰 판정\n\n- PR: %s\n- head: %s\n- 결과: %s\n- 시각: %s\n- 시간 제한: %s초\n\n%s\n' \
     "$pr" "$head" "$result" "$(now_iso)" "${REVIEW_SECS:-?}" "$REVIEW_OUT" >"$file"
+  REVIEW_FILE="$file"
   (( rc != 0 )) || return 0
+  if (( rc == 2 )) && [[ "${9:-0}" == 1 ]] && review_err_transient "$REVIEW_ERR"; then return 3; fi
   # 지적 요약: fail 판정 줄의 이유와 그 앞 본문 끝 몇 줄. 이슈 코멘트로 나가므로 길이를 제한한다.
   if (( rc == 1 )); then
     summary="$(printf '%s\n' "$REVIEW_OUT" | awk 'NF' | tail -n 13 | sed -e '$s/^AUTO_MERGE_REVIEW [^ ]* fail *//' -e '$s/^AUTO_MERGE_REVIEW .*//')"
@@ -745,7 +764,7 @@ command_enqueue() {
   return "$rc"
 }
 enqueue_judged() { # project scope pr repo src base head result review acceptance url since
-  local project="$1" scope="$2" pr="$3" repo="$4" base="$6" since="${12}" head="" src="" key="" method=""
+  local project="$1" scope="$2" pr="$3" repo="$4" base="$6" since="${12}" head="" src="" key="" method="" grc=0 rerr=""
   if ! judge "$@" 0; then
     # 갱신 한도에 걸린 PR은 다시 불러도 한도가 이어지게 횟수를 남기고, 그 밖의 탈락은 지운다.
     [[ "$JUDGE_REASON" == head_not_on_base:update_limit ]] || rm -f "$(update_count_file "$pr")"
@@ -754,21 +773,35 @@ enqueue_judged() { # project scope pr repo src base head result review acceptanc
   fi
   head="$JUDGE_HEAD" src="$JUDGE_SRC"
   case "$scope" in
-    project) review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" || { rm -f "$(update_count_file "$pr")"; return 0; } ;;
-    issue) review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" issue "${10}" || { rm -f "$(update_count_file "$pr")"; return 0; } ;;
+    project) review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" docs null 1 || grc=$? ;;
+    issue) review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" issue "${10}" 1 || grc=$? ;;
   esac
-  [[ "$scope" == sync ]] || key="$(diff_key "$src" "$base" "$head")"
+  (( grc != 1 )) || { rm -f "$(update_count_file "$pr")"; return 0; }
+  # 리뷰가 일시 오류로 판정을 못 냈으면(#1058) 사람에게 넘기지 않고 review_pending으로 남긴다. sweep이 휴지를 지킨 뒤 다시 리뷰하며,
+  # 리뷰를 통과하기 전에는 병합 단계로 가지 않는다. 리뷰한 변경분이 없으므로 지문도 비운다.
+  (( grc != 3 )) || rerr="$REVIEW_ERR"
+  [[ "$scope" == sync || -n "$rerr" ]] || key="$(diff_key "$src" "$base" "$head")"
   method="$(policy_method "$repo" "$base")"
   mkdir -p "$PENDING_DIR"
   # 기준 브랜치가 다시 움직였을 때 sweep이 다시 판정할 수 있게 판정 입력(결과·harvest 검토·수용 기준·원격 URL·리뷰한 변경분 지문)도 남긴다.
   jq -cn --arg project "$project" --arg scope "$scope" --arg pr "$pr" --arg head "$head" --arg method "$method" \
     --arg repo "$repo" --arg base "$base" --arg since "${since:0:19}" --arg at "$(now_iso)" \
-    --arg result "$8" --arg review "$9" --arg acceptance "${10}" --arg url "${11}" --arg key "$key" \
+    --arg result "$8" --arg review "$9" --arg acceptance "${10}" --arg url "${11}" --arg key "$key" --arg rerr "$rerr" \
     '{project:$project,scope:$scope,pr:$pr,head:$head,method:$method,repo:$repo,base:$base,since:$since,at:$at,
-      result:$result,review:$review,acceptance:$acceptance,url:$url,diff_key:$key}' \
+      result:$result,review:$review,acceptance:$acceptance,url:$url,diff_key:$key}
+     + (if $rerr == "" then {} else {review_pending:true,review_retries:0,review_error:$rerr,review_at:$at} end)' \
     >"$PENDING_DIR/$(pr_key "$pr").json"
+  if [[ -n "$rerr" ]]; then
+    record_review_pending "$project" "$scope" "$pr" "$rerr" 0
+    echo "auto_merge_review_pending independent_review_error:$rerr"
+    return 0
+  fi
   record auto_merge_queued "$project" "$scope" "$pr"
   echo auto_merge_queued
+}
+record_review_pending() { # project scope pr error retries
+  record auto_merge_review_pending "$1" "$2" "$3" "independent_review_error:$4" "" \
+    "$(jq -cn --arg f "$REVIEW_FILE" --argjson n "$5" '{review_retries:$n} + (if $f == "" then {} else {review_file:$f} end)')"
 }
 
 # 대기 중인 PR이 기준 브랜치에 뒤처졌을 때(호스트가 BEHIND라 하거나 병합이 거절된 뒤) 브랜치를 갱신하고 새 head로 다시 판정한다.
@@ -793,16 +826,104 @@ sweep_revalidate() { # file
       record auto_merge_review_reused "$project" "$scope" "$pr" "" "" "$(jq -cn --arg h "$JUDGE_HEAD" '{head:$h}')"
     else
       if [[ "$scope" == issue ]]; then
-        review_gate "$project" "$scope" "$pr" "$JUDGE_HEAD" "$JUDGE_SRC" "$base" issue "$(jq -r '.acceptance // ""' <<<"$item")" >/dev/null || rc=1
+        review_gate "$project" "$scope" "$pr" "$JUDGE_HEAD" "$JUDGE_SRC" "$base" issue "$(jq -r '.acceptance // ""' <<<"$item")" 1 >/dev/null || rc=$?
       else
-        review_gate "$project" "$scope" "$pr" "$JUDGE_HEAD" "$JUDGE_SRC" "$base" >/dev/null || rc=1
+        review_gate "$project" "$scope" "$pr" "$JUDGE_HEAD" "$JUDGE_SRC" "$base" docs null 1 >/dev/null || rc=$?
       fi
     fi
   fi
   rm -rf "$JUDGE_TMP"
-  (( rc == 0 )) || { echo recorded; return; }
+  (( rc != 1 )) || { echo recorded; return; }
+  if (( rc == 3 )); then
+    # 다시 리뷰하다 일시 오류가 나면 새 head로 review_pending이 된다(#1058). 다음 sweep이 휴지를 지킨 뒤 다시 리뷰한다.
+    jq -c --arg h "$JUDGE_HEAD" --arg e "$REVIEW_ERR" --arg at "$(now_iso)" \
+      '.head = $h | .diff_key = "" | .at = $at | .review_pending = true | .review_retries = 0 | .review_error = $e | .review_at = $at' \
+      <<<"$item" >"$1.tmp" && mv "$1.tmp" "$1"
+    record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" 0
+    return
+  fi
   jq -c --arg h "$JUDGE_HEAD" --arg k "$new_key" --arg at "$(now_iso)" '.head = $h | .diff_key = $k | .at = $at' <<<"$item" >"$1.tmp" \
     && mv "$1.tmp" "$1"
+}
+
+# review_pending(#1058): 독립 리뷰가 일시 오류로 판정을 못 낸 PR을 다시 리뷰한다. sweep_one이 호스트 상태(열림·대상 브랜치·이 실행·
+# 사람 활동·충돌)를 확인한 뒤 부른다. 사용량 한도 휴지 중이거나, 마지막 시도 뒤 로그인 만료로 끝난 무인 실행이 있거나, 자기 마지막
+# 오류가 한도·로그인 만료이고 그 뒤로 HM_LLM_BACKOFF_HOURS가 지나지 않았으면 아무것도 하지 않고 기다린다(재시도 횟수를 쓰지 않는다).
+# 호스트 head가 바뀌었거나 뒤처졌으면 새 head로 처음부터 다시 판정한다(내용 판정·독립 리뷰 모두, 뒤처짐은 update_branch 규칙).
+# 재시도는 REVIEW_RETRY_MAX회까지이고 마지막 재시도도 일시 오류면 independent_review_error:<원인>으로 사람에게 넘긴다.
+# 결과: 0이면 리뷰 통과 — 대기열 항목을 갱신했고 RETRY_HEAD(호스트가 지금 가리키는 head)로 같은 sweep의 CI·병합 단계를 이어 간다.
+# 1이면 이번 sweep은 여기서 끝 — 처리가 끝났으면 사유(리뷰 탈락·재시도 포기는 이미 기록해 "recorded")를, 기다리면 아무것도 출력하지 않는다.
+RETRY_HEAD=""
+sweep_retry_review() { # file host_status_json
+  local item="" project="" scope="" pr="" head="" repo="" base="" url="" acc="" now_head="" behind="" src="" fresh="" key=""
+  local retries=0 err="" tried_at="" hours="" grc=0 hold=1 rejudge=0 update=0
+  RETRY_HEAD="" JUDGE_TMP=""
+  item="$(cat "$1")"
+  project="$(jq -r '.project' <<<"$item")"; scope="$(jq -r '.scope' <<<"$item")"; pr="$(jq -r '.pr' <<<"$item")"
+  head="$(jq -r '.head' <<<"$item")"; repo="$(jq -r '.repo' <<<"$item")"; base="$(jq -r '.base' <<<"$item")"
+  url="$(jq -r '.url // empty' <<<"$item")"; [[ -n "$url" ]] || url="$(origin_url "$repo")"
+  acc="$(jq -r '.acceptance // ""' <<<"$item")"
+  retries="$(jq -r '.review_retries // 0' <<<"$item")"; [[ "$retries" =~ ^[0-9]+$ ]] || retries=0
+  err="$(jq -r '.review_error // empty' <<<"$item")"; tried_at="$(jq -r '.review_at // .at // empty' <<<"$item")"
+  hours="${HM_LLM_BACKOFF_HOURS:-5}"; [[ "$hours" =~ ^[0-9]{1,6}$ ]] || hours=5
+  hours=$((10#$hours))
+  if hm_in_usage_backoff "$hours"; then return 1; fi
+  if [[ -n "$tried_at" ]] && hm_auth_expired_since "$tried_at"; then return 1; fi
+  if [[ "$err" == usage_limit || "$err" == auth_expired ]] && (( hours > 0 )); then
+    (( $(date -u +%s) - $(iso_epoch "$tried_at" || echo 0) >= hours * 3600 )) || return 1
+  fi
+  now_head="$(jq -r '.head // empty' <<<"$2")"
+  behind="$(jq -r '.behind // false' <<<"$2")"
+  if ! same_head "$head" "$now_head"; then
+    [[ "$now_head" =~ ^[0-9a-f]{40}$ ]] || { echo "head_moved"; return 1; }
+    head="$now_head" rejudge=1
+  fi
+  [[ "$behind" != true ]] || rejudge=1 update=1
+  # 원본 저장소에는 head 객체가 없을 수 있다(PR을 만든 clone은 지웠다) — 임시 저장소에 최신 base와 호스트 head를 받는다.
+  fresh="$(fresh_objects "$repo" "$url")" || { echo "review_retry_fetch_failed"; return 1; }
+  if ! git -C "$fresh" fetch -q origin "+refs/heads/${base#origin/}:refs/remotes/$base" >/dev/null 2>&1; then
+    rm -rf "$fresh"; echo "review_retry_fetch_failed"; return 1
+  fi
+  git -C "$fresh" cat-file -e "$head^{commit}" 2>/dev/null || git -C "$fresh" fetch -q origin "$head" >/dev/null 2>&1 \
+    || git -C "$fresh" fetch -q origin >/dev/null 2>&1 || true
+  git -C "$fresh" cat-file -e "$head^{commit}" 2>/dev/null || { rm -rf "$fresh"; echo "review_retry_fetch_failed"; return 1; }
+  src="$fresh"
+  if (( rejudge == 1 )); then
+    if ! judge "$project" "$scope" "$pr" "$repo" "$fresh" "$base" "$head" "$(jq -r '.result // "improved"' <<<"$item")" \
+      "$(jq -r '.review // "null"' <<<"$item")" "$acc" "$url" "$(jq -r '.since // empty' <<<"$item")" "$update"; then
+      [[ -z "$JUDGE_TMP" ]] || rm -rf "$JUDGE_TMP"
+      rm -rf "$fresh"
+      echo "$JUDGE_REASON"
+      return 1
+    fi
+    head="$JUDGE_HEAD" src="$JUDGE_SRC"
+  fi
+  (( retries + 1 < REVIEW_RETRY_MAX )) || hold=0
+  if [[ "$scope" == issue ]]; then
+    review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" issue "$acc" "$hold" >/dev/null || grc=$?
+  else
+    review_gate "$project" "$scope" "$pr" "$head" "$src" "$base" docs null "$hold" >/dev/null || grc=$?
+  fi
+  (( grc != 0 )) || key="$(diff_key "$src" "$base" "$head")"
+  [[ -z "$JUDGE_TMP" ]] || rm -rf "$JUDGE_TMP"
+  rm -rf "$fresh"
+  case "$grc" in
+    0) ;;
+    3)
+      jq -c --arg h "$head" --arg e "$REVIEW_ERR" --arg at "$(now_iso)" --argjson n "$((retries + 1))" \
+        '.head = $h | .review_retries = $n | .review_error = $e | .review_at = $at' <<<"$item" >"$1.tmp" && mv "$1.tmp" "$1"
+      record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" "$((retries + 1))"
+      return 1 ;;
+    *) echo recorded; return 1 ;;
+  esac
+  # 통과: 리뷰한 head·변경분 지문을 남기고 review_pending을 푼다. 병합 대기 시간(wait_hours)은 지금부터 센다.
+  jq -c --arg h "$head" --arg k "$key" --arg at "$(now_iso)" \
+    '.head = $h | .diff_key = $k | .at = $at | del(.review_pending, .review_retries, .review_error, .review_at)' <<<"$item" >"$1.tmp" \
+    && mv "$1.tmp" "$1"
+  # 호스트에서 브랜치를 갱신했으면 호스트 상태가 새 head의 것이 아니다 — 새 head의 CI는 다음 sweep이 본다.
+  same_head "$head" "$now_head" || return 1
+  RETRY_HEAD="$head"
+  return 0
 }
 
 # 호스트가 준 head(Bitbucket은 12자리)가 판정한 40자리 커밋의 접두인지. 짧거나 비면 다른 커밋으로 본다.
@@ -810,7 +931,7 @@ same_head() { [[ ${#2} -ge 12 && "$1" == "$2"* ]]; }
 
 sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출력, 기다리면 아무것도 출력하지 않는다
   local item="" project="" scope="" pr="" head="" method="" repo="" base="" since="" at="" st="" rc=0 age=0 now_head="" created=""
-  local wait_s=0 require_ci=true ci=""
+  local wait_s=0 require_ci=true ci="" review_pending=false
   item="$(cat "$1")"
   project="$(jq -r '.project' <<<"$item")"; scope="$(jq -r '.scope' <<<"$item")"; pr="$(jq -r '.pr' <<<"$item")"
   head="$(jq -r '.head' <<<"$item")"; method="$(jq -r '.method // "default"' <<<"$item")"
@@ -835,13 +956,20 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
     *) echo "unknown_state"; return ;;
   esac
   now_head="$(jq -r '.head // empty' <<<"$st")"
-  same_head "$head" "$now_head" || { echo "head_moved"; return; }
+  # review_pending(#1058)은 head가 바뀌어도 넘기지 않고 sweep_retry_review가 새 head로 다시 판정한다.
+  review_pending="$(jq -r '.review_pending // false' <<<"$item")"
+  [[ "$review_pending" == true ]] || same_head "$head" "$now_head" || { echo "head_moved"; return; }
   [[ "$(jq -r '.base // empty' <<<"$st")" == "${base#origin/}" ]] || { echo "pr_base_mismatch"; return; }
   # PR URL은 에이전트가 보고한 값이다. 이 실행이 시작된 뒤에 열린 PR만 받는다(같은 커밋을 가리키는 예전 PR을 끌어오지 않게).
   created="$(jq -r '.created // empty' <<<"$st")"
   [[ -n "$since" && ${#created} -eq 19 && ! "$created" < "$since" ]] || { echo "pr_not_from_this_run"; return; }
   (( $(jq -r '.activity // 0' <<<"$st") == 0 )) || { echo "human_activity"; return; }
   [[ "$(jq -r '.mergeable // "unknown"' <<<"$st")" != conflicting ]] || { echo "conflict"; return; }
+  # 리뷰를 통과하기 전에는 병합 단계로 가지 않는다. 통과하면 같은 sweep에서 CI·병합 단계로 이어 간다.
+  if [[ "$review_pending" == true ]]; then
+    sweep_retry_review "$1" "$st" || return
+    head="$RETRY_HEAD" age=0
+  fi
   # 기준 브랜치에 뒤처져 병합할 수 없으면(브랜치 보호가 최신 브랜치를 요구) 갱신하고 새 head로 다시 판정한다(#916).
   if [[ "$(jq -r '.behind // false' <<<"$st")" == true ]]; then sweep_revalidate "$1"; return; fi
   ci="$(jq -r '.ci // "none"' <<<"$st")"
