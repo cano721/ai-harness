@@ -76,6 +76,7 @@ ka_env() { # 격리 환경으로 명령을 부른다
   env PATH="$KA_BIN:$PATH" KA_T="$KA_T" KA_CALLS="$KA_CALLS" TMPDIR="$KA_T/tmp" \
     HARNESS_METRICS_DIR="$KA_DATA" HM_FEATURE_RUNS_DIR="$KA_RUNS" HM_LAUNCH_AGENTS_DIR="$KA_AGENTS" \
     HM_KEEP_AWAKE_SUDOERS="$KA_SUDOERS" HM_SETUP_PLATFORM="${KA_PLATFORM:-Darwin}" \
+    HM_ISSUE_AUTO= HM_HARVEST_AUTO= HM_SYNC_AUTO= HM_AUTOFIX_AUTO= HM_DIGEST= \
     "${KA_EXTRA[@]+"${KA_EXTRA[@]}"}" "$@"
 }
 ka() { ka_env bash "$ROOT/scripts/keep-awake.sh" "$@"; }
@@ -304,5 +305,97 @@ assert_eq 0 "$(cat "$KA_T/pmset-state")" "still 0 after denial"
 assert_not_file "$KA_OWNER"
 ka_stop_runner "$KA_PID"
 pass "keep-awake tick logs sudo-denied and exits 0"
+
+# 13. 자동화 유지: 러너가 없어도 무인 자동화 플래그가 켜져 있고 backfill LaunchAgent가 있으면 잠자기를 막는다.
+KA_BACKFILL="$KA_AGENTS/com.ai-harness.backfill.plist"
+ka_backfill_agent() { mkdir -p "$KA_AGENTS"; : >"$KA_BACKFILL"; }
+ka_reset
+ka_install_fake
+ka_backfill_agent
+KA_EXTRA=(HM_ISSUE_AUTO=1)
+ka tick >/dev/null || fail "scheduled tick exits 0"
+assert_contains "$(ka_calls sudo)" "sudo -n /usr/bin/pmset -a disablesleep 1" "scheduled automation enables disablesleep"
+assert_eq 1 "$(cat "$KA_T/pmset-state")" "scheduled: SleepDisabled is 1"
+assert_file "$KA_OWNER"
+: >"$KA_CALLS"
+ka tick >/dev/null
+assert_eq 0 "$(ka_count 'sudo -n /usr/bin/pmset -a disablesleep 0')" "scheduled: second tick keeps it"
+[[ ! -f "$KA_LOG" ]] || ! grep -q 'release reason=' "$KA_LOG" || fail "scheduled: no release logged"
+out="$(ka status)"
+assert_eq "true 0" "$(jq -r '"\(.scheduled) \(.runners)"' <<<"$out")" "status reports scheduled with no runner"
+pass "keep-awake tick holds while scheduled automation is on and the backfill agent is installed"
+
+# 14. 자동화 끔 또는 backfill LaunchAgent 없음이면 러너 0에서 지금처럼 idle로 되돌린다. 플래그 목록은 backfill-due.sh와 같다.
+ka_held() { # 우리가 켠 1 상태로 둔다
+  echo 1 >"$KA_T/pmset-state"
+  mkdir -p "$KA_DATA/keep-awake"
+  jq -cn --arg boot "$(cat "$KA_T/boot")" '{set_at:"2026-12-07T00:00:00Z", boot:$boot}' >"$KA_OWNER"
+}
+ka_reset
+ka_install_fake
+ka_backfill_agent
+ka_held
+ka tick >/dev/null
+assert_contains "$(cat "$KA_LOG")" "release reason=idle" "flags off: idle release"
+assert_contains "$(ka_calls sudo)" "sudo -n /usr/bin/pmset -a disablesleep 0" "flags off: disablesleep 0"
+assert_not_file "$KA_OWNER"
+assert_eq false "$(ka status | jq -r .scheduled)" "flags off: status scheduled false"
+ka_reset
+ka_install_fake
+ka_held
+KA_EXTRA=(HM_ISSUE_AUTO=1)
+ka tick >/dev/null
+assert_contains "$(cat "$KA_LOG")" "release reason=idle" "no backfill agent: idle release"
+assert_not_file "$KA_OWNER"
+assert_eq false "$(ka status | jq -r .scheduled)" "no backfill agent: status scheduled false"
+ka_reset
+ka_install_fake
+ka_backfill_agent
+KA_EXTRA=(HM_DIGEST=1)
+ka tick >/dev/null
+assert_eq 1 "$(cat "$KA_T/pmset-state")" "HM_DIGEST counts as scheduled automation"
+assert_file "$KA_OWNER"
+pass "keep-awake tick releases when automation is off or the backfill agent is missing"
+
+# 15. 자동화 유지 중에도 배터리 하한·과열이면 되돌리고 다시 켜지 않는다.
+ka_reset
+ka_install_fake
+ka_backfill_agent
+KA_EXTRA=(HM_ISSUE_AUTO=1)
+ka tick >/dev/null
+assert_eq 1 "$(cat "$KA_T/pmset-state")" "scheduled on before battery drop"
+sed 's/80%/15%/' "$KA_T/batt" >"$KA_T/b" && mv "$KA_T/b" "$KA_T/batt"
+ka tick >/dev/null
+assert_contains "$(cat "$KA_LOG")" "release reason=battery" "scheduled: battery release logged"
+assert_not_file "$KA_OWNER"
+assert_eq 0 "$(cat "$KA_T/pmset-state")" "scheduled: low battery releases"
+: >"$KA_CALLS"
+ka tick >/dev/null
+assert_eq 0 "$(ka_count 'sudo -n /usr/bin/pmset -a disablesleep 1')" "scheduled low battery: no re-enable"
+ka_reset
+ka_install_fake
+ka_backfill_agent
+KA_EXTRA=(HM_ISSUE_AUTO=1)
+ka tick >/dev/null
+printf 'Note: Thermal warning level set to 1.\n' >"$KA_T/therm"
+ka tick >/dev/null
+assert_contains "$(cat "$KA_LOG")" "release reason=thermal" "scheduled: thermal release logged"
+assert_eq 0 "$(cat "$KA_T/pmset-state")" "scheduled: thermal releases"
+pass "keep-awake scheduled hold still releases on low battery and thermal warning"
+
+# 16. 재부팅 뒤 옛 부팅 기록과 1이 남아 있으면 자동화 유지 중에도 orphan으로 정리한 뒤 새 부팅으로 다시 기록한다.
+ka_reset
+ka_install_fake
+ka_backfill_agent
+echo 1 >"$KA_T/pmset-state"
+mkdir -p "$KA_DATA/keep-awake"
+jq -cn '{set_at:"2026-12-06T00:00:00Z", boot:"{ sec = 1, usec = 0 } old"}' >"$KA_OWNER"
+KA_EXTRA=(HM_ISSUE_AUTO=1 HM_KEEP_AWAKE_BOOT=new-boot)
+ka tick >/dev/null || fail "reboot tick exits 0"
+assert_contains "$(cat "$KA_LOG")" "release reason=orphan" "reboot: orphan release logged"
+assert_file "$KA_OWNER"
+assert_eq new-boot "$(jq -r .boot "$KA_OWNER")" "reboot: owner re-recorded with new boot"
+assert_eq 1 "$(cat "$KA_T/pmset-state")" "reboot: SleepDisabled is 1 again"
+pass "keep-awake tick re-records ownership after a reboot while automation holds"
 
 finish_tests

@@ -38,6 +38,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 - 러너를 `pgrep -f`·`pkill`·명령줄 패턴으로 찾거나 끄지 않는다. 멈춰야 하면 `bash .ai-harness/workflows/workflow-driver.sh stop`만 쓴다.
 - 러너가 이슈를 진행 중으로 표시하고, PR을 열면 이슈와 연결하며, 끝나면 수용 기준별 충족·미충족과 남은 항목을 이슈에 코멘트로 남긴다. 이 스킬이 따로 코멘트하지 않는다.
 - 병합은 하지 않는다. 개인 자동화 단계(`HM_DELIVERY_LEVEL`)가 `merge`·`deploy`면 러너가 정한 대로 가고, 그 밖에는 PR까지다. 이슈 감시 큐의 무인 러너(`HM_INTERNAL_SESSION=1`)는 병합하지 않는다.
+- 러너가 병합하고 병합 뒤 검증까지 통과하면 결과 코멘트 뒤 이슈를 `done`으로 바꾸고 닫는다(닫기 미지원 출처 Jira·command는 `done` 라벨만). 이미 닫힌 이슈는 오류가 아니고, 닫기 실패는 로그만 남기며 런 결과는 바꾸지 않는다. PR까지만 간 런은 이슈를 열어 둔다.
 
 ## PRD 스토리 카드 → 이슈 (story-sync)
 
@@ -54,7 +55,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 ## 이슈 감시 큐 (opt-in)
 
-`$ROOT/scripts/issue-auto.sh`가 정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 읽고, 허용 작성자이거나 `harness:auto`(Jira `harness-auto`) 라벨이 붙은 이슈만 사람 호출 없이 처리한다. 진행은 이슈의 `harness:` 상태 라벨 하나로 보인다(queued → working → pr-open → needs-review → done, 그 밖 needs-info·needs-decision·failed). 연결 PR이 병합돼 done이 되면 GitHub 이슈도 닫는다 — 기준 브랜치가 develop처럼 기본 브랜치가 아니어도 같고, 큐 기록 없이 pr-open·needs-review 라벨만 남은 이슈(수동 러너)도 병합된 PR 본문의 `Closes #N`으로 찾아 정리한다. 이 PR 동기화는 사용자가 활동 중이어도 매 회차 돈다. 실패는 `harness:failed`와 사유 코멘트로 남고 자동으로 다시 하지 않는다 — `harness:retry`를 붙이면 다시 큐에 들어가고(결정 질문 없이 멈춘 needs-decision도 같다 — 새 런으로 시작하고 남은 clone은 지운다), `harness:skip`은 늘 제외한다. 설정은 개인 `~/.ai-harness/config`이고 기본은 꺼져 있다.
+`$ROOT/scripts/issue-auto.sh`가 정기 실행(tick)마다 허용 저장소의 새·갱신 이슈를 읽고, 허용 작성자이거나 `harness:auto`(Jira `harness-auto`) 라벨이 붙은 이슈만 사람 호출 없이 처리한다. 진행은 이슈의 `harness:` 상태 라벨 하나로 보인다(queued → working → pr-open → needs-review → done, 그 밖 needs-info·needs-decision·failed). 연결 PR이 병합돼 done이 되면 GitHub 이슈도 닫는다 — 기준 브랜치가 develop처럼 기본 브랜치가 아니어도 같고, 큐 기록 없이 pr-open·needs-review 라벨만 남은 이슈(수동 러너)도 병합된 PR 본문의 `Closes #N`으로 찾아 정리한다. 러너가 직접 병합하고 병합 뒤 검증까지 통과한 `--issue` 런은 러너가 그 자리에서 이슈를 done으로 바꾸고 닫으므로(닫기 미지원 출처는 done 라벨만) 이 회차를 기다리지 않는다 — 큐가 나중에 같은 이슈를 만나도 이미 닫혀 있어 오류가 아니다. 이 PR 동기화는 사용자가 활동 중이어도 매 회차 돈다. 실패는 `harness:failed`와 사유 코멘트로 남고 자동으로 다시 하지 않는다 — `harness:retry`를 붙이면 다시 큐에 들어가고(결정 질문 없이 멈춘 needs-decision도 같다 — 새 런으로 시작하고 남은 clone은 지운다), `harness:skip`은 늘 제외한다. 설정은 개인 `~/.ai-harness/config`이고 기본은 꺼져 있다.
 
 라벨 설정은 저장소의 이슈 소스 설정(manifest `issue_source` 또는 개인 로컬 `~/.ai-harness/issues/<project_id>.json`)에 둔다. 개인 `HM_ISSUE_AUTO_*`에는 없다. 키가 없어도 기본값으로 동작한다.
 

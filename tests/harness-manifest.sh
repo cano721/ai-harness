@@ -516,4 +516,104 @@ assert_eq 1 "$(grep -c 'harness.json: product_repo.path' "$TEST_TMP/hmf.err")" "
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "(checked $WT_NONE_ROOT/../acme-product)" "warning names the root-relative path"
 pass "linked worktree without a product repo anywhere keeps the existing warning (#955)"
 
+# #970 V1 related_repos: 같은 계약을 쓰는 다른 저장소 목록. 두 저장소 종류 공통이고 contract_paths는 선택이다.
+RR_JSON='{"related_repos":[{"name":"acme-api","path":"../acme-api","contract_paths":["src/main/java/com/acme/api/dto"]}]}'
+for rr_json in "$RR_JSON" \
+  '{"kind":"product","related_repos":[{"name":"acme-api","path":"../acme-api","contract_paths":["src/main/java/com/acme/api/dto"]}]}' \
+  '{"related_repos":[{"name":"acme-api","path":"/abs/acme-api"},{"name":"acme-web","path":"../acme-web","contract_paths":[]}]}'; do
+  code=0
+  "$HMF" validate --root "$(hmf_project "rr-valid-$RANDOM" "$rr_json")" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || code=$?
+  assert_eq "0::" "$code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "related_repos validates silently: $rr_json"
+done
+pass "related_repos validates on code and product repositories (#970)"
+
+# #970 V2 related_repos 형식 위반은 exit 1과 harness.json: related_repos… 줄.
+hmf_invalid '{"related_repos":{"name":"acme-api","path":"../acme-api"}}' 'related_repos: must be an array of {name, path, contract_paths}' "related_repos object"
+hmf_invalid '{"related_repos":["../acme-api"]}' 'related_repos[0]: must be an object' "related_repos string entry"
+hmf_invalid '{"related_repos":[{"path":"../acme-api"}]}' 'related_repos[0].name: required non-empty string' "related_repos missing name"
+hmf_invalid '{"related_repos":[{"name":"acme-api","path":""}]}' 'related_repos[0].path: required non-empty string' "related_repos empty path"
+hmf_invalid '{"related_repos":[{"name":"acme-api","path":"../acme-api","contract_paths":["/etc"]}]}' 'related_repos[0].contract_paths' "contract_paths absolute"
+hmf_invalid '{"related_repos":[{"name":"acme-api","path":"../acme-api","contract_paths":["../x"]}]}' 'related_repos[0].contract_paths' "contract_paths dotdot"
+hmf_invalid '{"related_repos":[{"name":"acme-api","path":"../acme-api","contract_paths":"src/dto"}]}' 'related_repos[0].contract_paths' "contract_paths string"
+hmf_invalid '{"related_repos":[{"name":"acme-api","path":"../a"},{"name":"acme-api","path":"../b"}]}' 'related_repos[1].name: duplicate' "related_repos duplicate name"
+pass "invalid related_repos exits 1 and names the field (#970)"
+
+# #970 V4 sync(plan·record)는 related_repos를 바이트 그대로 남긴다.
+RR_KEEP_ROOT="$(hmf_project sync-keep-rr "{\"project_id\":\"acme\",\"level\":\"standard\",\"integrations\":[\"codex\"],${RR_JSON#\{}")"
+mkdir -p "$RR_KEEP_ROOT/.agents/skills/example"
+printf '%s\n' 'generated' >"$RR_KEEP_ROOT/.agents/skills/example/SKILL.md"
+cp "$RR_KEEP_ROOT/.ai-harness/harness.json" "$TEST_TMP/rr-before.json"
+"$ROOT/scripts/harness-sync-state.sh" plan --root "$RR_KEEP_ROOT" --catalog "$ROOT/templates/managed-files.json" >/dev/null
+cmp -s "$TEST_TMP/rr-before.json" "$RR_KEEP_ROOT/.ai-harness/harness.json" || fail "plan leaves related_repos bytes unchanged"
+RR_BEFORE="$(jq -c '.related_repos' "$RR_KEEP_ROOT/.ai-harness/harness.json")"
+"$ROOT/scripts/harness-sync-state.sh" record --root "$RR_KEEP_ROOT" --version 0.2.0 --file .agents/skills/example/SKILL.md
+assert_eq "$RR_BEFORE" "$(jq -c '.related_repos' "$RR_KEEP_ROOT/.ai-harness/harness.json")" "record keeps related_repos"
+pass "sync plan and record preserve related_repos (#970)"
+
+# related-repos를 돌려 exit·stdout·stderr를 남긴다.
+hmf_related_repos() { # root
+  hmf_code=0
+  "$HMF" related-repos --root "$1" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+
+# #970 V3-a path가 git 저장소면 repo 줄과 contract 줄을 내고 경고가 없다.
+RR_LINK_ROOT="$(hmf_project rr-linked/acme "$RR_JSON")"
+mkdir -p "$TEST_TMP/rr-linked/acme-api"
+git -C "$TEST_TMP/rr-linked/acme-api" init -q
+hmf_related_repos "$RR_LINK_ROOT"
+assert_eq 0 "$hmf_code" "related-repos exit with existing repo"
+assert_eq "$(printf 'repo\tacme-api\t../acme-api\ncontract\tacme-api\tsrc/main/java/com/acme/api/dto')" "$(cat "$TEST_TMP/hmf.out")" "related-repos prints repo and contract lines"
+assert_eq "" "$(cat "$TEST_TMP/hmf.err")" "existing related repo prints no warning"
+pass "related-repos prints the repo and its contract paths (#970)"
+
+# #970 V3-b path가 없으면 stdout은 비고 stderr에 경고 한 줄, exit 0. 여러 저장소 중 없는 것만 빠진다.
+RR_MISSING_ROOT="$(hmf_project rr-missing/acme "$RR_JSON")"
+hmf_related_repos "$RR_MISSING_ROOT"
+assert_eq 0 "$hmf_code" "related-repos exit with missing path"
+assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "missing related repo prints nothing on stdout"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: related_repos.path: ../acme-api is not a git repository on this machine (checked $RR_MISSING_ROOT/../acme-api); continuing without acme-api" "missing related repo warns"
+assert_eq 1 "$(wc -l <"$TEST_TMP/hmf.err" | tr -d ' ')" "missing related repo warns once"
+RR_MIX_ROOT="$(hmf_project rr-linked/acme-mix '{"related_repos":[{"name":"acme-web","path":"../acme-web"},{"name":"acme-api","path":"../acme-api"}]}')"
+hmf_related_repos "$RR_MIX_ROOT"
+assert_eq "0|$(printf 'repo\tacme-api\t../acme-api')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "only the existing related repo is printed"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "continuing without acme-web" "the missing related repo is named"
+pass "related-repos warns and continues without a missing repo (#970)"
+
+# #970 V3-c 필드가 없으면 무출력, 잘못된 manifest는 exit 1, 인자 오류는 exit 2와 usage.
+hmf_related_repos "$LEGACY_ROOT"
+assert_eq "0||" "$hmf_code|$(cat "$TEST_TMP/hmf.out")|$(cat "$TEST_TMP/hmf.err")" "related-repos is silent without the field"
+hmf_related_repos "$(hmf_project rr-bad '{"related_repos":[{"name":"acme-api"}]}')"
+assert_eq 1 "$hmf_code" "related-repos on invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: related_repos[0].path" "related-repos names the violation"
+code=0; "$HMF" related-repos >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "related-repos without --root"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "related-repos" "usage lists related-repos"
+pass "related-repos is silent without the field and exits 1 on invalid manifest (#970)"
+
+# #970 V3-d 링크된 worktree에서 상대 path는 메인 worktree 기준 절대 경로로 낸다(product-repo와 같은 규칙, #955).
+RR_WT_MAIN="$TEST_TMP/rr-wt/acme-web"
+mkdir -p "$RR_WT_MAIN/.ai-harness"
+printf '%s\n' "$RR_JSON" >"$RR_WT_MAIN/.ai-harness/harness.json"
+git -C "$RR_WT_MAIN" init -q
+git -C "$RR_WT_MAIN" add -A
+git -C "$RR_WT_MAIN" -c user.email=test@example.com -c user.name=t commit -qm init
+git -C "$RR_WT_MAIN" worktree add -q -b X-1 "$TEST_TMP/rr-wt/worktrees/X-1/acme-web" 2>/dev/null
+mkdir -p "$TEST_TMP/rr-wt/acme-api"
+git -C "$TEST_TMP/rr-wt/acme-api" init -q
+hmf_related_repos "$TEST_TMP/rr-wt/worktrees/X-1/acme-web"
+assert_eq "0|" "$hmf_code|$(cat "$TEST_TMP/hmf.err")" "worktree related-repos finds the repo next to the main worktree"
+assert_eq "$(printf 'repo\tacme-api\t%s' "$(cd "$TEST_TMP/rr-wt/acme-api" && pwd -P)")" "$(sed -n 1p "$TEST_TMP/hmf.out")" "worktree related-repos prints the resolved absolute path"
+pass "related_repos relative path resolves against the main worktree (#970)"
+
+# #970 V5 문서 계약: related_repos 필드와 related-repos 명령.
+for token in related_repos 'harness-manifest.sh related-repos' 'git -C <path> show <ref>:<file>'; do
+  assert_contains "$SKILL_DOC" "$token" "harness-init SKILL.md documents $token"
+done
+for token in related_repos 'harness-manifest.sh related-repos'; do
+  assert_contains "$CONFIG_DOC" "$token" "configuration.md documents $token"
+done
+assert_contains "$WORKFLOWS_DOC" "\`related_repos\`" "workflows.md field table has related_repos row"
+assert_contains "$SYNC_SECTION" related_repos "sync field validation lists related_repos"
+pass "docs describe the related_repos manifest field (#970)"
+
 finish_tests

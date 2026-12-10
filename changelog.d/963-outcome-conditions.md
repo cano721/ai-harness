@@ -1,2 +1,0 @@
-### 동작 변경
-- 그래프 러너: 노드가 끝난 뒤 그 노드 프로세스 그룹에 남은 프로세스(앱 서버 등)를 감지해 progress.log와 상태 `.leftover_processes`에 남기고, 기록한 그 그룹만 정리합니다. 노드 프롬프트는 작업 순서 대신 결과 조건을 줍니다 — 앱 서버 규칙은 "노드가 끝날 때 띄운 서버 그룹이 남지 않는다"와 `nohup`·`setsid` 금지만 남기고, 화면 작업의 deliver는 Brief 디자인 절의 `design.reuse` 재사용·`design.new`만 생성을 결과로 받으며 feature 리뷰가 diff를 두 목록과 대조해 어긋나면 blocking finding을 냅니다. 화면 다듬기 진단·리뷰는 보는 순서 없이 결함 목록(빈 띠·가로 넘침·잘림)을 찾습니다. harness-init이 만드는 `implement-feature.md`는 slice 크기를 정하지 않고 검증 케이스별 결과와 TDD일 때 Red 실패 증거를, `fix-bug.md`·`investigate.md`는 조사 순서 대신 재현 환경 기록을 요구합니다. (#963)

@@ -409,7 +409,7 @@ Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 
 
 ### 8-7. 덮어도 계속 돌리기 keep-awake (선택, macOS)
 
-러너가 도는 동안 노트북 덮개를 닫아도 잠들지 않게 한다. 시스템 sudoers에 규칙을 더하므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
+러너가 도는 동안, 그리고 무인 자동화를 켜 둔 동안 노트북 덮개를 닫아도 잠들지 않게 한다. 시스템 sudoers에 규칙을 더하므로 **묻지 않고 설치하지 않는다.** 현재 상태를 먼저 본다:
 
 ```bash
 $ROOT/scripts/setup.sh keep-awake status
@@ -418,11 +418,11 @@ $ROOT/scripts/setup.sh keep-awake status
 macOS가 아니면(`지원하지 않습니다` 안내) 이 항목을 건너뛴다 — Linux·Windows는 지원하지 않는다. `installed`가 true면 설치돼 있다고 알리고 지울지만 묻는다.
 
 물을 때 함께 알린다.
-- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`, 모두 끝나면 `0`으로 되돌린다(최대 60초 늦다). `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
+- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`을 건다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent(`com.ai-harness.backfill`)가 등록돼 있으면 유지한다 — 자동화의 새 러너를 그 정기 실행이 띄우기 때문이다. 둘 다 아니면 `0`으로 되돌린다(최대 60초 늦다). `status`의 `scheduled`가 자동화 유지 조건을 보인다. `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
 - 허용 범위: `/etc/sudoers.d/ai-harness-keep-awake`에 아래 두 명령만 비밀번호 없이 허용한다(`visudo -cf` 검증 뒤 0440 root:wheel로 설치).
   - `/usr/bin/pmset -a disablesleep 0`
   - `/usr/bin/pmset -a disablesleep 1`
-- 안전장치: 배터리가 20% 미만(`HM_KEEP_AWAKE_MIN_BATTERY`)이거나 `pmset -g therm`에 과열 경고가 있으면 러너가 돌아도 되돌린다. 재부팅·감시 중단 뒤 로그인하면 남은 설정을 정리한다. ai-harness가 켠 것만 끄고 다른 도구가 켠 설정은 건드리지 않는다.
+- 안전장치: 배터리가 20% 미만(`HM_KEEP_AWAKE_MIN_BATTERY`)이거나 `pmset -g therm`에 과열 경고가 있으면 러너가 돌거나 자동화가 켜져 있어도 되돌린다. 재부팅·감시 중단 뒤 로그인하면 남은 설정을 정리하고, 유지할 이유가 있으면 새 부팅 기준으로 다시 건다. ai-harness가 켠 것만 끄고 다른 도구가 켠 설정은 건드리지 않는다.
 
 고르면 sudo 비밀번호가 필요하므로 **사용자가 자기 터미널에서 직접 실행하게 안내하고 에이전트가 대신 실행하지 않는다:**
 

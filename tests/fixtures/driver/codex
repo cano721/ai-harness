@@ -192,12 +192,14 @@ case "$node:$scenario" in
   fix:bug_resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
   fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
-  scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[$c], target:"local"}' >"$out" ;;
+  # 검사 명령마다 출처 문서를 낸다(#895). FAKE_SCOPE_CHECKS(JSON 배열)가 있으면 그 checks를 그대로 낸다.
+  scope:scope_bad_base) jq -n --arg c "$check" '{summary:"x", base:"no-such-ref", files:[], checks:[{command:$c, source:"AGENTS.md"}], target:"local"}' >"$out" ;;
   scope:scope_nocheck) jq -n '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[], target:"local"}' >"$out" ;;
   # review 전달(#701): 작업 브랜치의 커밋을 origin/main 기준으로 본다. rvd_pr_target은 남의 PR로 판정한다.
-  scope:rvd_pr_target) jq -n --arg c "$check" '{summary:"review pull request 12", base:"origin/main", files:["feature.txt"], checks:[$c], target:"pull_request"}' >"$out" ;;
-  scope:rvd_*) jq -n --arg c "$check" '{summary:"review the work branch", base:"origin/main", files:["feature.txt"], checks:[$c], target:"local"}' >"$out" ;;
-  scope:*) jq -n --arg c "$check" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"], checks:[$c], target:"local"}' >"$out" ;;
+  scope:rvd_pr_target) jq -n --arg c "$check" '{summary:"review pull request 12", base:"origin/main", files:["feature.txt"], checks:[{command:$c, source:"AGENTS.md"}], target:"pull_request"}' >"$out" ;;
+  scope:rvd_*) jq -n --arg c "$check" '{summary:"review the work branch", base:"origin/main", files:["feature.txt"], checks:[{command:$c, source:"AGENTS.md"}], target:"local"}' >"$out" ;;
+  scope:*) jq -n --arg c "$check" --argjson o "${FAKE_SCOPE_CHECKS:-null}" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"],
+    checks:($o // [{command:$c, source:"AGENTS.md"}]), target:"local"}' >"$out" ;;
   inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:["feature.txt: missing case"], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rvd_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;

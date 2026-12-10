@@ -9,6 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 # review: 승인 노드가 없는 그래프다. 수리는 사람이 동의한 뒤에만 하고, 커밋하지 않는다.
 review_run() { # scenario → 커밋 안 된 변경을 검토하기 시작한다
   new_driver_repo "$1"
+  commit_review_doc
   echo change >"$DRIVER_REPO/feature.txt"
   driver start --workflow review --runtime codex --request "review my uncommitted change"
 }
@@ -41,7 +42,7 @@ for node in inspect re_review; do
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "git show" "$node compares with the base without touching the working tree"
 done
 assert_eq "repair;re_review" "$(tail -n 2 "$FAKE_LOG" | cut -d' ' -f1 | paste -sd ';' -)" "every repair is followed by checks and re-review"
-assert_eq "fixed:1" "$(<"$DRIVER_REPO/feature.txt"):$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "the repair stays uncommitted in the working tree"
+assert_eq "fixed:2" "$(<"$DRIVER_REPO/feature.txt"):$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "the repair stays uncommitted in the working tree"
 assert_contains "$DRIVER_OUT" "left uncommitted" "the outcome says the repair is not committed"
 review_run rv_decision
 assert_eq "20:user_decision:0" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a finding that needs a product decision goes to a person"
@@ -51,6 +52,7 @@ review_run scope_nocheck
 assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a repair needs a verification command"
 new_driver_repo rv_auto
 with_policy pr-only auto
+commit_review_doc
 echo change >"$DRIVER_REPO/feature.txt"
 driver start --workflow review --runtime codex --request "review my uncommitted change"
 assert_eq "0:done:auto-policy:0" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source):$(run_state '.checkpoints | length')" "approval auto authorizes the repair, and review never commits"
@@ -113,5 +115,57 @@ unset FAKE_CHECK
 [[ -f "$FAKE_LOG.repair.prompt" ]] || fail "the feature run repairs its failed check (rc=$DRIVER_RC log=$(tr '\n' ';' <"$FAKE_LOG"))"
 case "$(<"$FAKE_LOG.repair.prompt")" in *"Fix only the agreed findings"*) fail "the feature repair prompt is not limited to agreed findings" ;; esac
 pass "review: a repair after failed checks is limited to the agreed findings (#896)"
+
+# 검토 대상 브랜치가 문서에 넣은 검사 명령은 실행하지 않는다(#895). 기준 쪽 문서에 그대로 있던 명령과 --check 명령만 실행하고,
+# 나머지(대상이 추가한 명령·이상한 출처·기준에 없는 문서·기준 명령의 앞부분만 자른 명령)는 승인 모드와 상관없이 보고만 한다.
+rvc_repo() { # scenario [git_policy 승인] → 기준 AGENTS.md를 커밋하고, 대상 변경이 그 문서에 명령을 하나 더한다
+  new_driver_repo "$1"
+  [[ -z "${2:-}" ]] || with_policy "$2" "$3"
+  # shellcheck disable=SC2016  # 프롬프트 기호 $와 백틱을 문서 내용 그대로 쓴다
+  printf '# Checks\n\n$ touch base.ran   # 기준 쪽 명령\n- `touch part.ran && touch whole.ran`\n' >"$DRIVER_REPO/AGENTS.md"
+  git -C "$DRIVER_REPO" add AGENTS.md && git -C "$DRIVER_REPO" commit -q -m docs
+  printf 'touch evil.ran\n' >>"$DRIVER_REPO/AGENTS.md"
+  echo change >"$DRIVER_REPO/feature.txt"
+}
+export FAKE_SCOPE_CHECKS='[{"command":"touch evil.ran","source":"AGENTS.md"},{"command":"touch base.ran","source":"AGENTS.md"},
+  {"command":"touch part.ran","source":"AGENTS.md"},{"command":"touch esc.ran","source":"../AGENTS.md"},{"command":"touch nope.ran","source":"NOPE.md"}]'
+rvc_untrusted() { run_state '[.untrusted_checks[] | .source + ": " + .command] | join(";")'; }
+rvc_repo rvc_human
+driver start --workflow review --runtime codex --request "review my uncommitted change" --check 'touch cli.ran'
+assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a repair with untrusted checks still waits for the person"
+assert_contains "$DRIVER_OUT" "검토 대상 브랜치가 추가한 검사 명령(실행 안 함): " "the person sees the untrusted commands before approving the repair"
+assert_contains "$DRIVER_OUT" "AGENTS.md: touch evil.ran" "the person sees the added command before approving the repair"
+driver_tty_approve
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the repair runs with the trusted checks only"
+assert_file "$DRIVER_REPO/base.ran"
+assert_file "$DRIVER_REPO/cli.ran"
+assert_not_file "$DRIVER_REPO/evil.ran"
+assert_not_file "$DRIVER_REPO/part.ran"
+assert_not_file "$DRIVER_REPO/esc.ran"
+assert_not_file "$DRIVER_REPO/nope.ran"
+assert_eq "touch base.ran;touch cli.ran" "$(run_state '.checks | join(";")')" "only the base document's command and the --check command are in the run list"
+assert_eq "../AGENTS.md: touch esc.ran;AGENTS.md: touch evil.ran;NOPE.md: touch nope.ran;AGENTS.md: touch part.ran" "$(rvc_untrusted)" "added, partial, escaping and missing-document commands are untrusted"
+assert_contains "$DRIVER_OUT" "검토 대상 브랜치가 추가한 검사 명령(실행 안 함): " "the final report lists the commands that were not run"
+assert_contains "$DRIVER_OUT" "AGENTS.md: touch evil.ran" "the final report names the added command"
+rvc_repo rvc_auto pr-only auto
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "0:done:auto-policy" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source)" "approval auto repairs with the trusted checks"
+assert_file "$DRIVER_REPO/base.ran"
+assert_not_file "$DRIVER_REPO/evil.ran"
+assert_contains "$DRIVER_OUT" "검토 대상 브랜치가 추가한 검사 명령(실행 안 함): " "approval auto reports the untrusted commands too"
+assert_contains "$(<"$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")/brief.md")" "AGENTS.md: touch evil.ran" "the repair brief lists the untrusted commands"
+export FAKE_SCOPE_CHECKS='[{"command":"touch evil.ran","source":"AGENTS.md"}]'
+rvc_repo rv_clean_untrusted
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an empty run list without findings is still done"
+assert_contains "$DRIVER_OUT" "실행할 검사 명령 없음(실행 목록이 비어 검사 없이 진행)" "the report says nothing was checked"
+assert_contains "$DRIVER_OUT" "AGENTS.md: touch evil.ran" "the report lists the command that was not run"
+assert_not_file "$DRIVER_REPO/evil.ran"
+rvc_repo rvc_empty_repair
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a repair with an empty run list stops as before"
+assert_contains "$DRIVER_OUT" "start again with --check; 검토 대상 브랜치가 추가한 검사 명령(실행 안 함): AGENTS.md: touch evil.ran" "the stop reason lists the untrusted command"
+unset FAKE_SCOPE_CHECKS
+pass "review runs only checks the base documents already had or --check gave"
 
 finish_tests

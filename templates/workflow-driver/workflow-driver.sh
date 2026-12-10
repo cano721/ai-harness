@@ -36,8 +36,10 @@
 #     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
-#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 지우고 "already past deliver"와 exit 2로 알린다. 그 확인 뒤에 지난 요청은
-#     러너가 review에 들어설 때 지우고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
+#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 회수하고 "already past deliver"와 exit 2로 알린다. 러너는 deliver 끝에
+#     요청 수령 마감 표식($RUN/revise-closed)을 만든 뒤 요청을 마지막으로 확인하고, 표식을 본 revise는 요청을 회수한다. 가져가기·회수는
+#     mv라 한쪽만 이기므로 exit 0으로 접수된 요청은 반드시 Brief로 돌아간다(#966). 그래도 review 진입 때 요청이 남아 있으면
+#     리뷰·publish 없이 incomplete로 멈추고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
 #     kill -0만으로 살아 있다고 본다. 멈춘 런의 revise는 반영되지 못하고 남은 요청을 새 피드백 앞에 합친다(#505).
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
@@ -770,6 +772,8 @@ elif [[ -z "$RUN_ID" ]]; then
 fi
 RUN="$RUNS_DIR/$RUN_ID"
 STATE="$RUN/state.json"
+# deliver의 revise 요청 수령 마감 표식(#966). 러너만 만들고 지운다.
+REVISE_CLOSED="$RUN/revise-closed"
 
 state() { jq -r "$1" "$STATE"; }
 # 한 줄짜리 값 여러 개를 jq 한 번에 읽는다(#569): IFS=$'\037' read -r a b <<<"$(state_fields '.a, (.b // "")')".
@@ -1168,18 +1172,35 @@ issue_comment() { # ref status message
   fi
 }
 
+# 러너가 병합하고 병합 뒤 검증까지 통과한 이슈 런(#998)은 이슈를 done으로 바꾸고 닫는다. 기본이 아닌 브랜치 병합은 Closes #N이 닫지 않는다.
+# close의 종료 코드로 미지원(5)과 그 밖 실패를 나누므로 issue_write가 아니라 어댑터를 직접 부른다. 어떤 결과도 런 결과를 바꾸지 않는다.
+issue_close() { # ref
+  local out="" rc=0
+  issue_write set_state "$1" "done" || true
+  out="$(issue_adapter close "$1" 2>&1)" || rc=$?
+  case "$rc" in
+    0) if [[ "$out" == *'"already"'* ]]; then log "issue: $1 already closed"; else log "issue: closed $1"; fi ;;
+    5) log "issue: close not supported for $1 (done label only)" ;;
+    *) log "issue: close failed for $1: ${out//$'\n'/ }"; return 0 ;;
+  esac
+  state_set '.issue.closed_at = $t' --arg t "$(now_utc)"
+}
+
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" is_ref="" is_done=""
+  local message="$2" code merged="" notes="" is_ref="" is_done="" is_closed=""
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
-  # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트 여부도 같은 jq로 읽는다(#640, #714).
+  # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
   [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
-    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")'
+    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
+    'is_closed=(.issue.closed_at // "")'
   message+="${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
   if [[ -n "$is_ref" && -z "$is_done" && "$1" != baseline_changed ]]; then issue_comment "$is_ref" "$1" "$message"; fi
+  # 병합 커밋이 있는 done은 그래프상 post_merge_verified를 거친 것뿐이다.
+  if [[ "$1" == "done" && "$code" == 0 && -n "$merged" && -n "$is_ref" && -z "$is_closed" ]]; then issue_close "$is_ref"; fi
   if [[ "$code" == 0 && -n "$merged" ]]; then
     cd "$HOME" 2>/dev/null || true
     cleanup_merged_worktree
@@ -1433,26 +1454,31 @@ revise_nodes() {
 }
 
 # 실행 중에 다른 세션이 남긴 revise 요청을 받는다. 받았으면 0.
+# 요청은 mv로 먼저 가져온 뒤 읽는다(#966). revise CLI의 회수(mv)와 둘 중 하나만 이기므로, 회수에 진 CLI는 반영된다고 답해도 된다.
 take_revise_request() {
-  local req="$RUN/revise-request.json"
+  local req="$RUN/revise-request.json" claim="$RUN/revise-request.taken"
   [[ -f "$req" ]] || return 1
-  if ! jq -e '(.feedback | type) == "string"' "$req" >/dev/null 2>&1; then
-    rm -f "$req"
+  mv "$req" "$claim" 2>/dev/null || return 1
+  if ! jq -e '(.feedback | type) == "string"' "$claim" >/dev/null 2>&1; then
+    rm -f "$claim"
     log "ignored a malformed revise request"
     return 1
   fi
-  state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$req"
-  rm -f "$req"
+  state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$claim"
+  rm -f "$claim"
   log "revise requested during $(state .node); returning to the brief"
 }
 
-# deliver가 세션 뒤 요청을 확인한 다음에 쓰인 revise 요청은 아무도 읽지 않는다. review에 들어설 때 지우고 알린다(#505).
+# deliver는 마감 표식($REVISE_CLOSED)을 만든 뒤 요청을 마지막으로 확인한다. 그 뒤 쓰인 요청은 revise CLI가 표식을 보고 회수하므로
+# 정상 경로에서는 review까지 남지 않는다. 그래도 남아 있으면 옛 Brief로 리뷰·publish하지 않고 멈춘다(#505, #966).
+# 요청은 revise-request.dropped로 옮겨 둔다 — 회수에 진 CLI가 그 파일의 id로 "반영되지 않음"을 알 수 있게 지우지 않는다.
 # 파일이 없으면 jq를 부르지 않는다.
-warn_late_revise_request() {
-  local req="$RUN/revise-request.json"
+stop_on_late_revise_request() {
+  local req="$RUN/revise-request.json" dropped="$RUN/revise-request.dropped" fb
   [[ -f "$req" ]] || return 0
-  log "a revise request arrived after deliver ended and was not applied: $(jq -r '.feedback | strings' "$req" 2>/dev/null || true)"
-  rm -f "$req"
+  mv "$req" "$dropped" 2>/dev/null || return 0
+  fb="$(jq -r '.feedback | strings' "$dropped" 2>/dev/null || true)"
+  finish incomplete "a revise request arrived after deliver ended and was not applied (feedback: $fb); review and publish did not run. resume reviews the delivered change without that feedback; start a new run to apply it"
 }
 
 # 작업 트리 전체(미추적 포함, .gitignore 제외)를 트리 객체로. 리뷰한 내용과 publish가 커밋한 내용을 비교한다.
@@ -1783,6 +1809,7 @@ go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이
   state_set "($pre) | .node = \$go_to | .awaiting = null | .history += [{from:\$go_from, outcome:\$go_outcome, to:\$go_to, at:\$go_at}]" \
     --arg go_to "$to" --arg go_from "$from" --arg go_outcome "$outcome" --arg go_at "$(now_utc)" "$@" \
     && GO_NODE="$to"
+  [[ ! -e "$REVISE_CLOSED" ]] || rm -f "$REVISE_CLOSED"
   log "$from --${outcome:-next}--> $to"
 }
 
@@ -2507,16 +2534,42 @@ repair_covered() { # 현재 finding이 동의받은 수리 범위 안인가
   [[ -f "$RUN/brief.json" && -n "$(state '.brief_hash // ""')" && "$(state '.approval.brief_hash // ""')" == "$(state '.brief_hash // ""')" ]] \
     && jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null
 }
+# review(#895): scope가 낸 검사 명령은 기준(diff_base) 쪽 같은 문서에 독립된 명령으로 있을 때만 믿는다.
+# 후보는 문서의 각 줄(앞뒤 공백·앞의 "- "·"* "·"$ "·뒤의 "  # 주석"을 뺀 것)과 인라인 백틱 구간이고, 완전히 같아야 한다.
+# 부분 일치를 받으면 기준 문서의 긴 명령에서 위험한 앞부분만 잘라 실행시킬 수 있다. 출처가 이상하거나 문서가 없으면 믿지 않는다.
+review_trust_checks() { # diff_base scope-out → 한 줄에 하나씩 {command, source, trusted}
+  local base="$1" item src doc
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    src="$(jq -r '.source' <<<"$item")"
+    doc=""
+    if [[ -n "$src" && "$src" != /* && "$src" != *..* ]]; then
+      doc="$(git -C "$REPO" cat-file blob "$base:$src" 2>/dev/null)" || doc=""
+    fi
+    jq -c --arg d "$doc" 'def trim: gsub("^\\s+|\\s+$"; "");
+      def candidates: ($d | split("\n")[] | trim | sub("^[-*$] "; "") | sub("\\s{2,}#.*$"; "") | trim),
+        ($d | scan("`([^`\n]+)`") | .[0] | trim);
+      (.command | trim) as $c | {command, source, trusted: ($c != "" and $d != "" and any(candidates; . == $c))}' <<<"$item"
+  done <<<"$(jq -c '(.checks // [])[]' "$2")"
+}
+# review 실행 목록 보고(#895): 믿지 않아 실행하지 않는 명령과 빈 실행 목록을 승인 모드와 상관없이 같은 문구로 남긴다.
+review_checks_note() { # 구분자 → 붙일 문구(없으면 빈 문자열)
+  jq -r --arg s "$1" '[(if (.untrusted_checks // [] | length) > 0
+      then "검토 대상 브랜치가 추가한 검사 명령(실행 안 함): " + (.untrusted_checks | map(.source + ": " + .command) | join(", ")) else empty end),
+    (if (.checks // [] | length) == 0 then "실행할 검사 명령 없음(실행 목록이 비어 검사 없이 진행)" else empty end)]
+    | map($s + .) | join("")' "$STATE"
+}
 await_repair() { # node edge
   local node="$1" edge="$2" evidence ar_mode ar_presented
   if ! repair_covered; then
     if [[ "$(state '.awaiting.node // ""')" != "$node" ]] \
       || ! jq -e --slurpfile b "$RUN/brief.json" '(.findings - ($b[0].findings // [])) | length == 0' "$STATE" >/dev/null 2>&1; then
       [[ "$(state '.checks | length')" -gt 0 ]] \
-        || finish incomplete "blocking findings need repair, but there is no verification command to run after it; start again with --check"
+        || finish incomplete "blocking findings need repair, but there is no verification command to run after it; start again with --check$(review_checks_note '; ')"
       state_set '.awaiting = {node: $n, edge: $e}' --arg n "$node" --arg e "$edge"
       state '{findings, checks}' >"$RUN/brief.json"
-      state '"## 수리할 blocking finding\n\n" + (.findings | map("- " + (split("\n") | first)) | join("\n"))' >"$RUN/brief.md"
+      { state '"## 수리할 blocking finding\n\n" + (.findings | map("- " + (split("\n") | first)) | join("\n"))'
+        review_checks_note $'\n\n'; } >"$RUN/brief.md"
       state_set '.presented_at = $t | .brief_hash = $h' --arg t "$(now_utc)" \
         --arg h "$({ cat "$RUN/brief.md"; state '.checks[], (.final_checks // [])[]'; } | git hash-object --stdin)"
     fi
@@ -4706,7 +4759,7 @@ execute() {
           fi
           # review 전달 런(.publish 있음)은 아래 공용 요약(PR·원격 CI·병합·병합 뒤 검증)을 낸다.
           if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
-            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')"
+            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')$(review_checks_note '; ')"
           fi
           finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url + (if (.publish.destination // "") != "" then " → " + .publish.destination elif (.publish.base // "") != "" then " → " + .publish.base + " (destination not verified)" else "" end) elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
@@ -4717,7 +4770,7 @@ execute() {
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
           (if .ui_review then "; UI: verified — " + .ui_review.summary
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
-          | map(sub("\\n+\\z"; "")) | join("")')" ;;
+          | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
            finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" 'if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
@@ -5210,6 +5263,13 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
           finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
         fi
         checkpoint deliver "$dl_commits"
+        # 요청 수령 마감(#966): 표식 파일을 만든 뒤에 마지막으로 확인한다. 표식을 못 본 revise CLI의 요청은 이 확인보다 먼저 쓰였고,
+        # 표식을 본 CLI는 요청을 회수한다. 표식은 다음 전이(go)나 이어 가는 러너가 지운다. 상태가 아닌 파일이라 jq를 더 부르지 않는다.
+        : >"$REVISE_CLOSED"
+        if take_revise_request; then
+          go deliver brief_revised
+          continue
+        fi
         go deliver ""
         ;;
       regression)
@@ -5321,7 +5381,7 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
         fi
         ;;
       review)
-        warn_late_revise_request
+        stop_on_late_revise_request
         if [[ "$WORKFLOW" == polish ]]; then
           # 측정한 트리에서만 검토한다. 측정 뒤 바뀐 파일은 검사·측정을 받지 않았다 — 거부하고 verify부터 다시 돈다.
           if ! tree_unchanged_since measured_tree; then
@@ -5408,13 +5468,14 @@ $(brief_context)" "$REVIEW_SCHEMA"
         run_node scope scope "$CONTEXT
 
 You are the scope node of the change-review graph. Do not edit any file.
-Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair.
+Identify the change to review from the request below: what it is meant to do (summary), the changed files, and the base it is measured against (base: a ref or SHA that git rev-parse accepts in this repository, such as origin/develop for a branch or pull request, or HEAD for uncommitted work). Put the exact shell commands the project docs require to verify such a change in checks; they run from the repository root with bash -c after any repair. For each command give source: the path, relative to the repository root, of the project document you took it from (for example AGENTS.md). Copy each command exactly as that document writes it: the driver runs only commands that appear verbatim in the same document at the review base, so a command the change under review adds is reported and not run.
 target: local when the change under review is the work checked out here (the current branch with its commits and uncommitted changes), pull_request when the request names a pull request or another person's branch, other for anything else (a commit range, a tag, files outside the current branch).
 Return only JSON matching the schema.
 
 Request:
 $(state .request)" "$SCOPE_SCHEMA"
-        jq -e '(.summary | type) == "string" and (.base | type) == "string" and (.files | type) == "array" and (.checks | type) == "array"' \
+        jq -e '(.summary | type) == "string" and (.base | type) == "string" and (.files | type) == "array" and (.checks | type) == "array"
+          and all(.checks[]; type == "object" and (.command | type) == "string" and (.source | type) == "string")' \
           "$RUN/scope.out" >/dev/null 2>&1 || finish incomplete "scope output does not match the schema ($RUN/scope.out)"
         local base diff_base
         base="$(jq -r .base "$RUN/scope.out")"
@@ -5428,10 +5489,12 @@ $(state .request)" "$SCOPE_SCHEMA"
           + "\n\nRequest:\n"' "$RUN/scope.out" >"$RUN/scope.md"
         state .request >>"$RUN/scope.md"
         # review 전달(#701)은 검토 대상이 이 저장소의 작업 브랜치(target local)일 때만이다. 남의 PR·다른 범위면 검토에서 끝난다.
-        state_set '.diff_base = $d | .checks = ([.cli_checks[], $s[0].checks[]] | map(select(length > 0)) | unique)
+        # 검사 명령은 기준 쪽 문서에 있던 것과 --check로 받은 것만 실행한다(#895). 나머지는 보고만 한다.
+        state_set '.diff_base = $d | .checks = ([.cli_checks[], ($t[] | select(.trusted) | .command)] | map(select(length > 0)) | unique)
+          | .checks as $run | .untrusted_checks = ([$t[] | select((.trusted | not) and (.command | length > 0) and (.command | IN($run[]) | not)) | {command, source}] | unique)
           | if (.review_delivery.eligible // false) and ($s[0].target // "") != "local"
             then .review_delivery = (.review_delivery + {eligible: false, reason: "the scope target is \($s[0].target // "not given"), not the local work branch"}) else . end' \
-          --arg d "$diff_base" --slurpfile s "$RUN/scope.out"
+          --arg d "$diff_base" --slurpfile s "$RUN/scope.out" --argjson t "$(review_trust_checks "$diff_base" "$RUN/scope.out" | jq -sc .)"
         go scope ""
         ;;
       inspect)
@@ -5488,10 +5551,11 @@ Save captures and notes only under $evidence. Run the app with the local or test
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 If the change added or changed a design-system example or reference screen, open and operate that example too.
+If .ai-harness/docs/features/ has a feature map for the changed screens, drive every entry point it lists (screen, HTTP, CLI) and prove the side effects by observation, not by a mock's name: re-read the stored value, re-open the screen on the other side, and confirm no request leaked to an external host. Run the Doctor check from .ai-harness/docs/ui.md before the first action and again after a failure (if ui.md has no ## Doctor section, proceed without it and say so in your notes; that alone does not make the review unverified), and copy the logs of a failed attempt into $evidence before cleanup.
 These are not evidence of a usable screen: a test that found and clicked an element by its text, a shared class or token in the markup, an attribute such as data-theme or aria-expanded being set, a screenshot file existing, or an earlier claim that something was fixed.
 Report one scenarios entry per scenario, viewport, and theme you actually rendered and operated, with the URL you opened and the capture files you saved under $evidence. Write each capture path relative to $evidence (for example shots/default.png), set engine to the engine or device you actually rendered it in (for example webkit, chromium, simulator:iPhone 16), and set not_renderable_reason and alternative_verification to empty strings for these scenarios.
 A scenario that a browser or simulator cannot render (terminal output, a downloaded file, an email, and the like) may leave captures and engine empty: set not_renderable_reason to why it cannot be rendered and alternative_verification to what you checked instead; you may save that check's output under $evidence and list it in captures. Do not put such a scenario in unverified.
-status: verified when you rendered and operated every scenario, found no blocking UI issue, and have nothing in unverified; issues when there is at least one; unverified when you could not start the app, could not use the declared render target, or could not check any required scenario, viewport, or theme. A blocking UI issue means a user cannot find or misreads a key action, an action's name does not match its result, a required input or an error cannot be recovered from, a scenario cannot be finished with a keyboard or in a supported viewport or theme, a shared component exists for the role but a one-off was built, or a hard-to-reverse action has no confirmation.
+status: verified when you rendered and operated every scenario, found no blocking UI issue, and have nothing in unverified; issues when there is at least one; unverified when you could not start the app, could not use the declared render target, could not check any required scenario, viewport, or theme, or missed any entry point the feature map lists. A blocking UI issue means a user cannot find or misreads a key action, an action's name does not match its result, a required input or an error cannot be recovered from, a scenario cannot be finished with a keyboard or in a supported viewport or theme, a shared component exists for the role but a one-off was built, or a hard-to-reverse action has no confirmation.
 Return only JSON matching the schema.
 
 UI scenarios:
@@ -6218,7 +6282,8 @@ EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],
  "properties":{"summary":{"type":"string"},"base":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
-  "checks":{"type":"array","items":{"type":"string"}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
+  "checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","source"],
+   "properties":{"command":{"type":"string"},"source":{"type":"string"}}}},"target":{"type":"string","enum":["local","pull_request","other"]}}}
 EOF
 cat >"$REPORT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["outcome","slug","summary","report","comment"],
@@ -6497,15 +6562,34 @@ case "$CMD" in
     [[ -z "$SELECT" || -z "$FEEDBACK" ]] || { printf -- '--select and --feedback are separate revisions; run one, then the other\n' >&2; exit 2; }
     # 러너가 그 노드를 실행 중이면 멈추지 않는다. 상태는 러너만 쓰므로 요청 파일만 남기고, 러너가 세션이 끝난 뒤 받는다.
     if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_maybe_alive; then
-      jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" '{feedback: $f, at: $t}' >"$RUN/revise-request.json.$$"
+      req_id="$$-$RANDOM"
+      jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" --arg id "$req_id" '{feedback: $f, at: $t, id: $id}' >"$RUN/revise-request.json.$$"
       mv "$RUN/revise-request.json.$$" "$RUN/revise-request.json"
-      # 요청을 쓰는 사이 러너가 이 노드를 지났으면 요청을 읽을 곳이 없다. 접수된 것처럼 0으로 끝내지 않는다(#505).
-      now_node="" now_status=""
+      # 요청을 쓰는 사이 러너가 이 노드를 지났거나 요청 수령을 마감했으면($REVISE_CLOSED) 요청을 mv로 회수하고 0으로 끝내지 않는다(#505, #966).
+      # 회수는 러너의 가져가기(mv)와 둘 중 하나만 이긴다. 회수에 졌으면 러너가 가져가 Brief로 돌아간다 — 다만 review 진입이
+      # 남은 요청을 치운 것(revise-request.dropped에 이 요청의 id)이면 반영되지 않았다.
+      # 표식을 상태보다 먼저 본다: 러너는 표식을 만들고 → 요청을 확인하고 → 노드를 바꾸고 → 표식을 지운다. 표식이 없을 때 본 상태가
+      # 아직 이 노드면 요청은 러너의 확인보다 먼저 쓰였다.
+      now_node="" now_status="" now_closed=""
+      [[ ! -e "$REVISE_CLOSED" ]] || now_closed=1
       state_vars 'now_node=.node' 'now_status=.status'
-      if [[ "$now_node" != "$node" || "$now_status" != running ]]; then
-        rm -f "$RUN/revise-request.json"
-        printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
-        exit 2
+      if [[ "$now_node" != "$node" || "$now_status" != running || -n "$now_closed" ]]; then
+        not_applied=""
+        if mv "$RUN/revise-request.json" "$RUN/revise-request.json.withdrawn.$$" 2>/dev/null; then
+          rm -f "$RUN/revise-request.json.withdrawn.$$"
+          not_applied=1
+        elif [[ -f "$RUN/revise-request.dropped" ]] && jq -e --arg id "$req_id" '.id == $id' "$RUN/revise-request.dropped" >/dev/null 2>&1; then
+          rm -f "$RUN/revise-request.dropped"
+          not_applied=1
+        fi
+        if [[ -n "$not_applied" ]]; then
+          if [[ "$now_node" == "$node" && "$now_status" == running ]]; then
+            printf 'run %s has finished its %s session and no longer takes requests; the revise request was not applied\n' "$RUN_ID" "$node" >&2
+          else
+            printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
+          fi
+          exit 2
+        fi
       fi
       log "the runner (pid $(state .process.pid)) is in $node; when the current $node session ends it returns to the brief with this feedback. Nothing was stopped"
       exit 0
@@ -6596,6 +6680,7 @@ else
   # 대기 중 끊긴 런의 사용량 한도 대기 기록(#781)은 이어 가는 러너가 같은 노드를 다시 돌리므로 지운다.
   state_set '.status = "running" | .process = {pid: $p, pgid: $g, lstart: $l} | del(.limit_wait)' --argjson p "$$" \
     --argjson g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(proc_lstart $$)"
+  rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
   [[ "$CMD" != resume || -n "$run_awaiting" ]] || GO_NODE="$run_node"
 fi
