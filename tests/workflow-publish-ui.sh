@@ -45,4 +45,14 @@ UE_STATE="$(find "$DRIVER_TMP/runs" -path "*repo-ui_ok-*" -name state.json | hea
 assert_contains "$(jq -r '.ui_review.summary' "$UE_STATE")" "rendered in: chromium" "a default run records chromium"
 pass "ui_review records the render engine as evidence and refuses a rendered scenario without one"
 
+# 기능 지도·Doctor·실패 로그(#973): ui_review 프롬프트가 지도의 진입점 전부·부수효과·Doctor·실패 로그 복사를 요구하고, 진입점 누락을 unverified로 본다.
+UF_PROMPT="$(<"$FAKE_LOG.ui_review.prompt")"
+for UF_ITEM in ".ai-harness/docs/features/" "every entry point" "side effects" "Doctor" "before the first action" "after a failure" "before cleanup"; do
+  assert_contains "$UF_PROMPT" "$UF_ITEM" "ui_review prompt covers: $UF_ITEM"
+done
+assert_contains "$UF_PROMPT" "copy the logs of a failed attempt into $(run_state .ui_review.evidence_dir)" "ui_review copies failed-attempt logs into the evidence directory"
+assert_contains "$UF_PROMPT" "no ## Doctor section, proceed without it" "a ui.md without a Doctor section does not block the review"
+assert_contains "$UF_PROMPT" "entry point the feature map lists" "a missing feature-map entry point makes the review unverified"
+pass "ui_review prompt drives feature-map entry points, side effects, and Doctor, and keeps failed logs (#973)"
+
 finish_tests
