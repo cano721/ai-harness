@@ -465,16 +465,18 @@ assert_contains "$SKILL_DOC" ux_writing "harness-init SKILL.md documents ux_writ
 pass "docs describe the ux_writing manifest field"
 
 # #549 이 저장소 .ai-harness/harness.json의 managed_files 기록 hash가 실제 파일과 같다. 생성물만 고치고 hash를 다시 기록하지 않으면
-# harness-sync-state status가 modified로 보고 다음 sync가 사용자가 고친 파일로 오인한다.
+# 다음 sync가 사용자가 고친 파일로 오인한다. 단 copy 생성물이 원본(templates/)과 바이트가 같으면 sync plan이 최신으로 보므로(#1030)
+# 기록 hash가 낡아도 된다 — 생성물을 고치는 PR이 hash 줄을 다시 쓰지 않아야 같은 생성물을 고친 PR끼리 그 줄에서 충돌하지 않는다.
 MH_FILES="$(jq -r '.managed_files // {} | keys[]' "$ROOT/.ai-harness/harness.json")"
 [[ -n "$MH_FILES" ]] || fail "harness.json lists managed_files"
 while IFS= read -r MH_PATH; do
   [[ -f "$ROOT/$MH_PATH" ]] || fail "managed file is missing: $MH_PATH"
   MH_SUM="$({ shasum -a 256 "$ROOT/$MH_PATH" 2>/dev/null || sha256sum "$ROOT/$MH_PATH"; } | awk '{print $1}')"
   MH_REC="$(jq -r --arg p "$MH_PATH" '.managed_files[$p].content_sha256' "$ROOT/.ai-harness/harness.json")"
-  [[ "$MH_SUM" == "$MH_REC" ]] || fail "managed file hash differs from harness.json: $MH_PATH (recorded=$MH_REC actual=$MH_SUM) — re-record with harness-sync-state.sh record --keep-version --file $MH_PATH"
+  MH_SRC="$(jq -r --arg p "$MH_PATH" '[.artifacts[] | select(.path == $p and .mode == "copy") | .source][0] // empty' "$ROOT/templates/managed-files.json")"
+  [[ "$MH_SUM" == "$MH_REC" ]] || { [[ -n "$MH_SRC" ]] && cmp -s "$ROOT/$MH_PATH" "$ROOT/$MH_SRC"; } || fail "managed file hash differs from harness.json: $MH_PATH (recorded=$MH_REC actual=$MH_SUM) — re-record with harness-sync-state.sh record --keep-version --file $MH_PATH"
 done <<<"$MH_FILES"
-pass "every managed file in this repository matches its recorded content_sha256 (#549)"
+pass "every managed file in this repository matches its recorded content_sha256 or, for a copy, its source (#549, #1030)"
 
 # #955 링크된 git worktree(<ws>/worktrees/X-1/acme-web)에서 상대 product_repo.path(../acme-product)는 worktree 옆에 없으므로
 # 메인 worktree 루트 기준으로 한 번 더 찾는다. 그렇게 찾았을 때만 path 줄이 절대 경로이고, 메인 체크아웃 출력은 그대로다.
