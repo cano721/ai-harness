@@ -235,6 +235,14 @@ run_tick_worker() {
     HM_BACKFILL_INTERVAL_HOURS=6 HM_BACKFILL_FOREGROUND=1 HM_HARVEST_AUTO=1 HM_HARVEST_GLOBAL_DAYS=0 \
     env "$@" "$ROOT/scripts/backfill-due.sh"
 }
+wait_tick_sweeps() { # [$1=스텁 출력] worker가 떼어 놓은 harvest·autofix sweep(#1050)이 (스텁을 부르고) 끝날 때까지(상한 30초)
+  local _
+  [[ -z "${1:-}" ]] || for _ in $(seq 1 300); do [[ -s "$1" ]] && break; sleep 0.1; done
+  for _ in $(seq 1 300); do
+    [[ -d "$TICK_DATA/.backfill-sweeps.lock" ]] || pgrep -f "$ROOT/scripts/backfill-due.sh --sweeps" >/dev/null || break
+    sleep 0.1
+  done
+}
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0
 assert_eq "success" "$(jq -r '.components.backfill.last_result' "$TICK_DATA/health.json")" "collection runs even while the user is active"
 assert_not_file "$TICK_DATA/harvest-auto/runs.jsonl"
@@ -258,6 +266,7 @@ mkdir -p "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
 printf '%s\n' "$$" >"$TICK_DATA/autofix/running.lock/pid"; printf '%s\n' "$$" >"$TICK_DATA/issue-auto/running.lock/pid"
 run_tick_worker HM_IDLE_MINUTES=20 HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
   HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub.out"
+wait_tick_sweeps "$TEST_TMP/tick-stub.out"
 assert_eq "_global" "$(cut -d'|' -f1 "$TEST_TMP/tick-stub.out")" "a session file touched only by untimestamped lines counts as idle, so LLM steps run"
 rm -rf "$TICK_DATA/autofix/running.lock" "$TICK_DATA/issue-auto/running.lock"
 assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "the schedule log records the run"
@@ -278,6 +287,7 @@ jq '.components.backfill.last_attempt_at = "2020-01-01T00:00:00Z"' "$TICK_DATA/h
 : >"$TICK_DATA/harvest-auto/runs.jsonl"
 run_tick_worker HM_IDLE_WAIT_HOURS=0 HM_HARVEST_GLOBAL_DAYS=7 HM_HARVEST_AUTO_FOREGROUND=1 \
   HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tick-stub-active.out"
+wait_tick_sweeps
 assert_eq "ran" "$(jq -r .llm "$TICK_DATA/logs/schedule.jsonl" | tail -n 1)" "LLM steps run while the user is active by default"
 # 사용량 한도 휴지는 종류를 가리지 않는다: autofix·이슈 감시가 한도로 끝나도 모든 LLM 단계가 쉰다.
 backoff_check() { HARNESS_METRICS_DIR="$TICK_DATA" bash -c 'source "$1"; hm_in_usage_backoff 5 && echo rest || echo go' _ "$ROOT/scripts/lib.sh"; }

@@ -233,6 +233,39 @@ command_trigger() {
   fi
 }
 
+# events 전체 검색은 batch마다 하지 않고 sweep 한 번에 종류별로 한 번만 한다(#1050). batch_origin은 $(...) 안에서
+# 돌아 변수로는 결과를 넘길 수 없으므로 sweep_batches가 만든 임시 폴더(EVENTS_CACHE)에 파일로 남긴다.
+EVENTS_CACHE=""
+events_cached() { # $1=캐시 이름 $2=만드는 함수 → 결과(캐시 폴더가 없으면 매번 만든다)
+  if [[ -z "$EVENTS_CACHE" || ! -d "$EVENTS_CACHE" ]]; then
+    "$2"
+    return 0
+  fi
+  if [[ ! -f "$EVENTS_CACHE/$1" ]]; then
+    "$2" >"$EVENTS_CACHE/$1.tmp" && mv "$EVENTS_CACHE/$1.tmp" "$EVENTS_CACHE/$1"
+  fi
+  cat "$EVENTS_CACHE/$1" 2>/dev/null
+}
+# "project":<JSON 문자열><TAB>파일 — 파일은 최근 수정 순. 파일마다 mtime을 따로 재지 않고 ls -t 한 번으로 정렬한다.
+events_project_files() {
+  local dir="$HM_DATA_DIR/events" hits=""
+  hits="$(mktemp "${TMPDIR:-/tmp}/hm-harvest-hits.XXXXXX")" || return 0
+  grep -H -o -E '"project":"([^"\\]|\\.)*"' "$dir"/*.jsonl 2>/dev/null \
+    | awk '{ i = index($0, ":\"project\":"); if (i) print substr($0, 1, i - 1) "\t" substr($0, i + 1) }' | sort -u >"$hits"
+  # shellcheck disable=SC2012 # events 파일 이름은 하네스가 만든 <도구>-<세션>.jsonl이다
+  ls -t "$dir" 2>/dev/null | HM_EV_DIR="$dir" awk -F'\t' '
+    NR == FNR { hits[$1] = hits[$1] $2 "\n"; next }
+    { f = ENVIRON["HM_EV_DIR"] "/" $0
+      if (!(f in hits)) next
+      n = split(hits[f], ps, "\n")
+      for (i = 1; i <= n; i++) if (ps[i] != "") print ps[i] "\t" f }' "$hits" -
+  rm -f "$hits"
+}
+events_cwds() {
+  grep -ho '"cwd":"[^"]*"' "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null | sort -u \
+    | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null
+}
+
 # batch의 세션 기록에서 하네스가 있는 저장소 cwd와 도구(src)를 고른다. 없으면 첫 cwd.
 # 반복 안의 한 줄 읽기는 `read < <(...)` 대신 here-string으로 한다. macOS /bin/bash 3.2는 단일 명령의 프로세스 치환 fd를
 # 닫지 않아, 이벤트 파일이 많으면 fd 한도(256)에 닿은 뒤 하위 셸이 CPU 100%로 멈춘다(실측: 연쇄 sweep이 며칠씩 돎).
@@ -263,8 +296,8 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
       [[ "$(project_id_for_cwd "$root")" == "$project" ]] || continue
       printf '%s\t%s\n' "$root" "$src"
       return
-    done < <(grep -l -F "\"project\":$(jq -cn --arg p "$project" '$p')" "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null \
-      | while IFS= read -r f; do printf '%s\t%s\n' "$(mtime "$f")" "$f"; done | sort -rn | cut -f2- | head -n 200)
+    done < <(events_cached projects events_project_files \
+      | HM_NEEDLE="\"project\":$(jq -cn --arg p "$project" '$p')" awk -F'\t' '$1 == ENVIRON["HM_NEEDLE"] { print $2; if (++n >= 200) exit }')
   fi
   # 그래도 없으면 기록에 나온 workspace 루트의 멤버 목록(.ai-harness/workspace.json)에서 찾는다.
   # Orca worktree에서만 작업한 저장소는 원본 체크아웃 경로가 세션 기록에 한 번도 나오지 않는다.
@@ -279,8 +312,7 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
         printf '%s\t%s\n' "$member" "claude"
         return
       fi
-    done < <(grep -ho '"cwd":"[^"]*"' "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null | sort -u \
-      | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null)
+    done < <(events_cached cwds events_cwds)
   fi
   [[ -n "$first" ]] && printf '%s\n' "$first"
 }
@@ -303,6 +335,7 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
   local batches=("$HM_DATA_DIR"/harvest-queue/*/analysis-batch.json)
   shopt -u nullglob
   (( ${#batches[@]} > 0 )) || { [[ -n "$chain" ]] || maybe_global_run; return 0; }
+  EVENTS_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/hm-harvest-sweep.XXXXXX" 2>/dev/null)" || EVENTS_CACHE=""
   while IFS= read -r batch; do
     status="$(jq -c '. + {has_analysis_batch:true}' "$batch" 2>/dev/null)" || continue
     project="$(jq -r '.project // empty' <<<"$status")"
@@ -318,6 +351,8 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
   done < <(for batch in "${batches[@]}"; do
       printf '%s\t%s\n' "$(jq -r '.created_at // ""' "$batch" 2>/dev/null)" "$batch"
     done | sort | cut -f2-)
+  [[ -n "$EVENTS_CACHE" ]] && rm -rf "$EVENTS_CACHE"
+  EVENTS_CACHE=""
   (( LAUNCHED_NOW == 1 )) || [[ -n "$chain" ]] || maybe_global_run
   return 0
 }

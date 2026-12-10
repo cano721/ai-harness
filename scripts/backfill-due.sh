@@ -2,7 +2,7 @@
 # 수집·정리·자동 harvest의 단일 진입점. 에이전트 hook(SessionStart, 응답마다 Stop → tick.sh)이 부른다 —
 # OS 스케줄러에 기대지 않아 macOS·Linux·Windows(WSL)와 Claude Code·Codex에서 똑같이 돈다.
 # 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위로
-# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → (LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정 → 이슈 감시 큐)
+# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → (LLM 단계: 정리 → [분리: 자동 harvest·sync sweep → 자동 버그 수정] · 이슈 감시 큐)
 # → 릴리스 정보 갱신을 한 번에 돈다.
 # LLM 단계는 사용자 활동과 상관없이 돈다(사용량 한도 직후엔 휴지). HM_IDLE_MINUTES를 두면 쉬는 동안만 돈다.
 # 무인 실행 lock은 종류별(harvest·sync / autofix / 이슈 감시)이라, 한 종류가 돌고 있어도 다른 종류는 띄운다.
@@ -11,6 +11,20 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
+
+# worker가 떼어 놓는 자동 harvest·sync → 자동 버그 수정 sweep(#1050). 회차 lock과 따로 자기 lock을 쥐어
+# sweep이 오래 걸려도 같은 회차의 이슈 감시 큐를 막지 않고, 앞 회차 sweep이 돌고 있으면 겹쳐 띄우지 않는다.
+# worker가 회차 시각을 먼저 적으므로 주기 판정보다 앞에서 처리한다.
+SWEEP_LOCK_DIR="$HM_DATA_DIR/.backfill-sweeps.lock"
+if [[ "${1:-}" == "--sweeps" ]]; then
+  hm_acquire_lock "$SWEEP_LOCK_DIR" 1 || exit 0
+  trap 'hm_release_lock "$SWEEP_LOCK_DIR"' EXIT
+  "$DIR/harvest-auto.sh" sweep >/dev/null 2>&1 || true
+  # 모니터링 기반 자동 수정: 검증(LLM 없음) 뒤, 무인 실행이 비어 있으면 새 에러 1건을 고친다.
+  # harvest 뒤에 돌아야 그 회차의 로그인 만료 실패를 보고 건너뛴다(#315, HM_LLM_TICK_STARTED_AT).
+  "$DIR/autofix-auto.sh" sweep >/dev/null 2>&1 || true
+  exit 0
+fi
 
 # 주기(분, lib의 hm_auto_interval_minutes): 예전 HM_BACKFILL_INTERVAL_HOURS(시간)는 새 값이 없을 때만 읽는다 — 0이면 끈다.
 INTERVAL_MINUTES="$(hm_auto_interval_minutes)"
@@ -88,9 +102,14 @@ if [[ "${1:-}" == "--worker" ]]; then
     # 이 회차에서 무인 실행이 로그인 만료로 실패하면 뒤 단계(자동 수정)는 띄우지 않는다(#315).
     export HM_LLM_TICK_STARTED_AT="$WORKER_STARTED_AT"
     [[ "${HM_DIGEST:-0}" == "1" ]] && { nice -n 10 "$DIR/digest.sh" run >/dev/null 2>&1 || true; }
-    "$DIR/harvest-auto.sh" sweep >/dev/null 2>&1 || true
-    # 모니터링 기반 자동 수정: 검증(LLM 없음) 뒤, 무인 실행이 비어 있으면 새 에러 1건을 고친다.
-    "$DIR/autofix-auto.sh" sweep >/dev/null 2>&1 || true
+    # harvest·sync·autofix sweep은 떼어 놓고 기다리지 않는다 — events가 많으면 sweep이 수십 분 걸려 이슈 감시 큐가 밀린다(#1050).
+    if [[ "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" ]] \
+      && ! { [[ -d "$SWEEP_LOCK_DIR" ]] && kill -0 "$(sed -n '1p' "$SWEEP_LOCK_DIR/pid" 2>/dev/null || echo x)" 2>/dev/null; }; then
+      # 정기 실행(HM_BACKFILL_FOREGROUND=1)도 기다리지 않는다 — 기다리면 회차 lock·launchd job이 sweep 시간만큼 묶인다.
+      # launchd plist의 AbandonProcessGroup이 job 종료 뒤에도 sweep을 살려 둔다.
+      nohup "$DIR/backfill-due.sh" --sweeps </dev/null >/dev/null 2>&1 &
+      disown 2>/dev/null || true
+    fi
     # 이슈 감시 큐: 진행 중 런·PR 동기화 뒤 새 이슈를 판정하고, 무인 실행이 비어 있으면 큐에서 1건을 띄운다.
     [[ "${HM_ISSUE_AUTO:-0}" != "1" ]] || "$DIR/issue-auto.sh" run >/dev/null 2>&1 || true
   else

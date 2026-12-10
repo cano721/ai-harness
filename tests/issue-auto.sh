@@ -1162,4 +1162,97 @@ assert_eq 0 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || t
 assert_eq 'usage_backoff|true|true' "$(grep '"event":"skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1 | jq -r '"\(.reason)|\(.resume)|\(.lost)"')" "the skip is logged with resume and lost"
 pass "issue-auto sync leaves a resumable record alone and tick skips it under limits"
 
+# B1(#1050) 느린 harvest sweep이 같은 회차의 issue-auto run을 막지 않는다: worker는 sweep을 떼어 놓고(회차 lock과 따로 sweep lock) 기다리지 않고 run으로 간다.
+# 스크립트 폴더를 복사해 harvest·autofix·issue-auto를 스텁으로 바꾼다 — harvest 스텁은 gate 파일이 생길 때까지 선다(상한 30초).
+BF_SCRIPTS="$TEST_TMP/bf-scripts"
+BF_DATA="$TEST_TMP/bf-data"
+BF_LOG="$TEST_TMP/bf-calls.log"
+BF_GATE="$TEST_TMP/bf-gate"
+cp -R "$ROOT/scripts" "$BF_SCRIPTS"
+cat >"$BF_SCRIPTS/harvest-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "harvest \$* start" >>"$BF_LOG"
+for _ in \$(seq 1 300); do [ -e "$BF_GATE" ] && break; sleep 0.1; done
+echo "harvest \$* end" >>"$BF_LOG"
+EOF
+for bf_name in autofix-auto issue-auto; do
+  cat >"$BF_SCRIPTS/$bf_name.sh" <<EOF
+#!/usr/bin/env bash
+echo "$bf_name \$*" >>"$BF_LOG"
+EOF
+done
+for bf_name in backfill check-update; do printf '#!/usr/bin/env bash\nexit 0\n' >"$BF_SCRIPTS/$bf_name.sh"; done
+chmod +x "$BF_SCRIPTS"/harvest-auto.sh "$BF_SCRIPTS"/autofix-auto.sh "$BF_SCRIPTS"/issue-auto.sh "$BF_SCRIPTS"/backfill.sh "$BF_SCRIPTS"/check-update.sh
+mkdir -p "$BF_DATA"
+: >"$BF_LOG"
+BF_BASH=/bin/bash; [ -x "$BF_BASH" ] || BF_BASH="$(command -v bash)"
+bf_worker() { # worker를 떼어 돌리고 상한(15초) 안에 끝나는지 본다. 못 끝나면 gate를 풀어 정리하고 실패
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$BF_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/ia-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/ia-codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_IDLE_MINUTES=0 HM_HARVEST_AUTO=1 HM_ISSUE_AUTO=1 \
+    "$BF_BASH" "$BF_SCRIPTS/backfill-due.sh" --worker >/dev/null 2>&1 </dev/null &
+  local pid=$! _
+  for _ in $(seq 1 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    : >"$BF_GATE"; pkill -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+rm -f "$BF_GATE"
+bf_worker || { pkill -f "$BF_SCRIPTS" 2>/dev/null || true; fail "worker finishes without waiting for a slow harvest sweep (log: $(tr '\n' ';' <"$BF_LOG"))"; }
+assert_eq 1 "$(grep -c '^issue-auto run' "$BF_LOG" || true)" "issue-auto run is called while harvest is still running"
+assert_eq 0 "$(grep -c '^harvest .* end' "$BF_LOG" || true)" "harvest has not finished when the worker ends"
+for _ in $(seq 1 50); do grep -q '^harvest .* start' "$BF_LOG" && break; sleep 0.1; done
+assert_eq 1 "$(grep -c '^harvest .* start' "$BF_LOG" || true)" "the harvest sweep was started once"
+# 다음 회차: sweep이 아직 돌고 있으면 새로 띄우지 않고(sweep lock) issue-auto run만 다시 부른다.
+rm -f "$BF_DATA/.auto-tick-at"
+bf_worker || { pkill -f "$BF_SCRIPTS" 2>/dev/null || true; fail "second worker finishes while the sweep is running"; }
+assert_eq 2 "$(grep -c '^issue-auto run' "$BF_LOG" || true)" "the next round runs issue-auto again"
+assert_eq 1 "$(grep -c '^harvest .* start' "$BF_LOG" || true)" "a running sweep is not started twice"
+# gate를 풀면 harvest가 끝나고 그 뒤에 autofix가 돈다.
+: >"$BF_GATE"
+for _ in $(seq 1 100); do grep -q '^autofix-auto sweep' "$BF_LOG" && break; sleep 0.1; done
+assert_eq 1 "$(grep -c '^harvest .* end' "$BF_LOG" || true)" "harvest finishes after the gate opens"
+assert_eq 1 "$(grep -c '^autofix-auto sweep' "$BF_LOG" || true)" "autofix sweep runs after harvest"
+assert_eq 1 "$(( $(grep -n '^harvest .* end' "$BF_LOG" | head -n 1 | cut -d: -f1) < $(grep -n '^autofix-auto sweep' "$BF_LOG" | head -n 1 | cut -d: -f1) ))" "harvest ends before autofix starts"
+for _ in $(seq 1 50); do pgrep -f "$BF_SCRIPTS" >/dev/null || break; sleep 0.1; done
+if pgrep -f "$BF_SCRIPTS" >/dev/null; then pkill -f "$BF_SCRIPTS" || true; fail "no stub processes are left after the sweep"; fi
+pass "backfill-due worker does not wait for a slow harvest sweep before the issue queue"
+
+# B2(#1050) 정기 실행(HM_BACKFILL_FOREGROUND=1: launchd·cron·schedule.sh run)도 sweep을 기다리지 않고 issue-auto run·sync를 거쳐 끝난다.
+# worker가 sweep을 기다리며 회차 lock을 쥐면 다음 회차(hook tick)가 sweep 시간만큼 막힌다 — 그 회차도 issue-auto run을 불러야 한다.
+rm -f "$BF_GATE" "$BF_DATA/.auto-tick-at"
+: >"$BF_LOG"
+bf_round() { # $1=추가 env(정기 실행이면 HM_BACKFILL_FOREGROUND=1). 회차 진입점을 떼어 돌리고 상한(15초) 안에 끝나는지 본다
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST -u HM_BACKFILL_FOREGROUND \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$BF_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/ia-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/ia-codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_IDLE_MINUTES=0 HM_HARVEST_AUTO=1 HM_ISSUE_AUTO=1 HM_BACKFILL_FOREGROUND="$1" \
+    "$BF_BASH" "$BF_SCRIPTS/backfill-due.sh" >/dev/null 2>&1 </dev/null &
+  local pid=$! _
+  for _ in $(seq 1 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    : >"$BF_GATE"; pkill -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+bf_round 1 || { pkill -f "$BF_SCRIPTS" 2>/dev/null || true; fail "scheduled round ends without waiting for a slow harvest sweep (log: $(tr '\n' ';' <"$BF_LOG"))"; }
+assert_eq 1 "$(grep -c '^issue-auto run' "$BF_LOG" || true)" "scheduled round calls issue-auto run while harvest is still running"
+assert_eq 1 "$(grep -c '^issue-auto sync' "$BF_LOG" || true)" "scheduled round reaches issue-auto sync while harvest is still running"
+assert_eq 0 "$(grep -c '^harvest .* end' "$BF_LOG" || true)" "harvest has not finished when the scheduled round ends"
+assert_eq 0 "$([[ -d "$BF_DATA/.backfill-due.lock" ]] && kill -0 "$(sed -n '1p' "$BF_DATA/.backfill-due.lock/pid" 2>/dev/null || echo x)" 2>/dev/null && echo 1 || echo 0)" "scheduled round does not hold the round lock while the sweep runs"
+# hook tick 회차(주기 지남): sweep이 돌고 있어도 회차 lock에 막히지 않고 issue-auto run을 다시 부른다.
+rm -f "$BF_DATA/.auto-tick-at"
+bf_round 0 || true
+for _ in $(seq 1 150); do [[ "$(grep -c '^issue-auto sync' "$BF_LOG" || true)" == 2 ]] && break; sleep 0.1; done
+assert_eq 2 "$(grep -c '^issue-auto run' "$BF_LOG" || true)" "the hook round after a scheduled round runs issue-auto again while the sweep is running"
+assert_eq 1 "$(grep -c '^harvest .* start' "$BF_LOG" || true)" "the running sweep is not started twice across scheduled and hook rounds"
+: >"$BF_GATE"
+for _ in $(seq 1 100); do grep -q '^autofix-auto sweep' "$BF_LOG" && break; sleep 0.1; done
+assert_eq 1 "$(grep -c '^autofix-auto sweep' "$BF_LOG" || true)" "the detached sweep finishes autofix after the scheduled round ended"
+for _ in $(seq 1 50); do pgrep -f "$BF_SCRIPTS" >/dev/null || break; sleep 0.1; done
+if pgrep -f "$BF_SCRIPTS" >/dev/null; then pkill -f "$BF_SCRIPTS" || true; fail "no stub processes are left after the scheduled round"; fi
+pass "scheduled (foreground) backfill-due does not hold the round on a slow sweep"
+
 finish_tests

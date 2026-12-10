@@ -1008,4 +1008,36 @@ ga_queue record "$(ga_event ga-s3)" >/dev/null
 assert_eq "true" "$(ga_queue status --project ga-svc | jq -r '.has_analysis_batch')" "the released queue forms a new batch"
 pass "a given-up harvest batch no longer blocks the project queue"
 
+# B2(#1050) batch_origin이 batch마다 events 전체를 grep하면 batch 수에 비례해 느려진다 — events 전체를 훑는 grep은 sweep당 종류별 한 번(-l 계열·-o 계열)이면 된다.
+BO_DATA="$TEST_TMP/bo-data"
+BO_BIN="$TEST_TMP/bo-bin"
+BO_GREP_LOG="$TEST_TMP/bo-grep.log"
+mkdir -p "$BO_DATA/events" "$BO_BIN"
+for bo_i in 1 2 3 4 5 6; do
+  bo_p="bo-proj-$(( (bo_i + 1) / 2 ))"
+  jq -cn --arg p "$bo_p" --arg sid "bo-$bo_i" --arg cwd "/gone/bo/$bo_p/NJ-$bo_i" \
+    '{kind:"session",src:"claude",sid:$sid,project:$p,cwd:$cwd}' >"$BO_DATA/events/claude-bo-$bo_i.jsonl"
+done
+for bo_i in 1 2 3; do
+  mkdir -p "$BO_DATA/harvest-queue/p-bo-proj-$bo_i"
+  jq -cn --arg p "bo-proj-$bo_i" --arg ev "$BO_DATA/events/claude-gone-$bo_i.jsonl" --arg at "2026-02-0${bo_i}T00:00:00Z" \
+    '{project:$p,batch_id:("b-"+$p),created_at:$at,reasons:["errors"],event_files:[$ev]}' >"$BO_DATA/harvest-queue/p-bo-proj-$bo_i/analysis-batch.json"
+done
+BO_REAL_GREP="$(command -v grep)"
+cat >"$BO_BIN/grep" <<EOF
+#!/usr/bin/env bash
+n=0
+for a in "\$@"; do case "\$a" in */events/*.jsonl) n=\$((n + 1)) ;; esac; done
+printf '%s|%s\n' "\$n" "\$1" >>"$BO_GREP_LOG"
+exec "$BO_REAL_GREP" "\$@"
+EOF
+chmod +x "$BO_BIN/grep"
+: >"$BO_GREP_LOG"
+PATH="$BO_BIN:$PATH" HARNESS_METRICS_DIR="$BO_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_DAILY_MAX=9 HM_HARVEST_GLOBAL_DAYS=0 \
+  HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/bo-stub.out" "$ROOT/scripts/harvest-auto.sh" sweep
+BO_SCANS="$(awk -F'|' '$1 >= 6 { c++ } END { print c + 0 }' "$BO_GREP_LOG")"
+[[ "$BO_SCANS" -ge 1 ]] || fail "the wrapper saw the events scans (log: $(tr '\n' ';' <"$BO_GREP_LOG"))"
+[[ "$BO_SCANS" -le 2 ]] || fail "events are scanned at most twice per sweep, not once per batch (expected=<=2 actual=$BO_SCANS)"
+pass "batch_origin scans the events directory once per kind per sweep"
+
 finish_tests
