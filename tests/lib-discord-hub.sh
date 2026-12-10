@@ -117,15 +117,31 @@ dh_rules() { # [jq 객체]
   mv "$DH_FAKE/rules.json.tmp" "$DH_FAKE/rules.json"
 }
 
+# free_port가 고른 포트를 병렬로 도는 다른 영역이 먼저 잡으면 서버가 바로 죽는다 — 새 포트로 다시 띄운다(최대 3번, 번마다 15초).
 dh_fake_start() {
-  python3 -I -B "$ROOT/tests/fixtures/discord-hub/fake_discord.py" --dir "$TEST_TMP/dh/fake" --gateway-port "$DH_GW_PORT" --http-port "$DH_HTTP_PORT" --heartbeat-ms 200 >/dev/null 2>&1 &
-  DH_FAKE_PID=$!
-  for _ in $(seq 1 50); do
-    curl -s -o /dev/null "$DH_API/users/@me" && break
-    sleep 0.1
+  local attempt
+  for attempt in 1 2 3; do
+    if [[ "$attempt" != 1 ]]; then
+      DH_HTTP_PORT="$(free_port)"
+      DH_GW_PORT="$(free_port)"
+      DH_API="http://127.0.0.1:$DH_HTTP_PORT"
+      export HM_DISCORD_HUB_API="$DH_API"
+      export HM_DISCORD_HUB_GATEWAY_URL="ws://127.0.0.1:$DH_GW_PORT/?v=10&encoding=json"
+    fi
+    python3 -I -B "$ROOT/tests/fixtures/discord-hub/fake_discord.py" --dir "$TEST_TMP/dh/fake" --gateway-port "$DH_GW_PORT" --http-port "$DH_HTTP_PORT" --heartbeat-ms 200 >/dev/null 2>&1 &
+    DH_FAKE_PID=$!
+    for _ in $(seq 1 150); do
+      if curl -s -o /dev/null "$DH_API/users/@me"; then
+        : >"$DH_FAKE/http.jsonl"
+        return 0
+      fi
+      kill -0 "$DH_FAKE_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill "$DH_FAKE_PID" 2>/dev/null || true
+    wait "$DH_FAKE_PID" 2>/dev/null || true
   done
-  curl -s -o /dev/null "$DH_API/users/@me" || fail "the fake Discord server did not start"
-  : >"$DH_FAKE/http.jsonl"
+  fail "the fake Discord server did not start"
 }
 dh_ctl() { curl -s -o /dev/null -w '%{http_code}' -X POST -d "$2" "$DH_API/_ctl/$1"; } # 동작, JSON 본문 → HTTP 코드
 # 기록 파일(jsonl)에 jq -s 조건이 참이 될 때까지 기다린다(최대 8초).
