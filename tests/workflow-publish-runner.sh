@@ -168,4 +168,57 @@ assert_eq "feat/add-feature:develop:feat: add feature" "$(jq -r '"\(.source.bran
 assert_eq "0" "$(grep -c '^gh pr ' "$FAKE_LOG" || true)" "gh is not used for Bitbucket"
 pass "AC9: a Bitbucket origin opens the PR through the REST API"
 
+# AC10(#997): milestone이 저장소의 열린 마일스톤에 없으면 --milestone 없이 PR을 열고 사실을 progress.log와 state message에 남긴다. 있으면 붙인다.
+pr_repo pub_ms_missing
+FAKE_PUBLISH_MILESTONE=v0.120.0 FAKE_GH_MILESTONES='[{"title":"v0.125.0"}]' driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a missing milestone does not fail publish ($DRIVER_OUT)"
+assert_eq "1:0" "$(grep -c '^gh pr create ' "$FAKE_LOG"):$(grep '^gh pr create ' "$FAKE_LOG" | grep -c -e '--milestone' || true)" "the PR is opened without --milestone"
+assert_contains "$(<"$(run_dir)/progress.log")" "milestone 'v0.120.0' not found; opened without it" "progress.log names the skipped milestone"
+assert_contains "$(run_state .message)" "milestone 'v0.120.0' not found; opened without it" "the state message names the skipped milestone"
+pr_repo pub_ms_found
+FAKE_PUBLISH_MILESTONE=v0.125.0 FAKE_GH_MILESTONES='[{"title":"v0.125.0"}]' driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an existing milestone publishes ($DRIVER_OUT)"
+assert_contains "$(grep '^gh pr create ' "$FAKE_LOG")" "--milestone v0.125.0" "an open milestone is passed to gh pr create"
+pass "AC10: a milestone missing from the repository is dropped with a note; an existing one is kept"
+
+# AC11(#997): 마일스톤 조회가 실패해도(HTTP 403) publish는 --milestone 없이 PR을 열고 같은 문구를 남긴다.
+pr_repo pub_ms_lookup_fail
+FAKE_PUBLISH_MILESTONE=v0.120.0 FAKE_GH_MILESTONES=fail driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a milestone lookup failure does not fail publish ($DRIVER_OUT)"
+assert_eq "0" "$(grep '^gh pr create ' "$FAKE_LOG" | grep -c -e '--milestone' || true)" "the PR is opened without --milestone"
+assert_contains "$(<"$(run_dir)/progress.log")" "milestone 'v0.120.0' not found; opened without it" "progress.log names the skipped milestone"
+assert_contains "$(run_state .message)" "milestone 'v0.120.0' not found; opened without it" "the state message names the skipped milestone"
+pass "AC11: a failed milestone lookup opens the PR without the milestone"
+
+# AC12(#997): 원격에 HEAD 조상이 아닌 같은 이름 브랜치가 있고 열린 PR이 없으면 <이름>-2로 옮겨 push하고 PR을 연다. 원 원격 브랜치는 그대로다.
+pr_repo pub_remote_clash
+PC_CLONE="$DRIVER_TMP/other-pub_remote_clash"
+git clone -q -b develop "$DRIVER_TMP/remote-pub_remote_clash.git" "$PC_CLONE"
+printf 'unrelated\n' >"$PC_CLONE/unrelated.txt"
+git -C "$PC_CLONE" add -A && git -C "$PC_CLONE" -c user.email=t@t -c user.name=t commit -qm "unrelated work"
+git -C "$PC_CLONE" push -q origin HEAD:refs/heads/feat/add-feature
+PC_ORIG="$(remote_ref feat/add-feature)"
+driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a clashing remote branch does not fail publish ($DRIVER_OUT)"
+assert_eq "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "$(remote_ref feat/add-feature-2)" "HEAD is pushed to the -2 branch"
+assert_eq "$PC_ORIG" "$(remote_ref feat/add-feature)" "the original remote branch is untouched"
+assert_eq "1" "$(grep '^gh pr create ' "$FAKE_LOG" | grep -c -e '--head feat/add-feature-2 ' || true)" "the PR is opened from the -2 branch"
+assert_eq "feat/add-feature-2:origin/feat/add-feature-2" "$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD):$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref '@{upstream}')" "the local branch is renamed and tracks the -2 branch"
+pass "AC12: a clashing remote branch without an open PR is published under the -2 name"
+
+# AC13(#997): 같은 이름 원격 브랜치에 열린 PR이 있으면 publish_failed로 멈추고 사유에 PR 번호를 남긴다. 원격 ref는 그대로고 -2는 만들지 않는다.
+pr_repo pub_remote_clash_pr
+PC_CLONE="$DRIVER_TMP/other-pub_remote_clash_pr"
+git clone -q -b develop "$DRIVER_TMP/remote-pub_remote_clash_pr.git" "$PC_CLONE"
+printf 'unrelated\n' >"$PC_CLONE/unrelated.txt"
+git -C "$PC_CLONE" add -A && git -C "$PC_CLONE" -c user.email=t@t -c user.name=t commit -qm "unrelated work"
+git -C "$PC_CLONE" push -q origin HEAD:refs/heads/feat/add-feature
+PC_ORIG="$(remote_ref feat/add-feature)"
+FAKE_GH_OPEN_PR_HEAD=feat/add-feature driver start --runtime codex --request "add feature"
+assert_eq "20:publish_failed" "$DRIVER_RC:$(last_outcome)" "a clashing branch with an open PR fails publish"
+assert_contains "$(run_state '.findings | join(";")')" "#57" "the reason names the open PR number"
+assert_eq "$PC_ORIG" "$(remote_ref feat/add-feature)" "the original remote branch is untouched"
+assert_eq "" "$(remote_ref feat/add-feature-2)" "no -2 branch reaches the remote"
+pass "AC13: a clashing remote branch with an open PR fails publish naming the PR"
+
 finish_tests

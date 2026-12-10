@@ -1270,16 +1270,16 @@ issue_close() { # ref
 }
 
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" is_ref="" is_done="" flaky="" is_closed=""
+  local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed=""
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
   # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
   # 재실행으로 통과한 흔들림 의심 검사(#981)도 결과·이슈 코멘트에 남겨 숨기지 않는다.
   [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
-    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
+    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'pnotes=((.publish.notes // []) | map("; publish: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
     'flaky=((.flaky_suspects // []) | map("; flaky suspected: " + .command + " (rerun " + .rerun + " passed)") | unique | join(""))' \
     'is_closed=(.issue.closed_at // "")'
-  message+="${flaky:-}${notes:-}"
+  message+="${flaky:-}${pnotes:-}${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
@@ -2919,7 +2919,7 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
 # 기능 publish의 git·PR 조작(#309). 모델은 브랜치 이름·커밋 메시지·PR 제목·본문만 JSON으로 내고, 러너가 모델 밖에서
 # 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
 # 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
-PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT=""
+PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT="" PUB_NOTES="[]" PUB_TOOL="" PUB_BB_SLUG="" PUB_BRANCH=""
 pub_classify() { # stderr-file → authentication | git metadata write | other
   if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
     echo authentication
@@ -2940,6 +2940,8 @@ pub_step() { # step command... → 성공이면 stdout을 PUB_OUT에, 실패면 
   return 1
 }
 pub_in_repo() { (cd "$REPO" && "$@"); }
+# publish가 막지 않고 우회한 사실(#997)은 progress.log와 .publish.notes에 남고, finish가 종료 메시지에 붙인다.
+pub_note() { log "publish: $1"; PUB_NOTES="$(jq -c --arg n "$1" '. + [$n]' <<<"$PUB_NOTES")"; }
 pub_git() { GIT_TERMINAL_PROMPT=0 git -C "$REPO" "$@"; }
 brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " 제목 앞까지, 끝 빈 줄 제외)
   awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
@@ -2948,8 +2950,8 @@ brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " �
 pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
   fp_invalidate
   read_head
-  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m] | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t}' \
-    --arg h "$REPO_HEAD_OUT" --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" --arg m "$1" \
+  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m] | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t, notes: $n}' \
+    --argjson n "$PUB_NOTES" --arg h "$REPO_HEAD_OUT" --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" --arg m "$1" \
     --arg l "$RUN/publish-git.log" --arg t "$(now_utc)"
   log "publish failed: $1"
   go publish publish_failed
@@ -2985,42 +2987,61 @@ pub_tool_dest() { # tool → PUB_PR_DEST (PUB_PR_URL을 읽는다)
   PUB_PR_DEST="$(jq -r '.base // "" | tostring' <<<"$PUB_OUT" 2>/dev/null || true)"
   [[ -n "$PUB_PR_DEST" ]] || log "publish: $1 --status gave no base for $PUB_PR_URL; the destination is not verified"
 }
-pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. guard pr_tool → origin bitbucket.org면 REST API → 그 밖은 gh. 열린 PR이 있으면 그것을 쓴다
-  local branch="$1" base="$2" title="$3" milestone="$4" tool="" origin slug args=() body="$RUN/pr-body.md"
-  PUB_PR_DEST=""
-  [[ "$GUARD_JSON" == null ]] || tool="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
+# 열린 PR 조회(#997: publish_runner의 원격 브랜치 충돌 판정도 쓴다). guard pr_tool → origin bitbucket.org면 REST API → 그 밖은 gh.
+pub_find_pr() { # branch → PUB_PR_URL(없으면 빈 값)·PUB_PR_DEST(Bitbucket·gh)·PUB_TOOL·PUB_BB_SLUG. 조회가 실패하면 PUB_FAIL을 남기고 1
+  local branch="$1" origin
+  PUB_PR_URL="" PUB_PR_DEST="" PUB_TOOL="" PUB_BB_SLUG=""
+  [[ "$GUARD_JSON" == null ]] || PUB_TOOL="$(jq -r '.pr_tool // ""' <<<"$GUARD_JSON")"
   origin="$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)"
-  if [[ -n "$tool" ]]; then
-    pub_step "PR lookup" pub_in_repo "$tool" --list-open || return 1
+  if [[ -n "$PUB_TOOL" ]]; then
+    pub_step "PR lookup" pub_in_repo "$PUB_TOOL" --list-open || return 1
     PUB_PR_URL="$(jq -r --arg b "$branch" 'select(.head? == $b) | .url // empty' <<<"$PUB_OUT" 2>/dev/null | head -n 1 || true)"
-    [[ -z "$PUB_PR_URL" ]] || { pub_tool_dest "$tool"; return 0; }
+  elif [[ "$origin" =~ ^([a-z+]+://)?([^@/]+@)?bitbucket\.org[:/] ]]; then
+    PUB_BB_SLUG="$(repo_slug "$origin")"
+    PUB_BB_SLUG="${PUB_BB_SLUG#bitbucket.org/}"
+    pub_step "PR lookup" bb_api GET "$PUB_BB_SLUG/pullrequests?q=$(jq -rn --arg b "$branch" '"source.branch.name=\"\($b)\" AND state=\"OPEN\"" | @uri')" || return 1
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.values[0] // {} | [(.links.html.href // ""), (.destination.branch.name // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
+  else
+    pub_step "PR lookup" pub_in_repo gh pr list --head "$branch" --state open --json url,baseRefName || return 1
+    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.[0] // {} | [(.url // ""), (.baseRefName // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
+  fi
+}
+pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열린 PR이 있으면 그것을 쓰고, 없으면 pub_find_pr가 고른 도구로 만든다
+  local branch="$1" base="$2" title="$3" milestone="$4" args=() body="$RUN/pr-body.md"
+  pub_find_pr "$branch" || return 1
+  if [[ -n "$PUB_PR_URL" ]]; then
+    [[ -z "$PUB_TOOL" ]] || pub_tool_dest "$PUB_TOOL"
+    return 0
+  fi
+  if [[ -n "$PUB_TOOL" ]]; then
     args=(--ready)
     [[ -z "$base" ]] || args+=(--base "$base")
-    pub_step "PR create" pub_in_repo "$tool" "${args[@]}" --title "$title" --body-file "$body" || return 1
-  elif [[ "$origin" =~ ^([a-z+]+://)?([^@/]+@)?bitbucket\.org[:/] ]]; then
-    slug="$(repo_slug "$origin")"
-    slug="${slug#bitbucket.org/}"
-    pub_step "PR lookup" bb_api GET "$slug/pullrequests?q=$(jq -rn --arg b "$branch" '"source.branch.name=\"\($b)\" AND state=\"OPEN\"" | @uri')" || return 1
-    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.values[0] // {} | [(.links.html.href // ""), (.destination.branch.name // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
-    [[ -z "$PUB_PR_URL" ]] || return 0
-    pub_step "PR create" bb_api POST "$slug/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
+    pub_step "PR create" pub_in_repo "$PUB_TOOL" "${args[@]}" --title "$title" --body-file "$body" || return 1
+  elif [[ -n "$PUB_BB_SLUG" ]]; then
+    pub_step "PR create" bb_api POST "$PUB_BB_SLUG/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
       '{title: $t, description: $d, source: {branch: {name: $s}}, close_source_branch: false} + (if $b == "" then {} else {destination: {branch: {name: $b}}} end)')" || return 1
     IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '[(.links.html.href // ""), (.destination.branch.name // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
     return 0
   else
-    pub_step "PR lookup" pub_in_repo gh pr list --head "$branch" --state open --json url,baseRefName || return 1
-    IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.[0] // {} | [(.url // ""), (.baseRefName // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
-    [[ -z "$PUB_PR_URL" ]] || return 0
     [[ -z "$base" ]] || args+=(--base "$base")
     args+=(--head "$branch" --title "$title" --body-file "$body")
-    [[ -z "$milestone" ]] || args+=(--milestone "$milestone")
+    # 저장소에 열린 마일스톤이 없으면(조회 실패 포함, 원인은 publish-git.log) 마일스톤 없이 연다(#997).
+    if [[ -n "$milestone" ]]; then
+      if pub_step "milestone lookup" pub_in_repo gh api --paginate "repos/{owner}/{repo}/milestones?state=open&per_page=100" \
+        && jq -se --arg m "$milestone" 'any(.[][]?; .title? == $m)' <<<"$PUB_OUT" >/dev/null 2>&1; then
+        args+=(--milestone "$milestone")
+      else
+        PUB_FAIL=""
+        pub_note "milestone '$milestone' not found; opened without it"
+      fi
+    fi
     pub_step "PR create" pub_in_repo gh pr create "${args[@]}" || return 1
   fi
   PUB_PR_URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$PUB_OUT" | tail -n 1 || true)"
   # gh pr create·pr_tool은 대상을 출력하지 않는다 — 만든 PR을 다시 읽는다. 읽지 못하면 막지 않고 미검증으로 둔다.
   [[ -n "$PUB_PR_URL" ]] || return 0
-  if [[ -n "$tool" ]]; then
-    pub_tool_dest "$tool"
+  if [[ -n "$PUB_TOOL" ]]; then
+    pub_tool_dest "$PUB_TOOL"
   elif pub_step "PR destination" pub_in_repo gh pr view "$PUB_PR_URL" --json baseRefName; then
     PUB_PR_DEST="$(jq -r '.baseRefName // ""' <<<"$PUB_OUT" 2>/dev/null || true)"
   else
@@ -3028,10 +3049,41 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. guard
     PUB_FAIL=""
   fi
 }
+# 원격 브랜치 충돌(#997): ls-remote가 실패하면 판정하지 않는다(push가 같은 원인이면 기존 사유로 멈춘다).
+# 원격 SHA가 로컬에 없으면 HEAD의 조상일 수 없으므로 fetch하지 않는다.
+pub_remote_free() { # branch → 0이면 원격에 없거나 HEAD의 조상(일반 push가 된다), 1이면 HEAD의 조상이 아닌 원격 브랜치가 있다
+  local out sha
+  out="$(pub_git ls-remote --exit-code origin "refs/heads/$1" 2>>"$RUN/publish-git.log")" || return 0
+  sha="$(awk -v r="refs/heads/$1" '$2 == r { print $1; exit }' <<<"$out")"
+  [[ -n "$sha" ]] || return 0
+  git -C "$REPO" merge-base --is-ancestor "$sha" HEAD 2>/dev/null
+}
+pub_pick_branch() { # branch → PUB_BRANCH. 열린 PR이 없는 충돌이면 -2…-9 중 push할 수 있는 첫 이름, 멈춰야 하면 PUB_FAIL을 남기고 1
+  local cur="$1" n cand num=""
+  PUB_BRANCH="$cur"
+  ! pub_remote_free "$cur" || return 0
+  pub_find_pr "$cur" || return 1
+  if [[ -n "$PUB_PR_URL" ]]; then
+    [[ ! "$PUB_PR_URL" =~ ([0-9]+)/*$ ]] || num="#${BASH_REMATCH[1]} "
+    PUB_FAIL="remote branch $cur already exists, is not an ancestor of HEAD, and has open pull request ${num}($PUB_PR_URL); not pushing over it"
+    PUB_PR_URL="" PUB_PR_DEST=""
+    return 1
+  fi
+  for n in 2 3 4 5 6 7 8 9; do
+    cand="$cur-$n"
+    git check-ref-format --branch "$cand" >/dev/null 2>&1 || continue
+    ! git -C "$REPO" show-ref --verify --quiet "refs/heads/$cand" || continue
+    pub_remote_free "$cand" || continue
+    PUB_BRANCH="$cand"
+    return 0
+  done
+  PUB_FAIL="remote branch $cur already exists and is not an ancestor of HEAD, and $cur-2 to $cur-9 are taken too; not pushing over them"
+  return 1
+}
 publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
   local policy="$1" base="$RV_BASE" pv pub_branch="" pub_title="" pub_body="" pub_msg="" pub_milestone=""
   local start_head checkpoints cur up="" point c squash="" dirty="" old tree new step prefix="" sec decisions="" parent=()
-  PUB_PR_URL="" PUB_FAIL=""
+  PUB_PR_URL="" PUB_FAIL="" PUB_NOTES="[]"
   : >"$RUN/publish-git.log"
   # (a) 출력 검증: 브랜치 이름·base·guard 접두어는 git을 건드리기 전에 본다.
   pv="$(jq -r 'if ([.summary, .branch, .title, .body, .commit_message, .milestone] | all(type == "string"))
@@ -3094,7 +3146,16 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
     fp_invalidate
     log "publish $([[ -n "$squash" ]] && echo "squashed the checkpoint commits into" || echo committed) ${new:0:12} on $cur"
   fi
-  # (e) 일반 push. force push는 하지 않는다.
+  # (e) 일반 push. force push는 하지 않는다. 원격에 HEAD의 조상이 아닌 같은 이름 브랜치가 있고 열린 PR이 없으면(#997)
+  # 접미사 이름으로 로컬 브랜치를 옮겨 push한다 — 원격 브랜치는 지우거나 덮지 않는다. direct가 base로 push할 때는 옮기지 않는다.
+  if [[ "$policy" != direct || "$cur" != "$base" ]]; then
+    pub_pick_branch "$cur" || { pub_fail "$PUB_FAIL"; return 1; }
+    if [[ "$PUB_BRANCH" != "$cur" ]]; then
+      pub_step rename pub_git branch -m "$cur" "$PUB_BRANCH" || { pub_fail "$PUB_FAIL"; return 1; }
+      pub_note "remote branch $cur exists and is not an ancestor of HEAD; pushed as $PUB_BRANCH"
+      cur="$PUB_BRANCH"
+    fi
+  fi
   pub_step push pub_git push -q -u origin "refs/heads/$cur:refs/heads/$cur" || { pub_fail "$PUB_FAIL"; return 1; }
   [[ "$policy" != direct ]] || return 0
   pub_pr_body "$pub_body" "$2" "$3"
@@ -3255,9 +3316,9 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
       log "issue: no commit of this run references $is_pat"
     fi
   fi
-  save_baseline --have-head '.head = $h | .branch = $b | .publish = {pr_url: $u, branch: $b, problems: $p, pushed_at: $t}
+  save_baseline --have-head '.head = $h | .branch = $b | .publish = {pr_url: $u, branch: $b, problems: $p, pushed_at: $t, notes: $n}
     | if $rb == "" then . else .publish.base = $rb | .publish.destination = (if $pd == "" then null else $pd end) end'"$rv_filter" --arg t "$(now_utc)" \
-    --arg h "$head_now" --arg u "$pr_url" --arg rb "${run_base:-}" --arg pd "$pr_dest" ${rv_args[@]+"${rv_args[@]}"} \
+    --argjson n "$PUB_NOTES" --arg h "$head_now" --arg u "$pr_url" --arg rb "${run_base:-}" --arg pd "$pr_dest" ${rv_args[@]+"${rv_args[@]}"} \
     --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD)" --argjson p "$problems"
   if [[ "$problems" == "[]" ]]; then
     # 이슈에 PR을 잇고(Jira는 원격 링크) pr-open으로 표시한다. 실패해도 log만 남긴다.
