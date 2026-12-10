@@ -761,8 +761,9 @@ assert got == ("needs_human", "approval", "승인 대기 · 사람 판단", "202
 ' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-a9" || fail "an awaiting_approval card needs a person and carries the runner run id"
 BAF9="$TEST_TMP/baf-a9"
 mkdir -p "$BAF9/runs/repo-x/20261203T000000Z-42" "$BAF9/home" "$BAF9/repo"
-jq -n --arg r "$BAF9/repo" '{run_id:"20261203T000000Z-42", workflow:"bug-fix", repo:$r, request:"fix crash", status:"waiting_approval", node:"approval",
-  started_at:"2026-12-03T00:00:00Z", presented_at:"2026-12-03T00:00:00Z"}' >"$BAF9/runs/repo-x/20261203T000000Z-42/state.json"
+BAF9_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+jq -n --arg r "$BAF9/repo" --arg now "$BAF9_NOW" '{run_id:"20261203T000000Z-42", workflow:"bug-fix", repo:$r, request:"fix crash", status:"waiting_approval", node:"approval",
+  started_at:$now, presented_at:$now}' >"$BAF9/runs/repo-x/20261203T000000Z-42/state.json"
 BAF9_OUT="$(env -u CLAUDE_CONFIG_DIR HARNESS_METRICS_DIR="$BAF9" HARNESS_CLAUDE_PROJECTS_DIR="$BAF9/projects" HOME="$BAF9/home" \
   BOARD_CLAUDE_PROFILE_GLOBS="$BAF9/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh")"
 assert_eq "20261203T000000Z-42|needs_human" "$(jq -r '.items[] | select(.kind == "runner") | "\(.run_id)|\(.state)"' <<<"$BAF9_OUT")" "a workflow runner item carries its run id"
