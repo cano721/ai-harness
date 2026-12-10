@@ -476,3 +476,10 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi
+# 원문 근거 재진술·외부 증거(#967): FAKE_BRIEF_EXTRA(JSON 객체)가 Brief 출력 위를 덮는다(키가 null이면 그 키를 지운다 — 두 필드가 없는 예전 출력).
+# FAKE_BRIEF_EXTRA_REWRITE가 있으면 러너가 다시 요청한 Brief(Revise it with this feedback)에는 그 값을 대신 덮는다.
+if [[ "$node" == brief && -n "${FAKE_BRIEF_EXTRA:-}" ]]; then
+  over="$FAKE_BRIEF_EXTRA"
+  [[ -n "${FAKE_BRIEF_EXTRA_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over="$FAKE_BRIEF_EXTRA_REWRITE"
+  jq --argjson o "$over" '. + $o | with_entries(select(.value != null))' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
