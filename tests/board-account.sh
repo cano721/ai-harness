@@ -1106,13 +1106,6 @@ assert_eq "true|on|true|HM_STATUSLINE_ACCOUNT" "$(as_sl)" "config 1 keeps the ac
 rm -rf "$AS_SL_DIR"; rm -f "$AS_DATA/config"
 pass "B1 the account view reports the statusline account state"
 
-# B2(#912): 개인 탭의 '상태 표시줄에 지금 계정 보이기' 행과 꺼짐 안내 문구.
-AS_TPL="$(<"$ROOT/scripts/board/template.html")"
-assert_contains "$AS_TPL" "set-x-statusline" "the template has the statusline row id"
-assert_contains "$AS_TPL" "상태 표시줄에 지금 계정 보이기" "the template names the statusline row"
-assert_contains "$AS_TPL" "상태 표시줄 shim(runner-statusline.sh)이 꺼져 있어 보이지 않습니다" "the template explains the shim is off"
-pass "B2 the personal tab has the statusline account row"
-
 # #1047 계정 자동 전환 판정은 5시간(session) 사용량과 주간(session 아닌 창 최댓값) 사용량을 따로 본다.
 # shellcheck disable=SC2016  # as_model·as_cfg_set은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
 {
@@ -1289,6 +1282,13 @@ as_run || fail "runner run"
 assert_eq "1900000000" "$(jq -r '.primary_resets_at' "$AS_STATE")" "the remembered primary reset time is the 5-hour window's"
 pass "W14 primary_resets_at prefers the 5-hour reset"
 }
+
+# B2(#912): 개인 탭의 '상태 표시줄에 지금 계정 보이기' 행과 꺼짐 안내 문구.
+AS_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$AS_TPL" "set-x-statusline" "the template has the statusline row id"
+assert_contains "$AS_TPL" "상태 표시줄에 지금 계정 보이기" "the template names the statusline row"
+assert_contains "$AS_TPL" "상태 표시줄 shim(runner-statusline.sh)이 꺼져 있어 보이지 않습니다" "the template explains the shim is off"
+pass "B2 the personal tab has the statusline account row"
 
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
