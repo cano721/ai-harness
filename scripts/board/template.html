@@ -4628,12 +4628,12 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const acc = el('section', 'ds-stack'); acc.append(el('h2', 'ds-label b-sechead', '계정'));
     acc.append((X.accounts || []).length ? rows : empty(...T.empty));
     out.push(acc);
-    const KIND = { switch: '전환', manual: '직접 전환', resume: '재개', resume_skip: '재개 건너뜀', owner_copy: '복사 후 계속', owner_copy_skip: '복사 후 계속 건너뜀', defer: '전환 미룸', skip: '건너뜀' };
+    const KIND = { switch: '전환', manual: '직접 전환', resume: '재개', resume_skip: '재개 건너뜀', owner_copy: '복사 후 계속', owner_copy_skip: '복사 후 계속 건너뜀', defer: '전환 미룸', skip: '건너뜀', bg_move: '위임 세션 옮김', bg_move_skip: '위임 세션 옮기지 못함' };
     const hist = el('section', 'ds-stack'); const hh = el('h2', 'ds-label b-sechead', '최근 전환·재개'); hh.append(count((X.history || []).length, null, '건')); hist.append(hh);
     if ((X.history || []).length) {
       const ul = el('ul', 'ds-stack');
       for (const h of X.history) {
-        const what = h.kind === 'switch' ? `${h.from || '알 수 없는 계정'} → ${h.to}` : ['resume', 'resume_skip', 'owner_copy', 'owner_copy_skip'].includes(h.kind) ? `터미널 ${String(h.terminal || '').slice(-6)}${h.continued === false ? ' (이어지지 않음)' : ''}` : h.to || h.account || '';
+        const what = h.kind === 'switch' ? `${h.from || '알 수 없는 계정'} → ${h.to}` : ['resume', 'resume_skip', 'owner_copy', 'owner_copy_skip'].includes(h.kind) ? `터미널 ${String(h.terminal || '').slice(-6)}${h.continued === false ? ' (이어지지 않음)' : ''}` : ['bg_move', 'bg_move_skip'].includes(h.kind) ? `${h.name || '이름 없는 세션'} · 런 ${String(h.run || '').slice(-6)}${h.node ? ` · ${h.node}` : ''}${h.new_session ? ` → ${String(h.new_session).slice(0, 8)}` : ''}` : h.to || h.account || '';
         ul.append(el('li', 'ds-caption', `${ago(h.at)} · ${KIND[h.kind] || h.kind} · ${what}${h.reason ? ` (${h.reason})` : ''}`));
       }
       hist.append(ul);

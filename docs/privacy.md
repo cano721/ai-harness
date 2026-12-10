@@ -38,8 +38,8 @@ ai-harness 보드의 '내 일정' 화면이 무엇을 읽고 어디에 두는지
 | 파일 | 내용 |
 |---|---|
 | `~/.ai-harness/account-switch.json` | 켜기 여부, 기본·보조 계정의 이메일(없으면 Orca 라벨), 임계값. Orca 계정 ID는 저장하지 않습니다(권한 600) |
-| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들, 지난 실행의 현재 계정 ID(직접 전환 감지용)와 직접 전환을 감지한 시각, 기본 계정의 마지막 리셋 시각(권한 600) |
-| `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다 |
+| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들, 지난 실행의 현재 계정 ID(직접 전환 감지용)와 직접 전환을 감지한 시각, 기본 계정의 마지막 리셋 시각, 옮긴 위임 세션 기록(`bg_moves`: 런 id·새 세션 id·세션 이름·작업 폴더, 최근 50개)(권한 600) |
+| `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다. 위임 세션을 옮기면 세션 이름·런 id·멈춘 노드·새 세션 id도 남깁니다 |
 | `~/.ai-harness/account-switch/owner-watch.json` | 확인 창 감시의 처리 기록(전환 id·터미널 핸들별 결과·시도 횟수). 처리에 실패한 터미널은 첫 실패와 마지막 시도 때 화면 끝부분(마지막 20줄, 최대 2000자)을 남깁니다 — 대화 내용이 섞일 수 있어 보드에는 보이지 않습니다(권한 600) |
 | `~/.claude/settings.json`, 계정 폴더마다 `settings.json` | '다른 계정 세션' 확인 창 끄기를 켰을 때만 `env`에 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1"` 하나를 넣습니다. 다른 키와 형식은 그대로 두고, 끄면 이 키만 지웁니다 |
 
