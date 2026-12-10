@@ -146,4 +146,16 @@ pass "board guide lists the second-batch planning skills (#767)"
 assert_contains "$(cat "$ROOT"/changelog.d/767-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#767)" "changelog entry for #767"
 pass "changelog entry for the second-batch planning skills (#767)"
 
+# prototype-kit 표면(#1033): 표면·메뉴 출처는 manifest surfaces를 팀 규칙보다 먼저 보고, 틀은 tokens_mode·package,
+# 메뉴는 menu 데이터 파일에서 만든다. 어느 출처를 썼는지 보고서에 적는다.
+PS2_PKS="$(<"$ROOT/skills/prototype-kit/SKILL.md")"
+for w in "design-surfaces" "--surface" "tokens_mode" "menu\` data file" "surfaces"; do
+  assert_contains "$PS2_PKS" "$w" "prototype-kit surfaces: $w"
+done
+PS2_SURF_LINE="$(grep -n 'design-surfaces' "$ROOT/skills/prototype-kit/SKILL.md" | head -1 | cut -d: -f1)"
+PS2_TEAM_LINE="$(grep -nF '/.ai-harness/skills/prototype-kit.md' "$ROOT/skills/prototype-kit/SKILL.md" | head -1 | cut -d: -f1)"
+[ -n "$PS2_SURF_LINE" ] && [ -n "$PS2_TEAM_LINE" ] && [ "$PS2_SURF_LINE" -lt "$PS2_TEAM_LINE" ] \
+  || fail "prototype-kit reads manifest surfaces before team rules (surfaces=$PS2_SURF_LINE team=$PS2_TEAM_LINE)"
+pass "prototype-kit reads surfaces and menu from the manifest before team rules (#1033)"
+
 finish_tests
