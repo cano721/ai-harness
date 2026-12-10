@@ -249,3 +249,24 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **보안 경계**: 대상 판정은 후보의 메타데이터(작성자·라벨)만 씁니다. 대상이 아닌 이슈는 본문을 쓰지 않고 fetch·라벨·코멘트·러너 호출 없이 처리 기록에 `ignored`(사유)만 남깁니다. 본문은 러너가 데이터 블록으로 읽고 그 안의 지시를 따르지 않습니다. `harness:auto`는 그 라벨을 붙일 수 있는 저장소 권한(GitHub triage 이상)을 허용으로 보고, 누가 붙였는지 타임라인은 확인하지 않습니다 — Jira는 라벨 편집 권한이 넓으니 그 경우 허용 작성자 목록을 쓰세요. 허용 작성자는 바뀌지 않는 식별자로 비교합니다: GitHub는 login, Jira는 보고자 `accountId`(표시 이름은 사용자가 바꿀 수 있고 고유하지 않아 쓰지 않습니다), command 출처는 이슈 객체의 `author_id`(없으면 허용 작성자로 판정하지 않음). 무인 러너는 병합하지 않습니다. 감시는 폴링이며 웹훅은 쓰지 않습니다.
 - **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`을, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
 
+
+<a id="approval-auto-gates"></a>
+
+## approval auto 게이트 (opt-in 자동 수용)
+
+개인 승인 모드가 `HM_APPROVAL=auto`여도 그래프 러너는 아래 두 지점에서 사람을 기다립니다. 저장소가 `.ai-harness/harness.json`에 opt-in 키를 두면, 기계로 확인할 수 있는 근거가 다 맞을 때만 러너가 스스로 받아들입니다. 키는 `start` 때 한 번 읽어 실행 상태의 `.policy`에 고정하므로, 실행 도중 manifest를 바꿔도 그 실행에는 반영되지 않습니다. 타입이 틀린 값은 꺼짐으로 봅니다(#1010).
+
+| 게이트 | 기본 동작 | opt-in 키 (기본 꺼짐) | 자동 수용 조건 (모두 만족) | 기록 위치 |
+|---|---|---|---|---|
+| `baseline_changed` — 러너가 멈춘 뒤 저장소가 바뀜 | 멈춤(`20`). 되돌리거나 `resume --accept-changes` | `baseline.accept_repair_scope`: `true`일 때만 켜짐 | `resume`(플래그 없음) · 노드가 `repair`이고 findings가 있음 · 상태가 `running`이 아님(강제 종료 아님) · HEAD가 저장된 기준점과 같음 · 진행 중인 git 작업 흔적 없음(`MERGE_HEAD`·`CHERRY_PICK_HEAD`·`REVERT_HEAD`·`rebase-merge/`·`rebase-apply/`) · 저장된 기준점 트리가 있음 · 바뀐 파일(이름 바꾸기는 양쪽)이 모두 repair 범위 안. repair 범위는 지금 findings가 인용한 파일 경로(`evidence: src/a.sh:3` 등, `dir/`이면 그 아래 전부) ∪ 직전 실패 검사 명령(`repair_checks`)에 나온 경로 ∪ 이 실행이 시작 HEAD부터 기준점까지 이미 바꾼 파일(리뷰를 거친 Brief 구현 변경) | state `.auto_accepted[]`(`rule`·`node`·`at`·`files`)와 `.baseline_accepted[]`의 `rule` · progress.log `auto-accepted ... by rule baseline.accept_repair_scope` · 최종 보고 `; auto-accepted: ...` |
+| `ui_unverified` — 실제 앱에서 화면을 검증하지 못함 | `user_decision`에서 멈춤 | `ui_review.accept_substitute`: 대체 렌더 종류 문자열(예: `"storybook"`) 또는 문자열 배열 | `ui_review`가 그 시나리오를 `substitute: {kind, diff}`로 기록 · `kind`가 허용 목록 안 · `diff == 0` · 캡처 파일이 증거 폴더에 실제로 있음 · 나머지 화면 검증 판정(기록 수·엔진·발견 없음)도 통과 | state `.ui_review.substitute_accepted[]`·`.auto_accepted[]`(`rule`·`node`·`at`·`scenarios`) · progress.log `auto-accepted substitute renders by rule ui_review.accept_substitute` · 최종 보고 · PR 본문 `실제 앱 미검증 범위: <시나리오> (<종류>, 차이 0)` |
+
+- **범위 밖이면 멈춤**: 기준점 opt-in이 켜져 있어도 범위 밖 파일이 하나라도 있으면 지금처럼 `baseline_changed`로 멈추고, 메시지와 `baseline-changes.txt`에 `outside the repair scope: <파일들>`을 적습니다. 다른 조건(HEAD 이동 등) 때문에 받지 못했으면 기존 메시지 끝에 `auto-accept skipped: <이유>`를 붙입니다.
+- **차이가 있으면 멈춤**: 대체 렌더에 차이가 있거나(`diff != 0`), 허용되지 않은 종류거나, opt-in이 꺼진 저장소에서 대체 렌더를 기록하면 그 시나리오는 미검증이고 지금처럼 `ui_unverified → user_decision`으로 갑니다. repair로 보내지 않습니다.
+- **꺼져 있으면 그대로**: 키가 없으면 두 게이트의 메시지·동작은 opt-in 이전과 같습니다. 끝난 실행, publish 이후 노드, `approve` 대기, `re_review`·`user_decision`에서 멈춘 실행은 opt-in과 관계없이 자동 수용하지 않습니다.
+
+```json
+// .ai-harness/harness.json
+"baseline": { "accept_repair_scope": true },
+"ui_review": { "accept_substitute": ["storybook"] }
+```
