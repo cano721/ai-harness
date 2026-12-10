@@ -482,6 +482,19 @@ for _ in $(seq 1 20); do pgrep -g "$TIMEOUT_ORPHAN_PGID" sleep >/dev/null || bre
 TIMEOUT_ORPHAN_SLOW="$(pgrep -g "$TIMEOUT_ORPHAN_PGID" -l sleep || true)"
 [ -z "$TIMEOUT_ORPHAN_SLOW" ] || { pkill -g "$TIMEOUT_ORPHAN_PGID" || true; pkill -f 'sleep 7342' || true; fail "hm_run_with_timeout leaves no grace sleep behind after a timeout (left: $TIMEOUT_ORPHAN_SLOW)"; }
 pass "hm_run_with_timeout leaves no orphan sleep after a normal exit or a timeout"
+# 감시 서브셸이 `sleep 10 &`와 `s=$!` 사이에 TERM을 받으면 $s가 이전 sleep이라 유예 sleep이 고아로 남는다(#1076).
+# 경합은 확률적(타임아웃당 약 5%)이라 한 번으로는 놓친다 — 20번 반복해 같은 프로세스 그룹의 잔여 sleep으로 판정한다.
+# shellcheck disable=SC2016
+printf 'source "%s/scripts/lib.sh"\nps -o pgid= -p $$ | tr -d " " >"%s/timeout-race.pgid"\nfor _ in $(seq 1 20); do hm_run_with_timeout 0.2 sleep 7344; echo $?; done\n' \
+  "$ROOT" "$TEST_TMP" >"$TEST_TMP/timeout-race.sh"
+perl -e 'setpgrp(0,0); exec @ARGV' /bin/bash "$TEST_TMP/timeout-race.sh" >"$TEST_TMP/timeout-race.out" 2>/dev/null </dev/null
+assert_eq "20" "$(grep -c '^143$' "$TEST_TMP/timeout-race.out")" "hm_run_with_timeout reports 143 on all 20 timeouts"
+assert_eq "20" "$(wc -l <"$TEST_TMP/timeout-race.out" | tr -d ' ')" "hm_run_with_timeout printed one exit code per timeout"
+TIMEOUT_RACE_PGID="$(<"$TEST_TMP/timeout-race.pgid")"
+for _ in $(seq 1 20); do pgrep -g "$TIMEOUT_RACE_PGID" sleep >/dev/null || break; sleep 0.1; done
+TIMEOUT_RACE_LEFT="$(pgrep -g "$TIMEOUT_RACE_PGID" -l sleep || true)"
+[ -z "$TIMEOUT_RACE_LEFT" ] || { pkill -g "$TIMEOUT_RACE_PGID" || true; pkill -f 'sleep 7344' || true; fail "hm_run_with_timeout leaves no grace sleep behind across 20 timeouts (left: $TIMEOUT_RACE_LEFT)"; }
+pass "hm_run_with_timeout leaves no grace sleep behind across 20 timeouts"
 HARNESS_METRICS_DIR="$DIGEST_DATA" HM_HARVEST_SESSION_THRESHOLD=0 HM_HARVEST_CORRECTION_THRESHOLD=0 \
   HM_HARVEST_ERROR_THRESHOLD=0 HM_HARVEST_GUARD_THRESHOLD=0 HM_HARVEST_PERMISSION_THRESHOLD=0 \
   HM_HARVEST_INSIGHT_THRESHOLD=2 HM_HARVEST_INSIGHT_SESSION_THRESHOLD=1 \
