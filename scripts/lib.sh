@@ -75,16 +75,18 @@ hm_run_with_timeout() {
   pid=$!
   # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
   (
-    s=""
-    trap 'kill "$s" 2>/dev/null; exit 0' TERM
-    sleep "$secs" & s=$!; wait "$s"
+    sleep "$secs" & wait $!
     kill -TERM "$pid" 2>/dev/null
-    sleep 10 & s=$!; wait "$s"
+    sleep 10 & wait $!
     kill -KILL "$pid" 2>/dev/null
   ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
-  kill "$watchdog" 2>/dev/null || true
+  # 서브셸 trap으로 sleep을 끄면 `sleep &` 직후에 온 신호가 갓 띄운 sleep을 놓친다(#1076). 서브셸을 멈춰
+  # 더 fork하지 못하게 한 뒤 그 자식을 모두 끄고 서브셸을 끈다 — 신호가 언제 와도 남는 sleep이 없다.
+  kill -STOP "$watchdog" 2>/dev/null || true
+  pkill -KILL -P "$watchdog" 2>/dev/null || true
+  kill -KILL "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
   return "$rc"
 }
