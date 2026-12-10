@@ -1,7 +1,9 @@
 name: test
 
 on:
+  # 작업 브랜치는 pull_request 이벤트로 한 번만 돈다. push는 main·develop만(같은 커밋 이중 실행 방지).
   push:
+    branches: [main, develop]
   pull_request:
 
 permissions:
