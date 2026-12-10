@@ -946,6 +946,11 @@ done
 # C7: 깨진 JSON
 am_on i983-base i983-c7 && printf '{"managed_files":\n' >"$AM_REPO/.ai-harness/harness.json"
 assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c7)")" "a broken head manifest needs a person"
+# C8: 손으로 고친 생성물의 해시만 새로 적는 PR(파일은 그대로)은 sync 보호를 끄므로 막는다
+am_on i983-base i983-hand && printf 'echo hand\n' >"$AM_REPO/$AM_X" && am_commit i983-hand >/dev/null
+git -C "$AM_REPO" update-ref refs/remotes/origin/i983-hand i983-hand
+am_on i983-hand i983-c8 && am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\""
+assert_eq "manifest_hash_changed_without_file:$AM_X" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/i983-hand --scope issue --head "$(am_commit i983-c8)" --acceptance "$AM_ACC" --result improved)" "a hash-only change for an untouched file is refused"
 # 항목 값이 객체가 아니면 정규화가 실패하므로 막는다
 am_on i983-base i983-scalar && am_manifest ".managed_files[\"$AM_X\"] = \"x\""
 assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-scalar)")" "a non-object managed entry needs a person"

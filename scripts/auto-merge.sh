@@ -320,7 +320,7 @@ protected_path() { # path → 0이면 금지
 # issue PR이 harness.json을 바꿀 때의 예외(#983). managed_files 항목의 content_sha256·template_version만 바뀌었고
 # 바뀐 항목마다 기록 해시가 head 파일과 같으면 통과한다. 그 밖의 키·항목 추가/삭제·깨진 JSON은 보호 경로로 막는다.
 issue_manifest_ok() { # repo base head → 실패하면 사유 출력, 종료 코드 1
-  local repo="$1" base="$2" head="$3" base_json="" head_json="" key="" want=""
+  local repo="$1" base="$2" head="$3" base_json="" head_json="" key="" want="" fork="" fork_json=""
   local norm='.managed_files = ((.managed_files // {}) | map_values(del(.content_sha256, .template_version)))'
   base_json="$(base_manifest "$repo" "$base")" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
   head_json="$(git -C "$repo" show "$head:.ai-harness/harness.json" 2>/dev/null)" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
@@ -332,6 +332,16 @@ issue_manifest_ok() { # repo base head → 실패하면 사유 출력, 종료 �
     [[ -n "$want" && "$want" == "$(blob_sha256 "$repo" "$head:$key" 2>/dev/null)" ]] || { echo "manifest_hash_mismatch:$key"; return 1; }
   done <<<"$(jq -rn --argjson a "$base_json" --argjson b "$head_json" \
     '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[] | select($x[.key] != .value) | .key')"
+  # 해시만 바꾸고 파일은 그대로 두면 손으로 고친 생성물이 "기록과 같음"으로 바뀌어 sync 보호가 꺼진다.
+  # 이 PR이 바꾼 항목(분기점 manifest 대비)은 그 파일도 이 PR에서 바뀌어야 한다.
+  fork="$(git -C "$repo" merge-base "$base" "$head" 2>/dev/null)" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
+  fork_json="$(base_manifest "$repo" "$fork")" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    git -C "$repo" diff --quiet "$fork" "$head" -- "$key" 2>/dev/null && { echo "manifest_hash_changed_without_file:$key"; return 1; }
+  done <<<"$(jq -rn --argjson a "$fork_json" --argjson b "$head_json" \
+    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[] | select(($x[.key].content_sha256 // null) != .value.content_sha256) | .key')"
+  return 0
 }
 
 # issue PR 내용 판정. 수용 기준 대조는 러너 결과(state·Brief 대응표)로 issue-auto가 계산해 넘긴 값이다. 크기 상한은 기본으로 없고,
