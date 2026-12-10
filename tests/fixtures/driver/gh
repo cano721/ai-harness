@@ -8,6 +8,19 @@ scenario="${FAKE_SCENARIO:-ok}"
 #   저장소 설정(허용 병합 방식): FAKE_MERGE_METHODS=all|merge_only|squash_only|rebase_only|unknown|denied (기본 all)
 #   릴리스(rel_* 시나리오): gh release create는 태그를 원격(bare)에 push하고, pr merge는 원격 main을 릴리스 브랜치 head로 옮긴다.
 #   rel_release_fail은 release create가 실패한다. gh run list는 FAKE_RUN_STATUS(completed:success 기본)를 답한다.
+# 이슈 만들기(#1070): FAKE_ISSUE_LOG가 있으면 label list(빈 목록)·label create·issue create(주소 하나)를 받고 인자를 그 파일에,
+#   issue create의 --body-file 내용을 <FAKE_ISSUE_LOG>.body에 남긴다.
+if [[ -n "${FAKE_ISSUE_LOG:-}" ]]; then
+  case "${1:-} ${2:-}" in
+    "label list") echo '[]'; exit 0 ;;
+    "label create") printf 'label %s\n' "${3:-}" >>"$FAKE_ISSUE_LOG"; exit 0 ;;
+    "issue create")
+      printf '%s\n' "$*" >>"$FAKE_ISSUE_LOG"
+      prev=""
+      for a in "$@"; do [[ "$prev" != --body-file ]] || cp "$a" "$FAKE_ISSUE_LOG.body"; prev="$a"; done
+      echo "https://github.com/acme/app/issues/91"; exit 0 ;;
+  esac
+fi
 if [[ "${1:-}" == release ]]; then
   printf 'gh release %s\n' "${*:2}" >>"$FAKE_LOG"
   [[ "${2:-}" == create ]] || exit 64
