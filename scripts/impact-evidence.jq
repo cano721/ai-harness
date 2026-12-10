@@ -71,3 +71,25 @@ def evidence($h):
          end) as $r
       | $x | del(.before.candidates, .before.window.candidates, .after.candidates) | . + {result: $r}))
   | .assessment = assessment;
+
+# 리포트의 대조군 보조 표(#872). compare --control의 control을 표시 줄·경고 한 줄·null로 바꾼다.
+# 대조군은 작업 종류가 달라 판정에 넣지 않는다. 줄은 대상이 쓴 모델만, 이름 순이다.
+def control_metric_labels:
+  [{key: "minutes_median", label: "세션 시간 (분, 중앙값)"},
+   {key: "task_hours_median", label: "이슈 1건 작업 시간 (시간, 중앙값)"},
+   {key: "corrections_per_session", label: "세션당 교정"}];
+
+def control_view:
+  (.control // null) as $c
+  | if $c == null then null
+    elif $c.warning != null then
+      {warning: "대조군 세션이 \($c.sessions)개라 기준 \($c.threshold)개보다 적어 대조군과 비교하지 않았어요."}
+    else
+      {since: $c.since, until: $c.until, sessions: $c.sessions, projects: $c.projects,
+       rows: [($c.models // {}) | to_entries | sort_by(.key)[]
+         | select((.value.target.sessions // 0) > 0)
+         | .key as $m | .value as $v
+         | control_metric_labels[]
+         | {label: "\(.label) · \($m)", target: ($v.target[.key] // null), control: ($v.control[.key] // null),
+            diff: (if $v.diff == null then null else ($v.diff[.key] // null) end), low_sample: ($v.diff == null)}]}
+    end;
