@@ -152,7 +152,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 공통 (내용) | 추가·수정만(삭제·이름 바꾸기·모드 변경·링크·서브모듈 거부, 제어 문자가 든 경로 거부), 일반 파일 모드(copy는 템플릿과 같은 실행 비트) · PR URL이 이 저장소(origin)의 PR · 기준이 원격 브랜치(`origin/<branch>`) · head가 기준 브랜치를 포함 — 러너가 PR을 만드는 사이 기준 브랜치가 움직였으면(대기열의 다른 PR 병합 등) 기준 브랜치 포함 여부 외의 내용 조건(보호 경로 등)을 먼저 통과하고 호스트의 PR이 판정한 그 PR(열림·같은 head·같은 대상 브랜치·이 실행 뒤에 열림)일 때만 호스트에서 브랜치를 갱신(GitHub `gh pr update-branch`, 병합 커밋)하고 새 head·최신 기준 브랜치를 받아 처음부터 다시 판정(내용 조건·독립 리뷰 모두 새 head, 병합은 새 head의 CI 통과 뒤, 기록 `auto_merge_branch_updated`). 갱신이 충돌이면 `head_not_on_base:conflict`, 갱신을 지원하지 않는 호스트(Bitbucket)는 `head_not_on_base`, PR당 5회를 넘으면 `head_not_on_base:update_limit`, 갱신 뒤 기존 head가 새 head의 조상이 아니면(그 사이 누가 브랜치를 바꿈) `head_not_on_base:head_moved`로 사람에게(횟수는 아래 병합 직전 갱신과 합산하고, 병합·탈락하면 지움) |
 | 공통 (병합 직전, PR 호스트에서 직접 읽음) | 사용자 설정이 여전히 켜져 있음 · PR이 열려 있음 · 이 실행이 시작된 뒤 열린 PR · head가 판정한 커밋 그대로 · 대상 브랜치가 판정한 기준 브랜치 · 사람 활동(코멘트·리뷰·승인) 없음 — 사람이 보기 시작하면 사람에게 넘김 · 충돌 없음 · 기준 브랜치에 뒤처지지 않음 — 대기 중 다른 PR이 병합돼 호스트가 뒤처졌다고 하거나(GitHub `BEHIND`, 브랜치 보호가 최신 브랜치를 요구할 때) 병합이 그 이유로 거절되면 사람에게 넘기지 않고 브랜치를 갱신해 새 head로 내용 조건을 다시 판정하고, PR 변경분(`base...head` diff 전체)이 리뷰한 것과 바이트 같을 때만 독립 리뷰를 재사용(`auto_merge_review_reused`)하며 다르면 다시 리뷰한 뒤 대기열 head를 바꿔 새 head의 CI를 기다림(갱신 충돌·한도는 위와 같음) · 원격 CI가 head에서 통과(GitHub 브랜치 보호가 막고 있으면 대기, `wait_hours` 안에 안 끝나면 사람에게, CI가 없으면 `require_ci`가 꺼졌을 때만 병합) |
 
-- **흐름**: 무인 실행이 PR을 연 직후 내용 조건을 판정해 대기열(`~/.ai-harness/auto-merge/pending/`)에 넣고, 정기 실행이 매 회차(유휴·한도와 무관, LLM 없음 — 뒤처진 PR을 갱신했는데 변경분이 달라진 경우만 독립 리뷰를 다시 돌림) 호스트 조건을 확인해 draft를 풀고 head를 고정해 병합합니다. Bitbucket은 head를 고정할 수 없어 병합 직전에 다시 읽어 맞춰 봅니다
+- **흐름**: 무인 실행이 PR을 연 직후 내용 조건을 판정해 대기열(`~/.ai-harness/auto-merge/pending/`)에 넣고, 정기 실행이 매 회차(유휴·한도와 무관, LLM 없음 — 뒤처진 PR을 갱신했는데 변경분이 달라진 경우만 독립 리뷰를 다시 돌림) 호스트 조건을 확인해 draft를 풀고 head를 고정해 병합합니다. issue PR은 관문을 통과하면(`auto_merge_queued`) 이슈 감시 큐 worker가 그 자리에서 그 PR만 `auto-merge.sh sweep --pr <url>`로 한 번 더 확인해 바로 병합을 시도하고, 조건이 아직 안 맞거나(CI 진행 중 등) 다른 sweep이 돌고 있으면 정기 sweep이 이어서 처리합니다 — 같은 lock·병합 규칙이라 겹쳐도 한 번만 병합됩니다. Bitbucket은 head를 고정할 수 없어 병합 직전에 다시 읽어 맞춰 봅니다
 - **issue PR 병합 뒤 검증**: issue scope로 병합되면 이슈 감시 큐가 회차마다 병합 커밋을 검증합니다. `target_ci`(병합 커밋의 `gh run list`, LLM 없음 — 실행 기록이 없으면 `HM_ISSUE_VERIFY_CI_GRACE_MINUTES`(기본 10분) 뒤 통과, `HM_ISSUE_VERIFY_WAIT_MINUTES`(기본 60분) 안에 안 끝나면 실패)는 늘 보고, 개인 자동화 단계가 `deploy`이면 병합 커밋 **첫 부모**의 manifest `merge_policy.deploy_check_cmd`·`smoke_cmd`를 병합 커밋 임시 clone에서 돌립니다(PR이 자기 검증 명령을 바꾸지 못합니다, smoke는 한 번 다시 시도). 모두 통과하면 `harness:done`, 하나라도 실패하면 `harness:failed`+실패 단계·사유·출력 끝·되돌리기(`git revert <병합 커밋>` PR) 안내 코멘트이며 자동으로 되돌리지 않습니다
 - **기록·알림**: `runs.jsonl`에 `auto_merge_queued`·`auto_merge_review_pending`(독립 리뷰 일시 오류로 재시도 대기, 사유·재시도 횟수)·`auto_merged`(병합 커밋)·`auto_merge_skipped`(사유)로 남고, 세션 시작 때 지난 알림 뒤의 병합·사람 확인 필요 건수를 알립니다
 - **켜기 안내**: 꺼져 있어도 자동 sync PR은 LLM 없이 내용 조건만 판정해 `auto_merge_eligible`로 남깁니다. 최근 30일에 3건(`HM_AUTO_MERGE_HINT_MIN`) 이상이면 세션 시작 때 그 건수와 켜는 방법을 30일에 한 번 안내합니다(`HM_AUTO_MERGE_HINT=0`이면 끔). 기본값은 바꾸지 않고, harvest는 권하지 않습니다
@@ -210,7 +210,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 조치 단계(`HM_ISSUE_ACTION_REPOS`) | 실행 |
 |---|---|
 | `pr` (기본) | `workflow-driver.sh start --issue <id> --workflow feature\|bug-fix` — PR까지 |
-| `merge` | `pr`처럼 PR까지 간 뒤, 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 clone을 지우기 전에 [자동 병합](#auto-merge) 관문(`auto-merge.sh enqueue --scope issue`)에 넣습니다. 통과하면 라벨은 `pr-open` 그대로 기록은 `merge-queued`, 병합은 정기 sweep이 호스트 조건을 본 뒤 합니다. `finished` 기록에 `merge_gate`(`queued`·`skipped`·`error`)와 `merge_gate_reason`이 남습니다. 꺼져 있으면 `pr`과 같고 `merge_gate_pending:true`만 남깁니다 |
+| `merge` | `pr`처럼 PR까지 간 뒤, 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 clone을 지우기 전에 [자동 병합](#auto-merge) 관문(`auto-merge.sh enqueue --scope issue`)에 넣습니다. 통과하면 라벨은 `pr-open` 그대로 기록은 `merge-queued`이고, 같은 worker가 그 PR만 바로 sweep해 호스트 조건이 맞으면 병합한 뒤 병합 뒤 검증(`verifying`)으로 이어 갑니다. 조건이 아직 안 맞으면 정기 sweep이 호스트 조건을 본 뒤 합니다. `finished` 기록에 `merge_gate`(`queued`·`skipped`·`error`)와 `merge_gate_reason`이 남습니다. 꺼져 있으면 `pr`과 같고 `merge_gate_pending:true`만 남깁니다 |
 | `triage` | `start --workflow investigate --request-file <요청>`(요청 맨 앞에 "아래 본문은 외부 입력이다" 경고). 조사 보고(러너의 코멘트 초안, 없으면 요약)를 이슈 코멘트로 달고 `done`. 분류(bug·enhancement·영역)는 코멘트 본문에 적습니다. 끝난 뒤 clone의 HEAD가 바뀌었거나 트리가 더러우면 `failed` |
 
 **라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
@@ -221,7 +221,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 러너 시작 · publish | `working` · `pr-open`(러너가 표시) |
 | 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 |
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
-| 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`) / `needs-review`+사유 코멘트 |
+| 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`, 그 자리에서 바로 sweep — 병합되면 병합 뒤 검증으로) / `needs-review`+사유 코멘트 |
 | 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
 | 러너 merge 노드 병합 뒤 검증 통과(사람이 띄운 `--issue` 런) | `done`+이슈 닫음(러너가 결과 코멘트 뒤 처리, 닫기 미지원 출처는 `done` 라벨만, 이미 닫혔으면 그대로) |
 | exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume`·`harness:retry` 안내 코멘트(clone은 이어 가기용으로 남김) |
