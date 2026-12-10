@@ -154,6 +154,8 @@ case "$command_name" in
       printf 'catalog not found: %s\n' "$catalog" >&2
       exit 2
     }
+    # 카탈로그(templates/managed-files.json)의 source 경로는 플러그인 루트 기준이다.
+    plugin_root="$(cd "$(dirname "$catalog")/.." && pwd -P)"
     level="$(jq -r '.level // ""' "$manifest")"
     integrations="$(jq -c '.integrations // []' "$manifest")"
     stacks="$(jq -c '.stacks // []' "$manifest")"
@@ -202,6 +204,12 @@ case "$command_name" in
             state="untracked"
             action="approval_required"
           elif [[ "$current_sha" == "$baseline" ]]; then
+            state="unchanged"
+            action="refresh"
+          elif [[ "$(jq -r '.mode' <<<"$artifact")" == copy && -f "$plugin_root/$(jq -r '.source' <<<"$artifact")" \
+            && "$current_sha" == "$(sha256_file "$plugin_root/$(jq -r '.source' <<<"$artifact")")" ]]; then
+            # 기록 해시가 낡았어도 원본과 바이트가 같은 copy 생성물은 사람이 고친 것이 아니다(#1030). 생성물을 고치는 PR이
+            # harness.json 해시 줄을 함께 쓰지 않아도 되게 해, 같은 생성물을 고친 PR끼리 그 줄에서 충돌하지 않게 한다.
             state="unchanged"
             action="refresh"
           else

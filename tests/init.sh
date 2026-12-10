@@ -154,4 +154,21 @@ for token in plugin_exports_claude_commands entrypoints '"none"' 'workflow-drive
 done
 pass "harness init documents the entry point location"
 
+
+# #1030 기록 해시가 낡았어도 copy 생성물이 카탈로그 원본과 바이트가 같으면 사람이 고친 파일이 아니다 — 생성물을 고치는 PR이
+# harness.json 해시 줄을 다시 쓰지 않아도 되게 해, 같은 생성물을 고친 PR끼리 그 한 줄에서 충돌하지 않게 한다.
+ST_ROOT="$TEST_TMP/stale-hash"
+ST_PATH=".ai-harness/workflows/feature-delivery-graph.json"
+mkdir -p "$ST_ROOT/.ai-harness/workflows"
+cp "$ROOT/templates/implement-feature/references/feature-delivery-graph.json" "$ST_ROOT/$ST_PATH"
+jq -n --arg p "$ST_PATH" '{project_id:"stale",level:"standard",harness_version:"0.1.0",managed_files:{($p):{content_sha256:"0000",template_version:"0.1.0"}}}' \
+  >"$ST_ROOT/.ai-harness/harness.json"
+ST_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$ST_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq "unchanged|refresh" "$(jq -r --arg p "$ST_PATH" '.items[] | select(.path == $p) | "\(.state)|\(.action)"' <<<"$ST_PLAN")" \
+  "a copy artifact identical to its catalog source is current even when the recorded hash is stale"
+printf '\n' >>"$ST_ROOT/$ST_PATH"
+ST_PLAN="$("$ROOT/scripts/harness-sync-state.sh" plan --root "$ST_ROOT" --catalog "$ROOT/templates/managed-files.json")"
+assert_eq "modified|approval_required" "$(jq -r --arg p "$ST_PATH" '.items[] | select(.path == $p) | "\(.state)|\(.action)"' <<<"$ST_PLAN")" \
+  "a copy artifact that differs from both the recorded hash and its source still needs approval"
+pass "sync plan treats a copy artifact identical to its source as current (#1030)"
 finish_tests
