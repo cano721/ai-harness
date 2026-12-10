@@ -36,8 +36,10 @@
 #     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
-#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 지우고 "already past deliver"와 exit 2로 알린다. 그 확인 뒤에 지난 요청은
-#     러너가 review에 들어설 때 지우고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
+#     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 회수하고 "already past deliver"와 exit 2로 알린다. 러너는 deliver 끝에
+#     요청 수령 마감 표식($RUN/revise-closed)을 만든 뒤 요청을 마지막으로 확인하고, 표식을 본 revise는 요청을 회수한다. 가져가기·회수는
+#     mv라 한쪽만 이기므로 exit 0으로 접수된 요청은 반드시 Brief로 돌아간다(#966). 그래도 review 진입 때 요청이 남아 있으면
+#     리뷰·publish 없이 incomplete로 멈추고 progress.log에 반영되지 않았다는 경고를 남긴다. ps로 러너 시작 시각을 읽지 못하면(샌드박스)
 #     kill -0만으로 살아 있다고 본다. 멈춘 런의 revise는 반영되지 못하고 남은 요청을 새 피드백 앞에 합친다(#505).
 #     review 그래프에는 승인 노드가 없다. blocking finding을 고치는 repair는 같은 승인(또는 HM_APPROVAL=auto)을 받은 뒤에만 시작한다.
 #   - 검증: Brief(review는 수리 범위)에 담겨 함께 승인된 검증 명령을 이 스크립트가 직접 실행해 종료 코드로 판정한다.
@@ -770,6 +772,8 @@ elif [[ -z "$RUN_ID" ]]; then
 fi
 RUN="$RUNS_DIR/$RUN_ID"
 STATE="$RUN/state.json"
+# deliver의 revise 요청 수령 마감 표식(#966). 러너만 만들고 지운다.
+REVISE_CLOSED="$RUN/revise-closed"
 
 state() { jq -r "$1" "$STATE"; }
 # 한 줄짜리 값 여러 개를 jq 한 번에 읽는다(#569): IFS=$'\037' read -r a b <<<"$(state_fields '.a, (.b // "")')".
@@ -1433,26 +1437,31 @@ revise_nodes() {
 }
 
 # 실행 중에 다른 세션이 남긴 revise 요청을 받는다. 받았으면 0.
+# 요청은 mv로 먼저 가져온 뒤 읽는다(#966). revise CLI의 회수(mv)와 둘 중 하나만 이기므로, 회수에 진 CLI는 반영된다고 답해도 된다.
 take_revise_request() {
-  local req="$RUN/revise-request.json"
+  local req="$RUN/revise-request.json" claim="$RUN/revise-request.taken"
   [[ -f "$req" ]] || return 1
-  if ! jq -e '(.feedback | type) == "string"' "$req" >/dev/null 2>&1; then
-    rm -f "$req"
+  mv "$req" "$claim" 2>/dev/null || return 1
+  if ! jq -e '(.feedback | type) == "string"' "$claim" >/dev/null 2>&1; then
+    rm -f "$claim"
     log "ignored a malformed revise request"
     return 1
   fi
-  state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$req"
-  rm -f "$req"
+  state_set '.feedback = $r[0].feedback | .brief_rewrites = 0' --slurpfile r "$claim"
+  rm -f "$claim"
   log "revise requested during $(state .node); returning to the brief"
 }
 
-# deliver가 세션 뒤 요청을 확인한 다음에 쓰인 revise 요청은 아무도 읽지 않는다. review에 들어설 때 지우고 알린다(#505).
+# deliver는 마감 표식($REVISE_CLOSED)을 만든 뒤 요청을 마지막으로 확인한다. 그 뒤 쓰인 요청은 revise CLI가 표식을 보고 회수하므로
+# 정상 경로에서는 review까지 남지 않는다. 그래도 남아 있으면 옛 Brief로 리뷰·publish하지 않고 멈춘다(#505, #966).
+# 요청은 revise-request.dropped로 옮겨 둔다 — 회수에 진 CLI가 그 파일의 id로 "반영되지 않음"을 알 수 있게 지우지 않는다.
 # 파일이 없으면 jq를 부르지 않는다.
-warn_late_revise_request() {
-  local req="$RUN/revise-request.json"
+stop_on_late_revise_request() {
+  local req="$RUN/revise-request.json" dropped="$RUN/revise-request.dropped" fb
   [[ -f "$req" ]] || return 0
-  log "a revise request arrived after deliver ended and was not applied: $(jq -r '.feedback | strings' "$req" 2>/dev/null || true)"
-  rm -f "$req"
+  mv "$req" "$dropped" 2>/dev/null || return 0
+  fb="$(jq -r '.feedback | strings' "$dropped" 2>/dev/null || true)"
+  finish incomplete "a revise request arrived after deliver ended and was not applied (feedback: $fb); review and publish did not run. resume reviews the delivered change without that feedback; start a new run to apply it"
 }
 
 # 작업 트리 전체(미추적 포함, .gitignore 제외)를 트리 객체로. 리뷰한 내용과 publish가 커밋한 내용을 비교한다.
@@ -1783,6 +1792,7 @@ go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이
   state_set "($pre) | .node = \$go_to | .awaiting = null | .history += [{from:\$go_from, outcome:\$go_outcome, to:\$go_to, at:\$go_at}]" \
     --arg go_to "$to" --arg go_from "$from" --arg go_outcome "$outcome" --arg go_at "$(now_utc)" "$@" \
     && GO_NODE="$to"
+  [[ ! -e "$REVISE_CLOSED" ]] || rm -f "$REVISE_CLOSED"
   log "$from --${outcome:-next}--> $to"
 }
 
@@ -5197,6 +5207,13 @@ $(brief_context)"
         fp_now
         [[ "$FP" != "$before" ]] || finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
         checkpoint deliver "$dl_commits"
+        # 요청 수령 마감(#966): 표식 파일을 만든 뒤에 마지막으로 확인한다. 표식을 못 본 revise CLI의 요청은 이 확인보다 먼저 쓰였고,
+        # 표식을 본 CLI는 요청을 회수한다. 표식은 다음 전이(go)나 이어 가는 러너가 지운다. 상태가 아닌 파일이라 jq를 더 부르지 않는다.
+        : >"$REVISE_CLOSED"
+        if take_revise_request; then
+          go deliver brief_revised
+          continue
+        fi
         go deliver ""
         ;;
       regression)
@@ -5307,7 +5324,7 @@ $(brief_context)"
         fi
         ;;
       review)
-        warn_late_revise_request
+        stop_on_late_revise_request
         if [[ "$WORKFLOW" == polish ]]; then
           # 측정한 트리에서만 검토한다. 측정 뒤 바뀐 파일은 검사·측정을 받지 않았다 — 거부하고 verify부터 다시 돈다.
           if ! tree_unchanged_since measured_tree; then
@@ -6475,15 +6492,34 @@ case "$CMD" in
     [[ -z "$SELECT" || -z "$FEEDBACK" ]] || { printf -- '--select and --feedback are separate revisions; run one, then the other\n' >&2; exit 2; }
     # 러너가 그 노드를 실행 중이면 멈추지 않는다. 상태는 러너만 쓰므로 요청 파일만 남기고, 러너가 세션이 끝난 뒤 받는다.
     if [[ "$revise_edge" == brief_revised && "$(state .status)" == running ]] && runner_maybe_alive; then
-      jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" '{feedback: $f, at: $t}' >"$RUN/revise-request.json.$$"
+      req_id="$$-$RANDOM"
+      jq -n --arg f "$FEEDBACK" --arg t "$(now_utc)" --arg id "$req_id" '{feedback: $f, at: $t, id: $id}' >"$RUN/revise-request.json.$$"
       mv "$RUN/revise-request.json.$$" "$RUN/revise-request.json"
-      # 요청을 쓰는 사이 러너가 이 노드를 지났으면 요청을 읽을 곳이 없다. 접수된 것처럼 0으로 끝내지 않는다(#505).
-      now_node="" now_status=""
+      # 요청을 쓰는 사이 러너가 이 노드를 지났거나 요청 수령을 마감했으면($REVISE_CLOSED) 요청을 mv로 회수하고 0으로 끝내지 않는다(#505, #966).
+      # 회수는 러너의 가져가기(mv)와 둘 중 하나만 이긴다. 회수에 졌으면 러너가 가져가 Brief로 돌아간다 — 다만 review 진입이
+      # 남은 요청을 치운 것(revise-request.dropped에 이 요청의 id)이면 반영되지 않았다.
+      # 표식을 상태보다 먼저 본다: 러너는 표식을 만들고 → 요청을 확인하고 → 노드를 바꾸고 → 표식을 지운다. 표식이 없을 때 본 상태가
+      # 아직 이 노드면 요청은 러너의 확인보다 먼저 쓰였다.
+      now_node="" now_status="" now_closed=""
+      [[ ! -e "$REVISE_CLOSED" ]] || now_closed=1
       state_vars 'now_node=.node' 'now_status=.status'
-      if [[ "$now_node" != "$node" || "$now_status" != running ]]; then
-        rm -f "$RUN/revise-request.json"
-        printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
-        exit 2
+      if [[ "$now_node" != "$node" || "$now_status" != running || -n "$now_closed" ]]; then
+        not_applied=""
+        if mv "$RUN/revise-request.json" "$RUN/revise-request.json.withdrawn.$$" 2>/dev/null; then
+          rm -f "$RUN/revise-request.json.withdrawn.$$"
+          not_applied=1
+        elif [[ -f "$RUN/revise-request.dropped" ]] && jq -e --arg id "$req_id" '.id == $id' "$RUN/revise-request.dropped" >/dev/null 2>&1; then
+          rm -f "$RUN/revise-request.dropped"
+          not_applied=1
+        fi
+        if [[ -n "$not_applied" ]]; then
+          if [[ "$now_node" == "$node" && "$now_status" == running ]]; then
+            printf 'run %s has finished its %s session and no longer takes requests; the revise request was not applied\n' "$RUN_ID" "$node" >&2
+          else
+            printf 'run %s is already past %s (node: %s, status: %s); the revise request was not applied\n' "$RUN_ID" "$node" "$now_node" "$now_status" >&2
+          fi
+          exit 2
+        fi
       fi
       log "the runner (pid $(state .process.pid)) is in $node; when the current $node session ends it returns to the brief with this feedback. Nothing was stopped"
       exit 0
@@ -6574,6 +6610,7 @@ else
   # 대기 중 끊긴 런의 사용량 한도 대기 기록(#781)은 이어 가는 러너가 같은 노드를 다시 돌리므로 지운다.
   state_set '.status = "running" | .process = {pid: $p, pgid: $g, lstart: $l} | del(.limit_wait)' --argjson p "$$" \
     --argjson g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(proc_lstart $$)"
+  rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
   [[ "$CMD" != resume || -n "$run_awaiting" ]] || GO_NODE="$run_node"
 fi

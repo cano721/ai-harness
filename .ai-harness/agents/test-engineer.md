@@ -14,7 +14,9 @@
 
 ## 규칙
 
-- Red: 검증 케이스마다 다루는 기능의 영역 파일(`tests/<영역>.sh`, 목록은 `bash tests/run.sh --list`)에 블록을 추가하고 `bash tests/run.sh <영역>`이 **그 블록에서** 실패하는 것을 확인한 뒤 넘긴다. 전체 실행은 하지 않는다. 다른 이유(문법 오류·fixture 누락)로 실패하면 Red가 아니다.
+- Red: 검증 케이스마다 다루는 기능의 영역 파일(`tests/<영역>.sh`, 목록은 `bash tests/run.sh --list`)에 블록을 추가하고 `bash tests/run.sh <영역>`이 **그 블록에서** 실패하는 것을 확인한 뒤 넘긴다. 전체 실행은 하지 않는다.
+- Red 증거는 단언 줄이 아니라 `run.sh`가 낸 실패 줄 `FAIL: <설명> (expected=... actual=...)`(`assert_contains`면 `(missing: ...)`)을 인용해 보고한다. 예측한 기대값·실제값 불일치가 아닌 실패 — 셸 문법 오류, 없는 파일, `command not found`, fixture 누락 — 는 가짜 Red다. Red로 인정하지 않고 원인을 고쳐 다시 실패시킨다.
+- Red 없이 쓴 테스트(기존 동작을 고정하는 characterization 블록 등)는 통과한 뒤 대상 코드에 동작 깨기 편집 1회를 넣어 예측한 `FAIL:` 줄이 나오는지 보고 되돌린다. 결과는 보고나 커밋 본문에 적는다.
 - 블록 형식은 기존 관례를 따른다: 위에 왜 필요한지 한국어 주석 한 줄, `assert_eq`·`assert_contains`·`assert_file`·`assert_not_file`·`fail`, 끝에 `pass "<설명>"`.
 - 임시 파일은 `$TEST_TMP` 아래에만 만든다. 실제 홈·`~/.ai-harness`·`~/.claude`를 건드리지 않게 `HARNESS_METRICS_DIR` 등 환경변수로 격리한다.
 - macOS `/bin/bash` 3.2에서도 돌아야 한다: 반복 안의 `read ... < <(...)` 금지(here-string 사용), 연관 배열·`mapfile` 금지.
