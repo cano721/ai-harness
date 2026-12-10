@@ -195,45 +195,66 @@ read_changes() { # repo base head → 실패하면 사유 출력, 종료 코드 
   (( ${#CH_PATH[@]} > 0 )) || { echo "empty_diff"; return 1; }
 }
 
+# sync·issue PR이 바꾼 .ai-harness/harness.json 판정(#1040). 두 경로가 이 함수 하나를 불러 판정이 갈라지지 않는다.
+# read_changes가 채운 CH_*를 쓴다. 비교 기준은 분기점(merge-base) manifest다 — CH_PATH가 base...head라 기준을 맞추고,
+# 뒤처진 PR에 base에만 들어온 변경을 PR 변경으로 보지 않는다. 병합 전 브랜치 갱신 뒤 재판정에서는 분기점이 곧 base tip이다.
+# 정책(managed_files·harness_version 밖)은 그대로, 관리 항목은 이 PR이 바꾼 파일 것만 바뀌거나 생기고(template_version만은 예외),
+# 지운 항목이 없고, 바뀐 항목의 기록 해시는 head 파일과 같아야 한다 — 엉뚱한 해시로 다음 sync의 보호를 끄지 못한다.
+manifest_change_ok() { # repo base head → 통과하면 출력 없이 0, 아니면 사유 한 줄과 1
+  local repo="$1" base="$2" head="$3" fork="" fork_json="" head_json="" key="" mode="" want=""
+  fork="$(git -C "$repo" merge-base "$base" "$head" 2>/dev/null)" || { echo "base_manifest_missing"; return 1; }
+  fork_json="$(base_manifest "$repo" "$fork")" || { echo "base_manifest_missing"; return 1; }
+  head_json="$(git -C "$repo" show "$head:.ai-harness/harness.json" 2>/dev/null)" || { echo "head_manifest_missing"; return 1; }
+  jq -e -n --argjson a "$fork_json" --argjson b "$head_json" \
+    '($a | del(.managed_files, .harness_version)) == ($b | del(.managed_files, .harness_version))' >/dev/null 2>&1 \
+    || { echo "manifest_policy_changed"; return 1; }
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    in_changes "$key" || { echo "manifest_hash_changed_without_file:$key"; return 1; }
+  done <<<"$(jq -rn --argjson a "$fork_json" --argjson b "$head_json" \
+    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[]
+     | select(($x[.key] // null | if type == "object" then del(.template_version) else . end)
+         != (.value | if type == "object" then del(.template_version) else . end)) | .key')"
+  jq -e -n --argjson a "$fork_json" --argjson b "$head_json" \
+    '($b.managed_files // {}) as $y | [($a.managed_files // {}) | keys[] | select(. as $k | $y | has($k) | not)] | length == 0' >/dev/null 2>&1 \
+    || { echo "manifest_entry_removed"; return 1; }
+  mode="$(git -C "$repo" ls-tree "$head" -- .ai-harness/harness.json 2>/dev/null | awk '{print $1}')"
+  [[ "$mode" == 100644 ]] || { echo "bad_mode:$mode:.ai-harness/harness.json"; return 1; }
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    in_changes "$key" || continue
+    want="$(jq -r --arg p "$key" '.managed_files[$p].content_sha256? // empty | tostring' <<<"$head_json" 2>/dev/null)"
+    [[ -n "$want" && "$want" == "$(blob_sha256 "$repo" "$head:$key" 2>/dev/null)" ]] || { echo "manifest_hash_mismatch:$key"; return 1; }
+  done <<<"$(jq -rn --argjson a "$fork_json" --argjson b "$head_json" \
+    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[] | select($x[.key] != .value) | .key')"
+  return 0
+}
+in_changes() { # path → CH_PATH에 있으면 0
+  local j=0
+  while (( j < ${#CH_PATH[@]} )); do [[ "${CH_PATH[$j]}" == "$1" ]] && return 0; j=$((j + 1)); done
+  return 1
+}
+
 # 내용 판정. 통과하면 "ok", 아니면 첫 사유 한 줄을 낸다(종료 코드 1).
 check_sync() { # repo base head result
   local repo="$1" base="$2" head="$3" result="$4" mode="" status="" f="" entry="" kind="" src="" want_mode="" i=0 why="" rendered=""
-  local base_json="" head_json="" key=""
+  local base_json="" head_json=""
   case "$result" in
     improved) ;;
     partial) [[ "$(policy_bool "$repo" "$base" sync_partial false false)" == true ]] || { echo "partial_sync"; return 1; } ;;
     *) echo "result_$result"; return 1 ;;
   esac
-  base_json="$(base_manifest "$repo" "$base")" || { echo "base_manifest_missing"; return 1; }
-  head_json="$(git -C "$repo" show "$head:.ai-harness/harness.json" 2>/dev/null)" || { echo "head_manifest_missing"; return 1; }
-  # sync는 관리 생성물 해시·버전만 바꾼다. 정책(git_policy·approval·auto_merge 등)을 바꾸는 PR은 사람이 본다.
-  jq -e -n --argjson a "$base_json" --argjson b "$head_json" \
-    '($a | del(.managed_files, .harness_version)) == ($b | del(.managed_files, .harness_version))' >/dev/null 2>&1 \
-    || { echo "manifest_policy_changed"; return 1; }
   why="$(read_changes "$repo" "$base" "$head")" || { echo "$why"; return 1; }
   read_changes "$repo" "$base" "$head" >/dev/null
-  # 관리 항목은 이번에 바꾼 파일 것만 바뀌거나 새로 생길 수 있다(template_version 갱신만은 괜찮다). 손대지 않은 파일의
-  # 항목을 고치거나 더하거나 지우면 다음 sync가 그 값을 믿는다.
-  while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    local hit=0 j=0
-    while (( j < ${#CH_PATH[@]} )); do [[ "${CH_PATH[$j]}" == "$key" ]] && hit=1; j=$((j + 1)); done
-    (( hit == 1 )) || { echo "manifest_hash_changed_without_file:$key"; return 1; }
-  done <<<"$(jq -rn --argjson a "$base_json" --argjson b "$head_json" \
-    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[]
-     | select(($x[.key] // null | if type == "object" then del(.template_version) else . end)
-         != (.value | if type == "object" then del(.template_version) else . end)) | .key')"
-  jq -e -n --argjson a "$base_json" --argjson b "$head_json" \
-    '($b.managed_files // {}) as $y | [($a.managed_files // {}) | keys[] | select(. as $k | $y | has($k) | not)] | length == 0' >/dev/null 2>&1 \
-    || { echo "manifest_entry_removed"; return 1; }
+  why="$(manifest_change_ok "$repo" "$base" "$head")" || { echo "$why"; return 1; }
+  # render 표시·사람 수정 판정은 대상 브랜치 tip 기록을 믿는다 — PR이 바꿀 수 없다.
+  base_json="$(base_manifest "$repo" "$base")" || { echo "base_manifest_missing"; return 1; }
+  head_json="$(git -C "$repo" show "$head:.ai-harness/harness.json" 2>/dev/null)" || { echo "head_manifest_missing"; return 1; }
   while (( i < ${#CH_PATH[@]} )); do
     mode="${CH_MODE[$i]}"; status="${CH_STATUS[$i]}"; f="${CH_PATH[$i]}"
     i=$((i + 1))
     [[ "$status" == A || "$status" == M ]] || { echo "unsupported_change:$status:$f"; return 1; }
-    if [[ "$f" == ".ai-harness/harness.json" ]]; then
-      [[ "$mode" == 100644 ]] || { echo "bad_mode:$mode:$f"; return 1; }
-      continue
-    fi
+    [[ "$f" != ".ai-harness/harness.json" ]] || continue
     entry="$(jq -c --arg p "$f" 'first(.artifacts[] | select(.path == $p)) // empty' "$CATALOG")"
     [[ -n "$entry" ]] || { echo "non_managed_file:$f"; return 1; }
     kind="$(jq -r '.mode' <<<"$entry")"
@@ -317,33 +338,6 @@ protected_path() { # path → 0이면 금지
   return 1
 }
 
-# issue PR이 harness.json을 바꿀 때의 예외(#983). managed_files 항목의 content_sha256·template_version만 바뀌었고
-# 바뀐 항목마다 기록 해시가 head 파일과 같으면 통과한다. 그 밖의 키·항목 추가/삭제·깨진 JSON은 보호 경로로 막는다.
-issue_manifest_ok() { # repo base head → 실패하면 사유 출력, 종료 코드 1
-  local repo="$1" base="$2" head="$3" base_json="" head_json="" key="" want="" fork="" fork_json=""
-  local norm='.managed_files = ((.managed_files // {}) | map_values(del(.content_sha256, .template_version)))'
-  base_json="$(base_manifest "$repo" "$base")" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
-  head_json="$(git -C "$repo" show "$head:.ai-harness/harness.json" 2>/dev/null)" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
-  jq -e -n --argjson a "$base_json" --argjson b "$head_json" "(\$a | $norm) == (\$b | $norm)" >/dev/null 2>&1 \
-    || { echo "protected_path:.ai-harness/harness.json"; return 1; }
-  while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    want="$(jq -r --arg p "$key" '.managed_files[$p].content_sha256 // empty | tostring' <<<"$head_json")"
-    [[ -n "$want" && "$want" == "$(blob_sha256 "$repo" "$head:$key" 2>/dev/null)" ]] || { echo "manifest_hash_mismatch:$key"; return 1; }
-  done <<<"$(jq -rn --argjson a "$base_json" --argjson b "$head_json" \
-    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[] | select($x[.key] != .value) | .key')"
-  # 해시만 바꾸고 파일은 그대로 두면 손으로 고친 생성물이 "기록과 같음"으로 바뀌어 sync 보호가 꺼진다.
-  # 이 PR이 바꾼 항목(분기점 manifest 대비)은 그 파일도 이 PR에서 바뀌어야 한다.
-  fork="$(git -C "$repo" merge-base "$base" "$head" 2>/dev/null)" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
-  fork_json="$(base_manifest "$repo" "$fork")" || { echo "protected_path:.ai-harness/harness.json"; return 1; }
-  while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    git -C "$repo" diff --quiet "$fork" "$head" -- "$key" 2>/dev/null && { echo "manifest_hash_changed_without_file:$key"; return 1; }
-  done <<<"$(jq -rn --argjson a "$fork_json" --argjson b "$head_json" \
-    '($a.managed_files // {}) as $x | $b.managed_files // {} | to_entries[] | select(($x[.key].content_sha256 // null) != .value.content_sha256) | .key')"
-  return 0
-}
-
 # issue PR 내용 판정. 수용 기준 대조는 러너 결과(state·Brief 대응표)로 issue-auto가 계산해 넘긴 값이다. 크기 상한은 기본으로 없고,
 # 사용자 값이나 기준 브랜치 manifest(policy 저장소) 값이 적혀 있을 때만 건다(size_cap).
 check_issue() { # repo base head result acceptance [policy_repo]
@@ -368,7 +362,7 @@ check_issue() { # repo base head result acceptance [policy_repo]
     [[ "$mode" == 100644 || "$mode" == 100755 ]] || { echo "bad_mode:$mode:$f"; return 1; }
     [[ "$status" == A || "$mode" == "$old" ]] || { echo "bad_mode:$mode:$f"; return 1; }
     if [[ "$f" == ".ai-harness/harness.json" ]]; then
-      why="$(issue_manifest_ok "$repo" "$base" "$head")" || { echo "$why"; return 1; }
+      why="$(manifest_change_ok "$repo" "$base" "$head")" || { echo "$why"; return 1; }
       continue
     fi
     ! protected_path "$f" || { echo "protected_path:$f"; return 1; }
