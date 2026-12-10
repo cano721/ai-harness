@@ -285,6 +285,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
   - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
   - `entrypoints`는 init(인터뷰 답)만 쓰고 sync는 보존합니다. 위치를 바꾸려면 이 필드만 고치고 다음 sync의 orphan 정리를 따릅니다. Codex 진입점(`.agents/skills/*`)과 `.claude/agents`·`.claude/skills`는 영향받지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
+- **`product_repo`가 러너에 주는 효과(#1004)**: feature·bug-fix 러너는 start 때 기획 저장소와 읽을 브랜치(같은 이름 브랜치, 없으면 `origin/HEAD` 기본 브랜치, 그것도 없으면 기획 저장소의 현재 브랜치)·커밋을 정해 Brief에 근거 정책 절(`policy_refs`: 파일·절 제목·브랜치·커밋, 또는 `none`과 한 줄 이유)을 요구하고, 비어 있으면 승인 전에 다시 요청합니다. review는 그 절과 diff의 값을 대조하고, 정책 쪽 변경이 필요하면 PR 본문의 `## 정책 변경 제안`으로 남깁니다. 기획 저장소가 이 PC에 없으면 그 사실만 Brief에 적고 진행합니다([워크플로](workflows.md) "근거 정책").
   - AGENTS.md Preflight: 작업 기능의 서비스 정책을 같은 이름 브랜치에서 먼저 읽습니다 — `git -C <product> show <branch>:<path>`(`<product>`는 `path`, `<path>`는 `policy_glob`에 맞는 정책 파일, `<branch>`는 현재 코드 브랜치 이름). 기획 저장소에 같은 이름 브랜치가 없으면 기획 저장소 기본 브랜치에서 읽습니다. 읽기만 하고 기획 저장소에 브랜치를 만들지 않습니다.
   - `domain.md`: 사용자에게 보이는 규칙·값은 적지 않고 정책 절을 가리키며, 구현(클래스·트랜잭션·처리 순서·키 형식)만 적습니다.
   - docs-updater: 코드 변경이 사용자에게 보이는 규칙을 바꾸면 정책 쪽 변경을 제안합니다. 정책 저장소에는 쓰지 않습니다.
