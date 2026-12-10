@@ -33,6 +33,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 다음 전환까지
   쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개가 아직 맡은 대상은
   이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
+- 전환 뒤 위임 세션 옮기기(#1055): 자동·직접 전환이면 account_bg_move.py를 분리해 띄워 다른 계정에 남은 `--bg` 위임 세션의 러너를
+  stop → 현재 계정 세션으로 resume하게 한다. 재개 토글과 무관하고, HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import json, os, re, subprocess, sys, tempfile, time, uuid
@@ -686,7 +688,56 @@ def _run_locked(cfg, host, d, now):
     save_state(st, d)
     if watch and not account_dialog.is_on(host, listing):
         spawn_owner_watch(st["switch_id"], d)
+    if switched or manual:
+        to = target if switched else manual["to"]
+        sid = st["switch_id"] if switched or watch else uuid.uuid4().hex[:12]
+        spawn_bg_move(sid, to.get("home") if to else None, _bg_homes(cfg, accounts, host), d)
     return 0
+
+
+def _move_bg_on(d=None):
+    """HM_ACCOUNT_SWITCH_MOVE_BG: <데이터 폴더>/config의 그 키(마지막 줄, hm_load_config와 같은 규칙) > 환경변수 > 기본 켬.
+    LaunchAgent는 config를 환경에 싣지 않으므로 직접 읽는다. 0이면 끔."""
+    val = None
+    try:
+        with open(os.path.join(d or data_dir(), "config"), encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\s*(?:export\s+)?HM_ACCOUNT_SWITCH_MOVE_BG=[\"']?([^\"'\s#]*)", line)
+                if m:
+                    val = m.group(1)
+    except OSError:
+        pass
+    if val is None:
+        val = os.environ.get("HM_ACCOUNT_SWITCH_MOVE_BG")
+    return val != "0"
+
+
+def _bg_homes(cfg, accounts, host):
+    """옮길 bg 세션을 찾을 폴더: 관리 대상 계정 폴더와 기본 환경 폴더(busy_agents와 같은 범위)."""
+    default = (os.environ.get("CLAUDE_CONFIG_DIR") or getattr(host.provider, "default_home", lambda: None)()
+               or os.path.expanduser("~/.claude"))
+    return [a["home"] for a in _managed(cfg, accounts) if a.get("home")] + [default]
+
+
+def spawn_bg_move(switch_id, current_home, homes=(), d=None):
+    """전환 뒤 다른 계정에 남은 `--bg` 위임 세션 옮기기(account_bg_move.py, #1055)를 분리된 프로세스로 띄운다. 러너 stop이 러너 종료를
+    기다리므로 실행기 잠금을 잡고 있지 않게 한다. HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다. 현재 계정 폴더를 모르면 띄우지 않는다.
+    HM_ACCOUNT_BG_MOVE_SPAWN_LOG(테스트)가 있으면 띄우지 않고 {switch_id, home, from} 한 줄만 기록한다."""
+    if not _move_bg_on(d) or not current_home:
+        return
+    log = os.environ.get("HM_ACCOUNT_BG_MOVE_SPAWN_LOG")
+    try:
+        if log:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"switch_id": switch_id, "home": current_home, "from": list(homes)}, ensure_ascii=False) + "\n")
+            return
+        args = [sys.executable, os.path.join(DIR, "account_bg_move.py"), "--switch-id", switch_id, "--home", current_home]
+        for h in homes:
+            args += ["--from", h]
+        subprocess.Popen(args, **hplatform.detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _watches_dialogs(controller):

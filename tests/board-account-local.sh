@@ -45,7 +45,8 @@ AL_BASE_PATH="$AL_BIN:$PATH"
 al_env() { # 격리 환경에서 명령 실행
   env -u CLAUDE_CONFIG_DIR -u ORCA_TERMINAL_HANDLE -u HM_DATA_DIR HOME="$AL_HOME" PATH="$AL_BASE_PATH" \
     HARNESS_METRICS_DIR="$AL_DATA" HARNESS_CLAUDE_SETTINGS="$AL_SETTINGS" HM_ACCOUNT_LOCAL_RC="$AL_RC" HM_ACCOUNT_LOCAL_SHELL="$AL_SH" \
-    ORCA_CLI_COMMAND="${AL_ORCA:-/nonexistent/orca}" HM_SCHEDULE_NO_LAUNCHCTL=1 HM_LAUNCH_AGENTS_DIR="$AL_T/agents" "$@"
+    ORCA_CLI_COMMAND="${AL_ORCA:-/nonexistent/orca}" HM_SCHEDULE_NO_LAUNCHCTL=1 HM_LAUNCH_AGENTS_DIR="$AL_T/agents" \
+    HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$AL_T/bg-move-spawn.log" "$@"
 }
 al() { al_env python3 "$AL_PY" "$@"; }
 al_sh() { al_env bash "$AL_SCRIPT" "$@"; }

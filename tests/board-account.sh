@@ -134,7 +134,7 @@ as_settings() {
 }
 as_run() {
   env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
-    HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$AS_T/owner-watch-spawn.log" \
+    HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$AS_T/owner-watch-spawn.log" HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$AS_T/bg-move-spawn.log" \
     HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" python3 "$ROOT/scripts/board/account_switch.py" "$@"
 }
 # $1=claude agents 출력 [$2=종료 코드]
