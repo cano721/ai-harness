@@ -51,6 +51,7 @@ for UF_ITEM in ".ai-harness/docs/features/" "every entry point" "side effects" "
   assert_contains "$UF_PROMPT" "$UF_ITEM" "ui_review prompt covers: $UF_ITEM"
 done
 assert_contains "$UF_PROMPT" "copy the logs of a failed attempt into $(run_state .ui_review.evidence_dir)" "ui_review copies failed-attempt logs into the evidence directory"
+assert_contains "$UF_PROMPT" "no ## Doctor section, proceed without it" "a ui.md without a Doctor section does not block the review"
 assert_contains "$UF_PROMPT" "entry point the feature map lists" "a missing feature-map entry point makes the review unverified"
 pass "ui_review prompt drives feature-map entry points, side effects, and Doctor, and keeps failed logs (#973)"
 
