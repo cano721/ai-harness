@@ -465,16 +465,18 @@ assert_contains "$SKILL_DOC" ux_writing "harness-init SKILL.md documents ux_writ
 pass "docs describe the ux_writing manifest field"
 
 # #549 이 저장소 .ai-harness/harness.json의 managed_files 기록 hash가 실제 파일과 같다. 생성물만 고치고 hash를 다시 기록하지 않으면
-# harness-sync-state status가 modified로 보고 다음 sync가 사용자가 고친 파일로 오인한다.
+# 다음 sync가 사용자가 고친 파일로 오인한다. 단 copy 생성물이 원본(templates/)과 바이트가 같으면 sync plan이 최신으로 보므로(#1030)
+# 기록 hash가 낡아도 된다 — 생성물을 고치는 PR이 hash 줄을 다시 쓰지 않아야 같은 생성물을 고친 PR끼리 그 줄에서 충돌하지 않는다.
 MH_FILES="$(jq -r '.managed_files // {} | keys[]' "$ROOT/.ai-harness/harness.json")"
 [[ -n "$MH_FILES" ]] || fail "harness.json lists managed_files"
 while IFS= read -r MH_PATH; do
   [[ -f "$ROOT/$MH_PATH" ]] || fail "managed file is missing: $MH_PATH"
   MH_SUM="$({ shasum -a 256 "$ROOT/$MH_PATH" 2>/dev/null || sha256sum "$ROOT/$MH_PATH"; } | awk '{print $1}')"
   MH_REC="$(jq -r --arg p "$MH_PATH" '.managed_files[$p].content_sha256' "$ROOT/.ai-harness/harness.json")"
-  [[ "$MH_SUM" == "$MH_REC" ]] || fail "managed file hash differs from harness.json: $MH_PATH (recorded=$MH_REC actual=$MH_SUM) — re-record with harness-sync-state.sh record --keep-version --file $MH_PATH"
+  MH_SRC="$(jq -r --arg p "$MH_PATH" '[.artifacts[] | select(.path == $p and .mode == "copy") | .source][0] // empty' "$ROOT/templates/managed-files.json")"
+  [[ "$MH_SUM" == "$MH_REC" ]] || { [[ -n "$MH_SRC" ]] && cmp -s "$ROOT/$MH_PATH" "$ROOT/$MH_SRC"; } || fail "managed file hash differs from harness.json: $MH_PATH (recorded=$MH_REC actual=$MH_SUM) — re-record with harness-sync-state.sh record --keep-version --file $MH_PATH"
 done <<<"$MH_FILES"
-pass "every managed file in this repository matches its recorded content_sha256 (#549)"
+pass "every managed file in this repository matches its recorded content_sha256 or, for a copy, its source (#549, #1030)"
 
 # #955 링크된 git worktree(<ws>/worktrees/X-1/acme-web)에서 상대 product_repo.path(../acme-product)는 worktree 옆에 없으므로
 # 메인 worktree 루트 기준으로 한 번 더 찾는다. 그렇게 찾았을 때만 path 줄이 절대 경로이고, 메인 체크아웃 출력은 그대로다.
@@ -615,5 +617,93 @@ done
 assert_contains "$WORKFLOWS_DOC" "\`related_repos\`" "workflows.md field table has related_repos row"
 assert_contains "$SYNC_SECTION" related_repos "sync field validation lists related_repos"
 pass "docs describe the related_repos manifest field (#970)"
+
+# design-system --surface·design-surfaces를 돌려 exit·stdout·stderr를 남긴다(#1033).
+hmf_surface() { # root id
+  hmf_code=0
+  "$HMF" design-system --root "$1" --surface "$2" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+hmf_surfaces() { # root
+  hmf_code=0
+  "$HMF" design-surfaces --root "$1" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+
+# #1033 S1 surfaces가 없으면 design-system 출력은 그대로이고 design-surfaces는 조용하다. 없는 표면은 exit 1.
+hmf_design_system "$DS_ROOT"
+assert_eq "0|$(printf 'rules\trepo\tdocs/design-system.md\npackage\t@acme/ui\ntokens\tsrc/tokens.css\ntokens\ttokens.json')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "design-system output unchanged without surfaces"
+hmf_surfaces "$DS_ROOT"
+assert_eq "0||" "$hmf_code|$(cat "$TEST_TMP/hmf.out")|$(cat "$TEST_TMP/hmf.err")" "design-surfaces is silent without surfaces"
+hmf_surface "$LEGACY_ROOT" x
+assert_eq 1 "$hmf_code" "design-system --surface on a manifest without surfaces"
+pass "manifest without surfaces keeps the design-system output (#1033)"
+
+# #1033 S2 표면 두 개: admin은 자기 값, customer는 rules·package를 물려받는다. tokens는 늘 최상위 값이다.
+SURF_JSON='{"design_system":{"rules":"docs/ds.md","package":"@acme/ui","tokens":["src/tokens.css"],"surfaces":[{"id":"admin","label":"관리자","aliases":["backoffice","어드민"],"rules":"docs/admin.md","package":"@acme/admin-ui","tokens_mode":"admin","menu":"prototypes/menu/admin.json","viewport":"1440x900"},{"id":"customer","label":"고객","tokens_mode":"light"}]}}'
+SURF_ROOT="$(hmf_project surfaces "$SURF_JSON")"
+"$HMF" validate --root "$SURF_ROOT" || fail "surfaces manifest validates"
+hmf_surface "$SURF_ROOT" admin
+assert_eq "0|$(printf 'rules\trepo\tdocs/admin.md\npackage\t@acme/admin-ui\ntokens\tsrc/tokens.css\ntokens_mode\tadmin\nmenu\tprototypes/menu/admin.json\nviewport\t1440x900')|" "$hmf_code|$(cat "$TEST_TMP/hmf.out")|$(cat "$TEST_TMP/hmf.err")" "admin surface prints its own values"
+hmf_surface "$SURF_ROOT" customer
+assert_eq "0|$(printf 'rules\trepo\tdocs/ds.md\npackage\t@acme/ui\ntokens\tsrc/tokens.css\ntokens_mode\tlight')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "customer surface inherits rules and package"
+pass "design-system --surface resolves inheritance (#1033)"
+
+# #1033 S3 --surface 없는 design-system은 최상위 줄만 낸다.
+hmf_design_system "$SURF_ROOT"
+assert_eq "0|$(printf 'rules\trepo\tdocs/ds.md\npackage\t@acme/ui\ntokens\tsrc/tokens.css')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "design-system without --surface prints top-level lines only"
+pass "design-system without --surface ignores surfaces (#1033)"
+
+# #1033 S4 design-surfaces는 id<TAB>label<TAB>aliases(쉼표)를 낸다.
+hmf_surfaces "$SURF_ROOT"
+assert_eq "0|$(printf 'admin\t관리자\tbackoffice,어드민\ncustomer\t고객\t')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "design-surfaces lists surfaces"
+pass "design-surfaces prints id, label, aliases (#1033)"
+
+# #1033 S5 surfaces 형식 위반은 exit 1과 필드명.
+hmf_invalid '{"design_system":{"surfaces":[{"id":"admin"},{"id":"admin"}]}}' 'design_system.surfaces[1].id: duplicate id "admin"' "surfaces duplicate id"
+hmf_invalid '{"design_system":{"surfaces":[{"id":""}]}}' 'design_system.surfaces[0].id: required non-empty string' "surfaces empty id"
+hmf_invalid '{"design_system":{"surfaces":[{"label":"x"}]}}' 'design_system.surfaces[0].id: required non-empty string' "surfaces missing id"
+hmf_invalid '{"design_system":{"surfaces":{"id":"admin"}}}' design_system.surfaces "surfaces not an array"
+hmf_invalid '{"design_system":{"surfaces":[]}}' design_system.surfaces "surfaces empty array"
+hmf_invalid '{"design_system":{"surfaces":["admin"]}}' 'design_system.surfaces[0]' "surfaces entry not an object"
+hmf_invalid '{"design_system":{"surfaces":[{"id":"a","menu":"../menu.json"}]}}' 'design_system.surfaces[0].menu' "surfaces menu dotdot"
+hmf_invalid '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"design_system":{"surfaces":[{"id":"a","menu":"product_repo:menu.json"}]}}' 'design_system.surfaces[0].menu' "surfaces menu product_repo prefix"
+hmf_invalid '{"design_system":{"surfaces":[{"id":"a","rules":"product_repo:a.md"}]}}' 'design_system.surfaces[0].rules' "surfaces rules prefix without product_repo"
+hmf_invalid '{"design_system":{"surfaces":[{"id":"a","label":""}]}}' 'design_system.surfaces[0].label' "surfaces empty label"
+hmf_invalid '{"design_system":{"surfaces":[{"id":"a","aliases":["x",""]}]}}' 'design_system.surfaces[0].aliases' "surfaces empty alias"
+hmf_invalid '{"design_system":{"surfaces":[{"id":"a","viewport":3}]}}' 'design_system.surfaces[0].viewport' "surfaces viewport number"
+pass "invalid design_system.surfaces exits 1 and names the field (#1033)"
+
+# #1033 S6 인자 처리: 없는 id는 exit 1, --surface 오용은 exit 2.
+hmf_surface "$SURF_ROOT" nope
+assert_eq 1 "$hmf_code" "unknown surface exit"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" 'harness.json: design_system.surfaces: unknown surface "nope"' "unknown surface message"
+assert_eq "" "$(cat "$TEST_TMP/hmf.out")" "unknown surface prints nothing on stdout"
+code=0; "$HMF" validate --root "$SURF_ROOT" --surface admin >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "validate --surface"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "validate --surface prints usage"
+code=0; "$HMF" design-system --root "$SURF_ROOT" --surface >/dev/null 2>&1 || code=$?
+assert_eq 2 "$code" "design-system --surface without a value"
+code=0; "$HMF" design-system --root "$SURF_ROOT" --surface "" >/dev/null 2>&1 || code=$?
+assert_eq 2 "$code" "design-system --surface with an empty value"
+code=0; "$HMF" design-surfaces --root "$SURF_ROOT" --surface admin >/dev/null 2>&1 || code=$?
+assert_eq 2 "$code" "design-surfaces --surface"
+code=0; "$HMF" design-surfaces >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "design-surfaces without --root"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "design-surfaces" "usage lists design-surfaces"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "--surface" "usage lists --surface"
+pass "design-system --surface argument handling (#1033)"
+
+# #1033 S7 surfaces만 있어도 valid. 표면 rules의 product_repo:는 기획 저장소가 없을 때 경고만 하고 진행한다.
+SURF_ONLY_ROOT="$(hmf_project surfaces-only '{"design_system":{"surfaces":[{"id":"admin","tokens_mode":"admin"}]}}')"
+"$HMF" validate --root "$SURF_ONLY_ROOT" || fail "surfaces-only design_system validates"
+hmf_surface "$SURF_ONLY_ROOT" admin
+assert_eq "0|$(printf 'tokens_mode\tadmin')" "$hmf_code|$(cat "$TEST_TMP/hmf.out")" "surfaces-only --surface prints the surface values"
+SURF_PR_ROOT="$(hmf_project surfaces-pr/acme '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"design_system":{"rules":"docs/ds.md","surfaces":[{"id":"admin","rules":"product_repo:design/admin.md"},{"id":"plain"}]}}')"
+hmf_surface "$SURF_PR_ROOT" admin
+assert_eq 0 "$hmf_code" "surface product_repo rules exit"
+assert_eq "$(printf 'rules\tproduct_repo\tdesign/admin.md')" "$(cat "$TEST_TMP/hmf.out")" "surface product_repo rules line"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path:" "surface product_repo rules warns without the product repo"
+hmf_surface "$SURF_PR_ROOT" plain
+assert_eq "0|" "$hmf_code|$(cat "$TEST_TMP/hmf.err")" "inherited plain rules does not warn"
+pass "surfaces-only manifest and surface product_repo rules warning (#1033)"
 
 finish_tests

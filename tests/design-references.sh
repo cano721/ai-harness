@@ -552,4 +552,14 @@ assert_contains "$PK_UX" "planning repository prototype" "ux-writing-audit targe
 assert_contains "$PK_UX" "/prototype-kit" "ux-writing-audit finds the prototype folder"
 pass "design-screen and ux-writing-audit cover planning repository HTML prototypes (#767)"
 
+# 표면(#1033): manifest design_system.surfaces가 있으면 design-screen은 요청에서 표면을 고르고(label·aliases, 안 되면 한 번 묻는다)
+# 그 표면의 규칙·토큰 모드·틀만 쓴다. surfaces가 없으면 지금 경로 그대로다.
+SF_SCREEN="$(<"$ROOT/skills/design-screen/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
+for phrase in 'design-surfaces' '--surface' 'tokens_mode' 'aliases' 'ask once' 'Do not mix' 'Without `surfaces`'; do
+  assert_contains "$SF_SCREEN" "$phrase" "design-screen picks a surface: $phrase"
+done
+assert_contains "$(awk '/^## 5\. Report/{f=1;next} /^## /{f=0} f' "$ROOT/skills/design-screen/SKILL.md")" "surface" "design-screen report names the surface"
+pass "design-screen picks one surface from manifest surfaces and uses only its rules, tokens, and frame (#1033)"
+
 finish_tests

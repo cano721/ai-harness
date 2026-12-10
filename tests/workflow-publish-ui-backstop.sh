@@ -44,4 +44,27 @@ assert_contains "$DRIVER_OUT" "code review clean, UI unverified: the review grap
 case "$DRIVER_OUT" in *"nothing was published"*) fail "the review outcome does not talk about publishing" ;; esac
 pass "a review graph without ui_review says the screens were not reviewed (#896)"
 
+# 강제 ui_review(#952): Brief가 시나리오를 비워 러너가 화면 파일마다 시나리오를 넣었을 때, ui_review가 화면을 묶어 기록해도
+# 그 기록이 판정 기준이다 — 파일 수와 개수를 비교하지 않는다.
+start_and_approve forced_ok
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a forced ui_review that verified its own scenarios ends done"
+assert_eq "2:true" "$(run_state '.ui_scenarios | length'):$(run_state '.ui_scenarios_forced')" "the backstop marks its scenarios as forced"
+assert_contains "$(run_state '[.history[]? | "\(.from // "")-\(.outcome // "")-\(.to // "")"] | join(" ")')" "ui_review-ui_verified-publish" "the forced ui_review goes on to publish"
+case "$DRIVER_OUT" in *"reported verified without a record"*) fail "a forced ui_review is not compared with the file count" ;; esac
+pass "a forced ui_review is judged by the scenarios it recorded (#952)"
+
+# 강제 실행에서 기록이 하나도 없으면 별도 사유로 멈추고 기준 목록의 출처를 밝힌다.
+start_and_approve forced_none
+assert_eq "20:user_decision:unverified" "$DRIVER_RC:$(run_state .status):$(run_state .ui_review.status)" "a forced ui_review with no scenarios goes to a person"
+assert_contains "$DRIVER_OUT" "forced ui_review recorded no scenarios" "the outcome says the forced ui_review recorded nothing"
+assert_contains "$DRIVER_OUT" "basis: ui_review" "the outcome names the basis list"
+assert_contains "$(run_state '.findings | join("\n")')" "basis: ui_review" "the findings name the basis list"
+case "$DRIVER_OUT" in *"reported verified without a record for every scenario"*) fail "the no-record reason is separate from a missing record" ;; esac
+# 강제 실행에서 기록한 시나리오의 증거 파일이 없으면 그 시나리오와 경로를 이름으로 보인다.
+start_and_approve forced_nocapture
+assert_eq "20:user_decision:unverified" "$DRIVER_RC:$(run_state .status):$(run_state .ui_review.status)" "a forced ui_review without its capture goes to a person"
+assert_contains "$DRIVER_OUT" "승인 화면 묶음: shots/forced-952.png: missing" "the outcome names the scenario and the missing capture"
+assert_contains "$DRIVER_OUT" "basis: ui_review" "the outcome names the basis list"
+pass "a forced ui_review that recorded nothing or lacks evidence stops with a named reason (#952)"
+
 finish_tests

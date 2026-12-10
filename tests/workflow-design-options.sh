@@ -123,6 +123,8 @@ rel_repo do_schema_release
 driver start --runtime codex --workflow release --version 1.3.0
 jq -e '(.required | index("design_options")) or .properties.design_options' "$(do_run_dir)/release-plan-schema.json" >/dev/null \
   && fail "the release plan schema has no design_options"
+jq -e '(.required | index("restatement")) or (.required | index("external_evidence")) or .properties.restatement or .properties.external_evidence' "$(do_run_dir)/release-plan-schema.json" >/dev/null \
+  && fail "the release plan schema has no restatement or external_evidence (#967)"
 cmp -s "$DRIVER" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the generated runner copy matches the template"
 cmp -s "$FEATURE_GRAPH" "$ROOT/.ai-harness/workflows/feature-delivery-graph.json" || fail "the generated graph copy matches the template"
 jq -e '.nodes.design_options == {"write": false, "actor": "agent", "browser": true, "output": "design_option_captures"}' "$FEATURE_GRAPH" >/dev/null \

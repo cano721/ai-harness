@@ -68,4 +68,17 @@ assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a rewritten b
 assert_contains "$(<"$FAKE_LOG.revise")" "cause_location is not production or tests" "the request again says why"
 pass "#699: fix may change nothing only when the brief puts the cause in tests and regression changed only tests/**"
 
+# 이미 해결된 이슈(#850): fix가 아무것도 바꾸지 않고 구조화된 판정을 내면 상태에 남긴다. 종료는 그대로 incomplete(30)다.
+bug_run bug_resolved
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "an already-resolved bug fix still ends incomplete"
+assert_contains "$(run_state .message)" "fix changed nothing" "the stop message keeps the no-change reason"
+assert_eq "true:fix" "$(run_state '(.resolution.already_resolved | tostring) + ":" + (.resolution.node // "")')" "the resolution judgment is kept in state.json"
+assert_eq '["feature.txt:1"]' "$(run_state '.resolution.evidence.refs | tojson')" "the resolution keeps its evidence refs"
+assert_contains "$(<"$FAKE_LOG.fix.prompt")" "already_resolved" "the fix prompt states the already_resolved rule"
+assert_contains "$(<"$FAKE_LOG.fix.prompt")" "resolution_evidence" "the fix prompt names resolution_evidence"
+assert_contains "$(grep '^fix ' "$FAKE_LOG")" "schema=yes" "the fix node receives an output schema"
+bug_run bug_noop
+assert_eq "30:null" "$DRIVER_RC:$(run_state '.resolution // null')" "a plain-text no-change fix leaves no resolution"
+pass "#850: fix records an already-resolved judgment without changing the exit"
+
 finish_tests

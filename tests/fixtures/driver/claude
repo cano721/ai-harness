@@ -79,7 +79,8 @@ denials='[]'
 [[ "${FAKE_SCENARIO:-}" == polish_denied && "$sandbox" == workspace-write ]] \
   && denials="$(jq -nc --arg f "$PWD/screen.css" '[{tool_name:"Edit", tool_use_id:"t1", tool_input:{file_path:$f}}]')"
 # FAKE_CLAUDE_RESULTS=N: 한 세션이 result 이벤트를 N번 내는 경우(#487)를 흉내 낸다. 기본 1.
-if [[ -n "$schema" ]]; then
+# 스키마가 있어도 노드 출력이 JSON이 아니면(fake codex의 평문 deliver/fix) 원문 result로 흉내 낸다(#850).
+if [[ -n "$schema" ]] && jq -e 'type == "object"' "$out" >/dev/null 2>&1; then
   result_line="$(jq -c --argjson d "$denials" '{type:"result", subtype:"success", result:tojson, structured_output:., permission_denials:$d}' "$out")"
 else
   result_line="$(jq -Rsc --argjson d "$denials" '{type:"result", subtype:"success", result:., permission_denials:$d}' "$out")"
