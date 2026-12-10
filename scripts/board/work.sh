@@ -47,7 +47,15 @@ with_timeout() { # $1=출력 파일, 나머지=명령. 성공하면 종료 코�
   shift
   "$@" >"$out" 2>/dev/null &
   pid=$!
-  ( sleep "${BOARD_AGENTS_TIMEOUT:-20}"; kill -TERM "$pid" 2>/dev/null; sleep 3; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
+  (
+    s=""
+    trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    sleep "${BOARD_AGENTS_TIMEOUT:-20}" & s=$!; wait "$s"
+    kill -TERM "$pid" 2>/dev/null
+    sleep 3 & s=$!; wait "$s"
+    kill -KILL "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
   kill "$watchdog" 2>/dev/null || true

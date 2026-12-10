@@ -893,6 +893,16 @@ assert_eq "1|1" "$(grep -c -F "$WK_T/envdir|" "$WK_T/calls.log" | tr -d ' ')|$(g
 assert_eq "$WK_T/envdir|$WK_T/envdir/projects/p/$WK_SID_E.jsonl" "$(jq -r --arg s "$WK_SID_E" '.[] | select(.sid == $s) | "\(.config_dir)|\(.transcript)"' <<<"$WK_OUT_ENV")" "a session from the server environment's folder is listed with that folder"
 pass "work.sh also reads the folder from the server's CLAUDE_CONFIG_DIR and de-duplicates by real path"
 
+# with_timeout의 감시 서브셸만 kill하면 foreground 자식 sleep이 PPID 1 고아로 남는다(#1044). 가짜 claude가 잠시 살아 있어야 경합 없이 재현된다.
+mkdir -p "$WK_T/slow-bin"
+printf '#!/usr/bin/env bash\nsleep 0.3\necho "[]"\n' >"$WK_T/slow-bin/claude"
+chmod +x "$WK_T/slow-bin/claude"
+wk_work PATH="$WK_T/slow-bin:$PATH" BOARD_AGENTS_TIMEOUT=7343 >/dev/null
+for _ in $(seq 1 20); do pgrep -f 'sleep 7343' >/dev/null || break; sleep 0.1; done
+WK_ORPHAN="$(pgrep -fl 'sleep 7343' || true)"
+[ -z "$WK_ORPHAN" ] || { pkill -f 'sleep 7343' || true; fail "work.sh leaves no watchdog sleep behind after claude agents finishes (left: $WK_ORPHAN)"; }
+pass "work.sh with_timeout leaves no orphan sleep after the command finishes"
+
 # 세션 계정(#915): 항목마다 그 설정 폴더에 로그인한 계정 이메일(account)을 싣는다. 기본 폴더는 HARNESS_CLAUDE_JSON(기본 ~/.claude.json),
 # 다른 폴더는 <폴더>/.claude.json의 oauthAccount.emailAddress(문자열일 때만). 못 읽으면 null이고 출력 전체는 그대로다.
 printf '%s\n' '{"oauthAccount":{"emailAddress":"p1@example.com"}}' >"$WK_T/profiles/p1/home/.claude.json"

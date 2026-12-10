@@ -1089,4 +1089,77 @@ rdir="$(ia_rec 151 .runner_dir)"
 assert_eq "$(ia_rec 151 .run_id)" "$(basename "$rdir")" "runner_dir belongs to the recorded run"
 pass "issue-auto records runner_dir when the runner ends before the first poll"
 
+# L(#1049) worker가 신호로 사라진 working 기록(재부팅·강제 종료) 준비: 죽은 worker pid, 이어 갈 수 있는 러너 state(status=running, 죽은 process.pid)와 작업 clone.
+ia_dead_pid() { local p=""; ( : ) & p=$!; wait "$p" 2>/dev/null || true; printf '%s\n' "$p"; }
+ia_lost() { # $1=번호 $2=auto_resumed(true|빈 값) $3=full(run_id·clone·runner_dir를 둔다)|bare
+  local n="$1" dead="" clone="$TEST_TMP/ia-lost-clone-$1" rid="lost-run-$1" rdir=""
+  rdir="$IA_STUB/runs/$rid"
+  dead="$(ia_dead_pid)"
+  ia_issue "$n" alice "harness:working" "$ACC"
+  mkdir -p "$clone/.ai-harness/workflows" "$rdir"
+  cp "$IA_RUNNER" "$clone/.ai-harness/workflows/workflow-driver.sh"
+  jq -n --arg id "$rid" --argjson pid "$dead" '{run_id:$id, status:"running", process:{pid:$pid, child_pgid:$pid}}' >"$rdir/state.json"
+  if [[ "$3" == full ]]; then
+    jq --arg k "acme#$n" --arg n "$n" --argjson pid "$dead" --arg id "$rid" --arg c "$clone" --arg d "$rdir" --arg ar "$2" \
+      '.issues[$k] = {project:"acme", id:$n, status:"working", worker_pid:$pid, action:"pr", run_id:$id, clone:$c, runner_dir:$d, started_at:"2026-11-02T00:00:00Z"}
+        + (if $ar == "true" then {auto_resumed:true} else {} end)' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+  else
+    jq --arg k "acme#$n" --arg n "$n" --argjson pid "$dead" \
+      '.issues[$k] = {project:"acme", id:$n, status:"working", worker_pid:$pid, action:"pr", started_at:"2026-11-02T00:00:00Z"}' \
+      "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+  fi
+}
+
+# L1(#1049) 신호로 중단된 런(state running, 죽은 process.pid)의 worker가 사라지면 tick은 실패로 처리하지 않고 같은 clone에서 resume으로 이어 간다.
+# resume은 started가 아니라 resumed 이벤트이고 하루 상한(daily_used)에 세지 않는다. 이어 간 런이 PR을 내면 needs-review, 기록에 auto_resumed:true가 남는다.
+ia_reset
+ia_lost 401 "" full
+rid="lost-run-401"; clone="$TEST_TMP/ia-lost-clone-401"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_resumes)" "a lost worker's run is resumed once by tick"
+assert_eq "resume --run $rid --repo $clone" "$(grep '^resume ' "$IA_STUB/runner.log")" "resume runs in the same clone with the same run id"
+assert_eq 0 "$(ia_starts)" "no new run starts for the lost run"
+assert_eq 1 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "a resumed event is logged"
+assert_eq 0 "$(grep -c '"event":"started"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "no started event is logged"
+assert_eq 0 "$(ia status | jq -r .started_today)" "a resume does not count toward the daily max"
+assert_eq needs-review "$(ia_rec 401 .status)" "the resumed run that opened a PR is needs-review"
+assert_eq "https://github.com/acme/svc/pull/7" "$(ia_rec 401 .pr)" "the PR is kept on the record"
+assert_eq true "$(ia_rec 401 .auto_resumed)" "the record remembers it was auto-resumed"
+pass "issue-auto tick resumes a run whose worker was lost by a signal"
+
+# L2(#1049) 이미 한 번 이어 간(auto_resumed:true) 기록이 다시 죽은 pid로 남으면 더 이어 가지 않고 worker_lost 실패다(무한 재시도 방지).
+ia_reset
+ia_lost 402 true full
+ia sync >/dev/null 2>&1
+assert_eq 'failed|worker_lost' "$(ia_rec 402 '| "\(.status)|\(.reason)"')" "an already auto-resumed record that is lost again fails"
+assert_eq '["harness:failed"]' "$(ia_labels 402)" "the failed label is set"
+assert_eq 0 "$(ia_resumes)" "no resume for an already auto-resumed record"
+pass "issue-auto fails a record that was already auto-resumed and lost again"
+
+# L3(#1049) run_id·clone이 없는 working 기록은 이어 갈 대상이 없다 — 죽은 pid면 예전처럼 worker_lost 실패다(기존 동작 보존).
+ia_reset
+ia_lost 403 "" bare
+ia sync >/dev/null 2>&1
+assert_eq 'failed|worker_lost' "$(ia_rec 403 '| "\(.status)|\(.reason)"')" "a record without run_id and clone fails as worker_lost"
+assert_eq '["harness:failed"]' "$(ia_labels 403)" "failed label without a run to resume"
+assert_eq 0 "$(ia_resumes)" "nothing to resume"
+pass "issue-auto keeps failing a lost worker that has no run to resume"
+
+# L4(#1049) sync는 이어 갈 수 있는 기록을 실패로 바꾸지 않고 러너도 띄우지 않는다. tick이 사용량 휴지 등 한도에 걸리면
+# skipped(resume·lost) 이벤트만 남기고 기록은 working 그대로다(한도가 풀린 뒤 다음 tick이 잇는다).
+ia_reset
+ia_lost 404 "" full
+ia sync >/dev/null 2>&1
+assert_eq working "$(ia_rec 404 .status)" "sync keeps a resumable record working"
+assert_eq 0 "$(ia_resumes)" "sync never resumes"
+assert_eq 0 "$(cat "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null | grep -c '"event":"finished"' || true)" "sync logs no failure for a resumable record"
+mkdir -p "$IA_DATA/harvest-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >"$IA_DATA/harvest-auto/runs.jsonl"
+ia run >/dev/null 2>&1
+assert_eq working "$(ia_rec 404 .status)" "usage backoff leaves the lost record working"
+assert_eq 0 "$(ia_resumes)" "no resume during usage backoff"
+assert_eq 0 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "no resumed event during usage backoff"
+assert_eq 'usage_backoff|true|true' "$(grep '"event":"skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1 | jq -r '"\(.reason)|\(.resume)|\(.lost)"')" "the skip is logged with resume and lost"
+pass "issue-auto sync leaves a resumable record alone and tick skips it under limits"
+
 finish_tests

@@ -377,7 +377,8 @@ scan_repo() { # $1=repo row
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
             run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
-            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null} + (if $title == "" then {} else {title:$title} end)
+            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null}
+            + (if $title == "" then {} else {title:$title} end)
             + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
           --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
           --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
@@ -397,10 +398,28 @@ pr_state() { # $1=PR URL → OPEN|MERGED|CLOSED
   gh pr view "$1" --json state 2>/dev/null | jq -r '.state // empty | ascii_upcase' 2>/dev/null
 }
 alive() { [[ "${1:-}" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
+# 러너 런이 신호로 멈춰 이어 갈 수 있는가(#1049): status running인데 러너(.process.pid)도 노드 자식 그룹(.process.child_pgid)도
+# 죽었거나, status stopped. 러너는 신호를 받으면 state를 바꾸지 않고 끝난다(on_stop_signal). 애매하면 러너 resume의 거부가 마지막 안전망이다.
+run_resumable() { # $1=러너 state.json
+  local st="" rpid="" pg=""
+  [[ -f "$1" ]] || return 1
+  IFS=$'\037' read -r st rpid pg <<<"$(jq -r '[(.status // ""), (.process.pid // "" | tostring), (.process.child_pgid // "" | tostring)] | join("\u001f")' "$1" 2>/dev/null)"
+  case "$st" in
+    stopped) return 0 ;;
+    running) ! alive "$rpid" && ! { [[ "$pg" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pg" 2>/dev/null; } ;;
+    *) return 1 ;;
+  esac
+}
+# 죽은 worker의 working 기록을 같은 clone에서 자동으로 이어 갈 수 있는가: 아직 자동으로 이은 적이 없고 런·clone·러너·state가 남아 있다.
+lost_resumable() { # $1=기록 JSON
+  local run="" clone="" dir="" once=""
+  IFS=$'\037' read -r run clone dir once <<<"$(jq -r '[(.run_id // ""), (.clone // ""), (.runner_dir // ""), (if .auto_resumed == true then "1" else "" end)] | join("\u001f")' <<<"$1")"
+  [[ -z "$once" && -n "$run" && -n "$clone" && -n "$dir" && -f "$clone/$RUNNER_REL" ]] && run_resumable "$dir/state.json"
+}
 
 sync_records() { # $1=허용 저장소 rows
   local rows="$1" key="" project="" id="" status="" pr="" pid="" repo="" st=""
-  while IFS=$'\t' read -r key project id status pr pid; do
+  while IFS=$'\037' read -r key project id status pr pid; do
     [[ -n "$key" ]] || continue
     repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
     [[ -n "$repo" ]] || continue
@@ -427,8 +446,10 @@ sync_records() { # $1=허용 저장소 rows
       merge-queued) [[ "$pr" == https://* ]] && gate_poll "$key" "$project" "$id" "$repo" "$pr" ;;
       verifying) [[ "$pr" == https://* ]] && verify_merged "$key" "$project" "$id" "$repo" "$pr" ;;
       working)
-        # worker가 결과를 남기지 못하고 사라졌다(재부팅·강제 종료). 자동 재시도하지 않고 실패로 알린다.
+        # worker가 결과를 남기지 못하고 사라졌다(재부팅·강제 종료). 러너 런을 이어 갈 수 있으면 그대로 두고 tick(resume_lost)이
+        # 같은 clone에서 한 번 잇는다. 이어 갈 수 없거나 이미 한 번 이었으면 자동 재시도하지 않고 실패로 알린다.
         if [[ -n "$pid" ]] && ! alive "$pid"; then
+          ! lost_resumable "$(rec_get "$key")" || continue
           set_label "$project" "$repo" "$key" "$id" failed
           post_comment "$project" "$repo" "$key" "$id" "$(failed_text "worker_lost" "" "" "")"
           rec_set "$key" '{status:"failed", result:"failed", reason:"worker_lost"}' || true
@@ -437,7 +458,7 @@ sync_records() { # $1=허용 저장소 rows
         ;;
     esac
   done <<<"$(state_get | jq -r '.issues // {} | to_entries[] | select(.value.status | IN("needs-review", "working", "merge-queued", "verifying"))
-    | [.key, (.value.project // ""), (.value.id // ""), .value.status, (.value.pr // ""), ((.value.worker_pid // "") | tostring)] | @tsv')"
+    | [.key, (.value.project // ""), ((.value.id // "") | tostring), .value.status, (.value.pr // ""), ((.value.worker_pid // "") | tostring)] | join("\u001f")')"
 }
 
 # 기록 없는 상태 라벨 이슈(#838): 수동 `start --issue` 러너는 큐 기록 없이 pr-open·needs-review 라벨만 남긴다.
@@ -502,7 +523,7 @@ issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, me
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
         | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
 }
-# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_skipped <reason> | auto_merge_off).
+# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
 merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
   local head="" base="" result="improved" acc=""
   local -a cmd=("$DIR/auto-merge.sh")
@@ -812,6 +833,47 @@ own_record() { # $1=key
 unclaim() { # $1=key $2=status
   state_update '.issues[$key] = ((.issues[$key] // {}) + {status:$s, worker_pid:null, at:$now} | del(.launch_pending))' --arg key "$1" --arg s "$2" || true
 }
+# 끊긴 worker 이어 가기 클레임(비교-교체): 기록이 working이고 worker_pid가 본 죽은 pid 그대로일 때만 resume 클레임과 lost_resume 표시를 남긴다.
+# 이어 가기는 새 시작이 아니라 하루 상한을 보지 않는다. 0 클레임, 1 다른 쪽이 이미 가져감.
+claim_lost() { # $1=key $2=본 죽은 worker pid
+  state_update 'if (.issues[$key].status // "") != "working" or ((.issues[$key].worker_pid // "") | tostring) != $pid then error("claimed")
+    else .issues[$key] += {launched_at:$now, worker_pid:null, launch_pending:"resume", lost_resume:true, at:$now} end' \
+    --arg key "$1" --arg pid "$2" 2>/dev/null
+}
+
+# 끊긴 worker 이어 가기(#1049): 죽은 worker의 working 기록 중 lost_resumable인 것을 같은 clone에서 resume으로 잇는다(기록당 1회).
+# 시작 전 한도는 launch_next와 같다 — 걸리면 skipped(resume·lost)만 남기고 기록은 그대로 둔다(다음 회차가 다시 본다). 띄운 수는 RESUMED_LOST.
+RESUMED_LOST=0
+resume_lost() { # $1=허용 저장소 rows
+  local rows="$1" key="" project="" pid="" why=""
+  RESUMED_LOST=0
+  while IFS=$'\037' read -r key project pid; do
+    [[ -n "$key" ]] || continue
+    ! alive "$pid" || continue
+    lost_resumable "$(rec_get "$key")" || continue
+    why=""
+    if (( DAILY_MAX < DAILY_UNLIMITED && $(daily_used) >= DAILY_MAX )); then why=daily_max
+    elif lock_busy; then why=busy
+    elif hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}"; then why=usage_backoff
+    elif [[ -n "${HM_LLM_TICK_STARTED_AT:-}" ]] && hm_auth_expired_since "$HM_LLM_TICK_STARTED_AT"; then why=auth_expired
+    fi
+    if [[ -n "$why" ]]; then
+      log_event "$project" skipped "$key" "$(jq -cn --arg r "$why" '{reason:$r, resume:true, lost:true}')"
+      return 0
+    fi
+    claim_lost "$key" "$pid" || continue
+    if [[ "${HM_ISSUE_AUTO_FOREGROUND:-0}" == "1" ]]; then
+      "$DIR/issue-auto.sh" worker "$key"
+    else
+      nohup "$DIR/issue-auto.sh" worker "$key" </dev/null >/dev/null 2>&1 &
+      rec_set "$key" '{worker_pid:$pid}' --argjson pid "$!" || true
+      disown 2>/dev/null || true
+    fi
+    RESUMED_LOST=$(( RESUMED_LOST + 1 ))
+  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
+    | select(.value.status == "working" and (.value.worker_pid | type) == "number" and ((.value.project // "") | IN($ps[])))
+    | [.key, .value.project, (.value.worker_pid | tostring)] | join("\u001f")')"
+}
 
 # 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
 # 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
@@ -878,7 +940,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
   state_update '.last_tick = $now' || true
 }
 
-# 동기화만(LLM 없음): backfill-due가 한도 휴지와 상관없이 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행은 run만 한다.
+# 동기화만(LLM 없음): backfill-due가 한도 휴지와 상관없이 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행(끊긴 런 이어 가기 포함)은 run만 한다.
 command_sync() {
   tick_begin || return 0
   sync_records "$TICK_ROWS"
@@ -892,9 +954,14 @@ command_tick() {
   sync_records "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
-  # 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다. 그다음 회차 시작 때의 빈 칸 수만큼 큐의 새 런을 띄우고,
+  # 끊긴 worker의 런과 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다. 그다음 회차 시작 때의 빈 칸 수만큼 큐의 새 런을 띄우고,
   # 후보가 없거나 한도에 걸리면 멈춘다. 빈 칸이 없을 때만 skipped busy를 한 번 남긴다(기본 1칸의 기록이 예전과 같다).
   free="$(free_slots)"
+  resume_lost "$rows"
+  if (( RESUMED_LOST > 0 )); then
+    free=$(( free - RESUMED_LOST ))
+    (( free > 0 )) || free=0
+  fi
   if collect_decisions "$rows"; then
     free=$(( free - 1 ))
     (( free > 0 )) || return 0
@@ -1080,7 +1147,7 @@ command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
-  local slot=0 n=0 slot_json='{}'
+  local slot=0 n=0 slot_json='{}' lost="" resuming=""
   local -a args=()
   rec="$(rec_get "$key")"
   [[ "$(jq -r '.status // ""' <<<"$rec")" == working ]] || return 0
@@ -1089,8 +1156,13 @@ command_worker() {
   project="$(jq -r '.project' <<<"$rec")"; id="$(jq -r '.id' <<<"$rec")"; type="$(jq -r '.type // "feature"' <<<"$rec")"
   [[ "$type" == bug-fix ]] || type=feature
   # 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
-  IFS=$'\037' read -r resume_file resume_run resume_clone resume_dir <<<"$(jq -r '[(.resume_args // ""), (.run_id // ""), (.clone // ""), (.runner_dir // "")] | join("\u001f")' <<<"$rec")"
-  [[ -n "$resume_file" ]] || resume_run="" resume_clone="" resume_dir=""
+  # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
+  IFS=$'\037' read -r resume_file resume_run resume_clone resume_dir lost <<<"$(jq -r '[(.resume_args // ""), (.run_id // ""), (.clone // ""), (.runner_dir // ""),
+    (if .lost_resume == true then "1" else "" end)] | join("\u001f")' <<<"$rec")"
+  [[ -z "$resume_file" ]] || lost=""
+  resuming=""
+  [[ -z "$resume_file" && -z "$lost" ]] || resuming=1
+  [[ -n "$resuming" ]] || resume_run="" resume_clone="" resume_dir=""
   row="$(allowed_rows "$project" | head -n 1)"
   repo="$(jq -r '.repo // empty' <<<"$row" 2>/dev/null)"
   if [[ -z "$repo" ]]; then
@@ -1110,6 +1182,13 @@ command_worker() {
       log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'
       return 0
     fi
+    # 끊긴 런 이어 가기는 런을 버리지 않는다 — working으로 두고 곧 끝나는 자기 pid를 남겨 다음 회차가 같은 판정으로 다시 잇는다(1회로 세지 않는다).
+    if [[ -n "$lost" ]]; then
+      state_update '.issues[$key] = ((.issues[$key] // {}) + {status:"working", worker_pid:$pid, at:$now} | del(.launch_pending, .lost_resume))' \
+        --arg key "$key" --argjson pid "$$" || true
+      log_event "$project" skipped "$key" '{"reason":"busy","resume":true,"lost":true}'
+      return 0
+    fi
     unclaim "$key" queued
     log_event "$project" skipped "$key" '{"reason":"busy"}'
     return 0
@@ -1127,11 +1206,13 @@ command_worker() {
   start_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
   # 이벤트를 먼저 남기고 클레임 표시를 지운다 — 하루 상한 검사가 그 사이 시작을 덜 세지 않는다.
-  if [[ -n "$resume_file" ]]; then
-    # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다.
-    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" --argjson s "$slot_json" '{runner_run:$r, log:$l} + $s')"
-    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, log:$l, resume_args:null} + $s + {at:$now} | del(.launch_pending))' \
-      --arg key "$key" --argjson pid "$$" --arg l "$log_file" --argjson s "$slot_json" || true
+  if [[ -n "$resuming" ]]; then
+    # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다. 끊긴 런 이어 가기는 여기서 1회를 쓴다(auto_resumed).
+    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" --argjson s "$slot_json" --arg lost "$lost" \
+      '{runner_run:$r, log:$l} + (if $lost == "" then {} else {lost:true} end) + $s')"
+    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, log:$l, resume_args:null} + $s
+        + (if $lost == "" then {} else {auto_resumed:true} end) + {at:$now} | del(.launch_pending, .lost_resume))' \
+      --arg key "$key" --argjson pid "$$" --arg l "$log_file" --argjson s "$slot_json" --arg lost "$lost" || true
   else
     log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" --argjson s "$slot_json" \
       '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end) + $s')"
@@ -1142,16 +1223,16 @@ command_worker() {
 
   RUNNER_ID="" RUNNER_DIR="" rc=0
   local timed_out=0 budget_hit=0
-  if [[ -n "$resume_file" ]]; then
+  if [[ -n "$resuming" ]]; then
     work_dir="$resume_clone" RUNNER_ID="$resume_run" RUNNER_DIR="$resume_dir"
-    if [[ -z "$resume_run" || ! -f "$resume_clone/$RUNNER_REL" || ! -f "$resume_file" ]]; then
+    if [[ -z "$resume_run" || ! -f "$resume_clone/$RUNNER_REL" ]] || [[ -n "$resume_file" && ! -f "$resume_file" ]]; then
       printf '이어 갈 런·작업 clone이 없습니다: %s %s\n' "$resume_run" "$resume_clone" >"$log_file"
       fail="resume_unavailable"
     else
       args=(resume --run "$resume_run" --repo "$work_dir")
-      while IFS= read -r a; do args+=("$a"); done <"$resume_file"
+      [[ -z "$resume_file" ]] || while IFS= read -r a; do args+=("$a"); done <"$resume_file"
     fi
-    find "$resume_file" -delete 2>/dev/null || true
+    [[ -z "$resume_file" ]] || find "$resume_file" -delete 2>/dev/null || true
   else
   base="$(hm_resolve_base "$repo")"
   work_dir="$WORK_TREES_DIR/issue-$(hm_short_key "$project")-$start_epoch-$$"
@@ -1286,6 +1367,8 @@ command_worker() {
         gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file")"
         case "$gate_res" in
           auto_merge_queued) gate=queued ;;
+          # 독립 리뷰 일시 오류로 재시도 대기(#1058): 사람에게 넘기지 않는다. 재시도를 포기하면 sweep이 auto_merge_skipped를 남겨 gate_poll이 넘긴다.
+          "auto_merge_review_pending "*) gate=queued ;;
           "auto_merge_skipped "*) gate=skipped gate_reason="${gate_res#auto_merge_skipped }" ;;
           *) gate=error gate_reason="${gate_res:-no_result}" ;;
         esac
