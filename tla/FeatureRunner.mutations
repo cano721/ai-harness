@@ -56,3 +56,21 @@ cfg FeatureRunner.cfg
 detects RunnerStops
 - ELSE baseSyncs' = baseSyncs + 1 /\
 + ELSE baseSyncs' = baseSyncs /\
+
+mutation revise CLI가 마감 표식을 보지 않는다 (#966 이전의 mv 뒤 재확인: node·status만)
+cfg FeatureRunner.cfg
+detects AcceptedReviseHonored
+- /\ IF Run /\ node = "deliver" /\ ~closed
++ /\ IF Run /\ node = "deliver"
+
+mutation deliver가 마감 표식을 쓴 뒤 요청을 다시 확인하지 않는다 (표식 뒤 take_revise_request 삭제)
+cfg FeatureRunner.cfg
+detects AcceptedReviseHonored
+- IF reqFile  \* take_revise_request after the marker
++ IF FALSE  \* take_revise_request after the marker
+
+mutation 회수에 진 revise CLI가 review가 치운 요청(revise-request.dropped의 같은 id)도 반영된다고 답한다
+cfg FeatureRunner.cfg
+detects AcceptedReviseHonored
+- ELSE UNCHANGED <<reqFile, fate, accepted, lostRevise>>  \* taken: honored; dropped: id match, exit 2
++ ELSE lostRevise' = (lostRevise \/ fate = "dropped") /\ UNCHANGED <<reqFile, fate, accepted>>

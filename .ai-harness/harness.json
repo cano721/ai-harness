@@ -24,7 +24,7 @@
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "2a526c6d56257826f1a2376f54beb2c40dac8595bb886146ddedd4fa5a54ed0b",
+      "content_sha256": "5fd5ba58c4ed97c66fdf8fb224c3a1f7b96c805bc30bd2348736202470eb3af1",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -36,7 +36,7 @@
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/review-graph.json": {
-      "content_sha256": "b8ca24aa0939800f41987e4aa70dfea9c0c3aeb9d3e7f43b2db4637e55f9c3e8",
+      "content_sha256": "3cf7f961eeb61a735d82a61e799e8e94f6ab53e5d564e8a8408b8d0031a0211b",
       "template_version": "0.124.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {

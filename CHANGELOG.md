@@ -8,6 +8,35 @@
 
 ## Unreleased
 
+## v0.126.0 (2026-12-10)
+### 업데이트 후 해야 할 일
+
+- `/ai-harness:harness-sync`를 돌려 "보호 파일 후속 조치" 표의 reviewer "경계 밖 영향" 제안 행을 확인하고, 승인하면 반영합니다. 같은 계약을 쓰는 다른 저장소가 있으면 `.ai-harness/harness.json`에 `related_repos`를 추가합니다 (#970)
+- 업데이트 뒤 `/ai-harness:harness-init --sync`를 실행하면 `ui-review` 계약과 그래프 러너의 화면 검증 지침이 바뀝니다. 이미 UI 검토 계약을 쓰는 프로젝트는 `.ai-harness/docs/ui.md`에 `## 앱 실행`·`## Doctor`·`## 시드 핸들` 절을, `.ai-harness/docs/features/`에 기능 지도를 실측으로 채웁니다 — 두 파일 모두 사람이 소유하는 보호 파일이라 sync가 만들지 않습니다 (#973)
+
+### 새 기능
+
+- `/metrics` 리포트에 `## 러너 런` 절을 더한다 — 기간 안 러너 런의 워크플로별 런 수와 종료 상태(done / user_decision / 진행 중 / 기타) 비율, repair 횟수 중앙값, 첫 remote_ci 통과율, review 첫 라운드 blocking 비율 (#870)
+- **하네스 효과 리포트에 대조군 보조 지표가 보입니다** — `impact.sh compare --control` 결과로 `render`하면 리포트 "상세" 절 아래에 하네스가 없는 다른 프로젝트와 같은 기간을 모델별로 나란히 놓은 보조 표(세션 시간·이슈 작업 시간·세션당 교정과 차이)가 붙습니다. 대조군 세션이 기준보다 적으면 표 대신 경고 한 줄만 보이고, `--control` 없이 만든 결과는 지금 리포트와 같습니다. (#872)
+- `/harness-init`이 만드는 reviewer 페르소나에 "경계 밖 영향" 절이 기본으로 들어갑니다. 리뷰어는 변경이 diff 밖에서도 안전한 근거와 그 도달 단계(1 주장 ~ 5 실행 중인 앱 재현)를 적고, 2 미만이면 `unproven`으로 표시합니다. 요청·응답 계약(JSON 키·원시 타입 기본값·새 필수 검증)·DB 컬럼·메시지 큐 페이로드·다른 저장소·feature flag·`.ai-harness/docs` 진술을 보고, 문제없는 대상은 `Cleared` 목록으로 따로 남깁니다. diff 심볼이 나오는 `.ai-harness/docs` 문단이 새 동작과 어긋나면 docs-updater Mode A로 넘깁니다 (#970)
+- manifest에 선택 필드 `related_repos: [{name, path, contract_paths}]`를 둘 수 있습니다(코드·기획 저장소 공통). `harness-manifest.sh validate`가 형식을 검사하고, 새 하위 명령 `harness-manifest.sh related-repos --root .`가 저장소 경로(`product-repo`와 같은 해석, 링크된 worktree 포함)와 계약 경로를 냅니다. 리뷰어는 그 저장소의 계약 파일을 `git -C <path> show <ref>:<file>`로 읽기만 합니다. 경로가 이 PC에 없으면 경고 한 줄만 내고 진행합니다 (#970)
+- `/harvest`가 대상 저장소 git 이력(최근 12개월의 revert와 "되돌린다·복원·누락·fix" 류 수정 커밋)을 증거로 읽습니다. 같은 파일·같은 불변식을 고친 커밋이 두 번 이상이면 반복 실수로 보고, 파일 내용으로 판정 가능한 불변식(버전 정합, 필수 키, 금지 조합 등)은 문장 규칙보다 검사(스크립트·lint·테스트)로 만들어 빌드·CI에 연결하는 안을 먼저 냅니다. 검사 개선안 PR 본문에는 `## 검사 증명`(과거 실수 커밋에서 실패한 출력·HEAD에서 통과한 출력·최근 커밋 재실행 오탐 수)이 있어야 하고 빠지거나 오탐이 있으면 `harvest-reviewer`가 `revise`를 냅니다. 대상 저장소 `AGENTS.md`의 `## 규칙 → 강제 수단` 표를 유지하고 검사가 생기면 같은 내용의 문장 규칙을 줄입니다. 검사 개선안은 자동 병합되지 않고 사람이 승인하며, 무인 `--auto` 실행은 근거 커밋과 검사 초안만 보고하고, 그것 때문에 batch를 남기지 않습니다(같은 git 근거가 매 회차 무인 harvest를 멈추지 않게) (#971)
+- UI 검토 계약을 만드는 프로젝트에 기능 지도 `.ai-harness/docs/features/`(형식·기능 목록을 담은 `README.md`와 기능별 파일)가 생깁니다. 하위 기능마다 화면·HTTP·CLI 진입점, 진입점별 명령과 관찰할 결과, 함정을 적고, 파일마다 `검증 상태: 증명됨 <커밋> <날짜>` 또는 `검증 상태: 미증명` 줄을 둡니다. `/harness-init`은 실제로 끝까지 몰아 본 기능만 증명됨으로 표시합니다. `.ai-harness/docs/ui.md`에는 `## 앱 실행`(단독 기동·준비 판정·종료)·`## Doctor`(읽기 전용 안전 점검)·`## 시드 핸들` 절이 생깁니다 (#973)
+- 그래프 러너의 `--issue` 런이 merge 노드로 병합하고 병합 뒤 검증까지 통과하면, 결과 코멘트 뒤 이슈를 `done`으로 바꾸고 닫습니다. `develop`처럼 기본이 아닌 브랜치로 병합해 `Closes #N`이 동작하지 않아도 이슈가 열린 채 남지 않습니다. 이미 닫힌 이슈는 그대로 두고, 닫기를 지원하지 않는 출처(Jira·command)는 `done` 라벨만 남기며, 닫기 실패는 진행 로그에 한 줄만 남기고 런 결과는 바꾸지 않습니다. (#998)
+
+### 동작 변경
+
+- review 그래프는 검토 대상 브랜치가 문서에 추가한 검사 명령을 실행하지 않는다. scope가 검사 명령마다 출처 문서를 내고, 러너는 검토 기준 쪽의 같은 문서에 그대로 있던 명령과 `--check`로 받은 명령만 실행한다. 나머지는 승인 모드와 상관없이 수리 동의 화면과 최종 보고에 "검토 대상 브랜치가 추가한 검사 명령(실행 안 함)"으로 남고, 실행 목록이 비면 그 사실도 보고에 남는다. 필요한 명령은 `--check`로 직접 준다 (#895)
+- 생성되는 test-engineer·fe-implementer 지침이 Red 증거로 실패 diff(Expected/Received) 인용을 요구하고, 예측하지 않은 실패(undefined·import 오류·타임아웃·요소 못 찾음)는 Red로 인정하지 않습니다. Red 없이 쓴 컴포넌트·페이지·characterization 테스트는 동작 깨기 편집 1회로 실패를 확인합니다. `frontend-testing`에 두 편집 점검(결정 5, 커버리지는 결정 6으로 이동)을 더했고, 값의 `toBeTruthy` 단언·클래스 조회·라이브러리 인자 단언을 금지합니다. reviewer·fe-architect가 이를 finding으로 냅니다 (#972)
+- 화면 검증(`ui_review`)이 기능 지도에 적힌 진입점을 전부 몰고, 하나라도 빠지면 `unverified`로 판정합니다. 성공 표시 대신 저장 값·반대편 화면 재조회와 외부 접속 누출 없음을 관찰로 확인하고, 첫 조작 전과 실패 뒤 Doctor를 돌리며, 실패한 시도의 로그를 정리 전에 증거 폴더로 복사합니다 (#973)
+- 자동 병합(issue PR): 생성물 사본과 그 `.ai-harness/harness.json`의 `managed_files` 해시(`content_sha256`·`template_version`)만 함께 고친 PR은 더 이상 `protected_path:.ai-harness/harness.json`으로 막지 않습니다. 기록 해시가 head 파일과 다르면 `manifest_hash_mismatch:<경로>`로 사람에게 넘기고, 파일은 그대로 두고 해시만 바꾼 항목은 `manifest_hash_changed_without_file:<경로>`로 넘기며, 항목 추가·삭제나 `managed_files` 밖 키(`merge_policy`·`git_policy`·`edit_guard`·`harness_version` 등) 변경, 깨진 JSON은 지금처럼 막습니다. (#983)
+
+### 버그 수정
+
+- feature 러너: deliver 세션이 끝난 직후 받은 revise를 수락(exit 0)하고도 버리고 옛 Brief로 publish하던 문제를 고쳤습니다. 수락한 요청은 Brief로 돌아가고, 반영할 수 없으면 revise가 exit 2와 'not applied'로 알립니다. review에 들어설 때 반영되지 않은 요청이 남아 있으면 리뷰·publish 없이 멈추고 그 피드백을 남깁니다. (#966)
+- keep-awake: 러너가 없어도 무인 자동화(issue-auto·harvest-auto 등)가 켜져 있고 정기 실행이 등록돼 있으면 덮개를 닫아도 잠들지 않습니다. `keep-awake status`에 자동화 유지 여부 `scheduled`가 붙습니다. (#1012)
+  요약: 덮개를 닫아도 무인 자동화가 멈추지 않습니다.
+
 ## v0.125.0 (2026-12-10)
 ### 새 기능
 

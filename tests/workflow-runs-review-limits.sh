@@ -10,10 +10,12 @@ REVIEW_GRAPH_TEMPLATE="$ROOT/templates/review/references/review-graph.json"
 # review: 승인 노드가 없는 그래프다. 수리는 사람이 동의한 뒤에만 하고, 커밋하지 않는다.
 review_run() { # scenario → 커밋 안 된 변경을 검토하기 시작한다
   new_driver_repo "$1"
+  commit_review_doc
   echo change >"$DRIVER_REPO/feature.txt"
   driver start --workflow review --runtime codex --request "review my uncommitted change"
 }
 new_driver_repo rv_always_blocks
+commit_review_doc
 mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 jq '.limits.max_repair_attempts = 2' "$REVIEW_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai-harness/workflows/review-graph.json"
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
@@ -29,6 +31,7 @@ driver_tty_approve
 assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a failed check after repair goes back to repair"
 FAKE_CHECK=false
 new_driver_repo rv_verify_limit
+commit_review_doc
 mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 jq '.limits.max_repair_attempts = 1' "$REVIEW_GRAPH_TEMPLATE" >"$DRIVER_REPO/.ai-harness/workflows/review-graph.json"
 git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
