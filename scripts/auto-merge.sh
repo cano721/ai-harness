@@ -64,6 +64,9 @@ record() { # event project scope pr [reason] [merge_commit] [extra JSON object]
     '{at:$at,event:$e,project:$p,scope:$s,artifact:$pr} + (if $r == "" then {} else {reason:$r} end)
       + (if $mc == "" then {} else {merge_commit:$mc} end) + $x')"
 }
+# 소문자·숫자 N자 난수. 무한 입력(</dev/urandom)을 tr에 물리지 않는다 — SIGPIPE를 무시하는 환경(macOS CI 실측)에서는
+# 뒤의 head가 끝나도 tr이 끝나지 않는다(#1029). 1024바이트면 36/256 비율로 기대 144자라 N자가 모자랄 일이 없다.
+rand_id() { head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'a-z0-9' | cut -c "1-$1"; }
 pr_key() { printf '%s' "$1" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16; }
 
 pr_cmd() {
@@ -397,7 +400,7 @@ build_review_diff() { # raw files_tsv out → REVIEW_NONCES(마커를 -로 이�
   total="$(wc -l <"$body" | tr -d ' ')"
   n=$(( (total + REVIEW_CHUNK - 1) / REVIEW_CHUNK )); (( n > 0 )) || n=1
   for (( i = 0; i < n; i++ )); do
-    nonce="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 12)"
+    nonce="$(rand_id 12)"
     [[ ${#nonce} -eq 12 ]] || return 1
     list="${list:+$list }$nonce"
   done
@@ -486,7 +489,7 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
   local dir="$1" repo="$2" base="$3" head="$4" kind="${5:-docs}" acceptance="${6:-null}" token="" prompt="" raw="" verdict="" rc=0 subtype="" cause=""
   local diff_file="$1/pr.diff" lines=0 secs="" markers=0
   local -a budget=()
-  token="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 16)"
+  token="$(rand_id 16)"
   [[ ${#token} -eq 16 ]] || { REVIEW_ERR=error; return 2; }
   git -C "$repo" diff --no-renames "$base...$head" >"$dir/raw.diff" 2>/dev/null || { REVIEW_ERR=error; return 2; }
   git -C "$repo" -c core.quotePath=false diff --numstat --no-renames "$base...$head" >"$dir/files.tsv" 2>/dev/null \

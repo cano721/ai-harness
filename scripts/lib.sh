@@ -74,19 +74,20 @@ hm_run_with_timeout() {
   "$@" <&0 &
   pid=$!
   # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
+  # 감시 서브셸은 sleep을 띄운 뒤 대상이 살아 있는지 보고, 대상이 없으면 그 sleep을 끄고 끝난다. 본 셸은 대상을
+  # 회수한 뒤 서브셸의 sleep만 끈다 — 그 전에 뜬 sleep은 본 셸이 끄고, 그 뒤에 뜬 sleep은 서브셸이 대상이 없음을
+  # 보고 끈다. 그래서 신호 시점 경합(#1076) 없이 남는 sleep이 없다. 서브셸을 SIGSTOP으로 멈추지 않는다 — 멈춘
+  # 프로세스가 있는 프로세스 그룹이 고아가 되면 커널이 그룹 전체에 SIGHUP을 보낸다(macOS CI에서 호출자가 죽었다, #1029).
   (
-    sleep "$secs" & wait $!
+    nap() { sleep "$1" & kill -0 "$pid" 2>/dev/null || { kill $! 2>/dev/null; return 1; }; wait $! && kill -0 "$pid" 2>/dev/null; }
+    nap "$secs" || exit 0
     kill -TERM "$pid" 2>/dev/null
-    sleep 10 & wait $!
+    nap 10 || exit 0
     kill -KILL "$pid" 2>/dev/null
   ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
-  # 서브셸 trap으로 sleep을 끄면 `sleep &` 직후에 온 신호가 갓 띄운 sleep을 놓친다(#1076). 서브셸을 멈춰
-  # 더 fork하지 못하게 한 뒤 그 자식을 모두 끄고 서브셸을 끈다 — 신호가 언제 와도 남는 sleep이 없다.
-  kill -STOP "$watchdog" 2>/dev/null || true
   pkill -KILL -P "$watchdog" 2>/dev/null || true
-  kill -KILL "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
   return "$rc"
 }
