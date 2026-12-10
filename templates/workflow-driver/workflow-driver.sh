@@ -4349,11 +4349,12 @@ cause_location: tests only when the cause is in the tests themselves (tests/**),
 The driver rejects a brief whose impact is empty, a defensive fix without data_origin, \"저장소 밖\" without evidence after the colon, a defensive fix with an in-repository origin and origin_action none, or origin_action followup without followups, and asks for it again."
 
 # 기획 저장소 연결(#1004): manifest product_repo.path를 이 PC의 git 저장소로 해석한다(#955 규칙 — 절대 경로는 그대로, 상대 경로는
-# 저장소 루트 기준, 없으면 메인 worktree 루트 기준). 읽을 ref는 같은 이름 브랜치(로컬 → origin) → origin 기본 브랜치 → 기획 저장소의
-# 현재 브랜치 순이다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
+# 저장소 루트 기준, 없으면 메인 worktree 루트 기준). 읽을 ref는 같은 이름 브랜치(로컬 → origin) → 코드 저장소 런 기준 브랜치
+# (RUN_BASE, 로컬 → origin, #1009) → origin 기본 브랜치 → 기획 저장소의 현재 브랜치 순이다. 기준 브랜치가 기획 저장소 기본 브랜치와
+# 같은 이름이면 기본 브랜치로 읽은 것으로 남긴다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음). 못 찾아도 런을 막지 않는다(#764).
 product_git_dir() { [[ -d "$1" ]] && git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
-product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.product JSON
-  local path="$1" dir="" common main work branch="" commit="" fallback=""
+product_repo_facts() { # manifest-path policy-glob run-base → stdout: 상태 .policy.product JSON
+  local path="$1" base="${3-}" dir="" common main work branch="" commit="" fallback="" default="" base_ok=1
   if [[ "$path" == /* ]]; then
     if product_git_dir "$path"; then dir="$path"; fi
   elif product_git_dir "$REPO/$path"; then
@@ -4372,9 +4373,14 @@ product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.pr
     elif [[ -n "$work" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$work^{commit}" >/dev/null 2>&1; then
       branch="origin/$work"
     else
-      branch="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-      if [[ -n "$branch" ]]; then
-        fallback="default"
+      default="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      [[ -n "$base" && "$base" != "$work" && "origin/$base" != "$default" ]] || base_ok=""
+      if [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/heads/$base^{commit}" >/dev/null 2>&1; then
+        branch="$base" fallback="base"
+      elif [[ -n "$base_ok" ]] && git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1; then
+        branch="origin/$base" fallback="base"
+      elif [[ -n "$default" ]]; then
+        branch="$default" fallback="default"
       else
         fallback="head"
         branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || printf HEAD)"
@@ -4382,8 +4388,8 @@ product_repo_facts() { # manifest-path policy-glob → stdout: 상태 .policy.pr
     fi
     commit="$(git -C "$dir" rev-parse --verify --quiet "$branch^{commit}" 2>/dev/null || true)"
   fi
-  jq -cn --arg p "$path" --arg g "$2" --arg d "$dir" --arg w "$work" --arg b "$branch" --arg c "$commit" --arg f "$fallback" \
-    '{path: $p, policy_glob: $g, dir: $d, found: ($d != ""), work_branch: $w, branch: $b, commit: $c, fallback: $f}'
+  jq -cn --arg p "$path" --arg g "$2" --arg d "$dir" --arg w "$work" --arg b "$branch" --arg c "$commit" --arg f "$fallback" --arg base "$base" \
+    '{path: $p, policy_glob: $g, dir: $d, found: ($d != ""), work_branch: $w, base_branch: $base, branch: $b, commit: $c, fallback: $f}'
 }
 # 상태 .policy.product를 PRODUCT_* 변수로 펼치고, Brief·review 프롬프트 규칙(POLICY_REFS_RULE·POLICY_REVIEW_RULE)과
 # brief.md "## 근거 정책" 절 머리(PRODUCT_FACTS_MD)를 만든다. product_repo가 없으면 부르지 않는다(jq를 더 띄우지 않는다).
@@ -4404,6 +4410,10 @@ product_load() {
 읽은 브랜치: $PRODUCT_BRANCH @ ${PRODUCT_COMMIT:0:12}"
   fact="The driver reads branch $PRODUCT_BRANCH at commit ${PRODUCT_COMMIT:-(none)}"
   case "$PRODUCT_FALLBACK" in
+    base)
+      PRODUCT_FACTS_MD+="
+같은 이름 브랜치 $work 없음 → 기준 브랜치 ${PRODUCT_BRANCH}로 읽음"
+      fact+=": the product repository has no branch named $work, so the driver read the code base branch" ;;
     default)
       PRODUCT_FACTS_MD+="
 같은 이름 브랜치 $work 없음 → 기본 브랜치 ${PRODUCT_BRANCH}로 떨어짐"
@@ -6413,10 +6423,13 @@ case "$CMD" in
       ((.merge_policy | objects | .base) // ""),
       ((.product_repo | objects | .path | strings) // ""), ((.product_repo | objects | .policy_glob | strings) // "")] | map(tostring) | join("\u001f")' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
     git_policy="$manifest_git_policy"
+    # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
+    # 기획 저장소 브랜치 선택(#1009)이 이 값을 쓰므로 product 사실보다 먼저 정한다.
+    [[ "$WORKFLOW" == release ]] || resolve_run_base "$REVERT_BASE" "$manifest_base"
     # 기획 저장소(#1004)는 feature·bug-fix만 쓴다. 기획 저장소에는 읽기만 한다(브랜치 생성·checkout·fetch 없음).
     product_json=null
     if [[ -n "$manifest_product_path" ]] && [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]]; then
-      product_json="$(product_repo_facts "$manifest_product_path" "$manifest_product_glob")"
+      product_json="$(product_repo_facts "$manifest_product_path" "$manifest_product_glob" "$RUN_BASE")"
     fi
     PRODUCT_JSON="$product_json"
     # 저장소 차원의 "병합까지"는 없다. 예전 git_policy merge는 pr-only와 같은 PR 범위로 읽고, 저장소 merge_policy와 개인 HM_MERGE_*의
@@ -6426,8 +6439,6 @@ case "$CMD" in
     # 쓰기는 노드마다 하는 지문 비교가 막는다.
     commits_workflow=1
     [[ "$WORKFLOW" != review && "$WORKFLOW" != investigate && "$WORKFLOW" != plan ]] || commits_workflow=""
-    # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
-    [[ "$WORKFLOW" == release ]] || resolve_run_base "$REVERT_BASE" "$manifest_base"
     if [[ "$manifest_has_approval" == true ]]; then
       notices="$(jq -c '. + [".ai-harness/harness.json approval is ignored; set HM_APPROVAL or HM_APPROVAL_REPOS in ~/.ai-harness/config (/ai-harness:setup)"]' <<<"$notices")"
     fi
