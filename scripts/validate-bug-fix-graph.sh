@@ -72,6 +72,23 @@ if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then
   }
 fi
 
+# behavior_review는 선택 노드다(#974). 있으면 화면 밖 동작 검증을 건너뛰는 경로가 없어야 한다: 읽기 노드이고, publish로 가는 출구는 behavior_verified 하나다.
+if jq -e '(.nodes | has("behavior_review")) or any(.transitions[]; .from == "behavior_review" or .to == "behavior_review")' "$graph_path" >/dev/null; then
+  has_transition review behavior_review no_blocking_findings_behavior_affected
+  has_transition behavior_review publish behavior_verified
+  # 화면 검증 노드가 있는 그래프면 둘 다 필요한 변경이 behavior_review → ui_review 순서로 간다.
+  if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then has_transition behavior_review ui_review behavior_verified_ui_affected; fi
+  has_transition behavior_review repair behavior_issues
+  has_transition behavior_review user_decision behavior_unverified
+  jq -e '.nodes.behavior_review.write == false and (.invariants | any(test("behavior_review")))
+    and ([.transitions[] | select(.from == "behavior_review" and .to == "publish") | .when] == ["behavior_verified"])
+    and ([.transitions[] | select(.from == "behavior_review") | .to] | unique | . == ["publish", "repair", "ui_review", "user_decision"] or . == ["publish", "repair", "user_decision"])
+    and ([.transitions[] | select(.from == "behavior_review") | .when] | length == (unique | length))' "$graph_path" >/dev/null || {
+    printf 'invalid behavior_review node\n' >&2
+    exit 1
+  }
+fi
+
 # merge는 선택 노드다(개인 자동화 단계 merge·deploy). 있으면 원격 CI 통과 뒤에만 닿고, 병합 후 검증을 건너뛰는 경로가 없어야 한다.
 if jq -e '.nodes | has("merge")' "$graph_path" >/dev/null; then
   has_transition remote_ci merge remote_ci_passed_and_merge_policy
