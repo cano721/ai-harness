@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 회귀 테스트 — 전환 뒤 쉬던 세션의 '다른 계정 세션' 확인 창 감시(#934): scripts/board/account_owner_watch.py와
-# 그 감지(account_host_orca.dialog_handles·OrcaSessions.dialog_refs), 실행기(account_switch.py)의 감시 띄우기.
+# 그 감지(account_host_orca.dialog_handles·OrcaSessions.dialog_refs), 실행기(account_switch.py)의 감시 띄우기,
+# 다음 전환까지 유지·재개가 넘긴 대상·실패 화면 기록·창 끄기 키가 켜졌을 때 감시 생략(#1046).
 # 가짜 orca를 ORCA_CLI_COMMAND로 주고 terminal list·read·send를 한 로그($OW_KEYLOG)에 기록한다.
 # 실행: bash tests/run.sh board-account-owner
 # shellcheck source=tests/lib.sh
@@ -19,6 +20,7 @@ OW_SPAWN="$OW_T/spawn.log"
 OW_STATE="$OW_DATA/account-switch/state.json"
 OW_HIST="$OW_DATA/account-switch/history.jsonl"
 OW_CFG="$OW_DATA/account-switch.json"
+OW_CLAUDE_SETTINGS="$OW_T/claude-settings.json"
 mkdir -p "$OW_BIN" "$OW_DATA" "$OW_SCREENS"
 
 # 가짜 orca. $OW_KEYLOG 한 줄씩:
@@ -153,7 +155,8 @@ ow_scr() {
 }
 ow_env() {
   env PATH="$OW_BIN:$PATH" ORCA_CLI_COMMAND="$OW_BIN/orca" HARNESS_METRICS_DIR="$OW_DATA" HM_ACCOUNT_SWITCH_SESSIONS_FILE="$OW_SESS" \
-    HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$OW_SPAWN" HM_ACCOUNT_OWNER_WATCH_SETTLE=0 "$@"
+    HARNESS_CLAUDE_SETTINGS="$OW_CLAUDE_SETTINGS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$OW_SPAWN" HM_ACCOUNT_OWNER_WATCH_SETTLE=0 \
+    HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$OW_T/bg-move-spawn.log" "$@"
 }
 # 감시를 OW_TICKS(기본 3)주기, 간격 OW_INTERVAL(기본 0)로 돌린다.
 ow_watch() {
@@ -162,6 +165,7 @@ ow_watch() {
 }
 ow_reset() {
   rm -rf "$OW_DATA/account-switch" "$OW_CFG" "$OW_DATA/account-pin.json" "$OW_SCREENS" "$OW_LIST" "$OW_SPAWN"
+  rm -f "$OW_CLAUDE_SETTINGS" "$OW_A_HOME/settings.json" "$OW_B_HOME/settings.json" "$OW_X_HOME/settings.json"
   mkdir -p "$OW_SCREENS"
   : >"$OW_KEYLOG"; echo '[]' >"$OW_SESS"; echo '[]' >"$OW_AGENTS_OUT"
   ow_accounts; ow_settings true
@@ -174,6 +178,14 @@ ow_violations() { grep 'dialog=1' "$OW_KEYLOG" | grep -cE 'enter=1|kind=text|kin
 ow_hist() { [ -f "$OW_HIST" ] || { echo 0; return; }; jq -s --arg k "$1" '[.[] | select(.kind == $k)] | length' "$OW_HIST"; }
 ow_hist_for() { [ -f "$OW_HIST" ] || return 0; jq -r --arg k "$1" --arg t "$2" 'select(.kind == $k and (.terminal | endswith($t))) | .reason // .continued' "$OW_HIST"; }
 OW_VIOLATIONS=0
+# '다른 계정 세션' 확인 창 끄기 키(#1046)를 Claude 설정과 계정 목록의 폴더(a·b·x) settings.json 모두에 켠다. [$1=켜지 않을 파일]
+ow_dialog_on() {
+  local f
+  for f in "$OW_CLAUDE_SETTINGS" "$OW_A_HOME/settings.json" "$OW_B_HOME/settings.json" "$OW_X_HOME/settings.json"; do
+    [ "$f" = "${1:-}" ] && continue
+    echo '{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1"}}' >"$f"
+  done
+}
 
 # O1·O4: 같은 조직 — 쉬던 세션의 확인 창에서 Copy 줄로 한 번 옮기고 확인한 뒤 Enter 한 번. 문구는 다시 보내지 않고,
 # 다음 주기에 같은 세션을 다시 처리하지 않는다. 주기마다 목록은 정확히 한 번, 문구가 없는 터미널은 읽지 않는다.
@@ -264,11 +276,13 @@ assert_eq "" "$(ow_hist_for owner_copy_skip ee)" "O7 a resume target is left to 
 assert_eq "3" "$(ow_hist owner_copy_skip)" "O7 one line per session and reason"
 pass "O7 sessions out of scope are left alone"
 
-# O5: 전환 창이 지났으면 목록을 부르지 않고 끝난다. 도는 중 재개를 끄거나 switch_id가 바뀌면 다음 주기에 끝난다.
+# O5·W1(#1046): 감시는 시간 창으로 끝나지 않는다 — 감시 기준 시각이 2시간 전이어도 같은 switch_id면 주기마다 목록을 부른다.
+# 옛 switch_id면 목록을 부르지 않고 끝나고, 도는 중 재개를 끄거나 switch_id가 바뀌면 다음 주기에 끝난다.
 ow_reset
 ow_state "$OW_ORG_A" "$OW_ORG_A" "[]" 7200
-OW_TICKS=3 ow_watch || fail "O5 watch exits 0 after the window"
-assert_eq "0" "$(ow_count '^list$')" "O5 no list after the window"
+jq '.watch_since = .last_switch_at' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"
+OW_TICKS=3 ow_watch || fail "W1 watch exits 0 two hours after the switch"
+assert_eq "3" "$(ow_count '^list$')" "W1 one list per tick two hours after the switch"
 ow_reset
 ow_state "$OW_ORG_A" "$OW_ORG_A"
 OW_TICKS=3 OW_SID=other ow_watch || fail "O5 watch exits 0 for an old switch id"
@@ -281,14 +295,22 @@ ow_watch_stops() {
   local pid=$!
   for _ in $(seq 1 100); do [ "$(ow_count '^list$')" -gt 1 ] && break; sleep 0.1; done
   [ "$(ow_count '^list$')" -gt 1 ] || { kill "$pid" 2>/dev/null; fail "O5 $1: the watch ticks"; }
-  if [ "$1" = resume ]; then ow_settings false; else jq '.switch_id = "sw2"' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"; fi
+  case "$1" in
+    resume) ow_settings false ;;
+    dialog) ow_dialog_on ;;
+    *) jq '.switch_id = "sw2"' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE" ;;
+  esac
   for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
   if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fail "O5 $1: the watch stops"; fi
   wait "$pid" || fail "O5 $1: the watch exits 0"
 }
 ow_watch_stops resume
 ow_watch_stops switch
-pass "O5 the watch ends after the window, when resume is off and on the next switch"
+pass "O5 the watch outlives the old window and ends when resume is off and on the next switch"
+
+# W5(#1046): 감시 도중 '다른 계정 세션' 확인 창 끄기 키가 모든 대상 settings.json에 켜지면 다음 주기에 끝난다.
+ow_watch_stops dialog
+pass "W5 the watch ends once the account dialog is turned off"
 
 # O6: 감시 하나가 잠금을 쥔 동안 두 번째 감시는 목록을 부르지 않고 곧 끝난다(interval+5초 기다림).
 ow_reset
@@ -415,25 +437,24 @@ assert_eq "$OW_WHY_ORG" "$(ow_hist_for owner_copy_skip aa)" "O16 the organizatio
 OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
 pass "O16 the watch after a manual switch to another organization sends no key"
 
-# O17: 감시 기준 시각 — watch_since가 있으면 그것이, 없으면 last_switch_at이 창(1시간) 안인지 정한다.
+# O17(#1046): 감시를 이어 갈지는 시간과 무관하다 — 오래된 watch_since·last_switch_at이어도, 둘 다 없어도 같은 switch_id면 이어 가고,
+# switch_id가 다르거나 자동 전환·재개가 꺼지면 끝난다.
 OW_G17="$(ow_env python3 - "$ROOT/scripts/board" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import account_owner_watch as w
-cfg = {"enabled": True, "resume": True}
-now = 1_000_000.0
-def alive(**st): return w._alive(cfg, {"switch_id": "s", **st}, "s", 3600.0, now)
-print("since_fresh=%s" % alive(last_switch_at=now - 7200, watch_since=now - 1800))
-print("since_old=%s" % alive(last_switch_at=now - 10, watch_since=now - 7200))
-print("fallback_fresh=%s" % alive(last_switch_at=now - 10))
-print("fallback_old=%s" % alive(last_switch_at=now - 7200))
+on = {"enabled": True, "resume": True}
+def alive(cfg=on, sid="s", **st): return w._alive(cfg, {"switch_id": "s", **st}, sid)
+print("old_since=%s" % alive(last_switch_at=1, watch_since=1))
 print("none=%s" % alive())
+print("other_id=%s" % alive(sid="t"))
+print("resume_off=%s" % alive(cfg={"enabled": True, "resume": False}))
+print("disabled=%s" % alive(cfg={"enabled": False, "resume": True}))
 PY
 )"
-assert_eq "since_fresh=True" "$(grep '^since_fresh=' <<<"$OW_G17")" "O17 a fresh watch_since keeps the watch alive over an old last_switch_at"
-assert_eq "since_old=False" "$(grep '^since_old=' <<<"$OW_G17")" "O17 an old watch_since ends the watch"
-assert_eq "fallback_fresh=True fallback_old=False none=False" "$(grep -E '^(fallback_fresh|fallback_old|none)=' <<<"$OW_G17" | tr '\n' ' ' | sed 's/ $//')" "O17 without watch_since last_switch_at decides"
-pass "O17 the watch window starts at watch_since, else last_switch_at"
+assert_eq "old_since=True none=True" "$(grep -E '^(old_since|none)=' <<<"$OW_G17" | tr '\n' ' ' | sed 's/ $//')" "O17 old or missing switch times keep the watch alive"
+assert_eq "other_id=False resume_off=False disabled=False" "$(grep -E '^(other_id|resume_off|disabled)=' <<<"$OW_G17" | tr '\n' ' ' | sed 's/ $//')" "O17 a new switch id or a disabled setting ends the watch"
+pass "O17 the watch does not end on time"
 
 # O18: 실행기의 자동 전환도 watch_since를 now로 채운다.
 ow_reset
@@ -561,6 +582,81 @@ assert_eq "second=[\"$OW_H_AA\"] second_list=[\"$OW_H_AA\"]" "$(grep -E '^(secon
 assert_eq "copy_only=[]" "$(grep '^copy_only=' <<<"$OW_G24")" "O24 the question line alone is not a dialog"
 pass "O24 dialog handles include the second dialog"
 
+# W2(#1046): 재개가 건너뛴 대상은 감시가 처리한다. 재개가 아직 맡은 대상(전환 뒤 RESUME_WINDOW 안·targets·미전송·사유가
+# '세션을 찾지 못함'이 아님)만 건드리지 않는다. $1=전환 뒤 지난 초 $2=skipped 사유(빈 문자열이면 없음)
+ow_w2() {
+  ow_reset
+  ow_state "$OW_ORG_A" "$OW_ORG_A" "[\"$(ow_handle aa)\"]" "$1"
+  if [ -n "$2" ]; then
+    jq --arg h "$(ow_handle aa)" --arg why "$2" '.resume.skipped[$h] = $why' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"
+  fi
+  ow_session aa | jq -s . >"$OW_SESS"
+  ow_list aa:dialog
+  ow_scr aa "" exit; ow_scr aa .on-down copy; ow_scr aa .on-cr prompt
+  OW_TICKS=2 ow_watch || fail "W2 watch exits 0"
+}
+ow_w2 10 "세션을 찾지 못함"
+assert_eq "1" "$(ow_hist owner_copy)" "W2 a target the resume could not find is handled by the watch"
+assert_eq "1" "$(ow_kind cr)" "W2 one confirm key for the target the resume could not find"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+ow_w2 10 "입력 줄을 읽지 못함"
+assert_eq "0" "$(ow_sends)" "W2 a target the resume still owns gets no key"
+assert_eq "0" "$(ow_hist owner_copy)" "W2 no owner_copy for a target the resume still owns"
+ow_w2 10 ""
+assert_eq "0" "$(ow_sends)" "W2 an unsent target inside the resume window gets no key"
+ow_w2 7200 ""
+assert_eq "1" "$(ow_hist owner_copy)" "W2 an unsent target after the resume window is handled by the watch"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "W2 targets the resume skipped or left after its window are handled by the watch"
+
+# W3(#1046): 복사 확인 창 처리에 실패하면 첫 실패와 마지막 시도 때 화면 끝부분(ANSI 없이 마지막 20줄, 2000자 이하)을
+# owner-watch.json(600)의 failures[터미널]에 남긴다. history.jsonl(보드 표시)에는 화면을 싣지 않는다.
+ow_reset
+ow_state "$OW_ORG_A" "$OW_ORG_A"
+ow_session aa | jq -s . >"$OW_SESS"
+ow_list aa:dialog
+OW_PAD="$(printf '%0150d' 0)"
+jq -cn --arg m "$OW_DLG_MSG" --arg pad "$OW_PAD" '{ok:true,result:{terminal:{status:"running",
+  tail:([range(30) | "line \(.) \u001b[31mred\u001b[0m \($pad)"] + [$m, "", "  1. Exit Claude Code", "  2. Copy to b@example.com and continue"])}}}' \
+  >"$OW_SCREENS/$(ow_handle aa).json"
+OW_TICKS=1 ow_watch || fail "W3 watch exits 0"
+OW_REC="$OW_DATA/account-switch/owner-watch.json"
+OW_H_AA="$(ow_handle aa)"
+assert_eq "true" "$(jq --arg h "$OW_H_AA" '.failures[$h].first.tail | endswith("2. Copy to b@example.com and continue")' "$OW_REC")" "W3 the first failure keeps the screen end"
+assert_eq "true" "$(jq --arg h "$OW_H_AA" '.failures[$h].first.tail | (length <= 2000) and ((split("\n") | length) <= 20)' "$OW_REC")" "W3 the screen end is capped at 20 lines and 2000 characters"
+assert_eq "false" "$(jq --arg h "$OW_H_AA" '.failures[$h].first.tail | test("\u001b")' "$OW_REC")" "W3 the screen end has no ANSI escape"
+assert_eq "string" "$(jq -r --arg h "$OW_H_AA" '.failures[$h].first.at | type' "$OW_REC")" "W3 the first failure has a time"
+assert_eq "false" "$(jq --arg h "$OW_H_AA" '.failures[$h] | has("last")' "$OW_REC")" "W3 no last entry before the last try"
+OW_TICKS=6 ow_watch || fail "W3 watch exits 0 on retries"
+assert_eq "true" "$(jq --arg h "$OW_H_AA" '.failures[$h].last.tail | endswith("and continue")' "$OW_REC")" "W3 the last try keeps the screen end"
+assert_eq "600" "$(stat -c %a "$OW_REC" 2>/dev/null || stat -f %Lp "$OW_REC")" "W3 the watch record stays private"
+assert_eq "0" "$(jq -s '[.[] | select(has("tail") or has("failures"))] | length' "$OW_HIST")" "W3 history carries no screen"
+assert_eq "0" "$(grep -c 'line 29' "$OW_HIST" || true)" "W3 history has no screen text"
+OW_VIOLATIONS=$(( OW_VIOLATIONS + $(ow_violations) ))
+pass "W3 a failed dialog keeps the screen end in the private watch record only"
+
+# W4(#1046): 대상 settings.json 모두에 창 끄기 키가 켜져 있으면 실행기는 자동 전환·직접 전환 뒤 감시를 띄우지 않는다
+# (state·resume 기록은 그대로). 일부만 켜져 있으면(partial) 지금처럼 띄운다.
+ow_reset
+ow_dialog_on
+ow_accounts 95 10
+ow_run || fail "W4 runner exits 0 on an auto switch"
+assert_eq "1" "$(ow_count '^select ')" "W4 the runner switched"
+assert_eq "0" "$(ow_spawns)" "W4 no watch after an auto switch with the dialog off"
+assert_eq "$(jq -r 'select(.kind == "switch") | .switch_id' "$OW_HIST")" "$(jq -r '.resume.switch_id' "$OW_STATE")" "W4 the resume record is still written"
+ow_reset
+ow_dialog_on
+ow_manual_state old1
+ow_run || fail "W4 runner exits 0 on a manual switch"
+assert_eq "0" "$(ow_spawns)" "W4 no watch after a manual switch with the dialog off"
+[ "$(jq -r '.switch_id' "$OW_STATE")" != "old1" ] || fail "W4 a manual switch still gets a new switch id"
+ow_reset
+ow_dialog_on "$OW_X_HOME/settings.json"
+ow_accounts 95 10
+ow_run || fail "W4 runner exits 0 with the dialog off on some folders"
+assert_eq "1" "$(ow_spawns)" "W4 the watch is spawned when only some folders turn the dialog off"
+pass "W4 the runner spawns no watch when the account dialog is off everywhere"
+
 # O2(전체): 모든 케이스에서 창 위 위반 0건.
 assert_eq "0" "$OW_VIOLATIONS" "O2 no violation across cases"
 pass "O2 no Enter over Exit in any case"
@@ -568,7 +664,8 @@ pass "O2 no Enter over Exit in any case"
 # O11: 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_owner_watch.py" "$ROOT/scripts/board/account_switch.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
-  "$ROOT/changelog.d/934-idle-owner-dialog.md" "$ROOT/changelog.d/947-manual-switch-owner-watch.md" "$ROOT/tests/board-account-owner.sh" >/dev/null || fail "O11 identifier scan passes"
+  "$ROOT/changelog.d/934-idle-owner-dialog.md" "$ROOT/changelog.d/947-manual-switch-owner-watch.md" "$ROOT/tests/board-account-owner.sh" \
+  "$ROOT/scripts/board/account_dialog.py" "$ROOT/changelog.d/1046-account-dialog.md" >/dev/null || fail "O11 identifier scan passes"
 pass "O11 identifier scan"
 
 finish_tests

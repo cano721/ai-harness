@@ -405,6 +405,18 @@ python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|fal
 
 `supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지원 호스트는 Orca와 자체 계정 제공자(계정을 하나 이상 등록했을 때)다.
 
+**'다른 계정 세션' 확인 창 끄기** — `supported`가 `true`일 때만 동작과 위험을 알리고 **켤지 묻는다.** 묻지 않고 켜지 않는다.
+
+- 동작: 자동 전환 뒤 다른 계정이 시작한 세션에 말을 걸면 Claude Code가 "다른 계정 세션" 확인 창(`This session belongs to another account`)을 띄운다. 끄면 창이 뜨지 않고 같은 세션을 지금 계정으로 이어 간다. Claude 설정(`~/.claude/settings.json`)과 계정 폴더마다 `settings.json`의 `env`에 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` 하나만 넣는다.
+- 위험: 대화 기록이 다른 계정(조직이 다르면 그 조직 관리자)에게 동의 없이 넘어간다. Claude Code 공식 문서에 없는 설정이라 업데이트로 동작이 바뀔 수 있다.
+- "예"일 때만 실행한다. 깨진 `settings.json`이 있으면 아무 파일도 바꾸지 않고 exit 1로 그 경로를 알리므로, 그 경로를 사용자에게 보여 준다:
+
+  ```bash
+  python3 $ROOT/scripts/board/account_switch.py dialog on
+  ```
+- "아니오"면 켜지 않고, 자동 전환 뒤 뜨는 창은 확인 창 감시가 계속 처리한다고(같은 조직일 때만 복사 후 계속을 고름) 안내한다.
+- 되돌리기: `python3 $ROOT/scripts/board/account_switch.py dialog off`(값이 `1`인 이 키만 지움) 또는 보드 하네스 설정 → 개인의 '다른 계정 세션 확인 창 끄기'를 끈다. 상태는 `dialog status`로 본다.
+
 Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 경우에만 자체 계정 제공자를 안내한다: `bash $ROOT/scripts/account-local.sh install`(셸 rc에 PATH 블록을 더하고 `statusLine`을 사용량 기록기로 감싸므로 **사용자가 직접 실행하게 하고 대신 실행하지 않는다**), 그다음 보드 하네스 설정 → 개인에서 계정 등록, 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더> claude` 뒤 `/login`. 제거는 `account-local.sh uninstall`. 상세는 `docs/configuration.md#account-local`.
 
 ### 8-7. 덮어도 계속 돌리기 keep-awake (선택, macOS)

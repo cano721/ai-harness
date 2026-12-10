@@ -158,12 +158,28 @@ migrate_legacy_state() {
 }
 
 event_summary() {
-  local event_file="$1" digest_file="" digest="null" base=""
+  local event_file="$1" digest_file="" digest="null" base="" summary="" cwd="" rc=0
   # LLM 정리(scripts/digest.sh) 결과가 있으면 insights 신호로 함께 센다.
   base="${event_file##*/}"
   digest_file="$HM_DATA_DIR/digests/${base%.jsonl}.json"
   [[ -f "$digest_file" ]] && digest="$(jq -c '.' "$digest_file" 2>/dev/null || printf 'null')"
-  jq -sc --arg event_file "$event_file" --argjson digest "${digest:-null}" '
+  summary="$(event_summary_json "$event_file" "$digest")"
+  [[ -n "$summary" ]] || return 0
+  # 무인 작업 clone 세션인데 폴더 이름의 원본 키가 해시로 줄어 되돌릴 수 없으면 harvest에서 뺀다 —
+  # 임시 폴더 이름이 새 프로젝트로 batch를 만든다(#1053). 후보 경로일 때만 jq가 _clone_cwd를 붙인다.
+  if [[ "$summary" == *'"_clone_cwd":'* ]]; then
+    cwd="$(jq -r '._clone_cwd' <<<"$summary")"
+    hm_auto_clone_project "$cwd" >/dev/null || rc=$?
+    (( rc != 2 )) || return 0
+    summary="$(jq -c 'del(._clone_cwd)' <<<"$summary")"
+  fi
+  printf '%s\n' "$summary"
+}
+
+event_summary_json() { # $1=event_file $2=digest json
+  local event_file="$1" digest="${2:-null}" auto_dir=""
+  auto_dir="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}"
+  jq -sc --arg event_file "$event_file" --argjson digest "${digest:-null}" --arg auto_dir "${auto_dir%/}/" '
     def total($kind):
       ([.[] | select(.kind == $kind) | (.n // 1)] | add // 0);
     (map(select(.kind == "session")) | first) as $session
@@ -214,6 +230,8 @@ event_summary() {
             insights: $insights
           } | tojson)
         }
+        + (($session.cwd // "") as $cwd
+          | if ($cwd | startswith($auto_dir)) or ($cwd | contains("/ai-harness/worktrees/")) then {_clone_cwd: $cwd} else {} end)
       end
   ' "$event_file" 2>/dev/null || true
 }
