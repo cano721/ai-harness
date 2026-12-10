@@ -76,6 +76,10 @@ class SessionController:
         """목록 한 번으로 확인 창이 의심되는 ref 목록, 읽지 못하면 None(#934). 기본 구현은 창 없음([])."""
         return []
 
+    def screen_tail(self, ref):
+        """화면 끝 줄 목록, 읽지 못하면 None(#1046 — 창 처리 실패 기록용). 기본 구현은 None."""
+        return None
+
 
 class Host:
     def __init__(self, name, provider=None, controller=None):

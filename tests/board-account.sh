@@ -2,7 +2,8 @@
 # 회귀 테스트 — Claude 계정 자동 전환(#738): 실행기 scripts/board/account_switch.py의 규칙·미루기·재개,
 # 호스트 경계(account_host·account_host_orca의 Orca 사용량 해석), `claude agents --json`으로 보는 바쁜 세션,
 # 보드 하네스 설정 > 개인 API(GET·POST /settings/account-switch, GET /settings의 account_switch)와 늘 보이는 개인 탭, detect·setup 안내,
-# schedule.sh install-account-switch, 식별자 검사. 가짜 orca를 PATH 앞에 두고 호출을 기록한다.
+# schedule.sh install-account-switch, '다른 계정 세션' 확인 창 끄기(dialog on|off|status·보드·setup, #1046), 식별자 검사.
+# 가짜 orca를 PATH 앞에 두고 호출을 기록한다.
 # 실행: bash tests/run.sh board-account
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -134,7 +135,7 @@ as_settings() {
 as_run() {
   env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
     HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$AS_T/owner-watch-spawn.log" \
-    python3 "$ROOT/scripts/board/account_switch.py" "$@"
+    HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" python3 "$ROOT/scripts/board/account_switch.py" "$@"
 }
 # $1=claude agents 출력 [$2=종료 코드]
 as_agents() { printf '%s\n' "$1" >"$AS_AGENTS_OUT"; echo "${2:-0}" >"$AS_AGENTS_RC"; }
@@ -1111,11 +1112,201 @@ assert_contains "$AS_TPL" "상태 표시줄에 지금 계정 보이기" "the tem
 assert_contains "$AS_TPL" "상태 표시줄 shim(runner-statusline.sh)이 꺼져 있어 보이지 않습니다" "the template explains the shim is off"
 pass "B2 the personal tab has the statusline account row"
 
+# ---- #1046 '다른 계정 세션' 확인 창 끄기(account_switch.py dialog on|off|status) ----
+# 대상은 Claude 설정(HARNESS_CLAUDE_SETTINGS)과 계정 목록 폴더(a·b·c·x)의 settings.json이다. 키 하나만 넣고 빼며 다른 키·형식·권한을 지킨다.
+AS_XS="$AS_T/settings.json"
+AS_XKEY="CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+as_xfiles() { printf '%s\n' "$AS_XS" "$AS_PRI_HOME/settings.json" "$AS_B_HOME/settings.json" "$AS_C_HOME/settings.json" "$AS_OTHER_HOME/settings.json"; }
+as_xclear() { local f; while IFS= read -r f; do rm -f "$f"; done <<<"$(as_xfiles)"; }
+as_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+# 대상 파일마다 경로·바이트 체크섬·권한(없으면 missing) — 쓰지 않았는지 비교한다.
+as_xsnap() {
+  local f
+  while IFS= read -r f; do
+    if [ -e "$f" ] || [ -L "$f" ]; then printf '%s %s %s\n' "$f" "$(cksum <"$f")" "$(as_mode "$f")"; else printf '%s missing\n' "$f"; fi
+  done <<<"$(as_xfiles)"
+}
+as_xstate() { as_run dialog status | jq -r '.state'; }
+# 2칸 들여쓰기·한글 값·섞인 키 순서(env가 가운데), 끝 줄바꿈 있음
+as_xorig() {
+  printf '{\n  "model": "opus",\n  "env": {\n    "ZED": "값",\n    "ALPHA": "1"\n  },\n  "permissions": {\n    "allow": []\n  },\n  "한글": "설명"\n}\n' >"$AS_XS"
+  chmod 644 "$AS_XS"
+}
+# 4칸 들여쓰기, env 없음, 끝 줄바꿈 없음
+as_xorig4() {
+  printf '{\n    "theme": "dark",\n    "hooks": {\n        "Stop": []\n    }\n}' >"$AS_PRI_HOME/settings.json"
+  chmod 640 "$AS_PRI_HOME/settings.json"
+}
+as_reset
+as_accounts a 10 10 10
+
+# #1046 A1: on은 각 파일에 키를 넣고 다른 키 값·순서·들여쓰기를 지킨다. off를 하면 원본과 바이트·권한이 같다.
+as_xclear; as_xorig; as_xorig4
+cp "$AS_XS" "$AS_T/xs.orig"; cp "$AS_PRI_HOME/settings.json" "$AS_T/xs4.orig"
+as_run dialog on || fail "#1046 A1 dialog on exits 0"
+assert_eq "1|1" "$(jq -r --arg k "$AS_XKEY" '.env[$k]' "$AS_XS")|$(jq -r --arg k "$AS_XKEY" '.env[$k]' "$AS_PRI_HOME/settings.json")" "#1046 A1 both files get the key"
+assert_eq '["model","env","permissions","한글"]|["ZED","ALPHA","CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]|값' \
+  "$(jq -c 'keys_unsorted' "$AS_XS")|$(jq -c '.env | keys_unsorted' "$AS_XS")|$(jq -r '.env.ZED' "$AS_XS")" "#1046 A1 other keys keep their values and order"
+assert_eq "1" "$(grep -c '"ZED": "값"' "$AS_XS")" "#1046 A1 non-ASCII text stays as is"
+assert_eq '    "theme": "dark",' "$(sed -n 2p "$AS_PRI_HOME/settings.json")" "#1046 A1 four-space indentation is kept"
+as_run dialog off || fail "#1046 A1 dialog off exits 0"
+cmp -s "$AS_XS" "$AS_T/xs.orig" || fail "#1046 A1 off restores the two-space file byte for byte"
+cmp -s "$AS_PRI_HOME/settings.json" "$AS_T/xs4.orig" || fail "#1046 A1 off restores the four-space file byte for byte"
+assert_eq "644|640" "$(as_mode "$AS_XS")|$(as_mode "$AS_PRI_HOME/settings.json")" "#1046 A1 file modes are kept"
+pass "#1046 A1 dialog on and off keep other keys and the file format"
+
+# #1046 A2: 대상 하나가 깨진 JSON(또는 env가 객체가 아님)이면 on은 아무 파일도 쓰지 않고 그 경로를 stderr에 알리며 실패한다. status도 exit 1.
+for AS_BROKEN in '{"env": ' '{"env": []}' '[]'; do
+  as_xclear; as_xorig
+  printf '%s' "$AS_BROKEN" >"$AS_B_HOME/settings.json"
+  AS_SNAP="$(as_xsnap)"
+  AS_RC=0; as_run dialog on 2>"$AS_T/xerr" >/dev/null || AS_RC=$?
+  [ "$AS_RC" -ne 0 ] || fail "#1046 A2 on fails for $AS_BROKEN"
+  assert_contains "$(<"$AS_T/xerr")" "$AS_B_HOME/settings.json" "#1046 A2 stderr names the broken file"
+  assert_eq "$AS_SNAP" "$(as_xsnap)" "#1046 A2 no file is written for $AS_BROKEN"
+  AS_RC=0; as_run dialog status >"$AS_T/xstatus" 2>/dev/null || AS_RC=$?
+  assert_eq "1" "$AS_RC" "#1046 A2 status exits 1 for $AS_BROKEN"
+  assert_eq "true" "$(jq --arg f "$AS_B_HOME/settings.json" '[.files[] | select(.path == $f) | .error | type == "string"] == [true]' "$AS_T/xstatus")" "#1046 A2 status names the error"
+done
+pass "#1046 A2 a broken target blocks every write"
+
+# #1046 A3: 값이 "0"이면 off가 그대로 둔다. "1"이 이미 있으면 on이 쓰지 않고 status는 on, 일부만 켜져 있으면 partial.
+as_xclear
+printf '{"env": {"%s": "0"}}\n' "$AS_XKEY" >"$AS_XS"; cp "$AS_XS" "$AS_T/xs0.orig"
+as_run dialog off || fail "#1046 A3 off exits 0"
+cmp -s "$AS_XS" "$AS_T/xs0.orig" || fail "#1046 A3 off leaves a value other than 1"
+assert_eq "off" "$(as_xstate)" "#1046 A3 a value of 0 is off"
+as_xclear
+printf '{"env": {"%s": "1"}}\n' "$AS_XKEY" >"$AS_XS"; cp "$AS_XS" "$AS_T/xs1.orig"
+assert_eq "partial" "$(as_xstate)" "#1046 A3 one target on is partial"
+as_run dialog on || fail "#1046 A3 on exits 0"
+cmp -s "$AS_XS" "$AS_T/xs1.orig" || fail "#1046 A3 a file already on is not rewritten"
+assert_eq "on" "$(as_xstate)" "#1046 A3 every target on is on"
+assert_eq "5" "$(as_run dialog status | jq '[.files[] | select(.on)] | length')" "#1046 A3 status lists every target"
+rm -f "$AS_OTHER_HOME/settings.json"
+assert_eq "partial" "$(as_xstate)" "#1046 A3 a missing folder file makes it partial"
+pass "#1046 A3 status reads the key and off removes only the value 1"
+
+# #1046 A4: 계정 폴더 settings.json이 원본으로 가는 심볼릭 링크면 링크를 남기고 원본에만 키를 한 번 넣는다.
+as_xclear; as_xorig; cp "$AS_XS" "$AS_T/xs.orig"
+ln -s "$AS_XS" "$AS_C_HOME/settings.json"
+as_run dialog on || fail "#1046 A4 on exits 0"
+[ -L "$AS_C_HOME/settings.json" ] || fail "#1046 A4 the symlink is kept"
+assert_eq "1" "$(grep -c "$AS_XKEY" "$AS_XS")" "#1046 A4 the key is written once to the original"
+assert_eq "4" "$(as_run dialog status | jq '.files | length')" "#1046 A4 the linked file is one target"
+as_run dialog off || fail "#1046 A4 off exits 0"
+cmp -s "$AS_XS" "$AS_T/xs.orig" || fail "#1046 A4 off restores the original"
+[ -L "$AS_C_HOME/settings.json" ] || fail "#1046 A4 the symlink survives off"
+pass "#1046 A4 symlinked settings are written once through the link"
+
+# #1046 A5: 파일이 없으면 on은 600으로 만들고 off는 만들지 않는다. 잘못된 하위 명령은 exit 2.
+as_xclear
+as_run dialog on || fail "#1046 A5 on exits 0 without files"
+while IFS= read -r AS_F; do
+  assert_eq "600|1" "$(as_mode "$AS_F")|$(jq -r --arg k "$AS_XKEY" '.env[$k]' "$AS_F")" "#1046 A5 $AS_F is created private with the key"
+done <<<"$(as_xfiles)"
+as_xclear
+as_run dialog off || fail "#1046 A5 off exits 0 without files"
+assert_eq "$(as_xfiles | sed 's/$/ missing/')" "$(as_xsnap)" "#1046 A5 off creates no file"
+for AS_ARGS in "dialog" "dialog nope" "dialog on extra"; do
+  AS_RC=0
+  # shellcheck disable=SC2086  # 인자 목록을 단어로 나눠 넘긴다
+  as_run $AS_ARGS >/dev/null 2>&1 || AS_RC=$?
+  assert_eq "2" "$AS_RC" "#1046 A5 '$AS_ARGS' is a usage error"
+done
+assert_contains "$(as_run nope 2>&1 || true)" "[detect|homes|dialog on|off|status]" "#1046 A5 usage lists dialog"
+pass "#1046 A5 missing files and usage errors"
+
+# #1046 A6: 보드 GET과 실행기는 대상 파일을 쓰지 않는다. POST …/dialog는 confirmed 없는 켜기를 400으로 거부하고,
+# confirmed:true면 켜고 on:false면 끈다. 깨진 JSON이면 409와 경로. 지원 호스트가 없으면 GET의 dialog는 null, POST는 409.
+as_xpost() { # 본문(JSON) → "본문\n상태 코드"
+  curl -s -w '\n%{http_code}' -X POST -H "Origin: $AS_BASE" \
+    -d "$(jq -c --arg t "$AS_TOKEN" '. + {t:$t}' <<<"$1")" "$AS_BASE/settings/account-switch/dialog"
+}
+as_xclear; as_xorig; cp "$AS_XS" "$AS_T/xs.orig"
+AS_SNAP="$(as_xsnap)"
+AS_GET="$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN")"
+assert_eq "off|5|null" "$(jq -r '.dialog | "\(.state)|\(.files | length)|\(.error)"' <<<"$AS_GET")" "#1046 A6 GET reports the dialog state"
+as_settings true 0
+as_run || fail "#1046 A6 runner exits 0"
+assert_eq "$AS_SNAP" "$(as_xsnap)" "#1046 A6 GET and the runner write no target"
+AS_RES="$(as_xpost '{"on":true}')"
+assert_eq "400" "$(tail -n 1 <<<"$AS_RES")" "#1046 A6 turning on without confirmed is refused"
+assert_eq "$AS_SNAP" "$(as_xsnap)" "#1046 A6 a refused request writes nothing"
+AS_RES="$(as_xpost '{"on":true,"confirmed":true}')"
+assert_eq "200|true" "$(tail -n 1 <<<"$AS_RES")|$(sed '$d' <<<"$AS_RES" | jq -r '.ok')" "#1046 A6 a confirmed request turns it on"
+assert_eq "on" "$(as_xstate)" "#1046 A6 every target is on"
+assert_eq "on" "$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN" | jq -r '.dialog.state')" "#1046 A6 GET shows on"
+AS_RES="$(as_xpost '{"on":false}')"
+assert_eq "200" "$(tail -n 1 <<<"$AS_RES")" "#1046 A6 turning off needs no confirmation"
+assert_eq "off" "$(as_xstate)" "#1046 A6 every target is off"
+cmp -s "$AS_XS" "$AS_T/xs.orig" || fail "#1046 A6 off from the board restores the file"
+echo '{' >"$AS_B_HOME/settings.json"
+AS_SNAP="$(as_xsnap)"
+AS_RES="$(as_xpost '{"on":true,"confirmed":true}')"
+assert_eq "409" "$(tail -n 1 <<<"$AS_RES")" "#1046 A6 a broken target is a conflict"
+assert_contains "$(sed '$d' <<<"$AS_RES" | jq -r '.message')" "$AS_B_HOME/settings.json" "#1046 A6 the conflict names the file"
+assert_eq "$AS_SNAP" "$(as_xsnap)" "#1046 A6 the conflict writes nothing"
+assert_contains "$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN" | jq -r '.dialog.error')" "$AS_B_HOME/settings.json" "#1046 A6 GET names the broken file"
+rm -f "$AS_B_HOME/settings.json"
+assert_eq "null" "$(curl -s "$AS_BASE2/settings/account-switch?t=$AS_TOKEN2" | jq -c '.dialog')" "#1046 A6 no supported host, no dialog view"
+AS_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $AS_BASE2" \
+  -d "$(jq -cn --arg t "$AS_TOKEN2" '{t:$t, on:true, confirmed:true}')" "$AS_BASE2/settings/account-switch/dialog")"
+assert_eq "409" "$AS_CODE" "#1046 A6 no supported host refuses the dialog setting"
+as_reset
+pass "#1046 A6 the board writes the key only on a confirmed request"
+
+# #1046 A7: GET의 dialog.orgs — 모든 계정 org가 같으면 same, 서로 다른 값이 둘 이상이면 mixed, 그 밖에는 unknown.
+AS_ORG1="00000000-0000-4000-8000-0000000000aa"; AS_ORG2="00000000-0000-4000-8000-0000000000bb"
+as_xorgs() { curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN" | jq -r '.dialog.orgs'; }
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $o는 jq가 펼친다
+as_model --arg o "$AS_ORG1" '.accounts |= map(.organizationUuid = $o)'
+assert_eq "same" "$(as_xorgs)" "#1046 A7 one organization is same"
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $o는 jq가 펼친다
+as_model --arg o "$AS_ORG2" '.accounts[1].organizationUuid = $o'
+assert_eq "mixed" "$(as_xorgs)" "#1046 A7 two organizations are mixed"
+as_model '.accounts[1] |= del(.organizationUuid)'
+assert_eq "unknown" "$(as_xorgs)" "#1046 A7 a missing organization is unknown"
+as_model '.accounts |= map(del(.organizationUuid))'
+assert_eq "unknown" "$(as_xorgs)" "#1046 A7 no organization is unknown"
+as_xclear
+pass "#1046 A7 the dialog view classifies the account organizations"
+
+# #1046 A8: 개인 탭의 창 끄기 행 — 확인 대화(xddlg)·'권장' 칩·조직 혼합 경고가 있고, confirmed는 대화 확정 뒤에만 보낸다.
+AS_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$AS_TPL" '<dialog class="b-dialog" id="xddlg"' "#1046 A8 the confirm dialog exists"
+assert_contains "$AS_TPL" "다른 계정 세션 확인 창 끄기" "#1046 A8 the row names the setting"
+assert_contains "$AS_TPL" "'권장'" "#1046 A8 the recommended chip"
+assert_contains "$AS_TPL" "조직이 서로 다릅니다" "#1046 A8 the mixed organization warning"
+assert_contains "$AS_TPL" "일부 계정만 켜짐" "#1046 A8 the partial state"
+assert_eq "1" "$(grep -c 'confirmed: true' "$ROOT/scripts/board/template.html")" "#1046 A8 confirmed is sent from one place"
+assert_contains "$(sed -n "/\$('xddlg').addEventListener('close'/,/^  });/p" "$ROOT/scripts/board/template.html")" "confirmed: true" "#1046 A8 confirmed is sent only after the dialog is confirmed"
+case "$AS_TPL" in *"1시간 동안은 5초마다"*) fail "#1046 A8 the resume description no longer says one hour for the watch" ;; esac
+assert_contains "$AS_TPL" "다음 전환까지" "#1046 A8 the resume description says the watch runs until the next switch"
+pass "#1046 A8 the personal tab confirms before turning the dialog off"
+
+# #1046 A9: setup 8-6은 동작·위험을 알리고 묻는다. dialog on·off를 적고, setup.sh·hooks는 dialog on을 부르지 않는다.
+AS_SETUP86="$(sed -n '/^### 8-6\./,/^### 8-7\./p' "$ROOT/skills/setup/SKILL.md")"
+assert_contains "$AS_SETUP86" "켤지 묻는다" "#1046 A9 setup asks before turning the dialog off"
+assert_contains "$AS_SETUP86" "조직 관리자" "#1046 A9 setup names the risk"
+assert_contains "$AS_SETUP86" "account_switch.py dialog on" "#1046 A9 setup has the on command"
+assert_contains "$AS_SETUP86" "account_switch.py dialog off" "#1046 A9 setup has the off command"
+assert_eq "" "$(grep -rn 'dialog on' "$ROOT/scripts/setup.sh" "$ROOT/hooks" || true)" "#1046 A9 setup.sh and hooks never turn it on"
+pass "#1046 A9 setup asks before turning the account dialog off"
+
+# #1046 A10: 문서에 변수 의미·위험·되돌리는 법.
+AS_CONF="$(<"$ROOT/docs/configuration.md")"
+assert_contains "$AS_CONF" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" "#1046 A10 docs name the variable"
+assert_contains "$AS_CONF" "조직 관리자" "#1046 A10 docs name the risk"
+assert_contains "$AS_CONF" "dialog off" "#1046 A10 docs tell how to undo"
+pass "#1046 A10 configuration docs explain the account dialog setting"
+
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
   "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" "$ROOT/changelog.d/819-account-switch-rules.md" "$ROOT/docs/privacy.md" \
-  "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" "$ROOT/scripts/runner-statusline.sh" "$ROOT/tests/runner-statusline.sh" >/dev/null || fail "identifier scan passes"
+  "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" "$ROOT/scripts/runner-statusline.sh" "$ROOT/tests/runner-statusline.sh" \
+  "$ROOT/scripts/board/account_dialog.py" "$ROOT/changelog.d/1046-account-dialog.md" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
 finish_tests
