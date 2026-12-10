@@ -69,4 +69,27 @@ assert_contains "$HARNESS_INIT_CONTENT" "stack" "harness init documents the stac
 assert_contains "$HARNESS_INIT_CONTENT" ".ai-harness/docs/frontend.md" "harness init generates the frontend context doc"
 pass "frontend judgment skills stack gating"
 
+# Red 증거·mutation 1회(#972): 생성 지침·이 저장소 페르소나·frontend-testing이 가짜 Red를 거부하고 Red 없는 테스트는 동작 깨기 편집으로 확인한다.
+RE_INIT="$(<"$ROOT/skills/harness-init/SKILL.md")"
+RE_TE="$(<"$ROOT/.ai-harness/agents/test-engineer.md")"
+RE_RV="$(<"$ROOT/.ai-harness/agents/reviewer.md")"
+RE_FT="$(<"$ROOT/templates/frontend-testing/SKILL.md")"
+assert_contains "$RE_INIT" "실패 diff(Expected/Received)" "harness-init test-engineer guidance quotes the failure diff"
+assert_contains "$RE_INIT" "가짜 Red" "harness-init test-engineer guidance rejects fake Red"
+assert_contains "$RE_TE" "가짜 Red" "repo test-engineer rejects fake Red"
+assert_contains "$RE_TE" "FAIL:" "repo test-engineer quotes the run.sh FAIL line"
+for RE_DOC in "$RE_INIT" "$RE_TE" "$RE_FT"; do
+  assert_contains "$RE_DOC" "동작 깨기 편집 1회" "Red-less tests get one behavior-breaking mutation"
+done
+for RE_ITEM in "두 편집 점검" "접근성 결함으로 보고" "값을 \`toBeTruthy\`로 단언하지 않는다" "라이브러리 호출 인자" "**항상 테스트 먼저**"; do
+  assert_contains "$RE_FT" "$RE_ITEM" "frontend-testing covers: $RE_ITEM"
+done
+case "$RE_FT" in *"싸고 명확할 때만"*) fail "frontend-testing must not adopt the cheap-and-clear test-first rule" ;; esac
+for RE_DOC in "$RE_RV" "$RE_INIT"; do
+  for RE_ITEM in "\`toBeTruthy\`" "클래스·DOM 구조 조회" "라이브러리 인자" "Red diff나 mutation 증거"; do
+    assert_contains "$RE_DOC" "$RE_ITEM" "reviewer criteria cover: $RE_ITEM"
+  done
+done
+pass "Red evidence, fake Red rejection, one mutation and reviewer findings (#972)"
+
 finish_tests

@@ -8,21 +8,25 @@ set -euo pipefail
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
 #   두 종류 공통: design_system {rules, package, tokens} — 디자인 규칙 문서·패키지·토큰 위치(#768),
 #     ux_writing {rules} — UX 라이팅 규칙 문서 위치(#445, rules 규칙은 design_system.rules와 같다),
-#     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다
+#     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다,
+#     related_repos (#970) [{name, path, contract_paths}] — 같은 계약을 쓰는 다른 저장소(name·path 필수, name 중복 불가, contract_paths는
+#     선택이고 상대 경로 배열). reviewer가 경계 밖 영향을 볼 때 읽기 전용으로 조회한다
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). 상대 경로는 --root 기준, 링크된 worktree면 메인
 # worktree 루트 기준으로도 찾고 그렇게 찾았을 때만 path 줄이 절대 경로다(#955). code_repos 실재는 보지 않는다.
 # design-system은 rules·package·tokens를 탭 구분 줄로 내고, rules가 product_repo:<경로>면 product-repo와 같은 경고 규칙을 쓴다.
 # ux-writing은 rules 한 줄을 같은 형식으로 낸다(필드가 없으면 무출력, 기본값 적용은 소비처 몫). 경고 규칙도 같다.
+# related-repos는 저장소마다 repo<TAB>name<TAB>path 줄과 이어서 contract<TAB>name<TAB>contract_path 줄을 낸다. path는 product-repo와
+# 같은 규칙으로 해석하고, 이 PC에 git 저장소로 없으면 그 저장소는 stdout에 내지 않고 stderr 경고 한 줄 뒤 진행한다(exit 0).
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
-# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing은 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system|ux-writing> --root <project-root> [--path <relative-path>]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|ux-writing|related-repos> --root <project-root> [--path <relative-path>]\n' "$0" >&2
   exit 2
 }
 
@@ -141,6 +145,26 @@ def violations:
              else empty end
          end)
        else empty end),
+      (if has("related_repos") then
+        (if (.related_repos | type) != "array" then "related_repos: must be an array of {name, path, contract_paths}"
+         else .related_repos as $rr
+           | ($rr | to_entries[]
+               | .key as $i | .value
+               | if type != "object" then "related_repos[\($i)]: must be an object {name, path, contract_paths}"
+                 else
+                   (if (.name | nonempty) then empty else "related_repos[\($i)].name: required non-empty string" end),
+                   (if (.path | nonempty) then empty else "related_repos[\($i)].path: required non-empty string" end),
+                   (if has("contract_paths") | not then empty
+                    elif (.contract_paths | type) != "array"
+                      then "related_repos[\($i)].contract_paths: must be an array of relative paths (got \(.contract_paths | tojson))"
+                    else .contract_paths[] | select(relpath | not)
+                      | "related_repos[\($i)].contract_paths: invalid entry \(tojson) (non-empty relative path, no leading / or .. segment)"
+                    end),
+                   (if (.name | nonempty) and ([$rr[:$i][] | objects | select(.name == $rr[$i].name)] | length) > 0
+                     then "related_repos[\($i)].name: duplicate name \(.name | tojson)" else empty end)
+                 end)
+         end)
+       else empty end),
       (if has("issue_source") then (.issue_source | il_violations[]) else empty end)
     ]
   end;
@@ -185,9 +209,10 @@ main_worktree_root() {
   dirname "$common"
 }
 
-# product_repo.path를 이 PC의 git 저장소 디렉터리로 해석해 낸다(#955). 절대 경로는 그대로 확인하고, 상대 경로는 --root 기준,
-# 없으면 메인 worktree 루트 기준으로 한 번 더 본다. 메인 worktree 기준으로 찾았을 때만 절대 경로(pwd -P)를 낸다. 못 찾으면 실패.
-resolve_product_repo() { # product_path
+# manifest에 적힌 다른 저장소 경로(product_repo.path·related_repos[].path)를 이 PC의 git 저장소 디렉터리로 해석해 낸다(#955).
+# 절대 경로는 그대로 확인하고, 상대 경로는 --root 기준, 없으면 메인 worktree 루트 기준으로 한 번 더 본다. 메인 worktree 기준으로
+# 찾았을 때만 절대 경로(pwd -P)를 낸다. 못 찾으면 실패.
+resolve_repo_path() { # repo_path
   local main
   if [[ "$1" == /* ]]; then
     is_git_repo_dir "$1" || return 1
@@ -212,13 +237,18 @@ warn_product_repo_missing() { # product_path
 
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 한다.
 warn_missing_product_repo() { # product_path
-  resolve_product_repo "$1" >/dev/null || warn_product_repo_missing "$1"
+  resolve_repo_path "$1" >/dev/null || warn_product_repo_missing "$1"
+}
+
+# 해석한 경로를 출력용으로 고른다: 절대 경로이거나 --root 기준으로 찾았으면 적힌 값 그대로, 메인 worktree 기준이면 찾은 절대 경로.
+display_repo_path() { # written resolved
+  if [[ "$1" == /* || "$2" == "$root/$1" ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
 }
 
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo|design-system|ux-writing) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system|ux-writing|related-repos) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -282,8 +312,8 @@ case "$command_name" in
     [[ "$kind" != product && "$rest" == *$'\n'* ]] || exit 0
     link="${rest#*$'\n'}"
     product_path="${link%%$'\n'*}"
-    if resolved="$(resolve_product_repo "$product_path")"; then
-      [[ "$product_path" == /* || "$resolved" == "$root/$product_path" ]] || link="$resolved${link#"$product_path"}"
+    if resolved="$(resolve_repo_path "$product_path")"; then
+      link="$(display_repo_path "$product_path" "$resolved")${link#"$product_path"}"
     else
       warn_product_repo_missing "$product_path"
     fi
@@ -310,5 +340,27 @@ case "$command_name" in
     else
       printf 'rules\trepo\t%s\n' "$ux_rules"
     fi
+    ;;
+  related-repos)
+    rr_lines="$(jq -r '(.related_repos // [])[] | "repo\t\(.name)\t\(.path)", ((.contract_paths // [])[] | "contract\t\(.)")' "$manifest")"
+    [[ -n "$rr_lines" ]] || exit 0
+    rr_keep=false
+    while IFS=$'\t' read -r rr_kind rr_a rr_b; do
+      if [[ "$rr_kind" == repo ]]; then
+        rr_name="$rr_a"
+        if rr_resolved="$(resolve_repo_path "$rr_b")"; then
+          rr_keep=true
+          printf 'repo\t%s\t%s\n' "$rr_name" "$(display_repo_path "$rr_b" "$rr_resolved")"
+        else
+          rr_keep=false
+          rr_checked="$rr_b"
+          [[ "$rr_checked" == /* ]] || rr_checked="$root/$rr_checked"
+          printf 'harness.json: related_repos.path: %s is not a git repository on this machine (checked %s); continuing without %s\n' \
+            "$rr_b" "$rr_checked" "$rr_name" >&2
+        fi
+      elif [[ "$rr_keep" == true ]]; then
+        printf 'contract\t%s\t%s\n' "$rr_name" "$rr_a"
+      fi
+    done <<<"$rr_lines"
     ;;
 esac
