@@ -2132,6 +2132,15 @@ run_agent() {
   ((rc == 0)) && [[ -s "$out" ]] || finish incomplete "$label session failed (exit $rc); see $RUN/$label.log. Fix the cause and run resume"
 }
 
+# 이미 해결된 이슈(#850): 무변경으로 끝나는 deliver·fix가 낸 해결 판정을 상태에 남긴다. 종료 상태는 바꾸지 않는다.
+# 출력이 JSON 객체 하나가 아니면(평문·구버전 출력) 남기지 않는다. 근거가 기준 브랜치에 있는지는 큐(issue-auto)가 확인한다.
+record_resolution() { # node label
+  local out="$RUN/$2.out"
+  jq -se 'length == 1 and (.[0] | type == "object")' "$out" >/dev/null 2>&1 || return 0
+  state_set '.resolution = {node: $rs_node, already_resolved: ($rs_out[0].already_resolved // null), summary: ($rs_out[0].summary // ""),
+    evidence: ($rs_out[0].resolution_evidence // null)}' --arg rs_node "$1" --slurpfile rs_out "$out"
+}
+
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
   local node="$1" before writable rn_commands rn_approved rn_head
   read -r writable _ _ rn_commands _ <<<"$(node_attrs "$node")"
@@ -4103,6 +4112,7 @@ DIAGNOSE_SCHEMA="$RUN/diagnose-schema.json"
 POLISH_REVIEW_SCHEMA="$RUN/polish-review-schema.json"
 REPORT_SCHEMA="$RUN/report-schema.json"
 RELEASE_PLAN_SCHEMA="$RUN/release-plan-schema.json"
+RESOLUTION_SCHEMA="$RUN/resolution-schema.json"
 # 측정 세션이 캡처마다 같은 페이지 상태에서 평가하는 레이아웃 검사. 결과는 측정 JSON의 screens[].layout으로 받는다.
 LAYOUT_PROBE="$RUN/layout-probe.js"
 LAYOUT_PROBE_ID="layout-probe/1"
@@ -5408,9 +5418,9 @@ You are the deliver node. Implement the approved Implementation Brief below in t
 $NODE_TEST_RULE
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
 Beyond these checks, $FINAL_CHECKS_RULE$dl_design
-Return a concise summary of changed areas and the commands you ran.
+Return JSON matching the schema: summary is a concise summary of changed areas and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
-$(brief_context)"
+$(brief_context)" "$RESOLUTION_SCHEMA"
         if take_revise_request; then
           # 바뀐 것은 되돌리지 않고 남긴다. 새 Brief가 승인되기 전에는 쓰기 노드로 돌아오지 않는다.
           checkpoint deliver
@@ -5418,7 +5428,10 @@ $(brief_context)"
           continue
         fi
         fp_now
-        [[ "$FP" != "$before" ]] || finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+        if [[ "$FP" == "$before" ]]; then
+          record_resolution deliver deliver
+          finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+        fi
         checkpoint deliver "$dl_commits"
         # 요청 수령 마감(#966): 표식 파일을 만든 뒤에 마지막으로 확인한다. 표식을 못 본 revise CLI의 요청은 이 확인보다 먼저 쓰였고,
         # 표식을 본 CLI는 요청을 회수한다. 표식은 다음 전이(go)나 이어 가는 러너가 지운다. 상태가 아닌 파일이라 jq를 더 부르지 않는다.
@@ -5489,9 +5502,9 @@ You are the fix node of the bug-fix graph. Fix the cause in production code with
 The approved brief puts the cause in the tests: when the regression node's change already removed it, you do not need to change production code. Do not weaken the regression verification.")
 Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
 $FULL_REGRESSION_RULE
-Return a concise summary of the cause, the changed areas, and the commands you ran.
+Return JSON matching the schema: summary is a concise summary of the cause, the changed areas, and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
-$(brief_context)"
+$(brief_context)" "$RESOLUTION_SCHEMA"
         fp_now
         if [[ "$FP" == "$before_fix" ]]; then
           denied="$(session_denials fix)"
@@ -5507,6 +5520,7 @@ $(brief_context)"
             continue
           fi
           [[ "$fx_cause" == tests ]] || fx_gap="the brief does not put the cause in tests"
+          record_resolution fix fix
           finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause ($fx_gap)"
         fi
         checkpoint fix
@@ -6464,6 +6478,14 @@ cat >"$REPORT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["outcome","slug","summary","report","comment"],
  "properties":{"outcome":{"type":"string","enum":["code_fix_needed","no_code_fix_needed"]},"slug":{"type":"string"},
   "summary":{"type":"string"},"report":{"type":"string"},"comment":{"type":"string"}}}
+EOF
+cat >"$RESOLUTION_SCHEMA" <<'EOF'
+{"type":"object","additionalProperties":false,"required":["summary","already_resolved","resolution_evidence"],
+ "properties":{"summary":{"type":"string"},"already_resolved":{"type":"boolean"},
+  "resolution_evidence":{"type":"object","additionalProperties":false,"required":["refs","checks"],
+   "properties":{"refs":{"type":"array","items":{"type":"string"}},
+    "checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","result"],
+     "properties":{"command":{"type":"string"},"result":{"type":"string"}}}}}}}}
 EOF
 cat >"$REPRODUCE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","evidence","hypothesis","needed"],

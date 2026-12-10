@@ -115,6 +115,11 @@ if [[ -n "$(mode comment)" ]]; then comment="$run/report.comment.md"; mode comme
 jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" \
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
     + (if $acc == null then {} else {issue:{acceptance:$acc}} end)' >"$run/state.json"
+# resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
+if [[ -n "$(mode resolution)" ]]; then
+  jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
+  printf '%s\n' "$(mode resolution)" >"$run/deliver.out"
+fi
 [[ -z "$(mode map)" ]] || jq -n --argjson m "$(mode map)" '{acceptance_map:$m}' >"$run/brief.json"
 exit "${code:-0}"
 EOF
