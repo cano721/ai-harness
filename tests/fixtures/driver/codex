@@ -66,7 +66,8 @@ case "$prompt" in *"Revise it with this feedback"*) printf '%s\n' "$prompt" >"$F
 printf '%s\n' "$prompt" >"$FAKE_LOG.$node.prompt"
 # approval auto면 러너가 decisions·needs_human 스키마를 준다. 기본 응답은 받은 스키마를 따른다.
 auto=""
-[[ -n "$schema" ]] && jq -e '.properties.decisions' "$schema" >/dev/null 2>&1 && auto=yes
+# deliver·fix의 해결 판정 스키마(#850)에는 decisions가 없다 — 읽지 않아 jq 호출 수(workflow-jq-budget)를 늘리지 않는다.
+[[ -n "$schema" && "$node" != deliver && "$node" != fix ]] && jq -e '.properties.decisions' "$schema" >/dev/null 2>&1 && auto=yes
 # auto Brief의 완료 조건 대응표: 기본은 요청 하나를 검증 명령에 대응시킨다. uncovered는 대응도 사유도 없는 조건이 하나 있다.
 covered='[{"criterion":"add feature","covered_by":"feature.txt exists (checks)","out_of_scope_reason":""}]'
 uncovered='[{"criterion":"add feature","covered_by":"feature.txt exists (checks)","out_of_scope_reason":""},{"criterion":"CSV export","covered_by":"","out_of_scope_reason":" "}]'
@@ -187,6 +188,8 @@ case "$node:$scenario" in
   # #699: bug_tests_outside는 원인이 테스트라면서 tests/** 밖도 바꾼다. bug_tests_*의 fix는 아무것도 바꾸지 않는다.
   regression:bug_tests_outside) mkdir -p tests; echo 'expect 110' >tests/total.test; echo v0 >feature.txt; printf 'regression test added\n' >"$out" ;;
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
+  # 이미 해결된 이슈(#850): 아무것도 바꾸지 않고 구조화된 판정(JSON)만 출력한다.
+  fix:bug_resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
   fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   # 검사 명령마다 출처 문서를 낸다(#895). FAKE_SCOPE_CHECKS(JSON 배열)가 있으면 그 checks를 그대로 낸다.
@@ -304,6 +307,7 @@ case "$node:$scenario" in
       jq -n --arg c "$check" --arg f "${FAKE_FINAL_CHECK:-}" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[]}
         + if $f == "" then {} else {final_checks:[$f]} end' >"$out"
     fi ;;
+  deliver:resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
   deliver:noop) printf 'nothing\n' >"$out" ;;
   # deliver 세션 도중 다른 세션이 revise한다(#501). 실행당 한 번만, revise 종료 코드를 남긴다.
   # revise_past·revise_ps_blank(#505)는 테스트가 $FAKE_LOG.bin에 둔 가짜 mv·ps를 revise 호출에만 PATH 앞에 건다 —
@@ -327,6 +331,8 @@ case "$node:$scenario" in
     printf 'delivered\n' >"$out" ;;
   deliver:commit) echo v1 >feature.txt; git add feature.txt; git commit -qm sneaky; printf 'done\n' >"$out" ;;
   deliver:screen_backstop_nonascii) mkdir -p 화면; echo '<p>목록</p>' >화면/목록.html; printf 'delivered\n' >"$out" ;;
+  # 강제 ui_review(#952): Brief가 화면 시나리오를 비웠는데 화면 파일 둘이 바뀐다.
+  deliver:forced_*) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; echo '<p>목록</p>' >templates/list.html; printf 'delivered\n' >"$out" ;;
   deliver:screen_backstop) mkdir -p templates; echo '<summary>반려하기</summary>' >templates/approve.html; printf 'delivered\n' >"$out" ;;
   # 되돌림 검사(#601): deliver가 런 도중 develop을 merge하고(커밋은 러너 체크포인트가 한다) 그 develop이 추가한 남의 조각을 지운다.
   deliver:stale_deliver_fragment*)
@@ -465,6 +471,9 @@ case "$node:$scenario" in
     jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"", captures:["default.png"], result:"ok", not_renderable_reason:"", alternative_verification:""}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:ui_webkit) echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"창 앱과 같은 엔진으로 렌더링했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"webkit", captures:["default.png"], result:"ok", not_renderable_reason:"", alternative_verification:""}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  # #952: 강제 실행에서 ui_review가 화면 둘을 시나리오 하나로 묶거나(forced_ok), 하나도 기록하지 않거나(forced_none), 캡처 파일 없이 기록한다(forced_nocapture).
+  ui_review:forced_none) jq -n '{status:"verified", summary:"looks fine", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  ui_review:forced_nocapture) jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"승인 화면 묶음", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["shots/forced-952.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:*) [[ -n "$adddir" ]] && echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"모든 시나리오를 렌더링·조작했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   *) exit 1 ;;
@@ -477,4 +486,11 @@ if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema
   [[ -n "${FAKE_BUG_BRIEF_ONCE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over='{}'
   jq --argjson o "$over" '{impact:"주문 요청 하나가 통째로 실패한다, 하루 22건", defensive_fix:false, data_origin:"", origin_action:"none", followups:[], cause_location:"production"} + . + $o' \
     "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
+# 원문 근거 재진술·외부 증거(#967): FAKE_BRIEF_EXTRA(JSON 객체)가 Brief 출력 위를 덮는다(키가 null이면 그 키를 지운다 — 두 필드가 없는 예전 출력).
+# FAKE_BRIEF_EXTRA_REWRITE가 있으면 러너가 다시 요청한 Brief(Revise it with this feedback)에는 그 값을 대신 덮는다.
+if [[ "$node" == brief && -n "${FAKE_BRIEF_EXTRA:-}" ]]; then
+  over="$FAKE_BRIEF_EXTRA"
+  [[ -n "${FAKE_BRIEF_EXTRA_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over="$FAKE_BRIEF_EXTRA_REWRITE"
+  jq --argjson o "$over" '. + $o | with_entries(select(.value != null))' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
 fi

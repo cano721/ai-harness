@@ -49,4 +49,21 @@ assert_contains "$FG_FIX_LINE" "재현 환경(OS·런타임·도구 버전)을 �
 assert_contains "$FG_INV_LINE" "재현 환경(OS·런타임·도구 버전)을 보고에 기록" "the investigate generation guide records the reproduction environment"
 pass "AC-1·AC-2(#963): docs set no slice size or investigation order and keep the result conditions"
 
+# 이미 해결된 이슈(#850): deliver가 아무것도 바꾸지 않고 구조화된 판정을 내면 상태에 남긴다. 종료는 그대로 incomplete(30)다.
+start_and_approve resolved
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "an already-resolved delivery still ends incomplete"
+assert_contains "$(run_state .message)" "changed nothing" "the stop message keeps the no-change reason"
+assert_eq "true:deliver" "$(run_state '(.resolution.already_resolved | tostring) + ":" + (.resolution.node // "")')" "the resolution judgment is kept in state.json"
+assert_eq '["feature.txt:1"]' "$(run_state '.resolution.evidence.refs | tojson')" "the resolution keeps its evidence refs"
+assert_eq "test -f feature.txt" "$(run_state '.resolution.evidence.checks[0].command')" "the resolution keeps its evidence checks"
+assert_contains "$(run_state '.resolution.summary')" "already fixed" "the resolution keeps its summary"
+assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "already_resolved" "the deliver prompt states the already_resolved rule"
+assert_contains "$(<"$FAKE_LOG.deliver.prompt")" "resolution_evidence" "the deliver prompt names resolution_evidence"
+assert_contains "$(grep '^deliver ' "$FAKE_LOG")" "schema=yes" "the deliver node receives an output schema"
+# 평문으로 아무것도 안 바꿨다고 답하면 판정은 남지 않는다.
+start_and_approve noop
+assert_eq "30:null" "$DRIVER_RC:$(run_state '.resolution // null')" "a plain-text no-change answer leaves no resolution"
+assert_contains "$(run_state .message)" "changed nothing" "the plain no-change stop keeps its reason"
+pass "#850: deliver records an already-resolved judgment without changing the exit"
+
 finish_tests

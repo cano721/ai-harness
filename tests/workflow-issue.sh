@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — 이슈 입력(start --issue, #714): 어댑터 fetch로 만든 요청문·데이터 구분 블록, 이슈 유형으로 워크플로 선택,
-# publish 이슈 참조, set_state working·pr-open, 종료 대조 코멘트(한 번만), 수용 기준 없는 이슈(대화형 경고·무인 건너뜀), 어댑터 실패.
+# 회귀 테스트 — 그래프 러너 — 이슈 입력(start --issue, #714, --request 속 이슈 참조 #967): 어댑터 fetch로 만든 요청문·데이터 구분 블록, 이슈 유형으로 워크플로 선택,
+# publish 이슈 참조, set_state working·pr-open, 종료 대조 코멘트(한 번만), 수용 기준 없는 이슈(대화형 경고·무인 건너뜀), 어댑터 실패,
+# Brief 원문 근거 재진술(restatement)·외부 증거(external_evidence) 스키마·프롬프트·brief.md·PR 본문(#967).
 # 실제 GitHub·Jira는 부르지 않는다: 가짜 gh(이슈 명령만, 나머지는 tests/fixtures/driver/gh)와 HM_ISSUE_HTTP 스텁을 쓴다.
 # 실행: bash tests/run.sh workflow-issue
 # shellcheck source=tests/lib.sh
@@ -298,5 +299,147 @@ assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that stays 
 assert_eq 3 "$(grep -c '^brief ' "$FAKE_LOG")" "the brief was asked for again up to the rewrite limit (1 + 2)"
 assert_eq 0 "$(grep -cE '^(regression|deliver|fix|repair|review|re_review|publish) ' "$FAKE_LOG" || true)" "no write node ran"
 pass "issue run: a brief that keeps splitting criteria ends incomplete before any change (#828)"
+
+
+# 요청 속 이슈 참조(#967) A1: --request에 #N만 있으면 같은 저장소 이슈 본문을 읽어 '요청 원문:' 뒤에 이슈 요청문을 붙이고,
+# discover·brief 입력에 넣는다. 상태는 .request_issue에만 남고 이슈 쓰기(상태 라벨)는 하지 않는다.
+issue_repo is_rq_hash
+issue_driver start --runtime codex --request "#42 do it"
+assert_eq 10 "$DRIVER_RC" "a request naming #42 waits for approval ($DRIVER_OUT)"
+IS_REQ="$(run_state .request)"
+for w in "요청 원문:" "#42 do it" "## 수용 기준" "- CSV 버튼이 목록 위에 보인다" "<issue-data source=github id=42>" "주문 목록을 CSV로 내보낸다."; do
+  assert_contains "$IS_REQ" "$w" "the request carries the issue: $w"
+done
+[[ "${IS_REQ%%#42 do it*}" == "요청 원문:"$'\n' ]] || fail "the original request comes first under 요청 원문: ($IS_REQ)"
+assert_contains "$(<"$FAKE_LOG.discover.prompt")" "주문 목록을 CSV로 내보낸다." "the discover prompt has the issue body"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "주문 목록을 CSV로 내보낸다." "the brief prompt has the issue body"
+assert_eq "42|#42|github|3|null" "$(run_state '[.request_issue.id, .request_issue.ref, .request_issue.source, (.request_issue.acceptance | length), (.issue | tostring)] | map(tostring) | join("|")')" \
+  "state records the request issue in .request_issue, not .issue"
+assert_contains "$(cat "$IS_GH_LOG")" "issue view 42" "the issue was read"
+[[ "$(cat "$IS_GH_LOG")" != *"issue edit"* ]] || fail "a request issue is not labelled ($(cat "$IS_GH_LOG"))"
+pass "start --request with #N reads the same-repo issue into the discover and brief inputs (#967)"
+
+# A2: 같은 저장소 이슈 URL도 같다. 다른 저장소 URL은 읽지 않고 stderr에 남긴 채 요청문 그대로 진행한다.
+issue_repo is_rq_url
+issue_driver start --runtime codex --request "see https://github.com/acme/svc/issues/42"
+assert_eq 10 "$DRIVER_RC" "a request with a same-repo issue URL waits for approval ($DRIVER_OUT)"
+assert_contains "$(run_state .request)" "<issue-data source=github id=42>" "the issue URL is read like #N"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "주문 목록을 CSV로 내보낸다." "the brief prompt has the issue body read from the URL"
+assert_eq "https://github.com/acme/svc/issues/42" "$(run_state .request_issue.ref)" "the URL is the recorded ref"
+issue_repo is_rq_other
+issue_driver start --runtime codex --request "see https://github.com/other/repo/issues/42"
+assert_eq "10:see https://github.com/other/repo/issues/42:null" "$DRIVER_RC:$(run_state .request):$(run_state '.request_issue | tostring')" "another repository's issue is not read ($DRIVER_OUT)"
+assert_contains "$DRIVER_OUT" "request mentions https://github.com/other/repo/issues/42: not read" "skipping the reference is reported"
+[[ "$(cat "$IS_GH_LOG")" != *"issue view"* ]] || fail "another repository's issue is not fetched"
+pass "start --request reads a same-repo issue URL and skips another repository's (#967)"
+
+# A3: 읽기 대상인데 읽지 못하면 런을 만들기 전에 이유와 함께 2로 멈춘다. 수용 기준 없는 이슈의 무인 실행은 --issue처럼 건너뛴다.
+issue_repo is_rq_fail
+IS_GH_FAIL_VIEW=1 issue_driver start --runtime codex --request "#42 do it"
+assert_eq "2:0" "$DRIVER_RC:$(runs_of_repo)" "a failed read stops before any run ($DRIVER_OUT)"
+assert_contains "$DRIVER_OUT" "start --request #42: cannot read the issue (adapter exit" "the stop names the reference"
+assert_contains "$DRIVER_OUT" "Could not resolve to an issue" "the adapter reason is shown"
+assert_eq 0 "$(grep -c '^brief ' "$FAKE_LOG" || true)" "no brief session ran"
+IS_UNATTENDED=1 IS_GH_ISSUE="$IS_FIX/gh-issue-noacc.json" issue_driver start --runtime codex --request "#43 do it"
+assert_eq "0:0" "$DRIVER_RC:$(runs_of_repo)" "an unattended request naming an issue without acceptance criteria is skipped"
+assert_contains "$DRIVER_OUT" "skipped: issue #43 has no acceptance criteria (unattended run)" "the skip is reported"
+pass "start --request stops before the run when the named issue cannot be read (#967)"
+
+# A4: 이슈 소스가 없는 저장소의 #N은 같은 저장소 이슈인지 판정할 수 없으므로 읽지 않고 stderr에 남긴 채 진행한다.
+new_driver_repo is_rq_nosrc
+with_policy pr-only ""
+: >"$IS_GH_LOG"
+issue_driver start --runtime codex --request "add feature (#777)"
+assert_eq "10:add feature (#777):null" "$DRIVER_RC:$(run_state .request):$(run_state '.request_issue | tostring')" "a #N without an issue source keeps the request ($DRIVER_OUT)"
+assert_contains "$DRIVER_OUT" "request mentions #777: not read (no issue source" "skipping the reference is reported"
+[[ "$(cat "$IS_GH_LOG")" != *"issue view"* ]] || fail "nothing is fetched without an issue source"
+issue_repo is_rq_glued
+issue_driver start --runtime codex --request "fix PR#12 and see abc#9 or #42x"
+assert_eq "10:null" "$DRIVER_RC:$(run_state '.request_issue | tostring')" "#N glued to a word is not an issue reference ($DRIVER_OUT)"
+[[ "$DRIVER_OUT" != *"request mentions"* && "$(cat "$IS_GH_LOG")" != *"issue view"* ]] || fail "#N glued to a word is neither read nor reported ($DRIVER_OUT)"
+pass "start --request leaves #N alone when the repository has no issue source (#967)"
+
+# A5: --request 참조 런에도 수용 기준 원문 복사 지시와 누락 거부가 --issue 런처럼 적용된다.
+issue_repo rq_reject
+issue_driver start --runtime codex --request "#42 do it"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "copy each acceptance criterion of the issue verbatim" "the brief prompt asks for verbatim criteria"
+assert_contains "$(<"$FAKE_LOG.revise")" "issue acceptance criteria with no verbatim acceptance_map entry" "a brief without the verbatim rows is rejected"
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a brief that never maps the criteria ends incomplete ($DRIVER_OUT)"
+pass "request issue runs get the verbatim acceptance instruction and rejection (#967)"
+
+# B1: Brief 스키마는 auto·human·bug-fix 모두 restatement·external_evidence를 요구한다(release plan 스키마는 workflow-design-options가 본다).
+rq_run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
+rq_schema_has() { jq -e '(.required | index("restatement")) and (.required | index("external_evidence"))
+  and .properties.restatement.type == "string" and (.properties.external_evidence.items.required | sort) == ["check", "evidence"]' "$(rq_run_dir)/brief-schema.json" >/dev/null; }
+new_driver_repo rq_schema_human
+with_policy pr-only ""
+driver start --runtime codex --request "add feature"
+rq_schema_has || fail "the human feature brief schema requires restatement and external_evidence"
+rq_human_prompt="$(<"$FAKE_LOG.brief.prompt")"
+new_driver_repo rq_schema_auto
+with_policy pr-only auto
+driver start --runtime codex --request "add feature"
+jq -e '.properties.decisions' "$(rq_run_dir)/brief-schema.json" >/dev/null || fail "the auto run gets the auto schema"
+rq_schema_has || fail "the auto feature brief schema requires restatement and external_evidence"
+rq_auto_prompt="$(<"$FAKE_LOG.brief.prompt")"
+new_driver_repo rq_schema_bug
+driver start --workflow bug-fix --runtime codex --request "total ignores tax"
+rq_schema_has || fail "the bug-fix brief schema requires restatement and external_evidence"
+pass "brief schemas require restatement and external_evidence (#967)"
+
+# B4: 프롬프트는 재진술·외부 증거·요청에 없는 작업 금지를 지시하고, 두 갈래 낱말을 auto는 needs_human, human은 open_questions로 보낸다.
+for p in "$rq_human_prompt" "$rq_auto_prompt"; do
+  assert_contains "$p" "restatement: restate the request" "the prompt asks for a restatement"
+  assert_contains "$p" 'quote the original sentence it rests on as a Markdown quote line starting with "> "' "the restatement quotes the original"
+  assert_contains "$p" "external_evidence: the evidence, from neither you nor the model" "the prompt asks for external evidence"
+  assert_contains "$p" "Every non-empty check must also be in checks" "a command check goes to checks"
+  assert_contains "$p" "Do not add work the request does not ask for" "the prompt forbids extra work in the map"
+  assert_contains "$p" "only in the brief's out of scope (as a follow-up candidate) or in decisions, never as an acceptance_map entry" "extra work goes to out of scope or decisions"
+  assert_contains "$p" "When a key word of the request reads two ways" "the prompt names two-way key words"
+done
+assert_contains "$rq_auto_prompt" "put it in needs_human (do not choose it in decisions)" "auto sends a two-way word to needs_human"
+assert_contains "$rq_human_prompt" "reads two ways and neither the request, the issue body, nor the project documents settle it, do not pick a reading yourself: put it in open_questions" "human sends a two-way word to open_questions"
+[[ "$rq_human_prompt" != *"put it in needs_human"* ]] || fail "the human prompt does not mention needs_human for two-way words"
+pass "brief prompts ask for restatement, external evidence, no extra work, and a person for two-way key words (#967)"
+
+# B2·B3: restatement와 check가 빈 외부 증거는 brief.md와 PR 본문에 절로 보인다.
+new_driver_repo rq_render
+with_policy pr-only ""
+export FAKE_BRIEF_EXTRA='{"restatement":"CSV 내보내기를 더한다.\n> add feature","external_evidence":[{"evidence":"운영 DB 주문 수와 CSV 행 수가 같다","check":""},{"evidence":"기능 파일이 있다","check":"true"}]}'
+driver start --runtime codex --request "add feature"
+assert_eq "10:0" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "a brief whose evidence check is in checks is accepted ($DRIVER_OUT)"
+RQ_MD="$(<"$(rq_run_dir)/brief.md")"
+assert_contains "$RQ_MD" $'## 원문 근거 재진술\n\nCSV 내보내기를 더한다.\n> add feature' "brief.md shows the restatement with its quote"
+assert_contains "$RQ_MD" $'## 검증하지 못한 증거\n\n- 운영 DB 주문 수와 CSV 행 수가 같다' "brief.md lists evidence without a check"
+[[ "$RQ_MD" != *"- 기능 파일이 있다"* ]] || fail "evidence with a check is not listed as unverified"
+say_in_claude "승인"
+driver resume
+unset FAKE_BRIEF_EXTRA
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the run with restatement and evidence reaches done ($DRIVER_OUT)"
+RQ_BODY="$(<"$FAKE_LOG.pr-body")"
+assert_contains "$RQ_BODY" "## 원문 근거 재진술" "the PR body has the restatement section"
+assert_contains "$RQ_BODY" "> add feature" "the PR body keeps the quote"
+assert_contains "$RQ_BODY" $'## 검증하지 못한 증거\n\n- 운영 DB 주문 수와 CSV 행 수가 같다' "the PR body has the unverified evidence section"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" '"원문 근거 재진술"' "publish is told the driver appends the restatement"
+pass "restatement and unverified evidence appear in brief.md and the PR body (#967)"
+
+# B3: check가 있는데 checks에 없으면 거부하고 다시 요청한다. 두 필드가 없는 예전 Brief는 그대로 승인된다.
+new_driver_repo rq_evidence_gap
+with_policy pr-only ""
+export FAKE_BRIEF_EXTRA='{"restatement":"x","external_evidence":[{"evidence":"CSV 행 수가 DB와 같다","check":"bash verify-csv.sh"}]}'
+export FAKE_BRIEF_EXTRA_REWRITE='{"restatement":"x","external_evidence":[{"evidence":"CSV 행 수가 DB와 같다","check":"true"}]}'
+driver start --runtime codex --request "add feature"
+unset FAKE_BRIEF_EXTRA FAKE_BRIEF_EXTRA_REWRITE
+assert_eq "10:1" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "an evidence check missing from checks sends the brief back once ($DRIVER_OUT)"
+assert_contains "$(<"$FAKE_LOG.revise")" "external_evidence checks that are not in checks: bash verify-csv.sh" "the feedback names the missing check"
+new_driver_repo rq_legacy
+with_policy pr-only ""
+driver start --runtime codex --request "add feature"
+jq -e 'has("restatement") or has("external_evidence") | not' "$(rq_run_dir)/brief.json" >/dev/null || fail "the legacy brief has neither field"
+assert_eq "10:0" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "a legacy brief without the new fields is accepted"
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the legacy brief runs to done ($DRIVER_OUT)"
+pass "evidence checks must be in checks; legacy briefs still pass (#967)"
 
 finish_tests
