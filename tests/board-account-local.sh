@@ -376,6 +376,19 @@ assert_contains "$AL_TPL" "id = 'set-al-register'" "the template has the registe
 case "$AL_TPL" in *"이 기능은 지금 Orca에서만 동작합니다"*) fail "the old Orca-only notice is gone" ;; esac
 pass "L12 board API and personal tab for the local provider"
 
+# L14(#1047): 자체 제공자 계정 항목에는 5시간·주간 필드가 없다 — 판정은 기존 usage로 하고 주간 필터는 걸지 않는다(특성 고정).
+AL_L14="$(al_py 'import account_host_local as L, account_switch as S
+now = 1_000_000
+lst = L.build_list([{"id": "m", "label": "acme-main", "home": "/h/m", "signed_in": True, "record": {"at": now, "five_hour": {"used_percentage": 92}}},
+                    {"id": "s", "label": "acme-sub", "home": "/h/s", "signed_in": True, "record": {"at": now, "five_hour": {"used_percentage": 10}, "seven_day": {"used_percentage": 40}}}], "m", now)
+cfg = {"primary": "acme-main", "secondaries": ["acme-sub"], "switch_at": 80, "secondary_max": 90, "return_below": 30, "min_hold_minutes": 0}
+print([a.get("usage_5h") for a in lst["accounts"]])
+t, why = S.decide(cfg, lst["accounts"], lst["active"], {}, now)
+print(t["id"] if t else None, why)')"
+assert_eq "[None, None]
+s 기본 계정 사용량이 전환 임계값 이상" "$AL_L14" "local accounts without 5-hour fields are judged by usage"
+pass "L14 local accounts fall back to usage"
+
 # 문서: 설치·등록·공유 기본값·제거·우선순위, 기록하는 사용량, setup 안내.
 AL_DOC="$(<"$ROOT/docs/configuration.md")"
 assert_contains "$AL_DOC" "scripts/account-local.sh install" "configuration documents install"
