@@ -165,6 +165,8 @@ assert_contains "$macos_job" "/bin/bash --noprofile --norc" "the macos job's ste
 assert_contains "$macos_job" "/bin/bash --version" "the macos job prints the system bash version"
 assert_contains "$macos_job" 'ln -sf /bin/bash' "the macos job shims bash to /bin/bash"
 assert_contains "$macos_job" 'GITHUB_PATH' "the macos job puts the bash shim on PATH"
+# Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
+assert_contains "$macos_job" 'ln -sf /usr/bin/jq' "the macos job pins jq to the system /usr/bin/jq"
 assert_contains "$macos_job" 'BASH_VERSINFO' "the macos job fails unless bash is 3.x"
 assert_contains "$macos_job" "timeout-minutes" "the macos job has a timeout"
 macos_line="$(grep -E -- '/bin/bash tests/run\.sh --shard \$\{\{ *matrix\.part *\}\}/[0-9]+' <<<"$macos_job" || true)"

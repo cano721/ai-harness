@@ -683,4 +683,23 @@ if PATH="$BW_T/bad:$BW_BASE" board_sh open >/dev/null 2>"$BW_T/open.err"; then f
 assert_contains "$(<"$BW_T/open.err")" "python 3.9 이상을 찾지 못했습니다" "open names the missing python 3.9"
 pass "board resolves python3, python, then py -3 and skips a store stub (#618)"
 
+# 보드 서버는 포트에 묶을 때 역방향 DNS(socket.getfqdn)를 부르지 않는다. HTTPServer.server_bind의 getfqdn이
+# macOS CI에서 board.sh의 기동 대기(약 10초)를 넘겨 "서버가 뜨지 않았습니다"로 끝났다(#1029).
+assert_contains "$(<"$ROOT/scripts/board/board-server.py")" "srv = BoardHTTPServer((HOST, port), Handler)" "the board serves through BoardHTTPServer"
+python3 -I - "$ROOT/scripts/board/board-server.py" <<'PY' || fail "BoardHTTPServer binds without socket.getfqdn"
+import ast, socket, socketserver, sys
+from http.server import ThreadingHTTPServer
+tree = ast.parse(open(sys.argv[1], encoding="utf-8").read())
+cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BoardHTTPServer")
+def no_fqdn(*_):
+    raise AssertionError("socket.getfqdn called")
+socket.getfqdn = no_fqdn
+ns = {"ThreadingHTTPServer": ThreadingHTTPServer, "socketserver": socketserver, "HOST": "127.0.0.1"}
+exec(compile(ast.Module([cls], []), sys.argv[1], "exec"), ns)
+srv = ns["BoardHTTPServer"](("127.0.0.1", 0), None)
+assert srv.server_port == srv.server_address[1] and srv.server_name == "127.0.0.1", (srv.server_name, srv.server_port)
+srv.server_close()
+PY
+pass "the board server binds without a reverse DNS lookup (#1029)"
+
 finish_tests

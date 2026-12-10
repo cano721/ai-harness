@@ -77,7 +77,7 @@ POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 �
 127.0.0.1에만 묶고, 실행마다 새 URL 토큰·Origin·Host(DNS rebinding)를 검사한다. 권한 훅 엔드포인트는 별도 토큰을 쓴다.
 상태 파일은 플러그인 경로가 아니라 $HARNESS_METRICS_DIR/board/에 둔다 — 플러그인이 업데이트돼도 그대로 이어 쓴다.
 """
-import atexit, base64, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, struct, subprocess, sys, threading, time, unicodedata, webbrowser
+import atexit, base64, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, socketserver, struct, subprocess, sys, threading, time, unicodedata, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2779,6 +2779,14 @@ def run_action(item, action, req):
     return {"ok": False, "message": "알 수 없는 작업"}
 
 
+class BoardHTTPServer(ThreadingHTTPServer):
+    # HTTPServer.server_bind은 socket.getfqdn(역방향 DNS)을 부른다. 느린 resolver(macOS CI 실측)에서는 board.sh의
+    # 기동 대기를 넘기므로 묶기만 하고 이름은 묶은 주소 그대로 둔다(#1029).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = HOST, self.server_address[1]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -3186,7 +3194,7 @@ if __name__ == "__main__":
     srv = None
     for port in range(PORT, max(PORT, PORT_LAST) + 1):  # board.sh가 확인한 뒤 누가 먼저 잡았으면 다음 포트로
         try:
-            srv = ThreadingHTTPServer((HOST, port), Handler)
+            srv = BoardHTTPServer((HOST, port), Handler)
         except OSError as e:
             if e.errno == errno.EADDRINUSE and port < PORT_LAST:
                 continue
