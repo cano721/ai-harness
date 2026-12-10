@@ -29,13 +29,20 @@ case "$method $url" in
     esac ;;
   *"/branching-model"*) echo '{"development":{"branch":{"name":"main"}},"production":null}' ;;
   # 러너 publish(#309)의 PR 조회·생성. 만든 PR URL은 $FAKE_LOG.pr-created에 남겨 다음 조회가 찾는다. 생성 본문은 $FAKE_LOG.pr-body에.
+  #   PR 대상(#957): 생성 본문의 destination을 $FAKE_LOG.pr-base에 남기고, 조회·생성 응답의 destination.branch.name으로 답한다(FAKE_BB_PR_BASE가 우선).
   *"/pullrequests?"*)
-    if [[ -f "$FAKE_LOG.pr-created" ]]; then jq -cn --arg u "$(<"$FAKE_LOG.pr-created")" '{values:[{links:{html:{href:$u}}}]}'; else echo '{"values":[]}'; fi ;;
+    if [[ -f "$FAKE_LOG.pr-created" ]]; then
+      dest="${FAKE_BB_PR_BASE:-}"
+      [[ -n "$dest" || ! -f "$FAKE_LOG.pr-base" ]] || dest="$(<"$FAKE_LOG.pr-base")"
+      jq -cn --arg u "$(<"$FAKE_LOG.pr-created")" --arg d "$dest" '{values:[{links:{html:{href:$u}}} + (if $d == "" then {} else {destination:{branch:{name:$d}}} end)]}'
+    else echo '{"values":[]}'; fi ;;
   "POST "*/pullrequests)
     printf '%s\n' "$body" >"$FAKE_LOG.pr-body"
     url="https://bitbucket.org/acme/app/pull-requests/7"
     printf '%s\n' "$url" >"$FAKE_LOG.pr-created"
-    jq -cn --arg u "$url" '{id:7, links:{html:{href:$u}}}' ;;
+    dest="${FAKE_BB_PR_BASE:-$(jq -r '.destination.branch.name // ""' <<<"$body")}"
+    [[ -z "$dest" ]] || printf '%s\n' "$dest" >"$FAKE_LOG.pr-base"
+    jq -cn --arg u "$url" --arg d "$dest" '{id:7, links:{html:{href:$u}}} + (if $d == "" then {} else {destination:{branch:{name:$d}}} end)' ;;
   *"/pullrequests/"*)
     participated=2999-01-01T00:00:00Z
     [[ "$scenario" != bb_stale ]] || participated=2000-01-01T00:00:00Z

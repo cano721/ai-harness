@@ -153,6 +153,16 @@ for RT_ITEM in "렌더 대상" "다른 엔진으로 대신 렌더링했다" "선
 done
 pass "harness-init and the ui-review contract declare and keep the render target (#678)"
 
+# Red 증거·mutation 1회(#972): 프론트 팀 페르소나가 실패 diff를 인용하고 가짜 Red를 거부하며, fe-architect 리뷰가 약한 단언을 finding으로 낸다.
+RE_IMPL="$(<"$ROOT/templates/frontend-team/personas/fe-implementer.md")"
+RE_ARCH="$(<"$ROOT/templates/frontend-team/personas/fe-architect.md")"
+for RE_ITEM in "실패 diff(Expected/Received)" "가짜 Red" "동작 깨기 편집 1회"; do
+  assert_contains "$RE_IMPL" "$RE_ITEM" "fe-implementer test rules cover: $RE_ITEM"
+done
+for RE_ITEM in "가짜 Red" "\`toBeTruthy\`" "클래스·DOM 구조 조회" "라이브러리 인자" "Red diff나 mutation 증거"; do
+  assert_contains "$RE_ARCH" "$RE_ITEM" "fe-architect test and review rules cover: $RE_ITEM"
+done
+pass "frontend team personas demand Red diff evidence and flag weak assertions (#972)"
 
 # 앱 실행·Doctor·기능 지도·부수효과 증명(#973): ui.md가 기동·점검·시드 절을 갖고, 기능 지도는 진입점마다 검증 상태를 남기며, 계약은 진입점 누락·부수효과·Doctor·실패 로그를 다룬다.
 FM_INIT="$(<"$ROOT/skills/harness-init/SKILL.md")"

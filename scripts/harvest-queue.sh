@@ -78,7 +78,9 @@ usage:
   harvest-queue.sh mark-reviewed --project <project> [--outcome reviewed|improved|no-change]
       [--summary <text>] [--artifact <PR-or-reference>] [--expected <text>] [--change add|remove|mixed]
       [--first-pass pass|revised]   # 독립 검토에서 모든 개선안이 1회차에 통과했는지(자동 병합 판정에 쓴다)
-  harvest-queue.sh notify                 # SessionStart hook; stdin JSON의 cwd 사용
+  harvest-queue.sh give-up --project <project> --batch-id <id> --fails <n> [--reason <text>]
+                                          # 자동 harvest가 포기한 batch를 풀고 이력에 gave_up으로 남긴다
+  harvest-queue.sh notify                # SessionStart hook; stdin JSON의 cwd 사용
 EOF
   exit 2
 }
@@ -819,6 +821,49 @@ command_mark_reviewed() {
   fi
 }
 
+# 자동 harvest가 반복 실패로 포기한 batch를 푼다(#964). batch 파일만 지우면 같은 세션이 같은 batch_id로 다시 묶이므로
+# 세션은 seen으로 넘긴다. 사람·에이전트 검토가 아니므로 last-reviewed.json은 그대로 둔다.
+command_give_up() {
+  local project="$1" batch_id="$2" fails="$3" reason="$4"
+  local qdir="" batch_file="" marker="" lock_dir="" given_up_at=""
+  qdir="$(queue_dir "$project")"
+  batch_file="$qdir/analysis-batch.json"
+  mkdir -p "$qdir/sessions" "$qdir/seen"
+  lock_dir="$(acquire_queue_lock "$qdir")" || return 1
+  release_queue_lock_on_exit "$lock_dir"
+  migrate_legacy_state "$project"
+  if [[ -f "$batch_file" && "$(jq -r '.batch_id // empty' "$batch_file" 2>/dev/null)" == "$batch_id" ]]; then
+    while IFS= read -r marker; do
+      case "$marker" in
+        ""|.|..|*/*) continue ;;
+      esac
+      [[ -f "$qdir/sessions/$marker" ]] || continue
+      mv "$qdir/sessions/$marker" "$qdir/seen/$marker"
+    done <<<"$(jq -r '.markers[]?' "$batch_file")"
+    given_up_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [[ ! -f "$qdir/review-history.jsonl" ]] \
+      || ! jq -e --arg batch_id "$batch_id" 'select(.batch_id == $batch_id)' \
+        "$qdir/review-history.jsonl" >/dev/null 2>&1; then
+      jq -c --arg reviewed_at "$given_up_at" --argjson fails "$fails" --arg reason "$reason" '{
+        v:1,
+        project:.project,
+        batch_id:.batch_id,
+        created_at:.created_at,
+        reviewed_at:$reviewed_at,
+        counts:.counts,
+        trigger_counts:(.trigger_counts // .counts),
+        reasons:.reasons,
+        markers:.markers,
+        review:({outcome:"gave_up",fails:$fails} + (if $reason == "" then {} else {reason:$reason[0:200]} end))
+      }' "$batch_file" >>"$qdir/review-history.jsonl"
+    fi
+    find "$batch_file" "$qdir/notified-analysis-batch" -maxdepth 0 -type f -delete 2>/dev/null || true
+  fi
+  evaluate_analysis_batch "$project"
+  release_queue_lock "$lock_dir"
+  trap - EXIT
+}
+
 command_notify() {
   local input="" cwd="" project="" status="" qdir="" notified_file="" batch_id="" previous_batch=""
   local previous_at=0 now_epoch=0 remind_seconds=0 notify_tmp="" message="" lock_dir=""
@@ -895,6 +940,20 @@ case "$command" in
     project="$(parse_project "${1:-}" "${2:-}")"
     command_mark_reviewed "$project" reviewed "v0.9.0 ack compatibility" ""
     ;; # v0.9.0 호환
+  give-up)
+    gu_project=""; gu_batch=""; gu_fails=""; gu_reason=""
+    while (( $# > 0 )); do
+      case "$1" in
+        --project) [[ -n "${2:-}" ]] || usage; gu_project="$2"; shift 2 ;;
+        --batch-id) [[ -n "${2:-}" ]] || usage; gu_batch="$2"; shift 2 ;;
+        --fails) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; gu_fails="$2"; shift 2 ;;
+        --reason) gu_reason="${2:-}"; shift 2 || usage ;;
+        *) usage ;;
+      esac
+    done
+    [[ -n "$gu_project" && -n "$gu_batch" && -n "$gu_fails" ]] || usage
+    command_give_up "$gu_project" "$gu_batch" "$gu_fails" "$gu_reason"
+    ;;
   notify)
     # SessionStart를 깨뜨리지 않도록 알림 경로는 실패해도 조용히 성공한다.
     notification="$(command_notify 2>/dev/null || true)"

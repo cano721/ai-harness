@@ -25,6 +25,7 @@ DIR = os.path.dirname(os.path.abspath(__file__))
 if DIR not in sys.path:
     sys.path.insert(0, DIR)
 import account_host  # noqa: E402
+import platform_compat as hplatform  # noqa: E402
 import account_switch  # noqa: E402
 
 MAX_RULES = 50
@@ -255,7 +256,7 @@ def view(d=None, host=_UNSET):
 
 def _script(action):
     try:
-        out = subprocess.run(["bash", script_path(), action], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([hplatform.bash(), script_path(), action], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         return None, str(e)[-600:]
     return out.returncode, ((out.stdout or "") + (out.stderr or "")).strip()[-600:]

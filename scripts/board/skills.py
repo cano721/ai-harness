@@ -15,8 +15,11 @@
   내 일정 소스의 [설정하기] 세션(#525)도 같은 파일에 "agenda:<소스 id>"로 남는다 — 검사·지시문은 보드 서버가 agenda.py로 만들고
   (kind agenda는 KINDS·validate를 거치지 않는다), 기록·끝난 세션 지우기만 여기를 같이 쓴다.
 """
-import json, os, re, subprocess, threading, time
+import json, os, re, subprocess, sys, threading, time
 from datetime import datetime, timezone
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # 파일 경로로 따로 불러도 형제 모듈을 찾게
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(DIR, "..", ".."))
@@ -112,7 +115,7 @@ class Store:
 
     # ---- setup.sh ----
     def _run(self, args, timeout):
-        return subprocess.run(["bash", self.setup] + args, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([hplatform.bash(), self.setup] + args, capture_output=True, text=True, timeout=timeout)
 
     def _lines(self, args):
         out = self._run(args, 60)

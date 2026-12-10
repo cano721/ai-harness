@@ -12,8 +12,11 @@
   화면이 보낸 query·이름을 그대로 쓰지 않는다. 쓰는 곳은 개인 로컬 파일뿐이다.
 - 보드는 수정 실행(sweep·run)을 시작하지 않고 PR을 병합하지 않는다.
 """
-import glob, json, os, re, subprocess, threading, time
+import glob, json, os, re, subprocess, sys, threading, time
 from datetime import datetime, timezone
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # 파일 경로로 따로 불러도 형제 모듈을 찾게
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import platform_compat as hplatform  # noqa: E402
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(DIR, ".."))
@@ -52,7 +55,7 @@ def _child_env(extra=None):
 
 def _run(script, args, timeout, env=None):
     try:
-        out = subprocess.run(["bash", script, *args], capture_output=True, text=True, timeout=timeout,
+        out = subprocess.run([hplatform.bash(), script, *args], capture_output=True, text=True, timeout=timeout,
                              env=_child_env(env))
     except subprocess.TimeoutExpired:
         return "timeout", "", f"{timeout}초 안에 끝나지 않아 멈춤"
