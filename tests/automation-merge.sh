@@ -460,7 +460,7 @@ for AM_P in .claude-plugin/plugin.json release.json CHANGELOG.md .github/workflo
   assert_eq "protected_path:$AM_P" "$(am_icheck "$(am_commit "prot $AM_P")")" "a change to $AM_P needs a person"
 done
 am_branch i-prot-manifest && am_manifest '.git_policy = "merge"'
-assert_eq "protected_path:.ai-harness/harness.json" "$(am_icheck "$(am_commit prot-manifest)")" "a change to the harness manifest needs a person"
+assert_eq "manifest_policy_changed" "$(am_icheck "$(am_commit prot-manifest)")" "a policy change in the harness manifest needs a person"
 # 변경 종류·모드: 삭제·symlink·모드 변경
 am_branch i-del && git -C "$AM_REPO" rm -q app.js
 assert_eq "unsupported_change:D:app.js" "$(am_icheck "$(am_commit idel)")" "a deletion is refused"
@@ -918,8 +918,8 @@ AMU_RC=0; AMU_GH_UPDATE=conflict PATH="$AMU/gh:$PATH" "$ROOT/scripts/open-pr.sh"
 assert_eq "9" "$AMU_RC" "an update conflict exits 9"
 pass "open-pr.sh --update-branch"
 
-# AM-I8(#983): 생성물 사본과 그 managed_files 해시·template_version만 함께 고친 issue PR은 harness.json 보호 경로로 막지 않는다.
-# 해시가 head 파일과 다르면 경로를 밝혀 거부하고, 항목 추가·삭제·managed_files 밖 키 변경·깨진 JSON은 지금처럼 보호 경로로 막는다.
+# AM-I8(#983·#1040): 생성물 사본과 그 managed_files 기록만 함께 고친 issue PR은 harness.json 보호 경로로 막지 않는다.
+# sync와 같은 manifest_change_ok로 판정한다 — 정책 변경·관련 없는 항목·항목 삭제·해시 불일치는 각 사유로 거부한다.
 AM_X=".ai-harness/workflows/x.sh"
 git -C "$AM_REPO" checkout -q -B i983-base develop && mkdir -p "$AM_REPO/.ai-harness/workflows"
 printf 'echo base\n' >"$AM_REPO/$AM_X"
@@ -942,24 +942,24 @@ assert_eq "manifest_hash_mismatch:$AM_X" "$(am_i983 "$(am_commit i983-c3b)")" "a
 # C4·C5: 항목 추가·삭제
 am_on i983-base i983-c4 && printf 'echo y\n' >"$AM_REPO/.ai-harness/workflows/y.sh"
 am_manifest ".managed_files[\".ai-harness/workflows/y.sh\"] = {content_sha256:\"$(am_sha "$AM_REPO/.ai-harness/workflows/y.sh")\"}"
-assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c4)")" "adding a managed entry needs a person"
+assert_eq "ok" "$(am_i983 "$(am_commit i983-c4)")" "adding the entry of a file the same PR created passes"
 am_on i983-base i983-c5 && am_manifest ".managed_files = {}" && printf 'echo c5\n' >"$AM_REPO/$AM_X"
-assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c5)")" "removing a managed entry needs a person"
+assert_eq "manifest_entry_removed" "$(am_i983 "$(am_commit i983-c5)")" "removing a managed entry needs a person"
 # C6: managed_files 밖 키는 해시가 맞아도 하나만 바뀌어도 막는다
-for AM_K in '.merge_policy.smoke_cmd = "true"' '.edit_guard = "off"' '.git_policy = "merge"' '.harness_version = "9.9.9"'; do
-  assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_i983_edit "i983-c6-$(printf '%s' "$AM_K" | tr -c '[:lower:]' '-')" "$AM_K")")" "$AM_K with a matching hash needs a person"
+for AM_K in '.merge_policy.smoke_cmd = "true"' '.edit_guard = "off"' '.git_policy = "merge"'; do
+  assert_eq "manifest_policy_changed" "$(am_i983 "$(am_i983_edit "i983-c6-$(printf '%s' "$AM_K" | tr -c '[:lower:]' '-')" "$AM_K")")" "$AM_K with a matching hash needs a person"
 done
 # C7: 깨진 JSON
 am_on i983-base i983-c7 && printf '{"managed_files":\n' >"$AM_REPO/.ai-harness/harness.json"
-assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-c7)")" "a broken head manifest needs a person"
+assert_eq "manifest_policy_changed" "$(am_i983 "$(am_commit i983-c7)")" "a broken head manifest needs a person"
 # C8: 손으로 고친 생성물의 해시만 새로 적는 PR(파일은 그대로)은 sync 보호를 끄므로 막는다
 am_on i983-base i983-hand && printf 'echo hand\n' >"$AM_REPO/$AM_X" && am_commit i983-hand >/dev/null
 git -C "$AM_REPO" update-ref refs/remotes/origin/i983-hand i983-hand
 am_on i983-hand i983-c8 && am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\""
 assert_eq "manifest_hash_changed_without_file:$AM_X" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/i983-hand --scope issue --head "$(am_commit i983-c8)" --acceptance "$AM_ACC" --result improved)" "a hash-only change for an untouched file is refused"
-# 항목 값이 객체가 아니면 정규화가 실패하므로 막는다
+# 항목 값이 객체가 아니면 파일을 바꾸지 않은 항목 변경으로 막는다
 am_on i983-base i983-scalar && am_manifest ".managed_files[\"$AM_X\"] = \"x\""
-assert_eq "protected_path:.ai-harness/harness.json" "$(am_i983 "$(am_commit i983-scalar)")" "a non-object managed entry needs a person"
+assert_eq "manifest_hash_changed_without_file:$AM_X" "$(am_i983 "$(am_commit i983-scalar)")" "a non-object managed entry needs a person"
 # 대소문자가 다른 변형은 정확 일치 분기를 타지 않는다
 # (macOS 파일시스템은 대소문자를 가리지 않으므로 작업 트리를 거치지 않고 인덱스에 직접 넣는다)
 am_on i983-base i983-case
@@ -968,5 +968,64 @@ git -C "$AM_REPO" commit -q -m i983-case
 assert_eq "protected_path:.AI-HARNESS/harness.json" "$(am_i983 "$(git -C "$AM_REPO" rev-parse HEAD)")" "a case variant of the manifest path stays protected"
 git -C "$AM_REPO" checkout -q -f develop
 pass "AM-I8 issue PR with managed_files hash-only manifest changes"
+
+
+# AM-I9(#1040): issue·sync 관문이 harness.json을 같은 함수(manifest_change_ok)로 판정한다. 비교 기준은 분기점 manifest다.
+AM_OTHER=".ai-harness/workflows/other.sh"
+git -C "$AM_REPO" checkout -q -B i1040-base i983-base
+printf 'echo other\n' >"$AM_REPO/$AM_OTHER"
+am_manifest ".managed_files[\"$AM_OTHER\"] = {content_sha256:\"$(am_sha "$AM_REPO/$AM_OTHER")\"}"
+git -C "$AM_REPO" add -A && git -C "$AM_REPO" commit -q -m i1040-base
+git -C "$AM_REPO" update-ref refs/remotes/origin/i1040-base i1040-base
+am_i1040() { # scope head [base] → 판정
+  if [[ "$1" == issue ]]; then
+    "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base "origin/${3:-i1040-base}" --scope issue --head "$2" --acceptance "$AM_ACC" --result improved
+  else
+    "$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base "origin/${3:-i1040-base}" --scope sync --head "$2" --result improved
+  fi
+}
+am_i1040_edit() { # branch [extra-jq] → x.sh를 바꾸고 해시를 맞춘 뒤 extra-jq를 더 적용해 커밋
+  am_on i1040-base "$1" && printf 'echo %s\n' "$1" >"$AM_REPO/$AM_X"
+  am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\" | ${2:-.}"
+  am_commit "$1"
+}
+# AC1·AC2: 해시만 / harness_version도 함께
+assert_eq "ok" "$(am_i1040 issue "$(am_i1040_edit i1040-ac1)")" "AC1 a hash-only manifest change passes"
+assert_eq "ok" "$(am_i1040 issue "$(am_i1040_edit i1040-ac2 '.harness_version = "9.9.9"')")" "AC2 a harness_version change passes"
+# AC4: 정책 키
+assert_eq "manifest_policy_changed" "$(am_i1040 issue "$(am_i1040_edit i1040-ac4 '.merge_policy.smoke_cmd = "true"')")" "AC4 a policy key change is refused"
+# AC5: 손대지 않은 다른 관리 파일의 해시
+assert_eq "manifest_hash_changed_without_file:$AM_OTHER" "$(am_i1040 issue "$(am_i1040_edit i1040-ac5 ".managed_files[\"$AM_OTHER\"].content_sha256 = \"1111\"")")" "AC5 an unrelated entry hash change is refused"
+# AC7: base의 harness.json이 100755면 내용만 바꿔도 sync·issue 같은 사유로 막는다
+git -C "$AM_REPO" checkout -q -B i1040-x i1040-base
+chmod 755 "$AM_REPO/.ai-harness/harness.json" && git -C "$AM_REPO" commit -q -am i1040-x
+git -C "$AM_REPO" update-ref refs/remotes/origin/i1040-x i1040-x
+am_on i1040-x i1040-ac7 && printf 'echo ac7\n' >"$AM_REPO/$AM_X"
+am_manifest ".managed_files[\"$AM_X\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_X")\"" && chmod 755 "$AM_REPO/.ai-harness/harness.json"
+AM_AC7="$(am_commit i1040-ac7)"
+assert_eq "bad_mode:100755:.ai-harness/harness.json" "$(am_i1040 issue "$AM_AC7" i1040-x)" "AC7 an executable manifest is refused on the issue path"
+assert_eq "bad_mode:100755:.ai-harness/harness.json" "$(am_i1040 sync "$AM_AC7" i1040-x)" "AC7 an executable manifest is refused on the sync path"
+# AC9: harness.json만 바꾼 같은 head는 sync·issue 사유가 같다
+for AM_J in '.git_policy = "merge"' '.managed_files = {}' ".managed_files[\"$AM_OTHER\"].content_sha256 = \"2222\""; do
+  am_on i1040-base "i1040-ac9-$(printf '%s' "$AM_J" | tr -c 'a-z0-9' '-' | cut -c1-40)" && am_manifest "$AM_J"
+  AM_H="$(am_commit "ac9 $AM_J")"
+  AM_SYNC_WHY="$(am_i1040 sync "$AM_H")" || true
+  [[ "$AM_SYNC_WHY" != ok ]] || fail "AC9 $AM_J should be refused"
+  assert_eq "$AM_SYNC_WHY" "$(am_i1040 issue "$AM_H")" "AC9 sync and issue agree on $AM_J"
+done
+assert_eq "0" "$(grep -c 'issue_manifest_ok' "$ROOT/scripts/auto-merge.sh")" "AC9 the old issue-only manifest check is gone"
+assert_eq "2" "$(grep -c 'why="[$](manifest_change_ok ' "$ROOT/scripts/auto-merge.sh")" "AC9 sync and issue call the shared manifest check"
+# AC11: 뒤처진 PR — base에만 들어온 다른 항목 해시·harness_version 변경은 PR 변경으로 보지 않는다
+AM_AC11="$(am_i1040_edit i1040-ac11)"
+git -C "$AM_REPO" checkout -q -B i1040-ahead i1040-base
+printf 'echo other2\n' >"$AM_REPO/$AM_OTHER"
+am_manifest ".harness_version = \"8.8.8\" | .managed_files[\"$AM_OTHER\"].content_sha256 = \"$(am_sha "$AM_REPO/$AM_OTHER")\""
+git -C "$AM_REPO" commit -q -am i1040-ahead && git -C "$AM_REPO" update-ref refs/remotes/origin/i1040-ahead i1040-ahead
+assert_eq "head_not_on_base" "$(am_i1040 issue "$AM_AC11" i1040-ahead)" "AC11 a PR behind the base still needs a branch update"
+# judge는 뒤처진 PR을 갱신하기 전에 기준 포함 여부만 빼고 내용을 먼저 본다(--no-base-check)
+assert_eq "ok" "$("$ROOT/scripts/auto-merge.sh" check --repo "$AM_REPO" --base origin/i1040-ahead --scope issue --head "$AM_AC11" \
+  --acceptance "$AM_ACC" --result improved --no-base-check)" "AC11 a PR behind the base is judged against its fork point"
+git -C "$AM_REPO" checkout -q -f develop
+pass "AM-I9 issue and sync share the manifest gate"
 
 finish_tests

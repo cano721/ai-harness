@@ -37,7 +37,7 @@ start_and_approve pr_plain
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a run without product_repo finishes as before"
 assert_eq "$(printf '# Brief\n- add feature.txt\n\n\n---\n승인 모드: human (출처: default)')" "$(<"$(pr_run_file brief.md)")" "brief.md without product_repo is unchanged"
 assert_eq "false" "$(jq '.properties | has("policy_refs")' "$(pr_run_file brief-schema.json)")" "the brief schema has no policy_refs"
-assert_eq '["summary","blocking_findings","non_blocking_findings","needs_user_decision"]' "$(jq -c .required "$(pr_run_file review-schema.json)")" "the review schema keeps its four fields"
+assert_eq '["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns"]' "$(jq -c .required "$(pr_run_file review-schema.json)")" "the review schema keeps its base fields (no policy_proposals)"
 assert_eq "false" "$(jq '.properties | has("policy_proposals")' "$(pr_run_file review-schema.json)")" "the review schema has no policy_proposals"
 case "$(<"$FAKE_LOG.brief.prompt")" in *policy_refs*) fail "a brief prompt without product_repo has no policy_refs rule" ;; esac
 case "$(<"$FAKE_LOG.review.prompt")" in *"근거 정책"*|*policy_proposals*) fail "a review prompt without product_repo has no policy comparison" ;; esac
