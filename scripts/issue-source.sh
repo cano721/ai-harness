@@ -16,6 +16,8 @@
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
 #   comments <ref> [--since <ISO>] [{id,author,author_id,body,created}] — author_id는 fetch와 같은 식별자(허용 작성자 판정용)
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
+#   create <title> <body-file>     GitHub: 설정 저장소에 이슈를 만들고 감시 큐 auto 라벨(<prefix>auto)과 priority_labels 첫 라벨을 붙인다
+#                                  {source,id,url}. Jira·command 출처는 exit 5(#1070)
 # 종료 코드(monitor-fetch.sh와 같다): 2 인자 오류, 3 요청 실패, 4 설정·자격증명 오류, 5 설정 없음(그 출처를 쓸 수 없음).
 # 라벨 설정(exclude_labels·priority_labels·state_labels)의 형식이 틀리면 모든 동작이 사유 한 줄과 exit 4로 멈춘다(규칙은 issue-labels.jq).
 # 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
@@ -38,6 +40,7 @@ usage:
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
+  issue-source.sh create <title> <body-file>
 ref: 123 · #123 (GitHub), ABC-123 (Jira, HM_ISSUE_RE), 이슈 URL. command 설정이면 URL이 아닌 ref는 모두 command로 간다.
 env:
   HM_ISSUE_HTTP   테스트용 HTTP 실행기: "<cmd> <METHOD> <URL> [<body>]" → 응답 본문
@@ -360,6 +363,24 @@ gh_ensure_label() {
     || die "gh label create 실패: $GH_REPO ($name)" 3
 }
 
+# 병합 뒤 CI 실패처럼 러너가 고칠 일을 감시 큐에 넣는다(#1070). 라벨이 없으면 붙이지 못하므로 먼저 만든다.
+gh_create() {
+  local auto prio url
+  local -a args=()
+  auto="${GH_PREFIX}auto"
+  prio="$(cfg_json priority_labels '["priority:high"]' | jq -r 'if type == "array" then (.[0] // "") else "" end')"
+  gh_ensure_label "$auto"
+  args=(issue create --repo "$GH_REPO" --title "$TITLE" --body-file "$FILE" --label "$auto")
+  if [[ -n "$prio" ]]; then
+    gh_ensure_label "$prio"
+    args+=(--label "$prio")
+  fi
+  url="$(gh "${args[@]}")" || die "gh issue create 실패: $GH_REPO" 3
+  url="$(printf '%s\n' "$url" | grep -E '^https?://' | tail -n 1)"
+  [[ -n "$url" ]] || die "gh issue create가 이슈 주소를 내지 않았습니다: $GH_REPO" 3
+  jq -cn --arg u "$url" '{source: "github", id: (($u | capture("/issues/(?<n>[0-9]+)$").n) // ""), url: $u}'
+}
+
 # 닫힌 이슈는 done 라벨 맞춤만 한다 — PR 병합으로 닫힌 이슈에 needs-review가 남지 않게.
 gh_set_state() {
   local raw="" plan="" target="" r=""
@@ -630,7 +651,7 @@ cmd_comments() {
 }
 
 # ── 진입 ───────────────────────────────────────────────────────────────────────
-SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"
+SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"; TITLE=""
 
 parse_since() { # $1=ISO8601
   [[ -n "$1" ]] || usage
@@ -719,6 +740,16 @@ case "$action" in
     PR_URL="$2"
     need_ref "$1"
     dispatch link_pr
+    ;;
+  create)
+    [[ $# -eq 2 && -n "$1" ]] || usage
+    [[ -f "$2" && -r "$2" ]] || die "본문 파일을 읽을 수 없습니다: $2" 2
+    TITLE="$1" FILE="$2"
+    load_config
+    [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: create를 쓸 출처가 없습니다" 5
+    REF_SOURCE="$(cfg_source)"
+    [[ "$REF_SOURCE" == github ]] || die "$REF_SOURCE 출처는 create를 지원하지 않습니다" 5
+    dispatch create
     ;;
   *) usage ;;
 esac

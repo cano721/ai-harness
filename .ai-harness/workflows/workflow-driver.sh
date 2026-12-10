@@ -66,7 +66,8 @@
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
 #     병합 뒤 post_merge_verify가 단계에 맞는 검증(타깃 CI·배포 확인 명령·스모크 명령)을 확인한다. 실패는 되돌리지 않고 사람에게 넘긴다.
 #     개인 설정 HM_TARGET_CI=notify(저장소별 HM_TARGET_CI_REPOS)면 타깃 CI를 기다리지 않고 한 번만 읽는다. 진행 중이면 분리 감시
-#     (watch-target-ci)를 띄우고 다음 단계로 가며, 감시가 실패를 progress.log ALERT·상태 alerts·데스크톱 알림으로 남긴다.
+#     (watch-target-ci)를 띄우고 다음 단계로 가며, 감시가 실패를 progress.log ALERT·상태 alerts에 남기고 고칠 이슈를 감시 큐에 연다
+#     (#1070, 이슈를 열지 못하면 데스크톱 알림).
 #     모니터링 재발 확인(monitor)은 관찰 창이 길어 실행 안에서 끝나지 않는다 — start --monitor-error로 받은 에러를 /autofix 추적에 올리는 데까지다.
 #   - 자동화 단계: 병합 여부는 사용자 설정(~/.ai-harness/config)의 HM_DELIVERY_LEVEL(pr|merge|deploy, 저장소별은 HM_DELIVERY_LEVEL_REPOS)만
 #     정하고, 없으면 PR까지다. git_policy는 커밋·PR 범위만 정한다 — 예전 값 merge는 pr-only로 읽고 안내를 남긴다. 기준 브랜치·배포·스모크
@@ -179,7 +180,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
                                                         watch --once는 progress.log 최근 N줄(기본 50)만 내고 바로 끝난다
                                                         merge·sync_base는 기다리는 동안 "<node> · waiting: <무엇>"을 남긴다(같은 내용은 HM_WAIT_LOG_SECONDS, 기본 60초마다)
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
-                                                        실패·미확인은 progress.log ALERT·상태 alerts·데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
+                                                        실패·미확인은 progress.log ALERT·상태 alerts. 실패는 이슈 소스에 고칠 이슈(감시 큐 auto·우선 라벨, 병합 커밋당 하나)를
+                                                        열고, 열지 못했거나 미확인이면 데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
   revert-check --base <branch> [--since <commit>] [--issue <n>]...
                                                         HEAD가 origin/<branch>의 최근 변경을 옛 내용으로 되돌리거나 다루지 않는 이슈의 changelog.d 조각을
                                                         지웠는지 본다(#601, 수동 병합 전 검사). fetch하지 않는다 — 먼저 git fetch origin <branch>.
@@ -4058,9 +4060,10 @@ desktop_notify() { # title message
 }
 
 # watch-target-ci: 끝난(또는 끝나 가는) 런의 병합 커밋 CI를 기다려 결과를 .post_merge.target_ci에 남긴다.
-# 런의 status·결과 코드·프로세스 기록은 바꾸지 않는다. 실패·미확인은 progress.log ALERT·상태 .alerts·데스크톱 알림으로 알린다.
+# 런의 status·결과 코드·프로세스 기록은 바꾸지 않는다. 실패·미확인은 progress.log ALERT·상태 .alerts에 남기고, 실패는 고칠 이슈를 연다(#1070).
+# 이슈를 열지 못했거나 미확인이면 데스크톱 알림으로 알린다.
 watch_target_ci() {
-  local commit base label="post-merge-ci-watch" out before status="" summary="" waited=0
+  local commit base label="post-merge-ci-watch" out before status="" summary="" waited=0 issue=""
   commit="$(state '.merge.commit // ""')"
   base="$(state '.merge.base // ""')"
   [[ -n "$commit" ]] || { printf 'run %s has no merge commit to watch\n' "$RUN_ID" >&2; exit 2; }
@@ -4098,9 +4101,40 @@ watch_target_ci() {
   hint="$(rollback_hint "$commit" "$base")"
   log "ALERT: $message"
   log "ALERT: $hint"
-  state_set '.alerts = ((.alerts // []) + [{kind: "target_ci", status: $s, commit: $c, base: $b, message: $m, rollback_hint: $h, at: $t}])' \
-    --arg s "$status" --arg c "$commit" --arg b "$base" --arg m "$message" --arg h "$hint" --arg t "$(now_utc)"
+  [[ "$status" != failed ]] || issue="$(target_ci_issue "$commit" "$base" "$summary" "$hint")" || issue=""
+  state_set '.alerts = ((.alerts // []) + [{kind: "target_ci", status: $s, commit: $c, base: $b, message: $m, rollback_hint: $h, at: $t}
+      + (if $i == "" then {} else {issue: $i} end)])' \
+    --arg s "$status" --arg c "$commit" --arg b "$base" --arg m "$message" --arg h "$hint" --arg t "$(now_utc)" --arg i "$issue"
+  if [[ -n "$issue" ]]; then
+    log "ALERT: opened $issue to fix $base (watch queue)"
+    return 0
+  fi
   desktop_notify "ai-harness: CI $status after merge" "$message"
+}
+
+# 병합 커밋 CI 실패를 고칠 이슈(#1070): 이슈 소스 어댑터 create로 감시 큐 auto·우선 라벨을 붙여 연다. 같은 병합 커밋으로 이미 연 이슈가
+# 있으면 그 주소를 다시 낸다. 어댑터가 없거나 실패하면 1 — 호출한 쪽이 데스크톱 알림으로 알린다.
+target_ci_issue() { # commit base summary hint → 이슈 URL
+  local existing body out pr
+  IFS=$'\037' read -r existing pr <<<"$(jq -r --arg c "$1" '[(first((.alerts // [])[] | select(.commit == $c and (.issue // "") != "") | .issue) // ""),
+    (.publish.pr_url // "")] | join("\u001f")' "$STATE")"
+  if [[ -n "$existing" ]]; then printf '%s\n' "$existing"; return 0; fi
+  body="$RUN/target-ci-issue.md"
+  {
+    printf '## Symptom\n\nCI on `%s` failed for merge commit `%s` after this change was merged.\n\n' "$2" "$1"
+    printf -- '- Summary: %s\n' "$3"
+    [[ -z "$pr" ]] || printf -- '- Merged pull request: %s\n' "$pr"
+    printf -- '- Run: %s\n\n' "$RUN_ID"
+    printf '## Rollback\n\n%s\n\n' "$4"
+    printf '## Acceptance criteria\n\n'
+    printf -- '- The CI checks that fail on `%s` because of merge commit `%s` pass again.\n' "$2" "${1:0:12}"
+    printf -- '- The fix (or a revert of the merge) goes through a pull request to `%s`.\n' "$2"
+  } >"$body"
+  out="$(issue_adapter create "CI failed on $2 after merge ${1:0:12}" "$body" 2>"$RUN/target-ci-issue.err")" \
+    || { log "issue: create failed: $(tr '\n' ' ' <"$RUN/target-ci-issue.err")"; return 1; }
+  out="$(jq -r '.url // ""' <<<"$out" 2>/dev/null)"
+  [[ -n "$out" ]] || return 1
+  printf '%s\n' "$out"
 }
 
 # 병합 확인과 후속 검증이 끝난 뒤 현재 작업 worktree가 정리 가능한지 판정만 한다(#454). 러너는 아무것도 지우지 않는다.
