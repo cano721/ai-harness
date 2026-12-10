@@ -15,8 +15,14 @@ start_and_approve ui_empty_issues
 assert_eq "20:unverified" "$DRIVER_RC:$(run_state .ui_review.status)" "issues without findings count as unverified, not as done"
 start_and_approve ui_hollow
 assert_eq "20:unverified" "$DRIVER_RC:$(run_state .ui_review.status)" "verified without a record of operating each scenario is not evidence"
+# 기준 목록이 Brief다(#952): 기존 문구에 출처와 기록 없는 Brief 시나리오 이름을 붙인다.
+assert_contains "$DRIVER_OUT" "reported verified without a record for every scenario" "a Brief scenario without a record keeps the old reason"
+assert_contains "$DRIVER_OUT" "basis: brief" "the reason names the Brief as the basis list"
+assert_contains "$DRIVER_OUT" "0/1 scenarios recorded; no record for: 심사자: 승인 대기 목록 진입" "the reason names the Brief scenario without a record"
 start_and_approve ui_partial
 assert_eq "20:unverified" "$DRIVER_RC:$(run_state .ui_review.status)" "verified with unverified items left is not done"
+assert_contains "$DRIVER_OUT" "reported verified without a record for every scenario" "unverified items keep the old reason"
+assert_contains "$DRIVER_OUT" "basis: brief" "the reason names the Brief as the basis list"
 start_and_approve ui_fake_capture
 assert_eq "20:unverified" "$DRIVER_RC:$(run_state .ui_review.status)" "a capture named in the output but missing from the evidence directory is not evidence"
 assert_contains "$DRIVER_OUT" "default.png" "the failure names the missing capture"
