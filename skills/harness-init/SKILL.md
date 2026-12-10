@@ -246,6 +246,14 @@ CLAUDE.md                    # Claude 또는 둘 다를 선택했을 때만; 내
   - reviewer 페르소나에는 Critical(blocking) 체크 항목을 넣는다: 정의의 `review_check` 문구 그대로, 끝에 `code-conventions.md` '트랜잭션' 참조.
   - 결과가 `[]`면 절도 항목도 쓰지 않는다 — 출력은 함정 감지가 없던 때와 같다.
   - 기존 프로젝트는 `--sync` plan의 `framework_trap` 제안(§6-3)을 보여 diff 승인 뒤에만 넣는다.
+- **Red 증거 규칙**(#972, 테스트 정책 `TDD 강제`·`테스트 필수`일 때): 단언 줄을 Red 증거로 삼으면 엉뚱한 이유로 난 실패도 Red로 통과한다. 생성하는 test-engineer 본문 `## 규칙`에 아래를 넣는다. 용어는 프로젝트 테스트 도구의 실패 출력에 맞춘다(셸 단언이면 실패 줄, JUnit이면 `expected:<…> but was:<…>`).
+  - Red는 단언 줄이 아니라 실패 diff(Expected/Received)를 인용해 보고한다. 예측한 기대값·실제값 불일치가 아닌 실패 — `undefined`, import 오류, 타임아웃, 요소 못 찾음, 컴파일 오류, fixture 누락 — 는 가짜 Red다. Red로 인정하지 않고 원인을 고쳐 다시 실패시킨다.
+  - Red 없이 쓴 테스트(컴포넌트·페이지·characterization)는 통과한 뒤 대상 코드에 동작 깨기 편집 1회를 넣어 예측한 실패 diff가 나오는지 보고 되돌린다. 결과는 보고나 커밋 본문에 적는다.
+- **reviewer 테스트 체크 항목**(#972, 테스트 정책 `TDD 강제`·`테스트 필수`일 때): 트랜잭션 `review_check`처럼 reviewer 페르소나 `## 보는 것`의 테스트 항목에 아래 네 가지를 finding으로 넣는다. 문구의 예시만 프로젝트 테스트 도구에 맞춘다.
+  - 값(문구·개수·상태)을 `toBeTruthy`처럼 존재만 보는 단언으로 확인한다 — 기대값으로 단언해야 한다.
+  - 클래스·DOM 구조 조회(class 선택자·`querySelector`·자식 순서)로 요소를 찾는다.
+  - 내부 필드·라이브러리 인자(예: 캐시 무효화 호출의 인자 모양)를 단언한다 — 사용자에게 보이는 결과를 단언해야 한다.
+  - Red diff나 mutation 증거(동작 깨기 편집 1회의 실패 diff)가 보고·커밋 본문에 없다.
 - 페르소나 write scope는 좁게 (test-engineer는 테스트 디렉토리만 등). 경로는 **실측 모듈 구조**로 쓴다 — 멀티모듈이면 루트 `src/**`가 아니라 `<module>/src/main/**`·`<module>/src/test/**`처럼. 생성 뒤 각 패턴이 저장소 파일에 하나 이상 매칭되는지 확인한다. 매칭이 없는 범위는 역할을 아무 일도 못 하게 만들거나, 우회 편집을 낳는다
 - settings.json allowlist는 read-only·빌드·테스트 명령만. deny에 force push
 - direct-edit-guard.sh는 소스 경로 수정 전 code-conventions.md(테스트면 testing.md 추가)를 **실제로 읽었는지** transcript에서 판정한다 — 미Read 시 exit 2 + 안내. transcript 접근 불가 시 fail-open(exit 0). 판정은 jq로 transcript 줄을 파싱하고, 짝 결과가 성공인 호출만 읽음으로 인정한다: (1) assistant `tool_use` 중 `name == "Read"`이고 같은 `tool_use_id`의 `tool_result`가 `is_error != true`인 호출의 `input.file_path`, (2) 읽기 형태 셸 명령(`cat`·`head`·`tail`·`nl`·`less`·`more`·`bat`·`grep`·`rg`·`sed -n`)이 그 문서를 대상으로 하고(`grep`·`rg`의 검색어 자리는 대상이 아니다. 상대 경로는 그 줄의 `cwd`·`workdir` 기준) 문서로의 쓰기가 아니며(리다이렉트·`tee`·`sponge`·`sed -i`·명령 연결·명령 치환이 있으면 제외 — `git add` 등 다른 명령은 읽기 형태가 아니다) 짝 결과가 성공인 호출(Claude는 `Bash`, Codex는 `exec_command`·`shell`의 `function_call_output`이 0이 아닌 종료 코드를 보이지 않을 때). Edit·Write·MultiEdit·`apply_patch`, 실패하거나 결과가 없는 읽기는 읽음이 아니다 — transcript를 `"file_path":"…/code-conventions.md"` 같은 문자열로 grep하지 않는다(쓰기 도구 호출·사용자 메시지 속 경로에도 맞아 문서를 쓰기만 한 세션이 통과한다). 서브에이전트(hook 입력에 `agent_id`)는 부모 transcript와 자기 transcript(`<세션>/subagents/agent-<id>.jsonl`)를 함께 본다. root·대상·읽음 경로는 NFC로 맞춰 비교한다(macOS는 폴더 이름을 NFD로 보존한다. python3가 없으면 perl `Unicode::Normalize`, 둘 다 없으면 그대로). 생성은 플러그인의 `skills/harness-init/references/direct-edit-guard.sh`를 바탕으로 `SOURCE_RE`·`TEST_RE`만 실측 소스·테스트 경로로 바꾼다
