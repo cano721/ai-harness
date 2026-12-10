@@ -311,11 +311,12 @@ case "$node:$scenario" in
     ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
   brief:*)
     # FAKE_FINAL_CHECK: 리뷰가 깨끗해진 뒤 한 번 도는 넓은 검사(final_checks). 없으면 예전 brief 모양 그대로.
+    # FAKE_EXTRA_CHECK: checks에 FAKE_CHECK 다음으로 붙는 두 번째 검사(#1065).
     if [[ -n "$auto" ]]; then
-      jq -n --arg c "$check" --arg f "${FAKE_FINAL_CHECK:-}" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c], acceptance_map:$m, decisions:[], needs_human:[]}
+      jq -n --arg c "$check" --arg x "${FAKE_EXTRA_CHECK:-}" --arg f "${FAKE_FINAL_CHECK:-}" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:([$c] + if $x == "" then [] else [$x] end), acceptance_map:$m, decisions:[], needs_human:[]}
         + if $f == "" then {} else {final_checks:[$f]} end' >"$out"
     else
-      jq -n --arg c "$check" --arg f "${FAKE_FINAL_CHECK:-}" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[]}
+      jq -n --arg c "$check" --arg x "${FAKE_EXTRA_CHECK:-}" --arg f "${FAKE_FINAL_CHECK:-}" '{brief:"# Brief\n- add feature.txt", checks:([$c] + if $x == "" then [] else [$x] end), open_questions:[]}
         + if $f == "" then {} else {final_checks:[$f]} end' >"$out"
     fi ;;
   deliver:resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
