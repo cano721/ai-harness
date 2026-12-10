@@ -379,6 +379,11 @@ class OrcaSessions(account_host.SessionController):
     def dialog_refs(self):
         return dialog_handles(_run(self.exe, ["terminal", "list", "--json"]))
 
+    def screen_tail(self, ref):
+        term = self._screen(ref)
+        tail = term.get("tail") if term is not None else None
+        return [ln for ln in tail if isinstance(ln, str)] if isinstance(tail, list) else None
+
 
 def detect():
     exe = session_state.orca_path()

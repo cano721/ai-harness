@@ -1045,6 +1045,13 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     <div class="b-dialog__foot"><button type="submit" class="ds-btn" id="agsetcancel" value="cancel" formnovalidate>취소</button><button type="submit" class="ds-btn ds-btn--danger" id="agsetok" value="ok">켜기</button></div>
   </form>
 </dialog>
+<dialog class="b-dialog" id="xddlg" aria-labelledby="xdtitle" aria-describedby="xddesc">
+  <form method="dialog">
+    <h2 class="ds-title" id="xdtitle">'다른 계정 세션 확인 창 끄기' 켜기</h2>
+    <p class="b-line" id="xddesc"></p>
+    <div class="b-dialog__foot"><button type="submit" class="ds-btn" id="xdcancel" value="cancel" formnovalidate>취소</button><button type="submit" class="ds-btn ds-btn--danger" value="ok">켜기</button></div>
+  </form>
+</dialog>
 <dialog class="b-dialog" id="adlg" aria-labelledby="atitle" aria-describedby="adesc">
   <form method="dialog">
     <h2 class="ds-title" id="atitle">할 일 삭제</h2>
@@ -4657,6 +4664,59 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     else { descs.push(descLine('켜짐 — 상태 표시줄에 지금 세션의 계정 이메일이 보입니다.', 'success')); descs.push(codeLine('끄기: ~/.ai-harness/config에 ', `${S.config_key}=0`, '')); }
     return settingRow('set-x-statusline', '상태 표시줄에 지금 계정 보이기', descs, ctl, false);
   }
+  // '다른 계정 세션' 확인 창 끄기(이슈 1046): 저장 바 밖에서 바로 적용한다. 켤 때만 확인 대화(xddlg)를 열고 끌 때는 바로 저장한다.
+  // 서버가 dialog를 내지 않으면(지원 호스트 없음·정적 보드·구 서버) 그리지 않는다.
+  let xdBusy = false;
+  const XD_MIXED = '등록된 계정의 조직이 서로 다릅니다. 이 설정을 켜면 다른 조직 계정이 시작한 세션의 대화 기록이 지금 계정의 조직 관리자에게 넘어갈 수 있습니다.';
+  const XD_RISK = '그 대신 다른 계정이 시작한 세션의 대화 기록이 지금 계정(조직이 다르면 그 조직 관리자)에게 넘어갑니다. Claude Code 공식 문서에 없는 설정이라 업데이트로 동작이 바뀔 수 있습니다.';
+  function xDialogRow() {
+    const D = xdata && xdata.dialog;
+    if (!D) return null;
+    const descs = ['켜면 자동 전환 뒤 다른 계정이 시작한 세션에 말을 걸어도 확인 창이 뜨지 않고 같은 세션을 지금 계정으로 이어 갑니다. 기본값 끔.', XD_RISK];
+    if (D.state === 'on') descs.push(descLine('켜짐 — 모든 계정 폴더에서 창이 뜨지 않으므로 확인 창 감시도 띄우지 않습니다.', 'success'));
+    else if (D.state === 'partial') descs.push(descLine('일부 계정만 켜짐 — 꺼진 계정 폴더에서는 창이 뜰 수 있어 확인 창 감시가 계속 돕니다.', 'attention'));
+    const seg = segment('set-x-dialog', [[false, '끔'], [true, '켬']], D.state === 'on' ? true : D.state === 'off' ? false : null, (k) => {
+      if (k === true || k === 'true') xDialogAsk(); else saveXDialog({ on: false });
+    });
+    if (D.error) {
+      const e = el('p', 'ds-field__error b-line'); e.id = 'set-x-dialog-err';
+      e.append(icon('danger'), el('span', null, `${D.error} 이 파일을 고치기 전에는 바꿀 수 없습니다.`));
+      descs.push(e); seg.setAttribute('aria-describedby', e.id);
+    }
+    if (D.error || xdBusy) {
+      seg.classList.add('b-segment--off'); seg.setAttribute('aria-disabled', 'true'); if (xdBusy) seg.setAttribute('aria-busy', 'true');
+      for (const b of seg.querySelectorAll('button')) b.disabled = true;
+    }
+    const row = settingRow('set-x-dialog', '다른 계정 세션 확인 창 끄기', descs, [seg], D.state !== 'off');
+    if (D.orgs === 'same') row.querySelector('.ds-setting__name').append(el('span', 'ds-chip', '권장'));
+    return row;
+  }
+  function xDialogAsk() {
+    const D = (xdata && xdata.dialog) || {};
+    $('xddesc').textContent = `확인 창이 뜨지 않고 같은 세션을 지금 계정으로 이어 갑니다. ${XD_RISK} 되돌리려면 이 설정을 끕니다.`;
+    const form = $('xddlg').querySelector('form');
+    for (const n of form.querySelectorAll('.ds-notice')) n.remove();
+    if (D.orgs === 'mixed') $('xddesc').after(notice('attention', XD_MIXED));
+    $('xddlg').returnValue = '';
+    $('xddlg').showModal();
+    $('xdcancel').focus();
+  }
+  const xDialogFocus = (v) => { const b = document.querySelector(`[data-key="set-x-dialog:${v}"]`); if (b) b.focus({ preventScroll: true }); };
+  async function saveXDialog(body) {
+    if (xdBusy) return;
+    xdBusy = true; renderAll();
+    let res; try { const r = await fetch('/settings/account-switch/dialog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ t: TOKEN, ...body }) }); res = await r.json(); }
+    catch (e) { res = { ok: false, message: '확인 창 설정을 저장하지 못했습니다. 보드 서버에 닿지 못했습니다.' }; }
+    xdBusy = false;
+    toast(res.message, !!res.ok);
+    await loadAccount(true);
+    xDialogFocus(body.on);
+  }
+  $('xddlg').addEventListener('click', (e) => { if (e.target === $('xddlg')) $('xddlg').close(); });
+  $('xddlg').addEventListener('close', () => {
+    if ($('xddlg').returnValue === 'ok') { saveXDialog({ on: true, confirmed: true }); return; }
+    xDialogFocus(true);
+  });
   // 지원 호스트(account_switch.supported)가 없으면 안내와 꺼진 상태만 — 계정 목록·입력 칸·저장 버튼은 그리지 않는다.
   const xUnsupported = () => { const a = (xdata && xdata.account_switch) || (sdata && sdata.account_switch); return !!a && !a.supported; };
   function accountUnsupported() {
@@ -4869,10 +4929,15 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     }
     rows.append(xToggle('defer_when_busy', '턴이 도는 세션이 있으면 전환을 미룹니다. 처음 미룬 뒤 30분이 지나면 더 기다리지 않고 바꿉니다. 기본값 끔.', '작업 중이면 전환 미루기'));
     const noResume = !((xdata.account_switch || {}).capabilities || []).includes('resume');
-    rows.append(xToggle('resume', noResume ? '이 세션 호스트는 터미널을 모르므로 끊긴 세션에 재개를 보내지 않습니다. 기본값 끔.' : `자동 전환 뒤 1시간 안에 쉬고 있는 ${T.resume}에 한 번만 "이어서 진행해 주세요"를 보냅니다. 작업 중·선택 창이 뜬 세션·입력 중인 글이 있는 세션·다른 계정으로 고정된 세션은 건너뜁니다. "다른 계정 세션" 확인 창이 뜨면 두 계정의 조직이 같을 때만 복사 후 계속을 골라 다시 보내고, 조직이 다르거나 모르면 창을 그대로 두고 이력에 이유를 남깁니다. 전환 뒤 1시간 동안은 5초마다 터미널 목록을 한 번 읽어 쉬던 세션에 뜬 확인 창도 찾고, 같은 조직이면 복사 후 계속만 고릅니다(문구는 다시 보내지 않음). 손으로 바꾼 전환에는 보내지 않습니다. 끄려면 이 설정을 끕니다. 기본값 끔.`, '전환 뒤 끊긴 세션 재개'));
+    rows.append(xToggle('resume', noResume ? '이 세션 호스트는 터미널을 모르므로 끊긴 세션에 재개를 보내지 않습니다. 기본값 끔.' : `자동 전환 뒤 1시간 안에 쉬고 있는 ${T.resume}에 한 번만 "이어서 진행해 주세요"를 보냅니다. 작업 중·선택 창이 뜬 세션·입력 중인 글이 있는 세션·다른 계정으로 고정된 세션은 건너뜁니다. "다른 계정 세션" 확인 창이 뜨면 두 계정의 조직이 같을 때만 복사 후 계속을 골라 다시 보내고, 조직이 다르거나 모르면 창을 그대로 두고 이력에 이유를 남깁니다. 전환 뒤 다음 전환까지 5초마다 터미널 목록을 한 번 읽어 쉬던 세션에 뜬 확인 창도 찾고, 같은 조직이면 복사 후 계속만 고릅니다(문구는 다시 보내지 않음). 손으로 바꾼 전환에는 보내지 않습니다. 끄려면 이 설정을 끕니다. 기본값 끔.`, '전환 뒤 끊긴 세션 재개'));
     sec.append(rows);
     const save = btn('저장', 'ds-btn--primary'); save.onclick = () => saveAccount(save);
     const bar = el('div', 'ds-cluster'); bar.append(save); sec.append(bar);
+    const xdRow = xDialogRow();
+    if (xdRow) {
+      if (xdata.dialog.orgs === 'mixed') sec.append(notice('attention', XD_MIXED));
+      const xd = el('div', 'ds-rows'); xd.append(xdRow); sec.append(xd);
+    }
     const slRow = statuslineAccountRow(); if (slRow) { const sl = el('div', 'ds-rows'); sl.append(slRow); sec.append(sl); }
     out.push(sec);
     const st = el('div', 'ds-stack'); st.id = 'x-status'; st.append(...accountStatus());

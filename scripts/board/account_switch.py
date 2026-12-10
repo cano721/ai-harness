@@ -6,6 +6,7 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
 → (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
+`python3 account_switch.py dialog on|off|status`는 '다른 계정 세션' 확인 창 끄기 키를 넣고 빼거나 상태 JSON을 낸다(account_dialog.py, #1046).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환
@@ -32,8 +33,9 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
   세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818).
-- 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 1시간 동안
-  쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개 대상은 이 실행기 몫이다.
+- 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 다음 전환까지
+  쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개가 아직 맡은 대상은
+  이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import json, os, re, subprocess, sys, tempfile, time, uuid
@@ -44,6 +46,7 @@ sys.path.insert(0, DIR)
 import platform_compat as hplatform  # noqa: E402
 import asks  # noqa: E402
 import account_host  # noqa: E402
+import account_dialog  # noqa: E402
 import session_state  # noqa: E402
 
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
@@ -737,7 +740,7 @@ def _run_locked(cfg, host, d, now):
     if cfg["resume"] and controller and st.get("switch_id") and not switched:
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
-    if watch:
+    if watch and not account_dialog.is_on(host, listing):
         spawn_owner_watch(st["switch_id"], d)
     return 0
 
@@ -802,20 +805,24 @@ def revert_on_disable(prev_cfg, new_cfg, host, d=None):
 
 # ---- 보드가 쓰는 표시 ----
 def view(d=None, host=_UNSET):
-    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건."""
+    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건,
+    '다른 계정 세션' 확인 창 끄기 상태 dialog(#1046, 지원 호스트가 없으면 None). 아무 파일도 쓰지 않는다."""
     if host is _UNSET:
         host = account_host.detect()
     cfg = load_settings(d)
     out = {"ok": True, "account_switch": account_host.describe(host), "settings": cfg, "accounts": [],
-           "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None}
+           "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None, "dialog": None}
     st = load_state(d)
     out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
                     "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
     if host and host.provider and not host.can("select"):
         out["select_unavailable"] = getattr(host.provider, "select_unavailable", None)
     if not host or not host.provider or not host.can("usage"):
+        if host and host.provider:
+            out["dialog"] = _dialog_view(host)
         return out
     listing = host.provider.list()
+    out["dialog"] = _dialog_view(host, listing)
     if listing is None:
         out["accounts_error"] = "계정 목록을 읽지 못했습니다."
         return out
@@ -827,6 +834,13 @@ def view(d=None, host=_UNSET):
         out["missing"] = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])]
                           if n and not find_account(listing["accounts"], n)]
     return out
+
+
+def _dialog_view(host, listing=_UNSET):
+    try:
+        return account_dialog.view(host, listing)
+    except Exception as e:  # 창 끄기 상태를 읽지 못해도 계정 화면은 그린다
+        return {"state": "off", "files": [], "orgs": "unknown", "error": f"확인 창 설정을 읽지 못했습니다: {e}"}
 
 
 def homes(d=None, host=_UNSET):
@@ -854,7 +868,32 @@ def homes(d=None, host=_UNSET):
     return out
 
 
+def dialog_main(args):
+    """`dialog on|off|status` — 사용법 오류 2, 대상을 읽지 못하거나 깨진 파일이 있으면 1."""
+    if len(args) != 1 or args[0] not in ("on", "off", "status"):
+        return None
+    if args[0] == "status":
+        v = account_dialog.collect()
+        print(json.dumps(account_dialog.public(v), ensure_ascii=False))
+        return 1 if v["error"] else 0
+    try:
+        changed = account_dialog.apply(args[0] == "on")
+    except account_dialog.DialogError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"settings.json을 쓰지 못했습니다: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"changed": changed}, ensure_ascii=False))
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ["dialog"]:
+        rc = dialog_main(argv[1:])
+        if rc is not None:
+            return rc
+        argv = ["?"]
     if argv[:1] == ["detect"]:
         print(json.dumps(account_host.describe(), ensure_ascii=False))
         return 0
@@ -862,7 +901,7 @@ def main(argv):
         print(json.dumps(homes(), ensure_ascii=False))
         return 0
     if argv:
-        print("사용법: account_switch.py [detect|homes]", file=sys.stderr)
+        print("사용법: account_switch.py [detect|homes|dialog on|off|status]", file=sys.stderr)
         return 2
     return run()
 
