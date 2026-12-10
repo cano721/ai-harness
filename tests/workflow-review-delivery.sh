@@ -117,4 +117,34 @@ assert_contains "$(run_state .review_delivery.reason)" "no delivery edge" "the r
 pass "an old review graph without delivery nodes ends at done"
 
 unset FAKE_PROTECTION
+
+# inspect·re_review도 evidence가 빈 blocking finding을 거부하고 같은 노드를 다시 요청한다(#968).
+rv_ev_run() { # scenario → 커밋 안 된 변경을 검토한다
+  new_driver_repo "$1"
+  commit_review_doc
+  echo change >"$DRIVER_REPO/feature.txt"
+  driver start --workflow review --runtime codex --request "review my uncommitted change"
+}
+rv_ev_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
+rv_ev_run rv_no_evidence_once
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an inspect asked again for evidence finishes"
+assert_eq "2" "$(grep -c '^inspect ' "$FAKE_LOG")" "inspect runs again after a finding without evidence"
+assert_contains "$(<"$FAKE_LOG.inspect.prompt")" "[runner] review rejected: blocking findings without evidence: feature.txt: missing case" "the inspect rewrite names the finding"
+assert_file "$(rv_ev_dir)/inspect.no-evidence-1.out"
+for RV_T in "file:line" "(priority, order, state names, output format)" "external script" "output contract" "unproven_concerns"; do
+  assert_contains "$(<"$FAKE_LOG.inspect.prompt")" "$RV_T" "the inspect prompt has: $RV_T"
+done
+rv_ev_run rv_re_no_evidence_once
+assert_eq "10:waiting_approval:classify" "$DRIVER_RC:$(run_state .status):$(run_state .node)" "an evidenced inspect finding waits for the person"
+assert_contains "$DRIVER_OUT" "feature.txt: missing case (evidence: feature.txt:1" "the person sees the finding with its evidence"
+driver_tty_approve
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a re_review asked again for evidence finishes"
+assert_eq "2" "$(grep -c '^re_review ' "$FAKE_LOG")" "re_review runs again after a finding without evidence"
+assert_contains "$(<"$FAKE_LOG.re_review.prompt")" "[runner] review rejected: blocking findings without evidence: still missing" "the re_review rewrite names the finding"
+assert_file "$(rv_ev_dir)/re-review-1.no-evidence-1.out"
+for RV_T in "file:line" "(priority, order, state names, output format)" "external script" "output contract" "unproven_concerns"; do
+  assert_contains "$(<"$FAKE_LOG.re_review.prompt")" "$RV_T" "the re_review prompt has: $RV_T"
+done
+pass "#968: inspect and re_review ask again for blocking findings without evidence"
+
 finish_tests
