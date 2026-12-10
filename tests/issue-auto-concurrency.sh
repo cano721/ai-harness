@@ -34,7 +34,13 @@ idle() { # 살아 있는 칸 lock도 working 기록도 없다
 started_is() { [[ "$(ev_count started)" == "$1" ]]; }
 slots_held() { lock_alive running.lock && lock_alive running.2.lock && [[ "$(count_status working)" == 2 ]]; }
 pending_cleared() { [[ "$(jq -r --arg k "acme#$1" '.issues[$k] | has("launch_pending")' "$IA_ST")" == false ]]; }
-stop_all() { touch "$IA_STUB/stop-requested"; wait_for "every run finishes after the stop signal" idle; }
+# 멈춘 worker는 칸 lock을 놓은 뒤 설정을 다시 읽고 큐의 다음 이슈를 이어 띄운다(chain_next). lock 해제와 다음 클레임 사이에 idle이
+# 참이 되면 다음 ia_reset이 새 worker가 쓰는 issue-auto 폴더를 지우다 실패하므로, 멈추기 전에 감시를 꺼 이어 실행을 막는다.
+stop_all() {
+  printf 'HM_ISSUE_AUTO=0\n' >>"$IA_DATA/config"
+  touch "$IA_STUB/stop-requested"
+  wait_for "every run finishes after the stop signal" idle
+}
 
 # A5(#901) configure --concurrency: 1~4 정수만 받고, 틀리면 exit 2와 아무것도 바꾸지 않는다. 설정이 없으면 1이다.
 ia_reset
