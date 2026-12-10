@@ -8,6 +8,26 @@
 
 ## Unreleased
 
+## v0.125.0 (2026-12-10)
+### 새 기능
+
+- 보드: Windows(Claude Code의 Git Bash)에서 `board.sh open`으로 보드를 브라우저에 띄우고 세션 보기·내 일정·설정 화면을 씁니다. python은 `python3`→`python`→`py -3` 순으로 찾고(Store 스텁 제외) 권한 훅도 같은 실행 파일을 씁니다. 상주 세션·터미널 보내기는 Windows에서 아직 지원하지 않는다고 안내합니다. (#618)
+- 이슈 감시 큐가 `HM_ISSUE_AUTO_CONCURRENCY`(기본 1, 1~4)만큼 이슈를 동시에 처리합니다. `issue-auto.sh configure --concurrency N`이나 보드 설정 '이슈 감시' 묶음의 '동시 실행'에서 바꾸고, `status`가 사용 중인 칸 수(`runner_slots_busy`)를 보입니다. 하루 상한은 모든 칸을 합쳐 세고, 같은 이슈는 두 칸에서 동시에 시작하지 않습니다. 2 이상이면 이 컴퓨터의 부하가 늘고 사용량 한도에 더 빨리 닿으며 같은 저장소 PR끼리 충돌할 수 있습니다. 기본값 1의 동작과 기록은 그대로입니다 (#901)
+- `workflow-driver.sh start --base <branch>`로 PR 대상 브랜치를 직접 정할 수 있습니다. (#957)
+
+### 동작 변경
+
+- 그래프 러너를 멈추고(`stop`)·기다리고(`wait`)·잇고(`resume`)·진행을 살피는(`ps`·`watch --once`·`status`) 안내가 워크플로 진입점마다 반복되지 않고 새 관리 파일 `.ai-harness/workflows/runner-control.md` 한 곳에 모였습니다. 각 워크플로 진입점과 생성 워크플로 문서는 이 파일을 가리키고, 패턴 kill 금지 같은 규칙 내용은 그대로입니다. 노드 프롬프트의 테스트 규칙과 Brief의 검증 명령 분할 설명도 겹친 문장을 한 번만 싣습니다 (#962)
+- 업데이트 뒤 `/ai-harness:harness-init --sync`를 실행하면 `.ai-harness/workflows/runner-control.md`가 배치되고 진입점 문구가 바뀝니다 (#962)
+- 그래프 러너: 노드가 끝난 뒤 그 노드 프로세스 그룹에 남은 프로세스(앱 서버 등)를 감지해 progress.log와 상태 `.leftover_processes`에 남기고, 기록한 그 그룹만 정리합니다. 노드 프롬프트는 작업 순서 대신 결과 조건을 줍니다 — 앱 서버 규칙은 "노드가 끝날 때 띄운 서버 그룹이 남지 않는다"와 `nohup`·`setsid` 금지만 남기고, 화면 작업의 deliver는 Brief 디자인 절의 `design.reuse` 재사용·`design.new`만 생성을 결과로 받으며 feature 리뷰가 diff를 두 목록과 대조해 어긋나면 blocking finding을 냅니다. 화면 다듬기 진단·리뷰는 보는 순서 없이 결함 목록(빈 띠·가로 넘침·잘림)을 찾습니다. harness-init이 만드는 `implement-feature.md`는 slice 크기를 정하지 않고 검증 케이스별 결과와 TDD일 때 Red 실패 증거를, `fix-bug.md`·`investigate.md`는 조사 순서 대신 재현 환경 기록을 요구합니다. (#963)
+
+### 버그 수정
+
+- 그래프 러너 publish가 PR 대상을 `origin/HEAD` 대신 작업 브랜치를 딴 기준 브랜치(develop·release·hotfix)로 정합니다. 작업 브랜치를 딴 기준은 `merge_policy.base`보다 앞서고, 어느 브랜치에서 땄는지 가릴 수 없으면(커밋 없는 새 브랜치 등) 다음 순위로 넘기며 시작 때 기준 브랜치로 따라잡지 않습니다. 운영 브랜치(main·master)가 기준인데 작업 브랜치가 다른 브랜치에서 갈라졌으면 push 전에 멈춥니다. 완료 보고와 상태에 호스트가 답한 PR의 실제 대상 브랜치를 싣고, 의도와 다르면 사람에게 넘깁니다. (#957)
+- 자동 harvest가 반복 실패로 포기한 batch가 그 프로젝트의 자동 harvest를 영구히 막던 문제를 고쳤다. 포기한 batch는 실패 횟수·시각과 함께 검토 이력에 `gave_up`으로 남고 큐에서 풀리며, 그 뒤 쌓인 세션은 다음 판정에서 새 batch로 다시 시도된다. 이미 멈춰 있던 큐도 업데이트 뒤 다음 판정에서 풀린다. (#964)
+- 보드: Windows에서 보드 서버가 `bash`를 WSL 런처(`System32\bash.exe`)로 불러 세션 목록이 비고 `/status.json`이 빈 응답으로 끊기던 문제를 고쳤습니다. 이제 PATH의 Git Bash `bash.exe`를 씁니다. (#979)
+- 계정 자동 전환 뒤 '다른 계정 세션' 확인 창을 처리할 때, 복사를 고르면 이어서 뜨는 두 번째 확인 창(`Continue`/`Go Back`)에서 `Continue`를 골라 넘깁니다. 이 창에 멈춘 세션을 성공으로 기록하던 문제와, 이미 멈춘 터미널을 감시가 찾지 못하던 문제를 고쳤습니다. (#980)
+
 ## v0.124.0 (2026-12-09)
 ### 새 기능
 
