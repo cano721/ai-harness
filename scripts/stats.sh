@@ -109,8 +109,24 @@ for state_file in "$HM_DATA_DIR"/runs/*/*/state.json; do
   [[ -f "$state_file" ]] || continue
   run_folder="$(basename "$(dirname "$(dirname "$state_file")")")"
   # macOS 기본 jq 1.6은 잘린 JSON에도 exit 0이라 `jq empty`로 거를 수 없다 — 파싱 오류를 jq 안에서 잡는다.
-  run_states+="$(jq -nc --arg f "$run_folder" 'try ([inputs] | select(length==1 and (.[0] | type)=="object") | .[0] + {_folder: $f})
-    catch empty' "$state_file" 2>/dev/null || true)"$'\n'
+  run_state="$(jq -nc --arg f "$run_folder" 'try ([inputs] | select(length==1 and (.[0] | type)=="object") | .[0] + {_folder: $f})
+    catch empty' "$state_file" 2>/dev/null || true)"
+  [[ -n "$run_state" ]] || continue
+  if [[ -n "$PROJECT" ]]; then
+    # events와 같은 저장소 이름으로 묶는다: worktree 폴더 이름이 아니라 project_id_for_cwd(저장소 ID → origin → common-dir).
+    # 지운 worktree는 기록된 origin, 그다음 git_common_dir로 정한다.
+    run_repo="" run_origin="" run_common="" run_project=""
+    # 빈 칸이 붙어 사라지지 않게 공백이 아닌 구분자(US)로 나눈다.
+    IFS=$'\x1f' read -r run_repo run_origin run_common <<<"$(jq -r '[.repo // "", .origin // "", .git_common_dir // ""] | map(tostring) | join("\u001f")' <<<"$run_state")"
+    if [[ -n "$run_repo" && ! -d "$run_repo" && -z "$run_origin" && "$run_common" == /*/.git ]]; then
+      run_project="${run_common%/.git}"
+      run_project="$(hm_nfc "${run_project##*/}")"
+    elif [[ -n "$run_repo" ]]; then
+      run_project="$(project_id_for_cwd "$run_repo" "$run_origin")"
+    fi
+    run_state="$(jq -c --arg p "$run_project" 'if $p == "" then . else . + {_project: $p} end' <<<"$run_state")"
+  fi
+  run_states+="$run_state"$'\n'
 done
 printf '%s' "$run_states" | jq -s -r -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" \
   -f "$DIR/stats-runs.jq"

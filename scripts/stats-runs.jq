@@ -11,9 +11,10 @@ def run_category:
     elif ["", "running", "waiting_approval", "waiting_decision", "stopped", "incomplete"] | index($s) != null then "progress"
     else "other" end;
 
-# `.repo`가 없으면 러너 폴더 이름 `<repo>-<hash8>`에서 해시를 뗀다.
+# stats.sh가 --project일 때 events와 같은 저장소 이름을 `_project`로 붙인다. 없으면 `.repo` 끝 폴더, 그것도 없으면 러너 폴더 이름 `<repo>-<hash8>`에서 해시를 뗀다.
 def run_project:
-  if (.repo // "") != "" then .repo | rtrimstr("/") | split("/") | last
+  if (._project // "") != "" then ._project
+  elif (.repo // "") != "" then .repo | rtrimstr("/") | split("/") | last
   else (._folder // "") | sub("-[0-9a-f]{8}$"; "") end;
 
 def first_outcome($node): [(.history // [])[] | select(.from==$node)][0].outcome;

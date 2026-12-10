@@ -1184,6 +1184,29 @@ assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --p
 assert_contains "$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --project other)" "러너 런 없음" "--project drops runs of other repos"
 pass "stats runner run table"
 
+# worktree에서 돈 런도 events와 같은 저장소 이름으로 --project에 잡힌다: 살아 있는 worktree는 common-dir, 지운 worktree는 기록된 origin·git_common_dir.
+RUNS_WT_DATA="$TEST_TMP/runs-wt-data"
+RUNS_WT_SRC="$TEST_TMP/runs-wt-src/acme-wt"
+RUNS_WT_TREE="$TEST_TMP/runs-wt-ws/870-run-metrics"
+mkdir -p "$RUNS_WT_SRC" "$RUNS_WT_DATA"
+cp -R "$RUNS_DATA/events" "$RUNS_WT_DATA/"
+git -C "$RUNS_WT_SRC" init -q 2>/dev/null
+git -C "$RUNS_WT_SRC" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+git -C "$RUNS_WT_SRC" worktree add -q "$RUNS_WT_TREE" 2>/dev/null
+write_wt_run() { # run repo extra_json
+  mkdir -p "$RUNS_WT_DATA/runs/wt-$1-aaaaaaaa/$1"
+  jq -n --arg id "$1" --arg repo "$2" --argjson extra "$3" \
+    '{run_id:$id, workflow:"feature", repo:$repo, status:"done", started_at:"2026-11-02T00:00:00Z", history:[]} + $extra' \
+    >"$RUNS_WT_DATA/runs/wt-$1-aaaaaaaa/$1/state.json"
+}
+write_wt_run w1 "$RUNS_WT_TREE" '{}'
+write_wt_run w2 "$TEST_TMP/gone/acme/870-run-metrics" "{\"git_common_dir\":\"$TEST_TMP/gone/acme/.git\"}"
+write_wt_run w3 "$TEST_TMP/gone/wt-release-0112" '{"origin":"https://github.com/acme/acme.git"}'
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_WT_DATA" "$ROOT/scripts/stats.sh" --project acme-wt)" "| 전체 | 1 |" "--project keeps a run of a live worktree under its repository name"
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_WT_DATA" "$ROOT/scripts/stats.sh" --project acme)" "| 전체 | 2 |" "--project keeps runs of removed worktrees by recorded origin or git_common_dir"
+assert_contains "$(HARNESS_METRICS_DIR="$RUNS_WT_DATA" "$ROOT/scripts/stats.sh" --project 870-run-metrics)" "러너 런 없음" "--project does not use the worktree folder name"
+pass "stats runner runs group worktrees by repository"
+
 RUNS_NR_DATA="$TEST_TMP/runs-nr-data"
 mkdir -p "$RUNS_NR_DATA"
 cp -R "$RUNS_DATA/events" "$RUNS_NR_DATA/"
