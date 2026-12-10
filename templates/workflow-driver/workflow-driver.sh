@@ -985,9 +985,10 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_EDGES "\n<from>\t<when>\t<to>", GRAPH_EDGE_WHEN "\n<from>\t<to>\t<when>", GRAPH_NODES "\n<node>\t<write>\t<browser>\t<network>\t<commands>\t<reads_run>",
 # GRAPH_TERMINALS "\n<terminal>" — 줄 순서는 그래프의 선언 순서라 first(...)와 같은 전이를 고른다.
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
+# MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
-      (.limits.audit_pass_score // 90)],
+      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
     (.nodes | to_entries[] | .value as $v | ["N", .key, $v.write, ($v.browser // false), ($v.network // $v.browser // false),
@@ -998,7 +999,7 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
 while IFS=$'\037' read -r kind a b c d e f g; do
   case "$kind" in
-    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" ;;
+    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -2877,12 +2878,38 @@ route_review() { # node
   fi
 }
 
-review_output() { # out-file → 상태의 findings·needs_user_decision(·ui_scenarios)
-  jq -e '(.blocking_findings | type) == "array" and (.needs_user_decision | type) == "boolean"' "$1" >/dev/null 2>&1 \
-    || finish incomplete "review output does not match the schema; the change is not done ($1)"
-  state_set '.findings = $r[0].blocking_findings | .needs_user_decision = $r[0].needs_user_decision
+# blocking finding마다 증거(재현 명령·출력 요약 또는 file:line)를 받는다(#968). 문자열 항목·빈 evidence는 증거 없음이다.
+# 형식과 증거를 jq 한 번에 본다: ok, 형식 오류 bad, 증거 없음은 "noev" + 그 finding들.
+REVIEW_EVIDENCE_JQ='if (.blocking_findings | type) == "array" and (.needs_user_decision | type) == "boolean" then
+    [.blocking_findings[] | select(type != "object" or (.finding | type) != "string" or (.evidence | type) != "string" or (.evidence | test("^\\s*$")))
+      | if type == "object" then (.finding // "" | tostring) else tostring end]
+    | if length == 0 then "ok" else "noev" + join("; ") end
+  else "bad" end'
+review_evidence_feedback() { # label → 증거 없음으로 거부된 직전 출력의 피드백(없으면 빈 문자열). 깨끗한 경로는 파일 검사만 한다.
+  [[ ! -f "$RUN/$1.evidence-feedback" ]] || printf '\n\n%s' "$(<"$RUN/$1.evidence-feedback")"
+}
+review_output() { # out-file → 상태의 findings·needs_user_decision·unproven_concerns(·ui_scenarios). 증거 없는 finding이면 1(같은 노드를 다시 돈다)
+  local res n base="${1%.out}"
+  res="$(jq -r "$REVIEW_EVIDENCE_JQ" "$1" 2>/dev/null)" || res=bad
+  [[ "$res" != bad ]] || finish incomplete "review output does not match the schema; the change is not done ($1)"
+  if [[ "$res" != ok ]]; then
+    res="${res#noev}"
+    n="$(state '.evidence_rewrites // 0')"
+    [[ "$n" -lt "$MAX_EVIDENCE_REWRITES" ]] \
+      || finish incomplete "review returned blocking findings without evidence after $MAX_EVIDENCE_REWRITES rewrites ($res; see $1)"
+    n=$((n + 1))
+    cp "$1" "$base.no-evidence-$n.out"
+    printf '%s' "[runner] review rejected: blocking findings without evidence: $res. Review again and give every blocking finding its evidence (the reproduction command and a summary of its output, or file:line); move a concern you cannot prove to unproven_concerns." >"$base.evidence-feedback"
+    state_set '.evidence_rewrites = $n' --argjson n "$n"
+    log "review returned blocking findings without evidence ($res); asking for it again ($n/$MAX_EVIDENCE_REWRITES, see $base.no-evidence-$n.out)"
+    return 1
+  fi
+  # 하류(repair 프롬프트·repaired_findings·unresolved.json·PR 본문)는 문자열 배열을 쓴다. 증거를 finding 문장 뒤에 붙인다.
+  state_set '.findings = ($r[0].blocking_findings | map("\(.finding) (evidence: \(.evidence))")) | .needs_user_decision = $r[0].needs_user_decision
+    | .unproven_concerns = (if ($r[0].unproven_concerns | type) == "array" then $r[0].unproven_concerns else [] end) | .evidence_rewrites = 0
     | if ($r[0].ui_scenarios | type) == "array" then .ui_scenarios = ($r[0].ui_scenarios | map(select(length > 0)))
         | if (.ui_scenarios | length) > 0 then .ui_scenarios_forced = false else . end else . end' --slurpfile r "$1"
+  [[ ! -f "$base.evidence-feedback" ]] || rm -f "$base.evidence-feedback"
 }
 
 # 되돌림 검사(#601): head를 새로 가져온 origin/<base>와 대조한다. 결과는 전역 RV_*에 둔다(깨끗한 경로에서 jq를 띄우지 않는다 — #569).
@@ -4192,6 +4219,9 @@ review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
   printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
 }
 
+# review finding의 재현 증거·계약 대조(#968): 실행 증거 없이 통과한 review가 이슈 계약과 반대인 우선순위, 바깥 스크립트가 내지 않는 필드를 놓쳤다.
+# blocking finding마다 증거를 요구하고(러너가 빈 evidence를 거부한다), 증명하지 못한 우려는 unproven_concerns에 남긴다(#968).
+REVIEW_EVIDENCE_RULE="Evidence: give every blocking finding its evidence — the command you ran to reproduce it and a summary of its output, or the file:line that shows it; when you could not run the reproduction, say why in the evidence. The driver rejects a blocking finding whose evidence is empty and asks for the review again. Contracts: compare the code item by item with every contract the issue, the request, or the pull request body states (priority, order, state names, output format); a mismatch is a finding. External scripts: when the diff newly calls an external script or tool, or newly reads its output, open or run that script and confirm its actual output contract (the fields and format the change reads); do not assume a field it does not emit. A concern you cannot prove with evidence is not blocking: do not drop it, list it in unproven_concerns."
 DESIGN_REVIEW_RULE="Design: Compare the diff with the approved brief's design section (## 디자인: 재사용할 컴포넌트·토큰 is design.reuse, 새로 만들 것 is design.new). A component or token the diff creates in place of one listed under design.reuse, or one it creates that design.new does not list, is a blocking finding; name the file and the list entry in each."
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
 APP_SERVER_RULE="App server: when this node ends, no process group of a server it started is left running; the driver checks the node's process group after the node ends, records what is left, and stops it; a free port does not mean it stopped, because dev workers close the port and survive TERM. Do not start a server with nohup or setsid: that moves it out of the node's process group and past the driver's check."
@@ -5632,6 +5662,7 @@ Report every empty band (a row or column stretched with no content), horizontal 
 $(polish_layout_text last)
 The driver blocks the pass on its own for every layout check issue on a target screen and for every new one on a sibling screen; you do not need to repeat them, but report what else the captures show.
 remaining: the ids of selected items that are still visible in the captures after the fix. regressions: anything on any captured screen that is worse than its baseline (layout, spacing, hierarchy, contrast, a shared component or token change showing wrong on a screen it was not meant for), each with the capture pair that shows it. new_findings: new major issues the change introduced that are not regressions of a baseline capture. Leave an array empty when you found nothing for it.
+$REVIEW_EVIDENCE_RULE In this graph, write that evidence inside each regressions and new_findings entry (the capture pair, the command output, or file:line).
 Set needs_user_decision to true only when a remaining item or regression needs a product or design-rule decision from a person.
 Return only JSON matching the schema.
 
@@ -5643,7 +5674,7 @@ Design-audit: baseline $(state '.baseline.audit | if .scored then "\(.total) (A 
             and (.needs_user_decision | type) == "boolean"' "$RUN/$r_label.out" >/dev/null 2>&1 \
             || finish incomplete "review output does not match the schema; the polish is not done ($RUN/$r_label.out)"
           problems="$(polish_verdict "$RUN/$r_label.out")"
-          state_set '.polish_review = ($r[0] | {summary, remaining, regressions, new_findings}) + {problems: $p, at: $t}' \
+          state_set '.polish_review = ($r[0] | {summary, remaining, regressions, new_findings, unproven_concerns: (if (.unproven_concerns | type) == "array" then .unproven_concerns else [] end)}) + {problems: $p, at: $t}' \
             --slurpfile r "$RUN/$r_label.out" --argjson p "$problems" --arg t "$(now_utc)"
           if [[ "$problems" == "[]" ]]; then
             state_set '.findings = [] | .reviewed_tree = $t' --arg t "$(worktree_tree)"
@@ -5685,13 +5716,15 @@ fi) A completion condition of the original request or a quoted or linked issue t
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
 $(review_run_rule "$rv_label")${rv_design}
 $BULK_READ_RULE
+$REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rv_label")
 Return only JSON matching the schema.
 
 Original request:
 $rv_request
 
 $(brief_context)" "$REVIEW_SCHEMA"
-          review_output "$RUN/$rv_label.out"
+          # 증거 없는 finding이면 같은 review를 다시 돈다. 검사는 이미 통과했으니 다시 돌리지 않는다(#968).
+          review_output "$RUN/$rv_label.out" || { state_set '.checks_verified_attempt = .attempts'; continue; }
         fi
         route_review review
         ;;
@@ -5737,10 +5770,11 @@ Set needs_user_decision to true only when a blocking finding needs a product or 
 $(review_run_rule inspect)
 $BULK_READ_RULE
 $UI_SCENARIO_RULE
+$REVIEW_EVIDENCE_RULE$(review_evidence_feedback inspect)
 Return only JSON matching the schema.
 
 $(brief_context)" "$INSPECT_SCHEMA"
-        review_output "$RUN/inspect.out"
+        review_output "$RUN/inspect.out" || continue
         go inspect ""
         ;;
       classify)
@@ -5748,20 +5782,23 @@ $(brief_context)" "$INSPECT_SCHEMA"
         route_review classify
         ;;
       re_review)
-        run_node re_review "re-review-$(state .attempts)" "$CONTEXT
+        local rr_label
+        rr_label="re-review-$(state .attempts)"
+        run_node re_review "$rr_label" "$CONTEXT
 
 You are the re_review node of the change-review graph. Do not edit any file. The blocking findings below were repaired and the driver's required checks passed. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) again: confirm each previous blocking finding is resolved and look for new ones the repair introduced.
 A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "re-review-$(state .attempts)")
+$(review_run_rule "$rr_label")
 $BULK_READ_RULE
+$REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rr_label")
 Return only JSON matching the schema.
 
 Previous blocking findings:
 $(state '.repaired_findings // []')
 
 $(brief_context)" "$REVIEW_SCHEMA"
-        review_output "$RUN/re-review-$(state .attempts).out"
+        review_output "$RUN/$rr_label.out" || continue
         route_review re_review
         ;;
       ui_review)
@@ -6519,15 +6556,18 @@ fi
 [[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "design_options", "acceptance_map", "ask", "restatement", "external_evidence"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.design_options, .properties.acceptance_map, .properties.ask, .properties.restatement, .properties.external_evidence) | .properties.version = {"type": "string"}' \
   "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision"],
- "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"string"}},
-  "non_blocking_findings":{"type":"array","items":{"type":"string"}},"needs_user_decision":{"type":"boolean"}}}
+{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns"],
+ "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding","evidence"],
+   "properties":{"finding":{"type":"string"},"evidence":{"type":"string"}}}},
+  "non_blocking_findings":{"type":"array","items":{"type":"string"}},"needs_user_decision":{"type":"boolean"},
+  "unproven_concerns":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$INSPECT_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","ui_scenarios"],
- "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"string"}},
+{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","ui_scenarios","unproven_concerns"],
+ "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding","evidence"],
+   "properties":{"finding":{"type":"string"},"evidence":{"type":"string"}}}},
   "non_blocking_findings":{"type":"array","items":{"type":"string"}},"needs_user_decision":{"type":"boolean"},
-  "ui_scenarios":{"type":"array","items":{"type":"string"}}}}
+  "ui_scenarios":{"type":"array","items":{"type":"string"}},"unproven_concerns":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],
@@ -6592,10 +6632,10 @@ cat >"$DIAGNOSE_SCHEMA" <<'EOF'
   "needs_decision":{"type":"array","items":{"type":"string"}}}}
 EOF
 cat >"$POLISH_REVIEW_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","remaining","regressions","new_findings","needs_user_decision"],
+{"type":"object","additionalProperties":false,"required":["summary","remaining","regressions","new_findings","needs_user_decision","unproven_concerns"],
  "properties":{"summary":{"type":"string"},"remaining":{"type":"array","items":{"type":"string"}},
   "regressions":{"type":"array","items":{"type":"string"}},"new_findings":{"type":"array","items":{"type":"string"}},
-  "needs_user_decision":{"type":"boolean"}}}
+  "needs_user_decision":{"type":"boolean"},"unproven_concerns":{"type":"array","items":{"type":"string"}}}}
 EOF
 # 레이아웃 probe: 브라우저에서 평가하는 식 하나. 가로 넘침·잘린 글자·본문 앞 빈 띠·배경이 못 채움만 본다(오탐 기준은 주석과
 # tests/fixtures/polish-layout). 모델의 눈과 채점이 놓친 깨짐을 측정 결과에 남겨 러너가 통과를 막는다(#409).

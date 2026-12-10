@@ -401,9 +401,10 @@ assert_eq "43" "$GUARD_CASES" "db scan guard case count"
 DB_PAD="$(printf 'select 1 as pad;\n%.0s' $(seq 1 3000))"
 DB_LONG="mysql -u dev <<'SQL'"$'\n'"$DB_PAD"$'\n'"select table_name from information_schema.views;"$'\n'"SQL"
 [[ ${#DB_LONG} -gt 50000 && ${#DB_LONG} -le 65536 ]] || fail "db scan guard long input size (actual=${#DB_LONG})"
-DB_START=$SECONDS
 assert_eq "deny" "$(db_guard_verdict "$DB_LONG")" "db scan guard judges a 50KB heredoc"
-(( SECONDS - DB_START <= 3 )) || fail "db scan guard 50KB heredoc took $((SECONDS - DB_START))s"
+# 병렬 회귀의 부하에 흔들리지 않게 벽시계가 아니라 자식 포함 CPU 시간(user+sys)으로 잰다.
+DB_CPU="$( { TIMEFORMAT='%3U %3S'; time run_db_guard "$DB_LONG" >/dev/null 2>&1; } 2>&1 | awk '{ printf "%d", $1 + $2 }')"
+(( DB_CPU <= 3 )) || fail "db scan guard 50KB heredoc used ${DB_CPU}s of CPU"
 # 상한(65536바이트)을 넘는 명령은 검사하지 않고 통과한다(명시적 fail-open).
 DB_HUGE="$DB_LONG"$'\n'"$DB_PAD"
 DB_HUGE_OUT="$(run_db_guard "$DB_HUGE")"; DB_HUGE_RC=$?

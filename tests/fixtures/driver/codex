@@ -157,7 +157,7 @@ case "$node:$scenario" in
   fix:polish_*) echo "polish $(date +%s%N)" >>screen.css; printf 'fixed P1\n' >"$out" ;;
   review:polish_bad_review_once)
     if [[ -f "$FAKE_LOG.bad_review" ]]; then
-      jq -n '{summary:"ok", remaining:[], regressions:[], new_findings:[], needs_user_decision:false}' >"$out"
+      jq -n '{summary:"ok", remaining:[], regressions:[], new_findings:[], needs_user_decision:false, unproven_concerns:["hover contrast was not captured"]}' >"$out"
     else
       touch "$FAKE_LOG.bad_review"; printf 'looks good\n' >"$out"
     fi ;;
@@ -200,21 +200,32 @@ case "$node:$scenario" in
   scope:rvd_*) jq -n --arg c "$check" '{summary:"review the work branch", base:"origin/main", files:["feature.txt"], checks:[{command:$c, source:"AGENTS.md"}], target:"local"}' >"$out" ;;
   scope:*) jq -n --arg c "$check" --argjson o "${FAKE_SCOPE_CHECKS:-null}" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"],
     checks:($o // [{command:$c, source:"AGENTS.md"}]), target:"local"}' >"$out" ;;
-  inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:["feature.txt: missing case"], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
+  inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:"feature.txt:1 has no case for empty input"}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rvd_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_clean*|inspect:scope_bad_base) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
-  inspect:rv_decision) jq -n '{summary:"x", blocking_findings:["pricing rule unclear"], non_blocking_findings:[], needs_user_decision:true, ui_scenarios:[]}' >"$out" ;;
+  inspect:rv_decision) jq -n '{summary:"x", blocking_findings:[{finding:"pricing rule unclear", evidence:"the request and the issue state different prices"}], non_blocking_findings:[], needs_user_decision:true, ui_scenarios:[]}' >"$out" ;;
+  # 증거 없는 finding 재요청(#968): 첫 inspect는 evidence가 빈 finding을 내고, 러너가 다시 요청하면 finding이 없다.
+  inspect:rv_no_evidence_once)
+    case "$prompt" in
+      *"[runner] review rejected"*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[], unproven_concerns:[]}' >"$out" ;;
+      *) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:""}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[], unproven_concerns:[]}' >"$out" ;;
+    esac ;;
   inspect:rv_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
-  inspect:*) jq -n '{summary:"x", blocking_findings:["feature.txt: missing case"], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
+  inspect:*) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:"feature.txt:1 has no case for empty input"}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   re_review:rv_new_finding)
     if [[ -f "$FAKE_LOG.new_finding" ]]; then
       jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     else
       touch "$FAKE_LOG.new_finding"
-      jq -n '{summary:"x", blocking_findings:["auth flow must be redesigned"], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+      jq -n '{summary:"x", blocking_findings:[{finding:"auth flow must be redesigned", evidence:"feature.txt:1 skips the token check"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
-  re_review:rv_always_blocks) jq -n '{summary:"x", blocking_findings:["still missing"], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
+  re_review:rv_re_no_evidence_once)
+    case "$prompt" in
+      *"[runner] review rejected"*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
+      *) jq -n '{summary:"x", blocking_findings:[{finding:"still missing"}], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
+    esac ;;
+  re_review:rv_always_blocks) jq -n '{summary:"x", blocking_findings:[{finding:"still missing", evidence:"feature.txt:1 still has no case"}], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   re_review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   brief:auto_questions) jq -n --arg c "$check" '{brief:"# Brief", checks:[$c], open_questions:["which plan tier?"]}' >"$out" ;;
   brief:auto_decisions|brief:pub_claude) jq -n --arg c "$check" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c], acceptance_map:$m,
@@ -412,7 +423,7 @@ case "$node:$scenario" in
       jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     else
       touch "$FAKE_LOG.missing_criterion"
-      jq -n '{summary:"x", blocking_findings:["completion condition CSV export not met"], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+      jq -n '{summary:"x", blocking_findings:[{finding:"completion condition CSV export not met", evidence:"git diff has no CSV export"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
   review:fp_review_edits) echo edited >scratch.txt; jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   # 디자인 절 대조(#963): 첫 리뷰는 design.reuse 대신 새로 만든 표를 blocking finding으로 낸다. repair 뒤에는 깨끗하다.
@@ -421,10 +432,25 @@ case "$node:$scenario" in
       jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     else
       touch "$FAKE_LOG.design_mismatch"
-      jq -n '{summary:"x", blocking_findings:["design: src/components/reject-table.css creates a new table instead of design.reuse src/components/table.css"], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+      jq -n '{summary:"x", blocking_findings:[{finding:"design: src/components/reject-table.css creates a new table instead of design.reuse src/components/table.css", evidence:"src/components/reject-table.css:1"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
-  review:review_blocks) jq -n '{summary:"x", blocking_findings:["missing case"], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
-  review:decision|review:is_decision) jq -n '{summary:"x", blocking_findings:["pricing rule unclear"], non_blocking_findings:[], needs_user_decision:true}' >"$out" ;;
+  # 증거 없는 blocking finding(#968). once: 첫 review는 evidence가 비고, 재요청에는 증거와 미증명 우려를 내고, repair 뒤에는 깨끗하다.
+  # review_no_evidence는 늘 공백 evidence, review_string_finding은 옛 문자열 항목을 낸다.
+  review:review_no_evidence_once)
+    if [[ -f "$FAKE_LOG.no_evidence_done" ]]; then
+      jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:["the empty input may be slow"]}' >"$out"
+    else
+      case "$prompt" in
+        *"[runner] review rejected"*) touch "$FAKE_LOG.no_evidence_done"
+          jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:"bash -c \"grep case feature.txt\" exits 1"}], non_blocking_findings:[], needs_user_decision:false,
+            unproven_concerns:["the empty input may be slow"]}' >"$out" ;;
+        *) jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:""}], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
+      esac
+    fi ;;
+  review:review_no_evidence) jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:"  "}], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
+  review:review_string_finding) jq -n '{summary:"x", blocking_findings:["missing case"], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
+  review:review_blocks) jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:"feature.txt:1 has no case"}], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
+  review:decision|review:is_decision) jq -n '{summary:"x", blocking_findings:[{finding:"pricing rule unclear", evidence:"the request and the issue state different prices"}], non_blocking_findings:[], needs_user_decision:true}' >"$out" ;;
   review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   # 시안 그리기(#882): 저장소 밖 증거 디렉터리에 시안마다 HTML·캡처를 쓴다. design_missing_capture는 B.png를 빠뜨린다.
   design_options:*) for k in A B C; do
