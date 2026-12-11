@@ -687,6 +687,39 @@ run_runner() { # $1=project $2=signature $3=work_dir $4=error file $5=guard file
 runner_started() { # $1=project $2=signature $3=work_dir — 실행 ID를 시그니처와 실행 기록에 남긴다
   set_sig "$1" "$2" '{runner:{run_id:$id, repo:$repo, state:$st}}' --arg id "$RUNNER_ID" --arg repo "$3" --arg st "$RUNNER_STATE" || true
   log_started "$1" "$2"
+  supersede_prev_runner "$3"
+}
+
+# 같은 시그니처의 이전 러너 런(command_run이 덮어쓰기 전에 읽어 둔 PREV_RUNNER_*)을 새 run id가 정해진 즉시 닫는다(#1035).
+# 살아 있으면 stop, 이어 abandon(사유에 새 id). 끝 상태(done·fix_list·abandoned)는 러너가 거부하므로 건드리지 않는다.
+# best-effort다 — 실패해도 새 런을 막지 않는다. 러너가 아직 실행 로그에 쓰는 중이라 출력은 SUPERSEDE_LOG에 모았다가 나중에 붙인다.
+SUPERSEDE_DONE="" SUPERSEDE_LOG="" PREV_RUNNER_ID="" PREV_RUNNER_REPO="" PREV_RUNNER_STATE=""
+supersede_prev_runner() { # $1=새 work_dir
+  local runner="" st="" closed=""
+  local -a repo_arg=()
+  [[ -z "$SUPERSEDE_DONE" ]] || return 0
+  SUPERSEDE_DONE=1
+  [[ -n "$PREV_RUNNER_ID" && "$PREV_RUNNER_ID" != "$RUNNER_ID" ]] || return 0
+  st="$(jq -r '.status // ""' "$PREV_RUNNER_STATE" 2>/dev/null || true)"
+  case "$st" in
+    done|fix_list|abandoned) closed=1 ;;
+    *)
+      if [[ -n "$PREV_RUNNER_REPO" && -f "$PREV_RUNNER_REPO/$RUNNER_REL" ]]; then
+        runner="$PREV_RUNNER_REPO/$RUNNER_REL" repo_arg=(--repo "$PREV_RUNNER_REPO")
+      else
+        runner="$1/$RUNNER_REL"
+      fi
+      SUPERSEDE_LOG="$(printf '[autofix] superseding runner run %s by %s\n' "$PREV_RUNNER_ID" "$RUNNER_ID"
+        if [[ "$st" == running ]]; then
+          bash "$runner" stop --run "$PREV_RUNNER_ID" ${repo_arg[@]+"${repo_arg[@]}"} --reason "superseded by $RUNNER_ID" </dev/null 2>&1 || true
+        fi
+        if bash "$runner" abandon --run "$PREV_RUNNER_ID" ${repo_arg[@]+"${repo_arg[@]}"} --reason "superseded by $RUNNER_ID" </dev/null 2>&1; then
+          echo "[autofix] abandoned $PREV_RUNNER_ID"
+        fi)"
+      [[ "$SUPERSEDE_LOG" != *"[autofix] abandoned $PREV_RUNNER_ID"* ]] || closed=1
+      ;;
+  esac
+  [[ -z "$closed" ]] || remove_runner_clone "$PREV_RUNNER_REPO"
 }
 
 # 남긴 clone은 작업 디렉토리(WORK_TREES_DIR/autofix-*) 안만 지운다.
@@ -750,7 +783,7 @@ log_started() { # $1=project $2=signature — 실행당 한 번. 러너 경로�
 command_run() {
   local project="$1" repo="$2" cand_file="$3" cand="" sig="" base="" work_dir="" log_file="" exit_code=0
   local start_epoch=0 detail="{}" rel=".ai-harness-stage/autofix/error.json" line="" outcome="" artifact="" cost="null" fail_reason=""
-  local error_json="" err_file="" guard_file="" path="headless" mapped="" mstatus="" keep_clone="" summary="" fu_ref="" followups=""
+  local error_json="" err_file="" guard_file="" path="headless" mapped="" mstatus="" keep_clone="" summary="" fu_ref="" followups="" prev_runner=""
   cand="$(jq -c . "$cand_file" 2>/dev/null)" || { echo "후보 파일을 읽을 수 없습니다: $cand_file" >&2; return 2; }
   find "$cand_file" -delete 2>/dev/null
   sig="$(jq -r '.signature' <<<"$cand")"
@@ -760,6 +793,11 @@ command_run() {
 
   start_epoch="$(date +%s)"
   log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project").log"
+  # 아래 시작 상태가 runner를 지우므로 이전 러너 런을 먼저 읽어 둔다 — 새 런이 정해지면 supersede_prev_runner가 닫는다(#1035).
+  prev_runner="$(state_get "$project" | jq -c --arg s "$sig" '.signatures[$s].runner // {}' 2>/dev/null)" || prev_runner="{}"
+  PREV_RUNNER_ID="$(jq -r '.run_id // ""' <<<"$prev_runner" 2>/dev/null)" || PREV_RUNNER_ID=""
+  PREV_RUNNER_REPO="$(jq -r '.repo // ""' <<<"$prev_runner" 2>/dev/null)" || PREV_RUNNER_REPO=""
+  PREV_RUNNER_STATE="$(jq -r '.state // ""' <<<"$prev_runner" 2>/dev/null)" || PREV_RUNNER_STATE=""
   # 시작 상태를 남기지 못하면 실행하지 않는다. 남기지 못한 채 고치면 화면에 안 보이고 다음 sweep이 같은 에러를 또 고친다.
   if ! set_sig "$project" "$sig" '{status:"attempting",launched_at:$now,title:$c.title,provider:$c.provider,meta:$c.meta,link:$c.link,
       attempts:(($cur.attempts // 0) + 1),first_detected_at:($cur.first_detected_at // $now),
@@ -797,6 +835,7 @@ command_run() {
       guard_json >"$guard_file"
       run_runner "$project" "$sig" "$work_dir" "$err_file" "$guard_file" "$(runner_request "$error_json")" "$log_file"
       find "$err_file" "$guard_file" -delete 2>/dev/null
+      [[ -z "$SUPERSEDE_LOG" ]] || printf '\n%s\n' "$SUPERSEDE_LOG" >>"$log_file"
       # run을 만들기 전에 끝난 러너(옛 러너의 unknown option, 시작 조건 불만족)만 headless로 돌아간다.
       if [[ -z "$RUNNER_ID" && "$RUNNER_RC" != 0 && "$RUNNER_TIMED_OUT" == 0 ]]; then
         printf '\n[autofix] the runner ended before creating a run (exit %s); falling back to the headless agent\n' "$RUNNER_RC" >>"$log_file"
