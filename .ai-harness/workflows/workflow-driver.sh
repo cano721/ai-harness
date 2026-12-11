@@ -6780,10 +6780,8 @@ case "$CMD" in
     # --check 하나는 줄바꿈이 들어 있어도 원소 하나로 남긴다(#549). run_checks가 원소 하나를 bash -c 한 번으로 돌린다.
     cli_checks_json='[]'
     # 저장소 허용 규칙(#1036)은 시작 커밋에서 한 번 읽는다. 파일이 없거나 JSON이 깨졌으면 빈 목록으로 시작한다.
-    repo_allow_json="$(git -C "$REPO" show HEAD:.claude/settings.json 2>/dev/null \
-      | jq -c '[.permissions.allow // [] | if type == "array" then .[] else empty end | select(type == "string" and length > 0 and (test("[\n\r]") | not))]' 2>/dev/null)" \
-      || repo_allow_json='[]'
-    [[ -n "$repo_allow_json" ]] || repo_allow_json='[]'
+    # 파싱은 아래 state 생성 jq 안에서 한다 — jq 호출 수 상한(tests/workflow-jq-budget.sh)을 지키려고 따로 띄우지 않는다.
+    repo_settings="$(git -C "$REPO" show HEAD:.claude/settings.json 2>/dev/null)" || repo_settings=""
     ((${#CLI_CHECKS[@]} == 0)) || cli_checks_json="$(jq -nc '$ARGS.positional' --args "${CLI_CHECKS[@]}")"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
@@ -6796,12 +6794,14 @@ case "$CMD" in
       --argjson cli "$cli_checks_json" --arg rb "$RUN_BASE" --arg rb_src "$RUN_BASE_SOURCE" --arg rb_tie "$RUN_FORK_AMBIGUOUS" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
-      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --argjson repo_allow "$repo_allow_json" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
         origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
-          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate, repo_allow:$repo_allow}
+          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate,
+          repo_allow:(try ($repo_settings | fromjson | [.permissions.allow // [] | if type == "array" then .[] else empty end
+            | select(type == "string" and length > 0 and (test("[\n\r]") | not))]) catch [])}
           + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:({branch:$rb, source:$rb_src} + (if $rb_tie == "" then {} else {fork_tie:($rb_tie | split(" "))} end))} end)
           + (if $prod == null then {} else {product:$prod} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
