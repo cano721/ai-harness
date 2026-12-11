@@ -34,4 +34,12 @@ assert_eq "review:changed_after_measure:verify" "$(run_state '[.history[] | sele
 assert_eq "0" "$DRIVER_RC" "after a new measure and review the run finishes"
 pass "design-polish refuses files changed after the measurement or the review"
 
+# review 증거·계약 대조(#968): polish review도 같은 규칙을 받고, regressions·new_findings 항목 안에 증거를 적는다. 미증명 우려는 .polish_review에 남는다.
+PR_PROMPT="$(<"$FAKE_LOG.review.prompt")"
+for PR_T in "file:line" "say why" "(priority, order, state names, output format)" "external script" "output contract" "unproven_concerns" "inside each regressions and new_findings entry"; do
+  assert_contains "$PR_PROMPT" "$PR_T" "the polish review prompt has: $PR_T"
+done
+assert_eq '["hover contrast was not captured"]' "$(run_state '.polish_review.unproven_concerns | tojson')" "the polish review keeps its unproven concerns"
+pass "#968: the polish review asks for evidence and keeps unproven concerns"
+
 finish_tests

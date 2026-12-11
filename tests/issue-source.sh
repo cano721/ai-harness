@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 이슈 소스 어댑터(scripts/issue-source.sh): 출처 판별·설정 해석·GitHub(가짜 gh)·Jira(HM_ISSUE_HTTP 스텁)·command 어댑터의
-# 공통 형식(fetch·candidates·comments), set_state 상태 어휘·라벨 교체·완료 이슈 보호, comment·link_pr.
+# 공통 형식(fetch·candidates·comments), set_state 상태 어휘·라벨 교체·완료 이슈 보호, comment·link_pr, create(#1070).
 # 실제 GitHub·Jira는 부르지 않는다. 자격증명은 env -u로 지우고 가짜 settings.json에서만 읽는다.
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -34,6 +34,7 @@ case "$1 $2" in
       prev="$a"
     done ;;
   "issue close") : ;;
+  "issue create") echo "https://github.com/acme/svc/issues/77" ;;
   "label list") jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$IS_STUB/gh-labels" 2>/dev/null || echo '[]' ;;
   "label create") printf '%s\n' "$3" >>"$IS_STUB/gh-labels" ;;
   "issue comment") echo "https://github.com/acme/svc/issues/42#issuecomment-1" ;;
@@ -541,5 +542,27 @@ rc=0; is_run close 7 >/dev/null 2>&1 || rc=$?
 assert_eq 5 "$rc" "command source cannot close"
 is_local_rm
 pass "issue-source close"
+
+# create(#1070): 설정 출처(GitHub)에 이슈를 만들고 감시 큐 auto 라벨과 첫 우선 라벨을 붙인다. 없는 라벨은 먼저 만든다.
+is_local_rm
+is_manifest '{"project_id":"is-svc"}'
+is_reset_logs
+rm -f "$IS_STUB/gh-labels"
+printf 'body\n' >"$TEST_TMP/create-body.md"
+out="$(is_run create "CI failed on develop" "$TEST_TMP/create-body.md")"
+assert_eq 'github|77|https://github.com/acme/svc/issues/77' "$(jq -r '[.source,.id,.url]|join("|")' <<<"$out")" "create returns the new issue"
+assert_contains "$(cat "$IS_STUB/gh.log")" "issue create --repo acme/svc --title CI failed on develop --body-file $TEST_TMP/create-body.md --label harness:auto --label priority:high" "create labels the issue for the watch queue"
+assert_eq "harness:auto;priority:high" "$(paste -sd ';' "$IS_STUB/gh-labels")" "create makes the missing labels first"
+is_local '{"source":"github","repo":"acme/svc","priority_labels":[]}'
+is_reset_logs
+is_run create "t" "$TEST_TMP/create-body.md" >/dev/null
+assert_eq 1 "$(grep -o -- '--label' "$IS_STUB/gh.log" | wc -l | tr -d ' ')" "create skips the priority label when none is configured"
+is_local '{"source":"jira","project":"ABC"}'
+rc=0; is_run create "t" "$TEST_TMP/create-body.md" >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "create is unsupported for Jira"
+is_local_rm
+rc=0; is_run create "t" "$TEST_TMP/no-such-body.md" >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "create needs a readable body file"
+pass "create opens an issue labeled for the watch queue"
 
 finish_tests

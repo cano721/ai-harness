@@ -1089,4 +1089,147 @@ rdir="$(ia_rec 151 .runner_dir)"
 assert_eq "$(ia_rec 151 .run_id)" "$(basename "$rdir")" "runner_dir belongs to the recorded run"
 pass "issue-auto records runner_dir when the runner ends before the first poll"
 
+# L(#1049) worker가 신호로 사라진 working 기록(재부팅·강제 종료) 준비: 죽은 worker pid, 이어 갈 수 있는 러너 state(status=running, 죽은 process.pid)와 작업 clone.
+ia_dead_pid() { local p=""; ( : ) & p=$!; wait "$p" 2>/dev/null || true; printf '%s\n' "$p"; }
+ia_lost() { # $1=번호 $2=auto_resumed(true|빈 값) $3=full(run_id·clone·runner_dir를 둔다)|bare
+  local n="$1" dead="" clone="$TEST_TMP/ia-lost-clone-$1" rid="lost-run-$1" rdir=""
+  rdir="$IA_STUB/runs/$rid"
+  dead="$(ia_dead_pid)"
+  ia_issue "$n" alice "harness:working" "$ACC"
+  mkdir -p "$clone/.ai-harness/workflows" "$rdir"
+  cp "$IA_RUNNER" "$clone/.ai-harness/workflows/workflow-driver.sh"
+  jq -n --arg id "$rid" --argjson pid "$dead" '{run_id:$id, status:"running", process:{pid:$pid, child_pgid:$pid}}' >"$rdir/state.json"
+  if [[ "$3" == full ]]; then
+    jq --arg k "acme#$n" --arg n "$n" --argjson pid "$dead" --arg id "$rid" --arg c "$clone" --arg d "$rdir" --arg ar "$2" \
+      '.issues[$k] = {project:"acme", id:$n, status:"working", worker_pid:$pid, action:"pr", run_id:$id, clone:$c, runner_dir:$d, started_at:"2026-11-02T00:00:00Z"}
+        + (if $ar == "true" then {auto_resumed:true} else {} end)' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+  else
+    jq --arg k "acme#$n" --arg n "$n" --argjson pid "$dead" \
+      '.issues[$k] = {project:"acme", id:$n, status:"working", worker_pid:$pid, action:"pr", started_at:"2026-11-02T00:00:00Z"}' \
+      "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+  fi
+}
+
+# L1(#1049) 신호로 중단된 런(state running, 죽은 process.pid)의 worker가 사라지면 tick은 실패로 처리하지 않고 같은 clone에서 resume으로 이어 간다.
+# resume은 started가 아니라 resumed 이벤트이고 하루 상한(daily_used)에 세지 않는다. 이어 간 런이 PR을 내면 needs-review, 기록에 auto_resumed:true가 남는다.
+ia_reset
+ia_lost 401 "" full
+rid="lost-run-401"; clone="$TEST_TMP/ia-lost-clone-401"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_resumes)" "a lost worker's run is resumed once by tick"
+assert_eq "resume --run $rid --repo $clone" "$(grep '^resume ' "$IA_STUB/runner.log")" "resume runs in the same clone with the same run id"
+assert_eq 0 "$(ia_starts)" "no new run starts for the lost run"
+assert_eq 1 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "a resumed event is logged"
+assert_eq 0 "$(grep -c '"event":"started"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "no started event is logged"
+assert_eq 0 "$(ia status | jq -r .started_today)" "a resume does not count toward the daily max"
+assert_eq needs-review "$(ia_rec 401 .status)" "the resumed run that opened a PR is needs-review"
+assert_eq "https://github.com/acme/svc/pull/7" "$(ia_rec 401 .pr)" "the PR is kept on the record"
+assert_eq true "$(ia_rec 401 .auto_resumed)" "the record remembers it was auto-resumed"
+pass "issue-auto tick resumes a run whose worker was lost by a signal"
+
+# L2(#1049) 이미 한 번 이어 간(auto_resumed:true) 기록이 다시 죽은 pid로 남으면 더 이어 가지 않고 worker_lost 실패다(무한 재시도 방지).
+ia_reset
+ia_lost 402 true full
+ia sync >/dev/null 2>&1
+assert_eq 'failed|worker_lost' "$(ia_rec 402 '| "\(.status)|\(.reason)"')" "an already auto-resumed record that is lost again fails"
+assert_eq '["harness:failed"]' "$(ia_labels 402)" "the failed label is set"
+assert_eq 0 "$(ia_resumes)" "no resume for an already auto-resumed record"
+pass "issue-auto fails a record that was already auto-resumed and lost again"
+
+# L3(#1049) run_id·clone이 없는 working 기록은 이어 갈 대상이 없다 — 죽은 pid면 예전처럼 worker_lost 실패다(기존 동작 보존).
+ia_reset
+ia_lost 403 "" bare
+ia sync >/dev/null 2>&1
+assert_eq 'failed|worker_lost' "$(ia_rec 403 '| "\(.status)|\(.reason)"')" "a record without run_id and clone fails as worker_lost"
+assert_eq '["harness:failed"]' "$(ia_labels 403)" "failed label without a run to resume"
+assert_eq 0 "$(ia_resumes)" "nothing to resume"
+pass "issue-auto keeps failing a lost worker that has no run to resume"
+
+# L4(#1049) sync는 이어 갈 수 있는 기록을 실패로 바꾸지 않고 러너도 띄우지 않는다. tick이 사용량 휴지 등 한도에 걸리면
+# skipped(resume·lost) 이벤트만 남기고 기록은 working 그대로다(한도가 풀린 뒤 다음 tick이 잇는다).
+ia_reset
+ia_lost 404 "" full
+ia sync >/dev/null 2>&1
+assert_eq working "$(ia_rec 404 .status)" "sync keeps a resumable record working"
+assert_eq 0 "$(ia_resumes)" "sync never resumes"
+assert_eq 0 "$(cat "$IA_DATA/issue-auto/runs.jsonl" 2>/dev/null | grep -c '"event":"finished"' || true)" "sync logs no failure for a resumable record"
+mkdir -p "$IA_DATA/harvest-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >"$IA_DATA/harvest-auto/runs.jsonl"
+ia run >/dev/null 2>&1
+assert_eq working "$(ia_rec 404 .status)" "usage backoff leaves the lost record working"
+assert_eq 0 "$(ia_resumes)" "no resume during usage backoff"
+assert_eq 0 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "no resumed event during usage backoff"
+assert_eq 'usage_backoff|true|true' "$(grep '"event":"skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1 | jq -r '"\(.reason)|\(.resume)|\(.lost)"')" "the skip is logged with resume and lost"
+pass "issue-auto sync leaves a resumable record alone and tick skips it under limits"
+
+# B(#1050). 느린 harvest sweep이 같은 회차의 issue-auto run을 막지 않고, worker lock을 쥔 채 다음 회차까지 막지도 않는다:
+# worker는 issue-auto run·auto-merge·sync를 먼저 돌리고 worker lock을 놓은 뒤 sweep 레인(digest→harvest→autofix)을 별도 lock으로 돈다.
+# 레인이 이미 돌고 있으면 다음 회차는 레인만 건너뛴다. scripts 사본의 harvest-auto.sh를 풀어 줄 때까지 기다리는 스텁으로 바꿔 재현한다.
+b_dir="$TEST_TMP/ia-b1050"
+b_data="$b_dir/data"
+b_rel="$b_dir/release"
+b_hv="$b_dir/harvest-start"
+b_is="$b_dir/issue-calls"
+mkdir -p "$b_data" "$b_dir/claude" "$b_dir/codex"
+cp -R "$ROOT/scripts" "$b_dir/scripts"
+cat >"$b_dir/scripts/harvest-auto.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "sweep" ]] || exit 0
+echo sweep >>"$b_hv"
+for _ in \$(seq 1 300); do
+  [[ -e "$b_rel" ]] && exit 0
+  sleep 0.1
+done
+EOF
+cat >"$b_dir/scripts/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$b_is"
+EOF
+for stub in autofix-auto.sh check-update.sh backfill.sh auto-merge.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$b_dir/scripts/$stub"
+done
+chmod +x "$b_dir"/scripts/*.sh
+printf 'HM_ISSUE_AUTO_REPOS=acme\n' >"$b_data/config"
+b_round() { # 백그라운드로 한 회차(foreground worker)를 돌린다. pid는 b_pid에 남긴다.
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$b_data" HARNESS_CLAUDE_PROJECTS_DIR="$b_dir/claude" HARNESS_CODEX_SESSIONS_DIR="$b_dir/codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_ISSUE_AUTO=1 HM_HARVEST_AUTO=1 HM_BACKFILL_FOREGROUND=1 HM_IDLE_MINUTES=0 \
+    "$b_dir/scripts/backfill-due.sh" >/dev/null 2>&1 &
+  b_pid=$!
+}
+b_cleanup() {
+  : >"$b_rel"
+  wait "${b_pid1:-}" 2>/dev/null || true
+  wait "${b_pid2:-}" 2>/dev/null || true
+  pkill -P "${b_pid1:-0}" 2>/dev/null || true
+  pkill -P "${b_pid2:-0}" 2>/dev/null || true
+}
+b_count() { [[ -f "$1" ]] || { echo 0; return; }; grep -c "^$2\$" "$1" || true; } # $1=파일 $2=정확히 일치할 줄
+b_round
+b_pid1=$b_pid
+for _ in $(seq 1 50); do [[ -e "$b_hv" ]] && break; sleep 0.1; done
+[[ -e "$b_hv" ]] || { b_cleanup; fail "harvest sweep never started in the first round"; }
+for _ in $(seq 1 30); do [[ "$(b_count "$b_is" run)" != 0 ]] && break; sleep 0.1; done
+b_run_before_release="$(b_count "$b_is" run)"
+[[ -e "$b_rel" ]] && { b_cleanup; fail "release file must not exist before the first assertion"; }
+if [[ "$b_run_before_release" != 1 ]]; then
+  b_cleanup
+  fail "issue-auto run must run while the harvest sweep is blocked (expected=1 actual=$b_run_before_release)"
+fi
+rm -f "$b_data/.auto-tick-at"
+jq -n '{components:{backfill:{last_attempt_at:"2020-01-01T00:00:00Z"}}}' >"$b_data/health.json"
+b_round
+b_pid2=$b_pid
+for _ in $(seq 1 50); do kill -0 "$b_pid2" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$b_pid2" 2>/dev/null; then
+  b_cleanup
+  fail "second round must return promptly while the sweep lane is held"
+fi
+b_runs="$(b_count "$b_is" run)"
+b_sweeps="$(b_count "$b_hv" sweep)"
+b_cleanup
+assert_eq 2 "$b_runs" "second round runs issue-auto run again"
+assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
+pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
+
 finish_tests

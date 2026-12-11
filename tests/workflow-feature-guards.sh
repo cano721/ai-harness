@@ -66,4 +66,46 @@ assert_eq "30:null" "$DRIVER_RC:$(run_state '.resolution // null')" "a plain-tex
 assert_contains "$(run_state .message)" "changed nothing" "the plain no-change stop keeps its reason"
 pass "#850: deliver records an already-resolved judgment without changing the exit"
 
+# review finding 재현 증거·계약 대조(#968): review 프롬프트가 증거·계약 대조·바깥 스크립트 출력 계약·미증명 우려를 요구하고,
+# 러너는 evidence가 빈 blocking finding을 거부하고 같은 review를 다시 요청한다.
+fg_run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
+fg_assert_evidence_rule() { # prompt-file label
+  local p
+  p="$(<"$1")"
+  assert_contains "$p" "evidence" "$2 asks for evidence"
+  assert_contains "$p" "file:line" "$2 accepts file:line evidence"
+  assert_contains "$p" "say why" "$2 asks why a reproduction could not run"
+  assert_contains "$p" "contract" "$2 compares stated contracts"
+  assert_contains "$p" "(priority, order, state names, output format)" "$2 names the contract items"
+  assert_contains "$p" "external script" "$2 checks external scripts the diff reads"
+  assert_contains "$p" "output contract" "$2 confirms the external output contract"
+  assert_contains "$p" "unproven_concerns" "$2 keeps unproven concerns"
+}
+start_and_approve review_no_evidence_once
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a review asked again for evidence goes on to repair and done"
+fg_assert_evidence_rule "$FAKE_LOG.review.prompt" "the feature review"
+assert_eq "3" "$(grep -c '^review ' "$FAKE_LOG")" "the review without evidence runs again before repair, then re-reviews"
+assert_file "$(fg_run_dir)/review-0.no-evidence-1.out"
+assert_contains "$(<"$(fg_run_dir)/review-0.no-evidence-1.out")" '"evidence": ""' "the rejected review output is kept"
+assert_eq "1" "$(grep -c '^repair ' "$FAKE_LOG")" "the evidenced finding is repaired"
+assert_contains "$(<"$FAKE_LOG.repair.prompt")" "missing case (evidence: bash -c" "the repair prompt carries the finding with its evidence"
+assert_eq '["missing case (evidence: bash -c \"grep case feature.txt\" exits 1)"]' "$(run_state '.repaired_findings | tojson')" "the state keeps findings as strings with evidence"
+assert_eq '["the empty input may be slow"]' "$(run_state '.unproven_concerns | tojson')" "the review's unproven concerns are kept in the state"
+assert_eq "0" "$(run_state '.evidence_rewrites')" "the rewrite counter resets once the review has evidence"
+pass "#968: a review without evidence is asked again, then repaired with the evidence"
+
+# 재요청 한도(MAX_EVIDENCE_REWRITES, 기본 2)를 넘으면 repair 없이 incomplete로 끝난다. 옛 문자열 항목도 증거 없음이다.
+start_and_approve review_no_evidence
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a review that never gives evidence is not done"
+assert_contains "$(run_state .message)" "without evidence" "the stop says the findings had no evidence"
+assert_eq "3" "$(grep -c '^review ' "$FAKE_LOG")" "the review runs once plus two rewrites"
+assert_eq "0" "$(grep -c '^repair ' "$FAKE_LOG")" "nothing is repaired from findings without evidence"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "[runner] review rejected: blocking findings without evidence: missing case" "the rewrite prompt names the findings without evidence"
+assert_file "$(fg_run_dir)/review-0.no-evidence-2.out"
+start_and_approve review_string_finding
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a plain-string blocking finding counts as one without evidence"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "[runner] review rejected: blocking findings without evidence: missing case" "the string finding is named in the rewrite prompt"
+assert_eq "0" "$(grep -c '^repair ' "$FAKE_LOG")" "a string finding is not repaired"
+pass "#968: blocking findings without evidence stop after the rewrite limit"
+
 finish_tests

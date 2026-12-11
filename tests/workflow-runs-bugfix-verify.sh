@@ -24,6 +24,10 @@ bug_run() { # scenario [start args...] → 터미널 approve(승인 전 reproduc
 FAKE_CHECK="grep -q fixed feature.txt" bug_run bug_fixcheck
 assert_eq "0:done:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a failing verify goes to repair, then verify and review again"
 assert_eq "fix;repair;review" "$(grep -E '^(fix|repair|review) ' "$FAKE_LOG" | cut -d' ' -f1 | paste -sd ';' -)" "the failed check is repaired before review"
+# bug-fix review도 재현 증거·계약 대조·바깥 스크립트 출력 계약·미증명 우려를 요구한다(#968).
+for BF_T in "file:line" "(priority, order, state names, output format)" "external script" "output contract" "unproven_concerns"; do
+  assert_contains "$(<"$FAKE_LOG.review.prompt")" "$BF_T" "the bug-fix review prompt has: $BF_T"
+done
 # verify 노드의 첫 실패(attempts 0)는 환경 오류로 확정되지 않으면 repair를 먼저 받는다. 같은 실패가 repair 뒤에도 반복될 때만 멈춘다.
 FAKE_CHECK="cat '$STALL_OUT/same.txt'; false" bug_run bug_verify_stall
 assert_eq "20:user_decision:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a non-environment verify failure is repaired before the repeat stops it"

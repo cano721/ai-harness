@@ -153,6 +153,26 @@ if [[ "${OSTYPE:-}" == darwin* && "$(command -v git)" == /usr/bin/git ]]; then
   fi
 fi
 
+# exec 수 계측(#1063, tests/exec-count.py): HM_TEST_EXEC_LOG가 있으면 자주 쓰는 외부 명령을 기록용 shim으로 감싸 실행마다 이름을 남긴다.
+if [[ -n "${HM_TEST_EXEC_LOG:-}" ]]; then
+  mkdir -p "$TEST_TMP/exec-shim"
+  for _ec in jq git sed awk grep date cat mktemp python3 sort tr wc head tail cut find rm mv cp mkdir ls basename dirname env \
+    bash sh sleep uname tee xargs stat touch chmod ln readlink shasum perl curl ps kill pgrep gh nohup getconf sysctl od paste comm diff; do
+    _er="$(command -v "$_ec" 2>/dev/null || true)"
+    [[ "$_er" == /* ]] || continue
+    if [[ -n "${HM_TEST_EXEC_CALLER:-}" ]]; then # 진단: 부모 명령(앞 두 낱말)까지 남긴다 — ps가 한 번 더 떠 느리다
+      # shellcheck disable=SC2016  # shim 본문의 $(...)·$PPID는 shim이 실행될 때 펼친다
+      printf '#!/bin/bash\nread -r _a _b _ <<<"$(/bin/ps -o args= -p $PPID)"\nprintf "%%s\\t%%s %%s\\n" %q "${_a##*/}" "${_b##*/}" >>%q\nexec %q "$@"\n' \
+        "$_ec" "$HM_TEST_EXEC_LOG" "$_er" >"$TEST_TMP/exec-shim/$_ec"
+    else
+      printf '#!/bin/bash\nprintf "%%s\\n" %q >>%q\nexec %q "$@"\n' "$_ec" "$HM_TEST_EXEC_LOG" "$_er" >"$TEST_TMP/exec-shim/$_ec"
+    fi
+    chmod +x "$TEST_TMP/exec-shim/$_ec"
+  done
+  unset _ec _er
+  export PATH="$TEST_TMP/exec-shim:$PATH"
+fi
+
 CLAUDE_FIXTURE="$ROOT/tests/fixtures/claude/aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.jsonl"
 CODEX_FIXTURE="$ROOT/tests/fixtures/codex/rollout-2026-07-29T12-00-00-bbbbbbbb-1111-2222-3333-cccccccccccc.jsonl"
 CODEX_FILE_SID="2026-07-29T12-00-00-bbbbbbbb-1111-2222-3333-cccccccccccc"

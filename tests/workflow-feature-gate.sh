@@ -32,4 +32,32 @@ assert_eq "0:done:local" "$DRIVER_RC:$(run_state .status):$(run_state .policy.fi
 assert_eq "final" "$(cat "$GATE_LOG")" "the final checks run locally when nothing is pushed"
 pass "the final checks run locally when the run cannot reach remote CI"
 
+# 원격 CI가 최종 관문이고 같은 checks에 영역 이름 tests/run.sh 검사가 있으면, 공용 파일 하나로 넓어지는 --changed는
+# 로컬에서 돌리지 않고 원격 CI에 맡긴다. 관문이 local이거나 영역 검사가 없으면 --changed는 그대로 돈다. (#1065)
+changed_run() { # scenario ci(yes|no) check extra → $GATE_LOG에 tests/run.sh 인자
+  gate_repo "$1" pr-only "$2"
+  mkdir -p "$DRIVER_REPO/tests"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q\n' "$GATE_LOG" >"$DRIVER_REPO/tests/run.sh"
+  git -C "$DRIVER_REPO" add tests && git -C "$DRIVER_REPO" commit -qm "fake test runner"
+  FAKE_CHECK="$3" FAKE_EXTRA_CHECK="$4" driver start --runtime codex --request "add feature"
+  say_in_claude "승인"
+  FAKE_CHECK="$3" FAKE_EXTRA_CHECK="$4" driver resume
+}
+changed_run gate_changed_deferred yes 'bash tests/run.sh core' 'bash tests/run.sh --changed'
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a remote-CI run with a named-area check finishes"
+assert_eq "core" "$(sort -u "$GATE_LOG")" "--changed does not run locally when a named-area check runs and remote CI is the final gate"
+assert_contains "$(<"$(run_dir)/progress.log")" "check left to remote CI (named areas ran locally: bash tests/run.sh core): bash tests/run.sh --changed" "the deferred --changed is logged"
+GATE_PUBLISH="$(<"$FAKE_LOG.publish.prompt")"
+assert_eq "Checks the driver ran: bash tests/run.sh core" "$(grep '^Checks the driver ran:' <<<"$GATE_PUBLISH")" "publish lists only the checks the driver ran"
+assert_contains "$GATE_PUBLISH" "Checks left to remote CI: bash tests/run.sh --changed" "publish names the --changed left to remote CI"
+pass "remote CI final gate: --changed is left to remote CI when a named-area check runs"
+
+changed_run gate_changed_local no 'bash tests/run.sh core' 'bash tests/run.sh --changed'
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a local-gate run finishes"
+assert_eq "--changed;core" "$(sort -u "$GATE_LOG" | paste -sd ';' -)" "--changed runs locally without remote CI"
+changed_run gate_changed_only yes 'bash tests/run.sh --changed' ''
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a remote-CI run with only --changed finishes"
+assert_eq "--changed" "$(sort -u "$GATE_LOG")" "--changed runs locally when no named-area check would run"
+pass "--changed still runs locally without remote CI or without a named-area check"
+
 finish_tests

@@ -169,6 +169,8 @@ assert_contains "$IS_LOG" "issue edit 42 --add-label harness:pr-open" "the issue
 [[ "$IS_LOG" == *"harness:working"*"harness:pr-open"* ]] || fail "working comes before pr-open ($IS_LOG)"
 assert_eq true "$(run_state .issue.reference_missing)" "commits without the issue reference are recorded"
 assert_contains "$(<"$FAKE_LOG.pr-body")" "Closes #42" "the runner puts Closes #42 in the PR body the model left it out of"
+assert_eq "Closes #42" "$(head -n 1 "$FAKE_LOG.pr-body")" "Closes #42 is the first line of the PR body (#1023)"
+assert_contains "$(tail -n +2 "$FAKE_LOG.pr-body")" "Adds feature.txt." "the model body follows the Closes line"
 assert_eq "feat/42-add-feature" "$(run_state .publish.branch)" "the runner pushes the branch the model named"
 assert_eq 1 "$(grep -c '^issue comment 42 --body-file' "$IS_GH_LOG")" "one result comment on the issue"
 IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
@@ -186,6 +188,21 @@ assert_contains "$IS_LEFT" "큰 목록은 백그라운드로 만든다" "the rem
 [[ "$IS_LEFT" != *"내보낸"* ]] || fail "a met criterion is not in the remaining section"
 [[ "$(run_state '.issue.commented_at // ""')" != "" ]] || fail "commented_at is recorded"
 pass "issue run: publish references the issue, marks pr-open, and comments the acceptance check once"
+
+# #1023: 모델 본문에 Closes #42 줄이 이미 있으면 첫 줄에 한 번만 남기고, Closes #420 같은 다른 번호 줄은 그대로 둔다.
+issue_repo is_gh_closes_dup
+issue_driver start --runtime codex --issue 42
+export FAKE_PUBLISH_OUT='{"summary":"x","branch":"feat/42-add-feature","title":"feat: add feature","body":"Adds feature.txt.\n\n  Closes #42 \nCloses #420","commit_message":"feat: add feature (#42)","milestone":""}'
+approve_and_resume
+unset FAKE_PUBLISH_OUT
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the issue run reaches done ($DRIVER_OUT)"
+IS_BODY="$(<"$FAKE_LOG.pr-body")"
+assert_eq "Closes #42" "$(head -n 1 "$FAKE_LOG.pr-body")" "Closes #42 is the first line"
+assert_eq 1 "$(grep -c 'Closes #42$' <<<"$IS_BODY")" "Closes #42 appears once"
+assert_eq 1 "$(grep -c 'Closes #42[^0-9]*$' <<<"$IS_BODY")" "the model's Closes #42 line is dropped"
+assert_eq 1 "$(grep -c '^Closes #420$' <<<"$IS_BODY")" "a Closes #420 line stays"
+assert_contains "$IS_BODY" "Adds feature.txt." "the rest of the model body stays"
+pass "issue run: the PR body has Closes #N once, on the first line"
 
 # D3: 끝난 런을 다시 이어도 코멘트를 다시 달지 않는다.
 issue_driver resume
@@ -220,6 +237,9 @@ approve_and_resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the Jira issue run reaches done ($DRIVER_OUT)"
 assert_contains "$(<"$FAKE_LOG.publish.prompt")" "ACME-7" "publish is told to reference the Jira key"
 assert_contains "$(cat "$IS_HTTP_LOG")" "POST https://acme.atlassian.net/rest/api/3/issue/ACME-7/remotelink" "the PR is linked on the Jira issue"
+[[ -f "$FAKE_LOG.pr-body" ]] || fail "the Jira run writes a PR body"
+assert_eq "$(jq -r '.body' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")/publish.out" | head -n 1)" "$(head -n 1 "$FAKE_LOG.pr-body")" "a Jira run's PR body starts with the model body"
+[[ "$(<"$FAKE_LOG.pr-body")" != *"Closes #"* ]] || fail "a Jira run's PR body has no Closes line"
 assert_contains "$(cat "$IS_HTTP_LOG")" "POST https://acme.atlassian.net/rest/api/3/issue/ACME-7/comment" "the result comment goes to Jira"
 pass "Jira issue run references the key and links the PR"
 

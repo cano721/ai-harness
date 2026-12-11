@@ -511,8 +511,8 @@ assert_contains "$UIR_CONTENT" "포트가 비었다는 것만으로" "ui-review 
 DRIVER_SRC="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
 # 어느 노드 프롬프트가 어느 규칙을 쓰는지: 직전 "You are the <node> node" 기준으로 묶는다.
 rule_nodes() { awk -v rule="\$$1" 'match($0, /You are the [a-z_]+ node/) { node = substr($0, RSTART + 12, RLENGTH - 17) } $0 == rule { print node }' "$ROOT/templates/workflow-driver/workflow-driver.sh" | sort | paste -sd' ' -; }
-assert_eq "design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
-assert_eq "measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot render prompts prefer a production build"
+assert_eq "behavior_review design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "behavior_review, design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
+assert_eq "behavior_review measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot run prompts prefer a production build"
 # 규칙은 결과 조건(그룹이 남지 않음)·러너 확인·nohup/setsid 금지만 담고, 재사용·폴링·종료 절차는 에이전트에 맡긴다(#963).
 APP_SERVER_LINE="$(grep '^APP_SERVER_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
 assert_contains "$APP_SERVER_LINE" "no process group of a server it started is left running" "the runner rule states the end condition"
