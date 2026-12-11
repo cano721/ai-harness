@@ -4707,9 +4707,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const names = (saved.members || []).map((m) => `${m.name}${m.found === false ? ' (찾지 못함)' : ''}`).join('·');
     return descLine(saved.status === 'fallback' ? `묶음: ${names} — 고를 계정이 없어 기본 계정 ${saved.chosen}로 실행합니다` : `묶음: ${names} — 지금 ${saved.chosen}로 실행합니다`);
   }
-  // 여러 계정 묶음: 체크한 순서가 묶음 순서(첫 계정이 기본 계정). 계정 하나를 고른 규칙에서 체크하면 그 계정을 맨 앞에 두고 시작한다.
+  // 여러 계정 묶음: 체크한 순서가 묶음 순서(첫 계정이 기본 계정). select에서 '여러 계정 묶음'을 고른 목록 규칙에만 보인다.
   function pinMembers(r, i, names) {
-    const list = Array.isArray(r.accounts) ? r.accounts : [];
+    const list = r.accounts;
     const box = el('div', 'ds-stack'); box.id = `set-ap-members-${i}`; box.setAttribute('role', 'group'); box.setAttribute('aria-labelledby', `set-ap-members-${i}-l`);
     box.append(el('p', 'ds-caption', '여러 계정 묶음')); box.firstChild.id = `set-ap-members-${i}-l`;
     const all = [...names, ...list.filter((n) => !names.includes(n))];
@@ -4718,9 +4718,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const tag = list[0] === n ? ' (기본)' : '';
       lab.append(cb, el('span', null, `${n}${names.includes(n) ? '' : ' (찾지 못함)'}${tag}`));
       cb.onchange = () => {
-        const cur = Array.isArray(r.accounts) ? r.accounts : (r.account && r.account !== n ? [r.account] : []);
-        const next = cb.checked ? [...cur.filter((x) => x !== n), n] : cur.filter((x) => x !== n);
-        delete r.account; r.accounts = next; pErr = null; renderAll();
+        r.accounts = cb.checked ? [...list.filter((x) => x !== n), n] : list.filter((x) => x !== n);
+        pErr = null; renderAll();
         const f = $(cb.id); if (f) f.focus();
       };
       box.append(lab);
@@ -4741,16 +4740,16 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const names = (pdata.accounts || []).map((a) => a.name);
     const opts = [['', '계정 고르기'], [P_SWITCH, '자동 전환 묶음(기본·보조 계정)'], ...names.map((n) => [n, n])];
     if (!group && r.account && !names.includes(r.account)) opts.push([r.account, `${r.account} (찾지 못함)`]);
-    if (Array.isArray(r.accounts)) opts.push([P_LIST, '여러 계정 묶음(아래에서 고름)']);
+    opts.splice(2, 0, [P_LIST, '여러 계정 묶음(아래에서 고름)']);
     const cur = r.accounts === 'switch' ? P_SWITCH : Array.isArray(r.accounts) ? P_LIST : r.account;
     for (const [v, t] of opts) { const o = el('option', null, t); o.value = v; if (v === cur) o.selected = true; sel.append(o); }
     sel.onchange = () => {
-      if (sel.value === P_LIST) return;
-      if (sel.value === P_SWITCH) { delete r.account; r.accounts = 'switch'; } else { delete r.accounts; r.account = sel.value; }
+      if (sel.value === P_LIST) { if (!Array.isArray(r.accounts)) { r.accounts = r.account ? [r.account] : []; delete r.account; } }
+      else if (sel.value === P_SWITCH) { delete r.account; r.accounts = 'switch'; } else { delete r.accounts; r.account = sel.value; }
       pErr = null; renderAll();
       const f = $(sel.id); if (f) f.focus();
     };
-    const members = names.length >= 2 || Array.isArray(r.accounts) ? pinMembers(r, i, names) : null;
+    const members = Array.isArray(r.accounts) ? pinMembers(r, i, names) : null;
     const rm = btn('삭제', 'ds-btn--sm ds-btn--ghost', () => { pdraft.rules.splice(i, 1); pErr = null; renderAll(); }); rm.setAttribute('aria-label', `규칙 ${i + 1} 삭제`);
     let err = null;
     if (pErr && pErr.index === i) {

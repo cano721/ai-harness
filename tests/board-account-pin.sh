@@ -502,6 +502,8 @@ ap_board stop >/dev/null 2>&1 || true
 AP_TPL="$(<"$ROOT/scripts/board/template.html")"
 assert_contains "$AP_TPL" "'자동 전환 묶음(기본·보조 계정)'" "the editor offers the switch group"
 assert_contains "$AP_TPL" "'여러 계정 묶음'" "the editor offers the member checkboxes"
+assert_contains "$AP_TPL" "const members = Array.isArray(r.accounts) ? pinMembers(" "member checkboxes show only for list rules"
+assert_contains "$AP_TPL" "opts.splice(2, 0, [P_LIST, " "the select always offers the list group"
 assert_contains "$AP_TPL" "'고를 계정 없음 — 기본 계정'" "the editor marks fallback rules"
 assert_contains "$AP_TPL" "pin_outside: '묶음 밖 계정'" "history names pin_outside"
 assert_contains "$AP_TPL" "— 지금 \${saved.chosen}로 실행합니다" "the editor shows the chosen account"
