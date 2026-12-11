@@ -666,7 +666,7 @@ run_runner() { # $1=project $2=signature $3=work_dir $4=error file $5=guard file
   for name in "${MONITOR_SECRETS[@]}"; do unset_env+=(-u "$name"); done
   RUNNER_RC=0 RUNNER_ID="" RUNNER_STATE="" RUNNER_TIMED_OUT=0
   began="$(date +%s)"
-  (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env "${unset_env[@]}" -u HM_INTERNAL_SESSION \
+  (cd "$work_dir" && hm_account_pin_env "$AUTOFIX_REPO" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env "${unset_env[@]}" -u HM_INTERNAL_SESSION \
     HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 bash "$work_dir/$RUNNER_REL" start --workflow bug-fix --repo "$work_dir" --runtime claude \
     --request "$6" --monitor-error "$4" --guard "$5") </dev/null >"$7" 2>&1 &
   pid=$!
@@ -738,6 +738,7 @@ deploy_branch_of() { # $1=repo json → 검증한 monitor deploy_branch(없으�
 }
 
 STARTED_LOGGED=""
+AUTOFIX_REPO=""  # 이번 실행의 원본 저장소 — 러너·에이전트가 폴더별 계정 고정을 따르게 넘긴다(hm_account_pin_env, #1054)
 CAND_REASON=""
 RUN_LOG=""
 log_started() { # $1=project $2=signature — 실행당 한 번. 러너 경로면 실행 ID를 함께 남긴다
@@ -754,6 +755,7 @@ command_run() {
   cand="$(jq -c . "$cand_file" 2>/dev/null)" || { echo "후보 파일을 읽을 수 없습니다: $cand_file" >&2; return 2; }
   find "$cand_file" -delete 2>/dev/null
   sig="$(jq -r '.signature' <<<"$cand")"
+  AUTOFIX_REPO="$repo"
   mkdir -p "$LOG_DIR" "${RUN_LOCK%/*}"
   hm_acquire_lock "$RUN_LOCK" 1 || { log_event "$project" skipped "$sig" '{"reason":"busy"}'; return 0; }
   trap 'hm_release_lock "$RUN_LOCK"' EXIT
@@ -810,7 +812,7 @@ command_run() {
       printf '%s\n' "$error_json" >"$work_dir/$rel"
       AGENT_ENV=(env)
       agent_command "$work_dir" "${base#origin/}" "$rel"
-      (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" \
+      (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" \
         "${AGENT_ENV[@]}" HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 "${AGENT_CMD[@]}") </dev/null >>"$log_file" 2>&1 || exit_code=$?
       # 스킬은 마지막에 `AI_HARNESS_AUTOFIX_RESULT outcome=<결과> artifact=<PR URL> [followups=<경로>]` 한 줄을 남긴다.
       # 에러 본문에 심긴 같은 문구에 속지 않게 에이전트의 최종 응답에서만 읽는다(사용자 정의 실행기는 마지막 줄).

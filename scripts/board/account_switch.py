@@ -6,6 +6,7 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
 → (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
+`homes --pin-path <저장소>`는 그 경로가 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 낸다.
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환
@@ -25,6 +26,7 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
 - 폴더별 계정 고정(#913, account_pin.py): 실행마다 이미 읽은 계정 목록으로 고정 캐시를 다시 쓰고, 세션 cwd(원본 저장소 기준 경로 포함)가
   켜진 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
+  캐시에는 활성 계정을 넘겨 묶음 규칙(#1054)을 다시 풀고, 직접 전환으로 활성 계정이 켜진 묶음 밖이 되면 이력에 pin_outside를 남긴다.
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
@@ -611,6 +613,17 @@ def note_manual(accounts, active, st, d, now):
     return manual
 
 
+def note_pin_outside(pin_rows, accounts, active, manual, d):
+    """직접 전환으로 활성 계정이 켜진 묶음 규칙(#1054) 밖이 되면 manual 다음 줄에 pin_outside를 남긴다. outside.json은 account_pin이 쓰고 지운다."""
+    try:
+        import account_pin
+        to = account_pin.note_active(pin_rows, accounts, active, manual, d)
+    except Exception:  # 안내 파일을 쓰지 못해도 전환은 이어 간다
+        return
+    if to is not None:
+        record({"kind": "pin_outside", "to": to or None}, d)
+
+
 def _run_locked(cfg, host, d, now):
     st = load_state(d)
     stale = (cfg.get("stale_after_minutes") or DEFAULT_STALE_MINUTES) * 60
@@ -618,14 +631,16 @@ def _run_locked(cfg, host, d, now):
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    pin_rows = []
     try:
         import account_pin
-        account_pin.refresh_cache(accounts, d)
+        pin_rows = account_pin.refresh_cache(accounts, d, active)
     except Exception:  # 고정 캐시를 쓰지 못해도 전환은 이어 간다
         pass
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     manual = note_manual(accounts, active, st, d, now)
+    note_pin_outside(pin_rows, accounts, active, manual, d)
     primary = find_account(accounts, cfg.get("primary"))
     if primary and _known(primary) and _ts(primary.get("usage_resets_at")) is not None:
         st["primary_resets_at"] = primary["usage_resets_at"]
@@ -656,6 +671,11 @@ def _run_locked(cfg, host, d, now):
                             "sent": [], "skipped": {},
                             "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
+            try:  # 묶음 규칙(#1054)은 새 활성 계정 기준으로 다시 푼다
+                import account_pin
+                account_pin.refresh_cache(accounts, d, target["id"])
+            except Exception:
+                pass
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
                     "to": display(target["name"], target), "reason": why}, d)
             st["no_target"] = None
@@ -773,15 +793,14 @@ def view(d=None, host=_UNSET):
     return out
 
 
-def homes(d=None, host=_UNSET):
+def homes(d=None, host=_UNSET, pin_paths=None):
     """러너의 다음 계정 재시도(#781)가 읽는 계정 폴더 목록: account-switch.json의 primary → secondaries 순서로
     [{name, home, needs_sign_in, usage}]. 읽기만 한다 — 계정을 선택(select)하지 않고 상태·이력도 쓰지 않는다.
+    pin_paths(저장소 경로들)가 켜진 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 묶음 순서로 내고, 지금 고른 계정에는 chosen: true를 붙인다.
     설정이 없거나 호스트·계정 목록을 읽지 못하면 []."""
     cfg = load_settings(d)
-    if not cfg:
-        return []
-    names = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])] if isinstance(n, str) and n.strip()]
-    if not names:
+    names = [n for n in [(cfg or {}).get("primary"), *((cfg or {}).get("secondaries") or [])] if isinstance(n, str) and n.strip()]
+    if not names and not pin_paths:
         return []
     if host is _UNSET:
         host = account_host.detect()
@@ -790,6 +809,11 @@ def homes(d=None, host=_UNSET):
     listing = host.provider.list()
     if listing is None:
         return []
+    if pin_paths:
+        import account_pin
+        grp = account_pin.group_homes(pin_paths, listing["accounts"], listing["active"], d)
+        if grp is not None:
+            return grp
     out = []
     for n in names:
         a = find_account(listing["accounts"], n)
@@ -802,11 +826,11 @@ def main(argv):
     if argv[:1] == ["detect"]:
         print(json.dumps(account_host.describe(), ensure_ascii=False))
         return 0
-    if argv == ["homes"]:
-        print(json.dumps(homes(), ensure_ascii=False))
+    if argv[:1] == ["homes"] and len(argv) % 2 == 1 and all(a == "--pin-path" for a in argv[1::2]):
+        print(json.dumps(homes(pin_paths=argv[2::2]), ensure_ascii=False))
         return 0
     if argv:
-        print("사용법: account_switch.py [detect|homes]", file=sys.stderr)
+        print("사용법: account_switch.py [detect|homes [--pin-path <경로>]...]", file=sys.stderr)
         return 2
     return run()
 

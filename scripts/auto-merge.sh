@@ -511,7 +511,7 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
     [[ ! "${HM_AUTO_MERGE_REVIEW_BUDGET_USD:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || budget=(--max-budget-usd "$HM_AUTO_MERGE_REVIEW_BUDGET_USD")
     # 프롬프트는 stdin으로 넘긴다 — 인자로 넘기면 Linux 인자 길이 한도(MAX_ARG_STRLEN 128KB)에 걸려 E2BIG로 실패한다.
     # diff 파일은 저장소 밖 임시 디렉터리에 있어 --add-dir로 읽기를 허용한다.
-    raw="$(cd "$repo" && printf '%s' "$prompt" | hm_run_with_timeout "$secs" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    raw="$(cd "$repo" && hm_account_pin_env "$repo" && printf '%s' "$prompt" | hm_run_with_timeout "$secs" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       claude -p --no-session-persistence --permission-mode dontAsk --add-dir "$dir" \
         --allowedTools "Read" "Grep" "Glob" --disallowedTools "Edit" "Write" "MultiEdit" "NotebookEdit" "Bash" "WebFetch" "WebSearch" \
         ${budget[@]+"${budget[@]}"} --output-format json 2>/dev/null)" || rc=$?

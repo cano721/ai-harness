@@ -1183,7 +1183,7 @@ command_worker() {
     # 동시 실행 1이면 실행 env를 예전 그대로 둔다(#1041).
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
-    (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do

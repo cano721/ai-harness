@@ -59,6 +59,9 @@ Orca 없이 자체 계정 제공자(`scripts/account-local.sh install`)를 쓰�
 |---|---|
 | `~/.ai-harness/account-pin.json` | 켜기 여부, 규칙(폴더 실경로와 계정 이메일, 없으면 라벨). 계정 ID는 저장하지 않습니다(권한 600) |
 | `~/.ai-harness/account-pin/homes.tsv` | shim이 읽는 캐시: 풀린 규칙의 폴더와 계정 폴더 경로(권한 600). 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/groups.tsv` | shim이 읽는 캐시: 계정 묶음 규칙의 폴더와 구성원 계정 폴더 경로(권한 600). 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/fallback.tsv` | shim이 읽는 캐시: 묶음에서 고를 계정이 없어 기본 계정으로 넣은 규칙 폴더(권한 600). 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/outside.json` | 활성 계정이 묶음 밖으로 직접 바뀐 것을 자동 전환기가 감지한 기록: 계정 라벨(없으면 앞부분을 가린 이메일)과 시각(권한 600). 묶음 안으로 돌아오거나 끄면 지웁니다 |
 | `~/.ai-harness/account-pin/rc.state` | 덧붙인 셸 rc 경로와 구분 개행·새로 만든 rc 여부(제거 때 되돌리는 용도) |
 
 ## 보내는 곳

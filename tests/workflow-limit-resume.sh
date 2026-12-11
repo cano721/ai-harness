@@ -251,4 +251,29 @@ bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/tests/workflow-limit-resume.sh" "
   "$ROOT/templates/workflow-driver/workflow-driver.sh" "$ROOT/docs/workflows.md" "$ROOT/docs/configuration.md" >/dev/null || fail "identifier scan passes"
 pass "AC15 identifier scan"
 
+# AC16(#1054): 묶음 고정 규칙 저장소에서는 노드 세션이 pin shim으로 떠 물려받은 묶음 밖 CLAUDE_CONFIG_DIR 대신 묶음 계정을 받고,
+# 한도 계정 재시도는 구성원 폴더만 고른다 — 묶음 밖 계정(d, 사용량 1)이 더 한가해도 고르지 않는다.
+lr_new lim_pin
+LR_R="$(cd "$LR_T" && pwd -P)/pin"
+LR_PD="$LR_R/d" LR_PB="$LR_R/b" LR_PC="$LR_R/c"
+mkdir -p "$LR_PD" "$LR_PB" "$LR_PC"
+jq -n --arg a "$LR_INH" --arg d "$LR_PD" --arg b "$LR_PB" --arg c "$LR_PC" '
+  {active: "00000001-0000-4000-8000-000000000001", accounts: [
+    {id: "00000001-0000-4000-8000-000000000001", email: "a@example.com", home: $a, usage: 5},
+    {id: "00000004-0000-4000-8000-000000000001", email: "d@example.com", home: $d, usage: 1},
+    {id: "00000002-0000-4000-8000-000000000001", email: "b@example.com", home: $b, usage: 40},
+    {id: "00000003-0000-4000-8000-000000000001", email: "c@example.com", home: $c, usage: 10}]}' >"$LR_MODEL"
+lr_settings a@example.com d@example.com b@example.com c@example.com
+jq -n --arg p "$DRIVER_REPO" '{enabled: true, rules: [{path: $p, accounts: ["b@example.com", "c@example.com"]}]}' >"$DRIVER_TMP/data/account-pin.json"
+lr_pin() { env HARNESS_METRICS_DIR="$DRIVER_TMP/data" HM_ACCOUNT_PIN_RC="$LR_T/pin-rc" HM_ACCOUNT_PIN_SHELL=/usr/bin/true bash "$ROOT/scripts/account-pin.sh" "$1" >/dev/null 2>&1; }
+lr_pin install || fail "the pin shim installs"
+assert_eq "$DRIVER_REPO	$LR_PB" "$(<"$DRIVER_TMP/data/account-pin/homes.tsv")" "the group rule resolves to the primary member"
+FAKE_CLAUDE_LIMIT=event FAKE_CLAUDE_LIMIT_HOMES="$LR_PB" FAKE_CLAUDE_RESET_IN=3600 HM_RUNNER_LIMIT_MAX_WAIT_HOURS=0 HM_RUNNER_LIMIT_ACCOUNT_RETRY=1 \
+  driver start --runtime claude --request "add feature"
+assert_eq "10:approval" "$DRIVER_RC:$(run_state .node)" "the pinned run continues after the member retry ($DRIVER_OUT)"
+assert_eq "$LR_PB;$LR_PC" "$(lr_dirs)" "the node runs with the group account, then retries only on a member"
+assert_eq "$LR_PB" "$(lr_dirs brief)" "the next node gets the group account instead of the inherited folder"
+lr_pin uninstall
+pass "AC16 group pins choose the node account and limit the account retry to members"
+
 finish_tests

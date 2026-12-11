@@ -340,4 +340,184 @@ bash "$ROOT/scripts/identifier-scan.sh" "$AP_PY" "$AP_SCRIPT" "$ROOT/tests/board
   ${AP_FRAG:+"$AP_FRAG"} >/dev/null || fail "identifier scan passes"
 pass "C13 docs and identifier scan"
 
+# ---- 계정 묶음 규칙(#1054) ----
+# 계정 a(기본)·b(보조)를 묶음으로, p(acme-p)를 묶음 밖 개인 계정으로 둔다. 사용량은 자체 계정 제공자의 상태 표시줄 기록(usage/<id>.json)으로 준다.
+ap_al register acme-p >/dev/null || fail "register acme-p"
+ap_signin acme-p p@example.com
+AP_A="$(ap_home acme-a3)"; AP_B="$(ap_home acme-b)"; AP_P="$(ap_home acme-p)"
+mkdir -p "$AP_W/g/sub" "$AP_W/s" "$AP_W/one"
+ap_usage() { # 계정 id, 사용량(숫자, 비우면 기록 지움)
+  local f="$AP_DATA/account-local/usage/$1.json"
+  mkdir -p "${f%/*}"
+  if [[ -z "$2" ]]; then rm -f "$f"; return; fi
+  jq -n --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson u "$2" '{at: $at, five_hour: {used_percentage: $u}}' >"$f"
+}
+ap_active() { jq -n --arg id "$1" '{id: $id}' >"$AP_DATA/account-local/current.json"; }
+jq -n '{enabled: false, primary: "a@example.com", secondaries: ["b@example.com"], switch_at: 80, secondary_max: 90, return_below: 30,
+  min_hold_minutes: 60, defer_when_busy: false, resume: false}' >"$AP_DATA/account-switch.json"
+ap_group_rules() { # 목록 묶음(g)·자동 전환 묶음(s)·단일 규칙(one)을 켜고 resolve로 캐시를 쓴다
+  jq -n --arg g "$AP_W/g" --arg s "$AP_W/s" --arg o "$AP_W/one" '{enabled: true, rules: [
+    {path: $g, accounts: ["a@example.com", "b@example.com"]}, {path: $s, accounts: "switch"}, {path: $o, account: "a@example.com"}]}' >"$AP_DATA/account-pin.json"
+  ap_env python3 "$AP_PY" resolve
+}
+ap_line() { awk -F'\t' -v p="$1" '$1 == p {print $2}' "$AP_CACHE"; }
+
+# G1(A1): validate가 "switch"와 계정 목록을 받고, account+accounts 동시·빈 목록·중복·51번째 규칙은 오류다. 단일 규칙 설정은 load→save 뒤 같다.
+AP_G1="$(ap_py "import account_pin as P, json
+ok, err = P.validate({'enabled': True, 'rules': [{'path': '$AP_W/g', 'accounts': ['a@example.com', 'b@example.com']}, {'path': '$AP_W/s', 'accounts': 'switch'}]})
+bad = [P.validate({'rules': [dict(path='$AP_W/g', **r)]})[1] for r in ({'account': 'a@example.com', 'accounts': 'switch'}, {'accounts': []}, {'accounts': ['a@example.com', 'A@example.com']}, {'accounts': 'all'})]
+many = P.validate({'rules': [{'path': '$AP_W/g', 'account': 'a@example.com'}] * 51})[1]
+print(json.dumps({'rules': ok['rules'], 'err': err, 'bad': [(b['field'], b['index']) for b in bad], 'many': many['field']}))")"
+assert_eq "[{\"path\":\"$AP_W/g\",\"accounts\":[\"a@example.com\",\"b@example.com\"]},{\"path\":\"$AP_W/s\",\"accounts\":\"switch\"}]" "$(jq -c '.rules' <<<"$AP_G1")" "group rules are accepted as saved"
+assert_eq "null" "$(jq -c '.err' <<<"$AP_G1")" "group rules have no error"
+assert_eq '[["accounts",0],["accounts",0],["accounts",0],["accounts",0]]' "$(jq -c '.bad' <<<"$AP_G1")" "both keys, an empty list, duplicates and a bad value are field errors"
+assert_eq "rules" "$(jq -r '.many' <<<"$AP_G1")" "a 51st rule is refused"
+jq -n --arg p "$AP_W/p" '{enabled: true, rules: [{path: $p, account: "a@example.com"}]}' >"$AP_DATA/account-pin.json"
+jq -S . "$AP_DATA/account-pin.json" >"$AP_T/single.before"
+ap_py 'import account_pin as P; P.save(P.load())'
+assert_eq "$(<"$AP_T/single.before")" "$(jq -S . "$AP_DATA/account-pin.json")" "a single-account config is unchanged by load and save"
+pass "G1 group rule format and validation"
+
+# G2(A2·A3·A4): 활성이 묶음 안이면 그 계정, 밖이면 switch_at 미만 primary → secondary_max 미만 첫 secondary, 없으면 primary + fallback.
+ap_usage acme-a3 50; ap_usage acme-b 10; ap_usage acme-p 0
+ap_active acme-b
+AP_RES="$(ap_group_rules)"
+assert_eq "ok|ok|ok" "$(jq -r 'map(.status) | join("|")' <<<"$AP_RES")" "all rules resolve"
+assert_eq "$AP_B|$AP_B|$AP_A" "$(ap_line "$AP_W/g")|$(ap_line "$AP_W/s")|$(ap_line "$AP_W/one")" "an active member is kept for both group kinds (A2)"
+assert_eq "b@example.com|active" "$(jq -r '.[0].chosen' <<<"$AP_RES")|$(ap_py 'import account_pin as P, account_host; l = account_host.detect().provider.list(); print(P.resolve(P.load(), l["accounts"], l["active"])[0]["pick"])')" "the chosen account is reported"
+assert_eq "$AP_W/g	$AP_A
+$AP_W/g	$AP_B
+$AP_W/s	$AP_A
+$AP_W/s	$AP_B" "$(<"$AP_DATA/account-pin/groups.tsv")" "groups.tsv lists each member folder per group rule"
+assert_eq "600" "$(ap_mode "$AP_DATA/account-pin/groups.tsv")" "groups.tsv is private"
+assert_not_file "$AP_DATA/account-pin/fallback.tsv"
+ap_active acme-p
+ap_group_rules >/dev/null
+assert_eq "$AP_A|$AP_A" "$(ap_line "$AP_W/g")|$(ap_line "$AP_W/s")" "outside the group the primary under switch_at is used (A3)"
+ap_usage acme-a3 85
+ap_group_rules >/dev/null
+assert_eq "$AP_B|$AP_B" "$(ap_line "$AP_W/g")|$(ap_line "$AP_W/s")" "a primary at switch_at gives the first usable secondary (A3)"
+ap_usage acme-b 95
+AP_RES="$(ap_group_rules)"
+assert_eq "fallback|fallback|ok" "$(jq -r 'map(.status) | join("|")' <<<"$AP_RES")" "no usable member is a fallback (A4)"
+assert_eq "$AP_A|$AP_A" "$(ap_line "$AP_W/g")|$(ap_line "$AP_W/s")" "the fallback runs the primary (A4)"
+assert_eq "$AP_W/g
+$AP_W/s" "$(<"$AP_DATA/account-pin/fallback.tsv")" "fallback.tsv lists the warned rules"
+ap_usage acme-b ""
+assert_eq "fallback" "$(ap_group_rules | jq -r '.[0].status')" "an unknown secondary usage is not picked (A4)"
+jq '.primary = "zz@example.com"' "$AP_DATA/account-switch.json" >"$AP_T/sw.json" && mv "$AP_T/sw.json" "$AP_DATA/account-switch.json"
+assert_eq "missing" "$(ap_group_rules | jq -r '.[1].status')" "a switch group without its primary is missing"
+jq '.primary = "a@example.com"' "$AP_DATA/account-switch.json" >"$AP_T/sw.json" && mv "$AP_T/sw.json" "$AP_DATA/account-switch.json"
+pass "G2 group rules pick the active member, then the switcher's choice, else the primary"
+
+# G3(A4·A5·A6): shim은 python3·account_pin.py 없이(PATH에 git과 가짜 claude만) 캐시만으로 정한다. /bin/sh·/bin/bash 둘 다.
+ap_sh install >/dev/null 2>&1 || fail "install for group rules"
+ap_usage acme-a3 50; ap_usage acme-b 10; ap_active acme-p
+ap_group_rules >/dev/null
+AP_MIN="$AP_T/minbin"; mkdir -p "$AP_MIN"
+ln -sf "$(command -v git)" "$AP_MIN/git"
+# shellcheck disable=SC2016  # 가짜 claude가 실행 때 펼친다
+printf '#!/bin/sh\necho "${CLAUDE_CONFIG_DIR:-<default>} $*" >>"%s"\n' "$AP_ENVLOG" >"$AP_MIN/claude"; chmod +x "$AP_MIN/claude"
+ap_min() { # 폴더 interp [변수=값...] → 받은 CLAUDE_CONFIG_DIR, stderr는 $AP_T/shim.err
+  local dir="$1" interp="$2"; shift 2
+  : >"$AP_ENVLOG"
+  (cd "$dir" && env -i PATH="$AP_MIN" ${GIT_EXEC_PATH:+GIT_EXEC_PATH="$GIT_EXEC_PATH"} "$@" "$interp" "$AP_SHIM" --version) >/dev/null 2>"$AP_T/shim.err" || fail "$interp runs the shim in $dir"
+  tail -n 1 "$AP_ENVLOG" | cut -d' ' -f1
+}
+for interp in /bin/sh /bin/bash; do
+  assert_eq "$AP_A" "$(ap_min "$AP_W/g/sub" "$interp")" "$interp: the cached group folder without python3"
+  assert_eq "<default>" "$(ap_min "$AP_W/q" "$interp")" "$interp: outside the rules nothing changes"
+  assert_eq "$AP_A" "$(ap_min "$AP_W/g" "$interp" CLAUDE_CONFIG_DIR="$AP_P")" "$interp: a non-member CLAUDE_CONFIG_DIR is replaced (A6)"
+  assert_contains "$(<"$AP_T/shim.err")" "계정 묶음 밖이라 묶음 계정" "$interp: the replacement is reported on stderr"
+  assert_eq "1" "$(grep -c . "$AP_T/shim.err")" "$interp: one stderr line"
+  assert_eq "$AP_B" "$(ap_min "$AP_W/g" "$interp" CLAUDE_CONFIG_DIR="$AP_B")" "$interp: a member CLAUDE_CONFIG_DIR is kept (A6)"
+  [[ ! -s "$AP_T/shim.err" ]] || fail "$interp: a kept member folder is silent"
+  assert_eq "$AP_P" "$(ap_min "$AP_W/one" "$interp" CLAUDE_CONFIG_DIR="$AP_P")" "$interp: a single rule keeps an explicit value"
+done
+ap_usage acme-a3 85; ap_usage acme-b 95
+ap_group_rules >/dev/null
+for interp in /bin/sh /bin/bash; do
+  assert_eq "$AP_A" "$(ap_min "$AP_W/g" "$interp")" "$interp: the fallback runs the primary"
+  assert_contains "$(<"$AP_T/shim.err")" "고를 계정이 없어 기본 계정" "$interp: the fallback warns on stderr (A4)"
+done
+assert_eq "$AP_A" "$(ap_launch "$AP_W/one")" "the single rule still pins through the rc block"
+pass "G3 the shim resolves group rules from the cache only, under /bin/sh and bash"
+
+# G4(A7): 규칙 폴더 밖의 무인 clone도 HM_ACCOUNT_PIN_PATH(원본 저장소)로 묶음 계정을 받는다. hm_account_pin_env가 PATH 맨 앞에 shim을 둔다.
+ap_usage acme-a3 50; ap_usage acme-b 10
+ap_group_rules >/dev/null
+make_repo "$AP_W/g/repo"
+make_repo "$AP_T/clone"
+assert_eq "<default>" "$(ap_min "$AP_T/clone" /bin/sh)" "a clone outside the rules is not pinned by itself"
+assert_eq "$AP_A" "$(ap_min "$AP_T/clone" /bin/sh HM_ACCOUNT_PIN_PATH="$AP_W/g/repo")" "HM_ACCOUNT_PIN_PATH pins the clone to the group"
+assert_eq "$AP_A" "$(ap_min "$AP_T/clone" /bin/sh HM_ACCOUNT_PIN_PATH="$AP_W/g/repo" CLAUDE_CONFIG_DIR="$AP_P")" "an inherited non-member folder is replaced in the clone"
+# shellcheck disable=SC2016  # 안쪽 bash가 펼친다
+AP_ENVOUT="$(ap_env PATH="/usr/bin:/bin" bash -c '. "$1"; hm_account_pin_env "$2"; printf "%s|%s" "${PATH%%:*}" "$HM_ACCOUNT_PIN_PATH"' _ "$ROOT/scripts/lib.sh" "$AP_W/g/repo")"
+assert_eq "$AP_DATA/account-pin/bin|$AP_W/g/repo" "$AP_ENVOUT" "hm_account_pin_env exports the path and puts the shim first"
+for f in issue-auto harvest-auto autofix-auto auto-merge; do
+  assert_contains "$(<"$ROOT/scripts/$f.sh")" 'hm_account_pin_env "$' "$f runs claude through hm_account_pin_env"
+done
+pass "G4 unattended clones follow group rules through HM_ACCOUNT_PIN_PATH"
+
+# G5(A9): 자동 전환기 실행 사이에 활성 계정이 묶음 밖으로 바뀌면 manual 다음에 pin_outside, outside.json이 생기고 보드·session-start가 알린다.
+ap_run_switch() {
+  ap_py 'import account_host, account_switch as S, os, time
+cfg, err = S.validate(S.load_settings())
+cfg["enabled"] = True
+S._run_locked(cfg, account_host.detect(), os.environ["HARNESS_METRICS_DIR"], time.time())'
+}
+AP_OUTSIDE="$AP_DATA/account-pin/outside.json"
+ap_active acme-b; ap_run_switch
+assert_not_file "$AP_OUTSIDE"
+ap_active acme-p; ap_run_switch
+assert_file "$AP_OUTSIDE"
+assert_eq "600" "$(ap_mode "$AP_OUTSIDE")" "outside.json is private"
+assert_eq "manual|pin_outside" "$(tail -n 2 "$AP_DATA/account-switch/history.jsonl" | jq -rs 'map(.kind) | join("|")')" "the manual switch is followed by pin_outside"
+assert_eq "acme-p" "$(tail -n 1 "$AP_DATA/account-switch/history.jsonl" | jq -r '.to')" "pin_outside names the account by label"
+case "$(<"$AP_DATA/account-switch/history.jsonl")$(<"$AP_OUTSIDE")" in *p@example.com*) fail "the raw email is not recorded" ;; esac
+assert_eq "acme-p" "$(ap_py 'import account_pin, json; print(account_pin.view()["outside"]["to"])')" "the board view carries outside"
+AP_SS="$(printf '{}' | ap_env HM_UPDATE_RELEASE_URL="file://$ROOT/release.json" HM_FEATURE_RUNS_DIR="$AP_T/runs" bash "$ROOT/scripts/session-start.sh" 2>/dev/null || true)"
+assert_contains "$(jq -r '.systemMessage // ""' <<<"$AP_SS")" "활성 계정이 묶음 밖(acme-p)으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다." "session start shows the notice"
+assert_eq "$AP_A" "$(ap_line "$AP_W/g")" "the group path keeps the group account"
+ap_active acme-a3; ap_run_switch
+assert_not_file "$AP_OUTSIDE"
+assert_eq "null" "$(ap_py 'import account_pin, json; print(json.dumps(account_pin.view()["outside"]))')" "the board notice is gone after returning"
+pass "G5 a manual switch outside the group is recorded and announced"
+
+# G6(A10): 보드 POST가 accounts를 저장하고 GET이 구성원·고른 계정·상태를 낸다. 단일 규칙 편집은 그대로다. 템플릿 문구.
+AP_PORT="$(free_port)"
+AP_URL="$(ap_board open | jq -r '.url')"
+AP_TOKEN="${AP_URL#*t=}"
+AP_B="http://127.0.0.1:$AP_PORT"
+track_test_process "$(jq -r '.pid' "$AP_DATA/board/server.json")"
+AP_RES="$(ap_post "$(ap_body true "$(jq -cn --arg g "$AP_W/g" --arg s "$AP_W/s" --arg o "$AP_W/one" '[{path: $g, accounts: ["b@example.com", "a@example.com"]}, {path: $s, accounts: "switch"}, {path: $o, account: "a@example.com"}]')")")"
+assert_eq "200" "$(tail -n 1 <<<"$AP_RES")" "saving group rules through the board"
+assert_eq '["b@example.com","a@example.com"]|"switch"|"a@example.com"' "$(jq -r '.rules | map(.accounts // .account | tojson) | join("|")' "$AP_DATA/account-pin.json")" "the board stores accounts and account"
+AP_GET="$(ap_get)"
+assert_eq "ok|b@example.com,a@example.com|a@example.com" "$(jq -r '.rules[0] | "\(.status)|\(.members | map(.name) | join(","))|\(.chosen)"' <<<"$AP_GET")" "GET shows members and the chosen account"
+assert_eq "a@example.com" "$(jq -r '.rules[2].account' <<<"$AP_GET")" "a single rule keeps its shape"
+AP_RES="$(ap_post "$(ap_body true "$(jq -cn --arg g "$AP_W/g" '[{path: $g, accounts: []}]')")")"
+assert_eq "400|accounts|0" "$(tail -n 1 <<<"$AP_RES")|$(sed '$d' <<<"$AP_RES" | jq -r '"\(.field)|\(.index)"')" "an empty group is a field error"
+ap_board stop >/dev/null 2>&1 || true
+AP_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$AP_TPL" "'자동 전환 묶음(기본·보조 계정)'" "the editor offers the switch group"
+assert_contains "$AP_TPL" "'여러 계정 묶음'" "the editor offers the member checkboxes"
+assert_contains "$AP_TPL" "'고를 계정 없음 — 기본 계정'" "the editor marks fallback rules"
+assert_contains "$AP_TPL" "pin_outside: '묶음 밖 계정'" "history names pin_outside"
+assert_contains "$AP_TPL" "— 지금 \${saved.chosen}로 실행합니다" "the editor shows the chosen account"
+pass "G6 board API and editor for group rules"
+
+# G7: 끄면 homes·groups·fallback·outside 파일이 모두 사라진다. 문서·조각·식별자.
+ap_usage acme-a3 85; ap_usage acme-b 95; ap_group_rules >/dev/null
+printf '{"to":"x"}\n' >"$AP_OUTSIDE"
+ap_sh uninstall >/dev/null 2>&1
+for f in homes.tsv groups.tsv fallback.tsv outside.json; do assert_not_file "$AP_DATA/account-pin/$f"; done
+assert_contains "$(<"$ROOT/docs/configuration.md")" '"accounts": "switch"' "configuration documents group rules"
+assert_contains "$(<"$ROOT/docs/privacy.md")" "account-pin/groups.tsv" "privacy documents groups.tsv"
+assert_contains "$(<"$ROOT/docs/privacy.md")" "account-pin/outside.json" "privacy documents outside.json"
+assert_contains "$(cat "$ROOT"/changelog.d/1054-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#1054" "changelog records group rules"
+bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/lib.sh" "$ROOT/scripts/session-start.sh" "$ROOT/scripts/board/template.html" \
+  "$AP_PY" "$AP_SCRIPT" "$ROOT/tests/board-account-pin.sh" >/dev/null || fail "identifier scan passes"
+pass "G7 turning off removes every cache file; docs"
+
 finish_tests
