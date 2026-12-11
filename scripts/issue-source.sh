@@ -23,7 +23,9 @@
 # 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# dirname 대신 매개변수 확장으로 — 실행마다 exec 하나를 줄인다(#1063). 경로에 /가 없으면 현재 디렉토리.
+_hm_src="${BASH_SOURCE[0]}"; [[ "$_hm_src" == */* ]] || _hm_src="./$_hm_src"
+DIR="$(cd "${_hm_src%/*}" && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
 
@@ -55,7 +57,7 @@ is_state() { [[ -n "$1" && "$1" != *" "* && " $STATES " == *" $1 "* ]]; }
 
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 # 라벨 설정 형식 규칙(harness-manifest.sh validate와 같은 정의)
-IL_JQ="$(cat "$DIR/issue-labels.jq")"
+IL_JQ="$(<"$DIR/issue-labels.jq")"
 
 # ── jq 공용 정의 ───────────────────────────────────────────────────────────────
 # shellcheck disable=SC2016  # jq 변수($l·$s 등)를 문자 그대로 쓴다
@@ -141,7 +143,7 @@ def cmd_issue: {
 '
 
 # ── 설정 해석 ──────────────────────────────────────────────────────────────────
-CONFIG=""; CONFIG_FROM=""; CONFIG_LOADED=0; PROJECT_ID=""; ORIGIN_HOST=""; ORIGIN_REPO=""
+CONFIG=""; CONFIG_FROM=""; CONFIG_LOADED=0; CFG_SOURCE=""; ORIGIN_SEEN=""; PROJECT_ID=""; ORIGIN_HOST=""; ORIGIN_REPO=""
 URL_HOST=""; URL_PATH=""
 
 split_url() { # $1=URL·scp 주소 → URL_HOST(소문자, 사용자·포트 제외) URL_PATH(앞 / 없음, 쿼리 제외)
@@ -162,7 +164,9 @@ is_github_host() { [[ "$1" == github.com || ( -n "${GH_HOST:-}" && "$1" == "$GH_
 
 read_origin() {
   local url="" path=""
+  ORIGIN_SEEN=0
   url="$(git -C "$ROOT_DIR" remote get-url origin 2>/dev/null)" || return 0
+  ORIGIN_SEEN=1
   split_url "$url" || return 0
   ORIGIN_HOST="$URL_HOST"
   path="${URL_PATH%/}"
@@ -175,12 +179,11 @@ read_origin() {
 load_config() {
   if (( CONFIG_LOADED )); then return 0; fi
   CONFIG_LOADED=1
-  local manifest="" file="" cfg="" viol=""
-  manifest="$(git -C "$ROOT_DIR" show "$(hm_resolve_base "$ROOT_DIR" --no-fetch):.ai-harness/harness.json" 2>/dev/null \
-    || cat "$ROOT_DIR/.ai-harness/harness.json" 2>/dev/null || true)"
+  local manifest="" file="" cfg="" viol="" src=""
+  read_origin # origin 주소를 먼저 읽어 hm_base_manifest가 다시 묻지 않게 한다(#1063)
+  manifest="$(hm_base_manifest "$ROOT_DIR" "$ORIGIN_SEEN" || cat "$ROOT_DIR/.ai-harness/harness.json" 2>/dev/null || true)"
   PROJECT_ID="$(jq -r '.project_id // empty' <<<"$manifest" 2>/dev/null || true)"
   [[ -n "$PROJECT_ID" ]] || PROJECT_ID="$(project_id_for_cwd "$ROOT_DIR")"
-  read_origin
   if [[ "$PROJECT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -e "$HM_DATA_DIR/issues/$PROJECT_ID.json" ]]; then
     file="$HM_DATA_DIR/issues/$PROJECT_ID.json"
     cfg="$(jq -cs 'if length == 1 and (.[0] | type == "object" and (.source | type == "string" and length > 0))
@@ -197,13 +200,16 @@ load_config() {
     fi
   fi
   if [[ -n "$cfg" ]]; then
-    case "$(jq -r '.source // "" | tostring' <<<"$cfg")" in
+    # 출처와 라벨 설정 위반을 jq 한 번으로 읽는다(#1063). 출처는 CFG_SOURCE에 두어 cfg_source가 jq를 다시 띄우지 않게 한다.
+    IFS=$'\037' read -r src viol <<<"$(jq -r "$IL_JQ"' [(.source // "" | tostring), (il_violations | first // "")] | join("\u001f")' <<<"$cfg" 2>/dev/null)" \
+      || { src="$(jq -r '.source // "" | tostring' <<<"$cfg")"; viol="issue_source: 라벨 설정을 읽지 못했습니다"; }
+    case "$src" in
       github|jira|command) ;;
       *) die "이슈 소스 source는 github·jira·command 중 하나여야 합니다($CONFIG_FROM 설정)" 4 ;;
     esac
     # 라벨 설정이 틀리면 추측으로 진행하지 않는다 — 개인 로컬 설정은 manifest 검증을 거치지 않는다.
-    viol="$(jq -r "$IL_JQ"' il_violations | first // empty' <<<"$cfg" 2>/dev/null)" || viol="issue_source: 라벨 설정을 읽지 못했습니다"
     [[ -z "$viol" ]] || die "이슈 소스 라벨 설정 형식 오류($CONFIG_FROM 설정): $viol" 4
+    CFG_SOURCE="$src"
   fi
   CONFIG="$cfg"
 }
@@ -218,7 +224,7 @@ cfg_json() { # $1=키 → JSON 값(없으면 $2)
   [[ -n "$c" ]] || c='{}'
   jq -c --arg k "$1" --argjson d "$2" '.[$k] // $d' <<<"$c"
 }
-cfg_source() { cfg source; }
+cfg_source() { printf '%s\n' "$CFG_SOURCE"; } # load_config가 채운다(#1063)
 state_map() { # $1=prefix $2=출처 → {상태: 라벨} 실효 매핑. 설정 출처가 다르면(다른 트래커의 ref) 매핑 없이 <prefix><상태>
   local c="{}"
   if [[ -n "$CONFIG" && "$(cfg_source)" == "$2" ]]; then c="$CONFIG"; fi
@@ -287,7 +293,8 @@ detect_ref() { # $1=ref → REF_SOURCE·REF_ID(·REF_REPO). 판별 못 하면 rc
 
 need_ref() { detect_ref "$1" || die "이슈 출처를 판별할 수 없습니다: $1" 2; }
 
-result_json() { jq -cn --argjson c "$1" --arg s "$STATE" --arg r "$2" '{changed: $c, state: $s, reason: $r}'; }
+# STATE는 is_state로 검증한 낱말, reason은 고정 낱말이라 printf로 쓴다 — jq -cn과 같은 출력(#1063).
+result_json() { printf '{"changed":%s,"state":"%s","reason":"%s"}\n' "$1" "$STATE" "$2"; }
 
 # ── GitHub (gh CLI) ────────────────────────────────────────────────────────────
 GH_REPO=""; GH_PREFIX="harness:"
@@ -296,8 +303,9 @@ GH_FIELDS="number,url,title,body,labels,author,state,createdAt,updatedAt"
 gh_setup() {
   local configured=""
   if [[ "$(cfg_source)" == github ]]; then
-    configured="$(cfg repo)"
-    GH_PREFIX="$(cfg state_label_prefix)"
+    # repo·state_label_prefix를 jq 한 번으로(#1063). 값 해석은 cfg와 같다(문자열이 아니면 JSON).
+    IFS=$'\037' read -r configured GH_PREFIX <<<"$(jq -r '[.repo, .state_label_prefix]
+      | map((. // empty | if type == "string" then . else tojson end) // "") | join("\u001f")' <<<"$CONFIG")"
     [[ -n "$GH_PREFIX" ]] || GH_PREFIX="harness:"
   fi
   GH_REPO="${REF_REPO:-$configured}"
@@ -383,21 +391,27 @@ gh_create() {
 
 # 닫힌 이슈는 done 라벨 맞춤만 한다 — PR 병합으로 닫힌 이슈에 needs-review가 남지 않게.
 gh_set_state() {
-  local raw="" plan="" target="" r=""
-  local -a args=()
+  local raw="" closed="" already="" target="" r="" c="{}"
+  local -a args=() parts=()
   raw="$(gh_view state,labels)"
+  # 상태 매핑(state_map)과 계획을 jq 한 번으로 — closed·already·target·뗄 라벨들을 \037로 잇는다(#1063).
+  if [[ -n "$CONFIG" && "$(cfg_source)" == github ]]; then c="$CONFIG"; fi
   # shellcheck disable=SC2016  # jq 변수
-  plan="$(jq -c --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" --argjson m "$(state_map "$GH_PREFIX" github)" '
-    ((.state // "") | ascii_upcase == "CLOSED") as $closed
-    | {labels: [(.labels // [])[] | .name]} | '"$SET_PLAN"' | . + {closed: $closed}' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
-  if [[ "$STATE" != "done" && "$(jq -r .closed <<<"$plan")" == true ]]; then result_json false 'done'; return 0; fi
-  if [[ "$(jq -r '.has and (.remove | length == 0)' <<<"$plan")" == true ]]; then result_json false already; return 0; fi
-  target="$(jq -r .target <<<"$plan")"
+  IFS=$'\037' read -r -a parts <<<"$(jq -r --arg p "$GH_PREFIX" --arg t "$STATE" --arg states "$STATES" --argjson c "$c" "$IL_JQ"'
+    ($c + {state_label_prefix: $p} | il_state_map) as $m
+    | ((.state // "") | ascii_upcase == "CLOSED") as $closed
+    | {labels: [(.labels // [])[] | .name]} | '"$SET_PLAN"'
+    | [($closed | tostring), ((.has and (.remove | length == 0)) | tostring), (.target | tostring)] + .remove | join("\u001f")' <<<"$raw")" \
+    || die "gh 응답을 읽지 못했습니다" 3
+  closed="${parts[0]:-}"; already="${parts[1]:-}"; target="${parts[2]:-}"
+  [[ -n "$closed" ]] || die "gh 응답을 읽지 못했습니다" 3
+  if [[ "$STATE" != "done" && "$closed" == true ]]; then result_json false 'done'; return 0; fi
+  if [[ "$already" == true ]]; then result_json false already; return 0; fi
   gh_ensure_label "$target"
   args=(issue edit "$REF_ID" --add-label "$target")
-  while IFS= read -r r; do
+  for r in "${parts[@]:3}"; do
     if [[ -n "$r" ]]; then args+=(--remove-label "$r"); fi
-  done <<<"$(jq -r '.remove[]' <<<"$plan")"
+  done
   args+=(--repo "$GH_REPO")
   gh "${args[@]}" >/dev/null || die "gh issue edit 실패: $GH_REPO#$REF_ID ($target)" 3
   result_json true applied

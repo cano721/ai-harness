@@ -80,7 +80,10 @@ if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
 printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
 # HM_TEST_JOBS는 받았을 때만 남긴다(동시 실행 1이면 worker가 더하지 않는다, #1041).
 [[ -z "${HM_TEST_JOBS+x}" ]] || printf 'HM_TEST_JOBS=%s\n' "$HM_TEST_JOBS" >>"$IA_STUB/runner-env.log"
-mode() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$IA_STUB/runner-mode.json" 2>/dev/null; }
+# runner-mode.json을 jq 한 번으로 셸 변수 M_<키>에 읽어 둔다(#1063) — 키마다 jq를 띄우지 않는다. null·false는 비어 있는 값(.[$k] // empty와 같다).
+eval "$(jq -r 'to_entries[] | select(.value != null and .value != false) | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))
+  | "M_\(.key)=\(.value | tostring | @sh)"' "$IA_STUB/runner-mode.json" 2>/dev/null)"
+mode() { local v="M_$1"; [[ -z "${!v+x}" ]] || printf '%s\n' "${!v}"; }
 ref=""; req=""; rid=""
 while (( $# > 0 )); do
   case "$1" in
