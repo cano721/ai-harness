@@ -182,4 +182,61 @@ done
 assert_contains "$(cat "$ROOT"/changelog.d/729-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#729)" "changelog entry for #729"
 pass "#729 AC9: the autofix procedure and the fix-bug brief describe impact, data origin, and followups"
 
+# #1035: 같은 시그니처로 새 러너 런을 띄우면(retry·stale_attempt·regressed·reappeared) 직전 런을 stop·abandon으로 닫고 그 clone을 지운다.
+# 사유마다 af_reset 없이 이어 돌려 가짜 run id가 fake(n)→fake(n+1)로 겹치지 않게 한다.
+# 앞 블록이 상태 파일을 지워 둬서, verify로 먼저 상태 파일에 되살린 뒤 af_reset해야 sweep이 로그에서 되살리지 않고 새 런을 띄운다.
+af_auto verify
+af_reset
+FAKE_RUNNER_MODE=approval af_auto sweep
+ar_super() { # 사유 시그니처 조작 jq — 직전 런을 새 런이 대체하는지 본다
+  local reason="$1" mut="$2" strip_finished="${3:-}" old_id="" old_state="" old_clone="" new_id=""
+  old_id="$(af_sig '.runner_run_id')"
+  old_state="$(jq -r '.signatures["sentry:101"].runner.state' "$AF_DATA/autofix/p-af-svc/state.json")"
+  old_clone="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
+  [[ -d "$old_clone/.git" ]] || fail "$reason: the previous clone exists before the new run ($old_clone)"
+  af_state ".signatures[\"sentry:101\"] |= ($mut)"
+  # 실제 stale_attempt는 프로세스가 죽어 launched_at 뒤에 finished 기록이 없다. 직전 런의 결과 기록을 지워
+  # sweep 복구(orphan_records)가 attempting을 옛 결과로 되돌리지 않고 새 런을 띄우게 한다.
+  if [[ -n "$strip_finished" ]]; then
+    jq -c 'select((.signature == "sentry:101" and (.event == "finished" or .event == "runner_synced")) | not)' "$AF_DATA/autofix/runs.jsonl" >"$AF_DATA/autofix/runs.jsonl.tmp" \
+      && mv "$AF_DATA/autofix/runs.jsonl.tmp" "$AF_DATA/autofix/runs.jsonl"
+  fi
+  assert_eq "$reason" "$(af_auto candidates --project af-svc | jq -r 'select(.signature == "sentry:101") | .reason')" "$reason: the signature is a candidate for that reason"
+  FAKE_RUNNER_MODE=approval af_auto sweep
+  new_id="$(af_sig '.runner_run_id')"
+  [[ -n "$new_id" && "$new_id" != "$old_id" ]] || fail "$reason: a new runner run started ($old_id -> $new_id)"
+  assert_eq "abandoned" "$(jq -r '.status' "$old_state")" "$reason: the previous run is abandoned"
+  assert_eq "superseded by $new_id" "$(jq -r '.abandoned.reason // ""' "$old_state")" "$reason: the abandon reason names the new run"
+  [[ ! -d "$old_clone" ]] || fail "$reason: the previous clone is removed ($old_clone)"
+  assert_eq "awaiting_approval" "$(af_sig '.status')" "$reason: the new run proceeds as usual"
+}
+ar_super retry '.status = "failed" | .fails = 0 | .attempts = 0'
+ar_super stale_attempt '.status = "attempting" | .launched_at = "2000-01-01T00:00:00Z" | .fails = 0 | .attempts = 0' strip_finished
+ar_super regressed '.status = "regressed" | .attempts = 0'
+ar_super reappeared '.status = "resolved" | .attempts = 0'
+pass "#1035: a new runner run abandons the previous run and removes its clone for every restart reason"
+
+# #1035: 이전 런이 running이면 stop을 먼저 부르고 abandon한다(둘 다 이전 run id).
+AR1_OLD="$(af_sig '.runner_run_id')"
+AR1_STATE="$(jq -r '.signatures["sentry:101"].runner.state' "$AF_DATA/autofix/p-af-svc/state.json")"
+jq '.status = "running"' "$AR1_STATE" >"$AR1_STATE.tmp" && mv "$AR1_STATE.tmp" "$AR1_STATE"
+rm -f "$AF_STUB/runner-calls"
+af_state '.signatures["sentry:101"] |= (.status = "failed" | .fails = 0 | .attempts = 0)'
+FAKE_RUNNER_MODE=approval af_auto sweep
+AR1_NEW="$(af_sig '.runner_run_id')"
+assert_eq "stop $AR1_OLD|abandon $AR1_OLD" "$(paste -sd'|' "$AF_STUB/runner-calls" 2>/dev/null)" "a running previous run is stopped before it is abandoned"
+assert_eq "abandoned|stopped|superseded by $AR1_NEW" "$(jq -r '"\(.status)|\(.abandoned.from_status)|\(.abandoned.reason)"' "$AR1_STATE")" "the running run ends abandoned after the stop"
+pass "#1035: a running previous run is stopped and then abandoned"
+
+# #1035: 이전 런이 이미 done이면 상태를 그대로 두고 stop·abandon을 부르지 않는다(새 런은 평소대로).
+AR2_OLD_STATE="$(jq -r '.signatures["sentry:101"].runner.state' "$AF_DATA/autofix/p-af-svc/state.json")"
+jq '.status = "done"' "$AR2_OLD_STATE" >"$AR2_OLD_STATE.tmp" && mv "$AR2_OLD_STATE.tmp" "$AR2_OLD_STATE"
+rm -f "$AF_STUB/runner-calls"
+af_state '.signatures["sentry:101"] |= (.status = "regressed" | .attempts = 0)'
+FAKE_RUNNER_MODE=approval af_auto sweep
+assert_eq "done" "$(jq -r '.status' "$AR2_OLD_STATE")" "a finished previous run keeps its status"
+assert_not_file "$AF_STUB/runner-calls"
+assert_eq "awaiting_approval" "$(af_sig '.status')" "the new run proceeds as usual"
+pass "#1035: a finished previous run is left alone"
+
 finish_tests

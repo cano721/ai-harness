@@ -8,6 +8,56 @@
 
 ## Unreleased
 
+## v0.129.0 (2026-12-12)
+### 새 기능
+
+- 폴더별 계정 고정 규칙이 계정 하나 대신 자동 전환 계정 묶음(`"accounts": "switch"`) 또는 계정 목록을 받습니다. 그 폴더에서는 묶음 안에서만 자동 전환을 따르고, 무인 실행(issue-auto·harvest·autofix·러너)도 같은 계정을 씁니다. 활성 계정을 묶음 밖으로 직접 바꾸면 이력과 보드·세션 시작 안내에 알립니다. (#1054)
+
+### 동작 변경
+
+- 이슈 감시 큐(issue-auto)와 이슈 출처 어댑터가 회차마다 띄우는 외부 프로세스(jq·date·mkdir)를 더 줄였습니다. 동작은 같습니다. (#1063)
+
+### 버그 수정
+
+- macOS 27의 `en_US.UTF-8` 정렬 규칙이 서로 다른 한글 문자열을 같게 비교해, 릴리스 준비가 changelog 조각을 모두 "버그 수정" 절로 모으고 러너 PR 본문에 결정 사항 같은 절이 여러 번 들어가던 문제를 고쳤습니다. 플러그인 스크립트와 러너는 문자열 비교·정렬을 바이트 순서로 합니다. (#1108)
+
+## v0.128.0 (2026-12-11)
+### 새 기능
+
+- feature·bug-fix Brief에 화면 밖 동작 검증(`behavior_checks`) 절이 생겼습니다. HTTP 응답·CLI 출력·종료 코드·저장 값이 바뀌는 진입점마다 기능 지도 ID·진입 명령·관찰할 결과·부수효과 확인 방법을 적으면, 리뷰 뒤(화면 검증 앞) 새 읽기 노드 `behavior_review`가 `.ai-harness/docs/ui.md`의 앱 실행·Doctor로 앱을 띄우고 새 헬퍼 `scripts/behavior-probe.sh`로 진입점을 몰아 요청·응답·종료 코드·저장 값을 실행 디렉터리에 증거로 남깁니다. HTTP는 루프백 주소로만 보내고 작업 트리는 바꾸지 않으며, 몰지 못하면 done이 아니라 "behavior unverified"로 사람에게 넘깁니다. 항목이 없으면 흐름은 그대로이고, 노드가 없는 예전 그래프는 `/harness-init --sync`로 받습니다. (#974)
+- `product_repo`가 있는 코드 저장소의 feature·bug-fix 런은 Brief에 근거 정책 절(파일·절 제목·읽은 브랜치/커밋, 기본 브랜치로 떨어졌는지)을 적고, 비어 있으면 승인 전에 다시 요청합니다. review는 정책 절의 값과 diff를 대조해 어긋나면 blocking으로 내고, 정책 쪽 변경이 필요하면 PR 본문에 "정책 변경 제안"으로 남깁니다. `product_repo`가 없는 저장소는 그대로입니다. (#1004)
+- 계정 자동 전환 뒤 뜨는 '다른 계정 세션' 확인 창을 사용자 확인을 받아 끌 수 있습니다(`account_switch.py dialog on|off|status`, setup 8-6, 보드 하네스 설정 → 개인). 끄면 대화 기록이 지금 계정(조직이 다르면 그 조직 관리자)에게 넘어가므로 묻고 켭니다. 계정들의 조직이 모두 같으면 '권장', 섞여 있으면 경고를 보입니다. (#1046)
+- 계정을 바꾸면(자동·직접) 다른 계정에 남아 있던 `--bg` 위임 세션의 러너를 `stop`으로 멈추고 현재 계정 세션으로 `resume`해 같은 노드부터 이어 갑니다. 옮긴 결과는 보드 계정 전환 이력과 런 progress.log에 남고, `HM_ACCOUNT_SWITCH_MOVE_BG=0`으로 끌 수 있습니다. (#1055)
+
+### 동작 변경
+
+- 러너 review·inspect·re_review가 blocking finding마다 재현 증거(명령·출력 요약 또는 file:line)를 요구하고, 증거가 빈 finding은 review를 다시 요청한다(한도 `limits.max_evidence_rewrites`, 기본 2). 이슈·요청 계약과 diff가 새로 읽는 바깥 스크립트 출력 계약을 대조하고, 증명하지 못한 우려는 `unproven_concerns`로 남긴다. (#968)
+- 러너가 연 GitHub 이슈 런 PR 본문의 `Closes #N`을 본문 끝이 아니라 첫 줄에 둡니다. 모델 본문에 같은 줄이 있으면 한 번만 남깁니다. (#1023)
+- issue PR 자동 병합 관문이 `.ai-harness/harness.json` 변경을 sync PR과 같은 함수로 판정합니다. `managed_files`·`harness_version` 밖 정책이 그대로이고, 바뀌거나 새로 생긴 관리 항목이 같은 PR이 바꾼 파일의 것이고, 지운 항목이 없고, 파일 모드가 100644이고, 바뀐 항목의 기록 해시가 head 파일과 같으면 통과합니다. 이제 `harness_version`만 바뀌거나 같은 PR이 만든 파일의 항목이 추가돼도 통과하고, 거부 사유는 `protected_path:.ai-harness/harness.json` 대신 `manifest_policy_changed`·`manifest_hash_changed_without_file:<경로>`·`manifest_entry_removed`·`bad_mode:<모드>:.ai-harness/harness.json`·`manifest_hash_mismatch:<경로>`로 남습니다. manifest는 PR의 분기점과 비교하므로, 기준 브랜치보다 뒤처진 PR도 내용 판정을 통과한 뒤 브랜치 갱신과 재판정을 거칩니다. (#1040)
+- 이슈 감시 동시 실행 상한을 5로 올렸습니다. 동시 실행이 2 이상이면 칸마다 테스트 동시 실행 수(`HM_TEST_JOBS`)를 전체 값을 칸 수로 나눈 값으로 줄여 러너에 넘기고, 러너는 환경으로 받은 `HM_TEST_JOBS`를 사용자 설정보다 먼저 씁니다 (#1041)
+- 확인 창 감시는 다음 전환이나 자동 전환·재개 설정을 끌 때까지 돕니다. 확인 창 끄기가 모든 계정 폴더에 켜져 있으면 감시를 띄우지 않습니다. (#1046)
+- 이슈 감시 큐 PR이 자동 병합 관문을 통과하면 다음 정기 회차를 기다리지 않고 그 자리에서 호스트 조건(CI·충돌·사람 활동)을 확인해 병합을 시도합니다. 조건이 아직 안 맞으면 지금처럼 정기 sweep이 처리합니다. (#1061)
+- 이슈 감시 큐(issue-auto)·자동 병합(auto-merge)·이슈 출처 어댑터가 한 번 돌 때 띄우는 외부 프로세스(jq·git·임시 파일 명령 등)를 줄였습니다. 동작은 같고, 프로세스 실행마다 검사하는 보안 에이전트가 있는 맥에서 부하가 줄어듭니다. 테스트별 프로세스 실행 수는 `python3 -I tests/exec-count.py <영역>`으로 잴 수 있습니다. (#1063)
+- 원격 CI가 최종 관문인 그래프 러너 런은 검사 목록에 영역 이름을 적은 `tests/run.sh` 검사가 있으면 `tests/run.sh --changed`를 로컬에서 돌리지 않고 원격 CI에 맡깁니다. 공용 스크립트를 고친 런의 review 전 검사가 수십 분씩 걸리던 것이 영역 검사 시간으로 줄어듭니다. 미룬 검사는 진행 로그와 PR 본문에 따로 남습니다. (#1065)
+- `HM_TARGET_CI=notify`로 병합 뒤 CI를 기다리지 않는 런은 그 CI가 실패하면 데스크톱 알림 대신 고칠 이슈를 엽니다(GitHub 이슈 소스). 이슈에는 병합 커밋·PR·실패 요약·되돌리기 안내·수용 기준이 들어가고 이슈 감시 큐의 auto 라벨과 우선 라벨이 붙어 큐가 먼저 처리합니다. 같은 병합 커밋으로는 이슈를 하나만 엽니다. 이슈를 열 수 없으면 지금처럼 데스크톱 알림을 보냅니다. (#1070)
+
+### 버그 수정
+
+- docs-drift: build 파일이 적용한 Gradle 플러그인(jacoco·Spring Boot·java-test-fixtures·checkstyle·pmd)의 표준 태스크(`jacocoTestReport` 등)를 문서에서 보면 더 이상 `stale_in_docs`로 올리지 않는다 (#1006)
+- 하네스 sync가 서버 메일·알림·보고서 템플릿(`templates/mail/`·`templates/notification/`·`templates/report/` 등 경로나 이름에 `mail`이 든 파일)을 ui stack 후보 근거로 보지 않는다. 메일 템플릿만 있는 백엔드 저장소에 sync할 때마다 ui 후보가 잘못 제안되던 문제를 고친다. (#1007)
+- 기획 저장소(`product_repo`)에 코드 작업 브랜치와 같은 이름의 브랜치가 없으면, 기본 브랜치로 가기 전에 코드 저장소 기준 브랜치(upstream·러너 런 기준·갈라져 나온 release/hotfix)의 이름으로 규칙·정책을 읽습니다. `ux-writing-lint.py`와 러너 brief.md가 읽은 브랜치를 보여 줍니다. 기준 브랜치도 없으면 지금처럼 기본 브랜치입니다. (#1009)
+- autofix 무인 실행이 같은 에러로 새 러너 런을 띄우면 이전 런을 멈추고 `abandoned`(사유 `superseded by <새 run id>`)로 닫는다. 이전 런이 `ps`·보드에 남아 같은 에러로 PR이 두 개 생기던 문제를 고쳤다 (#1035)
+- 무인 실행(autofix `--auto`·issue-auto)이 만든 worktree에서 Claude 노드 세션이 저장소 `.claude/settings.json`의 `permissions.allow`를 받지 못하던 문제를 고쳤습니다. 러너가 시작 커밋의 허용 목록을 한 번 읽어 Bash를 여는 노드의 `--allowedTools`에 덧붙입니다. guard 실행은 guard 허용 목록을 그대로 두고, 저장소 항목 중 도구 전체 허용(`Bash`)과 와일드카드뿐인 지정자(`Bash(*)`)는 뺍니다. (#1036)
+- `hm_run_with_timeout`과 보드 `with_timeout`이 명령이 끝난 뒤 감시용 `sleep`을 고아 프로세스로 남기던 문제를 고쳤습니다. 정상 종료와 시간 초과 모두 감시 `sleep`이 함께 정리되며, 시간 초과 순서(TERM → 유예 → KILL)와 종료 코드는 그대로입니다. (#1044)
+- 확인 창 감시가 1시간 뒤 멈추던 문제, 재개가 '세션을 찾지 못함'으로 넘긴 터미널을 아무도 처리하지 않던 문제, 처리 실패 때 화면이 남지 않던 문제를 고쳤습니다. 실패한 화면 끝부분은 `account-switch/owner-watch.json`(권한 600)에만 남습니다. (#1046)
+- 계정 자동 전환이 임계값을 5시간 사용량으로 판정하고, 주간 사용량은 새 안전선 `weekly_max`(기본 90)로 따로 거릅니다. 주간 사용량 때문에 여유 있는 보조 계정이 빠지던 문제를 고쳤습니다. (#1047)
+- 이슈 감시 큐: 재부팅 등으로 worker와 러너가 함께 끊긴 이슈를 실패로 바꾸지 않고, 같은 clone에서 그 런을 한 번 자동으로 이어 갑니다. 이미 연 PR은 needs-review·병합 관문 흐름으로 계속 추적합니다. (#1049)
+- backfill-due: 정기 회차가 이슈 감시 큐(`issue-auto.sh run`·`sync`)를 먼저 돌리고, harvest·autofix sweep은 worker lock을 푼 뒤 별도 lock으로 돈다. 느린 harvest sweep이 같은 회차와 다음 회차의 이슈 처리를 막지 않는다 (#1050)
+- harvest-auto: 지운 무인 작업 clone·worktree 세션을 원본 프로젝트로 귀속하고, 경로도 하네스도 없는 batch는 한 번 판정해 `orphaned`로 표시해 sweep이 다시 훑지 않는다. 쌓인 고아 batch는 `harvest-auto.sh prune-orphans [--apply]`로 옮겨 정리한다 (#1053)
+- 자동 병합 관문의 독립 리뷰가 사용량 한도·로그인 만료·시간 제한·실행 실패 같은 일시 오류로 판정을 못 내면 PR을 바로 사람 리뷰(`needs-review`)로 넘기던 문제를 고쳤다. 이제 `review_pending`으로 대기열에 남기고, 다음 sweep이 한도 휴지·로그인 상태를 확인한 뒤 다시 리뷰한다(재시도 최대 3회, 넘으면 마지막 원인을 사유로 사람에게 넘긴다). 재시도 중 head가 바뀌거나 뒤처지면 새 head로 다시 판정하며, 리뷰를 통과하기 전에는 병합하지 않는다. 리뷰가 실제로 탈락시킨 PR은 지금처럼 바로 사람에게 넘긴다. (#1058)
+- 근거 정책 대조(#1004)가 공백이 든 기획 저장소 경로에서도 정책을 읽고, 러너를 기준 브랜치나 detached HEAD에서 시작하면 기획 저장소 develop 대신 기본(운영) 브랜치를 읽고 그 사실을 Brief에 남깁니다. (#1060)
+- 시간 제한 래퍼(`hm_run_with_timeout`, 보드 `with_timeout`)가 시간 초과 직후 종료 신호를 받는 경합에서 유예 sleep을 고아로 남기던 문제를 고쳤습니다 (#1076)
+
 ## v0.127.0 (2026-12-10)
 ### 새 기능
 

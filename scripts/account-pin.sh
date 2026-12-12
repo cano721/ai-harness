@@ -2,14 +2,16 @@
 # 폴더별 Claude 계정 고정(#913)의 설치·제거. 규칙 저장과 캐시는 board/account_pin.py(보드 하네스 설정 > 개인)가 한다.
 #   install    PATH shim($DATA/account-pin/bin/claude)을 쓰고 셸 rc에 표식 블록을 덧붙여 그 폴더를 PATH 앞에 둔다.
 #              규칙 설정을 켬(enabled=true)으로 두고 캐시(account-pin/homes.tsv)를 다시 쓴다.
-#   uninstall  rc 블록만 정확히 지우고 shim·캐시를 지운다. 규칙 목록은 꺼짐(enabled=false)으로 남겨 다시 켤 때 쓴다.
+#   uninstall  rc 블록만 정확히 지우고 shim·캐시(homes.tsv·groups.tsv·fallback.tsv·outside.json)를 지운다. 규칙 목록은 꺼짐(enabled=false)으로 남겨 다시 켤 때 쓴다.
 #   status     shim·rc 블록 설치 여부와 경고.
 #   refresh    설치된 shim만 지금 설치 경로로 다시 쓴다(session-start가 부른다).
-# shim 규칙(실행마다 외부 CLI는 git만, 캐시에 규칙이 있을 때만 부른다):
+# shim 규칙(실행마다 외부 CLI는 git만, 캐시에 규칙이 있을 때만 부른다. 나머지는 파일 읽기와 셸 내장 명령이다. 묶음 규칙도 캐시만 읽고 다시 풀지 않는다):
 #   1. CLAUDE_CONFIG_DIR가 비어 있지 않고 ORCA_CLAUDE_INJECTED_CONFIG_DIR·HM_ACCOUNT_LOCAL_INJECTED(account-local shim이 넣은 값)와
-#      모두 다르면 사용자가 직접 준 값이다 — 그대로 실행한다.
-#   2. 지금 폴더(pwd -P)와, git 저장소 안이면 원본 저장소 기준 경로(git-common-dir의 부모 + show-prefix)가 캐시의 규칙 폴더 p와
-#      같거나 p/ 아래면 걸린다. 가장 긴 p가 이기고, 그 계정 폴더가 있으면 CLAUDE_CONFIG_DIR로 넣는다.
+#      모두 다르면 사용자가 직접 준 값이다 — 그대로 실행한다. 단, 걸린 규칙이 묶음 규칙(groups.tsv)이고 그 값이 구성원 폴더가 아니면
+#      캐시의 계정 폴더로 바꾸고 stderr에 한 줄 남긴다(#1054). 묶음 규칙이 하나도 없으면 git을 부르지 않고 바로 실행한다.
+#   2. 지금 폴더(pwd -P)와, git 저장소 안이면 원본 저장소 기준 경로(git-common-dir의 부모 + show-prefix)와, HM_ACCOUNT_PIN_PATH
+#      (무인 clone이 넘기는 원본 저장소 경로)가 캐시의 규칙 폴더 p와 같거나 p/ 아래면 걸린다. 가장 긴 p가 이기고, 그 계정 폴더가 있으면
+#      CLAUDE_CONFIG_DIR로 넣는다. 그 규칙이 fallback.tsv에 있으면(묶음에서 고를 계정이 없어 기본 계정) stderr에 경고한다.
 #   3. 안 걸리면 지금과 같다: 주입값은 그대로, account-local shim이 설치돼 있으면 그 current.json 규칙, 그 밖에는 손대지 않는다.
 # 실제 claude는 PATH에서 pin·account-local shim 폴더(와 그 폴더를 가리키는 링크)를 건너뛰어 찾는다.
 # 테스트 이음매: HM_ACCOUNT_PIN_RC(rc 파일), HM_ACCOUNT_PIN_SHELL(`type claude`를 확인할 셸, 기본 $SHELL), HARNESS_METRICS_DIR(데이터 폴더).
@@ -64,7 +66,8 @@ write_claude_shim() {
     printf '#!/bin/sh\n# %s (#913) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
     printf 'AP=%s\nAL=%s\n' "$(sq "$AP")" "$(sq "$AL")"
     cat <<'SH'
-self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
+case "$0" in */*) self_dir=${0%/*} ;; *) self_dir=. ;; esac
+self_dir=$(cd "$self_dir" 2>/dev/null && pwd -P)
 pin_dir=$(cd "$AP/bin" 2>/dev/null && pwd -P)
 al_dir=$(cd "$AL/bin" 2>/dev/null && pwd -P)
 skip() { [ -n "$1" ] && { [ "$1" = "$self_dir" ] || [ "$1" = "$pin_dir" ] || [ "$1" = "$al_dir" ]; }; }
@@ -79,7 +82,7 @@ for d in $PATH; do
   if [ -L "$c" ]; then
     t=$(readlink "$c")
     case "$t" in /*) ;; *) t="$pd/$t" ;; esac
-    td=$(cd "$(dirname "$t")" 2>/dev/null && pwd -P)
+    td=$(cd "${t%/*}" 2>/dev/null && pwd -P)
     skip "$td" && continue
   fi
   real=$c; break
@@ -90,23 +93,30 @@ if [ -z "$real" ]; then
   exit 127
 fi
 cfg=${CLAUDE_CONFIG_DIR:-}
+explicit=""
 if [ -n "$cfg" ] && [ "$cfg" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ] && [ "$cfg" != "${HM_ACCOUNT_LOCAL_INJECTED:-}" ]; then
-  exec "$real" "$@"
+  explicit=1
+  [ -s "$AP/groups.tsv" ] || exec "$real" "$@"
 fi
 if [ -s "$AP/homes.tsv" ]; then
   c1=$(pwd -P)
   c2=""
   if command -v git >/dev/null 2>&1 && g=$(git rev-parse --git-common-dir --show-prefix 2>/dev/null); then
-    common=$(printf '%s\n' "$g" | sed -n 1p)
-    prefix=$(printf '%s\n' "$g" | sed -n 2p)
+    nl='
+'
+    common=${g%%"$nl"*}
+    prefix=""
+    case "$g" in *"$nl"*) prefix=${g#*"$nl"} ;; esac
     top=$(cd "$common/.." 2>/dev/null && pwd -P) && c2="$top/$prefix" && c2=${c2%/}
   fi
+  c3=""
+  [ -z "${HM_ACCOUNT_PIN_PATH:-}" ] || c3=$(cd "$HM_ACCOUNT_PIN_PATH" 2>/dev/null && pwd -P) || c3=""
   tab=$(printf '\t')
   best=""; home=""
   while IFS=$tab read -r p h; do
     [ -n "$p" ] && [ -n "$h" ] || continue
     hit=""
-    for c in "$c1" "$c2"; do
+    for c in "$c1" "$c2" "$c3"; do
       [ -n "$c" ] || continue
       case "$c" in "$p"|"$p"/*) hit=1 ;; esac
     done
@@ -114,11 +124,30 @@ if [ -s "$AP/homes.tsv" ]; then
     if [ "${#p}" -gt "${#best}" ]; then best=$p; home=$h; fi
   done <"$AP/homes.tsv"
   if [ -n "$home" ] && [ -d "$home" ]; then
+    grouped=""; member=""; given=""
+    [ -z "$explicit" ] || given=$(cd "$cfg" 2>/dev/null && pwd -P) || given=""
+    if [ -s "$AP/groups.tsv" ]; then
+      while IFS=$tab read -r p h; do
+        [ "$p" = "$best" ] || continue
+        grouped=1
+        [ -z "$given" ] || [ "$h" != "$given" ] || member=1
+      done <"$AP/groups.tsv"
+    fi
+    if [ -n "$explicit" ]; then
+      [ -n "$grouped" ] && [ -z "$member" ] || exec "$real" "$@"
+      echo "claude: CLAUDE_CONFIG_DIR($cfg)가 이 폴더의 계정 묶음 밖이라 묶음 계정($home)으로 실행합니다 (ai-harness account-pin)" >&2
+    fi
+    if [ -n "$grouped" ] && [ -s "$AP/fallback.tsv" ]; then
+      while IFS= read -r p; do
+        [ "$p" != "$best" ] || echo "claude: 계정 묶음에서 고를 계정이 없어 기본 계정($home)으로 실행합니다 (ai-harness account-pin)" >&2
+      done <"$AP/fallback.tsv"
+    fi
     CLAUDE_CONFIG_DIR=$home
     export CLAUDE_CONFIG_DIR
     exec "$real" "$@"
   fi
 fi
+[ -z "$explicit" ] || exec "$real" "$@"
 if [ -z "$cfg" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f "$AL/bin/claude" ] && [ -f "$AL/current.json" ]; then
   id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([a-z0-9._-]*\)".*/\1/p' "$AL/current.json" | head -n 1)
   if [ -n "$id" ] && [ -d "$AL/homes/$id" ]; then
@@ -223,7 +252,7 @@ cmd_install() {
 
 cmd_uninstall() {
   rc_uninstall
-  rm -f "$CLAUDE_SHIM" "$AP/homes.tsv"
+  rm -f "$CLAUDE_SHIM" "$AP/homes.tsv" "$AP/groups.tsv" "$AP/fallback.tsv" "$AP/outside.json"
   rmdir "$BIN" 2>/dev/null || true
   [[ ! -f "$DATA/account-pin.json" ]] || set_enabled disable
   printf 'claude 폴더별 계정 고정 제거. 규칙 목록은 그대로 둡니다: %s\n' "$DATA/account-pin.json"

@@ -111,6 +111,13 @@
 #     resume·approve·revise는 abandoned 실행을 2로 거부한다. --run <id>는 저장소(worktree)가 사라진 실행도 runs 루트에서 찾는다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
 set -euo pipefail
+# 문자열 비교·정렬은 바이트 순서로 한다(#1108): macOS 27의 en_US.UTF-8 정렬 규칙은 서로 다른 한글 문자열을 같게
+# 비교해 awk ==·sort가 깨진다. 글자 처리(LC_CTYPE)는 그대로 두고 LC_COLLATE만 C로 — LC_ALL이 있으면 그 값을 항목별로 옮긴다.
+if [[ -n "${LC_ALL:-}" ]]; then
+  export LANG="$LC_ALL" LC_CTYPE="$LC_ALL" LC_MESSAGES="$LC_ALL" LC_NUMERIC="$LC_ALL" LC_TIME="$LC_ALL" LC_MONETARY="$LC_ALL"
+  unset LC_ALL
+fi
+export LC_COLLATE=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # macOS 기본 /usr/bin/git은 xcrun으로 실제 git을 찾아 띄우는 껍데기라 호출마다 프로세스가 하나 더 든다(#569).
@@ -1873,6 +1880,21 @@ guard_load() {
   done <<<"$(jq -r '(.allow[] | "A\t" + .), (.disallow[] | "D\t" + .), (.unset_env[] | "U\t" + .), ("S\t" + (.settings | tojson))' <<<"$GUARD_JSON")"
   GUARD_LOADED=1
 }
+# 저장소 허용 규칙(#1036): 무인 실행의 worktree는 Claude Code가 신뢰하지 않아 .claude/settings.json의 permissions.allow를 버린다.
+# start가 시작 커밋에서 읽어 state .policy.repo_allow에 고정한 목록을 Bash를 여는 claude 노드의 --allowedTools 뒤에 붙인다.
+# 작업 트리 파일은 다시 읽지 않는다 — 외부 입력을 읽은 쓰기 노드가 settings를 고쳐 다음 세션 권한을 넓히지 못하게.
+# guard 실행은 가드를 무력화하는 항목(괄호 없는 도구 전체 허용, Bash(*)·Bash(:*)처럼 와일드카드뿐인 지정자)을 뺀다.
+REPO_ALLOW=() REPO_ALLOW_LOADED=""
+repo_allow_load() {
+  [[ -z "$REPO_ALLOW_LOADED" ]] || return 0
+  local v
+  while IFS= read -r v; do
+    [[ -n "$v" ]] && REPO_ALLOW+=("$v")
+  done <<<"$(jq -r --argjson g "$([[ "$GUARD_JSON" != null ]] && echo true || echo false)" \
+    '(.policy.repo_allow // [])[] | select(type == "string" and length > 0 and (test("[\n\r]") | not))
+      | select(($g | not) or (test("^[^()]+\\(.*\\)$") and (test("^[^()]+\\([*:[:space:]]*\\)$") | not)))' "$STATE")"
+  REPO_ALLOW_LOADED=1
+}
 # guard 실행에서 러너가 bash -c로 돌릴 검사 명령(Brief의 checks·final_checks)도 노드 세션과 같은 Bash 허용 목록 안이어야 한다.
 # Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 목록 밖 명령은 정책 승인이나 러너 실행으로 통과시키지 않는다.
 # 셸 제어 문자(; & | < > ` $ 괄호 줄바꿈)가 든 명령은 패턴의 *가 그 뒤를 삼키지 못하게 목록 밖으로 본다.
@@ -1901,7 +1923,10 @@ claude_session() { # label args... — 세션 출력은 도구 호출 줄과 res
   fi
   # 한도 계정 재시도(#781)가 고른 계정 폴더는 이 노드 세션에만 넘긴다(env -u 뒤에 둔다). 러너 자신의 환경은 바꾸지 않는다.
   [[ -z "$SESSION_CONFIG_DIR" ]] || envp+=("CLAUDE_CONFIG_DIR=$SESSION_CONFIG_DIR")
-  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 claude "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
+  # 폴더별 계정 고정(#913·#1054)을 켠 사용자는 그 shim으로 띄운다 — 묶음 규칙 저장소면 물려받은 묶음 밖 CLAUDE_CONFIG_DIR 대신 묶음 계정이 들어간다.
+  local bin=claude pin="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/bin/claude"
+  [[ ! -x "$pin" ]] || bin="$pin"
+  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 "$bin" "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
 }
 stop_run() { # reason
   local status node pid pgid child targets
@@ -2060,13 +2085,18 @@ limit_detect() { # label → 한도면 0. LIMIT_RESET(epoch 초, 모르면 빈 �
   return 0
 }
 limit_next_account() { # node → 시도하지 않은 다음 계정 폴더를 SESSION_CONFIG_DIR에 두면 0. 계정을 선택(select)하지 않는다.
-  local node="$1" root homes pick
+  local node="$1" root homes pick pin=()
   root="$(plugin_root)"
   [[ -n "$root" && -f "$root/scripts/board/account_switch.py" ]] || return 1
-  homes="$(python3 "$root/scripts/board/account_switch.py" homes 2>/dev/null)" || return 1
-  # 물려받은 계정 폴더는 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
+  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 묶음 고정 규칙(#1054)에 걸리면 후보는 그 구성원뿐이다.
+  if [[ -s "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/groups.tsv" ]]; then
+    pin=(--pin-path "$REPO")
+    [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
+  fi
+  homes="$(python3 "$root/scripts/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null)" || return 1
+  # 물려받은 계정 폴더와 고정 shim이 고른 묶음 계정(chosen)은 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
   pick="$(jq -rn --arg tried "$LIMIT_TRIED" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$homes" '
-    ($tried | split("\n") | map(select(. != "")) + [$inh]) as $tried
+    ($tried | split("\n") | map(select(. != "")) + [$inh] + [($h | arrays)[] | select(.chosen == true) | .home]) as $tried
     | if ($h | type) == "array" and ($h | length) >= 2 then
         first($h[] | select((.home | type) == "string" and .home != "" and .needs_sign_in != true
           and (.usage | type) == "number" and .usage < 100 and (.home as $x | $tried | index($x) | not)) | .home) // ""
@@ -2164,17 +2194,23 @@ run_agent() {
         else
           args+=(--tools "Read,Grep,Glob,Bash")
         fi
+        repo_allow_load
         args+=(--permission-mode dontAsk --allowedTools "${GUARD_ALLOW[@]}")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
         local deny=("${GUARD_DISALLOW[@]}")
         # 읽기 노드는 허용 목록의 커밋·브랜치·push·PR 열기도 거부한다(거부가 허용보다 우선) — 리뷰가 판정 전에 내보내지 않게.
         [[ "$writable" == true || "$network" == true ]] || deny+=("${READ_NODE_DENY[@]}")
         ((${#deny[@]} == 0)) || args+=(--disallowedTools "${deny[@]}")
         args+=(--settings "$GUARD_SETTINGS")
       elif [[ "$writable" == true ]]; then
+        repo_allow_load
         args+=(--tools "Read,Grep,Glob,Edit,Write,Bash,Agent" --permission-mode acceptEdits --allowedTools "Bash")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
       elif [[ "$commands" == true ]]; then
         # 재현·원격 CI 조회·화면 검증은 명령이 필요하다. 작업 트리를 바꾸면 run_node의 지문 비교가 멈춘다.
+        repo_allow_load
         args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --allowedTools "Bash")
+        ((${#REPO_ALLOW[@]} == 0)) || args+=("${REPO_ALLOW[@]}")
         # 네트워크 노드(원격 CI 조회·병합)는 gh 쓰기가 일이다. 그 밖의 명령 실행 읽기 노드는 git 상태·원격 쓰기를 미리 거부한다.
         [[ "$network" == true ]] || args+=(--disallowedTools "${READ_NODE_DENY[@]}")
       else
@@ -6829,6 +6865,9 @@ case "$CMD" in
     fi
     # --check 하나는 줄바꿈이 들어 있어도 원소 하나로 남긴다(#549). run_checks가 원소 하나를 bash -c 한 번으로 돌린다.
     cli_checks_json='[]'
+    # 저장소 허용 규칙(#1036)은 시작 커밋에서 한 번 읽는다. 파일이 없거나 JSON이 깨졌으면 빈 목록으로 시작한다.
+    # 파싱은 아래 state 생성 jq 안에서 한다 — jq 호출 수 상한(tests/workflow-jq-budget.sh)을 지키려고 따로 띄우지 않는다.
+    repo_settings="$(git -C "$REPO" show HEAD:.claude/settings.json 2>/dev/null)" || repo_settings=""
     ((${#CLI_CHECKS[@]} == 0)) || cli_checks_json="$(jq -nc '$ARGS.positional' --args "${CLI_CHECKS[@]}")"
     jq -n --arg id "$RUN_ID" --arg wf "$WORKFLOW" --arg repo "$REPO" --arg rt "$RUNTIME" --arg req "$REQUEST" --arg graph "$GRAPH" \
       --arg node "$GRAPH_ENTRY" --arg head "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)" --arg t "$(now_utc)" \
@@ -6842,12 +6881,14 @@ case "$CMD" in
       --arg rb_fs "$RUN_FORK_SOURCE" --arg rb_fv "$RUN_FORK_VIA" --arg rb_rf "$RUN_RULE_FROM" --arg rb_rb "$RUN_RULE_BASE" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
-      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
         origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
         policy:({git:$git, approval:$appr, approval_source:$appr_source, runtime_source:$rt_source, commits:(($git | IN("pr-only", "direct", "merge")) and ($wf | IN("review", "investigate", "release", "plan") | not)),
-          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate}
+          merge:$merge, delivery:$delivery, notices:$notices, unattended:($unattended == "1"), release:$rel, final_gate:$gate,
+          repo_allow:(try ($repo_settings | fromjson | [.permissions.allow // [] | if type == "array" then .[] else empty end
+            | select(type == "string" and length > 0 and (test("[\n\r]") | not))]) catch [])}
           + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:({branch:$rb, source:$rb_src} + (if $rb_tie == "" then {} else {fork_tie:($rb_tie | split(" "))} end)
             + (if $rb_fs == "" then {} else {fork_source:{branch:$rb_fs, via:$rb_fv}} end) + (if $rb_rf == "" then {} else {rule:{from:$rb_rf, base:$rb_rb}} end))} end)
           + (if $prod == null then {} else {product:$prod} end)),
