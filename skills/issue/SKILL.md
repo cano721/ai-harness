@@ -76,7 +76,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
    | 감시할 저장소(project_id, 쉼표 구분)? | `--repos <id,...>` | 지금 저장소 |
    | 저장소별 조치 단계? `triage`(조사 코멘트만, 코드 변경 없음)·`pr`(PR까지)·`merge`(PR까지 간 뒤 사용자 설정 `HM_ISSUE_AUTO_MERGE=1`이면 자동 병합 관문에 넣음 — 꺼져 있으면 `pr`과 같고 기록만 남김) | `--action <id>=triage\|pr\|merge` | `pr` |
    | 하루 시작 상한? (`unlimited`면 제한 없음) | `--daily-max N` / `unlimited` | 5 |
-   | 동시에 처리할 이슈 수(1~4)? 2 이상이면 이 컴퓨터의 CPU·메모리·clone 디스크 부하가 늘고, 사용량 한도에 더 빨리 닿고, 같은 저장소 PR끼리 충돌할 수 있다고 함께 알린다. 하루 상한은 모든 칸 합계 | `--concurrency N` | 1 |
+   | 동시에 처리할 이슈 수(1~5)? 2 이상이면 이 컴퓨터의 CPU·메모리·clone 디스크 부하가 늘고, 사용량 한도에 더 빨리 닿고, 같은 저장소 PR끼리 충돌할 수 있다고 함께 알린다. 하루 상한은 모든 칸 합계 | `--concurrency N` | 1 |
    | 실행당 예산(USD)? (Claude 런타임 노드 비용 합계로 감시, codex는 비용 정보가 없어 시간 상한만) | `--budget X` / `unlimited` | 10 |
    | 허용 작성자(쉼표 구분, GitHub login·Jira accountId — 표시 이름 아님, 비우면 `harness:auto` 라벨만 처리)? | `--authors <id,...>` | 비움 |
    | 실행 시간 상한(분)? | `--timeout-min N` | 120 |
@@ -107,7 +107,7 @@ Harness Board(`/ai-harness:board`)도 같은 상태를 보인다. GitHub을 다�
 
 - **하네스 동작 탭 '이슈 감시' 절**: 감시 켜짐·마지막 확인 시각·오늘 시작 수/하루 상한·오늘 비용·실행당 예산, 저장소별 커서(멈춤 표시), 대기 큐(이슈 제목·키·들어온 사유), 처리 이력(결과·PR·소요 시간).
 - **작업 현황의 이슈 런 카드**: 출처 이슈 링크와, `waiting_decision` 런이면 열린 결정마다 선택지 버튼(추천안 ★)·"추천안으로 모두 답하기". 의존 결정은 앞 결정에 답한 뒤 열린다. 감시 큐가 띄운 런은 `issue-auto.sh answer --run <id> --decide D1=A --decided-by board`로 `/harness` 코멘트와 같은 경로(다음 회차 또는 비어 있으면 바로 `resume`)를 타고, 큐 밖 이슈 런은 그 clone에서 `workflow-driver.sh resume --decide … --decided-by board`로 잇는다. 결정 기록의 답한 사람은 `board`다.
-- **하네스 설정 > 하네스 동작 '이슈 감시' 묶음**: 감시 켜기, 저장소별 조치 단계(분류만·PR까지·병합까지), 하루 상한, 동시 실행(1~4), 실행당 예산, 허용 작성자, 무인 병합(`HM_ISSUE_AUTO_MERGE`). 값 검증은 `issue-auto.sh configure`와 같다. 감시 저장소 목록은 위 setup에서 바꾼다.
+- **하네스 설정 > 하네스 동작 '이슈 감시' 묶음**: 감시 켜기, 저장소별 조치 단계(분류만·PR까지·병합까지), 하루 상한, 동시 실행(1~5), 실행당 예산, 허용 작성자, 무인 병합(`HM_ISSUE_AUTO_MERGE`). 값 검증은 `issue-auto.sh configure`와 같다. 감시 저장소 목록은 위 setup에서 바꾼다.
 - 새 처리 결과(처리 완료·결정 필요·실패)는 보드 토스트로, 보드를 열지 않았으면 다음 세션 시작 알림(`issue-auto.sh notify`)으로 한 번 알린다.
 
 ### runs

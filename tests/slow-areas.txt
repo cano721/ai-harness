@@ -58,12 +58,14 @@ workflow-publish-approval
 workflow-release
 workflow-runs-review-limits
 workflow-feature-checks
+workflow-ux-writing
 workflow-runs-delivery-host
 workflow-runs-bugfix-graph
 workflow-feature-final-checks
 board-status-refresh
 workflow-feature-revise
 workflow-publish-ui-unverified
+workflow-behavior-review
 workflow-release-develop-conflict
 workflow-polish
 workflow-merge-tci

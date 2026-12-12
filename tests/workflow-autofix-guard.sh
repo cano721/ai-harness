@@ -216,4 +216,69 @@ assert_contains "$(<"$FAKE_LOG.review.prompt")" "A defensive fix alone" "the rev
 assert_contains "$(<"$FAKE_LOG.review.prompt")" "origin_action fix_origin and the diff does not change the origin" "the review prompt blocks a fix_origin brief without an origin change"
 pass "#729 AC3: the bug-fix review blocks a defensive fix without origin handling"
 
+# 저장소 .claude/settings.json의 permissions.allow: 러너가 띄운 claude -p는 신뢰되지 않은 worktree라 저장소 허용 규칙을 버린다.
+# 러너가 start 때 HEAD의 목록을 읽어 --allowedTools 뒤에 이어 붙인다(guard 실행은 폭 넓은 Bash·Bash(*)·Bash(:*)를 뺀다).
+allowed_vals() { jq -c '.args as $a | ($a | index("--allowedTools")) as $i | if $i == null then [] else ($a[$i + 1:]) as $r | ($r | map(startswith("--")) | index(true) // ($r | length)) as $n | $r[:$n] end' <<<"$1"; }
+commit_repo_settings() { # allow-json-array 또는 원문 → .claude/settings.json을 HEAD에 커밋
+  mkdir -p "$DRIVER_REPO/.claude"
+  if [[ "$1" == raw:* ]]; then printf '%s\n' "${1#raw:}" >"$DRIVER_REPO/.claude/settings.json"
+  else jq -n --argjson a "$1" '{permissions: {allow: $a}}' >"$DRIVER_REPO/.claude/settings.json"; fi
+  git -C "$DRIVER_REPO" add .claude/settings.json && git -C "$DRIVER_REPO" commit -q -m "repo settings"
+}
+RA_ALLOW='["Bash(bash tests/run.sh:*)","Bash","Bash(*)"]'
+
+# 저장소 허용 규칙(guard): 목록의 명령은 reproduce 세션 --allowedTools에 들어가고, 가드를 무력화하는 Bash·Bash(*)는 빠진다. 거부 목록은 그대로다.
+new_driver_repo repo_allow_guard
+commit_repo_settings "$RA_ALLOW"
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+assert_eq "10" "$DRIVER_RC" "the guarded run with repo settings waits for approval"
+RA_G="$(calls reproduce | head -n 1)"
+guarded "$RA_G" "reproduce with repo allow (guard)"
+assert_eq "true" "$(jq -r --argjson v "$(allowed_vals "$RA_G")" -n '$v | index("Bash(bash tests/run.sh:*)") != null')" "the guarded reproduce session allows the repository's Bash(bash tests/run.sh:*)"
+assert_eq "false" "$(jq -r --argjson v "$(allowed_vals "$RA_G")" -n '$v | index("Bash(*)") != null')" "the guarded run drops the wildcard Bash(*) from the repository allow list"
+assert_eq "false" "$(jq -r --argjson v "$(allowed_vals "$RA_G")" -n '$v | index("Bash") != null')" "the guarded run drops the bare Bash from the repository allow list"
+has_arg "$RA_G" "Bash(git push*)" || fail "the guarded reproduce session still refuses push"
+pass "repo allow (guard): repository permissions are added to the allowed tools without defeating the guard"
+
+# 저장소 허용 규칙(비 guard): Bash는 그대로 두고 저장소 규칙을 덧붙인다.
+new_driver_repo repo_allow_plain
+commit_repo_settings "$RA_ALLOW"
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10" "$DRIVER_RC" "the unguarded run with repo settings waits for approval"
+RA_P="$(calls reproduce | head -n 1)"
+assert_eq "true" "$(jq -r --argjson v "$(allowed_vals "$RA_P")" -n '$v | (index("Bash") != null) and (index("Bash(bash tests/run.sh:*)") != null)')" "the unguarded reproduce session allows Bash and the repository's Bash(bash tests/run.sh:*)"
+pass "repo allow (plain): repository permissions are added next to Bash"
+
+# 저장소 허용 규칙은 start 때 HEAD에서 읽어 state에 둔다 — resume 뒤 worktree의 커밋 안 된 편집은 반영하지 않는다.
+new_driver_repo repo_allow_resume
+commit_repo_settings '["Bash(bash tests/run.sh:*)"]'
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10" "$DRIVER_RC" "the run waits for approval before the worktree edit"
+jq '.permissions.allow += ["Bash(curl:*)"]' "$DRIVER_REPO/.claude/settings.json" >"$DRIVER_REPO/.claude/settings.tmp" && mv "$DRIVER_REPO/.claude/settings.tmp" "$DRIVER_REPO/.claude/settings.json"
+# 승인 대기 중 저장소가 바뀌면 러너는 승인하지 않는다 — resume --accept-changes로 편집을 받아들인 뒤 터미널 approve한다(reproduce는 승인 전 Bash 노드라 터미널 승인만 받는다).
+driver resume --accept-changes
+driver_tty_approve
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the run finishes after approval"
+RA_F="$(calls fix | head -n 1)"
+assert_eq "true" "$(jq -r --argjson v "$(allowed_vals "$RA_F")" -n '$v | index("Bash(bash tests/run.sh:*)") != null')" "the fix node keeps the committed repository rule"
+assert_eq "false" "$(jq -r --argjson v "$(allowed_vals "$RA_F")" -n '$v | index("Bash(curl:*)") != null')" "the fix node ignores an uncommitted worktree edit made after start"
+pass "repo allow (resume): the allow list comes from the start commit, not the worktree"
+
+# 설정 파일이 없거나 JSON이 깨졌어도 start는 이어진다(저장소 허용 규칙은 빈 목록).
+new_driver_repo repo_allow_missing
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10" "$DRIVER_RC" "a repository without .claude/settings.json starts"
+[[ -n "$(calls reproduce | head -n 1)" ]] || fail "reproduce ran without a settings file"
+new_driver_repo repo_allow_broken
+commit_repo_settings 'raw:{ "permissions": { "allow": [ '
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10" "$DRIVER_RC" "a repository with broken .claude/settings.json starts"
+[[ -n "$(calls reproduce | head -n 1)" ]] || fail "reproduce ran with a broken settings file"
+pass "repo allow (fallback): a missing or broken settings file does not stop start"
+
 finish_tests

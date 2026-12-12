@@ -72,6 +72,56 @@ add_fact() { printf '%s\t%s\t%s\n' "$1" "$2" "$(rel "$3")" >>"$TMP/facts.tsv"; }
 gradle_relevant() {
   printf '%s' "$1" | grep -qiE 'test|check|verif|lint|coverage|e2e|integration|regression|migrat|format|detekt|spotbugs|sonar|pitest|audit'
 }
+# 플러그인 id → 그 플러그인이 만드는 표준 태스크. 표에 없는 플러그인은 태스크를 더하지 않는다.
+# 외부 플러그인(spotbugs·detekt 등)은 버전마다 태스크 이름이 달라 넣지 않는다.
+gradle_plugin_tasks() {
+  case "$1" in
+    jacoco) printf '%s\n' jacocoTestReport jacocoTestCoverageVerification ;;
+    org.springframework.boot)
+      printf '%s\n' bootRun bootJar bootWar bootBuildImage bootTestRun resolveMainClassName resolveTestMainClassName ;;
+    java-test-fixtures)
+      printf '%s\n' testFixturesJar testFixturesClasses compileTestFixturesJava processTestFixturesResources ;;
+    checkstyle) printf '%s\n' checkstyleMain checkstyleTest ;;
+    pmd) printf '%s\n' pmdMain pmdTest ;;
+  esac
+}
+# 주석을 지운 build 파일에서 적용한 플러그인 id를 뽑는다:
+# id 'x' / id("x") (뒤의 version·apply false 무관), apply plugin: 'x' / apply(plugin = "x"),
+# plugins { } 블록 안의 Kotlin DSL 단축 식별자(jacoco)와 백틱 식별자(`java-test-fixtures`).
+gradle_plugin_ids() {
+  grep -oE '(^|[^A-Za-z0-9_.])id[[:space:]]*\(?[[:space:]]*["'"'"'][A-Za-z0-9._-]+["'"'"']' "$1" 2>/dev/null \
+    | sed -E 's/["'"'"']$//; s/.*["'"'"']//'
+  grep -oE 'apply[[:space:]]*\(?[[:space:]]*plugin[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9._-]+["'"'"']' "$1" 2>/dev/null \
+    | sed -E 's/["'"'"']$//; s/.*["'"'"']//'
+  awk '
+    {
+      line = $0; n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (!inp) {
+          if (substr(line, i) ~ /^plugins[[:space:]]*\{/ && (i == 1 || substr(line, i - 1, 1) !~ /[A-Za-z0-9_.]/)) {
+            inp = 1; depth = 0; stmt = ""
+            i += index(substr(line, i), "{") - 1; depth = 1
+          }
+          continue
+        }
+        if (c == "{") { depth++; stmt = stmt c; continue }
+        if (c == "}") {
+          depth--
+          if (depth == 0) { emit(stmt); stmt = ""; inp = 0; continue }
+          stmt = stmt c; continue
+        }
+        if (c == ";" && depth == 1) { emit(stmt); stmt = ""; continue }
+        stmt = stmt c
+      }
+      if (inp && depth == 1) { emit(stmt); stmt = "" }
+    }
+    function emit(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      if (s ~ /^[A-Za-z][A-Za-z0-9_]*$/) print s
+      else if (s ~ /^`[A-Za-z0-9._-]+`$/) { gsub(/`/, "", s); print s }
+    }' "$1" 2>/dev/null
+}
 
 while IFS= read -r f; do
   [[ -n "$f" ]] || continue
@@ -104,6 +154,12 @@ while IFS= read -r f; do
         }
         print out
       }' "$f" >"$stripped" 2>/dev/null || cp "$f" "$stripped"
+      # 적용한 플러그인이 만드는 표준 태스크는 build 파일에 선언이 없어도 존재한다(jacoco → jacocoTestReport).
+      # stale 판정만 막도록 declared에 넣고 facts에는 넣지 않는다 — 문서에 없다고 missing으로 올리지 않는다.
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        gradle_plugin_tasks "$p" >>"$TMP/declared.txt"
+      done <<<"$(gradle_plugin_ids "$stripped" | sort -u)"
       # <Test> 타입 태스크는 이름과 무관하게 테스트 실행이다 — 문서에 없으면 게이트를 비켜간다.
       # 이름이 보간되면("jacocoVerification${x}") 실제 태스크명을 알 수 없다 — 사실로 올리지 않고
       # 앞부분만 기록해 문서의 완성된 이름이 stale로 오르지 않게 한다.

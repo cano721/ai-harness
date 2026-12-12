@@ -26,11 +26,12 @@ set -euo pipefail
 # kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
+# --root를 생략하면 현재 git 저장소 루트(git rev-parse --show-toplevel, 링크된 worktree면 그 worktree 루트)를, git 밖이면 $PWD를 쓴다(#1059).
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos> --root <project-root> [--path <relative-path>] [--surface <id> (design-system only)]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos> [--root <project-root> (default: git toplevel or current directory)] [--path <relative-path>] [--surface <id> (design-system only)]\n' "$0" >&2
   exit 2
 }
 
@@ -289,7 +290,10 @@ while (($#)); do
     *) usage ;;
   esac
 done
-[[ -n "$root" ]] || usage
+if [[ -z "$root" ]]; then
+  root="$(git rev-parse --show-toplevel 2>/dev/null)" || root=""
+  [[ -n "$root" ]] || root="$PWD"
+fi
 if [[ "$command_name" == classify ]]; then
   [[ "$has_path" == true && -n "$path" ]] || usage
 else

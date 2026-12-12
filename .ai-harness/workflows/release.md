@@ -5,18 +5,19 @@
 ## 1. 버전
 
 - SemVer. `changelog.d/` 조각과 `CHANGELOG.md`의 `## Unreleased`의 소제목에 `### 새 기능`이나 `### 동작 변경`이 있으면 MINOR, 버그 수정·문서만이면 PATCH. MAJOR는 사람이 정한다(`--version`).
+- plan은 러너가 모델 없이 한다. `--version`이 없으면 `release_policy.bump_cmd`가 위 규칙으로 `minor`·`patch`를 내고 러너가 최신 태그와 버전 파일 현재 값(`release_policy.version_cmd` = `jq -r .version release.json`) 중 큰 값에 적용한다. 같은 태그·최신 태그 이하·현재 값 이하면 근거와 함께 사람에게 넘긴다. 러너는 `origin/develop`의 임시 snapshot에서 `prepare_cmd`를 미리 실행해 조각 형식·빈 릴리스를 승인 전에 잡는다.
 - 버전 파일 네 곳(`.claude-plugin/plugin.json`·`.codex-plugin/plugin.json`·`release.json`의 `version`, `CHANGELOG.md` 버전 절)은 릴리스 커밋의 `scripts/release-prep.sh <version>`(= `prepare_cmd`)만 바꾼다. `release-prep.sh`가 조각과 Unreleased 본문을 합쳐 버전 절을 만들고 조각을 지운다. 조각도 Unreleased 본문도 없거나 조각 형식이 틀리면 실패하고 러너는 사람에게 넘긴다.
 
 ## 2. 검증 명령
 
-plan이 낼 `checks`(릴리스 커밋 뒤 한 번. 릴리스는 prepare가 자른 develop 시점이라 그 뒤 develop이 움직여도 따라잡지 않고 다시 돌리지 않는다):
+러너 plan이 `release_policy.checks`에서 읽는 `checks`(릴리스 커밋 뒤 한 번. 릴리스는 prepare가 자른 develop 시점이라 그 뒤 develop이 움직여도 따라잡지 않고 다시 돌리지 않는다):
 
 ```bash
 scripts/release-prep.sh --check
 bash tests/run.sh --lint
 ```
 
-`final_checks`(같은 시점에 한 번 — 이 저장소의 PR 직전 검사와 같다):
+`release_policy.final_checks`에서 읽는 `final_checks`(같은 시점에 한 번 — 이 저장소의 PR 직전 검사와 같다). 바꿀 때는 이 절과 manifest를 같이 고친다:
 
 ```bash
 bash tests/run.sh
@@ -24,10 +25,10 @@ bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
 npx --yes shellcheck -S style -x scripts/*.sh scripts/board/*.sh tests/*.sh
 ```
 
-## 3. publish 노드가 쓸 사실
+## 3. publish 노드(러너)가 하는 일
 
-- 릴리스 브랜치: 러너가 `origin/develop`에서 딴 `release/v<x.y.z>`. 커밋은 러너가 만든 `chore: release v<x.y.z>` 그대로 둔다.
-- PR: `gh pr create --base main --title "chore: release v<x.y.z>" --milestone "v<x.y.z>"`(마일스톤이 열려 있을 때). 본문에 plan과 `결정 사항`을 싣는다.
+- 릴리스 브랜치: 러너가 `origin/develop`에서 딴 `release/v<x.y.z>`. 커밋은 러너가 만든 `chore: release v<x.y.z>` 그대로 두고 일반 push한다.
+- PR: 러너가 `gh pr create --base main --title "chore: release v<x.y.z>" --milestone "v<x.y.z>"`(마일스톤이 열려 있을 때, 없으면 마일스톤 없이)로 연다. 본문은 plan(`brief.md`)·snapshot·검사다. 열린 PR이 있으면 그것을 쓰고, 그 PR이 `main`이 아닌 곳을 향하면 사람에게 넘긴다.
 - 원격 CI: GitHub Actions `test` 워크플로 — `gh pr checks <PR> --watch`.
 
 ## 4. 병합은 merge commit만

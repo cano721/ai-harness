@@ -786,6 +786,70 @@ uxl_check "$UXL_PR/acme2" '로그인'
 assert_contains "$uxl_out" "금지 표현: '로그인' → '원격같은이름'" "a same-named branch on origin is read without a local branch"
 pass "ux-writing lint reads the product_repo canonical document read-only (#445)"
 
+# 기획 저장소에 같은 이름 브랜치가 없을 때 코드 저장소의 기준 브랜치(upstream 추적 또는 fork 판정)로 같은 이름을 찾고, 읽은 ref를 출력에 남긴다.
+# 코드 원격은 main이 hotfix/1.2.3과 갈라진 상태, 기획 원격은 main에 규칙 문서가 없고 hotfix/1.2.3에만 있다.
+UXL_BR="$TEST_TMP/uxl-br"
+uxl_br_git() { # dir args...
+  local d="$1"
+  shift
+  git -C "$d" -c user.email=t@example.com -c user.name=t "$@"
+}
+uxl_br_src() { # dir: main 커밋 하나짜리 원격 원본
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" symbolic-ref HEAD refs/heads/main
+  printf 'readme\n' >"$1/README.md"
+  git -C "$1" add -A
+  uxl_br_git "$1" commit -qm init
+}
+UXL_BR_CODE_SRC="$UXL_BR/code-src"
+uxl_br_src "$UXL_BR_CODE_SRC"
+uxl_br_git "$UXL_BR_CODE_SRC" checkout -q -b hotfix/1.2.3
+uxl_br_git "$UXL_BR_CODE_SRC" commit -q --allow-empty -m "hotfix work"
+uxl_br_git "$UXL_BR_CODE_SRC" checkout -q main
+uxl_br_git "$UXL_BR_CODE_SRC" commit -q --allow-empty -m "main moves on"
+UXL_BR_PROD_SRC="$UXL_BR/product-src"
+uxl_br_src "$UXL_BR_PROD_SRC"
+uxl_br_git "$UXL_BR_PROD_SRC" checkout -q -b hotfix/1.2.3
+uxl_doc "$UXL_BR_PROD_SRC/design/ux/rules.md" '로그인 → 핫픽스판' 해요체
+uxl_commit "$UXL_BR_PROD_SRC"
+uxl_br_git "$UXL_BR_PROD_SRC" checkout -q main
+git clone -q "$UXL_BR_PROD_SRC" "$UXL_BR/product"
+git -C "$UXL_BR/product" fetch -q origin
+UXL_BR_JSON='{"product_repo":{"path":"../product","policy_glob":"design/**/*.md"},"ux_writing":{"rules":"product_repo:design/ux/rules.md"}}'
+git clone -q "$UXL_BR_CODE_SRC" "$UXL_BR/code-track"
+git -C "$UXL_BR/code-track" checkout -q -b feature/X-1 --track origin/hotfix/1.2.3
+uxl_manifest "$UXL_BR/code-track" "$UXL_BR_JSON"
+uxl_check "$UXL_BR/code-track" '로그인'
+assert_eq 1 "$uxl_rc" "the upstream base branch picks the same-named product branch ($uxl_out)"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '핫픽스판'" "the product hotfix document is applied via the upstream branch"
+assert_contains "$uxl_out" "product_repo:design/ux/rules.md @ origin/hotfix/1.2.3" "the rules document label names the product ref that was read"
+uxl_check "$UXL_BR/code-track" '로그인' --json
+assert_contains "$uxl_out" "origin/hotfix/1.2.3" "--json carries the document ref"
+git clone -q "$UXL_BR_CODE_SRC" "$UXL_BR/code-fork"
+git -C "$UXL_BR/code-fork" checkout -q -b feature/X-2 --no-track origin/hotfix/1.2.3
+uxl_manifest "$UXL_BR/code-fork" "$UXL_BR_JSON"
+uxl_check "$UXL_BR/code-fork" '로그인'
+assert_eq 1 "$uxl_rc" "the fork base branch picks the same-named product branch without an upstream ($uxl_out)"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '핫픽스판'" "the product hotfix document is applied via the fork judgment"
+assert_contains "$uxl_out" "product_repo:design/ux/rules.md @ origin/hotfix/1.2.3" "the fork-judged label names the product ref"
+pass "ux-writing lint reads the product branch matching the code repository base branch (#1009)"
+
+# 기획 저장소에 기준 브랜치도 없으면 origin/HEAD(main)로 떨어지고, 어느 ref를 읽었는지 출력에 남는다.
+UXL_BR_PROD2_SRC="$UXL_BR/product2-src"
+uxl_br_src "$UXL_BR_PROD2_SRC"
+uxl_doc "$UXL_BR_PROD2_SRC/design/ux/rules.md" '로그인 → 메인판' 해요체
+uxl_commit "$UXL_BR_PROD2_SRC"
+git clone -q "$UXL_BR_PROD2_SRC" "$UXL_BR/product2"
+git clone -q "$UXL_BR_CODE_SRC" "$UXL_BR/code-nobase"
+git -C "$UXL_BR/code-nobase" checkout -q -b feature/X-3 --track origin/hotfix/1.2.3
+uxl_manifest "$UXL_BR/code-nobase" '{"product_repo":{"path":"../product2","policy_glob":"design/**/*.md"},"ux_writing":{"rules":"product_repo:design/ux/rules.md"}}'
+uxl_check "$UXL_BR/code-nobase" '로그인'
+assert_eq 1 "$uxl_rc" "a product repo without the base branch is scored from its default branch"
+assert_contains "$uxl_out" "금지 표현: '로그인' → '메인판'" "the product default branch document is applied"
+assert_contains "$uxl_out" "product_repo:design/ux/rules.md @ origin/main" "the label names the default branch ref that was read"
+pass "ux-writing lint falls back to the product default branch and names it (#1009)"
+
 # 기획 저장소가 이 PC에 없으면 manifest 경고 한 줄 뒤 로컬 기본 경로로 판정하고, 그것도 없으면 미채점(exit 3)이다.
 UXL_MISSING="$TEST_TMP/uxl-missing/acme"
 uxl_manifest "$UXL_MISSING" "$UXL_PR_JSON"
@@ -930,5 +994,33 @@ for uxe_path in .agents/skills/implement-feature/SKILL.md .agents/skills/fix-bug
   cmp -s "$TEST_TMP/uxe-render" "$ROOT/$uxe_path" || fail "generated $uxe_path matches the render script"
 done
 pass "implement-feature and fix-bug UI copy follows the manifest ux_writing.rules (#1003)"
+# 검사 대상 경로(#1005): 규칙 문서에 "## 검사 대상 경로" 절이 있으면 diff·untracked 중 그 경로만 본다. 없으면 기존 확장자 규칙 그대로다.
+# 백엔드 메시지 프로퍼티(.properties)의 금지 표현은 \uXXXX 이스케이프 값이어도 잡는다.
+UXT_ROOT="$TEST_TMP/uxt-repo"
+make_repo "$UXT_ROOT"
+mkdir -p "$UXT_ROOT/.ai-harness/docs" "$UXT_ROOT/src/main/resources" "$UXT_ROOT/src/main/java"
+printf '%s\n' '# UX 라이팅 규칙' '## 금지 표현' '- 실패하였습니다 → 실패했어요' >"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+uxl_commit "$UXT_ROOT"
+UXT_BASE="$(git -C "$UXT_ROOT" rev-parse HEAD)"
+printf '%s\n' 'error.save=저장에 실패하였습니다' 'error.load=불러오기에 실패하였습니다' >"$UXT_ROOT/src/main/resources/messages.properties"
+printf '%s\n' 'class A {' '  String m = "삭제에 실패하였습니다";' '}' >"$UXT_ROOT/src/main/java/A.java"
+# 절이 없으면 두 파일 모두 본다(기존 동작).
+set +e; UXT_ALL="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; UXT_ALL_RC=$?; set -e
+assert_eq "1" "$UXT_ALL_RC" "a forbidden expression in backend messages is a violation"
+assert_eq "true" "$(jq '[.findings[].where | select(startswith("src/main/java/A.java:"))] | length > 0' <<<"$UXT_ALL")" "without target paths the .java copy is checked"
+assert_eq "2" "$(jq '[.findings[].where | select(startswith("src/main/resources/messages.properties:"))] | length' <<<"$UXT_ALL")" "the plain and \\uXXXX-escaped properties values are both caught"
+assert_eq ".ai-harness/docs/ux-writing.md" "$(jq -r .doc <<<"$UXT_ALL")" "the JSON result names the rule document"
+# 절이 있으면 그 경로 안의 .properties만 보고 밖의 .java는 보지 않는다.
+printf '%s\n' '## 검사 대상 경로' '- src/main/resources/' >>"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+set +e; UXT_T="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; UXT_T_RC=$?; set -e
+assert_eq "1" "$UXT_T_RC" "a violation inside the target paths still fails"
+assert_eq "2" "$(jq '[.findings[].where | select(startswith("src/main/resources/messages.properties:"))] | length' <<<"$UXT_T")" "target paths keep the properties violations"
+assert_eq "0" "$(jq '[.findings[].where | select(startswith("src/main/java/"))] | length' <<<"$UXT_T")" "target paths skip copy outside them"
+# fnmatch 패턴도 받고, 예외 경로는 대상보다 우선한다.
+printf '%s\n' '# UX 라이팅 규칙' '## 금지 표현' '- 실패하였습니다 → 실패했어요' '## 검사 대상 경로' '- src/**/*.java' '## 검사 제외 경로' '- src/main/resources/**' \
+  >"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+set +e; UXT_G="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; set -e
+assert_eq "true:0" "$(jq -r '([.findings[].where | select(startswith("src/main/java/A.java:"))] | length > 0 | tostring) + ":" + ([.findings[].where | select(startswith("src/main/resources/"))] | length | tostring)' <<<"$UXT_G")" "glob target paths match and excluded paths win"
+pass "ux-writing lint narrows diff inspection to the rule document's target paths and reads backend properties (#1005)"
 
 finish_tests

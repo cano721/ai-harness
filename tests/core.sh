@@ -327,6 +327,49 @@ assert_eq "" "$(jq -r '[.stale_in_docs[].value] | join(",")' <<<"$PARTICLE_SCAN"
 assert_eq "false" "$(jq -r '[.missing_in_docs[].value] | any(. == "lint:ci")' <<<"$PARTICLE_SCAN")" "npm run lint:ci로 documents lint:ci"
 pass "drift korean particle after npm token"
 
+# 빌드 파일에 적용된 Gradle 플러그인이 만드는 표준 태스크(jacoco → jacocoTestReport)는 선언된 태스크다. 적용 안 됐거나 주석이면 stale이다.
+gradle_plugin_scan() { # <이름> <빌드파일명> <빌드 본문> [문서의 두 번째 태스크, 기본 jacocoTestReport]
+  local d="$TEST_TMP/drift-gplugin-$1"
+  mkdir -p "$d/.ai-harness/docs"
+  printf '%s\n' "$3" >"$d/$2"
+  printf '%s\n' "- \`./gradlew integrationTest\`" "- \`./gradlew ${4:-jacocoTestReport}\`" >"$d/.ai-harness/docs/testing.md"
+  "$ROOT/scripts/docs-drift.sh" scan --root "$d" | jq -r '[.stale_in_docs[].value] | join(",")'
+}
+GP_GROOVY_REG="tasks.register('integrationTest', Test)"
+GP_KTS_REG='tasks.register<Test>("integrationTest")'
+assert_eq "" "$(gradle_plugin_scan id build.gradle "plugins {
+  id 'java'
+  id 'jacoco'
+}
+$GP_GROOVY_REG")" "groovy plugins block id 'jacoco' declares jacocoTestReport"
+assert_eq "" "$(gradle_plugin_scan kts-id build.gradle.kts "plugins {
+  java
+  id(\"jacoco\")
+}
+$GP_KTS_REG")" "kotlin plugins block id(\"jacoco\") declares jacocoTestReport"
+assert_eq "" "$(gradle_plugin_scan kts-short build.gradle.kts "plugins {
+  java
+  jacoco
+}
+$GP_KTS_REG")" "kotlin shorthand jacoco declares jacocoTestReport"
+assert_eq "" "$(gradle_plugin_scan apply build.gradle "apply plugin: 'java'
+apply plugin: 'jacoco'
+$GP_GROOVY_REG")" "apply plugin: 'jacoco' declares jacocoTestReport"
+assert_eq "jacocoTestReport" "$(gradle_plugin_scan none build.gradle "plugins {
+  id 'java'
+}
+$GP_GROOVY_REG")" "without the jacoco plugin jacocoTestReport stays stale"
+assert_eq "jacocoTestReport" "$(gradle_plugin_scan commented build.gradle "plugins {
+  id 'java'
+  // id 'jacoco'
+}
+$GP_GROOVY_REG")" "a commented-out jacoco plugin does not declare jacocoTestReport"
+assert_eq "unknownTask" "$(gradle_plugin_scan unknown build.gradle "plugins {
+  id 'com.example.unknown'
+}
+$GP_GROOVY_REG" unknownTask)" "an unknown plugin adds no tasks, so unknownTask stays stale"
+pass "drift gradle plugin standard tasks"
+
 # Workflow contract: protected workflow bodies, personas and settings checked against the managed graph
 CONTRACT="$TEST_TMP/contract-bad"
 mkdir -p "$CONTRACT/.ai-harness/workflows" "$CONTRACT/.ai-harness/agents" "$CONTRACT/.claude/commands" "$CONTRACT/api/src/main/java" "$CONTRACT/api/src/test/java"

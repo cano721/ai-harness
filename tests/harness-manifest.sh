@@ -107,8 +107,16 @@ assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "missing --path prints usa
 code=0; "$HMF" frobnicate --root "$PRODUCT_ROOT" >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
 assert_eq 2 "$code" "unknown subcommand"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "unknown subcommand prints usage"
-code=0; "$HMF" validate >/dev/null 2>&1 || code=$?
-assert_eq 2 "$code" "missing --root"
+# --root 없는 호출은 cwd 저장소를 보므로, git 밖 빈 폴더(상위 탐색은 GIT_CEILING_DIRECTORIES로 막는다)에서 부른다(#1059).
+NOGIT_DIR="$TEST_TMP/nogit/empty"
+mkdir -p "$NOGIT_DIR"
+hmf_nogit() { # args... — git 밖·manifest 없는 폴더에서 --root 없이 부른다
+  ( cd "$NOGIT_DIR" && GIT_CEILING_DIRECTORIES="$TEST_TMP/nogit" "$HMF" "$@" )
+}
+code=0; hmf_nogit validate >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "no --root outside a repository"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness manifest not found" "no --root outside a repository reports the missing manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "no --root outside a repository prints usage"
 code=0; "$HMF" validate --root "$TEST_TMP/nowhere" >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
 assert_eq 2 "$code" "missing manifest"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "missing manifest prints usage"
@@ -214,8 +222,8 @@ assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.policy_
 code=0; "$HMF" product-repo --root "$PR_LINK_ROOT" --path a >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
 assert_eq 2 "$code" "product-repo with --path"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "product-repo --path prints usage"
-code=0; "$HMF" product-repo >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
-assert_eq 2 "$code" "product-repo without --root"
+code=0; hmf_nogit product-repo >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "product-repo without --root outside a repository"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "product-repo" "usage lists product-repo"
 pass "product-repo exits 1 on invalid manifest and 2 on usage errors"
 
@@ -342,8 +350,8 @@ pass "product kind accepts plain design_system.rules"
 code=0; "$HMF" design-system --root "$DS_ROOT" --path a >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
 assert_eq 2 "$code" "design-system with --path"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "design-system --path prints usage"
-code=0; "$HMF" design-system >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
-assert_eq 2 "$code" "design-system without --root"
+code=0; hmf_nogit design-system >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "design-system without --root outside a repository"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "design-system" "usage lists design-system"
 BAD_DS_ROOT="$(hmf_project bad-ds '{"design_system":{}}')"
 hmf_design_system "$BAD_DS_ROOT"
@@ -450,8 +458,8 @@ UXW_BAD_ROOT="$(hmf_project uxw-bad '{"ux_writing":{}}')"
 hmf_ux_writing "$UXW_BAD_ROOT"
 assert_eq 1 "$hmf_code" "ux-writing on invalid manifest"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: ux_writing" "ux-writing names the violation"
-code=0; "$HMF" ux-writing >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
-assert_eq 2 "$code" "ux-writing without --root"
+code=0; hmf_nogit ux-writing >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "ux-writing without --root outside a repository"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "ux-writing" "usage lists ux-writing"
 UXW_PRODUCT_ROOT="$(hmf_project uxw-product '{"kind":"product","ux_writing":{"rules":"ux-writing/b2c.md"}}')"
 "$HMF" validate --root "$UXW_PRODUCT_ROOT" || fail "product kind accepts plain ux_writing.rules"
@@ -587,8 +595,8 @@ assert_eq "0||" "$hmf_code|$(cat "$TEST_TMP/hmf.out")|$(cat "$TEST_TMP/hmf.err")
 hmf_related_repos "$(hmf_project rr-bad '{"related_repos":[{"name":"acme-api"}]}')"
 assert_eq 1 "$hmf_code" "related-repos on invalid manifest"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: related_repos[0].path" "related-repos names the violation"
-code=0; "$HMF" related-repos >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
-assert_eq 2 "$code" "related-repos without --root"
+code=0; hmf_nogit related-repos >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "related-repos without --root outside a repository"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "related-repos" "usage lists related-repos"
 pass "related-repos is silent without the field and exits 1 on invalid manifest (#970)"
 
@@ -686,8 +694,8 @@ code=0; "$HMF" design-system --root "$SURF_ROOT" --surface "" >/dev/null 2>&1 ||
 assert_eq 2 "$code" "design-system --surface with an empty value"
 code=0; "$HMF" design-surfaces --root "$SURF_ROOT" --surface admin >/dev/null 2>&1 || code=$?
 assert_eq 2 "$code" "design-surfaces --surface"
-code=0; "$HMF" design-surfaces >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
-assert_eq 2 "$code" "design-surfaces without --root"
+code=0; hmf_nogit design-surfaces >/dev/null 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 2 "$code" "design-surfaces without --root outside a repository"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "design-surfaces" "usage lists design-surfaces"
 assert_contains "$(cat "$TEST_TMP/hmf.err")" "--surface" "usage lists --surface"
 pass "design-system --surface argument handling (#1033)"
@@ -705,5 +713,46 @@ assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product_repo.path:" 
 hmf_surface "$SURF_PR_ROOT" plain
 assert_eq "0|" "$hmf_code|$(cat "$TEST_TMP/hmf.err")" "inherited plain rules does not warn"
 pass "surfaces-only manifest and surface product_repo rules warning (#1033)"
+
+# #1059 --root 없이 부르면 cwd의 git 최상위(링크된 worktree 포함, 하위 폴더에서도)를 root로 쓴다. 같은 위치의 --root . 결과와 같아야 한다.
+# 위치 하나에서 세 호출의 stdout·exit를 --root 유무로 비교한다(stderr 경로 표기는 절대 경로로 달라져 비교하지 않는다). --root . 쪽이 exit 0·비어 있지 않아야 비교가 공허하지 않다.
+hmf_same_without_root() { # dir label
+  local sub rc_a rc_b out_a out_b
+  for sub in "design-system --surface admin" "design-system" "design-surfaces"; do
+    # shellcheck disable=SC2086  # 하위 명령과 옵션을 단어로 나눈다
+    out_a="$(cd "$1" && "$HMF" $sub --root . 2>/dev/null)" && rc_a=0 || rc_a=$?
+    # shellcheck disable=SC2086
+    out_b="$(cd "$1" && "$HMF" $sub 2>/dev/null)" && rc_b=0 || rc_b=$?
+    assert_eq 0 "$rc_a" "$2: $sub --root . exit"
+    [[ -n "$out_a" ]] || fail "$2: $sub --root . prints something"
+    assert_eq "$rc_a|$out_a" "$rc_b|$out_b" "$2: $sub without --root matches --root ."
+  done
+}
+GIT_ROOT_REPO="$TEST_TMP/hmf-gitroot"
+make_repo "$GIT_ROOT_REPO"
+mkdir -p "$GIT_ROOT_REPO/.ai-harness"
+printf '%s\n' "$SURF_JSON" >"$GIT_ROOT_REPO/.ai-harness/harness.json"
+git -C "$GIT_ROOT_REPO" add .ai-harness/harness.json
+git -C "$GIT_ROOT_REPO" commit -q -m manifest
+hmf_same_without_root "$GIT_ROOT_REPO" "repo root"
+pass "no --root at a repository root equals --root . (#1059)"
+
+# #1059 링크된 worktree 루트에서도 같다.
+GIT_ROOT_WT="$TEST_TMP/hmf-gitroot-wt"
+git -C "$GIT_ROOT_REPO" worktree add -q -b hmf-gitroot-br "$GIT_ROOT_WT"
+hmf_same_without_root "$GIT_ROOT_WT" "linked worktree"
+pass "no --root at a linked worktree root equals --root . (#1059)"
+
+# #1059 저장소 하위 폴더에서 --root 없이 부르면 루트 manifest를 찾아 루트의 --root . 결과와 같다.
+mkdir -p "$GIT_ROOT_REPO/sub/dir"
+for sub in "design-surfaces" "design-system --surface admin"; do
+  # shellcheck disable=SC2086
+  out_a="$(cd "$GIT_ROOT_REPO" && "$HMF" $sub --root . 2>/dev/null)" || fail "subdir: $sub --root . at root"
+  # shellcheck disable=SC2086
+  out_b="$(cd "$GIT_ROOT_REPO/sub/dir" && "$HMF" $sub 2>/dev/null)" && rc_b=0 || rc_b=$?
+  assert_eq 0 "$rc_b" "subdir: $sub without --root exit"
+  assert_eq "$out_a" "$out_b" "subdir: $sub without --root finds the root manifest"
+done
+pass "no --root in a subdirectory finds the root manifest (#1059)"
 
 finish_tests

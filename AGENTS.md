@@ -63,7 +63,7 @@ npx --yes shellcheck -S style -x scripts/*.sh scripts/board/*.sh tests/*.sh   # 
 scripts/release-prep.sh --check                                               # 버전 네 곳 정합성
 ```
 
-검사 명령(Brief의 `checks`·`final_checks`)에는 `-j`를 적지 않는다 — 러너가 넘기는 `HM_TEST_JOBS`를 `-j`가 덮는다. 러너 밖에서 사람이 직접 칠 때 직렬은 `-j 1`, 동시 실행 수를 직접 고르려면 `-j N`(예: `-j 2`)을 붙인다. CI는 `-j` 대신 matrix 샤드(`--shard i/4`)로 나눠 돈다(`.github/workflows/test.yml`).
+검사 명령(Brief의 `checks`·`final_checks`)에는 `-j`를 적지 않는다 — 러너가 넘기는 `HM_TEST_JOBS`를 `-j`가 덮는다. 러너 밖에서 사람이 직접 칠 때 직렬은 `-j 1`, 동시 실행 수를 직접 고르려면 `-j N`(예: `-j 2`)을 붙인다. CI는 `-j` 대신 matrix 샤드(`--shard i/5`)로 나눠 돈다(`.github/workflows/test.yml`).
 
 ## Git
 

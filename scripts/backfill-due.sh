@@ -2,8 +2,9 @@
 # 수집·정리·자동 harvest의 단일 진입점. 에이전트 hook(SessionStart, 응답마다 Stop → tick.sh)이 부른다 —
 # OS 스케줄러에 기대지 않아 macOS·Linux·Windows(WSL)와 Claude Code·Codex에서 똑같이 돈다.
 # 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위로
-# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → (LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정 → 이슈 감시 큐)
-# → 릴리스 정보 갱신을 한 번에 돈다.
+# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → 이슈 감시 큐(LLM 단계) → 자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신을 돌고,
+# worker lock을 놓은 뒤 sweep 레인(LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정)을 별도 lock으로 돈다.
+# 느린 sweep이 같은 회차·다음 회차의 이슈 감시 큐를 막지 않는다(#1050). 레인이 아직 돌고 있으면 다음 회차는 레인만 건너뛴다.
 # LLM 단계는 사용자 활동과 상관없이 돈다(사용량 한도 직후엔 휴지). HM_IDLE_MINUTES를 두면 쉬는 동안만 돈다.
 # 무인 실행 lock은 종류별(harvest·sync / autofix / 이슈 감시)이라, 한 종류가 돌고 있어도 다른 종류는 띄운다.
 # 여러 호출이 겹쳐도 주기 판정과 lock을 공유하므로 한 번만 돈다.
@@ -17,6 +18,8 @@ INTERVAL_MINUTES="$(hm_auto_interval_minutes)"
 (( INTERVAL_MINUTES > 0 )) || exit 0
 COLLECT_MINUTES="$(hm_collect_interval_minutes)"
 LOCK_DIR="$HM_DATA_DIR/.backfill-due.lock"
+# 정기 sweep 레인(정리·harvest·sync·autofix) lock. worker lock과 따로 둬 sweep이 길어도 다음 회차가 막히지 않는다(#1050).
+SWEEP_LOCK_DIR="$HM_DATA_DIR/.backfill-sweep.lock"
 # 회차 시작 시각(epoch). 없으면(이전 버전) 마지막 backfill 시각으로 판정한다.
 TICK_FILE="$HM_DATA_DIR/.auto-tick-at"
 
@@ -81,17 +84,16 @@ if [[ "${1:-}" == "--worker" ]]; then
     nice -n 10 "$DIR/backfill.sh" >/dev/null 2>&1 || true
   fi
   # LLM 단계는 새로 회수된 세션까지 반영된 뒤 돈다.
+  llm_ready=0
   if [[ "${HM_DIGEST:-0}" != "1" && "${HM_HARVEST_AUTO:-0}" != "1" && "${HM_SYNC_AUTO:-0}" != "1" && "${HM_AUTOFIX_AUTO:-0}" != "1" && "${HM_ISSUE_AUTO:-0}" != "1" ]]; then
     schedule_log off
   elif llm_steps_ready; then
     schedule_log ran
+    llm_ready=1
     # 이 회차에서 무인 실행이 로그인 만료로 실패하면 뒤 단계(자동 수정)는 띄우지 않는다(#315).
     export HM_LLM_TICK_STARTED_AT="$WORKER_STARTED_AT"
-    [[ "${HM_DIGEST:-0}" == "1" ]] && { nice -n 10 "$DIR/digest.sh" run >/dev/null 2>&1 || true; }
-    "$DIR/harvest-auto.sh" sweep >/dev/null 2>&1 || true
-    # 모니터링 기반 자동 수정: 검증(LLM 없음) 뒤, 무인 실행이 비어 있으면 새 에러 1건을 고친다.
-    "$DIR/autofix-auto.sh" sweep >/dev/null 2>&1 || true
     # 이슈 감시 큐: 진행 중 런·PR 동기화 뒤 새 이슈를 판정하고, 무인 실행이 비어 있으면 큐에서 1건을 띄운다.
+    # sweep보다 먼저 돌아 sweep 소요 시간에 묶이지 않는다(#1050).
     [[ "${HM_ISSUE_AUTO:-0}" != "1" ]] || "$DIR/issue-auto.sh" run >/dev/null 2>&1 || true
   else
     schedule_log skipped "$SKIP_REASON"
@@ -103,6 +105,18 @@ if [[ "${1:-}" == "--worker" ]]; then
   # 이슈 감시 큐의 PR 동기화(병합된 이슈 닫기·병합 뒤 검증)도 LLM이 없어 한도 휴지 중에도 매 회차 돈다(#838). run과 같은 tick lock이다.
   [[ "${HM_ISSUE_AUTO:-0}" != "1" ]] || "$DIR/issue-auto.sh" sync >/dev/null 2>&1 || true
   "$DIR/check-update.sh" refresh >/dev/null 2>&1 || true
+  # sweep 레인: worker lock을 놓아 다음 회차가 이슈 감시 큐를 돌 수 있게 하고, 정기 sweep끼리는 레인 lock으로 겹치지 않게 한다.
+  # 앞 회차 레인이 아직 돌고 있으면 이번 회차 sweep은 건너뛴다. 종류별 lock(harvest·sync / autofix)은 각 sweep이 따로 잡는다.
+  hm_release_lock "$LOCK_DIR"
+  trap - EXIT
+  (( llm_ready == 1 )) || exit 0
+  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" ]] || exit 0
+  hm_acquire_lock "$SWEEP_LOCK_DIR" 1 || exit 0
+  trap 'hm_release_lock "$SWEEP_LOCK_DIR"' EXIT
+  [[ "${HM_DIGEST:-0}" == "1" ]] && { nice -n 10 "$DIR/digest.sh" run >/dev/null 2>&1 || true; }
+  "$DIR/harvest-auto.sh" sweep >/dev/null 2>&1 || true
+  # 모니터링 기반 자동 수정: 검증(LLM 없음) 뒤, 무인 실행이 비어 있으면 새 에러 1건을 고친다.
+  "$DIR/autofix-auto.sh" sweep >/dev/null 2>&1 || true
   exit 0
 fi
 

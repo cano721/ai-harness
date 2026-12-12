@@ -313,6 +313,17 @@ assert_eq "|## v1.2.3 (2026-01-01)" "$(grep -B1 '^## v1.2.3 ' "$FRAG/CHANGELOG.m
 if compgen -G "$FRAG/changelog.d/*.md" >/dev/null; then
   fail "released fragments should be deleted"
 fi
+
+# #1108: 사용자가 LC_ALL로 한글 정렬 규칙을 고정해 둬도 절 제목은 바이트 비교로 가른다
+# (macOS 27 en_US.UTF-8은 서로 다른 한글 문자열을 같게 비교해 모든 조각이 "버그 수정"으로 갔다).
+FRAG_LC="$TEST_TMP/release-fragments-lc"
+make_fragment_fixture "$FRAG_LC"
+printf '# Changelog\n\n## Unreleased\n\n## v1.2.3 (2026-01-01)\n### 새 기능\n\n- 이전 릴리스.\n' >"$FRAG_LC/CHANGELOG.md"
+printf '### 동작 변경\n\n- 삼백 변경. (#300)\n\n### 새 기능\n\n- 삼백 기능. (#300)\n' >"$FRAG_LC/changelog.d/300-c.md"
+LC_ALL=en_US.UTF-8 "$ROOT/scripts/release-prep.sh" 1.3.0 --date 2026-02-02 --root "$FRAG_LC" >/dev/null 2>&1 || fail "release-prep should merge fragments under a UTF-8 LC_ALL"
+FRAG_LC_SECTION="$(awk '/^## v1\.3\.0 /{inside=1; next} inside && /^## /{exit} inside' "$FRAG_LC/CHANGELOG.md")"
+assert_eq "### 새 기능|- 삼백 기능. (#300)|### 동작 변경|- 삼백 변경. (#300)" \
+  "$(printf '%s\n' "$FRAG_LC_SECTION" | grep -E '^(### |- )' | paste -sd '|' -)" "headings keep their own entries under a UTF-8 LC_ALL"
 FRAG_NOTES="$("$ROOT/scripts/changelog-section.sh" 1.3.0 "$FRAG/CHANGELOG.md")"
 assert_eq "### 업데이트 후 해야 할 일" "$(printf '%s\n' "$FRAG_NOTES" | head -1)" "changelog-section.sh extracts the merged section"
 FRAG_PARSED="$(cd "$ROOT/scripts/board" && python3 -I -c '
