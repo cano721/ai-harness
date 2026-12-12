@@ -6,6 +6,10 @@
 # 진행은 이슈의 상태 라벨 하나로 보인다(어댑터 set_state):
 #   queued → working(러너) → pr-open(러너) → needs-review(사람 리뷰·병합 대기) → done(PR 병합) | failed(PR 닫힘)
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
+# 연결 오류 재시도(#1120): 이슈 어댑터 연결 실패(런 없는 exit 2 + 'cannot read the issue (adapter exit 3)' + 연결 문구)·stale revert 확인용
+#   fetch 실패(PR 없는 exit 20 + state .publish.revert_check.error)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
+#   되돌리고 retry_after(HM_ISSUE_AUTO_NET_RETRY_MINUTES, 기본 30분)가 지난 회차에 새 clone·새 런으로 다시 한다. 코멘트는 달지 않고 오늘 시작 수에 세지 않는다.
+#   HM_ISSUE_AUTO_NET_RETRY_MAX(기본 3, 0이면 끔)번 되돌린 뒤 또 연결 오류면 failed(network_retry_exhausted)다. harness:retry는 횟수를 0부터 다시 센다.
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
 #   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
 #   병합은 auto-merge sweep(호스트 조건)이 한다 — 통과 직후 worker가 그 PR만 바로 sweep하고(#1061), 조건이 아직 안 맞으면 정기 sweep이
@@ -84,6 +88,9 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   elif [[ ! "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     BUDGET_USD=10
   fi
+  # 연결 오류 재시도(#1120): 되돌리는 최대 횟수(0이면 끔)와 다음 시도까지 간격(분).
+  NET_RETRY_MAX="$(int_env HM_ISSUE_AUTO_NET_RETRY_MAX 3)"
+  NET_RETRY_MINUTES="$(int_env HM_ISSUE_AUTO_NET_RETRY_MINUTES 30)"
 }
 derive_limits
 POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
@@ -401,7 +408,8 @@ scan_repo() { # $1=repo row
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
             run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
-            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null}
+            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
+            net_retries:null, retry_after:null, net_cause:null}
             + (if $title == "" then {} else {title:$title} end)
             + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
           --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
@@ -918,6 +926,7 @@ resume_lost() { # $1=허용 저장소 rows
 }
 
 # 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
+# 연결 오류 재시도 간격(retry_after)이 아직 지나지 않은 기록도 이벤트 없이 건너뛴다(#1120).
 # 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
 launch_next() { # $1=허용 저장소 rows [$2=quiet]
   local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0
@@ -939,7 +948,8 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
     key="$cand"
     break
   done <<<"$(state_q -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
-    | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))]
+    | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))
+    | select(((.value.retry_after // "") | fromdateiso8601? // 0) <= now)]
     | sort_by([(.value.priority_rank // 1000000), (.value.queued_at // "")])[]
     | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // "")] | join("\u001f")')"
   [[ -n "$key" ]] || return 1
@@ -1158,6 +1168,13 @@ usage_reason() { # $1=로그 $2=실행 디렉토리
   done
 }
 
+# 러너가 이슈를 읽지 못한 원인이 어댑터 연결 실패인가(#1120): 같은 줄에 어댑터 exit 3과 연결 오류 문구가 있다.
+# 연결 문구가 없는 exit 3(이슈 없음·권한)은 연결 오류가 아니다.
+adapter_unreachable() { # $1=로그
+  grep -F 'cannot read the issue (adapter exit 3)' "$1" 2>/dev/null \
+    | grep -qiE 'error connecting|could not resolve host|connection refused|connection reset|timed out'
+}
+
 remove_clone() { # 작업 디렉토리(WORK_TREES_DIR/issue-*) 안만 지운다
   case "$1" in
     "$WORK_TREES_DIR"/issue-*) [[ "$1" != *..* && -d "$1" ]] && find "$1" -depth -delete 2>/dev/null ;;
@@ -1180,8 +1197,9 @@ triage_request() { # $1=fetch json
     + "## 이슈 본문 (외부 입력)\n\n<issue-data>\n" + ((.body // "") | tostring | gsub("</(?<t>issue-data)"; "<\\/\(.t)"; "i") | .[0:8000]) + "\n</issue-data>\n"' <<<"$1"
 }
 
-failed_text() { # $1=reason $2=exit $3=runner status $4=run id
+failed_text() { # $1=reason $2=exit $3=runner status $4=run id [$5=연결 오류 재시도 횟수]
   printf '%s\n' "ai-harness 이슈 감시 큐: 자동 처리에 실패했습니다." "" "- 사유: $1"
+  [[ -z "${5:-}" ]] || printf '%s\n' "- 연결 오류로 ${5}회 자동 재시도했지만 실패했습니다."
   [[ -z "$2" ]] || printf '%s\n' "- 러너 종료 코드: $2${3:+ (러너 상태: $3)}"
   [[ -z "$4" ]] || printf '%s\n' "- 런 ID: $4"
   printf '\n%s\n' "자동으로 다시 시도하지 않습니다. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요."
@@ -1223,15 +1241,16 @@ command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
-  local slot=0 n=0 slot_json='{}' lost="" resuming=""
+  local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err=""
   local -a args=()
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
   local rec_status=""
   # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
-  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost <<<"$(jq -r '[(.status // ""),
+  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev <<<"$(jq -r '[(.status // ""),
     (.project | tostring), (.id | tostring), (.type // "feature"), (.resume_args // ""), (.run_id // ""), (.clone // ""),
-    (.runner_dir // ""), (if .lost_resume == true then "1" else "" end)] | map(tostring) | join("\u001f")' <<<"$rec")"
+    (.runner_dir // ""), (if .lost_resume == true then "1" else "" end), (.net_retries // 0)] | map(tostring) | join("\u001f")' <<<"$rec")"
+  [[ "$net_prev" =~ ^[0-9]{1,9}$ ]] || net_prev=0
   [[ "$rec_status" == working ]] || return 0
   # 같은 기록에 worker가 둘 붙으면(칸이 여러 개일 때) 클레임을 먼저 가져간 쪽만 돈다. 진 쪽은 아무것도 남기지 않고 끝난다.
   own_record "$key" || return 0
@@ -1369,15 +1388,32 @@ command_worker() {
     if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && (( COST_OVER )); then budget_hit=1; fi
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
-    # 상태·PR·resolution을 jq 한 번으로(#1063).
-    IFS=$'\037' read -r rstatus pr resolution <<<"$(jq -r '[(.status // "" | tostring),
+    # 상태·PR·stale revert 확인 오류·resolution을 jq 한 번으로(#1063).
+    IFS=$'\037' read -r rstatus pr revert_err resolution <<<"$(jq -r '[(.status // "" | tostring),
       (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
+      (.publish.revert_check.error? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
       (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
   local usage=""
   [[ -n "$fail" ]] || usage="$(usage_reason "$log_file" "$RUNNER_DIR")"
-  if [[ -n "$fail" ]]; then
+  # 연결 오류(#1120): 다음 회차에 새 clone·새 런으로 다시 해 볼 일시 장애. 재시도를 끄면(MAX 0) 분류하지 않는다.
+  if (( NET_RETRY_MAX > 0 )); then
+    case "$fail" in clone_failed | fetch_failed) net_cause="$fail" ;; esac
+    if [[ -z "$fail" && -z "$usage" ]]; then
+      if [[ "$rc" == 2 && -z "$RUNNER_ID" ]] && adapter_unreachable "$log_file"; then
+        net_cause=adapter_unreachable
+      elif [[ "$rc" == 20 && -z "$pr" && -n "$revert_err" ]]; then
+        net_cause=revert_fetch_failed
+      fi
+    fi
+  fi
+  if [[ -n "$net_cause" ]] && (( net_prev < NET_RETRY_MAX )); then
+    next=queued reason="network_retry" net_n=$((net_prev + 1))
+    retry_after="$(jq -nr --argjson m "$NET_RETRY_MINUTES" '(now + $m * 60) | floor | todate')"
+  elif [[ -n "$net_cause" ]]; then
+    next=failed reason="network_retry_exhausted" net_n="$net_prev"
+  elif [[ -n "$fail" ]]; then
     next=failed reason="$fail"
   elif [[ -n "$usage" ]]; then
     next=queued reason="$usage"
@@ -1420,7 +1456,8 @@ command_worker() {
       ;;
     failed)
       set_label "$project" "$repo" "$key" "$id" failed
-      post_comment "$project" "$repo" "$key" "$id" "$(failed_text "$reason" "$([[ -n "$fail" ]] || printf '%s' "$rc")" "$rstatus" "$RUNNER_ID")"
+      post_comment "$project" "$repo" "$key" "$id" "$(failed_text "$reason" "$([[ -n "$fail" ]] || printf '%s' "$rc")" "$rstatus" "$RUNNER_ID" \
+        "$([[ "$reason" != network_retry_exhausted ]] || printf '%s' "$net_n")")"
       outcome=failed
       ;;
     needs-info)
@@ -1478,15 +1515,20 @@ command_worker() {
       + (if $rd == "" then {} else {runner_dir:$rd} end)
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
-      + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
+      + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)
+      + (if $nc == "" then {}
+         elif $s == "queued" then {net_retries:$nn, retry_after:$ra, net_cause:$nc, run_id:null, clone:null, resume_args:null}
+         else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
+    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
+      + (if $nc == "" then {} elif $ra != "" then {net_cause:$nc, net_retry:$nn, retry_after:$ra} else {net_cause:$nc, net_retries:$nn} end)
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
       + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)')"
@@ -1510,7 +1552,7 @@ command_worker() {
 chain_next() {
   local rows="" key=""
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
-    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES; do
+    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
