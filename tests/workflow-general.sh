@@ -243,6 +243,12 @@ INIT="$(<"$ROOT/skills/harness-init/SKILL.md")" AGENTS="$(<"$ROOT/AGENTS.md")"
 {
   assert_contains "$INIT" '위 일곱 워크플로의 진입점 14개' "harness-init counts the general entry points"
   assert_contains "$INIT" '| maintainer | `gpt-5.6-terra`, `medium` | `sonnet` |' "harness-init maps the maintainer model"
+  # developer가 없는 기획 저장소에서도 README와 규칙 문서 폴더에 담당이 있어야 한다.
+  MAINTAINER_SCOPE="$(grep -A1 -F -- '- **maintainer 페르소나**' <<<"$INIT" | tail -n 1)"
+  assert_contains "$MAINTAINER_SCOPE" '루트 규칙 문서(`AGENTS.md`·`CLAUDE.md`·README)' "the maintainer default scope covers the root README"
+  assert_contains "$MAINTAINER_SCOPE" '저장소가 지정한 규칙 문서 폴더' "the maintainer default scope covers the rule document folders"
+  assert_contains "$MAINTAINER_SCOPE" '`git mv`' "the maintainer default scope covers moves"
+  assert_contains "$MAINTAINER_SCOPE" '다른 페르소나 범위와 겹치면 그 페르소나에 남긴다' "an overlapping path stays with the other persona"
   assert_contains "$INIT" '**작은 일 기준**' "harness-init writes the small-change rule"
   assert_contains "$INIT" '**general·maintainer 점검**' "sync only proposes the protected files"
   assert_contains "$AGENTS" '| `/general` | 프로젝트 로컬 |' "AGENTS.md lists /general"

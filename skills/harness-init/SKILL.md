@@ -270,7 +270,7 @@ CLAUDE.md                    # Claude 또는 둘 다를 선택했을 때만; 내
   - Red diff나 mutation 증거(동작 깨기 편집 1회의 실패 diff)가 보고·커밋 본문에 없다.
 - 페르소나 write scope는 좁게 (test-engineer는 테스트 디렉토리만 등). 경로는 **실측 모듈 구조**로 쓴다 — 멀티모듈이면 루트 `src/**`가 아니라 `<module>/src/main/**`·`<module>/src/test/**`처럼. 생성 뒤 각 패턴이 저장소 파일에 하나 이상 매칭되는지 확인한다. 매칭이 없는 범위는 역할을 아무 일도 못 하게 만들거나, 우회 편집을 낳는다
 - **maintainer 페르소나** (#1019, 코드·기획 저장소 모두 `standard`면 만든다): 규칙 문서와 저장소 구조를 맡는다. 규칙의 단일 출처인 `.ai-harness/agents/maintainer.md`에 아래를 실측으로 채운다.
-  - 기본 쓰기 범위: 루트 규칙 문서(`AGENTS.md`·`CLAUDE.md`), `.claude/` 설정, 관리 생성물이 아닌 프로젝트 스킬, 그리고 다른 역할이 맡지 않은 폴더 구조·저장소 설정 파일. 실제로 있는 파일만 적고, 다른 페르소나 범위와 겹치면 그 페르소나에 남긴다.
+  - 기본 쓰기 범위: 루트 규칙 문서(`AGENTS.md`·`CLAUDE.md`·README), 저장소가 지정한 규칙 문서 폴더(AGENTS.md·README가 규칙 문서 위치로 가리키는 폴더를 실측), `.claude/` 설정, 관리 생성물이 아닌 프로젝트 스킬, 그리고 다른 역할이 맡지 않은 폴더 구조·저장소 설정 파일. 이 범위 안의 `git mv`(폴더·파일 이동)도 맡는다. 실제로 있는 파일만 적고, 다른 페르소나 범위와 겹치면 그 페르소나에 남긴다(예: developer 범위에 README가 있으면 developer. developer가 없는 기획 저장소면 maintainer).
   - 금지 경로: `code_paths`의 코드와 테스트(developer·test-engineer), `.ai-harness/docs/`(docs-updater), manifest `managed_files`에 든 관리 생성물(템플릿·sync가 바꾼다), 기획 산출물(`product.policy_glob` 등 정책·PRD·스토리 폴더). 이 경로가 바뀌어야 하면 고치지 않고 담당 역할로 넘긴다.
   - 규칙: 이름을 옮기거나 지우면 옛 이름을 저장소 전체에서 먼저 찾고, 남기는 참조에는 이유를 적는다. 새 동작을 섞지 않는다. 관리자 검토가 필요한 경로(CODEOWNERS 등에서 실측)를 바꾸면 보고에 적는다.
 - settings.json allowlist는 read-only·빌드·테스트 명령만. deny에 force push
