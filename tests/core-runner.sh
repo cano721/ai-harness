@@ -169,10 +169,11 @@ pass "run.sh --shard balances shards by the recorded area times"
 
 # CI는 lint job과 shard matrix 샤드로 나뉜다: matrix shard 목록은 1..N이고 run.sh --shard가 같은 N을 쓴다. (#556)
 CI_YML="$ROOT/.github/workflows/test.yml"
-shard_line="$(grep -E -- '--shard \$\{\{ *matrix\.shard *\}\}/[0-9]+' "$CI_YML" || true)"
+shard_job="$(sed -n '/^  shard:/,/^  [a-z]/p' "$CI_YML")"
+shard_line="$(grep -E -- '--shard \$\{\{ *matrix\.shard *\}\}/[0-9]+' <<<"$shard_job" || true)"
 [[ -n "$shard_line" ]] || fail "test.yml runs run.sh --shard \${{ matrix.shard }}/N"
 shard_n="$(sed -E 's/.*\}\}\/([0-9]+).*/\1/' <<<"$shard_line")"
-matrix_list="$(sed -nE 's/^[[:space:]]*shard:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' "$CI_YML" | tr -d ' ')"
+matrix_list="$(sed -nE 's/^[[:space:]]*shard:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' <<<"$shard_job" | tr -d ' ')"
 assert_eq "$(seq -s, 1 "$shard_n" | sed 's/,$//')" "$matrix_list" "matrix shard list is 1..N"
 lint_job="$(sed -n '/^  lint:/,/^  [a-z]/p' "$CI_YML")"
 assert_contains "$lint_job" "bash -n" "the lint job checks bash syntax"
@@ -204,6 +205,28 @@ sc_rc=0
 (cd "$ROOT" && SC_LOG="$TEST_TMP/sc-fail.log" SC_FAIL_FILE="tests/core-runner.sh" PATH="$SC_STUB:$PATH" bash -c "$sc_run") >/dev/null 2>&1 || sc_rc=$?
 [[ "$sc_rc" != 0 ]] || fail "the ShellCheck step fails when one file fails"
 pass "CI ShellCheck runs per file in parallel with the same targets and level"
+
+# macOS 잡은 시스템 /bin/bash(3.2)로 전체 회귀를 part matrix 샤드로 돈다. PATH의 bash도 /bin/bash 심으로 고정하고
+# BASH_VERSINFO로 3.2가 아니면 바로 실패해, Homebrew bash로 조용히 도는 일을 막는다. (#1029)
+macos_job="$(sed -n '/^  macos:/,/^  [a-z]/p' "$CI_YML")"
+[[ -n "$macos_job" ]] || fail "test.yml has a macos job"
+assert_contains "$macos_job" "runs-on: macos-latest" "the macos job runs on macos-latest"
+assert_contains "$macos_job" "/bin/bash --noprofile --norc" "the macos job's step shell is /bin/bash"
+assert_contains "$macos_job" "/bin/bash --version" "the macos job prints the system bash version"
+assert_contains "$macos_job" 'ln -sf /bin/bash' "the macos job shims bash to /bin/bash"
+assert_contains "$macos_job" 'GITHUB_PATH' "the macos job puts the bash shim on PATH"
+# Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
+assert_contains "$macos_job" 'ln -sf /usr/bin/jq' "the macos job pins jq to the system /usr/bin/jq"
+assert_contains "$macos_job" 'BASH_VERSINFO' "the macos job fails unless bash is 3.x"
+assert_contains "$macos_job" "timeout-minutes" "the macos job has a timeout"
+macos_line="$(grep -E -- '/bin/bash tests/run\.sh --shard \$\{\{ *matrix\.part *\}\}/[0-9]+' <<<"$macos_job" || true)"
+[[ -n "$macos_line" ]] || fail "the macos job runs /bin/bash tests/run.sh --shard \${{ matrix.part }}/N"
+macos_n="$(sed -E 's/.*\}\}\/([0-9]+).*/\1/' <<<"$macos_line")"
+macos_list="$(sed -nE 's/^[[:space:]]*part:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' <<<"$macos_job" | tr -d ' ')"
+assert_eq "$(seq -s, 1 "$macos_n" | sed 's/,$//')" "$macos_list" "macos matrix part list is 1..N"
+macos_agg="$(sed -n '/^  test:/,/^  [a-z]/p' "$CI_YML" | sed -nE 's/^    needs:[[:space:]]*\[(.*)\][[:space:]]*$/\1/p' | tr -d ' ')"
+[[ ",$macos_agg," == *",macos,"* ]] || fail "the test job needs macos (needs=[$macos_agg])"
+pass "CI runs the full regression on macOS with system bash 3.2 in part shards (#1029)"
 
 # 브랜치 보호의 필수 체크는 집계 job `test` 하나다: matrix job은 `test`가 아니고, `test`는 if: always()로
 # 워크플로의 다른 모든 job을 needs로 묶어 success가 아닌 결과를 실패로 본다. (#572)

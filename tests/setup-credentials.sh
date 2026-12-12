@@ -223,7 +223,7 @@ set -e
 
 # register.py --pk-cmd/--sk-cmd: 명령으로 키를 받아 리전을 확인하고 명령과 host만 저장한다. 다른 방식의 기존 값은 지운다.
 cat >"$LF_T/server.py" <<'PY'
-import http.server, os, sys
+import http.server, os, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         ok = self.path == "/api/public/projects" and self.headers.get("Authorization", "").startswith("Basic ")
@@ -233,7 +233,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'{"data":[{"id":"p","name":"Stub"}]}' if ok else b'{}')
     def log_message(self, *a):
         pass
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
+class S(http.server.HTTPServer):
+    # server_bind의 socket.getfqdn(역방향 DNS)이 macOS CI에서 아래 10초 대기를 넘긴다(#1029)
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+s = S(("127.0.0.1", 0), H)
 with open(sys.argv[1] + ".tmp", "w") as f:
     f.write(str(s.server_address[1]))
 os.replace(sys.argv[1] + ".tmp", sys.argv[1])
