@@ -28,21 +28,61 @@ set -m
 # only counts as passed when it reached the final line.
 TESTS_FINISHED=0
 
+# $TEST_TMP 아래 모든 보드 서버(*/board/server.json)와 상주 호스트(*/board/host/host.json)를 끈다(#1045).
+# 호스트는 별도 세션(start_new_session)이고 명령줄에 $TEST_TMP가 없어 pkill -f로 잡히지 않는다.
+# 영역 셸의 cleanup과 영역 셸 밖 감시자(start_test_guardian)가 함께 쓴다 — 감시자는 declare -f로 이 함수를 옮겨 간다.
+reap_test_boards() {
+  local conf pid hosts="" sessions="" alive
+  [[ -d "$TEST_TMP" ]] || return 0
+  while IFS= read -r conf; do
+    pid="$(jq -r '.pid // empty' "$conf" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if [[ "$conf" == */host/host.json ]]; then
+      hosts="$hosts $pid"
+      # 호스트가 쥔 세션(가짜 claude)도 각자 세션이라 호스트가 KILL되면 남는다 — 끄기 전에 기록을 읽어 둔다
+      sessions="$sessions $(jq -r '.[]? | .pid? // empty' "${conf%/host/host.json}/residents.json" 2>/dev/null | tr '\n' ' ' || true)"
+    fi
+    kill "$pid" 2>/dev/null || true
+  done < <(find "$TEST_TMP" \( -path '*/board/server.json' -o -path '*/board/host/host.json' \) -type f 2>/dev/null)
+  [[ -n "$hosts" ]] || return 0
+  # 상주 세션 호스트는 SIGTERM 뒤 세션을 닫으며 기록을 쓴다 — 끝난 뒤 지워야 폴더가 다시 생기지 않는다
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+    alive=0
+    for pid in $hosts; do kill -0 "$pid" 2>/dev/null && alive=1; done
+    [[ "$alive" == 1 ]] || break
+    sleep 0.1
+  done
+  for pid in $hosts; do kill -KILL "$pid" 2>/dev/null || true; done
+  for pid in $sessions; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  done
+}
+
+# 영역 셸이 KILL되면 EXIT trap이 돌지 않는다(watchdog의 그룹 TERM→KILL, timeout의 KILL). 영역 셸($$)이 사라지면
+# reap_test_boards·pkill -f "$TEST_TMP"·$TEST_TMP 삭제를 대신하는 감시자를 띄운다(#1045).
+# - set -m 뒤 이중 fork: 바깥 서브셸이 자기 프로세스 그룹을 가져 영역 셸 그룹 KILL에 같이 죽지 않고,
+#   job 표에 남지 않아 인자 없는 wait를 쓰는 영역이 멈추지 않는다.
+# - 명령줄에 $TEST_TMP가 있어 정상 종료 때 cleanup의 pkill -f "$TEST_TMP"로 같이 끝난다.
+start_test_guardian() {
+  case "$TEST_TMP" in */ai-harness-tests.*) ;; *) return 0 ;; esac
+  # shellcheck disable=SC2016  # 본문은 감시자 bash가 펼친다
+  local guardian_src='TEST_TMP="$2"
+while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
+[ -d "$TEST_TMP" ] || exit 0
+trap "" TERM
+reap_test_boards
+pkill -f "$TEST_TMP" 2>/dev/null
+find "$TEST_TMP" -depth -delete 2>/dev/null
+exit 0'
+  ( bash -c "$(declare -f reap_test_boards)
+$guardian_src" ai-harness-test-guardian "$$" "$TEST_TMP" </dev/null >/dev/null 2>&1 & )
+}
+
 cleanup() {
   # 보드 테스트가 중간에 실패해도 띄운 서버를 남기지 않는다.
-  local board_pid conf
-  for conf in "$TEST_TMP/board/data/board/server.json" "$TEST_TMP/board/impact/data/board/server.json" "$TEST_TMP/board/autofix/data/board/server.json" "$TEST_TMP/board-resident/data/board/server.json" "$TEST_TMP/board-resident/data/board/host/host.json"; do
-    [[ -f "$conf" ]] || continue
-    board_pid="$(jq -r '.pid // empty' "$conf" 2>/dev/null || true)"
-    [[ "$board_pid" =~ ^[0-9]+$ ]] && kill "$board_pid" 2>/dev/null
-    if [[ "$conf" == */host/host.json && "$board_pid" =~ ^[0-9]+$ ]]; then
-      # 상주 세션 호스트는 SIGTERM 뒤 세션을 닫으며 기록을 쓴다 — 끝난 뒤 지워야 폴더가 다시 생기지 않는다
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-        kill -0 "$board_pid" 2>/dev/null || break
-        sleep 0.1
-      done
-    fi
-  done
+  reap_test_boards
   # 등록 프로세스와 영역 셸의 백그라운드 job을 직접 종료한다. Monitor mode가 job별
   # process group을 만들기 때문에 jobs에서 얻은 PID로 손자까지 포함해 끌 수 있다.
   # 일부 서버 테스트는 track_test_process를 호출하지 않으므로 jobs도 수집한다.
@@ -85,6 +125,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+start_test_guardian
 
 track_test_process() { # pid [pgid] — cleanup에서 직접 종료한다.
   local pid="$1" pgid="${2:-}"
