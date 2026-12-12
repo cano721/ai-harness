@@ -1007,9 +1007,10 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_TERMINALS "\n<terminal>" — 줄 순서는 그래프의 선언 순서라 first(...)와 같은 전이를 고른다.
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
 # MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
+# MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
-      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2)],
+      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
     (.nodes | to_entries[] | .value as $v | ["N", .key, $v.write, ($v.browser // false), ($v.network // $v.browser // false),
@@ -1018,9 +1019,9 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
-while IFS=$'\037' read -r kind a b c d e f g; do
+while IFS=$'\037' read -r kind a b c d e f g h; do
   case "$kind" in
-    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" ;;
+    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -1983,6 +1984,8 @@ guard_publish_rule() {
   prefix="$(jq -r '.branch_prefix' <<<"$GUARD_JSON")"
   printf '\n- branch must start with %s (for example %s<short-summary>); the driver refuses any other name.' "$prefix" "$prefix"
 }
+# 노드 세션의 작업 디렉터리. 비어 있으면 저장소다 — interrogate(#969)만 작업 트리 밖 관점 사본으로 바꾼다(지문 비교는 그대로 저장소를 본다).
+AGENT_CWD=""
 claude_session() { # label args... — 세션 출력은 도구 호출 줄과 result만 남긴다(stream_progress)
   local label="$1" envp=(env)
   shift
@@ -1996,7 +1999,7 @@ claude_session() { # label args... — 세션 출력은 도구 호출 줄과 res
   # 폴더별 계정 고정(#913·#1054)을 켠 사용자는 그 shim으로 띄운다 — 묶음 규칙 저장소면 물려받은 묶음 밖 CLAUDE_CONFIG_DIR 대신 묶음 계정이 들어간다.
   local bin=claude pin="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/bin/claude"
   [[ ! -x "$pin" ]] || bin="$pin"
-  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 "$bin" "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
+  (cd "${AGENT_CWD:-$REPO}" && "${envp[@]}" AI_HARNESS_HEADLESS=1 "$bin" "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
 }
 stop_run() { # reason
   local status node pid pgid child targets
@@ -2248,7 +2251,7 @@ run_agent() {
   case "$runtime" in
     codex)
       # read-only sandbox는 명령의 쓰기·네트워크를 열 수 없다. 명령을 실행하는 읽기 노드는 workspace-write로 띄우고 run_node의 지문 비교로 쓰기를 막는다.
-      local args=(exec -C "$REPO" -s "$([[ "$writable" == true || "$commands" == true ]] && echo workspace-write || echo read-only)" -o "$out")
+      local args=(exec -C "${AGENT_CWD:-$REPO}" -s "$([[ "$writable" == true || "$commands" == true ]] && echo workspace-write || echo read-only)" -o "$out")
       [[ -n "$schema" ]] && args+=(--output-schema "$schema")
       # push·PR·원격 CI 노드는 네트워크가 필요하다. workspace-write sandbox는 기본으로 네트워크를 막는다.
       [[ "$network" == true ]] && args+=(-c sandbox_workspace_write.network_access=true)
@@ -3056,11 +3059,11 @@ review_delivery_go() { # node outcome [jq-filter [jq args...]]
 
 # 리뷰 노드(review·classify·re_review)의 출구. findings·needs_user_decision·ui_scenarios는 상태에 있다.
 route_review() { # node
-  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver n_behavior reread=""
-  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부, 화면 밖 동작 검증 수(#974)를 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
-  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver n_behavior <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
+  local node="$1" n_findings n_ui needs attempts n_final diff_base deliver n_behavior iq_on reread=""
+  # 출구 판정 값과 final_gate·ui_backstop이 볼 값, review 전달 여부, 화면 밖 동작 검증 수(#974), interrogate 켜짐(#969)을 jq 한 번에 읽는다(#640). 넓은 검사가 없으면 final_gate는 상태를 보지도 쓰지도 않는다.
+  IFS=$'\037' read -r n_findings n_ui needs attempts n_final diff_base deliver n_behavior iq_on <<<"$(state_fields '(.findings | length), (.ui_scenarios // [] | length),
     (.needs_user_decision // false), .attempts, (.final_checks // [] | length), (.diff_base // .start_head), (.review_delivery.eligible // false),
-    (.behavior_checks // [] | length)')"
+    (.behavior_checks // [] | length), '"$IQ_STATE_JQ")"
   if [[ "$n_findings" -eq 0 && "$n_final" -gt 0 ]]; then
     final_gate || true
     # final_gate가 고친 상태(findings 등)로 화면 백스톱과 출구를 판정한다.
@@ -3110,7 +3113,11 @@ route_review() { # node
     go "$node" no_blocking_findings_ui_affected
   elif [[ "$deliver" == true ]] && has_edge "$node" no_blocking_findings_and_delivery; then
     review_delivery_go "$node" no_blocking_findings_and_delivery '.reviewed_tree = $t' --arg t "$(worktree_tree)"
+  elif [[ "$iq_on" == run ]] && has_edge "$node" no_blocking_findings_interrogate; then
+    # interrogate(#969)가 켜진 런은 publish 앞에서 관점별 검토를 한 번 더 거친다. 꺼졌거나 노드가 없는 그래프는 예전 전이 그대로다.
+    go "$node" no_blocking_findings_interrogate '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   else
+    [[ "$iq_on" != spent ]] || log "interrogate already ran limits.max_interrogations ($MAX_INTERROGATIONS) rounds in this run; publishing without another round"
     go "$node" no_blocking_findings '.reviewed_tree = $t' --arg t "$(worktree_tree)"
   fi
 }
@@ -3148,6 +3155,173 @@ review_output() { # out-file → 상태의 findings·needs_user_decision·unprov
         | if (.ui_scenarios | length) > 0 then .ui_scenarios_forced = false else . end else . end
     | if ($r[0].policy_proposals | type) == "array" then .policy_proposals = ($r[0].policy_proposals | map(strings | select(test("\\S")))) else . end' --slurpfile r "$1"
   [[ ! -f "$base.evidence-feedback" ]] || rm -f "$base.evidence-feedback"
+}
+
+# ---- interrogate(#969) ----
+# 위험 변경용 선택 노드. review(·ui_review)가 통과한 트리를 관점 2~3개로 나눠, 관점마다 작업 트리 밖 사본($RUN/interrogate/<회차>/p<i>)에서
+# 읽기 전용(명령 허용) 세션이 시나리오를 새로 만들어 돌린다. 러너가 finding 명령을 같은 사본에서 다시 실행해 출력이 같은 것만 repair로 보내고,
+# 재현되지 않은 것은 PR 본문의 미증명 우려($RUN/interrogate/unproven.md)로 남긴다. 켤지는 승인 때 한 번 정해 .interrogate.on에 둔다.
+INTERROGATE_ON_JQ='($io_b[0].interrogate // {}) as $io_i
+  | .interrogate = {on: (.policy.interrogate == "always" or (.policy.interrogate == "risky" and $io_i.enabled == true)),
+      mode: .policy.interrogate, enabled: ($io_i.enabled == true), reason: ($io_i.reason // "" | tostring), rounds: 0}'
+# 관점: Brief decisions 앞의 최대 2개 + diff 경로 목록 하나. 2개가 안 되면 기준 커밋 대비 회귀 관점으로 채운다(결정적이라 모델을 더 부르지 않는다).
+INTERROGATE_PERSPECTIVES_JQ='[(.decisions // [])[:2][] | select(type == "object")
+    | {kind: "decision", focus: "Decision of the approved brief: \(.question // "") -> \(.choice // ""). Rationale: \(.rationale // ""). Build a scenario that breaks if this decision is implemented wrong or only in part."}]
+  + [($paths | split("\n") | map(select(length > 0))) as $p
+    | {kind: "diff", paths: $p, focus: "Changed paths since \($base): \($p | join(", ")). Build a new scenario around these paths that a diff review could miss, and compare the behavior before the change (the base commit) with the behavior after it."}]
+  | if length < 2 then . + [{kind: "regression", focus: "Regression against the base commit \($base): run the same scenario on the base and on the change, and report any behavior that got worse."}] else . end'
+# 켜짐·회차 판정(off|run|spent). interrogate는 런마다 최대 limits.max_interrogations번 돈다 — 한도에 닿은 뒤(원격 CI 실패 수리 등)의 리뷰는 예전처럼 publish로 간다.
+[[ "$MAX_INTERROGATIONS" =~ ^[0-9]+$ ]] || MAX_INTERROGATIONS=2
+IQ_STATE_JQ="(if .interrogate.on == true then (if (.interrogate.rounds // 0) < $MAX_INTERROGATIONS then \"run\" else \"spent\" end) else \"off\" end)"
+INTERROGATE_COPIES=""
+interrogate_cleanup() { # 이 러너가 만든 관점 사본을 지운다. 노드 끝과 러너 종료(EXIT trap — 실패·중단 포함)에서 부른다
+  local d
+  [[ -n "$INTERROGATE_COPIES" ]] || return 0
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    git -C "$REPO" worktree remove --force --force "$d" >/dev/null 2>&1 || { [[ "$d" != "$RUN"/interrogate/* ]] || rm -rf "$d"; }
+  done <<<"$INTERROGATE_COPIES"
+  git -C "$REPO" worktree prune >/dev/null 2>&1 || true
+  INTERROGATE_COPIES=""
+}
+interrogate_copy() { # dir tree → 0이면 그 경로에 HEAD를 떼어 낸 worktree를 두고 tree를 펼쳤다
+  local dir="$1"
+  if [[ -e "$dir" ]]; then
+    git -C "$REPO" worktree remove --force --force "$dir" >/dev/null 2>&1 || rm -rf "$dir"
+  fi
+  git -C "$REPO" worktree prune >/dev/null 2>&1 || true
+  git -c core.hooksPath=/dev/null -C "$REPO" worktree add -q --detach "$dir" HEAD >/dev/null 2>&1 || return 1
+  INTERROGATE_COPIES+="$dir"$'\n'
+  git -C "$dir" read-tree -u --reset "$2" >/dev/null 2>&1
+}
+interrogate_reset() { # dir tree — finding을 다시 실행하기 전에 사본을 검토한 트리로 되돌린다
+  git -C "$1" read-tree -u --reset "$2" >/dev/null 2>&1 && git -C "$1" clean -fdq >/dev/null 2>&1
+}
+# run_in_group이 띄우는 그룹 리더. 명령을 사본에서 bash -c로 돌리고, 시간을 넘기면 명령을 끄고 124로 끝난다 — 그룹에 남은 자손은 run_in_group이 끈다.
+interrogate_exec() { # dir timeout-seconds command out-file
+  local pid n=0 rc=0
+  set +m
+  cd "$1" || return 1
+  env GIT_TERMINAL_PROMPT=0 bash -c "$3" >"$4" 2>&1 </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((n >= $2 * 5)); then
+      kill -TERM "$pid" 2>/dev/null || true
+      printf '[runner] timed out after %ss\n' "$2" >>"$4"
+      return 124
+    fi
+    sleep 0.2
+    n=$((n + 1))
+  done
+  wait "$pid" || rc=$?
+  return "$rc"
+}
+# 출력 비교 정규화: 사본·저장소·실행 디렉터리 경로를 자리표시로 바꾸고 CR·줄 끝 공백·앞뒤 빈 줄을 지운다. 그 밖(시각 등)은 그대로 비교한다.
+interrogate_norm() { # copy-dir → stdin을 정규화해 stdout
+  awk -v c1="$(cd "$1" 2>/dev/null && pwd -P)" -v c2="$1" -v r1="$(cd "$RUN" 2>/dev/null && pwd -P)" -v r2="$RUN" -v p1="$(cd "$REPO" 2>/dev/null && pwd -P)" -v p2="$REPO" '
+    function rep(s, f, t,   i, o) { if (f == "") return s; o = ""; while ((i = index(s, f)) > 0) { o = o substr(s, 1, i - 1) t; s = substr(s, i + length(f)) } return o s }
+    { s = $0; gsub(/\r/, "", s)
+      s = rep(rep(rep(rep(rep(rep(s, c1, "<copy>"), c2, "<copy>"), r1, "<run>"), r2, "<run>"), p1, "<repo>"), p2, "<repo>")
+      sub(/[ \t]+$/, "", s); line[NR] = s }
+    END { a = 1; while (a <= NR && line[a] == "") a++; b = NR; while (b >= a && line[b] == "") b--; for (i = a; i <= b; i++) print line[i] }'
+}
+interrogate_prompt() { # index count copy focus diff-base label
+  printf '%s\n\n' "$CONTEXT"
+  cat <<PROMPT
+You are the interrogate node, perspective $1 of $2. A code review of this change already passed; you look for defects that only show when you build and run a new scenario. Do not edit, create, or delete any file in the repository at $REPO: your working directory $3 is a disposable copy of the reviewed change (a git worktree at HEAD with the reviewed files checked out, outside the working tree). Run your commands there, and keep scratch files under $3, $RUN/$6, or a temporary directory.
+Perspective: $4
+Compare the behavior after the change with the behavior before it where that helps: the base commit is $5 (git diff $5 shows the change; git show $5:<path> prints a file as it was).
+Report a finding only for a defect you saw by running a command. For each give title (one line), command (one shell command line that runs from the copy root with bash -c, needs no network or input, finishes within a few minutes, and prints only what shows the defect: filter inside the command to keep its output short), output (that command's combined stdout and stderr, pasted verbatim), and required (what the change must do to fix it). The driver reruns every command in a fresh copy of the reviewed files and keeps a finding only when the output is the same (the paths of the copy, the repository, and the run directory aside); a finding it cannot reproduce goes into the pull request as a non-blocking unproven concern. Leave findings empty when you found none.
+Return only JSON matching the schema.
+
+PROMPT
+  brief_context
+}
+interrogate_fail() { # round reason — 관점 사본을 지우고 사람에게 넘긴다
+  interrogate_cleanup
+  go interrogate interrogate_unverified_or_limit_reached '.findings = [$iq_m] | .needs_user_decision = true | .interrogate.rounds = $iq_r' \
+    --arg iq_m "$2" --argjson iq_r "$1"
+}
+interrogate_node() {
+  local round tree diff_base paths dir label out copy rc i j k=0 cmd title req ev reason gaps focus_n
+  local verified="" v_args=() n_verified=0 n_unproven=0 timeout="${HM_INTERROGATE_TIMEOUT_SECONDS:-300}" iq_focus=() f_title=() f_cmd=() f_out=() f_req=()
+  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || timeout=300
+  IFS=$'\037' read -r round tree diff_base <<<"$(state_fields '((.interrogate.rounds // 0) + 1), (.reviewed_tree // ""), (.diff_base // .start_head)')"
+  [[ -n "$tree" ]] || tree="$(worktree_tree)"
+  dir="$RUN/interrogate/$round"
+  mkdir -p "$dir"
+  paths="$({ git -c core.quotepath=false -C "$REPO" diff --name-only "$diff_base"; git -c core.quotepath=false -C "$REPO" ls-files --others --exclude-standard; } 2>/dev/null | sort -u)"
+  { if [[ -f "$RUN/brief.json" ]]; then cat "$RUN/brief.json"; else printf '{}\n'; fi; } \
+    | jq -c --arg base "$diff_base" --arg paths "$paths" "$INTERROGATE_PERSPECTIVES_JQ" >"$dir/perspectives.json"
+  eval "$(jq -r '"focus_n=\(length)", "iq_focus=(" + (map(.focus | @sh) | join(" ")) + ")"' "$dir/perspectives.json")"
+  log "interrogate round $round of $MAX_INTERROGATIONS: $focus_n perspectives ($dir/perspectives.json)"
+  i=0
+  while ((i < focus_n)); do
+    copy="$dir/p$((i + 1))"
+    interrogate_copy "$copy" "$tree" \
+      || { interrogate_fail "$round" "interrogate could not make the perspective copy $copy (git worktree add or read-tree failed)"; return; }
+    label="interrogate-$round-p$((i + 1))"
+    AGENT_CWD="$copy"
+    run_node interrogate "$label" "$(interrogate_prompt "$((i + 1))" "$focus_n" "$copy" "${iq_focus[$i]}" "$diff_base" "$label")" "$INTERROGATE_SCHEMA"
+    AGENT_CWD=""
+    out="$RUN/$label.out"
+    jq -e '(.summary | type) == "string" and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.title | type) == "string" and (.title | test("\\S")) and (.command | type) == "string" and (.command | test("\\S"))
+        and (.output | type) == "string" and (.required | type) == "string" and (.required | test("\\S")))' "$out" >/dev/null 2>&1 \
+      || { interrogate_fail "$round" "interrogate output does not match the schema ($out)"; return; }
+    f_title=() f_cmd=() f_out=() f_req=()
+    eval "$(jq -r '"f_title=(" + ([.findings[].title | gsub("[\r\n]+"; " ") | @sh] | join(" ")) + ")",
+      "f_cmd=(" + ([.findings[].command | @sh] | join(" ")) + ")", "f_out=(" + ([.findings[].output | @sh] | join(" ")) + ")",
+      "f_req=(" + ([.findings[].required | gsub("[\r\n]+"; " ") | @sh] | join(" ")) + ")"' "$out")"
+    j=0
+    while ((j < ${#f_cmd[@]})); do
+      title="${f_title[$j]}" cmd="${f_cmd[$j]}" req="${f_req[$j]}"
+      ev="$dir/p$((i + 1))-f$((j + 1))"
+      printf '%s\n' "${f_out[$j]}" >"$ev.expected"
+      gaps=""
+      [[ "$GUARD_JSON" == null ]] || gaps="$(guard_check_gaps "$(jq -nc --arg c "$cmd" '[$c]')")"
+      if [[ -n "$gaps" ]]; then
+        reason="the command is outside the guard allow list, so the driver did not rerun it"
+      else
+        rc=0
+        if ! interrogate_reset "$copy" "$tree"; then
+          reason="the driver could not reset the perspective copy to the reviewed files"
+        else
+          run_in_group interrogate_exec "$copy" "$timeout" "$cmd" "$ev.rerun.out" </dev/null || rc=$?
+          if [[ "$(interrogate_norm "$copy" <"$ev.rerun.out")" == "$(interrogate_norm "$copy" <"$ev.expected")" ]]; then
+            reason=""
+          else
+            reason="the driver reran the command and its output differed (exit $rc; rerun output $ev.rerun.out)"
+          fi
+        fi
+      fi
+      if [[ -z "$reason" ]]; then
+        k=$((k + 1)) n_verified=$((n_verified + 1))
+        verified+=" + [\$iq_v$k]"
+        v_args+=(--arg "iq_v$k" "$title (command: $cmd; required: $req)")
+        printf 'verified\n' >"$ev.result"
+        log "interrogate: verified (reproduced by the driver): $title"
+      else
+        n_unproven=$((n_unproven + 1))
+        printf -- '- %s — %s (command: %s)\n' "$title" "$reason" "${cmd//$'\n'/ }" >>"$RUN/interrogate/unproven.md"
+        printf 'unproven: %s\n' "$reason" >"$ev.result"
+        log "interrogate: unproven ($reason): $title"
+      fi
+      j=$((j + 1))
+    done
+    i=$((i + 1))
+  done
+  interrogate_cleanup
+  if ((n_verified > 0 && round >= MAX_INTERROGATIONS)); then
+    log "interrogate round $round reached limits.max_interrogations ($MAX_INTERROGATIONS) with $n_verified verified finding(s)"
+    go interrogate interrogate_unverified_or_limit_reached ".findings = ([]$verified) | .needs_user_decision = true | .interrogate.rounds = \$iq_r" \
+      "${v_args[@]}" --argjson iq_r "$round"
+  elif ((n_verified > 0)); then
+    go interrogate verified_findings ".findings = ([]$verified) | .needs_user_decision = false | .interrogate.rounds = \$iq_r" \
+      "${v_args[@]}" --argjson iq_r "$round"
+  else
+    go interrogate no_verified_findings '.findings = [] | .interrogate.rounds = $iq_r' --argjson iq_r "$round"
+  fi
 }
 
 # 되돌림 검사(#601): head를 새로 가져온 origin/<base>와 대조한다. 결과는 전역 RV_*에 둔다(깨끗한 경로에서 jq를 띄우지 않는다 — #569).
@@ -3230,7 +3404,7 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검)
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검·미증명 우려)
   local sec
   {
     if [[ "$2" == github ]]; then
@@ -3250,6 +3424,10 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
     if [[ "$1" != *"실제 앱 미검증 범위"* ]] && grep -q '"substitute_accepted"' "$STATE" 2>/dev/null; then
       sec="$(state '(.ui_review.substitute_accepted // []) | if length == 0 then "" else "실제 앱 미검증 범위: " + (map("\(.scenario) (\(.kind), 차이 0)") | join("; ")) end')"
       [[ -z "$sec" ]] || printf '\n%s\n' "$sec"
+    fi
+    # interrogate(#969)가 재현하지 못한 finding은 막지 않는 우려로 싣는다. 파일만 보고 jq는 쓰지 않는다.
+    if [[ -s "$RUN/interrogate/unproven.md" ]]; then
+      printf '\n## 미증명 우려\n\nnon-blocking — interrogate 검토자가 냈지만 러너가 명령을 다시 실행해 같은 출력을 얻지 못한 finding이다.\n\n%s\n' "$(<"$RUN/interrogate/unproven.md")"
     fi
   } >"$RUN/pr-body.md"
 }
@@ -4544,6 +4722,7 @@ DIAGNOSE_SCHEMA="$RUN/diagnose-schema.json"
 POLISH_REVIEW_SCHEMA="$RUN/polish-review-schema.json"
 REPORT_SCHEMA="$RUN/report-schema.json"
 RESOLUTION_SCHEMA="$RUN/resolution-schema.json"
+INTERROGATE_SCHEMA="$RUN/interrogate-schema.json"
 # 측정 세션이 캡처마다 같은 페이지 상태에서 평가하는 레이아웃 검사. 결과는 측정 JSON의 screens[].layout으로 받는다.
 LAYOUT_PROBE="$RUN/layout-probe.js"
 LAYOUT_PROBE_ID="layout-probe/1"
@@ -4745,6 +4924,7 @@ ask: the decisions only a person can make that have discrete options and change 
 acceptance_map: list every completion condition of the request and of any issue it quotes or links (each scope item, each done or acceptance criterion, each required test), one entry per condition in the request's words. Do not drop or merge conditions. For each, name in covered_by the acceptance case or verification command of this brief that covers it, or, when the brief leaves it out of scope, give the reason in out_of_scope_reason; use an empty string for the other field. The driver shows this map in the brief and the review checks the change against it.
 Do not add work the request does not ask for: acceptance_map holds only the completion conditions of the request and its issue. Record any extra work that comes to mind only in the brief's out of scope (as a follow-up candidate) or in decisions, never as an acceptance_map entry.
 restatement: restate the request (and the issue it brings in) in your own words, and under each point quote the original sentence it rests on as a Markdown quote line starting with \"> \". The driver shows it in the brief and the pull request body as \"원문 근거 재진술\".
+interrogate: set enabled to true, with a one-line reason, when the change touches a risky path: the workflow runner or driver, git operations, merging, or deleting data. Otherwise set enabled to false and leave reason empty. When the repository turns the interrogate node on for risky changes, an enabled brief gets extra read-only reviewers after the review passes.
 external_evidence: the evidence, from neither you nor the model, that the result is right (a comparison with real data, a real host's response, and so on), one entry each as {evidence, check}. check is one shell command line that confirms it, or an empty string when no command can. Every non-empty check must also be in checks as the same command; the driver rejects the brief otherwise. Entries with an empty check appear in the brief and the pull request body as \"검증하지 못한 증거\". Leave external_evidence empty when there is none.
 When a key word of the request reads two ways and neither the request, the issue body, nor the project documents settle it, do not pick a reading yourself: $(if [[ "$bp_approval" == auto ]]; then printf 'put it in needs_human (do not choose it in decisions); when the readings are discrete options, you may also add it to ask.'; else printf 'put it in open_questions; when the readings are discrete options, you may also add it to ask.'; fi)"
   if [[ "$(state '(.issue // .request_issue).acceptance // [] | length')" -gt 0 ]]; then
@@ -5766,7 +5946,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         brief="$RUN/$b_label.out"
         # human은 open_questions, auto는 decisions·needs_human을 낸다. auto에서 예전 형식이 오면 승인 노드가 사람을 기다린다.
         # 사람에게 물을 결정(ask, #716)은 두 모드 공통이고 없던 예전 출력도 받는다. 같은 jq가 결정 수를 낸다 — 결정이 없으면 jq를 더 부르지 않는다.
-        # 원문 근거 재진술(restatement)·외부 증거(external_evidence, #967)는 있을 때만 형식을 본다 — 두 필드가 없는 예전 출력도 받는다.
+        # 원문 근거 재진술(restatement)·외부 증거(external_evidence, #967)·위험 경로 표시(interrogate, #969)는 있을 때만 형식을 본다 — 없는 예전 출력도 받는다.
         # 같은 jq가 새 화면 시안(design_options, #882) 판정도 낸다: 화면 시나리오가 있고 new_screen이면 new, 형식이 틀리면 gap, 아니면(없는 예전 출력 포함) 빈 값.
         b_ask="$(jq -r 'if (.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
           and ((.open_questions | type) == "array"
@@ -5775,6 +5955,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
           and ((has("acceptance_map") | not) or ((.acceptance_map | type) == "array"
             and all(.acceptance_map[]; (.criterion | type) == "string" and (.covered_by | type) == "string" and (.out_of_scope_reason | type) == "string")))
           and ((has("restatement") | not) or (.restatement | type) == "string")
+          and ((has("interrogate") | not) or ((.interrogate | type) == "object" and (.interrogate.enabled | type) == "boolean" and ((.interrogate.reason // "") | type) == "string"))
           and ((has("external_evidence") | not) or ((.external_evidence | type) == "array"
             and all(.external_evidence[]; type == "object" and (.evidence | type) == "string" and ((.check // "") | type) == "string")))
           and ((has("behavior_checks") | not) or ((.behavior_checks | type) == "array"
@@ -5972,7 +6153,7 @@ $(<"$RUN/brief.md")"
         fi
         ;;
       approval)
-        local a_approved a_mode a_presented a_design a_left a_notify a_rewrite a_ref
+        local a_approved a_mode a_presented a_design a_left a_notify a_rewrite a_ref a_interrogate a_on=. a_on_args=()
         # 결정 대기(#716): 결정 목록이 있는 런만 jq로 센다. 모두 답했으면 답을 반영해 Brief를 다시 쓰고, 남았으면 승인 모드와 상관없이 쓰기 노드 전에 멈춘다.
         if [[ -f "$RUN/decisions.json" ]]; then
           IFS=$'\037' read -r a_left a_notify a_rewrite a_ref <<<"$(jq -r --slurpfile ad "$RUN/decisions.json" \
@@ -5984,7 +6165,11 @@ $(<"$RUN/brief.md")"
           [[ "$a_left" -eq 0 ]] || decisions_wait "$a_notify" "$a_ref"
         fi
         # 승인 여부·모드·Brief를 보인 시각을 jq 한 번에 읽는다. 아래 auto 분기가 상태를 바꾸면 전이하거나 끝나므로 이어지는 판정에 그대로 쓴다.
-        IFS=$'\037' read -r a_approved a_mode a_presented a_design PAB_NODE <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at, (.design_options != null), (.pre_approval_bash.node // "")')"
+        IFS=$'\037' read -r a_approved a_mode a_presented a_design PAB_NODE a_interrogate <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.policy.approval // "human"), .presented_at, (.design_options != null), (.pre_approval_bash.node // ""), (.policy.interrogate // "")')"
+        # interrogate(#969)를 켤지는 승인 때 한 번 정해 .interrogate.on에 남긴다. manifest가 켜지 않은 런은 상태를 건드리지 않는다.
+        if [[ -n "$a_interrogate" ]]; then
+          a_on="$INTERROGATE_ON_JQ" a_on_args=(--slurpfile io_b "$RUN/brief.json")
+        fi
         if [[ "$a_approved" != true && "$a_mode" == auto ]]; then
           # auto는 사람 대신 정책이 승인한다. 사람만 정할 것이 있거나, 결정을 남기지 않은 예전 형식이거나, 그래프가 auto 엣지를 지웠으면 사람을 기다린다.
           if [[ "$(jq '.needs_human // [] | length' "$RUN/brief.json")" -gt 0 ]]; then
@@ -6016,8 +6201,8 @@ $(<"$RUN/brief.md")"
             [[ "$a_design" != true ]] || design_choice_record
             # record_approval과 같은 기록·로그를 전이와 한 번에 쓴다.
             log "approved by auto-policy"
-            go approval auto_approved_by_policy '.approval = {source: "auto-policy", at: $t, brief: $b, brief_hash: .brief_hash, recorded_at: $t}' \
-              --arg t "$(now_utc)" --arg b "$RUN/brief.md"
+            go approval auto_approved_by_policy "($a_on) | .approval = {source: \"auto-policy\", at: \$t, brief: \$b, brief_hash: .brief_hash, recorded_at: \$t}" \
+              --arg t "$(now_utc)" --arg b "$RUN/brief.md" ${a_on_args[@]+"${a_on_args[@]}"}
             continue
           fi
         fi
@@ -6036,7 +6221,7 @@ $(<"$RUN/brief.md")"
         if [[ "$a_approved" == true ]]; then
           decisions_apply
           [[ "$a_design" != true ]] || design_choice_record
-          go approval user_explicitly_approved
+          go approval user_explicitly_approved "$a_on" ${a_on_args[@]+"${a_on_args[@]}"}
         else
           state_set '.status = "waiting_approval"'
           print_brief
@@ -6375,8 +6560,8 @@ $(brief_context)" "$REVIEW_SCHEMA"
         route_review re_review
         ;;
       ui_review)
-        local ui_label ui_out evidence ui_attempts ui_deliver ui_sub_kinds ui_sub_rule
-        IFS=$'\037' read -r ui_attempts ui_deliver ui_sub_kinds <<<"$(state_fields '.attempts, (.review_delivery.eligible // false), (.policy.ui_accept_substitute // [] | join(", "))')"
+        local ui_label ui_out evidence ui_attempts ui_deliver ui_iq ui_sub_kinds ui_sub_rule
+        IFS=$'\037' read -r ui_attempts ui_deliver ui_iq ui_sub_kinds <<<"$(state_fields '.attempts, (.review_delivery.eligible // false), '"$IQ_STATE_JQ"', (.policy.ui_accept_substitute // [] | join(", "))')"
         # 대체 렌더(#1010): manifest ui_review.accept_substitute가 켜졌을 때만 그 종류의 대체 렌더 증거를 받는다.
         if [[ -n "$ui_sub_kinds" ]]; then
           ui_sub_rule="When the app cannot be started, a scenario you verified in an accepted substitute render ($ui_sub_kinds: computed styles and the pixel difference against the expected rendering) records substitute.kind as that kind and substitute.diff as the pixel difference, with engine set to that kind and its captures under $evidence; do not put it in unverified. Every scenario rendered in the real app sets substitute to kind \"\" and diff 0."
@@ -6465,6 +6650,8 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           fi
           if [[ "$ui_deliver" == true ]] && has_edge ui_review ui_verified_and_delivery; then
             review_delivery_go ui_review ui_verified_and_delivery
+          elif [[ "$ui_iq" == run ]] && has_edge ui_review ui_verified_interrogate; then
+            go ui_review ui_verified_interrogate
           else
             go ui_review ui_verified
           fi
@@ -6494,12 +6681,15 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           go ui_review "$(edge_when ui_review user_decision)"
         fi
         ;;
+      interrogate)
+        interrogate_node
+        ;;
       behavior_review)
         # 화면 밖 동작 검증(#974): Brief의 behavior_checks를 ui.md대로 띄운 앱에 대고 플러그인 헬퍼(scripts/behavior-probe.sh)로 몰아
         # 요청·응답·종료 코드·저장 값을 behavior-review-<시도>/<id>/에 남긴다. 저장소는 바꾸지 않는다(읽기 노드의 지문 비교가 막는다).
         # verified는 id마다 기록·종료 코드(또는 status)·부수효과 관찰·실제로 있는 증거 파일이 있을 때만 믿는다 — ui_review의 captures_present와 같은 규칙이다.
-        local bh_label bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
-        IFS=$'\037' read -r bh_label bh_ui <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length)')"
+        local bh_label bh_iq bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
+        IFS=$'\037' read -r bh_label bh_ui bh_iq <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length), '"$IQ_STATE_JQ")"
         bh_ev="$RUN/$bh_label"
         # resume이 같은 시도를 다시 돌 때 이전 증거가 이번 근거로 섞이지 않게 한다.
         rm -rf "${RUN:?}/$bh_label"
@@ -6580,6 +6770,8 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
         if [[ "$bh_status" == verified && -z "$bh_gaps" && "$bh_nb" -eq 0 && "$bh_nu" -eq 0 ]]; then
           bh_to=behavior_verified
           [[ "$bh_ui" -eq 0 ]] || bh_to=behavior_verified_ui_affected
+          # 화면 검증이 없고 interrogate(#969)가 켜졌으면 publish 앞에서 한 번 더 거친다.
+          [[ "$bh_ui" -ne 0 || "$bh_iq" != run ]] || ! has_edge behavior_review behavior_verified_interrogate || bh_to=behavior_verified_interrogate
           go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t' \
             --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)"
         elif [[ "$bh_status" == issues && "$bh_nb" -gt 0 ]]; then
@@ -6920,18 +7112,21 @@ case "$CMD" in
     fi
     # manifest에서 시작 판단에 쓰는 값을 jq 한 번에 읽는다. 읽지 못하면(파일 없음·객체 아님) 모두 빈 값·false다.
     # 자동 수용 opt-in(#1010)도 같이 읽는다: baseline.accept_repair_scope는 true만 켜고, ui_review.accept_substitute는 문자열·문자열 배열만 받는다(그 밖은 꺼짐).
+    # interrogate(#969)는 off(기본, 키 없음)·risky·always 중 하나다. 그 밖의 값은 off로 읽는다.
     manifest_git_policy="" manifest_has_approval="" manifest_legacy_merge="" manifest_base="" manifest_product_path="" manifest_product_glob="" manifest_base_rules=""
-    manifest_accept_repair="" manifest_accept_substitute=""
+    manifest_accept_repair="" manifest_accept_substitute="" manifest_interrogate=""
     [[ ! -f "$REPO/.ai-harness/harness.json" ]] \
       || IFS=$'\037' read -r manifest_git_policy manifest_has_approval manifest_legacy_merge manifest_base manifest_product_path manifest_product_glob manifest_base_rules \
-        manifest_accept_repair manifest_accept_substitute <<<"$(jq -r '[(.git_policy // ""), (has("approval") and .approval != null),
+        manifest_accept_repair manifest_accept_substitute manifest_interrogate <<<"$(jq -r '[(.git_policy // ""), (has("approval") and .approval != null),
       ((.merge_policy | objects | has("require") or has("min_approvals") or has("method")) // false),
       ((.merge_policy | objects | .base) // ""),
       ((.product_repo | objects | .path | strings) // ""), ((.product_repo | objects | .policy_glob | strings) // ""),
       ((.merge_policy | objects | .base_rules | select(. != null) | tojson) // ""),
       ([.baseline | objects | .accept_repair_scope] == [true]),
       ([.ui_review | objects | .accept_substitute][0] | if type == "string" then [.] elif type == "array" then map(strings) else [] end
-        | map(select(test("\\S"))) | unique | tojson)] | map(tostring) | join("\u001f")' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
+        | map(select(test("\\S"))) | unique | tojson),
+      (.interrogate | if IN("risky", "always") then . else "off" end)] | map(tostring) | join("\u001f")' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
+    [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || manifest_interrogate=""
     git_policy="$manifest_git_policy"
     # 런 기준 브랜치(#957)는 start 때 한 번 정해 .policy.base에 남긴다. 릴리스는 release_policy.base를 쓴다.
     # 기획 저장소 브랜치 선택(#1009)이 이 값을 쓰므로 product 사실보다 먼저 정한다.
@@ -7135,7 +7330,7 @@ case "$CMD" in
       --arg rb_fs "$RUN_FORK_SOURCE" --arg rb_fv "$RUN_FORK_VIA" --arg rb_rf "$RUN_RULE_FROM" --arg rb_rb "$RUN_RULE_BASE" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
-      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" --arg ig "$manifest_interrogate" \
       --arg acc_bl "$manifest_accept_repair" --argjson acc_sub "${manifest_accept_substitute:-[]}" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
@@ -7147,7 +7342,8 @@ case "$CMD" in
           + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:({branch:$rb, source:$rb_src} + (if $rb_tie == "" then {} else {fork_tie:($rb_tie | split(" "))} end)
             + (if $rb_fs == "" then {} else {fork_source:{branch:$rb_fs, via:$rb_fv}} end) + (if $rb_rf == "" then {} else {rule:{from:$rb_rf, base:$rb_rb}} end))} end)
           + (if $prod == null then {} else {product:$prod} end)
-          + (if $acc_bl == "true" then {baseline_accept_repair_scope:true} else {} end) + (if ($acc_sub | length) > 0 then {ui_accept_substitute:$acc_sub} else {} end)),
+          + (if $acc_bl == "true" then {baseline_accept_repair_scope:true} else {} end) + (if ($acc_sub | length) > 0 then {ui_accept_substitute:$acc_sub} else {} end)
+          + (if $ig == "" or $ig == "off" then {} else {interrogate:$ig} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
@@ -7227,7 +7423,7 @@ fi
 [[ -n "$run_approval" ]] || run_approval="$(state '.policy.approval // "human"')" || true
 if [[ "$run_approval" == auto ]]; then
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","decisions","needs_human","ask","restatement","external_evidence"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","decisions","needs_human","ask","restatement","external_evidence","interrogate"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "behavior_checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","feature_id","command","expect","side_effect_check"],
    "properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["http","cli"]},"feature_id":{"type":"string"},"command":{"type":"string"},
@@ -7249,11 +7445,13 @@ if [[ "$run_approval" == auto ]]; then
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}},
   "restatement":{"type":"string"},
   "external_evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["evidence","check"],
-   "properties":{"evidence":{"type":"string"},"check":{"type":"string"}}}}}}
+   "properties":{"evidence":{"type":"string"},"check":{"type":"string"}}}},
+  "interrogate":{"type":"object","additionalProperties":false,"required":["enabled","reason"],
+   "properties":{"enabled":{"type":"boolean"},"reason":{"type":"string"}}}}}
 EOF
 else
   cat >"$BRIEF_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","open_questions","ask","restatement","external_evidence"],
+{"type":"object","additionalProperties":false,"required":["brief","checks","final_checks","ui_scenarios","behavior_checks","design","design_options","acceptance_map","open_questions","ask","restatement","external_evidence","interrogate"],
  "properties":{"brief":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}},"final_checks":{"type":"array","items":{"type":"string"}},"ui_scenarios":{"type":"array","items":{"type":"string"}},
   "behavior_checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","feature_id","command","expect","side_effect_check"],
    "properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["http","cli"]},"feature_id":{"type":"string"},"command":{"type":"string"},
@@ -7273,7 +7471,9 @@ else
     "recommended":{"type":"string"},"rationale":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}}}},
   "restatement":{"type":"string"},
   "external_evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["evidence","check"],
-   "properties":{"evidence":{"type":"string"},"check":{"type":"string"}}}}}}
+   "properties":{"evidence":{"type":"string"},"check":{"type":"string"}}}},
+  "interrogate":{"type":"object","additionalProperties":false,"required":["enabled","reason"],
+   "properties":{"enabled":{"type":"boolean"},"reason":{"type":"string"}}}}}
 EOF
 fi
 # bug-fix Brief는 영향과 데이터 출처·후속 항목을 더 내고, feature 전용 디자인 절(design, #881)·새 화면 시안(design_options, #882)은 뺀다(#729). 다른 워크플로의 스키마는 그대로다.
@@ -7338,6 +7538,11 @@ cat >"$REPRODUCE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","evidence","hypothesis","needed"],
  "properties":{"status":{"type":"string","enum":["reproduced","evidence_sufficient","blocked"]},"summary":{"type":"string"},
   "evidence":{"type":"array","items":{"type":"string"}},"hypothesis":{"type":"string"},"needed":{"type":"array","items":{"type":"string"}}}}
+EOF
+cat >"$INTERROGATE_SCHEMA" <<'EOF'
+{"type":"object","additionalProperties":false,"required":["summary","findings"],
+ "properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","command","output","required"],
+  "properties":{"title":{"type":"string"},"command":{"type":"string"},"output":{"type":"string"},"required":{"type":"string"}}}}}}
 EOF
 cat >"$UI_REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","scenarios","blocking_findings","non_blocking_findings","unverified"],
@@ -7712,7 +7917,8 @@ esac
 # 러너가 어떻게 멈추든(완료·대기·실패·중단) 그때의 상태를 기준점으로 남긴다. 불변식 위반은 러너가 허용하지 않은 변경이라
 # 기준점으로 삼지 않는다 — 다음 resume이 에이전트를 부르기 전에 그 차이로 멈춘다.
 # 상태 판정은 기준점 쓰기와 같은 jq에서 한다(#640): 불변식 위반이면 상태를 그대로 다시 쓴다.
-trap 'save_baseline --unless-violation || true' EXIT
+# interrogate(#969)가 만든 관점 사본도 어떻게 끝나든 지운다(만든 것이 없으면 아무것도 하지 않는다).
+trap 'interrogate_cleanup || true; save_baseline --unless-violation || true' EXIT
 # stop은 러너 PID와 노드 자식 그룹을 끈다. 터미널이 닫혀도(HUP) 같은 정리를 한다. 러너는 자식 그룹을 정리하고 30(미완료·resume)으로 끝난다 — 상태는 stop이 남긴다.
 trap on_stop_signal TERM INT HUP
 if [[ "$CMD" == start ]]; then

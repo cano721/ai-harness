@@ -34,6 +34,7 @@ case "$prompt" in
   *"You are the review node"*) node=review ;;
   *"You are the ui_review node"*) node=ui_review ;;
   *"You are the behavior_review node"*) node=behavior_review ;;
+  *"You are the interrogate node"*) node=interrogate ;;
   *"You are the design_options node"*) node=design_options ;;
   *"You are the repair node"*) node=repair ;;
   *"You are the publish node"*) node=publish ;;
@@ -552,6 +553,25 @@ case "$node:$scenario" in
       jq -n '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
         evidence:["export/command.txt", "export/stdout", "export/exit_code", "export.stored/stdout"]}], blocking_findings:[], unverified:[]}' >"$out"
     fi ;;
+  # interrogate(#969): 관점 사본(cwd)에서 FAKE_INTERROGATE로 동작을 고른다. 사본 경로·소속 저장소·그 순간의 worktree 목록을 $FAKE_LOG.interrogate에 남긴다.
+  #   verified   cat feature.txt가 v1이면(수리 전) 그 출력을 그대로 finding으로 낸다 — 러너가 다시 실행해도 같다. 수리 뒤에는 finding 없음.
+  #   unproven   출력이 다른 finding(재현 안 됨).   guard  파이프가 든 명령(guard 허용 목록 밖)이라 러너가 다시 실행하지 않는다.
+  #   always     늘 재현되는 finding.   none  finding 없음.   bad  스키마가 아닌 출력.   touch_main  메인 작업 트리에 파일을 쓴다.
+  interrogate:*)
+    printf 'cwd=%s common=%s\n' "$(pwd -P)" "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" >>"$FAKE_LOG.interrogate"
+    git worktree list --porcelain >>"$FAKE_LOG.interrogate" 2>/dev/null || true
+    iq_finding() { jq -n --arg t "$1" --arg c "$2" --arg o "$3" '{summary:"ran a scenario", findings:[{title:$t, command:$c, output:$o, required:"feature.txt must hold the fixed value"}]}' >"$out"; }
+    case "${FAKE_INTERROGATE:-none}" in
+      verified) if [[ "$(cat feature.txt 2>/dev/null)" == v1 ]]; then iq_finding "feature.txt keeps the old value" "cat feature.txt" "$(cat feature.txt)"
+        else jq -n '{summary:"nothing found", findings:[]}' >"$out"; fi ;;
+      unproven) iq_finding "empty input may hang" "cat feature.txt" "something the command does not print" ;;
+      guard) iq_finding "piped scenario" "cat feature.txt | head -n 1" "$(cat feature.txt | head -n 1)" ;;
+      always) iq_finding "always reproduces" "printf 'same\\n'" "same" ;;
+      bad) printf 'I found nothing worth reporting\n' >"$out" ;;
+      touch_main) common="$(git rev-parse --path-format=absolute --git-common-dir)"; echo touched >"${common%/.git}/iq-touched.txt"
+        jq -n '{summary:"nothing found", findings:[]}' >"$out" ;;
+      *) jq -n '{summary:"nothing found", findings:[]}' >"$out" ;;
+    esac ;;
   *) exit 1 ;;
 esac
 # bug-fix Brief(#729): 러너가 준 스키마에 impact가 있으면 영향·데이터 출처 필드를 채운다(기본은 방어 수정 아님).

@@ -22,6 +22,8 @@
                   and the last check after it (#966)
        5148       review entry stops the run on a leftover revise request
        5376-5430  repair: max_repair_attempts, required checks
+                  interrogate_node / route_review / ui_review: optional interrogate (#969, anchors
+                  no_blocking_findings_interrogate, ui_verified_interrogate, MAX_INTERROGATIONS)
        2135-2156  note_check_failure: max_identical_repair_failures
        6287-6346  revise command (CLI from another shell): marker, mv withdraw
        6362       approve command, record_approval 2377
@@ -55,6 +57,8 @@ CONSTANTS AutoMode,          \* policy.approval resolves to auto (HM_APPROVAL[_R
           MaxRepair,         \* limits.max_repair_attempts
           MaxBriefRewrites,  \* limits.max_brief_rewrites
           MaxBaseSyncs,      \* limits.max_base_syncs
+          InterrogateOn,     \* state .interrogate.on, decided once at approval (#969; manifest interrogate always, or risky + brief mark)
+          MaxInterrogations, \* limits.max_interrogations
           MaxHuman           \* environment bound on approve/revise/resume actions
 
 Writes    == {"deliver", "repair", "publish", "sync_base"}     \* graph nodes with write: true
@@ -71,6 +75,7 @@ VARIABLES
   attempts,      \* .attempts
   needsUD,       \* .needs_user_decision
   baseSyncs,     \* length(.base_syncs)
+  iqRounds,      \* .interrogate.rounds (#969)
   reqFile,       \* $RUN/revise-request.json exists
   closed,        \* $RUN/revise-closed exists (deliver stopped taking requests, #966)
   cli,           \* revise CLI: "idle" | "wrote" (request written, re-check pending)
@@ -83,14 +88,14 @@ VARIABLES
   lostRevise     \* an accepted revise request was dropped without returning to brief
 
 vars == <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts,
-          needsUD, baseSyncs, reqFile, closed, cli, fate, human, approvedVers, autoUnsound, accepted, lostRevise>>
+          needsUD, baseSyncs, iqRounds, reqFile, closed, cli, fate, human, approvedVers, autoUnsound, accepted, lostRevise>>
 Rev == <<closed, cli, fate>>
 
 Approved == approval = briefVer /\ approval # 0     \* 1911, 2768, 3364, 4938
 
 Init == /\ node = "discover" /\ status = "running" /\ dphase = "enter"
         /\ briefVer = 0 /\ approval = 0 /\ nh = FALSE /\ oq = FALSE /\ gap = FALSE
-        /\ rewrites = 0 /\ attempts = 0 /\ needsUD = FALSE /\ baseSyncs = 0
+        /\ rewrites = 0 /\ attempts = 0 /\ needsUD = FALSE /\ baseSyncs = 0 /\ iqRounds = 0
         /\ reqFile = FALSE /\ closed = FALSE /\ cli = "idle" /\ fate = "none" /\ human = 0
         /\ approvedVers = {} /\ autoUnsound = FALSE /\ accepted = FALSE /\ lostRevise = FALSE
 
@@ -101,7 +106,7 @@ History == <<approvedVers, autoUnsound, accepted, lostRevise>>
 \* ---- runner ----
 Discover ==
   /\ Run /\ node = "discover" /\ Go("brief")
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 \* brief node 4749-4893: new hash, approval cleared (4876), free agent output.
 Brief ==
@@ -109,12 +114,12 @@ Brief ==
   /\ briefVer' = briefVer + 1 /\ approval' = 0                          \* 4885, 4876
   /\ nh' \in BOOLEAN /\ oq' \in BOOLEAN /\ gap' \in BOOLEAN
   /\ \E newScreen \in BOOLEAN : Go(IF newScreen THEN "design_options" ELSE "approval")  \* 4888-4892
-  /\ UNCHANGED <<status, dphase, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 DesignOptions ==
   /\ Run /\ node = "design_options"
   /\ \E drawn \in BOOLEAN : Go(IF drawn THEN "approval" ELSE "user_decision")   \* 4919-4924
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 \* approval node 4927-4998.
 ApprovalNode ==
@@ -135,7 +140,7 @@ ApprovalNode ==
             /\ UNCHANGED <<status, rewrites>>
      ELSE status' = "waiting"                                             \* 4991-4996: exit 10
           /\ UNCHANGED <<node, dphase, rewrites, approval, approvedVers, autoUnsound>>
-  /\ UNCHANGED <<briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, human, accepted, lostRevise, Rev>>
+  /\ UNCHANGED <<briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, human, accepted, lostRevise, Rev, iqRounds>>
 
 \* take_revise_request: mv claims the request (only one of runner / CLI withdraw wins),
 \* feedback in, rewrites reset, back to brief. go removes the closed marker.
@@ -150,7 +155,7 @@ DeliverEnter ==
      ELSE IF ~Approved                                                    \* run_node 1925-1926
        THEN Go("invariant_violation") /\ UNCHANGED <<dphase, reqFile, accepted, rewrites, approval, lostRevise, closed, fate>>
      ELSE dphase' = "session" /\ UNCHANGED <<node, reqFile, accepted, rewrites, approval, lostRevise, closed, fate>>
-  /\ UNCHANGED <<status, briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, cli>>
+  /\ UNCHANGED <<status, briefVer, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, cli, iqRounds>>
 
 \* deliver 5029-5034: the session ended; a request written during it is taken.
 DeliverSessionEnd ==
@@ -158,7 +163,7 @@ DeliverSessionEnd ==
   /\ IF reqFile
        THEN TakeRevise /\ UNCHANGED <<dphase>>
        ELSE dphase' = "post" /\ UNCHANGED <<node, reqFile, accepted, rewrites, closed, fate>>
-  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise, cli>>
+  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise, cli, iqRounds>>
 
 \* deliver end: fp_now, "changed nothing" check, checkpoint (git), then the closed marker (#966).
 DeliverFinish ==
@@ -166,7 +171,7 @@ DeliverFinish ==
   /\ \E changed \in BOOLEAN :
        IF changed THEN dphase' = "closing" /\ closed' = TRUE /\ UNCHANGED node
        ELSE Go("incomplete") /\ UNCHANGED <<dphase, closed>>
-  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, cli, fate>>
+  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, cli, fate, iqRounds>>
 
 \* deliver end after the marker: the last request check.
 DeliverClose ==
@@ -174,14 +179,14 @@ DeliverClose ==
   /\ IF reqFile  \* take_revise_request after the marker
        THEN TakeRevise /\ UNCHANGED <<dphase>>
        ELSE dphase' = "leaving" /\ UNCHANGED <<node, reqFile, accepted, rewrites, closed, fate>>
-  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise, cli>>
+  /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise, cli, iqRounds>>
 
 \* go deliver "" -> review, then go removes the marker. The CLI reads the marker before the state,
 \* so the state write and the marker removal are one step for it.
 DeliverLeave ==
   /\ Run /\ node = "deliver" /\ dphase = "leaving"
   /\ Go("review") /\ closed' = FALSE
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, cli, fate>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, cli, fate, iqRounds>>
 
 \* review entry: a leftover request stops the run (incomplete) instead of reviewing the old brief;
 \* the request is moved to revise-request.dropped. Otherwise route_review 2502-2550.
@@ -192,21 +197,36 @@ Review ==
             /\ fate' = (IF fate = "pending" THEN "dropped" ELSE fate)
             /\ Go("incomplete")
        ELSE /\ \E findings \in BOOLEAN, behavior \in BOOLEAN, ui \in BOOLEAN :
-                 Go(IF findings THEN "repair" ELSE IF behavior THEN "behavior_review" ELSE IF ui THEN "ui_review" ELSE "publish")
+                 Go(IF findings THEN "repair" ELSE IF behavior THEN "behavior_review" ELSE IF ui THEN "ui_review"
+                    ELSE IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate"   \* route_review: IQ_STATE_JQ run
+                    ELSE "publish")
             /\ UNCHANGED <<reqFile, accepted, lostRevise, fate>>
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed, cli>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed, cli, iqRounds>>
 
-\* behavior_review (#974): read-only; drives behavior_checks, then publish, ui_review (when ui_scenarios),
-\* repair (blocking), or user_decision (unverified, helper missing). Same shape as UIReview.
+\* behavior_review (#974): read-only; drives behavior_checks, then publish (or interrogate when it is on and no ui_scenarios),
+\* ui_review (when ui_scenarios), repair (blocking), or user_decision (unverified, helper missing). Same shape as UIReview.
 BehaviorReview ==
   /\ Run /\ node = "behavior_review"
-  /\ \E to \in {"publish", "ui_review", "repair", "user_decision"} : Go(to)
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ \E to \in {IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate" ELSE "publish", "ui_review", "repair", "user_decision"} : Go(to)   \* behavior_verified[_ui_affected|_interrogate]
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 UIReview ==
   /\ Run /\ node = "ui_review"
-  /\ \E to \in {"publish", "repair", "user_decision"} : Go(to)
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ \E to \in {IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate" ELSE "publish", "repair", "user_decision"} : Go(to)   \* ui_verified[_interrogate]
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
+
+\* interrogate (#969, optional read-only node): perspectives run in copies outside the working tree and the
+\* runner reruns every finding; reproduced findings go to repair until limits.max_interrogations, a malformed
+\* report or a reproduced finding in the last round goes to user_decision, none goes to publish.
+Interrogate ==
+  /\ Run /\ node = "interrogate"
+  /\ iqRounds' = iqRounds + 1
+  /\ \E verified \in BOOLEAN, malformed \in BOOLEAN :
+       Go(IF malformed THEN "user_decision"
+          ELSE IF verified THEN (IF iqRounds + 1 >= MaxInterrogations THEN "user_decision" ELSE "repair")
+          ELSE "publish")
+  /\ needsUD' = FALSE
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History, Rev>>
 
 \* repair 5376-5430, with note_check_failure 2135-2156 for the streak limit.
 Repair ==
@@ -219,13 +239,13 @@ Repair ==
           /\ \E pass \in BOOLEAN, stall \in BOOLEAN :
                IF pass THEN Go("review") /\ needsUD' = FALSE                   \* 5424-5427
                ELSE Go("repair") /\ needsUD' = stall                           \* 5429, 2149-2150
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 Publish ==
   /\ Run /\ node = "publish"
   /\ IF ~Approved THEN Go("invariant_violation")                               \* 2777-2778
      ELSE \E ok \in BOOLEAN : Go(IF ok THEN "remote_ci" ELSE "user_decision")
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 RemoteCI ==
   /\ Run /\ node = "remote_ci"
@@ -233,27 +253,27 @@ RemoteCI ==
                (IF MergeLevel THEN {"merge", "sync_base"} ELSE {"done"}) :     \* 2934, 2986-2988
        /\ Go(to)
        /\ needsUD' = IF to = "repair" THEN FALSE ELSE needsUD                    \* 2980
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 Merge ==
   /\ Run /\ node = "merge"
   /\ \E to \in {"post_merge_verify", "sync_base", "user_decision"} : Go(to)    \* 3287-3290
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 SyncBase ==
   /\ Run /\ node = "sync_base"
   /\ IF ~Approved THEN Go("invariant_violation") /\ UNCHANGED baseSyncs         \* 3364-3365
      ELSE IF baseSyncs >= MaxBaseSyncs THEN Go("user_decision") /\ UNCHANGED baseSyncs  \* 3366-3368
      ELSE baseSyncs' = baseSyncs + 1 /\ \E ok \in BOOLEAN : Go(IF ok THEN "remote_ci" ELSE "user_decision")
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, reqFile, human, History, Rev, iqRounds>>
 
 PostMerge ==
   /\ Run /\ node = "post_merge_verify"
   /\ \E to \in {"done", "user_decision"} : Go(to)
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev>>
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 Runner == Discover \/ Brief \/ DesignOptions \/ ApprovalNode \/ DeliverEnter \/ DeliverSessionEnd \/ DeliverFinish
-          \/ DeliverClose \/ DeliverLeave \/ Review \/ BehaviorReview \/ UIReview \/ Repair \/ Publish \/ RemoteCI \/ Merge \/ SyncBase \/ PostMerge
+          \/ DeliverClose \/ DeliverLeave \/ Review \/ BehaviorReview \/ UIReview \/ Interrogate \/ Repair \/ Publish \/ RemoteCI \/ Merge \/ SyncBase \/ PostMerge
 
 \* ---- people, from another shell ----
 \* approve + resume: the transcript/terminal approval is recorded for the current hash (2377-2380).
@@ -261,19 +281,19 @@ PersonApproves ==
   /\ status = "waiting" /\ node = "approval" /\ human < MaxHuman
   /\ human' = human + 1 /\ status' = "running"
   /\ approval' = briefVer /\ approvedVers' = approvedVers \cup {briefVer}
-  /\ UNCHANGED <<node, dphase, briefVer, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, autoUnsound, accepted, lostRevise, Rev>>
+  /\ UNCHANGED <<node, dphase, briefVer, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, autoUnsound, accepted, lostRevise, Rev, iqRounds>>
 
 \* revise at the approval node while waiting: 6290-6291, 6343-6344.
 PersonRevisesAtApproval ==
   /\ status = "waiting" /\ node = "approval" /\ human < MaxHuman
   /\ human' = human + 1 /\ status' = "running" /\ rewrites' = 0 /\ Go("brief")
-  /\ UNCHANGED <<dphase, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, History, Rev>>
+  /\ UNCHANGED <<dphase, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, reqFile, History, Rev, iqRounds>>
 
 \* revise while deliver runs (revise command, brief_revised branch): the CLI writes the request file.
 PersonRevisesDuringDeliver ==
   /\ Run /\ node = "deliver" /\ human < MaxHuman /\ cli = "idle"
   /\ human' = human + 1 /\ reqFile' = TRUE /\ cli' = "wrote" /\ fate' = "pending"
-  /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, approvedVers, autoUnsound, accepted, lostRevise, closed>>
+  /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, approvedVers, autoUnsound, accepted, lostRevise, closed, iqRounds>>
 
 \* The same CLI re-checks: the closed marker first, then node/status. Still deliver/running without the
 \* marker: exit 0. Otherwise it withdraws the request with mv; if the runner already claimed it, exit 0
@@ -287,7 +307,7 @@ ReviseRecheck ==
      ELSE IF reqFile
        THEN reqFile' = FALSE /\ fate' = "withdrawn" /\ UNCHANGED <<accepted, lostRevise>>
      ELSE UNCHANGED <<reqFile, fate, accepted, lostRevise>>  \* taken: honored; dropped: id match, exit 2
-  /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed>>
+  /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed, iqRounds>>
 
 People == PersonApproves \/ PersonRevisesAtApproval \/ PersonRevisesDuringDeliver \/ ReviseRecheck
 
@@ -299,7 +319,7 @@ Next == Runner \/ People \/ Halt
 Spec == Init /\ [][Next]_vars /\ WF_vars(Runner)
 
 \* ---- properties ----
-TypeOK == /\ node \in {"discover", "brief", "design_options", "approval", "deliver", "review", "behavior_review", "ui_review",
+TypeOK == /\ node \in {"discover", "brief", "design_options", "approval", "deliver", "review", "behavior_review", "ui_review", "interrogate",
                        "repair", "publish", "remote_ci", "merge", "sync_base", "post_merge_verify"} \cup Terminals
           /\ status \in {"running", "waiting"} /\ dphase \in {"enter", "session", "post", "closing", "leaving"}
           /\ closed \in BOOLEAN /\ cli \in {"idle", "wrote"} /\ fate \in {"none", "pending", "taken", "dropped", "withdrawn"}
@@ -309,7 +329,7 @@ WriteOnlyAfterApproval == (Run /\ node \in Writes) => briefVer \in approvedVers
 \* (a) auto-policy approves only a brief with nothing for a person and full coverage.
 AutoApprovalSound == ~autoUnsound
 \* (b) counters stay within graph limits.
-WithinLimits == attempts <= MaxRepair /\ rewrites <= MaxBriefRewrites /\ baseSyncs <= MaxBaseSyncs
+WithinLimits == attempts <= MaxRepair /\ rewrites <= MaxBriefRewrites /\ baseSyncs <= MaxBaseSyncs /\ iqRounds <= MaxInterrogations
 \* (c) A revise the CLI accepted is never dropped: the run goes back to the brief.
 \* #966 fixed by the closed marker and the mv claim / withdraw.
 AcceptedReviseHonored == ~lostRevise

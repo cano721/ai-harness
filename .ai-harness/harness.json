@@ -20,11 +20,11 @@
   "harness_version": "0.127.0",
   "managed_files": {
     ".ai-harness/workflows/feature-delivery-graph.json": {
-      "content_sha256": "41c70988e46c4f9abc1ccb090f1f35d8925e15d617520e596e7fc05f756e2315",
+      "content_sha256": "000327a9ff5e14a1cbdf0aafe51cf275441151e9763eadcc19b88d0726128d0a",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "f7b7ac4e4b2a75d9b88cc8120846eba45d7c8a5b5f57dec139f0b6a7d8a0f533",
+      "content_sha256": "fc0e972b755a55856d4aceca5ba55c904447d1ccafe0d682be14b800a0913fd1",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -32,40 +32,40 @@
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/bug-fix-graph.json": {
-      "content_sha256": "77978207fdfb136e2d51f6c08c128c52bef658ed5c5fa5125e0a7d3d1f6e1e13",
+      "content_sha256": "015e8aa104e85a742acf6ae2fee82ae3a64a07e9771a67747a4bf1217a90801e",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/review-graph.json": {
-      "content_sha256": "3cf7f961eeb61a735d82a61e799e8e94f6ab53e5d564e8a8408b8d0031a0211b",
+      "content_sha256": "c7fbe660e274b481613ff30befdf6a418bf6f1a7bec15fb9c06a57aec0bec36d",
       "template_version": "0.127.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "f052ed2e342e6fc930184fda4dc813ed3922b42efce6429467ce706f05b1bfd0",
+      "content_sha256": "93c7f66ee354a9639e93a34eebc676f4701d570711e38e2c1daa96612da27e0c",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "c13b6e0068d14bca268d8cc507cbd6df9efb804e87ca030eff263916435e4bd1",
+      "content_sha256": "a3a92a09bc5a5424336363b07a09c5a67302fef59f66d5b248b4ceaca6ce0dd4",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "06a75f3d5e099604947a3e514ac95e3233f86648f68044cef449e5ba9f911cb9",
+      "content_sha256": "efcc2fd814d92c462ebf58a031191d431c072e0e77f320a2fcaef42ab3a7d799",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "80cfddfcf0e9c9ad24bc6622e8f883690b013702b1824ad0fbf0f8f9978dff3a",
+      "content_sha256": "846fdf699a34fa3aa570a599e0f6d17ae7f0e05e9e458e6069d5b4eabec2004a",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "34f56e6792b0dc41a50ce5fc3d9bf660fe0cb17370262b6bb0ad2ea1c2273ac8",
+      "content_sha256": "4ecdcb2a4c77f8e39df8e97191c9ccdc2c8eb0d7e2ccced089dfebe872b38a3e",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "1a373a17685d988838dbf9c5a39e6c329885c18325a94facd2d0ad502e39ef48",
+      "content_sha256": "92f9a445bd6f949b36045f3bfe9368816981776b81be95143ae1fc75842e76bc",
       "template_version": "0.127.0",
       "renderer": 1
     },
@@ -84,7 +84,7 @@
       "renderer": 1
     },
     ".ai-harness/workflows/ui-review-graph.json": {
-      "content_sha256": "0569a030dca736f391f1892691bfc6df50a3014d511ef446a025c65a45bb8254",
+      "content_sha256": "87fb87237943154c18052c4657203dc0dfba22d6aae45b4d042f1ab8cd1fe21b",
       "template_version": "0.127.0"
     },
     ".agents/skills/ui-review/SKILL.md": {
