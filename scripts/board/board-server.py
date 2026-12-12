@@ -56,7 +56,9 @@ GET  /settings/account-switch?t=...  하네스 설정 > 개인(#738): Claude 계
                                  capabilities})·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 전환·재개 이력 10건
                                  (account_switch.view). 전환은 하지 않는다. GET /settings도 같은 account_switch 키를 낸다.
                                  statusline(#912): 상태 표시줄 계정 칸 안내 {installed, mode: on|off|passthrough, account,
-                                 on_command, config_key} — runner-statusline 폴더와 config의 HM_STATUSLINE_ACCOUNT만 읽는다
+                                 on_command, config_key} — runner-statusline 폴더와 config의 HM_STATUSLINE_ACCOUNT만 읽는다.
+                                 dialog(#1046): 확인 창 끄기 {state: on|partial|off, files:[{path, on, error?}], orgs: same|mixed|unknown,
+                                 error} — 지원 호스트가 없으면 null. settings.json을 읽기만 한다
 GET  /settings/account-local?t=...  하네스 설정 > 개인(#780): 자체 계정 제공자 설치 상태(shim·기록기)·설치 명령·등록 계정
                                  (로그인 여부·로그인 안내 명령·폴더). 설치 자체는 하지 않는다(account_local.state)
 POST /settings/account-local/register {t, name, share_history}  계정 폴더를 만들고 목록에 넣는다. 이름 오류 400·중복 409
@@ -68,6 +70,9 @@ POST /settings/account-pin {t, enabled, rules}  규칙 검사(있는 절대 폴�
 POST /settings/account-switch {t, settings}  지원 호스트(account_host.detect)가 없거나 계정 선택을 못 하면 409(쓰지 않음).
                                  검사(0–100, 복귀 < 전환, 기본·보조 겹침 없음)해 틀리면 400 {field, message},
                                  맞으면 ~/.ai-harness/account-switch.json에 원자적으로 쓰고 schedule.sh install-account-switch로 등록·해제
+POST /settings/account-switch/dialog {t, on, confirmed}  '다른 계정 세션' 확인 창 끄기(#1046): Claude 설정과 계정 폴더 settings.json의
+                                 env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG를 넣고 뺀다(account_dialog.apply). 켜기(on:true)에 confirmed:true가
+                                 없으면 400(쓰지 않음), 깨진 settings.json·계정 목록 실패면 409와 경로(쓰지 않음), 지원 호스트가 없으면 409
 GET  /settings/skills?t=...      하네스 설정 > 스킬(#494): setup.sh list·design list 상태 + 진행 중 setup 세션. 끝난 세션은 지우고 다시 읽음
 POST /settings/skills/check {t, name}  setup.sh check(외부 API) — 버튼으로만, 결과(ok·at·error)만 기록
 POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 스킬 하나에 setup 세션(install·setup·remove)을 띄움.
@@ -91,6 +96,7 @@ import asks as hasks  # noqa: E402
 import autofix as hautofix  # noqa: E402
 import agenda as hagenda  # noqa: E402
 import account_switch as haccount  # noqa: E402
+import account_dialog as haccdialog  # noqa: E402
 import account_host as hacchost  # noqa: E402
 import account_local as haccountlocal  # noqa: E402
 import account_pin as haccountpin  # noqa: E402
@@ -1664,6 +1670,27 @@ def account_switch_save(req):
     return 200, res
 
 
+def account_dialog_save(req):
+    """하네스 설정 > 개인(#1046): '다른 계정 세션' 확인 창 끄기 키를 넣고 뺀다. 켜기는 화면의 확인 대화를 거친 요청(confirmed:true)만
+    받는다 — 대화 기록이 다른 계정·조직에 넘어가는 설정이라 서버도 확인 없는 켜기를 거부한다. (상태 코드, 응답)."""
+    host = hacchost.detect()
+    if not host or not host.provider:
+        return 409, {"ok": False, "message": "지원하는 세션 호스트가 없어 확인 창 설정을 바꾸지 않았습니다."}
+    on = req.get("on")
+    if not isinstance(on, bool):
+        return 400, {"ok": False, "message": "켜기·끄기 값이 올바르지 않습니다."}
+    if on and req.get("confirmed") is not True:
+        return 400, {"ok": False, "message": "확인 창을 끄려면 위험을 확인해야 합니다. 바꾸지 않았습니다."}
+    try:
+        changed = haccdialog.apply(on, host)
+    except haccdialog.DialogError as e:
+        return 409, {"ok": False, "message": str(e)}
+    except OSError as e:
+        return 500, {"ok": False, "message": f"settings.json을 쓰지 못했습니다: {e.strerror or e}"}
+    msg = "다른 계정 세션 확인 창을 껐습니다." if on else "다른 계정 세션 확인 창을 다시 띄웁니다."
+    return 200, {"ok": True, "message": msg, "changed": len(changed)}
+
+
 def account_local_action(path, req):
     """자체 계정 제공자(#780) 등록·해제. (상태 코드, 응답). 계정 폴더는 데이터 폴더 아래에만 만들고 지우지 않는다."""
     name = req.get("name")
@@ -3073,6 +3100,10 @@ class Handler(BaseHTTPRequestHandler):
             code, res = account_switch_save(req)
             log({"action": "account_switch", "ok": res["ok"], "enabled": (res.get("settings") or {}).get("enabled"),
                  "field": res.get("field"), "schedule_rc": (res.get("schedule") or {}).get("install_rc")})
+            return self._send(code, res)
+        if path == "/settings/account-switch/dialog":
+            code, res = account_dialog_save(req)
+            log({"action": "account_dialog", "ok": res["ok"], "on": req.get("on") is True, "changed": res.get("changed")})
             return self._send(code, res)
         if path == "/settings/account-pin":
             code, res = haccountpin.save_request(req, DATA)

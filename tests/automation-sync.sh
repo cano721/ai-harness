@@ -121,6 +121,20 @@ done
 jq '.base_branch = "--upload-pack=x"' "$SYNC_REPO/.ai-harness/harness.json" >"$TEST_TMP/sync-hj" && mv "$TEST_TMP/sync-hj" "$SYNC_REPO/.ai-harness/harness.json"
 assert_eq "origin/develop" "$(HARNESS_METRICS_DIR="$SYNC_DATA" bash -c 'source "$1/scripts/lib.sh"; hm_resolve_base "$2" --no-fetch' _ "$ROOT" "$SYNC_REPO")" "invalid base_branch is ignored"
 git -C "$SYNC_REPO" checkout -q -- .ai-harness/harness.json
+# hm_base_manifest는 hm_resolve_base --no-fetch가 고른 ref의 manifest와 같은 내용이다(#1063) — origin 있는 저장소와 없는 저장소 모두.
+SYNC_NOORIGIN="$TEST_TMP/sync-noorigin"
+make_repo "$SYNC_NOORIGIN"
+mkdir -p "$SYNC_NOORIGIN/.ai-harness" && printf '{"project_id":"noorigin"}\n' >"$SYNC_NOORIGIN/.ai-harness/harness.json"
+git -C "$SYNC_NOORIGIN" add -A && git -C "$SYNC_NOORIGIN" commit -qm m
+# origin/develop이 없고 origin/HEAD만 있는 clone — origin/HEAD 후보까지 내려가는 경로.
+SYNC_HEADONLY="$TEST_TMP/sync-headonly"
+git -C "$SYNC_NOORIGIN" branch -qm trunk
+git clone -q "$SYNC_NOORIGIN" "$SYNC_HEADONLY" 2>/dev/null
+for SYNC_BM_REPO in "$SYNC_REPO" "$SYNC_NOORIGIN" "$SYNC_HEADONLY"; do
+  # shellcheck disable=SC2016  # 바깥 셸이 아니라 bash -c 안에서 펼친다
+  assert_eq "$(bash -c 'source "$1/scripts/lib.sh"; git -C "$2" show "$(hm_resolve_base "$2" --no-fetch):.ai-harness/harness.json"' _ "$ROOT" "$SYNC_BM_REPO")" \
+    "$(bash -c 'source "$1/scripts/lib.sh"; hm_base_manifest "$2"' _ "$ROOT" "$SYNC_BM_REPO")" "hm_base_manifest matches hm_resolve_base ($(basename "$SYNC_BM_REPO"))"
+done
 # 알림은 체크아웃이 아니라 기준 브랜치 ref를 본다 — 하네스 없는 브랜치에 있어도 같은 판정.
 git -C "$SYNC_REPO" checkout -q master
 SYNC_DATA2="$TEST_TMP/sync-data2"

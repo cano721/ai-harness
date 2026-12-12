@@ -18,7 +18,7 @@ export const colors = { write: "orange", read: "blue" };
 const act = {
   Discover: "discover runs", Brief: "agent writes brief", DesignOptions: "options drawn or not",
   ApprovalNode: "runner judges approval", DeliverEnter: "deliver starts", DeliverSessionEnd: "session ends",
-  DeliverFinish: "checkpoint and move on", Review: "review verdict", UIReview: "UI verdict", Repair: "repair round",
+  DeliverFinish: "checkpoint and move on", Review: "review verdict", BehaviorReview: "behavior verdict", UIReview: "UI verdict", Repair: "repair round",
   Publish: "push and open PR", RemoteCI: "CI result", Merge: "merge result", SyncBase: "merge base and push",
   PostMerge: "post-merge checks", PersonApproves: "person approves", PersonRevisesAtApproval: "person revises",
   PersonRevisesDuringDeliver: "person runs revise (CLI says accepted)",

@@ -6,6 +6,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
 → (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
+`homes --pin-path <저장소>`는 그 경로가 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 낸다.
+`python3 account_switch.py dialog on|off|status`는 '다른 계정 세션' 확인 창 끄기 키를 넣고 빼거나 상태 JSON을 낸다(account_dialog.py, #1046).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환
@@ -14,6 +16,9 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 전환 규칙의 빈틈(#819): 기본 계정 사용량을 모르면 리셋 시각이 지났을 때 복귀, 보조 계정이 모두 차면 전환 임계값 미만인 기본 계정으로
   복귀, 사람이 직접 바꾼 계정도 최소 유지 시간 적용(state의 active_seen과 다르면 감지), 사용량 유효 시간(stale_after_minutes, 기본 30분)을
   넘긴 사용량은 모름, 보드에서 켬 → 끔으로 저장하면 보조 계정에서 기본 계정으로 되돌림(revert_on_disable).
+- 판정 사용량(#1047): 세 임계값(switch_at·secondary_max·return_below)은 5시간 사용량(계정 항목의 usage_5h, 없으면 usage)으로 본다.
+  주간 사용량(usage_weekly, 모델별 주간 포함 최댓값)은 안전선 weekly_max(비면 90)로만 거른다 — 주간이 안전선 이상인 계정으로는 옮기지 않고,
+  지금 계정이 닿으면 5시간 여유와 상관없이 옮긴다. 주간 값을 모르면 거르지 않는다. 전환·건너뜀 이력에 판정에 쓴 두 값을 남긴다.
 - 설정: $HARNESS_METRICS_DIR(기본 ~/.ai-harness)/account-switch.json. 계정은 호스트의 ID가 아니라 이메일(없으면 라벨)로 저장하고
   실행마다 목록에서 현재 ID를 다시 찾는다 — 계정을 다시 등록해 ID가 바뀌어도 설정이 유효하다.
 - 상태·이력: 같은 폴더의 account-switch/state.json(마지막 전환 시각·미루기 시작 시각·전환 id·재개 기록·지난 실행의 활성 계정 ID
@@ -25,12 +30,16 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
 - 폴더별 계정 고정(#913, account_pin.py): 실행마다 이미 읽은 계정 목록으로 고정 캐시를 다시 쓰고, 세션 cwd(원본 저장소 기준 경로 포함)가
   켜진 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
+  캐시에는 활성 계정을 넘겨 묶음 규칙(#1054)을 다시 풀고, 직접 전환으로 활성 계정이 켜진 묶음 밖이 되면 이력에 pin_outside를 남긴다.
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
   세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818).
-- 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 1시간 동안
-  쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개 대상은 이 실행기 몫이다.
+- 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 다음 전환까지
+  쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개가 아직 맡은 대상은
+  이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
+- 전환 뒤 위임 세션 옮기기(#1055): 자동·직접 전환이면 account_bg_move.py를 분리해 띄워 다른 계정에 남은 `--bg` 위임 세션의 러너를
+  stop → 현재 계정 세션으로 resume하게 한다. 재개 토글과 무관하고, HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import json, os, re, subprocess, sys, tempfile, time, uuid
@@ -41,6 +50,7 @@ sys.path.insert(0, DIR)
 import platform_compat as hplatform  # noqa: E402
 import asks  # noqa: E402
 import account_host  # noqa: E402
+import account_dialog  # noqa: E402
 import session_state  # noqa: E402
 
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
@@ -50,7 +60,9 @@ WHY_OTHER_ORG = "다른 조직 계정의 대화라 복사 확인 창을 그대�
 WHY_DIALOG_FAILED = "복사 확인 창을 처리하지 못함"
 NO_TARGET = ("옮길 보조 계정이 없음", "옮길 다음 보조 계정이 없음")  # 전환이 필요한데 옮길 곳이 없는 decide 사유 — 이력에 한 번 남긴다
 HISTORY_KEEP = 200
-PCT_KEYS = ("switch_at", "secondary_max", "return_below")
+PCT_KEYS = ("switch_at", "secondary_max", "return_below", "weekly_max")
+REQUIRED_PCT_KEYS = ("switch_at", "secondary_max", "return_below")  # 켤 때 필수 — weekly_max는 비면 기본값
+DEFAULT_WEEKLY_MAX = 90  # weekly_max가 비었을 때: 주간 사용량이 이 값 이상인 계정은 옮길 곳이 아니다(#1047)
 MAX_HOLD_MINUTES = 1440
 DEFAULT_STALE_MINUTES = 30  # stale_after_minutes가 비었을 때: 마지막 갱신 뒤 이만큼 지난 사용량은 모름(#819)
 STALE_MINUTES = (5, 1440)
@@ -146,7 +158,8 @@ def validate(raw):
     if out["primary"] and out["primary"].lower() in low:
         return None, {"field": "secondaries", "message": "기본 계정을 보조 계정으로 함께 고를 수 없습니다."}
     out["secondaries"] = secs
-    names = {"switch_at": "전환 임계값", "secondary_max": "보조 계정 사용 임계값", "return_below": "기본 계정 복귀 임계값"}
+    names = {"switch_at": "전환 임계값", "secondary_max": "보조 계정 사용 임계값", "return_below": "기본 계정 복귀 임계값",
+             "weekly_max": "주간 사용량 안전선"}
     for key in PCT_KEYS:
         v = raw.get(key)
         if _blank(v):
@@ -180,7 +193,7 @@ def validate(raw):
             return None, {"field": "primary", "message": "자동 전환을 켜려면 기본 계정을 고르십시오."}
         if not secs:
             return None, {"field": "secondaries", "message": "자동 전환을 켜려면 보조 계정을 하나 이상 고르십시오."}
-        for key in (*PCT_KEYS, "min_hold_minutes"):
+        for key in (*REQUIRED_PCT_KEYS, "min_hold_minutes"):
             if out[key] is None:
                 label = names.get(key, "최소 유지 시간")
                 return None, {"field": key, "message": f"자동 전환을 켜려면 {label}을 입력하십시오."}
@@ -263,14 +276,49 @@ def _ts(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def _five(a):
+    """판정에 쓰는 5시간 사용량 — usage_5h, 없으면(5시간 창을 모르는 제공자·응답) usage."""
+    v = a.get("usage_5h")
+    return v if v is not None else a["usage"]
+
+
 def _known(a):
-    return a["usage"] is not None and not a.get("usage_stale")
+    return _five(a) is not None and not a.get("usage_stale")
+
+
+def _weekly(a):
+    return None if a.get("usage_stale") else a.get("usage_weekly")
+
+
+def _weekly_max(cfg):
+    v = cfg.get("weekly_max")
+    return DEFAULT_WEEKLY_MAX if v is None else v
+
+
+def _usage_note(a):
+    """이력에 남길 판정 사용량 {five_hour, weekly} — 모르면 null."""
+    if not a:
+        return None
+    return {"five_hour": _five(a) if _known(a) else None, "weekly": _weekly(a)}
+
+
+def _candidates_note(cfg, accounts, active_id):
+    """건너뜀 이력에 남길 후보 보조 계정들의 판정 사용량 — 이름은 display()로 가린다."""
+    secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a and a["id"] != active_id]
+    return [{"name": display(a["name"], a), **_usage_note(a)} for a in secs]
+
+
+def _reset_5h(a):
+    """기본 계정 복귀 판단에 쓰는 리셋 시각 — 5시간 창의 것, 없으면 usage를 정한 창의 것."""
+    r = _ts(a.get("usage_5h_resets_at"))
+    return r if r is not None else _ts(a.get("usage_resets_at"))
 
 
 def decide(cfg, accounts, active_id, st, now):
     """(옮길 계정 또는 None, 사유). 순수 함수 — 사용량을 모르는(None·stale) 계정은 전환 근거로 쓰지 않는다. 옮길 곳은 사용량을 알고
     여유 있는 보조 계정 → (보조 계정 소진 시) 전환 임계값 미만인 기본 계정 → 로그인된 사용량 모름 보조 계정 순으로 고른다(#905).
-    다시 로그인해야 하는 계정과 사용량을 알고 임계값 이상인 계정으로는 옮기지 않는다. 기본 계정 복귀의 예외: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
+    다시 로그인해야 하는 계정과 사용량을 알고 임계값 이상인 계정으로는 옮기지 않는다. 임계값은 5시간 사용량(_five)으로 보고, 주간 사용량이
+    weekly_max 이상인 계정은 옮길 곳에서 빼며 지금 계정이 그렇으면 5시간 여유와 상관없이 옮긴다(#1047, 주간 값을 모르면 거르지 않음). 기본 계정 복귀의 예외: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(이번 응답, 없으면 state의 primary_resets_at)이
     지났을 때 돌아간다(#819 규칙 1). 최소 유지 시간은 실행기의 전환과 사람이 직접 바꾼 시각 중 늦은 쪽부터 잰다(규칙 3)."""
     primary = find_account(accounts, cfg.get("primary"))
     secs = [a for a in (find_account(accounts, s) for s in cfg.get("secondaries") or []) if a]
@@ -281,43 +329,54 @@ def decide(cfg, accounts, active_id, st, now):
     if marks and now - max(marks) < hold:
         return None, "최소 유지 시간 안"
 
+    wmax = _weekly_max(cfg)
+
+    def weekly_over(a):
+        w = _weekly(a)
+        return w is not None and w >= wmax
+
     def usable(a):
-        return _known(a) and not a["needs_sign_in"] and a["usage"] < cfg["secondary_max"]
+        return _known(a) and not a["needs_sign_in"] and _five(a) < cfg["secondary_max"] and not weekly_over(a)
 
     def fallback(a):
         return not a["needs_sign_in"] and not _known(a)
 
     if active_id == primary["id"]:
-        if not _known(primary) or primary["usage"] < cfg["switch_at"]:
+        if weekly_over(primary):
+            why = "기본 계정 주간 사용량이 주간 안전선 이상"
+        elif not _known(primary) or _five(primary) < cfg["switch_at"]:
             return None, "기본 계정 사용량이 전환 임계값 미만이거나 알 수 없음"
+        else:
+            why = "기본 계정 사용량이 전환 임계값 이상"
         for a in secs:
             if usable(a):
-                return a, "기본 계정 사용량이 전환 임계값 이상"
+                return a, why
         for a in secs:
             if fallback(a):
-                return a, "기본 계정 사용량이 전환 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+                return a, f"{why}, 사용량을 모르는 보조 계정으로 옮김"
         return None, NO_TARGET[0]
     idx = next((i for i, a in enumerate(secs) if a["id"] == active_id), None)
     if idx is None:
         return None, "현재 계정이 기본·보조 계정이 아님"
     if not primary["needs_sign_in"]:
-        if _known(primary) and primary["usage"] < cfg["return_below"]:
+        if _known(primary) and _five(primary) < cfg["return_below"] and not weekly_over(primary):
             return primary, "기본 계정 사용량이 복귀 임계값 미만"
         if not _known(primary):
-            reset = _ts(primary.get("usage_resets_at"))
+            reset = _reset_5h(primary)
             reset = reset if reset is not None else _ts(st.get("primary_resets_at"))
             if reset is not None and reset <= now:
                 return primary, "기본 계정 사용량을 모르지만 리셋 시각이 지남"
     cur = secs[idx]
-    if _known(cur) and cur["usage"] >= cfg["secondary_max"]:
+    if _known(cur) and (_five(cur) >= cfg["secondary_max"] or weekly_over(cur)):
+        why = "보조 계정 주간 사용량이 주간 안전선 이상" if weekly_over(cur) else "보조 계정 사용량이 보조 사용 임계값 이상"
         for a in secs[idx + 1:] + secs[:idx]:
             if usable(a):
-                return a, "보조 계정 사용량이 보조 사용 임계값 이상"
-        if _known(primary) and not primary["needs_sign_in"] and primary["usage"] < cfg["switch_at"]:
+                return a, why
+        if _known(primary) and not primary["needs_sign_in"] and _five(primary) < cfg["switch_at"] and not weekly_over(primary):
             return primary, "보조 계정이 모두 소진, 기본 계정 사용량이 전환 임계값 미만"
         for a in secs[idx + 1:] + secs[:idx]:
             if fallback(a):
-                return a, "보조 계정 사용량이 보조 사용 임계값 이상, 사용량을 모르는 보조 계정으로 옮김"
+                return a, f"{why}, 사용량을 모르는 보조 계정으로 옮김"
         return None, NO_TARGET[1]
     return None, "전환 조건 아님"
 
@@ -611,6 +670,17 @@ def note_manual(accounts, active, st, d, now):
     return manual
 
 
+def note_pin_outside(pin_rows, accounts, active, manual, d):
+    """직접 전환으로 활성 계정이 켜진 묶음 규칙(#1054) 밖이 되면 manual 다음 줄에 pin_outside를 남긴다. outside.json은 account_pin이 쓰고 지운다."""
+    try:
+        import account_pin
+        to = account_pin.note_active(pin_rows, accounts, active, manual, d)
+    except Exception:  # 안내 파일을 쓰지 못해도 전환은 이어 간다
+        return
+    if to is not None:
+        record({"kind": "pin_outside", "to": to or None}, d)
+
+
 def _run_locked(cfg, host, d, now):
     st = load_state(d)
     stale = (cfg.get("stale_after_minutes") or DEFAULT_STALE_MINUTES) * 60
@@ -618,17 +688,19 @@ def _run_locked(cfg, host, d, now):
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    pin_rows = []
     try:
         import account_pin
-        account_pin.refresh_cache(accounts, d)
+        pin_rows = account_pin.refresh_cache(accounts, d, active)
     except Exception:  # 고정 캐시를 쓰지 못해도 전환은 이어 간다
         pass
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     manual = note_manual(accounts, active, st, d, now)
+    note_pin_outside(pin_rows, accounts, active, manual, d)
     primary = find_account(accounts, cfg.get("primary"))
-    if primary and _known(primary) and _ts(primary.get("usage_resets_at")) is not None:
-        st["primary_resets_at"] = primary["usage_resets_at"]
+    if primary and _known(primary) and _reset_5h(primary) is not None:
+        st["primary_resets_at"] = _reset_5h(primary)
     target, why = decide(cfg, accounts, active, st, now)
     switched = False
     if target:
@@ -656,17 +728,26 @@ def _run_locked(cfg, host, d, now):
                             "sent": [], "skipped": {},
                             "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
+            try:  # 묶음 규칙(#1054)은 새 활성 계정 기준으로 다시 푼다
+                import account_pin
+                account_pin.refresh_cache(accounts, d, target["id"])
+            except Exception:
+                pass
             record({"kind": "switch", "switch_id": st["switch_id"], "from": display(cur["name"], cur) if cur else None,
-                    "to": display(target["name"], target), "reason": why}, d)
+                    "to": display(target["name"], target), "reason": why,
+                    "from_usage": _usage_note(cur), "to_usage": _usage_note(target)}, d)
             st["no_target"] = None
         else:
-            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패"}, d)
+            record({"kind": "skip", "to": display(target["name"], target), "reason": "계정 선택 실패",
+                    "from_usage": _usage_note(cur), "candidates": _candidates_note(cfg, accounts, active)}, d)
     else:
         st["defer_since"] = None
         if why in NO_TARGET:
             key = f"{active}|{why}"
             if st.get("no_target") != key:
-                record({"kind": "skip", "reason": why}, d)
+                cur = next((a for a in accounts if a["id"] == active), None)
+                record({"kind": "skip", "reason": why, "from_usage": _usage_note(cur),
+                        "candidates": _candidates_note(cfg, accounts, active)}, d)
                 st["no_target"] = key
         elif why != "최소 유지 시간 안":
             st["no_target"] = None
@@ -681,9 +762,58 @@ def _run_locked(cfg, host, d, now):
     if cfg["resume"] and controller and st.get("switch_id") and not switched:
         resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
     save_state(st, d)
-    if watch:
+    if watch and not account_dialog.is_on(host, listing):
         spawn_owner_watch(st["switch_id"], d)
+    if switched or manual:
+        to = target if switched else manual["to"]
+        sid = st["switch_id"] if switched or watch else uuid.uuid4().hex[:12]
+        spawn_bg_move(sid, to.get("home") if to else None, _bg_homes(cfg, accounts, host), d)
     return 0
+
+
+def _move_bg_on(d=None):
+    """HM_ACCOUNT_SWITCH_MOVE_BG: <데이터 폴더>/config의 그 키(마지막 줄, hm_load_config와 같은 규칙) > 환경변수 > 기본 켬.
+    LaunchAgent는 config를 환경에 싣지 않으므로 직접 읽는다. 0이면 끔."""
+    val = None
+    try:
+        with open(os.path.join(d or data_dir(), "config"), encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\s*(?:export\s+)?HM_ACCOUNT_SWITCH_MOVE_BG=[\"']?([^\"'\s#]*)", line)
+                if m:
+                    val = m.group(1)
+    except OSError:
+        pass
+    if val is None:
+        val = os.environ.get("HM_ACCOUNT_SWITCH_MOVE_BG")
+    return val != "0"
+
+
+def _bg_homes(cfg, accounts, host):
+    """옮길 bg 세션을 찾을 폴더: 관리 대상 계정 폴더와 기본 환경 폴더(busy_agents와 같은 범위)."""
+    default = (os.environ.get("CLAUDE_CONFIG_DIR") or getattr(host.provider, "default_home", lambda: None)()
+               or os.path.expanduser("~/.claude"))
+    return [a["home"] for a in _managed(cfg, accounts) if a.get("home")] + [default]
+
+
+def spawn_bg_move(switch_id, current_home, homes=(), d=None):
+    """전환 뒤 다른 계정에 남은 `--bg` 위임 세션 옮기기(account_bg_move.py, #1055)를 분리된 프로세스로 띄운다. 러너 stop이 러너 종료를
+    기다리므로 실행기 잠금을 잡고 있지 않게 한다. HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다. 현재 계정 폴더를 모르면 띄우지 않는다.
+    HM_ACCOUNT_BG_MOVE_SPAWN_LOG(테스트)가 있으면 띄우지 않고 {switch_id, home, from} 한 줄만 기록한다."""
+    if not _move_bg_on(d) or not current_home:
+        return
+    log = os.environ.get("HM_ACCOUNT_BG_MOVE_SPAWN_LOG")
+    try:
+        if log:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"switch_id": switch_id, "home": current_home, "from": list(homes)}, ensure_ascii=False) + "\n")
+            return
+        args = [sys.executable, os.path.join(DIR, "account_bg_move.py"), "--switch-id", switch_id, "--home", current_home]
+        for h in homes:
+            args += ["--from", h]
+        subprocess.Popen(args, **hplatform.detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _watches_dialogs(controller):
@@ -746,20 +876,24 @@ def revert_on_disable(prev_cfg, new_cfg, host, d=None):
 
 # ---- 보드가 쓰는 표시 ----
 def view(d=None, host=_UNSET):
-    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건."""
+    """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건,
+    '다른 계정 세션' 확인 창 끄기 상태 dialog(#1046, 지원 호스트가 없으면 None). 아무 파일도 쓰지 않는다."""
     if host is _UNSET:
         host = account_host.detect()
     cfg = load_settings(d)
     out = {"ok": True, "account_switch": account_host.describe(host), "settings": cfg, "accounts": [],
-           "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None}
+           "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None, "dialog": None}
     st = load_state(d)
     out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
                     "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
     if host and host.provider and not host.can("select"):
         out["select_unavailable"] = getattr(host.provider, "select_unavailable", None)
     if not host or not host.provider or not host.can("usage"):
+        if host and host.provider:
+            out["dialog"] = _dialog_view(host)
         return out
     listing = host.provider.list()
+    out["dialog"] = _dialog_view(host, listing)
     if listing is None:
         out["accounts_error"] = "계정 목록을 읽지 못했습니다."
         return out
@@ -773,15 +907,21 @@ def view(d=None, host=_UNSET):
     return out
 
 
-def homes(d=None, host=_UNSET):
+def _dialog_view(host, listing=_UNSET):
+    try:
+        return account_dialog.view(host, listing)
+    except Exception as e:  # 창 끄기 상태를 읽지 못해도 계정 화면은 그린다
+        return {"state": "off", "files": [], "orgs": "unknown", "error": f"확인 창 설정을 읽지 못했습니다: {e}"}
+
+
+def homes(d=None, host=_UNSET, pin_paths=None):
     """러너의 다음 계정 재시도(#781)가 읽는 계정 폴더 목록: account-switch.json의 primary → secondaries 순서로
     [{name, home, needs_sign_in, usage}]. 읽기만 한다 — 계정을 선택(select)하지 않고 상태·이력도 쓰지 않는다.
+    pin_paths(저장소 경로들)가 켜진 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 묶음 순서로 내고, 지금 고른 계정에는 chosen: true를 붙인다.
     설정이 없거나 호스트·계정 목록을 읽지 못하면 []."""
     cfg = load_settings(d)
-    if not cfg:
-        return []
-    names = [n for n in [cfg.get("primary"), *(cfg.get("secondaries") or [])] if isinstance(n, str) and n.strip()]
-    if not names:
+    names = [n for n in [(cfg or {}).get("primary"), *((cfg or {}).get("secondaries") or [])] if isinstance(n, str) and n.strip()]
+    if not names and not pin_paths:
         return []
     if host is _UNSET:
         host = account_host.detect()
@@ -790,6 +930,11 @@ def homes(d=None, host=_UNSET):
     listing = host.provider.list()
     if listing is None:
         return []
+    if pin_paths:
+        import account_pin
+        grp = account_pin.group_homes(pin_paths, listing["accounts"], listing["active"], d)
+        if grp is not None:
+            return grp
     out = []
     for n in names:
         a = find_account(listing["accounts"], n)
@@ -798,15 +943,40 @@ def homes(d=None, host=_UNSET):
     return out
 
 
+def dialog_main(args):
+    """`dialog on|off|status` — 사용법 오류 2, 대상을 읽지 못하거나 깨진 파일이 있으면 1."""
+    if len(args) != 1 or args[0] not in ("on", "off", "status"):
+        return None
+    if args[0] == "status":
+        v = account_dialog.collect()
+        print(json.dumps(account_dialog.public(v), ensure_ascii=False))
+        return 1 if v["error"] else 0
+    try:
+        changed = account_dialog.apply(args[0] == "on")
+    except account_dialog.DialogError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"settings.json을 쓰지 못했습니다: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"changed": changed}, ensure_ascii=False))
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ["dialog"]:
+        rc = dialog_main(argv[1:])
+        if rc is not None:
+            return rc
+        argv = ["?"]
     if argv[:1] == ["detect"]:
         print(json.dumps(account_host.describe(), ensure_ascii=False))
         return 0
-    if argv == ["homes"]:
-        print(json.dumps(homes(), ensure_ascii=False))
+    if argv[:1] == ["homes"] and len(argv) % 2 == 1 and all(a == "--pin-path" for a in argv[1::2]):
+        print(json.dumps(homes(pin_paths=argv[2::2]), ensure_ascii=False))
         return 0
     if argv:
-        print("사용법: account_switch.py [detect|homes]", file=sys.stderr)
+        print("사용법: account_switch.py [detect|homes|dialog on|off|status] · homes [--pin-path <경로>]...", file=sys.stderr)
         return 2
     return run()
 

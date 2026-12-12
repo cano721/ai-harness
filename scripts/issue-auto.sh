@@ -8,7 +8,8 @@
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
 #   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
-#   병합은 auto-merge sweep(호스트 조건)이 한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
+#   병합은 auto-merge sweep(호스트 조건)이 한다 — 통과 직후 worker가 그 PR만 바로 sweep하고(#1061), 조건이 아직 안 맞으면 정기 sweep이
+#   이어서 처리한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
 #   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
@@ -26,7 +27,9 @@
 # autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# dirname 대신 매개변수 확장으로 — 실행마다 exec 하나를 줄인다(#1063). 경로에 /가 없으면 현재 디렉토리.
+_hm_src="${BASH_SOURCE[0]}"; [[ "$_hm_src" == */* ]] || _hm_src="./$_hm_src"
+DIR="$(cd "${_hm_src%/*}" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
@@ -110,12 +113,13 @@ EOF
 }
 
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-append_run() { mkdir -p "$IA_DIR"; printf '%s\n' "$1" >>"$RUNS_FILE"; }
+append_run() { [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR"; printf '%s\n' "$1" >>"$RUNS_FILE"; }
 log_event() { # $1=project $2=event $3=key(빈 값 가능) [$4=extra json]
   local extra="${4:-}"
   [[ -n "$extra" ]] || extra='{}'
-  append_run "$(jq -cn --arg at "$(now_iso)" --arg p "$1" --arg e "$2" --arg k "$3" --argjson x "$extra" \
-    '{at:$at,event:$e,project:$p} + (if $k == "" then {} else {issue:$k} end) + $x')"
+  # 시각은 jq now로 — date exec를 하나 줄인다(#1063). 형식은 now_iso와 같다(초 단위 UTC Z).
+  append_run "$(jq -cn --arg p "$1" --arg e "$2" --arg k "$3" --argjson x "$extra" \
+    '{at:(now | todate),event:$e,project:$p} + (if $k == "" then {} else {issue:$k} end) + $x')"
 }
 
 # 이벤트에 싣는 이슈 제목·url(값이 없으면 생략).
@@ -125,16 +129,18 @@ issue_ref_json() { # $1=title $2=url
 
 EMPTY_STATE='{"cursors":{},"issues":{}}'
 state_get() { jq -c '.' "$STATE_FILE" 2>/dev/null || printf '%s\n' "$EMPTY_STATE"; }
+# 상태 파일에 바로 jq를 건다(state_get | jq의 jq 하나를 줄인다, #1063). 파일이 없거나 비었으면 빈 상태로.
+state_q() { if [[ -s "$STATE_FILE" ]]; then jq "$@" "$STATE_FILE"; else jq "$@" <<<"$EMPTY_STATE"; fi; }
 # 상태 갱신은 tick과 worker가 겹칠 수 있어 lock 안에서 읽고 쓴다. $1=jq filter, 나머지는 jq 인자.
 state_write() { # state lock을 잡은 쪽만 부른다
   local filter="$1"
   shift
-  { [[ -s "$STATE_FILE" ]] && cat "$STATE_FILE" || printf '%s\n' "$EMPTY_STATE"; } \
-    | jq --arg now "$(now_iso)" "$@" "$filter" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+  # cat·date 없이 jq 한 번으로 읽고 고친다(#1063). $now는 jq now(초 단위 UTC Z, now_iso와 같은 형식).
+  state_q "$@" "(now | todate) as \$now | $filter" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 state_update() {
   local rc=0
-  mkdir -p "$IA_DIR" 2>/dev/null || return 1
+  [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR" 2>/dev/null || return 1
   hm_acquire_lock "$STATE_LOCK" 250 || { printf 'state lock 실패: %s\n' "$STATE_FILE" >&2; return 1; }
   state_write "$@" || rc=1
   hm_release_lock "$STATE_LOCK"
@@ -145,7 +151,7 @@ rec_set() { # $1=key $2=jq 객체 식(현재 값은 $cur) [나머지 jq 인자]
   shift 2
   state_update '.issues[$key] as $cur | .issues[$key] = (($cur // {}) + ('"$expr"') + {at:$now})' --arg key "$key" "$@"
 }
-rec_get() { state_get | jq -c --arg k "$1" '.issues[$k] // {}'; }
+rec_get() { jq -c --arg k "$1" '.issues[$k] // {}' "$STATE_FILE" 2>/dev/null || printf '{}\n'; } # jq 한 번(#1063)
 
 repo_rows() { # 하네스 저장소 목록(JSON lines: repo, project, base, manifest)
   if [[ -n "${HM_ISSUE_AUTO_REPOS_CMD:-}" ]]; then
@@ -154,7 +160,21 @@ repo_rows() { # 하네스 저장소 목록(JSON lines: repo, project, base, mani
     "$DIR/sync-auto.sh" repos
   fi
 }
-list_json() { printf '%s' "${1:-}" | jq -Rsc '[splits("[,]+") | gsub("^\\s+|\\s+$"; "") | select(. != "")]'; }
+list_json() { # 쉼표 목록 → JSON 문자열 배열. 흔한 글자만 있으면 jq 없이 같은 값을 만든다(#1063).
+  local v="${1:-}" out="" x="" rest=""
+  if [[ "$v" == *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.,:/@+=\ -]* ]]; then
+    printf '%s' "$v" | jq -Rsc '[splits("[,]+") | gsub("^\\s+|\\s+$"; "") | select(. != "")]'
+    return
+  fi
+  rest="$v,"
+  while [[ -n "$rest" ]]; do
+    x="${rest%%,*}"; rest="${rest#*,}"
+    while [[ "$x" == " "* ]]; do x="${x# }"; done
+    while [[ "$x" == *" " ]]; do x="${x% }"; done
+    [[ -z "$x" ]] || out+="${out:+,}\"$x\""
+  done
+  printf '[%s]\n' "$out"
+}
 # 대상은 사용자가 config의 HM_ISSUE_AUTO_REPOS(project_id)에 적은 저장소뿐이다. 세션 기록에 나온 아무 저장소나
 # 무인 실행을 일으키지 못하게 한다.
 allowed_filter() { # stdin 저장소 목록, $1=허용 project JSON 배열, [$2=project] → JSON lines
@@ -205,21 +225,22 @@ src() { # $1=repo, 나머지 어댑터 인자
   (cd "$repo" && bash "$DIR/issue-source.sh" "$@")
 }
 # 라벨 설정의 기본값·실효 매핑은 어댑터 검증과 같은 정의(issue-labels.jq)에서 온다.
-IL_JQ="$(cat "$DIR/issue-labels.jq")"
-SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}'
+IL_JQ="$(<"$DIR/issue-labels.jq")"
+SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}' SRC_SLUG=""
+# SRC_SLUG: 설정의 repo가 owner/name 꼴이면 그 값(sync_labeled가 어댑터를 다시 부르지 않게, #1063).
 # $1=repo → SRC_KIND, PREFIX(상태·제어 라벨 접두어), SRC_FROM, SRC_SETTINGS({exclude_labels, priority_labels, state_labels(실효 8개)}).
 # 실패: 1 설정 없음·읽기 실패, 2 설정 형식 오류(어댑터 exit 4, SRC_ERR에 어댑터 메시지 300자).
 source_info() {
-  local cfg="" errf="" rc=0 line=""
-  SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}'
-  errf="$(mktemp "${TMPDIR:-/tmp}/issue-auto.XXXXXX")"
-  cfg="$(src "$1" config 2>"$errf")" || rc=$?
-  SRC_ERR="$(head -c 300 "$errf")"
-  find "$errf" -delete 2>/dev/null
+  local cfg="" rc=0 line=""
+  SRC_KIND="" PREFIX="" SRC_FROM="" SRC_ERR="" SRC_SETTINGS='{}' SRC_SLUG=""
+  # 성공하면 stderr는 쓰지 않는다. 실패했을 때만 config(읽기 전용)를 한 번 더 불러 메시지를 받는다 — 임시 파일 exec를 줄인다(#1063).
+  cfg="$(src "$1" config 2>/dev/null)" || rc=$?
+  (( rc == 0 )) || SRC_ERR="$(src "$1" config 2>&1 >/dev/null | head -c 300)"
   if (( rc == 4 )); then return 2; fi
   (( rc == 0 )) || return 1
-  line="$(jq -r "$IL_JQ"' [(.source // "" | tostring), il_prefix, (.from // "" | tostring), (il_settings | tojson)] | join("\u001f")' <<<"$cfg" 2>/dev/null)" || return 1
-  IFS=$'\037' read -r SRC_KIND PREFIX SRC_FROM SRC_SETTINGS <<<"$line"
+  line="$(jq -r "$IL_JQ"' [(.source // "" | tostring), il_prefix, (.from // "" | tostring), (il_settings | tojson),
+    (.repo // "" | if type == "string" and test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$") then . else "" end)] | join("\u001f")' <<<"$cfg" 2>/dev/null)" || return 1
+  IFS=$'\037' read -r SRC_KIND PREFIX SRC_FROM SRC_SETTINGS SRC_SLUG <<<"$line"
   [[ -n "$SRC_SETTINGS" ]] || SRC_SETTINGS='{}'
   [[ -n "$SRC_KIND" ]]
 }
@@ -294,7 +315,7 @@ STATES="queued working pr-open done needs-info needs-decision needs-review faile
 ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
 
 decide() { # $1=project $2=candidates json → decisions json (source_info가 정한 PREFIX·SRC_SETTINGS로)
-  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_get | jq -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
+  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_q -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
     --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" \
     '($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap | '"$DECIDE" <<<"$2"
 }
@@ -311,22 +332,24 @@ NEXT_CURSOR='
 
 scan_repo() { # $1=repo row
   local row="$1" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args=""
-  project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone=""
+  IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
   rc=0
   source_info "$repo" || rc=$?
   if (( rc == 2 )); then log_event "$project" source_error "" "$(source_error_json)"; return 0; fi
   (( rc == 0 )) || { log_event "$project" source_error "" '{"reason":"no_issue_source"}'; return 0; }
   rc=0
-  cursor="$(state_get | jq -r --arg p "$project" '.cursors[$p] // ""')"
+  cursor="$(state_q -r --arg p "$project" '.cursors[$p] // ""')"
   if [[ ! "$cursor" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
     # 첫 실행: 켜기 전에 있던 이슈를 한꺼번에 처리하지 않는다. 과거 이슈는 auto·retry가 붙어 갱신되면 잡힌다.
     cursor="$TICK_STARTED"
     state_update '.cursors[$p] = $c' --arg p "$project" --arg c "$cursor" || return 0
   fi
-  errf="$(mktemp "${TMPDIR:-/tmp}/issue-auto.XXXXXX")"
+  # scan_repo는 tick lock 안에서만 돈다 — 고정 파일 하나를 덮어 쓰고 앞 300바이트만 읽는다(mktemp·head·find 없이, #1063).
+  errf="$IA_DIR/candidates.err"
   cands="$(src "$repo" candidates --since "$cursor" --by updated 2>"$errf")" || rc=$?
-  err="$(head -c 300 "$errf")"; find "$errf" -delete 2>/dev/null
+  err=""; [[ ! -s "$errf" ]] || err="$(<"$errf")"
+  err="$(LC_ALL=C; printf '%s' "${err:0:300}")"
   if (( rc != 0 )) || ! jq -e 'type == "array"' <<<"$cands" >/dev/null 2>&1; then
     log_event "$project" candidates_error "" "$(jq -cn --argjson rc "$rc" --arg e "$err" '{exit:$rc,error:$e}')"
     return 0
@@ -345,7 +368,7 @@ scan_repo() { # $1=repo row
                then {priority_rank: ($x.priority.rank // null), priority_label: ($x.priority.label // null), depends_on: ($x.depends_on // [])}
                else {} end)))' \
     --arg p "$project" --argjson n "$next" --argjson d "$decisions" --argjson active "$ACTIVE_JSON" || return 0
-  if [[ "$(jq -r .stalled <<<"$next")" == true ]]; then
+  if [[ "$next" == *',"stalled":true}' ]]; then # jq -c 출력의 마지막 키(#1063)
     log_event "$project" cursor_stalled "" "$(jq -cn --arg c "$cursor" '{cursor:$c}')"
   fi
   while IFS=$'\t' read -r key id upd decision reason type url; do
@@ -367,11 +390,12 @@ scan_repo() { # $1=repo row
         set_label "$project" "$repo" "$key" "$id" queued
         # 결정 질문 없이 멈춘 needs-decision을 retry로 다시 큐에 넣는다(#811): 남은 clone을 지우고 옛 런의 resume 상태를 비운다.
         # 안 비우면 command_worker가 옛 런을 resume한다.
-        prev_run=""
-        if [[ "$(rec_get "$key" | jq -r '.status // ""')" == needs-decision ]]; then
-          prev_run="$(rec_get "$key" | jq -r '.run_id // ""')"
-          remove_clone "$(rec_get "$key" | jq -r '.clone // ""')"
-          prev_args="$(rec_get "$key" | jq -r '.resume_args // ""')"
+        # 기록 하나에서 네 값을 jq 한 번으로 읽는다(#1063). 옛 런 ID는 needs-decision일 때만 남긴다.
+        IFS=$'\037' read -r prev_status prev_run prev_clone prev_args <<<"$(state_q -r --arg k "$key" \
+          '.issues[$k] // {} | [.status // "", .run_id // "", .clone // "", .resume_args // ""] | join("\u001f")')"
+        [[ "$prev_status" == needs-decision ]] || prev_run=""
+        if [[ "$prev_status" == needs-decision ]]; then
+          remove_clone "$prev_clone"
           [[ -z "$prev_args" || ! -f "$prev_args" ]] || find "$prev_args" -delete 2>/dev/null || true
         fi
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
@@ -457,7 +481,7 @@ sync_records() { # $1=허용 저장소 rows
         fi
         ;;
     esac
-  done <<<"$(state_get | jq -r '.issues // {} | to_entries[] | select(.value.status | IN("needs-review", "working", "merge-queued", "verifying"))
+  done <<<"$(state_q -r '.issues // {} | to_entries[] | select(.value.status | IN("needs-review", "working", "merge-queued", "verifying"))
     | [.key, (.value.project // ""), ((.value.id // "") | tostring), .value.status, (.value.pr // ""), ((.value.worker_pid // "") | tostring)] | join("\u001f")')"
 }
 
@@ -466,20 +490,21 @@ sync_records() { # $1=허용 저장소 rows
 # 단어 경계로 맞는 것이 있으면 done + 닫기. closingIssuesReferences는 기본 브랜치 대상 PR에만 채워져 develop 병합에서 비어 있다.
 SYNC_LABELED_MAX=20
 sync_labeled() { # $1=허용 저장소 rows
-  local rows="$1" row="" project="" repo="" slug="" lab="" list="" n="" key="" prs="" pr="" left="$SYNC_LABELED_MAX"
+  local rows="$1" row="" project="" repo="" slug="" lab="" lab_open="" lab_review="" list="" n="" key="" prs="" pr="" left="$SYNC_LABELED_MAX"
   local -a rflag=()
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
     (( left > 0 )) || return 0
-    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
     source_info "$repo" || continue
     [[ "$SRC_KIND" == github ]] || continue
     # 저장소 이름은 설정의 repo, 없으면 gh가 사용자 저장소의 origin으로 정한다(어댑터 기본 출처와 같다).
-    slug="$(src "$repo" config 2>/dev/null | jq -r '.repo // "" | select(test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"))' 2>/dev/null)"
+    slug="$SRC_SLUG"
     rflag=()
     [[ -z "$slug" ]] || rflag=(--repo "$slug")
     list=""
-    for lab in "$(jq -r '.state_labels["pr-open"] // empty' <<<"$SRC_SETTINGS")" "$(jq -r '.state_labels["needs-review"] // empty' <<<"$SRC_SETTINGS")"; do
+    IFS=$'\037' read -r lab_open lab_review <<<"$(jq -r '[(.state_labels["pr-open"] // "" | tostring), (.state_labels["needs-review"] // "" | tostring)] | join("\u001f")' <<<"$SRC_SETTINGS")"
+    for lab in "$lab_open" "$lab_review"; do
       [[ -n "$lab" ]] || continue
       list+="$( (cd "$repo" && gh issue list ${rflag[@]+"${rflag[@]}"} --state open --label "$lab" --json number --limit "$SYNC_LABELED_MAX") 2>/dev/null \
         | jq -r '.[]?.number // empty' 2>/dev/null)"$'\n'
@@ -488,7 +513,7 @@ sync_labeled() { # $1=허용 저장소 rows
       [[ "$n" =~ ^[0-9]+$ ]] || continue
       (( left > 0 )) || return 0
       key="$project#$n"
-      [[ "$(state_get | jq -r --arg k "$key" '.issues | has($k)')" != true ]] || continue
+      [[ "$(state_q -r --arg k "$key" '.issues | has($k)')" != true ]] || continue
       left=$(( left - 1 ))
       prs="$( (cd "$repo" && gh pr list ${rflag[@]+"${rflag[@]}"} --state merged --search "$n in:body" --json url,body,state,baseRefName --limit 20) 2>/dev/null)" || continue
       pr="$(jq -r --arg n "$n" --arg slug "$slug" '
@@ -523,16 +548,20 @@ issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, me
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
         | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
 }
-# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
-merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
-  local head="" base="" result="improved" acc=""
+auto_merge() { # auto-merge.sh(테스트는 HM_AUTO_MERGE_CMD)에 인자를 그대로 넘긴다
   local -a cmd=("$DIR/auto-merge.sh")
   [[ -z "${HM_AUTO_MERGE_CMD:-}" ]] || read -r -a cmd <<<"$HM_AUTO_MERGE_CMD"
+  "${cmd[@]}" "$@"
+}
+# 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
+# auto_merge_queued면 worker가 이어서 merge_sweep_now로 그 PR만 바로 sweep한다(#1061).
+merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
+  local head="" base="" result="improved" acc=""
   head="$(git -C "$3" rev-parse HEAD 2>/dev/null)"
   base="$(git -C "$3" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || base="$7"
   [[ "$5" == 0 ]] || result="runner_exit_$5"
   acc="$(issue_acceptance "$8" "$9")"
-  "${cmd[@]}" enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
+  auto_merge enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
     --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
 }
 merge_gate_text() { # $1=reason [$2=PR — 독립 리뷰 탈락이면 지적 요약을 붙인다]
@@ -600,6 +629,17 @@ gate_poll() { # $1=key $2=project $3=id $4=repo $5=pr
     --arg mc "$mc" --argjson e "$(date +%s)" || return 0
   log_event "$2" auto_merged "$1" "$(jq -cn --arg u "$5" --arg mc "$mc" --arg r "$reason" '{pr:$u, merge_commit:$mc} + (if $r == "" then {} else {reason:$r} end)')"
   verify_merged "$1" "$2" "$3" "$4" "$5"
+}
+
+# 관문 통과 직후(#1061): 다음 정기 회차를 기다리지 않고 그 PR만 sweep한다. 정기 sweep과 같은 lock·병합 규칙이고,
+# lock을 못 잡았거나 조건이 아직 안 맞으면(CI 진행 중 등) 결론이 없으니 merge-queued 그대로 두고 다음 tick의 gate_poll에 맡긴다.
+# 결론(auto_merged·auto_merge_skipped)이 남았으면 같은 worker에서 gate_poll로 이어 간다(verifying → 병합 뒤 검증, 또는 needs-review).
+merge_sweep_now() { # $1=key $2=project $3=id $4=repo $5=pr $6=log
+  local event="" reason="" mc=""
+  auto_merge sweep --pr "$5" >/dev/null 2>>"$6" </dev/null || true
+  IFS=$'\037' read -r event reason mc <<<"$(gate_event "$5")"
+  [[ "$event" == auto_merged || "$event" == auto_merge_skipped ]] || return 0
+  gate_poll "$1" "$2" "$3" "$4" "$5"
 }
 
 # 개인 자동화 단계(driver와 같은 규칙): HM_DELIVERY_LEVEL_REPOS의 <project>=<단계> > HM_DELIVERY_LEVEL.
@@ -741,14 +781,15 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
 # 오늘 시작 수: started 기록에서 사용량 한도·로그인 만료로 큐에 되돌린 실행은 뺀다.
 started_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
-  jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select((.at // "") | startswith($day))] as $e
+  # 오늘(UTC) 날짜는 jq now로 — date exec 없이(#1063). date -u +%Y-%m-%d와 같은 값이다.
+  jq -Rn '(now | todate[0:10]) as $day | [inputs | fromjson? | objects | select((.at // "") | startswith($day))] as $e
     | ([$e[] | select(.event == "started")] | length) - ([$e[] | select(.event == "finished" and .requeued == true)] | length)
     | if . < 0 then 0 else . end' "$RUNS_FILE" 2>/dev/null || printf '999999\n'
 }
 # 오늘(UTC) 끝난 실행의 비용 합계(USD). 예산은 실행당이라 보드가 하루 사용량 옆에 함께 보인다.
 cost_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
-  jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
+  jq -Rn '(now | todate[0:10]) as $day | [inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
     | .cost_usd? | numbers] | add // 0' "$RUNS_FILE" 2>/dev/null || printf '0\n'
 }
 # 실행 칸: 칸 n의 lock 경로와 살아 있는 칸 lock의 pid. 설정을 낮춘 직후 상한 밖 칸에서 도는 실행도 세도록 1~SLOT_MAX를 모두 본다.
@@ -756,7 +797,7 @@ slot_lock() { if [[ "$1" == 1 ]]; then printf '%s\n' "$RUN_LOCK"; else printf '%
 slot_pids() {
   local n=0 p=""
   for (( n = 1; n <= SLOT_MAX; n++ )); do
-    p="$(sed -n '1p' "$(slot_lock "$n")/pid" 2>/dev/null)"
+    p="$(hm_first_line "$(slot_lock "$n")/pid")"
     ! alive "$p" || printf '%s\n' "$p"
   done
 }
@@ -766,12 +807,13 @@ PENDING_JQ='(.issues // {})[] | select(.status == "working" and (.launch_pending
 slots_used() {
   local pids="" pend="" p="" n=0
   pids="$(slot_pids)"
-  n="$(printf '%s' "$pids" | grep -c . || true)"
-  pend="$(state_get | jq -r "$PENDING_JQ"' | if .worker_pid == null
+  # 줄 세기·일치 검사를 grep 없이(#1063). pid는 숫자 한 줄씩이다.
+  while IFS= read -r p; do [[ -z "$p" ]] || n=$(( n + 1 )); done <<<"$pids"
+  pend="$(state_q -r "$PENDING_JQ"' | if .worker_pid == null
     then (if (now - ((.launched_at // "") | fromdateiso8601? // 0)) < 300 then "-" else empty end) else (.worker_pid | tostring) end')"
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
-    if [[ "$p" == - ]] || { alive "$p" && ! grep -qx "$p" <<<"$pids"; }; then n=$(( n + 1 )); fi
+    if [[ "$p" == - ]] || { alive "$p" && [[ $'\n'"$pids"$'\n' != *$'\n'"$p"$'\n'* ]]; }; then n=$(( n + 1 )); fi
   done <<<"$pend"
   printf '%s\n' "$n"
 }
@@ -780,7 +822,7 @@ lock_busy() { [[ "$(free_slots)" == 0 ]]; }
 # 하루 상한 미리 보기(lock 밖): 클레임했지만 started 전인 새 실행 + 오늘 started. 기록을 먼저 읽는다 — worker는 started를 남긴 뒤 클레임을 지운다.
 daily_used() {
   local pend=0
-  pend="$(state_get | jq "[$PENDING_JQ"' | select(.launch_pending | startswith("start"))] | length')"
+  pend="$(state_q "[$PENDING_JQ"' | select(.launch_pending | startswith("start"))] | length')"
   printf '%s\n' "$(( ${pend:-0} + $(started_today) ))"
 }
 
@@ -807,7 +849,7 @@ deps_wait() { # $1=repo $2=depends_on JSON 배열
 # 0 클레임, 1 다른 쪽이 이미 가져감, 3 하루 상한.
 claim_record() { # $1=key $2=기대 status $3=start|resume
   local rc=0 started=0 err=""
-  mkdir -p "$IA_DIR" 2>/dev/null || return 1
+  [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR" 2>/dev/null || return 1
   hm_acquire_lock "$STATE_LOCK" 250 || return 1
   if [[ "$3" == start ]] && (( DAILY_MAX < DAILY_UNLIMITED )); then started="$(started_today)"; fi
   err="$(state_write 'if (.issues[$key].status // "") != $want then error("claimed")
@@ -870,7 +912,7 @@ resume_lost() { # $1=허용 저장소 rows
       disown 2>/dev/null || true
     fi
     RESUMED_LOST=$(( RESUMED_LOST + 1 ))
-  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
+  done <<<"$(state_q -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
     | select(.value.status == "working" and (.value.worker_pid | type) == "number" and ((.value.project // "") | IN($ps[])))
     | [.key, .value.project, (.value.worker_pid | tostring)] | join("\u001f")')"
 }
@@ -896,7 +938,7 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
     fi
     key="$cand"
     break
-  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
+  done <<<"$(state_q -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
     | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))]
     | sort_by([(.value.priority_rank // 1000000), (.value.queued_at // "")])[]
     | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // "")] | join("\u001f")')"
@@ -932,7 +974,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
   [[ -z "${HM_HARVEST_RUNNING:-}" && -z "${HM_INTERNAL_SESSION:-}" ]] || return 1
   TICK_ROWS="$(allowed_rows)"
   [[ -n "$TICK_ROWS" ]] || return 1
-  mkdir -p "$IA_DIR"
+  [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR"
   hm_acquire_lock "$TICK_LOCK" 1 || return 1
   trap 'hm_release_lock "$TICK_LOCK"' EXIT
   TICK_STARTED="$(now_iso)"
@@ -1038,7 +1080,7 @@ collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으�
     if lock_busy; then log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'; return 0; fi
     launch_resume "$key"
     return 0
-  done <<<"$(state_get | jq -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
+  done <<<"$(state_q -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '.issues // {} | to_entries[]
     | select(.value.status == "needs-decision" and (.value.run_id // "") != "" and (.value.clone // "") != "" and ((.value.project // "") | IN($ps[])))
     | [.key, .value.project, .value.id, (.value.resume_args // ""),
        (.value.decision_cursor.at // .value.finished_at // .value.started_at // ""),
@@ -1058,19 +1100,39 @@ launch_resume() { # $1=key
 }
 
 # 러너 진행 줄 "run <id> · progress: <실행 디렉토리>/progress.log · follow with: …"에서 실행 ID와 실행 디렉토리를 읽는다.
+# 대기 루프가 poll마다 부르므로 앞 200줄은 bash 정규식으로 읽는다(#1063, sed·head exec 없이). 거기 없으면 전체를 sed로 본다.
 runner_info() { # $1=로그 → RUNNER_ID, RUNNER_DIR
-  RUNNER_ID="$(sed -n 's/.*] run \([^ ]*\) · progress: .*/\1/p' "$1" 2>/dev/null | head -n 1)"
-  RUNNER_DIR="$(sed -n 's/.* · progress: \(.*\)\/progress\.log · follow with.*/\1/p' "$1" 2>/dev/null | head -n 1)"
+  local line="" n=0 re_id='\] run ([^ ]*) · progress: ' re_dir=' · progress: (.*)/progress\.log · follow with'
+  RUNNER_ID="" RUNNER_DIR=""
+  if [[ -f "$1" ]]; then
+    while (( n < 200 )) && { IFS= read -r line || [[ -n "$line" ]]; }; do
+      n=$((n + 1))
+      [[ -n "$RUNNER_ID" || ! "$line" =~ $re_id ]] || RUNNER_ID="${BASH_REMATCH[1]}"
+      [[ -n "$RUNNER_DIR" || ! "$line" =~ $re_dir ]] || RUNNER_DIR="${BASH_REMATCH[1]}"
+      [[ -z "$RUNNER_ID" || -z "$RUNNER_DIR" ]] || return 0
+      line=""
+    done <"$1"
+    (( n >= 200 )) || return 0
+  fi
+  [[ -n "$RUNNER_ID" ]] || RUNNER_ID="$(sed -n 's/.*] run \([^ ]*\) · progress: .*/\1/p' "$1" 2>/dev/null | head -n 1)"
+  [[ -n "$RUNNER_DIR" ]] || RUNNER_DIR="$(sed -n 's/.* · progress: \(.*\)\/progress\.log · follow with.*/\1/p' "$1" 2>/dev/null | head -n 1)"
 }
-# 노드 로그의 stream-json result 이벤트 total_cost_usd 합계. codex 런타임은 비용을 내지 않아 0이다.
-run_cost() { # $1=실행 디렉토리
+# 노드 로그의 stream-json result 이벤트 total_cost_usd 합계와 예산 초과 여부. codex 런타임은 비용을 내지 않아 0이다.
+# jq 한 번(#1063): COST(합계), COST_OVER(1이면 예산 초과). 비용 0은 넘지 않는다(예산은 0 이상 숫자).
+COST=0 COST_OVER=0
+run_cost_budget() { # $1=실행 디렉토리
+  local out="" rest=""
   local -a files=()
-  [[ -n "$1" && -d "$1" ]] || { printf '0\n'; return; }
+  COST=0 COST_OVER=0
+  [[ -n "$1" && -d "$1" ]] || return 0
   shopt -s nullglob; files=("$1"/*.json "$1"/*.log); shopt -u nullglob
-  (( ${#files[@]} > 0 )) || { printf '0\n'; return; }
-  jq -Rn '[inputs | fromjson? | objects | select(.type == "result") | .total_cost_usd? | numbers] | add // 0' "${files[@]}" 2>/dev/null || printf '0\n'
+  (( ${#files[@]} > 0 )) || return 0
+  out="$(jq -Rnr --arg b "$BUDGET_USD" '[inputs | fromjson? | objects | select(.type == "result") | .total_cost_usd? | numbers] | add // 0
+    | "\(tojson) \(if $b == "" then false else (. > ($b | tonumber)) end)"' "${files[@]}" 2>/dev/null)" || return 0
+  COST="${out%% *}"; rest="${out#* }"
+  [[ -n "$COST" ]] || COST=0
+  [[ "$rest" != true ]] || COST_OVER=1
 }
-over_budget() { [[ -n "$BUDGET_USD" ]] && jq -en --argjson c "$1" --argjson b "$BUDGET_USD" '$c > $b' >/dev/null 2>&1; }
 # 무인 실행 로그의 사용량 한도·로그인 만료(러너 출력과 노드 로그 모두 본다).
 usage_reason() { # $1=로그 $2=실행 디렉토리
   local f="" r=""
@@ -1150,15 +1212,16 @@ command_worker() {
   local slot=0 n=0 slot_json='{}' lost="" resuming=""
   local -a args=()
   rec="$(rec_get "$key")"
-  [[ "$(jq -r '.status // ""' <<<"$rec")" == working ]] || return 0
+  # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
+  local rec_status=""
+  # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
+  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost <<<"$(jq -r '[(.status // ""),
+    (.project | tostring), (.id | tostring), (.type // "feature"), (.resume_args // ""), (.run_id // ""), (.clone // ""),
+    (.runner_dir // ""), (if .lost_resume == true then "1" else "" end)] | map(tostring) | join("\u001f")' <<<"$rec")"
+  [[ "$rec_status" == working ]] || return 0
   # 같은 기록에 worker가 둘 붙으면(칸이 여러 개일 때) 클레임을 먼저 가져간 쪽만 돈다. 진 쪽은 아무것도 남기지 않고 끝난다.
   own_record "$key" || return 0
-  project="$(jq -r '.project' <<<"$rec")"; id="$(jq -r '.id' <<<"$rec")"; type="$(jq -r '.type // "feature"' <<<"$rec")"
   [[ "$type" == bug-fix ]] || type=feature
-  # 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
-  # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
-  IFS=$'\037' read -r resume_file resume_run resume_clone resume_dir lost <<<"$(jq -r '[(.resume_args // ""), (.run_id // ""), (.clone // ""), (.runner_dir // ""),
-    (if .lost_resume == true then "1" else "" end)] | join("\u001f")' <<<"$rec")"
   [[ -z "$resume_file" ]] || lost=""
   resuming=""
   [[ -z "$resume_file" && -z "$lost" ]] || resuming=1
@@ -1170,7 +1233,7 @@ command_worker() {
     log_event "$project" skipped "$key" '{"reason":"repo_not_allowed"}'
     return 0
   fi
-  mkdir -p "$LOG_DIR" "$IA_DIR"
+  [[ -d "$LOG_DIR" && -d "$IA_DIR" ]] || mkdir -p "$LOG_DIR" "$IA_DIR"
   # 1..CONCURRENCY 칸을 차례로 잡아 본다. 설정을 낮춘 뒤 상한 밖 칸은 잡지 않는다.
   for (( n = 1; n <= CONCURRENCY; n++ )); do
     if hm_acquire_lock "$(slot_lock "$n")" 1; then slot="$n"; break; fi
@@ -1202,9 +1265,10 @@ command_worker() {
   [[ "$action" != merge ]] || merge_gate=true
   # 관문이 켜져 있으면 merge_gate_pending 대신 finished에 실제 enqueue 결과를 남긴다.
   if [[ "$merge_gate" == true && "${HM_ISSUE_AUTO_MERGE:-0}" == "1" ]]; then gate_on=true merge_gate=false; fi
-  start_epoch="$(date +%s)"
-  start_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
+  # 시작 시각 세 형식을 date 한 번으로 읽는다(#1063). 경과 시간은 같은 순간을 기준으로 SECONDS로 센다.
+  local log_stamp="" start_sec="$SECONDS"
+  read -r start_epoch start_utc log_stamp <<<"$(date -u '+%s %Y-%m-%dT%H:%M:%SZ %Y%m%dT%H%M%SZ')"
+  log_file="$LOG_DIR/$log_stamp-$(hm_short_key "$project")-$$.log"
   # 이벤트를 먼저 남기고 클레임 표시를 지운다 — 하루 상한 검사가 그 사이 시작을 덜 세지 않는다.
   if [[ -n "$resuming" ]]; then
     # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다. 끊긴 런 이어 가기는 여기서 1회를 쓴다(auto_resumed).
@@ -1264,7 +1328,7 @@ command_worker() {
     # 동시 실행 1이면 실행 env를 예전 그대로 둔다(#1041).
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
-    (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
@@ -1273,8 +1337,8 @@ command_worker() {
         [[ -z "$RUNNER_ID" ]] || rec_set "$key" '{run_id:$id, runner_dir:$d, clone:$c}' --arg id "$RUNNER_ID" --arg d "$RUNNER_DIR" --arg c "$work_dir" || true
       fi
       if [[ -n "$RUNNER_ID" && -n "$BUDGET_USD" && "$budget_hit" == 0 ]]; then
-        cost="$(run_cost "$RUNNER_DIR")"
-        if over_budget "$cost"; then
+        run_cost_budget "$RUNNER_DIR"; cost="$COST"
+        if (( COST_OVER )); then
           budget_hit=1
           bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "issue-auto budget (${BUDGET_USD} USD)" >>"$log_file" 2>&1 || true
         fi
@@ -1283,17 +1347,18 @@ command_worker() {
     done
     wait "$pid" || rc=$?
     [[ -n "$RUNNER_ID" ]] || runner_info "$log_file"
-    if (( rc == 143 || rc == 137 )) && (( $(date +%s) - start_epoch >= TIMEOUT_MIN * 60 )); then
+    if (( rc == 143 || rc == 137 )) && (( SECONDS - start_sec >= TIMEOUT_MIN * 60 )); then
       timed_out=1
       [[ -z "$RUNNER_ID" ]] || bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "issue-auto time limit (${TIMEOUT_MIN}m)" >>"$log_file" 2>&1 || true
     fi
-    cost="$(run_cost "$RUNNER_DIR")"
-    if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && over_budget "$cost"; then budget_hit=1; fi
+    run_cost_budget "$RUNNER_DIR"; cost="$COST"
+    if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && (( COST_OVER )); then budget_hit=1; fi
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
-    rstatus="$(jq -r '.status // ""' "$st_file" 2>/dev/null)"
-    pr="$(jq -r '.publish.pr_url // "" | if startswith("https://") then . else "" end' "$st_file" 2>/dev/null)"
-    resolution="$(jq -c '.resolution // empty' "$st_file" 2>/dev/null)"
+    # 상태·PR·resolution을 jq 한 번으로(#1063).
+    IFS=$'\037' read -r rstatus pr resolution <<<"$(jq -r '[(.status // "" | tostring),
+      (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
+      (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
   local usage=""
@@ -1402,8 +1467,9 @@ command_worker() {
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
+  [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
-    --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
+    --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
@@ -1439,7 +1505,7 @@ chain_next() {
   ! hm_recently_active "${HM_IDLE_MINUTES:-0}" || return 0
   rows="$(allowed_rows)"
   [[ -n "$rows" ]] || return 0
-  state_get | jq -e --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | .[]
+  state_q -e --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | .[]
     | select(.status == "needs-decision" and (.resume_args // "") != "" and ((.project // "") | IN($ps[])))] | length == 0' >/dev/null || return 0
   launch_next "$rows" || true
 }
@@ -1458,7 +1524,7 @@ command_candidates() {
   TICK_STARTED="$(now_iso)"
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
-    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
     rc=0
     source_info "$repo" || rc=$?
     if (( rc == 2 )); then
@@ -1470,7 +1536,7 @@ command_candidates() {
     fi
     # 적용 중인 라벨 설정 한 줄(id 없음)을 판정 줄 앞에 낸다 — 후보가 0건이어도 값을 볼 수 있다.
     jq -cn --arg p "$project" --argjson s "$SRC_SETTINGS" '{project:$p, settings:$s}'
-    cursor="$(state_get | jq -r --arg p "$project" '.cursors[$p] // ""')"
+    cursor="$(state_q -r --arg p "$project" '.cursors[$p] // ""')"
     [[ -n "$cursor" ]] || cursor="$TICK_STARTED"
     rc=0
     cands="$(src "$repo" candidates --since "$cursor" --by updated 2>/dev/null)" || rc=$?
@@ -1501,7 +1567,7 @@ ensure_labels() { # 허용 저장소의 GitHub 제어 라벨(auto·skip·retry)�
   rows="$(allowed_rows)"
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
-    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
     if ! source_info "$repo" || [[ "$SRC_KIND" != github ]]; then
       jq -cn --arg p "$project" --arg s "$SRC_KIND" '{project:$p, labels:"skipped", reason:(if $s == "" then "no_issue_source" else "\($s) labels are created on use" end)}'
       continue
@@ -1579,7 +1645,7 @@ sources_json() {
   local row="" project="" repo="" rc=0 out=""
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
-    project="$(jq -r '.project' <<<"$row")"; repo="$(jq -r '.repo' <<<"$row")"
+    IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
     rc=0
     source_info "$repo" || rc=$?
     if (( rc == 0 )); then
@@ -1664,7 +1730,7 @@ command_answer() {
   [[ "$run" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "런 ID가 올바르지 않습니다: $run" >&2; exit 2; }
   [[ "$by" =~ ^[A-Za-z0-9._:@,-]{1,100}$ ]] || { echo "--decided-by는 영문·숫자·._:@,- 100자 이하입니다" >&2; exit 2; }
   (( ${#decides[@]} > 0 )) || { echo "--decide <ID>=<답>이 하나 이상 필요합니다" >&2; exit 2; }
-  IFS=$'\037' read -r key project rdir pending <<<"$(state_get | jq -r --arg r "$run" '[.issues // {} | to_entries[]
+  IFS=$'\037' read -r key project rdir pending <<<"$(state_q -r --arg r "$run" '[.issues // {} | to_entries[]
     | select(.value.status == "needs-decision" and (.value.run_id // "") == $r)] | first // empty
     | [.key, (.value.project // ""), (.value.runner_dir // ""), (.value.resume_args // "")] | join("\u001f")')"
   [[ -n "$key" ]] || { echo "결정을 기다리는 이슈 감시 런이 아닙니다: $run" >&2; exit 2; }
@@ -1697,7 +1763,7 @@ command_notify() {
   total="$(wc -l <"$RUNS_FILE" | tr -d ' ')"
   (( seen <= total )) || seen=0
   (( total > seen )) || return 0
-  st="$(state_get | jq -c '.issues // {}')"
+  st="$(state_q -c '.issues // {}')"
   msg="$(sed -n "$((seen + 1)),${total}p" "$RUNS_FILE" | jq -Rrn --argjson iss "$st" '
     def name: (.issue // "?") as $k | ((.title // $iss[$k].title // "") | tostring | gsub("[\r\n]+"; " ")) as $t
       | if $t == "" then $k else "\($k) \($t)" end;
