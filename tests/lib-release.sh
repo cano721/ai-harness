@@ -7,6 +7,7 @@ export FAKE_PROTECTION=none HM_MERGE_POLL_SECONDS=0
 
 # 릴리스 저장소: bare 원격에 main(릴리스된 상태)·develop(다음 릴리스)·태그 v1.2.0을 두고, 작업 브랜치 work에서 시작한다.
 # release_policy는 manifest에, 단계는 개인 config에 둔다. origin은 github.com/acme/app 주소이고 실제 push는 bare로 간다.
+# plan은 러너가 한다(#1027): version_cmd는 FAKE_CURRENT_VERSION(기본 1.2.0), bump_cmd는 FAKE_BUMP(기본 minor), checks는 FAKE_CHECK를 실행한다.
 rel_repo() { # scenario [release_policy-jq-filter] [delivery level]
   local s="$1" filter="${2:-.}" level="${3:-}"
   new_driver_repo "$s"
@@ -14,7 +15,9 @@ rel_repo() { # scenario [release_policy-jq-filter] [delivery level]
   as_host_repo github.com/acme/app
   jq --arg t "$DRIVER_TMP" --arg s "$s" '.release_policy = {flow:"tag", evidence:["test"], base:"main", source:"develop", branch_prefix:"release/v", tag_prefix:"v",
       prepare_cmd:"printf \"%s\\n\" \"$HM_RELEASE_VERSION\" >VERSION", notes_cmd:"printf \"notes for %s\\n\" \"$HM_RELEASE_TAG\"",
-      generate_notes:true, verify_cmd:"", verify_timeout_minutes:60, record_cmds:["touch " + $t + "/recorded-" + $s]}' \
+      generate_notes:true, verify_cmd:"", verify_timeout_minutes:60, record_cmds:["touch " + $t + "/recorded-" + $s],
+      version_cmd:"printf \"%s\\n\" \"${FAKE_CURRENT_VERSION:-1.2.0}\"", bump_cmd:"printf \"%s\\n\" \"${FAKE_BUMP:-minor}\"",
+      checks:["eval \"$FAKE_CHECK\""], final_checks:[]}' \
     "$DRIVER_REPO/.ai-harness/harness.json" | jq "$filter" >"$DRIVER_TMP/m.json"
   mv "$DRIVER_TMP/m.json" "$DRIVER_REPO/.ai-harness/harness.json"
   git -C "$DRIVER_REPO" commit -q --allow-empty -am "release policy"
@@ -37,3 +40,4 @@ move_develop_cmd() {
     "$DRIVER_TMP" "$(remote_of)" "$2" "$1"
 }
 remote_ref() { git --git-dir="$(remote_of)" rev-parse --verify --quiet "$1" || true; }
+rel_run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
