@@ -153,6 +153,49 @@ FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
 assert_eq "true:$(cd "$DRIVER_MAIN/vendor-product" && pwd -P)" "$(run_state '.policy.product | "\(.found):\(.dir)"')" "a linked worktree finds the product repository under the main worktree"
 pass "D: brief.md records the branch and commit the runner read, and the fallback to the default branch"
 
+# (H) 작업 브랜치와 같은 이름 브랜치가 기획 저장소에 없으면 코드 저장소 기준 브랜치(RUN_BASE, 여기서는 fork로 정해진 hotfix/1.2.3)로 읽는다.
+# 코드 원격: master < develop < hotfix/1.2.3 < work(커밋 하나). 기획 저장소에는 origin/hotfix/1.2.3이 있거나 없다.
+ph_repo() { # scenario product-dir
+  new_driver_repo "$1"
+  with_policy pr-only ""
+  link_product "$2"
+  git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/master
+  git -C "$DRIVER_REPO" commit -q --allow-empty -m "develop work"
+  git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/develop
+  git -C "$DRIVER_REPO" commit -q --allow-empty -m "hotfix work"
+  git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/hotfix/1.2.3
+  git --git-dir "$DRIVER_TMP/remote-$1.git" symbolic-ref HEAD refs/heads/master
+  git -C "$DRIVER_REPO" fetch -q origin
+  git -C "$DRIVER_REPO" remote set-head origin master >/dev/null
+  git -C "$DRIVER_REPO" checkout -q -b work origin/hotfix/1.2.3
+  git -C "$DRIVER_REPO" commit -q --allow-empty -m "fix"
+}
+make_product "$DRIVER_TMP/product-hotfix"
+git -C "$DRIVER_TMP/product-hotfix" checkout -qb tmp-hotfix
+printf '# 한도\n\n## 일일 한도\n\n상한 30\n' >"$DRIVER_TMP/product-hotfix/policies/limits.md"
+git -C "$DRIVER_TMP/product-hotfix" commit -qam "hotfix limit"
+PH_HOTFIX="$(git -C "$DRIVER_TMP/product-hotfix" rev-parse HEAD)"
+git -C "$DRIVER_TMP/product-hotfix" update-ref refs/remotes/origin/hotfix/1.2.3 HEAD
+git -C "$DRIVER_TMP/product-hotfix" checkout -q -
+git -C "$DRIVER_TMP/product-hotfix" branch -qD tmp-hotfix
+ph_repo policy_basebranch ../product-hotfix
+FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "the base-branch run waits for approval ($DRIVER_OUT)"
+assert_eq "hotfix/1.2.3" "$(run_state .policy.base.branch)" "the run base is the hotfix branch the work forked from"
+assert_eq "base:$PH_HOTFIX" "$(run_state '.policy.product | "\(.fallback):\(.commit)"')" "the product branch of the code base is read and recorded as base"
+case "$(run_state .policy.product.branch)" in hotfix/1.2.3|origin/hotfix/1.2.3) ;; *) fail "the product branch is the code base branch (actual=$(run_state .policy.product.branch))" ;; esac
+PH_MD="$(<"$(pr_run_file brief.md)")"
+assert_contains "$PH_MD" "기준 브랜치" "brief.md names the base branch"
+assert_contains "$PH_MD" "hotfix/1.2.3로 읽음" "brief.md says the product branch was read as the base branch"
+assert_eq "hotfix/1.2.3" "$(run_state '.policy.product.base_branch // ""')" "the state keeps the base branch the product branch was chosen by"
+# 기획 저장소에 그 기준 브랜치도 없으면 origin 기본 브랜치로 떨어진다.
+make_product "$DRIVER_TMP/product-nohotfix"
+ph_repo policy_basebranch_none ../product-nohotfix
+FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "the run without a product base branch waits for approval ($DRIVER_OUT)"
+assert_eq "default:origin/main" "$(run_state '.policy.product | "\(.fallback):\(.branch)"')" "without the base branch in the product repository the default branch is read"
+pass "H: the product branch follows the code repository base branch when no same-named branch exists (#1009)"
+
 # (E) review가 낸 정책 변경 제안과 근거 정책 절이 PR 본문에 들어간다. product_repo가 없는 PR 본문에는 두 절이 없다.
 pe_repo() { # scenario → pr-only·auto, merge_policy.base=develop(원격 develop = 시작 커밋)
   new_driver_repo "$1"
@@ -190,6 +233,59 @@ assert_eq "true" "$(jq '(.required | index("impact")) != null and (.required | i
 assert_contains "$(<"$(pr_run_file brief.md)")" "- policies/limits.md · 일일 한도 · " "the bug-fix brief.md has the policy section"
 assert_contains "$(<"$FAKE_LOG.brief.prompt")" "policy_refs: this code repository follows the service policies" "the bug-fix brief prompt has the policy rule"
 pass "G: a bug-fix run with product_repo gets the same policy section"
+
+# (I) 기획 저장소 경로에 공백이 있어도 프롬프트의 git -C 명령이 그대로 돈다: 경로를 작은따옴표로 감싸 brief·review 프롬프트에 넣는다(#1060).
+make_product "$DRIVER_TMP/product space"
+PI_DIR="$(cd "$DRIVER_TMP/product space" && pwd -P)"
+new_driver_repo policy_space
+link_product "../product space"
+FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
+assert_eq "10" "$DRIVER_RC" "the space-path run waits for approval ($DRIVER_OUT)"
+FAKE_BRIEF_EXTRA="$PR_REFS" approve_and_resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the space-path run finishes ($DRIVER_OUT)"
+assert_eq "true" "$(run_state .policy.product.found)" "the product repository with a space in its path is found"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "git -C '$PI_DIR' show " "the brief prompt quotes the product directory"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "git -C '$PI_DIR' show " "the review prompt quotes the product directory"
+PI_FRAG="$(sed -n "s/.*\(git -C '[^']*' show \)[^ ]*:<path>.*/\1/p" "$FAKE_LOG.brief.prompt" | head -n 1)"
+PI_CMD="${PI_FRAG}$(run_state .policy.product.branch):policies/limits.md"
+PI_OUT="$(bash -c "$PI_CMD" 2>&1 || true)"
+assert_contains "$PI_OUT" "상한 10" "the command taken from the brief prompt reads the policy (output: $PI_OUT)"
+pass "I: the product directory in the prompt git commands is quoted, so a path with a space still reads the policy"
+
+# (J) 코드 저장소의 시작 HEAD가 기준 브랜치(develop)이거나 detached면 같은 이름·기준 브랜치 단계를 건너뛰고 기획 저장소 기본 브랜치(origin/HEAD)를 읽는다(fallback=start, #1060).
+# 기획 저장소: origin/main(origin/HEAD)=상한 10, 로컬 develop·origin/develop=상한 9. 코드 저장소: merge_policy.base=develop.
+make_product "$DRIVER_TMP/product-start"
+PJ_MAIN="$(git -C "$DRIVER_TMP/product-start" rev-parse HEAD)"
+git -C "$DRIVER_TMP/product-start" checkout -qb develop
+printf '# 한도\n\n## 일일 한도\n\n상한 9\n' >"$DRIVER_TMP/product-start/policies/limits.md"
+git -C "$DRIVER_TMP/product-start" commit -qam "develop limit"
+git -C "$DRIVER_TMP/product-start" update-ref refs/remotes/origin/develop HEAD
+git -C "$DRIVER_TMP/product-start" checkout -q -
+pj_repo() { # scenario → merge_policy.base=develop인 코드 저장소, 작업 브랜치 develop(원격 develop = 시작 커밋)
+  new_driver_repo "$1"
+  with_policy pr-only ""
+  jq '.merge_policy = {"base":"develop"}' "$DRIVER_REPO/.ai-harness/harness.json" >"$DRIVER_REPO/m.json" \
+    && mv "$DRIVER_REPO/m.json" "$DRIVER_REPO/.ai-harness/harness.json"
+  link_product ../product-start
+  git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/develop
+  git -C "$DRIVER_REPO" checkout -q -B develop
+}
+pj_check() { # 설명 접두
+  assert_eq "10" "$DRIVER_RC" "$1: the run waits for approval ($DRIVER_OUT)"
+  assert_eq "start:origin/main" "$(run_state '.policy.product | "\(.fallback):\(.branch)"')" "$1: the product default branch is read as start"
+  assert_eq "$PJ_MAIN" "$(run_state .policy.product.commit)" "$1: the recorded commit is the product origin/main"
+  assert_contains "$(<"$(pr_run_file brief.md)")" "기본 브랜치 origin/main" "$1: brief.md says the default branch was read"
+  assert_contains "$(<"$FAKE_LOG.brief.prompt")" "origin/main" "$1: the brief prompt names the branch read"
+}
+pj_repo policy_start_develop
+FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
+pj_check "J1 (on the base branch)"
+pj_repo policy_start_detached
+git -C "$DRIVER_REPO" checkout -q --detach
+FAKE_BRIEF_EXTRA="$PR_REFS" driver start --runtime codex --request "add feature"
+pj_check "J2 (detached HEAD)"
+assert_eq "" "$(run_state .policy.product.work_branch)" "J2: a detached start has no work branch"
+pass "J: a start HEAD on the base branch or detached reads the product default branch as start"
 
 cmp -s "$DRIVER" "$ROOT/.ai-harness/workflows/workflow-driver.sh" || fail "the generated runner copy matches the template"
 pass "F: the generated runner copy is byte-identical to the template"

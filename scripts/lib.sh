@@ -14,8 +14,11 @@ if [[ ! -e "$HM_DATA_DIR" ]]; then
     [[ -d "$old" ]] && { mv "$old" "$HM_DATA_DIR"; break; }
   done
 fi
-mkdir -p "$HM_DATA_DIR/events"
-chmod 700 "$HM_DATA_DIR" "$HM_DATA_DIR/events" 2>/dev/null || true
+# source마다 mkdir·chmod 두 번 exec하지 않게 없을 때만 만든다(#1063).
+if [[ ! -d "$HM_DATA_DIR/events" ]]; then
+  mkdir -p "$HM_DATA_DIR/events"
+  chmod 700 "$HM_DATA_DIR" "$HM_DATA_DIR/events" 2>/dev/null || true
+fi
 
 # 사용자 설정 (있으면 로드): HM_ISSUE_RE 등 override 가능
 # 셸로 source하지 않고 HM_·HARNESS_ 변수의 KEY=VALUE만 읽는다. 이 파일이 바뀌어도(예: 자동 실행 중인
@@ -73,10 +76,20 @@ hm_run_with_timeout() {
   # 파이프로 받은 입력이 그대로 간다(실측: LLM 정리가 10-12부터 빈 입력을 받아 findings가 늘 0건).
   "$@" <&0 &
   pid=$!
-  ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 10; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
+  (
+    sleep "$secs" & wait $!
+    kill -TERM "$pid" 2>/dev/null
+    sleep 10 & wait $!
+    kill -KILL "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
-  kill "$watchdog" 2>/dev/null || true
+  # 서브셸 trap으로 sleep을 끄면 `sleep &` 직후에 온 신호가 갓 띄운 sleep을 놓친다(#1076). 서브셸을 멈춰
+  # 더 fork하지 못하게 한 뒤 그 자식을 모두 끄고 서브셸을 끈다 — 신호가 언제 와도 남는 sleep이 없다.
+  kill -STOP "$watchdog" 2>/dev/null || true
+  pkill -KILL -P "$watchdog" 2>/dev/null || true
+  kill -KILL "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
   return "$rc"
 }
@@ -84,6 +97,22 @@ hm_run_with_timeout() {
 # 하네스를 고칠 기준 브랜치. origin/HEAD가 하네스 없는 초기 브랜치(master)이고 실제 개발은 develop인
 # 저장소가 많아서(실측 사내 저장소들), 하네스 파일이 실제로 들어 있는 브랜치를 고른다.
 # 순서: harness.json의 base_branch → develop → origin/HEAD → main → master. origin이 없으면 HEAD.
+# ASCII 대소문자 바꾸기(#1063): bash 3.2에는 ${s,,}가 없어 tr를 띄우던 자리를 exec 없이 바꾼다. ASCII 밖 글자는 그대로 둔다.
+hm_lower() { # 문자열 → 소문자
+  local s="$1"
+  s="${s//A/a}"; s="${s//B/b}"; s="${s//C/c}"; s="${s//D/d}"; s="${s//E/e}"; s="${s//F/f}"; s="${s//G/g}"; s="${s//H/h}"; s="${s//I/i}"
+  s="${s//J/j}"; s="${s//K/k}"; s="${s//L/l}"; s="${s//M/m}"; s="${s//N/n}"; s="${s//O/o}"; s="${s//P/p}"; s="${s//Q/q}"; s="${s//R/r}"
+  s="${s//S/s}"; s="${s//T/t}"; s="${s//U/u}"; s="${s//V/v}"; s="${s//W/w}"; s="${s//X/x}"; s="${s//Y/y}"; s="${s//Z/z}"
+  printf '%s\n' "$s"
+}
+hm_upper() { # 문자열 → 대문자
+  local s="$1"
+  s="${s//a/A}"; s="${s//b/B}"; s="${s//c/C}"; s="${s//d/D}"; s="${s//e/E}"; s="${s//f/F}"; s="${s//g/G}"; s="${s//h/H}"; s="${s//i/I}"
+  s="${s//j/J}"; s="${s//k/K}"; s="${s//l/L}"; s="${s//m/M}"; s="${s//n/N}"; s="${s//o/O}"; s="${s//p/P}"; s="${s//q/Q}"; s="${s//r/R}"
+  s="${s//s/S}"; s="${s//t/T}"; s="${s//u/U}"; s="${s//v/V}"; s="${s//w/W}"; s="${s//x/X}"; s="${s//y/Y}"; s="${s//z/Z}"
+  printf '%s\n' "$s"
+}
+
 hm_resolve_base() { # $1=repo_root [$2=--no-fetch] → "origin/<branch>" 또는 "HEAD"
   local repo_root="$1" candidate="" head="" configured=""
   git -C "$repo_root" remote get-url origin >/dev/null 2>&1 || { printf 'HEAD\n'; return; }
@@ -100,6 +129,33 @@ hm_resolve_base() { # $1=repo_root [$2=--no-fetch] → "origin/<branch>" 또는 
     fi
   done
   printf '%s\n' "${head:-HEAD}"
+}
+
+# `git show "$(hm_resolve_base <repo> --no-fetch):.ai-harness/harness.json"`과 같은 내용(#1063). 후보를 cat-file로 고른 뒤
+# show로 다시 읽지 않고 후보마다 show를 바로 시도하며, origin/HEAD는 그 후보에 닿을 때만 읽어 git 실행을 줄인다.
+# 후보 순서는 hm_resolve_base와 같다. $2=origin 유무를 이미 아는 호출자는 1(있음)·0(없음)을 넘겨 확인을 건너뛴다.
+hm_base_manifest() { # $1=repo_root [$2=1|0] → 기준 브랜치의 .ai-harness/harness.json
+  local repo_root="$1" has_origin="${2:-}" candidate="" head="" configured="" local_manifest=""
+  if [[ -z "$has_origin" ]]; then
+    has_origin=0
+    git -C "$repo_root" remote get-url origin >/dev/null 2>&1 && has_origin=1
+  fi
+  [[ "$has_origin" == 1 ]] || { git -C "$repo_root" show "HEAD:.ai-harness/harness.json" 2>/dev/null; return; }
+  local_manifest="$repo_root/.ai-harness/harness.json"
+  # base_branch 낱말이 없는 manifest는 jq를 띄우지 않는다(값은 jq가 읽은 것만 쓴다).
+  if [[ -f "$local_manifest" && "$(<"$local_manifest")" == *'"base_branch"'* ]]; then
+    configured="$(jq -r '.base_branch // empty' "$local_manifest" 2>/dev/null)"
+  fi
+  [[ "$configured" =~ ^[A-Za-z0-9._/-]+$ && "$configured" != -* && "$configured" != *..* ]] || configured=""
+  for candidate in ${configured:+"origin/$configured"} origin/develop @HEAD origin/main origin/master; do
+    if [[ "$candidate" == @HEAD ]]; then
+      head="$(git -C "$repo_root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      [[ -n "$head" ]] || continue
+      candidate="$head"
+    fi
+    git -C "$repo_root" show "$candidate:.ai-harness/harness.json" 2>/dev/null && return
+  done
+  git -C "$repo_root" show "${head:-HEAD}:.ai-harness/harness.json" 2>/dev/null
 }
 
 # 최근 $1분 안에 Claude·Codex 대화 기록에 시각이 찍힌 줄이 남았으면 사용자가 작업 중이다.
@@ -172,7 +228,9 @@ hm_in_usage_backoff() { # $1=hours
 # 무인 실행 로그의 실패 이유(usage_limit·auth_expired·api_error·agent_error, 실패가 아니면 빈 값). 분류는 fail-reason.jq 하나다.
 hm_log_fail_reason() { # $1=log
   [[ -n "${1:-}" && -f "$1" ]] || return 0
-  jq -Rrn -L "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" 'include "fail-reason"; log_fail_reason' "$1" 2>/dev/null || true
+  local d="${BASH_SOURCE[0]}"
+  [[ "$d" == */* ]] || d="./$d"
+  jq -Rrn -L "$(cd "${d%/*}" && pwd)" 'include "fail-reason"; log_fail_reason' "$1" 2>/dev/null || true
 }
 
 # 무인 실행(harvest·sync·autofix·이슈 감시)이 $1 이후 로그인 만료(auth_expired)로 끝난 적이 있으면 참.
@@ -266,6 +324,38 @@ hm_short_key() { # $1=project
   printf '%s\n' "$key"
 }
 
+# 무인 자동화가 만드는 작업 clone(issue-auto issue-·issue-verify-, autofix-, harvest <key>-<epoch>)의 경로면
+# 폴더 이름에 든 원본 프로젝트 키(hm_short_key)를 출력한다. clone 아래 하위 폴더도 같다.
+hm_auto_clone_key() { # $1=cwd
+  local dir="${HM_AUTO_WORKTREE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ai-harness/worktrees}" rest="${1%/}/" name=""
+  dir="${dir%/}"
+  case "$rest" in
+    "$dir"/?*) rest="${rest#"$dir"/}" ;;
+    */ai-harness/worktrees/?*) rest="${rest#*/ai-harness/worktrees/}" ;;
+    *) return 1 ;;
+  esac
+  name="${rest%%/*}"
+  if [[ "$name" =~ ^issue-verify-(p-.+)-[0-9]{9,}-[0-9]+$ ]] || [[ "$name" =~ ^issue-(p-.+)-[0-9]{9,}-[0-9]+$ ]] \
+    || [[ "$name" =~ ^autofix-(p-.+)-[0-9]{9,}-[A-Za-z0-9]{6}$ ]] || [[ "$name" =~ ^(p-.+)-[0-9]{9,}$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+# 무인 clone 경로의 원본 프로젝트 ID. clone이 아니면 1, 키가 해시로 줄어 되돌릴 수 없으면 2.
+hm_auto_clone_project() { # $1=cwd
+  local key="" enc="" project=""
+  key="$(hm_auto_clone_key "$1")" || return 1
+  # hm_short_key가 60자를 넘는 키를 줄인 형태(앞 40자-해시 12자)는 원래 이름을 알 수 없다.
+  [[ ${#key} -eq 53 && "$key" =~ -[0-9a-f]{12}$ ]] && return 2
+  enc="${key#p-}"
+  [[ -n "$enc" && "$enc" =~ ^[A-Za-z0-9._~%-]+$ ]] || return 2
+  project="$(printf '%b' "${enc//%/\\x}")"
+  [[ -n "$project" && "$(hm_project_key "$project")" == "$key" ]] || return 2
+  printf '%s\n' "$project"
+}
+
 # 개인 설정(~/.ai-harness/config)의 키만 바꾼다: 그 키의 기존 줄을 지우고 끝에 KEY="VALUE"를 단다(빈 값은 지우기만).
 # 다른 줄·주석·권한은 그대로 두고 임시 파일로 바꿔 쓴다 — 보드 settings.py write_user_config와 같은 규칙.
 # 값은 hm_load_config가 그대로 읽을 수 있어야 하므로 큰따옴표·줄바꿈을 받지 않는다.
@@ -324,6 +414,10 @@ hm_resolve_monitor() { # $1=project_id $2=manifest json
   jq -c '.monitor // empty' <<<"${2:-}" 2>/dev/null || true
 }
 
+# 표준 입력을 그대로 낸다 — cat <<EOF 대신 써서 exec를 띄우지 않는다(#1063).
+hm_heredoc() { local l=""; while IFS= read -r l || [[ -n "$l" ]]; do printf '%s\n' "$l"; l=""; done; }
+# 파일 첫 줄(없으면 빈 줄). sed -n 1p와 같은 값을 exec 없이 읽는다(#1063).
+hm_first_line() { local l=""; IFS= read -r l 2>/dev/null <"$1" || true; printf '%s\n' "$l"; }
 # 디렉토리 lock. 소유는 lock 디렉토리 안 pid 파일의 배타 생성으로 정하고, 소유 pid가 죽었으면 stale로 회수한다.
 hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
   local lock_dir="$1" max_attempts="${2:-50}" attempt=0 unowned_attempts=0 owner="" lock_mt=""
@@ -334,7 +428,7 @@ hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
       return 0
     fi
     if [[ -f "$lock_dir/pid" ]]; then
-      owner="$(sed -n '1p' "$lock_dir/pid" 2>/dev/null || true)"
+      owner="$(hm_first_line "$lock_dir/pid")"
     else
       owner=""
     fi
@@ -356,7 +450,7 @@ hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
     if ! kill -0 "$owner" 2>/dev/null; then
       # owner가 정상 release 뒤 끝났으면 그 사이 다른 프로세스가 새 lock을 잡았을 수 있다.
       # pid가 여전히 죽은 owner일 때만 지운다 — 아니면 남의 살아 있는 lock을 지워 둘이 동시에 들어간다.
-      if [[ "$(sed -n '1p' "$lock_dir/pid" 2>/dev/null || true)" == "$owner" ]]; then
+      if [[ "$(hm_first_line "$lock_dir/pid")" == "$owner" ]]; then
         find "$lock_dir" -depth -delete 2>/dev/null || true
       fi
       continue
@@ -499,6 +593,12 @@ project_id_for_cwd_raw() {
       printf '%s\n' "$project_id"
       return
     fi
+  fi
+
+  # 지워진 무인 작업 clone은 폴더 이름에 원본 프로젝트 키가 들어 있다 — 임시 이름을 새 프로젝트로 만들지 않는다(#1053).
+  if project_id="$(hm_auto_clone_project "$cwd")"; then
+    printf '%s\n' "$project_id"
+    return
   fi
 
   leaf="${cwd%/}"
