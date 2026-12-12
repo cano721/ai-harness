@@ -12,11 +12,25 @@ bp() { bash "$BP" "$@" >/dev/null; }
 printf 'hello\n' >"$BP_WWW/hello.txt"
 BP_PORT="$(free_port)"
 
+# 테스트 앱: python3 -m http.server(HTTPServer)는 bind 뒤 listen 전에 socket.getfqdn을 불러 역방향 DNS가 느린
+# GitHub macOS 러너에서 준비 URL이 내내 000이 된다(#1114). getfqdn을 부르지 않는 TCPServer로 같은 정적 응답을 낸다.
+cat >"$TEST_TMP/bp-serve.py" <<'EOF'
+import functools, http.server, socketserver, sys
+
+class Server(socketserver.TCPServer):
+    allow_reuse_address = True
+
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[2])
+with Server(("127.0.0.1", int(sys.argv[1])), handler) as httpd:
+    print("serving on 127.0.0.1:%s" % sys.argv[1], flush=True)
+    httpd.serve_forever()
+EOF
+
 # start: 앱을 띄우고 준비 URL이 응답할 때까지 기다린 뒤 app.pid·app.log를 남긴다. 서버 인자에 $TEST_TMP가 들어가 영역 정리가 끈다.
 assert_file "$BP"
 bp_rc=0
 bp start --dir "$BP_EV" --ready-url "http://127.0.0.1:$BP_PORT/hello.txt" --timeout 20 \
-  -- python3 -m http.server "$BP_PORT" --bind 127.0.0.1 --directory "$BP_WWW" || bp_rc=$?
+  -- python3 "$TEST_TMP/bp-serve.py" "$BP_PORT" "$BP_WWW" || bp_rc=$?
 assert_eq "0" "$bp_rc" "start waits until the ready URL answers"
 assert_file "$BP_EV/app.pid"
 assert_file "$BP_EV/app.log"
@@ -88,6 +102,32 @@ assert_eq "1" "$bp_rc" "start that never gets ready ends 1"
 for _ in $(seq 1 50); do pgrep -f "sleep 30 $TEST_TMP" >/dev/null || break; sleep 0.1; done
 pgrep -f "sleep 30 $TEST_TMP" >/dev/null && fail "a start that timed out leaves no app running"
 pass "start times out with exit 1 and stops what it started"
+
+# 시간 초과로 끝나면 app.log 끝부분을 stderr에 함께 내 CI 로그만으로 원인을 볼 수 있다. 빈 로그도 에러 없이 exit 1이다.
+# sleep은 경로 인자를 받지 않으므로 $TEST_TMP는 sh의 $0으로 넘겨 영역 정리가 끌 수 있게 한다.
+bp_group_gone() { # 증거 폴더 → app.pid의 프로세스 그룹이 사라질 때까지 기다린다
+  local pgid
+  pgid="$(<"$1/app.pid")"
+  for _ in $(seq 1 50); do kill -0 -- "-$pgid" 2>/dev/null || return 0; sleep 0.1; done
+  return 1
+}
+BP_EV3="$TEST_TMP/bp-evidence-tail"
+bp_rc=0
+bash "$BP" start --dir "$BP_EV3" --ready-url "http://127.0.0.1:$(free_port)/" --timeout 1 \
+  -- sh -c 'echo bp-tail-marker; sleep 30; : "$0"' "$TEST_TMP" >/dev/null 2>"$TEST_TMP/bp-tail.err" || bp_rc=$?
+assert_eq "1" "$bp_rc" "start that never gets ready ends 1 with a log tail"
+assert_contains "$(<"$TEST_TMP/bp-tail.err")" "was not ready within 1s" "the timeout message is kept"
+assert_contains "$(<"$TEST_TMP/bp-tail.err")" "bp-tail-marker" "the timeout message carries the app.log tail"
+bp_group_gone "$BP_EV3" || fail "a start that timed out with a log tail leaves no app running"
+BP_EV4="$TEST_TMP/bp-evidence-empty"
+bp_rc=0
+bash "$BP" start --dir "$BP_EV4" --ready-url "http://127.0.0.1:$(free_port)/" --timeout 1 \
+  -- sh -c 'sleep 30; : "$0"' "$TEST_TMP" >/dev/null 2>"$TEST_TMP/bp-empty.err" || bp_rc=$?
+assert_eq "1" "$bp_rc" "a timeout with an empty app.log still ends 1"
+assert_contains "$(<"$TEST_TMP/bp-empty.err")" "was not ready within 1s" "an empty-log timeout is a real timeout"
+assert_contains "$(<"$TEST_TMP/bp-empty.err")" "(app.log is empty)" "an empty app.log is reported"
+bp_group_gone "$BP_EV4" || fail "a start that timed out with an empty log leaves no app running"
+pass "start prints the app.log tail on stderr when it times out"
 
 # 인자 오류는 사용법과 exit 2다.
 for args in "" "nope" "start --dir $BP_EV" "http --dir $BP_EV --name x --method GET" "cli --dir $BP_EV --name ../x -- true" "cli --name x -- true" "doctor --dir $BP_EV" "stop"; do

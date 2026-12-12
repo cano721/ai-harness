@@ -262,6 +262,9 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 
 // 두 종류 공통(선택): 같은 계약을 쓰는 다른 저장소
 "related_repos": [{ "name": "acme-api", "path": "../acme-api", "contract_paths": ["src/main/java/com/acme/api/dto"] }]
+
+// 두 종류 공통(선택): 의도된 구성으로 인정한 프레임워크 함정
+"framework_traps": { "acknowledged": [{ "id": "chained-transaction-manager", "reason": "여러 데이터소스를 한 트랜잭션으로 묶는 의도된 구성" }] }
 ```
 
 | 필드 | 어느 저장소 | 값 |
@@ -275,6 +278,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 | `ux_writing` | 모두 | UX 라이팅 규칙 문서 위치(#445). `rules`가 꼭 있는 객체이고, `rules` 규칙은 `design_system.rules`와 같습니다 — 상대 경로 또는 `product_repo:<기획 저장소 안 상대 경로>`(`product_repo`가 있는 코드 저장소만), 빈 값·앞의 `/`·`..` 세그먼트는 쓸 수 없습니다. 생략하면 `.ai-harness/docs/ux-writing.md`입니다 |
 | `entrypoints` | 모두 | 하네스 진입점 출력 위치(#799). `{claude: ".claude/commands" \| "none"}` — 생략하거나 `".claude/commands"`면 지금과 같고, `"none"`이면 Claude 진입점(`.claude/commands/*.md`, `/implement-feature` 등)을 만들지 않습니다. 다른 키(`codex` 등)·값은 `validate` 위반입니다 |
 | `related_repos` | 모두 | 같은 계약(API·DTO·메시지·DB)을 쓰는 다른 저장소 목록(#970). 원소는 `{name, path, contract_paths}` 객체이고, `name`·`path`는 빈 문자열이 아닌 문자열로 필수, `name`은 겹칠 수 없습니다. `contract_paths`는 선택이고 그 저장소 안 상대 경로 배열입니다(빈 값·앞의 `/`·`..` 세그먼트 불가) |
+| `framework_traps` | 모두 | 의도된 구성으로 인정한 프레임워크 함정(#1008). `{acknowledged: [{id, reason}]}` — `id`는 함정 정의 폴더(`scripts/framework-traps/<id>.json`, `HM_FRAMEWORK_TRAPS_DIR`로 바꿀 수 있음)에 있는 이름이어야 하고 겹칠 수 없으며, `reason`은 공백만이 아닌 문자열로 필수입니다. 인정된 함정은 `--sync` 계획이 `framework_trap`으로 제안하지 않고 `acknowledged_traps`에 사유와 함께 보고합니다(보고 표에는 `인정됨(<사유>)`). 이 구성을 바꾸는 변경을 잡는 reviewer 체크는 사람이 둘 수 있고 sync는 그것을 위반으로 보지 않습니다. `/harness-init`·sync는 이 필드를 쓰지 않고 보존합니다 |
 
 - **글롭**: bash 셸 글롭으로 맞춥니다. `*`가 `/`도 넘고(`**`는 `*`와 같습니다), 패턴이 디렉터리(`tools` 또는 `tools/`)면 그 아래 전부가 맞습니다. 경로 앞의 `./`는 떼고 봅니다.
 - **`--root` 기본값**: `scripts/harness-manifest.sh`의 모든 하위 명령에서 `--root`는 선택입니다. 생략하면 현재 git 저장소 루트(`git rev-parse --show-toplevel`, 링크된 worktree 안이면 그 worktree 루트)를 쓰고, git 저장소 밖이면 현재 디렉터리를 씁니다(#1059).
@@ -306,6 +310,21 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
   - `product-repo` 경고가 나면 init은 생성 보고에 경고만 싣고 진행합니다. sync는 그 경고와, 기존 AGENTS.md·`domain.md`·docs-updater에 위 문구가 없을 때의 개선 diff를 "보호 파일 후속 조치" 표에 제안만 하고 자동으로 고치지 않습니다(`--apply` 포함).
 - **기획 스킬**: 플러그인 스킬 [`/policy-lookup`](skills.md#플러그인에-기본-제공)(정책 질문에 원문 위치와 운영·다음 릴리즈 브랜치 차이로 답함)·[`/policy-code-check`](skills.md#플러그인에-기본-제공)(정책 절마다 연결된 코드 저장소와 대조해 판정 표로 보고, 정책·코드 무수정)·[`/dev-request`](skills.md#플러그인에-기본-제공)(정책 절·PRD·화면·이슈를 코드 저장소 `/implement-feature` 인계문으로 만듦)는 이 절의 필드를 읽습니다. 기획 저장소는 `kind`·`code_repos`(`"workspace"`면 `workspace.json`의 `members[]`), 코드 저장소는 `product-repo` 출력(`path`·`policy_glob`)으로 서로를 찾고, 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식처럼 팀마다 다른 값은 `/setup` 팀 규칙에서 읽습니다. 둘 다 정책 경로를 주지 않으면 `classify`가 `policy`로 판정하는 `*.md`를 정책 문서로 봅니다.
 - **기획 스킬 2차**: [`/plan-start`](skills.md#플러그인에-기본-제공)(plan 그래프 시작)·[`/policy-sync`](skills.md#플러그인에-기본-제공)(정책 변경안, 확인 뒤 작업 브랜치에만 씀)·[`/testcase-write`](skills.md#플러그인에-기본-제공)(출처 붙은 테스트 케이스)·[`/decision-needed`](skills.md#플러그인에-기본-제공)(결정 목록)·[`/meeting-notes`](skills.md#플러그인에-기본-제공)(회의록 정리)·[`/catalog`](skills.md#플러그인에-기본-제공)(기획 문서 색인)·[`/prototype-kit`](skills.md#플러그인에-기본-제공)(`code_paths` 아래 프로토타입 시작 폴더, `design_system` 토큰 사용)도 위와 같은 순서로 이 절의 필드와 `/setup` 팀 규칙을 읽습니다. [`/persona-ux-check`](skills.md#플러그인에-기본-제공)(페르소나별 UX 리포트)·[`/qa-board`](skills.md#플러그인에-기본-제공)(`/qa` 이슈 초안 → 등록된 티켓 단위 검증 보드, 트래커는 [`issue-source.sh`](#issue-source))는 어느 저장소에서나 `/qa` 흐름에서 이어지고, 페르소나·트래커 필드를 `/setup` 팀 규칙에서 읽습니다. 기존 스킬도 이어집니다: `/issue`는 PRD 스토리 카드에서 이슈를 만들고 본문을 맞추며(story-sync), `/design-screen`은 HTML 프로토타입 대상을, `/ux-writing-audit`은 기획 저장소 프로토타입 문구를 다룹니다.
+
+<a id="auto-accept-keys"></a>
+
+## 자동 수용 opt-in (`harness.json`)
+
+`HM_APPROVAL=auto` 실행이 사람을 기다리는 두 게이트를 저장소가 기계 근거로 넘길 수 있게 하는 선택 키입니다. 둘 다 기본은 꺼짐이고, 키가 없으면 지금과 똑같이 멈춥니다. 러너는 `start` 때 읽어 실행의 `.policy`에 고정합니다(`baseline_accept_repair_scope`·`ui_accept_substitute`). 조건과 기록 위치는 [approval auto 게이트](automation.md#approval-auto-gates)에 있습니다(#1010).
+
+```json
+"baseline": { "accept_repair_scope": true },
+"ui_review": { "accept_substitute": "storybook" }
+```
+
+- `baseline.accept_repair_scope`: boolean. `true`일 때만 켜집니다. repair에서 멈춘 실행의 `resume`이 repair 범위 안의 변경만 있으면 `--accept-changes`를 스스로 적용합니다.
+- `ui_review.accept_substitute`: 받아들일 대체 렌더 종류. 문자열 하나 또는 문자열 배열이고, 빈 값·다른 타입은 꺼짐입니다. 그 종류의 대체 렌더가 차이 0이면 `ui_unverified` 대신 publish하고 PR 본문에 "실제 앱 미검증 범위"를 적습니다.
+- `scripts/harness-manifest.sh validate`는 아직 이 두 키의 타입을 검사하지 않습니다. 틀린 타입은 러너가 꺼짐으로 봅니다.
 
 <a id="issue-source"></a>
 
