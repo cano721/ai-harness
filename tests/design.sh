@@ -972,4 +972,33 @@ assert_contains "$(<"$DSB_DIR/references/theme-and-components.md")" 'Products sh
 if ! bash "$ROOT/scripts/identifier-scan.sh" "$DSB_DIR" "$ROOT/templates/design-audit" "$ROOT/skills/design-screen" >/dev/null; then fail "design skills carry organization-specific values"; fi
 pass "design-system-builder reads the manifest location and documents shared primitives with per-mode semantics (#768)"
 
+# 검사 대상 경로(#1005): 규칙 문서에 "## 검사 대상 경로" 절이 있으면 diff·untracked 중 그 경로만 본다. 없으면 기존 확장자 규칙 그대로다.
+# 백엔드 메시지 프로퍼티(.properties)의 금지 표현은 \uXXXX 이스케이프 값이어도 잡는다.
+UXT_ROOT="$TEST_TMP/uxt-repo"
+make_repo "$UXT_ROOT"
+mkdir -p "$UXT_ROOT/.ai-harness/docs" "$UXT_ROOT/src/main/resources" "$UXT_ROOT/src/main/java"
+printf '%s\n' '# UX 라이팅 규칙' '## 금지 표현' '- 실패하였습니다 → 실패했어요' >"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+uxl_commit "$UXT_ROOT"
+UXT_BASE="$(git -C "$UXT_ROOT" rev-parse HEAD)"
+printf '%s\n' 'error.save=저장에 실패하였습니다' 'error.load=불러오기에 실패하였습니다' >"$UXT_ROOT/src/main/resources/messages.properties"
+printf '%s\n' 'class A {' '  String m = "삭제에 실패하였습니다";' '}' >"$UXT_ROOT/src/main/java/A.java"
+# 절이 없으면 두 파일 모두 본다(기존 동작).
+set +e; UXT_ALL="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; UXT_ALL_RC=$?; set -e
+assert_eq "1" "$UXT_ALL_RC" "a forbidden expression in backend messages is a violation"
+assert_eq "true" "$(jq '[.findings[].where | select(startswith("src/main/java/A.java:"))] | length > 0' <<<"$UXT_ALL")" "without target paths the .java copy is checked"
+assert_eq "2" "$(jq '[.findings[].where | select(startswith("src/main/resources/messages.properties:"))] | length' <<<"$UXT_ALL")" "the plain and \\uXXXX-escaped properties values are both caught"
+assert_eq ".ai-harness/docs/ux-writing.md" "$(jq -r .doc <<<"$UXT_ALL")" "the JSON result names the rule document"
+# 절이 있으면 그 경로 안의 .properties만 보고 밖의 .java는 보지 않는다.
+printf '%s\n' '## 검사 대상 경로' '- src/main/resources/' >>"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+set +e; UXT_T="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; UXT_T_RC=$?; set -e
+assert_eq "1" "$UXT_T_RC" "a violation inside the target paths still fails"
+assert_eq "2" "$(jq '[.findings[].where | select(startswith("src/main/resources/messages.properties:"))] | length' <<<"$UXT_T")" "target paths keep the properties violations"
+assert_eq "0" "$(jq '[.findings[].where | select(startswith("src/main/java/"))] | length' <<<"$UXT_T")" "target paths skip copy outside them"
+# fnmatch 패턴도 받고, 예외 경로는 대상보다 우선한다.
+printf '%s\n' '# UX 라이팅 규칙' '## 금지 표현' '- 실패하였습니다 → 실패했어요' '## 검사 대상 경로' '- src/**/*.java' '## 검사 제외 경로' '- src/main/resources/**' \
+  >"$UXT_ROOT/.ai-harness/docs/ux-writing.md"
+set +e; UXT_G="$(python3 "$UX_LINT" check --root "$UXT_ROOT" --diff "$UXT_BASE" --json)"; set -e
+assert_eq "true:0" "$(jq -r '([.findings[].where | select(startswith("src/main/java/A.java:"))] | length > 0 | tostring) + ":" + ([.findings[].where | select(startswith("src/main/resources/"))] | length | tostring)' <<<"$UXT_G")" "glob target paths match and excluded paths win"
+pass "ux-writing lint narrows diff inspection to the rule document's target paths and reads backend properties (#1005)"
+
 finish_tests

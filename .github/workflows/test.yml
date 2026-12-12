@@ -19,7 +19,7 @@ jobs:
       - name: Bash syntax
         run: bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
       - name: ShellCheck
-        run: shellcheck -x scripts/*.sh scripts/board/*.sh tests/*.sh
+        run: printf '%s\n' scripts/*.sh scripts/board/*.sh tests/*.sh | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 shellcheck -x
       - name: Identifier scan
         env:
           HM_IDENTIFIER_DENYLIST: ${{ secrets.HM_IDENTIFIER_DENYLIST }}
@@ -29,14 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y jq shellcheck
       - name: Regression tests
         timeout-minutes: 15
-        run: bash tests/run.sh --shard ${{ matrix.shard }}/4
+        run: bash tests/run.sh --shard ${{ matrix.shard }}/5
   # macOS 기본 bash(3.2)·BSD 도구로 전체 회귀를 돈다. 스텝 셸과 PATH의 bash를 모두 /bin/bash로 고정한다.
   macos:
     runs-on: macos-latest

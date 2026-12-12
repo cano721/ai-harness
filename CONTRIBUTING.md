@@ -192,7 +192,7 @@ bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
 shellcheck -x scripts/*.sh scripts/board/*.sh tests/*.sh     # 미설치 시 npx --yes shellcheck
 ```
 
-CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`, `shard (1)`~`shard (4)`(`.github/workflows/test.yml`의 matrix job `shard`), `windows`, `macos (1)`~`macos (4)`(macOS 시스템 `/bin/bash` 3.2로 도는 matrix job `macos`)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`macos (n)`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core-runner.sh`가 검사).
+CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`, `shard (1)`~`shard (5)`(`.github/workflows/test.yml`의 matrix job `shard`), `windows`, `macos (1)`~`macos (4)`(macOS 시스템 `/bin/bash` 3.2로 도는 matrix job `macos`)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`macos (n)`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core-runner.sh`가 검사).
 
 공개 저장소라 회사명·사용자 ID·실명 같은 식별자를 커밋하지 않는다. `scripts/identifier-scan.sh`가 저장소 밖의 금지어 목록 `HM_IDENTIFIER_DENYLIST`로 추적 파일 전체(`git ls-files`, 바이너리 제외)를 대소문자 무시 고정 문자열로 검사한다. 경로를 인자로 주면 그 파일·디렉토리만 본다. 목록은 소스에 두지 않는다.
 

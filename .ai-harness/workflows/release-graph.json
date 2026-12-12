@@ -5,10 +5,10 @@
   "entry": "plan",
   "terminals": ["done", "user_decision"],
   "nodes": {
-    "plan": {"write": false, "actor": "agent", "output": "release_plan"},
+    "plan": {"write": false, "actor": "driver", "output": "release_plan"},
     "approval": {"write": false, "actor": "human", "output": "approved_plan"},
     "prepare": {"write": true, "actor": "driver", "output": "release_commit"},
-    "publish": {"write": true, "actor": "agent", "network": true, "output": "pull_request"},
+    "publish": {"write": true, "actor": "driver", "network": true, "output": "pull_request"},
     "remote_ci": {"write": false, "actor": "agent", "network": true, "output": "remote_ci_result"},
     "merge": {"write": false, "actor": "driver", "network": true, "output": "merge_result"},
     "post_merge_verify": {"write": false, "actor": "agent", "network": true, "output": "post_merge_evidence"},

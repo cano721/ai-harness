@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — release 워크플로(#493·#925): develop이 움직여도 snapshot 릴리스·빠진 커밋 수 보고·ff 불가 sync 안내·이전 revalidate 런 resume·plan 프롬프트 단계 문구
+# 회귀 테스트 — 그래프 러너 — release 워크플로(#493·#925·#1027): develop이 움직여도 snapshot 릴리스·빠진 커밋 수 보고·ff 불가 sync 안내·이전 revalidate 런 resume·러너 plan의 bash 3.2 동작
 # 실행: bash tests/run.sh workflow-release-develop-move
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -25,11 +25,10 @@ assert_eq "$snap_before" "$(run_state .release.source_commit)" "the snapshot is 
 assert_eq "$snap_before:1:publish" "$(run_state '.release.source_drift | "\(.source_commit):\(.behind):\(.node)"')" "the drift counts the commit develop gained before publish"
 assert_contains "$DRIVER_OUT" "released snapshot ${snap_before:0:12}" "the done report names the snapshot commit"
 assert_contains "$DRIVER_OUT" "1 commit(s) on origin/develop after it go to the next release" "the done report counts the missed commits"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "$snap_before" "the publish prompt carries the snapshot commit"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "1 commit(s) reached develop after it and are not in this release" "the publish prompt carries the missed commit count"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "$snap_before" "the PR body carries the snapshot commit"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "1 commit(s) reached develop after it and are not in this release" "the PR body carries the missed commit count"
 driver status
 assert_contains "$DRIVER_OUT" "released snapshot ${snap_before:0:12}; 1 commit(s) on origin/develop after it go to the next release" "status shows the snapshot and the missed commits"
-REL_PLAN_PR="$(<"$FAKE_LOG.plan.prompt")"
 pass "release ships the snapshot when develop moves before publish"
 
 # 단계 merge에서 원격 CI 중에 움직이는 경우: merge commit 병합·태그·기록까지 가고, sync는 ff 대신 merge commit 병합을 안내한다.
@@ -57,7 +56,6 @@ assert_eq "feat: moved" "$(git --git-dir="$(remote_of)" log -1 --format=%s refs/
 assert_eq "$snap" "$(git --git-dir="$(remote_of)" rev-parse refs/heads/develop~1)" "the runner adds nothing to origin/develop"
 assert_eq "$(remote_ref refs/heads/release/v1.3.0)" "$(remote_ref refs/heads/main)" "origin/main only moves by the release merge"
 [[ "$main_before" != "$(remote_ref refs/heads/main)" ]] || fail "origin/main moved by the release merge"
-REL_PLAN_MERGE="$(<"$FAKE_LOG.plan.prompt")"
 pass "release ships the snapshot when develop moves before the merge and leaves a merge-commit sync"
 
 # 9. 이전 버전 러너가 revalidate에서 멈춘 런(#925): resume은 따라잡지 않고 snapshot 그대로 publish로 간다.
@@ -78,15 +76,10 @@ assert_eq "revalidate:resumed_as_snapshot:publish" "$(run_state '[.history[] | s
 assert_eq "$head_before" "$(git -C "$DRIVER_REPO" rev-parse HEAD)" "the resumed run does not catch up with develop"
 assert_eq "1" "$(wc -l <"$REL_CHECKS" | tr -d ' ')" "the resumed run does not run the checks again"
 assert_eq "$snap:1" "$(run_state '.release.source_drift | "\(.source_commit):\(.behind)"')" "the resumed run reports the missed commit"
-assert_contains "$(<"$FAKE_LOG")" "publish " "the resumed run publishes"
+assert_contains "$(<"$FAKE_LOG")" "gh pr list" "the resumed run publishes"
 pass "a run stopped at revalidate by an older driver resumes as a snapshot"
 
-# 13. plan 프롬프트의 단계 문구(#554): $(case ...) 가 macOS /bin/bash 3.2에서 구문 오류를 내 문구가 깨졌다. 단계별 문장이 그대로 들어가야 한다.
-assert_contains "$REL_PLAN_PR" "so the run stops at the pull request" "the pr stage plan prompt says the run stops at the pull request"
-assert_contains "$REL_PLAN_MERGE" "merges it with a merge commit" "the merge stage plan prompt says it merges with a merge commit"
-assert_contains "$REL_PLAN_PR" "The driver runs both once after the release commit" "the plan prompt says the checks run once"
-case "$REL_PLAN_PR" in *"catches up"*) fail "the plan prompt no longer promises a catch-up" ;; esac
-case "$REL_PLAN_PR$REL_PLAN_MERGE" in *"syntax error"* | *"esac)"* | *";;"*) fail "no plan prompt carries a shell syntax error or the unexpanded case text" ;; esac
+# 13. 러너 plan(#1027)은 macOS /bin/bash 3.2에서도 같은 버전을 정한다(#554: 3.2에서만 깨지는 구문이 있었다). 단계마다 plan_valid로 승인에 간다.
 if [[ -x /bin/bash ]] && [[ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" == 3 ]]; then
   # PATH의 bash가 최신이어도 /bin/bash 3.2로 러너를 돌려, 사용자 macOS와 같은 조건으로 확인한다.
   mkdir -p "$DRIVER_TMP/bash32-shim"
@@ -94,16 +87,12 @@ if [[ -x /bin/bash ]] && [[ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" == 3 ]]
   chmod +x "$DRIVER_TMP/bash32-shim/bash"
   for lvl in "" merge; do
     rel_repo "rel_plan_b32_${lvl:-pr}" '.' "$lvl"
-    PATH="$DRIVER_TMP/bash32-shim:$PATH" driver start --runtime codex --workflow release --version 1.3.0
-    p32="$(<"$FAKE_LOG.plan.prompt")"
-    case "$p32" in *"syntax error"* | *"esac)"* | *";;"*) fail "bash 3.2 plan prompt (${lvl:-pr}) has no syntax error or unexpanded case text" ;; esac
-    if [[ -z "$lvl" ]]; then
-      assert_contains "$p32" "so the run stops at the pull request" "bash 3.2 pr stage plan prompt wording"
-    else
-      assert_contains "$p32" "merges it with a merge commit" "bash 3.2 merge stage plan prompt wording"
-    fi
+    : >"$DRIVER_TMP/data/config"
+    PATH="$DRIVER_TMP/bash32-shim:$PATH" FAKE_BUMP="patch" driver start --runtime codex --workflow release
+    assert_eq "10:1.2.1" "$DRIVER_RC:$(run_state .release.version)" "bash 3.2 plan (${lvl:-pr}) bumps the version"
+    grep -qE 'plan --plan_valid--> approval \([0-9]+s\)$' "$(rel_run_dir)/progress.log" || fail "bash 3.2 plan (${lvl:-pr}) reaches approval"
   done
 fi
-pass "release plan prompt states the delivery stage"
+pass "release plan runs on bash 3.2"
 
 finish_tests

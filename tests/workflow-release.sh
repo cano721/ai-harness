@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — release 워크플로(#493): 시작 검사·버전 확정·단계 pr·단계 merge
+# 회귀 테스트 — 그래프 러너 — release 워크플로(#493·#1027): 시작 검사·러너 plan(버전 확정·검사)·러너 publish·단계 pr·단계 merge
 # 실행: bash tests/run.sh workflow-release
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -27,25 +27,70 @@ driver start --runtime codex --workflow release --version 1.3.0
 assert_eq "2" "$DRIVER_RC" "a release does not start on the source branch"
 pass "release start guards"
 
-# 2. 버전: --version은 state에 남고 승인을 기다린다. 없으면 plan의 제안을 쓰고, 이미 있는 태그는 사람에게 넘긴다.
+# 2. 버전(#1027): plan은 모델 없이 러너가 정한다. --version은 그대로 쓰고, 없으면 bump_cmd 결과를 최신 태그·버전 파일 현재 값 중 큰 값에 적용한다.
+# 이미 있는 태그·최신 태그 이하·현재 값 이하·prepare_cmd 미리 실행 실패·bump 규칙 없음은 근거와 함께 사람에게 넘긴다.
+plan_llm_calls() { grep -c '^plan ' "$FAKE_LOG" || true; }
 rel_repo rel_version
 : >"$DRIVER_TMP/data/config"
 driver start --runtime codex --workflow release --version 1.3.0
 assert_eq "10:1.3.0:release v1.3.0" "$DRIVER_RC:$(run_state .release.version):$(run_state .request)" "--version is kept and the plan waits for approval"
+assert_eq "0" "$(plan_llm_calls)" "the plan calls no model"
+REL_BRIEF="$(<"$(rel_run_dir)/brief.md")"
+assert_contains "$REL_BRIEF" "v1.3.0" "brief.md names the version"
+assert_contains "$REL_BRIEF" "최신 태그: v1.2.0" "brief.md names the latest tag"
+assert_contains "$REL_BRIEF" "버전 파일 현재 값: 1.2.0" "brief.md names the current version"
+assert_contains "$REL_BRIEF" "VERSION" "brief.md lists the files the prepare dry run changed"
+assert_eq "[]:[]:[]" "$(jq -c '.decisions' "$(rel_run_dir)/brief.json"):$(jq -c '.needs_human' "$(rel_run_dir)/brief.json"):$(jq -c '.open_questions' "$(rel_run_dir)/brief.json")" "brief.json leaves nothing to decide"
+# shellcheck disable=SC2016  # rel_repo가 정책에 쓴 명령 문자열 그대로다
+assert_eq '["eval \"$FAKE_CHECK\""]' "$(run_state '.checks | tojson')" "checks come from release_policy.checks"
 rel_repo rel_proposed
 : >"$DRIVER_TMP/data/config"
 driver start --runtime codex --workflow release
-assert_eq "10:1.3.0" "$DRIVER_RC:$(run_state .release.version)" "the version the plan proposes is kept"
+assert_eq "10:1.3.0:bump" "$DRIVER_RC:$(run_state .release.version):$(run_state .release.version_source)" "bump_cmd minor raises the latest tag to 1.3.0"
+rel_repo rel_patch
+: >"$DRIVER_TMP/data/config"
+FAKE_BUMP="patch" driver start --runtime codex --workflow release
+assert_eq "10:1.2.1" "$DRIVER_RC:$(run_state .release.version)" "bump_cmd patch gives 1.2.1"
+assert_eq "0" "$(plan_llm_calls)" "the bumped plan calls no model"
 rel_repo rel_tag_exists
-FAKE_RELEASE_VERSION=1.2.0 driver start --runtime codex --workflow release
+driver start --runtime codex --workflow release --version 1.2.0
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a version whose tag already exists goes to a person"
+assert_contains "$(run_state .release.blocked)" "v1.2.0" "the reason names the existing tag"
 assert_contains "$DRIVER_OUT" "v1.2.0" "the existing tag is named"
+assert_eq "0" "$(plan_llm_calls)" "the refused plan calls no model"
 rel_repo rel_older
-FAKE_RELEASE_VERSION=1.1.9 driver start --runtime codex --workflow release
+driver start --runtime codex --workflow release --version 1.1.9
 assert_eq "20" "$DRIVER_RC" "a version below the latest tag goes to a person"
-pass "release version is fixed by --version or the plan and checked against the tags"
+assert_contains "$(run_state .release.blocked)" "latest tag v1.2.0" "the reason names the latest tag"
+rel_repo rel_current
+FAKE_CURRENT_VERSION=1.4.0 driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20" "$DRIVER_RC" "a version not above the version files goes to a person"
+assert_contains "$(run_state .release.blocked)" "current version 1.4.0" "the reason names the current version"
+rel_repo rel_nobump 'del(.release_policy.bump_cmd)'
+driver start --runtime codex --workflow release
+assert_eq "20" "$DRIVER_RC" "no bump rule and no --version goes to a person"
+assert_contains "$(run_state .release.blocked)" "--version" "the reason points at --version"
+pass "release plan fixes and checks the version without a model"
+
+# 2b. 잘못된 조각(#1027): prepare_cmd를 origin/develop의 임시 snapshot에서 미리 실행해 실패하면 명령 출력 꼬리를 근거로 사람에게 넘긴다.
+# 사용자 worktree의 HEAD·브랜치·작업 트리는 그대로이고 snapshot worktree는 남지 않는다.
+# 조각 검사는 파일 이름을 출력에만 낸다 — 근거에 이름이 있으면 명령 문자열이 아니라 출력 꼬리에서 온 것이다.
+# shellcheck disable=SC2016  # $f·$HM_RELEASE_VERSION은 러너가 bash -c로 펼친다
+rel_repo rel_bad_fragment '.release_policy.prepare_cmd = "for f in changelog.d/*.md; do grep -q \"^### \" \"$f\" || { echo \"$f: missing heading\" >&2; exit 1; }; done; printf \"%s\\n\" \"$HM_RELEASE_VERSION\" >VERSION"'
+mkdir -p "$DRIVER_REPO/changelog.d"
+printf 'no heading\n' >"$DRIVER_REPO/changelog.d/broken.md"
+git -C "$DRIVER_REPO" add changelog.d && git -C "$DRIVER_REPO" commit -qm "docs: broken fragment" && git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/develop
+head_before="$(git -C "$DRIVER_REPO" rev-parse HEAD)"
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a failing prepare dry run goes to a person"
+assert_contains "$(run_state .release.blocked)" "changelog.d/broken.md: missing heading" "the reason carries the command output"
+assert_eq "$head_before:work:" "$(git -C "$DRIVER_REPO" rev-parse HEAD):$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD):$(git -C "$DRIVER_REPO" status --porcelain)" "the user worktree is left as it was"
+case "$(git -C "$DRIVER_REPO" worktree list --porcelain)" in *plan-source*) fail "the plan snapshot worktree is removed" ;; esac
+assert_eq "0" "$(plan_llm_calls)" "the dry-run plan calls no model"
+pass "release plan refuses a broken changelog fragment from a dry run"
 
 # 3. 단계 pr(설정 없음): 릴리스 브랜치·PR·원격 CI까지. 병합·태그는 하지 않고 남은 수동 절차를 남긴다.
+# publish는 모델 없이 러너가 push·PR을 한다(#1027). 진행 로그 전이 줄과 history에 노드 소요 초가 남는다.
 rel_repo rel_pr
 driver start --runtime codex --workflow release --version 1.3.0
 assert_eq "0:done:pr" "$DRIVER_RC:$(run_state .status):$(run_state .release.stage)" "stage pr ends after remote CI"
@@ -57,10 +102,31 @@ assert_eq "release/v1.3.0" "$(git -C "$DRIVER_REPO" rev-parse --abbrev-ref HEAD)
 assert_eq "chore: release v1.3.0" "$(git -C "$DRIVER_REPO" log -1 --format=%s)" "the release commit message"
 assert_eq "1.3.0" "$(git --git-dir="$(remote_of)" show refs/heads/release/v1.3.0:VERSION)" "prepare_cmd ran with HM_RELEASE_VERSION"
 git --git-dir="$(remote_of)" merge-base --is-ancestor refs/heads/develop refs/heads/release/v1.3.0 || fail "the release branch is cut from origin/develop"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "chore: release v1.3.0" "publish opens the release PR with the release title"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "main" "publish targets release_policy.base"
+assert_eq "0:0" "$(grep -c '^plan ' "$FAKE_LOG" || true):$(grep -c '^publish ' "$FAKE_LOG" || true)" "plan and publish call no model"
+REL_CREATE="$(grep '^gh pr create' "$FAKE_LOG" || true)"
+assert_contains "$REL_CREATE" "--base main" "publish targets release_policy.base"
+assert_contains "$REL_CREATE" "--title chore: release v1.3.0" "publish opens the release PR with the release title"
+assert_eq "https://github.com/acme/app/pull/7" "$(run_state .publish.pr_url)" "the release PR is recorded"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "# Release v1.3.0" "the PR body carries the release plan"
+assert_contains "$(<"$FAKE_LOG.pr-body")" "the release commit is" "the PR body states the snapshot"
 assert_contains "$DRIVER_OUT" "gh pr merge" "the done report names the manual steps"
+REL_PROGRESS="$(<"$(rel_run_dir)/progress.log")"
+grep -qE 'plan --plan_valid--> approval \([0-9]+s\)$' <<<"$REL_PROGRESS" || fail "the plan transition carries its seconds: $(grep 'plan --' <<<"$REL_PROGRESS")"
+grep -qE 'publish --published_or_not_required--> remote_ci \([0-9]+s\)$' <<<"$REL_PROGRESS" || fail "the publish transition carries its seconds: $(grep 'publish --' <<<"$REL_PROGRESS")"
+assert_eq "number:number" "$(run_state '[.history[] | select(.from == "plan" or .from == "publish") | .seconds | type] | join(":")')" "history records the node seconds"
 pass "release stage pr stops at the pull request"
+
+# 3b. 열린 릴리스 PR이 있으면(#1027) 새로 만들지 않고 그 URL을 쓴다. 그 PR이 release_policy.base가 아닌 곳을 향하면 사람에게 넘긴다.
+rel_repo rel_pr_reuse
+FAKE_GH_OPEN_PR=https://github.com/acme/app/pull/9 FAKE_GH_PR_BASE=main driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a release with an open PR finishes"
+assert_eq "0" "$(grep -c '^gh pr create' "$FAKE_LOG" || true)" "the open PR is reused, not created again"
+assert_eq "https://github.com/acme/app/pull/9" "$(run_state .publish.pr_url)" "the open PR URL is recorded"
+rel_repo rel_pr_otherbase
+FAKE_GH_OPEN_PR=https://github.com/acme/app/pull/9 FAKE_GH_PR_BASE=develop driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "an open PR into another base goes to a person"
+assert_contains "$(run_state '.findings | join(" ")')" "release_policy.base is main" "the reason names the release base"
+pass "release publish reuses the open pull request"
 
 # 4. 단계 merge: 병합 → 타깃 CI → 태그·노트 → 기록 → sync 판정 → done. verify_cmd는 deploy 전용이다.
 rel_repo rel_merge '.release_policy.verify_cmd = "false"' merge

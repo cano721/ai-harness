@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 프로젝트 워크플로 그래프(feature-delivery·bug-fix·review·design-polish·investigate·release·product-plan)를 실행하는 그래프 러너. 모델이 아니라 이 스크립트가 전이를 정한다.
 #   - 워크플로: --workflow feature|bug-fix|review|polish|investigate|release|plan(기본 feature)가 실행할 그래프를 고른다. resume·status는 실행 상태의 워크플로를 따른다.
-#   - release(태그 방식 릴리스, manifest release_policy): plan(버전 확정) → approval → prepare(러너가 origin/<source>에서 릴리스 브랜치를 따고
-#     prepare_cmd·커밋·checks) → publish(PR, base는 release_policy.base) → remote_ci. 개인 단계 merge·deploy면 merge(merge commit만) →
+#   - release(태그 방식 릴리스, manifest release_policy): plan(러너가 모델 없이 버전 확정·검사) → approval → prepare(러너가 origin/<source>에서 릴리스 브랜치를 따고
+#     prepare_cmd·커밋·checks) → publish(러너가 push·PR, base는 release_policy.base) → remote_ci. 개인 단계 merge·deploy면 merge(merge commit만) →
 #     post_merge_verify → release(notes_cmd 노트로 태그·릴리스, 노트가 비면 만들지 않는다) → verify(deploy만) → record → sync(main → develop
 #     ff 판정, ff가 안 되면 base → source merge commit 병합 안내, 명령은 사람 몫) → done. prepare가 자른 source 커밋(snapshot)을 그대로 릴리스한다:
 #     그 뒤 source가 움직여도 따라잡거나 checks를 다시 돌리지 않고, publish·merge 직전에 빠진 커밋 수만 .release.source_drift에 기록해 보고한다.
@@ -37,6 +37,9 @@
 #     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
 #     manifest에 product_repo가 있는 feature·bug-fix 런(#1004)은 러너가 기획 저장소의 읽을 브랜치·커밋을 정하고 Brief에 policy_refs를 받는다.
 #     빈 절은 승인 전에 다시 요청하고, review는 "## 근거 정책" 절과 diff의 값을 대조하며, 정책 변경 제안은 PR 본문 절로 옮긴다.
+#     ux_writing 규칙(manifest 키 또는 .ai-harness/docs/ux-writing.md)이 있는 화면 없는 저장소의 feature·bug-fix review(#1005)는
+#     러너가 ux-writing-lint.py check --diff <start_head>를 먼저 돌려 결정적 위반을 blocking finding으로 합치고, 결과(또는 미채점)를
+#     상태 .ux_writing과 PR 본문 "## UX 라이팅 점검" 절에 남긴다. stacks에 ui가 있거나 ui_scenarios가 있는 런은 ui_review 몫이라 건너뛴다.
 #     원인 위치 cause_location(production|tests, #699)도 필수다. tests로 적었고 regression 노드의 변경이 모두 tests/** 안이면
 #     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
@@ -1932,9 +1935,17 @@ wait_run() { # [timeout-seconds]
 # 이 러너가 방금 쓴 전이의 목적지(#640). 다음 상태 쓰기 전까지 상태의 .node는 이 값이고 .awaiting은 null이라,
 # execute가 다음 반복에서 상태를 다시 읽지 않는다. state_set이 비우고, 서브셸에서 부른 go는 남기지 않는다.
 GO_NODE=""
+# 노드 소요(#1027): execute가 노드를 띄울 때 셸 변수에 시작 초(SECONDS)와 노드 이름을 둔다. 같은 프로세스에서 시작한 노드의 전이만
+# 진행 로그 줄 끝 (Ns)와 history[].seconds를 붙인다 — resume으로 이어 받은 노드는 시작 시각을 모르므로 붙이지 않는다. jq·상태 쓰기는 늘지 않는다.
+NODE_T0="" NODE_T0_NAME=""
 go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이만 따른다
   # 필터를 주면 그 노드의 마지막 상태 쓰기와 전이를 한 번에 쓴다(#569). 필터는 전이보다 먼저 적용되고 $go_* 이름은 쓰지 않는다.
-  local from="$1" outcome="$2" to pre=.
+  local from="$1" outcome="$2" to pre=. took="" hist='{from:$go_from, outcome:$go_outcome, to:$go_to, at:$go_at}'
+  if [[ -n "$NODE_T0" && "$from" == "$NODE_T0_NAME" ]]; then
+    took=$((SECONDS - NODE_T0))
+    hist='{from:$go_from, outcome:$go_outcome, to:$go_to, at:$go_at, seconds:($go_s | tonumber)}'
+  fi
+  NODE_T0="" NODE_T0_NAME=""
   shift 2
   if (($#)); then pre="$1"; shift; fi
   to="$(edge_to "$from" "$outcome")"
@@ -1943,11 +1954,11 @@ go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이
     finish invariant_violation "graph declares no transition from '$from' on '${outcome:-<always>}'"
   fi
   # 어떤 전이든 수리 동의 대기를 끝낸다. 같은 노드를 다시 지날 때(re_review) 남은 대기가 노드 실행을 건너뛰게 하지 않는다.
-  state_set "($pre) | .node = \$go_to | .awaiting = null | .history += [{from:\$go_from, outcome:\$go_outcome, to:\$go_to, at:\$go_at}]" \
-    --arg go_to "$to" --arg go_from "$from" --arg go_outcome "$outcome" --arg go_at "$(now_utc)" "$@" \
+  state_set "($pre) | .node = \$go_to | .awaiting = null | .history += [$hist]" \
+    --arg go_to "$to" --arg go_from "$from" --arg go_outcome "$outcome" --arg go_at "$(now_utc)" --arg go_s "$took" "$@" \
     && GO_NODE="$to"
   [[ ! -e "$REVISE_CLOSED" ]] || rm -f "$REVISE_CLOSED"
-  log "$from --${outcome:-next}--> $to"
+  log "$from --${outcome:-next}--> $to${took:+ (${took}s)}"
 }
 
 # claude stream-json 이벤트에서 도구 호출 한 줄과 최종 result만 남긴다. 원본은 파일 내용이 담긴 도구 입출력이라 디스크에 쓰지 않는다.
@@ -3086,7 +3097,7 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검)
   local sec
   {
     if [[ "$2" == github ]]; then
@@ -3099,14 +3110,64 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
       sec="$(brief_section "$sec")"
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
     done
-    sec="$(policy_proposals_section)"
-    [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    for sec in "$(policy_proposals_section)" "$(ux_writing_section)"; do
+      [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    done
   } >"$RUN/pr-body.md"
 }
 # review가 낸 정책 변경 제안(#1004)을 "## 정책 변경 제안" 절로. product_repo가 없거나 제안이 없으면 빈 값이고 jq를 띄우지 않는다.
 policy_proposals_section() {
   [[ "$PRODUCT_JSON" != null ]] || return 0
   state '(.policy_proposals // []) | if length == 0 then "" else "## 정책 변경 제안\n\n" + (map("- " + .) | join("\n")) end'
+}
+# review의 UX 라이팅 점검 결과(#1005)를 "## UX 라이팅 점검" 절로. 규칙이 없는 저장소는 jq를 띄우지 않고, 점검이 돌지 않은 런은 빈 값이다.
+ux_writing_section() {
+  ux_writing_configured || return 0
+  state '.ux_writing // empty | "## UX 라이팅 점검\n\n" + if .scored then "결정적 위반 \(.violations)건 (규칙 문서 \(.doc))" else "미채점: \(.reason)" end'
+}
+
+# UX 라이팅 결정적 점검(#1005): ux_writing 규칙이 있는 화면 없는 저장소의 feature·bug-fix review가 agent review 전에
+# ux-writing-lint.py check --diff <start_head>를 돌리고, 위반을 blocking finding으로 합친다. 화면 저장소(stacks에 ui)와
+# 화면 시나리오가 있는 런은 ui_review(design-audit 문구 축)가 문구를 보므로 건너뛴다. 린터가 없거나 실패해도 런을 막지 않고 미채점으로 남긴다.
+UX_WRITING_REVIEW_RULE="UX writing: the driver already ran ux-writing-lint.py check on this diff and recorded each deterministic violation (glossary, forbidden expressions, sentence ending) as a blocking finding that starts with ux-writing:. Do not raise those violations again."
+ux_writing_configured() { # → 0: 저장소가 ux_writing을 쓴다(기본 문서 또는 manifest의 ux_writing 키). jq·python을 띄우지 않는 판정이다
+  [[ -f "$REPO/.ai-harness/docs/ux-writing.md" ]] && return 0
+  [[ -f "$REPO/.ai-harness/harness.json" ]] && grep -q '"ux_writing"[[:space:]]*:' "$REPO/.ai-harness/harness.json"
+}
+UXW_JSON=""
+ux_writing_review() { # start-head ui-scenario-count label → UXW_JSON({f: finding 배열, st: 상태 .ux_writing}, 점검하지 않으면 빈 값)
+  local start="$1" root lint out="$RUN/ux-writing-$3.json" err="$RUN/ux-writing-$3.err" rc=0 reason=""
+  UXW_JSON=""
+  [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || return 0
+  if ! ux_writing_configured; then
+    log "ux-writing: no UX writing rules (ux_writing or .ai-harness/docs/ux-writing.md); the review copy check is skipped"
+    return 0
+  fi
+  if [[ "$2" -gt 0 ]] || [[ "$(jq -r '(.stacks // []) | arrays | index("ui") != null' "$REPO/.ai-harness/harness.json" 2>/dev/null)" == true ]]; then
+    log "ux-writing: screen changes go through ui_review, which checks the copy; the review copy check is skipped"
+    return 0
+  fi
+  root="$(plugin_root)"
+  lint="$root/scripts/ux-writing-lint.py"
+  if [[ -z "$root" || ! -f "$lint" ]]; then
+    reason="ux-writing-lint.py not found (plugin root: ${root:-unknown})"
+  elif ! command -v python3 >/dev/null 2>&1; then
+    reason="python3 not found"
+  else
+    [[ "$start" != none ]] || start=""
+    python3 "$lint" check --diff ${start:+"$start"} --json --root "$REPO" >"$out" 2>"$err" </dev/null || rc=$?
+    case "$rc" in
+      0|1|3)
+        UXW_JSON="$(jq -c --arg s "${start:-HEAD}" 'if .scored then
+            {f: [.findings[] | "ux-writing: \(.where) \"\(.text)\"\(if .fix == "" then "" else " → \(.fix)" end) (\(.rule)) (evidence: ux-writing-lint.py check --diff \($s))"],
+             st: {scored: true, violations: (.findings | length), reason: "", doc: .doc}}
+          else {f: [], st: {scored: false, violations: 0, reason: (.reason | sub("^미채점: "; "")), doc: (.doc // "")}} end' "$out" 2>/dev/null)" \
+          || reason="ux-writing-lint.py output is not JSON (see $out)" ;;
+      *) reason="ux-writing-lint.py exited $rc: $(grep -v '^[[:space:]]*$' "$err" | tail -n 1 | cut -c1-200)" ;;
+    esac
+  fi
+  [[ -z "$reason" ]] || UXW_JSON="$(jq -cn --arg r "$reason" '{f: [], st: {scored: false, violations: 0, reason: $r, doc: ""}}')"
+  log "ux-writing: $(jq -r '.st | if .scored then "\(.violations) deterministic violation(s) (\(.doc))" else "not scored: \(.reason)" end' <<<"$UXW_JSON")"
 }
 # PR을 찾거나 만든 뒤 호스트가 답한 대상 브랜치(destination)를 PUB_PR_DEST에 둔다(#957). 모르면 빈 값이다(pr_tool이 base를 주지 않은 경우 등).
 # pr_tool(scripts/open-pr.sh)의 --list-open은 {url, head}만 낸다 — 대상은 --status의 base로 읽는다. 읽지 못하면 미검증으로 둔다.
@@ -3260,14 +3321,15 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
     step=commit
     [[ -z "$squash" ]] || step=squash
     printf '%s\n' "$pub_msg" >"$RUN/publish-commit.txt"
-    # direct는 PR이 없으므로 원문 근거 재진술·근거 정책·결정 사항·결정 기록·검증하지 못한 증거(·정책 변경 제안)를 커밋 메시지 본문에 남긴다.
+    # direct는 PR이 없으므로 원문 근거 재진술·근거 정책·결정 사항·결정 기록·검증하지 못한 증거(·정책 변경 제안·UX 라이팅 점검)를 커밋 메시지 본문에 남긴다.
     if [[ "$policy" == direct ]]; then
       for sec in "원문 근거 재진술" "근거 정책" "결정 사항" "결정 기록" "디자인 시안" "검증하지 못한 증거"; do
         sec="$(brief_section "$sec")"
         [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
       done
-      sec="$(policy_proposals_section)"
-      [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
+      for sec in "$(policy_proposals_section)" "$(ux_writing_section)"; do
+        [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
+      done
       [[ -z "$decisions" ]] || printf '%s' "$decisions" >>"$RUN/publish-commit.txt"
     fi
     [[ -z "$dirty" ]] || pub_step "$step" pub_git add -A || { pub_fail "$PUB_FAIL"; return 1; }
@@ -3297,10 +3359,23 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
   log "publish: pull request ${PUB_PR_URL:-(no URL)}"
 }
 
-# publish: git_policy가 허용할 때만 세션을 띄운다. 기능 publish는 모델이 PR 텍스트만 내고 러너가 커밋·push·PR을 하며(#309),
-# release publish는 세션이 push·PR을 한다. 결과는 이 스크립트가 git으로 확인한다.
+# release publish(#1027): 모델 없이 러너가 prepare가 만든 릴리스 브랜치를 일반 push하고 release_policy.base로 PR을 연다.
+# 열린 PR이 있으면 그것을 쓴다. 커밋·squash·브랜치 이름 바꾸기·force push는 하지 않는다 — 원격에 조상이 아닌 같은 이름 브랜치가 있으면 push가 실패해 사람에게 간다.
+release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
+  local branch base version
+  IFS=$'\037' read -r branch base version <<<"$(state_fields '.release.branch, .policy.release.base, .release.version')"
+  PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_NOTES="[]"
+  : >"$RUN/publish-git.log"
+  pub_step push pub_git push -q -u origin "refs/heads/$branch:refs/heads/$branch" || { pub_fail "$PUB_FAIL"; return 1; }
+  { cat "$RUN/brief.md"; printf '\n\n## Snapshot\n\n%s\n\n## Checks\n\n%s\n' "$(release_drift_text)" "$(checks_ran_text)"; } >"$RUN/pr-body.md"
+  pub_open_pr "$branch" "$base" "chore: release v$version" "v$version" || { pub_fail "$PUB_FAIL"; return 1; }
+  jq -n --arg b "$branch" --arg u "$PUB_PR_URL" '{summary: ("pushed " + $b + (if $u == "" then "" else " and opened or reused " + $u end)), branch: $b, pr_url: $u}' >"$RUN/publish.out"
+  log "publish: release pull request ${PUB_PR_URL:-(no URL)}"
+}
+# publish: git_policy가 허용할 때만 진행한다. 기능 publish는 모델이 PR 텍스트만 내고 러너가 커밋·push·PR을 하며(#309),
+# release publish는 모델 없이 러너가 push·PR을 한다(#1027). 결과는 이 스크립트가 git으로 확인한다.
 publish() {
-  local policy problems="[]" out pr_url
+  local policy problems="[]" pr_url
   # 검토한 트리와 지금 트리가 다르면 검토 뒤에 누군가 파일을 바꾼 것이다. 그 변경은 측정·검토를 받지 않았으므로
   # 내보내지 않고 검사부터 다시 한다(verify → measure → review, 그 전이를 선언한 그래프만 — 다른 그래프는 아래 커밋 트리 비교가 같은 보장을 한다).
   if has_edge publish changed_after_review && ! tree_unchanged_since reviewed_tree; then
@@ -3323,20 +3398,7 @@ publish() {
   [[ "$approved" == true ]] \
     || finish invariant_violation "write node 'publish' reached without approval of the current brief"
   if [[ "$WORKFLOW" == release ]]; then
-    run_agent publish publish "$CONTEXT
-
-You are the publish node of the release graph. The driver cut the release branch $(state .release.branch) from origin/$(state .policy.release.source), committed the release preparation, and ran the checks below; they passed. Deliver it without asking anyone anything:
-- Do not change, add, amend, rebase, or squash any commit: the committed tree must equal the checked one, and the release commits stay as the driver made them.
-- Push the release branch with a normal push that sets its upstream. If a pull request for this branch is already open, push to it and return its URL instead of opening another.
-- Otherwise open a pull request from the release branch into $(state .policy.release.base) with the title \"chore: release v$(state .release.version)\", using the PR tool that AGENTS.md and the project workflow name (for example gh pr create --base $(state .policy.release.base)). When an open milestone named v$(state .release.version) exists, set it on the pull request. Put the approved release plan and the checks below in the body.
-- The release ships a snapshot and does not catch up with $(state .policy.release.source). State both in the body: $(release_drift_text)
-- If the plan has a \"결정 사항\" section, copy it unchanged into a PR body section titled \"결정 사항\" so a person can overturn the choices before merging. Copy its \"원문 근거 재진술\" and \"검증하지 못한 증거\" sections the same way when it has them.
-- Never merge (the driver merges later with a merge commit when the delivery level allows), never force-push, and never push to $(state .policy.release.source) or $(state .policy.release.base).
-Return only JSON matching the schema; pr_url is the release pull request.
-
-$(checks_ran_text)
-
-$(brief_context)" "$PUBLISH_SCHEMA"
+    release_publish_pr || return 0
   else
   # 리뷰한 HEAD가 이미 base 변경을 되돌렸으면(deliver·repair가 base를 들인 뒤 남의 조각을 지운 경우 등) 세션을 띄우지 않고 push하지 않는다(#601).
   # 런 기준(#957)이 없는 옛 런은 start와 같은 규칙(fork → 병합 정책 base → 폴백)으로 지금 정한다.
@@ -3377,6 +3439,8 @@ $(brief_context)" "$PUBLISH_SCHEMA"
   # 기획 저장소 연결(#1004)이 있는 런만 근거 정책·정책 변경 제안 절을 러너가 붙인다고 알린다.
   local pub_policy_secs=""
   [[ "$PRODUCT_JSON" == null ]] || pub_policy_secs=", its \"근거 정책\" section, and the review's \"정책 변경 제안\""
+  # UX 라이팅 점검(#1005)을 돌린 런은 그 결과 절도 러너가 붙인다고 알린다.
+  [[ -z "$(ux_writing_section)" ]] || pub_policy_secs+=" and the driver's \"UX 라이팅 점검\" result"
   run_agent publish publish "$CONTEXT
 
 You are the publish node. The approved change below passed the checks the driver ran and a review with no blocking findings. git_policy in .ai-harness/harness.json is \"$policy\"${RV_BASE:+ and the base branch is $RV_BASE}. The driver itself commits, squashes its checkpoint commits, pushes, and opens or finds the pull request; you only write the text for them. Do not run git, gh, or any command that changes the repository or talks to a host, and do not change any file. Without asking anyone anything, return:
@@ -3394,14 +3458,7 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
   PUBLISH_READ_ONLY=""
   publish_runner "$policy" "$is_src" "$is_id" || return 0
   fi
-  out="$RUN/publish.out"
-  if [[ "$WORKFLOW" == release ]]; then
-    jq -e '(.pr_url | type) == "string" and (.branch | type) == "string"' "$out" >/dev/null 2>&1 \
-      || problems="$(jq -c '. + ["publish output does not match the schema"]' <<<"$problems")"
-    pr_url="$(jq -r '.pr_url // ""' "$out" 2>/dev/null || true)"
-  else
-    pr_url="$PUB_PR_URL"
-  fi
+  pr_url="$PUB_PR_URL"
   # 세션의 보고가 아니라 git 상태로 판정한다.
   [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]] \
     || problems="$(jq -c '. + ["uncommitted changes remain after publish"]' <<<"$problems")"
@@ -3419,11 +3476,18 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
   [[ "$policy" == direct || -n "$pr_url" ]] \
     || problems="$(jq -c --arg g "$policy" '. + ["git_policy \($g) requires a pull request, but pr_url is empty"]' <<<"$problems")"
   # 호스트가 답한 PR 대상이 런 기준과 다르면(이미 열려 있던 PR 포함) 사람에게 넘긴다(#957). 대상을 모르면 막지 않는다.
-  local pr_dest=""
-  [[ "$WORKFLOW" == release ]] || pr_dest="$PUB_PR_DEST"
-  [[ -z "$pr_url" || -z "$pr_dest" || -z "$run_base" || "$pr_dest" == "$run_base" ]] \
-    || problems="$(jq -c --arg u "$pr_url" --arg d "$pr_dest" --arg b "$run_base" \
-      '. + ["the pull request \($u) targets \($d), but the base branch of this run is \($b); change the pull request base to \($b) on the host (or close it), then resume or start again with start --base \($d) if \($d) is right"]' <<<"$problems")"
+  local pr_dest="$PUB_PR_DEST" rel_base
+  if [[ "$WORKFLOW" == release ]]; then
+    # 릴리스 PR은 release_policy.base로만 간다(#1027). 이미 열려 있던 PR이 다른 대상이면 조용히 재사용하지 않는다.
+    rel_base="$(state .policy.release.base)"
+    [[ -z "$pr_url" || -z "$pr_dest" || "$pr_dest" == "$rel_base" ]] \
+      || problems="$(jq -c --arg u "$pr_url" --arg d "$pr_dest" --arg b "$rel_base" \
+        '. + ["the release pull request \($u) targets \($d), but release_policy.base is \($b); change the pull request base to \($b) on the host (or close it), then resume"]' <<<"$problems")"
+  else
+    [[ -z "$pr_url" || -z "$pr_dest" || -z "$run_base" || "$pr_dest" == "$run_base" ]] \
+      || problems="$(jq -c --arg u "$pr_url" --arg d "$pr_dest" --arg b "$run_base" \
+        '. + ["the pull request \($u) targets \($d), but the base branch of this run is \($b); change the pull request base to \($b) on the host (or close it), then resume or start again with start --base \($d) if \($d) is right"]' <<<"$problems")"
+  fi
   # 세션 뒤 HEAD를 새로 가져온 base와 다시 대조하고, fork 지점이 리뷰한 HEAD의 것과 같은지 본다(#594: 트리가 같아도 base를 되돌린다).
   local rv_filter="" rv_args=()
   if [[ "$WORKFLOW" != release ]]; then
@@ -4332,7 +4396,6 @@ REVIEW_SCHEMA="$RUN/review-schema.json"
 INSPECT_SCHEMA="$RUN/inspect-schema.json"
 SCOPE_SCHEMA="$RUN/scope-schema.json"
 REPRODUCE_SCHEMA="$RUN/reproduce-schema.json"
-PUBLISH_SCHEMA="$RUN/publish-schema.json"
 PUBLISH_TEXT_SCHEMA="$RUN/publish-text-schema.json"
 REMOTE_CI_SCHEMA="$RUN/remote-ci-schema.json"
 SYNC_BASE_SCHEMA="$RUN/sync-base-schema.json"
@@ -4342,7 +4405,6 @@ MEASURE_SCHEMA="$RUN/measure-schema.json"
 DIAGNOSE_SCHEMA="$RUN/diagnose-schema.json"
 POLISH_REVIEW_SCHEMA="$RUN/polish-review-schema.json"
 REPORT_SCHEMA="$RUN/report-schema.json"
-RELEASE_PLAN_SCHEMA="$RUN/release-plan-schema.json"
 RESOLUTION_SCHEMA="$RUN/resolution-schema.json"
 # 측정 세션이 캡처마다 같은 페이지 상태에서 평가하는 레이아웃 검사. 결과는 측정 JSON의 screens[].layout으로 받는다.
 LAYOUT_PROBE="$RUN/layout-probe.js"
@@ -4906,60 +4968,141 @@ release_drift_text() {
        else "the commits that reached \($src) after it could not be counted" + (if $d.reason then " (\($d.reason))" else "" end) end)
     + "; they go to the next release."'
 }
-release_plan_prompt() { # latest-version
-  local fixed version
-  version="$(state '.release.version // ""')"
-  if [[ "$(state '.release.version_source // ""')" == flag ]]; then
-    fixed="The person fixed the version at $version; put exactly $version in version."
-  else
-    fixed="Propose the next version and put it in version as x.y.z. Follow the project's documented versioning rule first (CONTRIBUTING, .ai-harness/workflows/release.md). When the project documents none, choose MINOR when the CHANGELOG Unreleased section or pending changelog fragment files such as changelog.d/ (or the commits since the latest tag) have a new feature or a behavior change, otherwise PATCH."
-  fi
-  printf '%s\n\n%s\n%s\n%s\n\n%s' "$CONTEXT" "You are the plan node of the release graph. Do not edit any file.
-The release ships origin/$(state .policy.release.source) into $(state .policy.release.base) as the tag $(state .policy.release.tag_prefix)<version>. The latest tag on origin is $(if [[ -n "$1" ]]; then printf '%s%s' "$(state .policy.release.tag_prefix)" "$1"; else printf 'none'; fi). $fixed
-The driver itself cuts $(state .policy.release.branch_prefix)<version> from origin/$(state .policy.release.source), runs the prepare command ($(state '.policy.release.prepare_cmd // "" | if . == "" then "none" else . end')), commits it, and opens the release pull request; the personal delivery level is $(state .release.stage), so the run $(case "$(state .release.stage)" in (pr) printf 'stops at the pull request' ;; (merge) printf 'merges it with a merge commit, tags it with notes, runs the record commands, and reports the main to develop fast-forward' ;; (*) printf 'merges it with a merge commit, tags it with notes, checks the deployment, runs the record commands, and reports the main to develop fast-forward' ;; esac).
-Write the release plan in brief as Markdown: the version and why, what the release contains (the CHANGELOG Unreleased section or pending changelog fragment files such as changelog.d/, or the commits since the latest tag), and anything a person should check before approving.
-Put the exact shell commands that must pass on the release branch after the prepare command in checks and final_checks, as the project's release document says. checks: the fast commands; final_checks: the broad ones the project runs once before a release. The driver runs both once after the release commit. The release ships that snapshot of the source branch: when the source branch moves later, the release branch does not catch up and the checks do not run again; the commits it misses go to the next release. All commands run from the repository root with bash -c.
-$CHECK_FORMAT_RULE" "$(if [[ "$(state '.policy.approval // "human"')" == auto ]]; then cat <<'EOT'
-approval is auto: no person reads this plan before the release branch is cut, so do not leave open questions. Wherever reasonable options diverge, choose the recommended one and record it in decisions as {question, choice, rationale}.
-Put in needs_human only what a person alone can decide, such as a version that breaks the documented rule. Leave needs_human empty otherwise. Any entry stops the run until a person approves.
-EOT
-else printf 'Put anything the person must decide in open_questions.\n'; fi)" "Request:
-$(state .request)" "$(if [[ "$(state '.feedback // ""')" != "" ]]; then printf '\nPrevious plan:\n%s\n\nRevise it with this feedback from the person:\n%s\n' "$(<"$RUN/brief.md")" "$(state .feedback)"; fi)"
+# 버전 올리기: x.y.z에 major|minor|patch를 적용한다.
+semver_bump() { # version kind
+  local a
+  IFS=. read -r -a a <<<"$1"
+  case "$2" in
+    major) printf '%s.0.0' $((10#${a[0]} + 1)) ;;
+    minor) printf '%s.%s.0' $((10#${a[0]})) $((10#${a[1]} + 1)) ;;
+    *) printf '%s.%s.%s' $((10#${a[0]})) $((10#${a[1]})) $((10#${a[2]} + 1)) ;;
+  esac
 }
+# plan이 snapshot 폴더에서 확장점 명령(version_cmd·bump_cmd·prepare_cmd)을 실행한다. run_in_group으로 불러 stop이 함께 끄게 한다(#507).
+release_plan_exec() { # dir command version tag base
+  cd "$1" && env GIT_TERMINAL_PROMPT=0 HM_RELEASE_VERSION="$3" HM_RELEASE_TAG="$4" HM_BASE_BRANCH="$5" bash -c "$2" </dev/null
+}
+# plan의 임시 snapshot(origin/<source>의 detached worktree)을 지운다. 끊긴 런이 남긴 것도 다음 plan이 먼저 지운다.
+release_plan_snapshot_remove() { # dir
+  if [[ -e "$1" ]]; then
+    git -C "$REPO" worktree remove --force --force "$1" >/dev/null 2>&1 || rm -rf "$1"
+  fi
+  git -C "$REPO" worktree prune >/dev/null 2>&1 || true
+}
+# snapshot에서 사실을 모은다: 최신 태그 이후 커밋 수, 버전 파일 현재 값(version_cmd), 버전(--version 또는 bump_cmd), 버전 검사,
+# prepare_cmd 미리 실행(조각·내용 검사). release_plan의 지역 변수 rp_*를 채우고, 멈출 이유는 rp_problem에 남긴다.
+release_plan_facts() { # label snapshot tags latest
+  local label="$1" snap="$2" tags="$3" latest="$4" rc out from kind
+  rp_head="$(git -C "$snap" rev-parse HEAD)"
+  if [[ -n "$latest" ]]; then
+    git -C "$REPO" rev-parse -q --verify "refs/tags/$prefix$latest^{commit}" >/dev/null 2>&1 \
+      || GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q --no-tags origin "refs/tags/$prefix$latest:refs/tags/$prefix$latest" >/dev/null 2>&1 </dev/null || true
+    rp_since="$(git -C "$REPO" rev-list --count "refs/tags/$prefix$latest..$rp_head" 2>/dev/null || true)"
+  else
+    rp_since="$(git -C "$REPO" rev-list --count "$rp_head" 2>/dev/null || true)"
+  fi
+  if [[ -n "$vcmd" ]]; then
+    rc=0
+    run_in_group release_plan_exec "$snap" "$vcmd" "" "" "$base" >"$RUN/$label-version.out" 2>"$RUN/$label-version.err" || rc=$?
+    ((rc == 0)) || { rp_problem="version_cmd failed (exit $rc): $vcmd — $(tail -n 3 "$RUN/$label-version.err" | paste -sd ' ' -)"; return 0; }
+    out="$(grep -v '^[[:space:]]*$' "$RUN/$label-version.out" | tail -n 1 | tr -d '[:space:]' || true)"
+    [[ "$out" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { rp_problem="version_cmd printed '${out:0:60}', not x.y.z: $vcmd"; return 0; }
+    rp_current="$out"
+  fi
+  if [[ "$vsrc" == flag && -n "$version" ]]; then
+    rp_version="$version" rp_source=flag rp_reason="--version $version"
+  else
+    [[ -n "$bcmd" ]] \
+      || { rp_problem="release_policy.bump_cmd is empty, so the runner cannot choose the next version; start again with --version <x.y.z>"; return 0; }
+    rc=0
+    run_in_group release_plan_exec "$snap" "$bcmd" "" "" "$base" >"$RUN/$label-bump.out" 2>"$RUN/$label-bump.err" || rc=$?
+    ((rc == 0)) \
+      || { rp_problem="bump_cmd failed (exit $rc): $bcmd — $(tail -n 3 "$RUN/$label-bump.err" | paste -sd ' ' -); start again with --version <x.y.z>"; return 0; }
+    kind="$(grep -v '^[[:space:]]*$' "$RUN/$label-bump.out" | tail -n 1 | tr -d '[:space:]' || true)"
+    case "$kind" in
+      major|minor|patch) ;;
+      *) rp_problem="bump_cmd printed '${kind:0:60}', not major, minor, or patch: $bcmd; start again with --version <x.y.z>"; return 0 ;;
+    esac
+    from="${latest:-0.0.0}"
+    [[ -z "$rp_current" ]] || ! semver_gt "$rp_current" "$from" || from="$rp_current"
+    rp_version="$(semver_bump "$from" "$kind")" rp_source=bump
+    rp_reason="bump_cmd gave $kind over $from (the higher of the latest tag and the current version)"
+  fi
+  rp_problem="$(release_version_problem "$rp_version" "$tags")"
+  if [[ -z "$rp_problem" && -n "$rp_current" ]] && ! semver_gt "$rp_version" "$rp_current"; then
+    rp_problem="the version $rp_version is not above the current version $rp_current of the version files (version_cmd: $vcmd)"
+  fi
+  [[ -z "$rp_problem" && -n "$pcmd" ]] || return 0
+  rc=0
+  run_in_group release_plan_exec "$snap" "$pcmd" "$rp_version" "$prefix$rp_version" "$base" >"$RUN/$label-prepare.log" 2>&1 || rc=$?
+  ((rc == 0)) \
+    || { rp_problem="prepare_cmd failed in a dry run on origin/$src (exit $rc): $pcmd — $(tail -n 5 "$RUN/$label-prepare.log" | paste -sd ' ' -)"; return 0; }
+  rp_changed="$(git -c core.quotepath=false -C "$snap" status --porcelain --untracked-files=all | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), substr($0, 4) }')"
+}
+# release plan(#1027): 모델을 부르지 않는다. origin 태그를 읽고 origin/<source>의 임시 snapshot에서 사실을 모아 버전을 정하고 확인한 뒤
+# brief.md·brief.json을 쓴다. 사용자의 HEAD·작업 트리는 건드리지 않고, snapshot은 결과와 상관없이 지운다.
+# 스크립트로 정할 수 없는 것(bump 규칙 없음·명령 실패·같은 태그·작거나 같은 버전·조각 오류)은 근거와 함께 plan_invalid로 사람에게 넘긴다.
+# 승인 피드백으로 돌아오면 같은 계산을 다시 하고 피드백 원문을 brief에 싣는다 — 버전을 바꾸려면 --version으로 다시 시작한다.
 release_plan() {
-  local label out tags latest version problem format
+  local label tags latest snap="$RUN/plan-source" format
+  local src base prefix version vsrc vcmd bcmd pcmd feedback
+  local rp_head="" rp_since="" rp_current="" rp_version="" rp_source="" rp_reason="" rp_problem="" rp_changed=""
   label="plan-$(state '.history | length')"
+  state_vars 'src=.policy.release.source' 'base=.policy.release.base' 'prefix=.policy.release.tag_prefix' \
+    'version=(.release.version // "")' 'vsrc=(.release.version_source // "")' 'vcmd=(.policy.release.version_cmd // "")' \
+    'bcmd=(.policy.release.bump_cmd // "")' 'pcmd=(.policy.release.prepare_cmd // "")' 'feedback=(.feedback // "")'
   if ! tags="$(release_tags 2>"$RUN/tags.err")"; then
     release_fail plan plan_invalid "cannot read the tags on origin: $(head -c 200 "$RUN/tags.err")"
     return
   fi
   latest="$(latest_version "$tags")"
-  run_node plan "$label" "$(release_plan_prompt "$latest")" "$RELEASE_PLAN_SCHEMA"
-  out="$RUN/$label.out"
-  jq -e '(.version | type) == "string" and (.brief | type) == "string" and (.checks | type) == "array" and ((.final_checks // []) | type) == "array"
-    and ((.open_questions | type) == "array" or ((.needs_human | type) == "array" and (.decisions | type) == "array"
-      and all(.decisions[]; (.question | type) == "string" and (.choice | type) == "string" and (.rationale | type) == "string")))' \
-    "$out" >/dev/null 2>&1 || finish incomplete "plan output does not match the schema ($out)"
-  version="$(state '.release.version // ""')"
-  [[ -n "$version" && "$(state '.release.version_source // ""')" == flag ]] || version="$(jq -r .version "$out")"
-  problem="$(release_version_problem "$version" "$tags")"
-  format="$(check_format_gap "$out")"
-  [[ -z "$format" ]] || problem="${problem:+$problem; }$format"
-  state_set '.release.version = $v | .release.version_source = (.release.version_source // "plan")
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$src" >"$RUN/$label-fetch.log" 2>&1 </dev/null; then
+    release_fail plan plan_invalid "git fetch origin $src failed: $(tail -c 300 "$RUN/$label-fetch.log")"
+    return
+  fi
+  release_plan_snapshot_remove "$snap"
+  if ! git -C "$REPO" worktree add -q --detach "$snap" "origin/$src" >"$RUN/$label-worktree.log" 2>&1; then
+    release_plan_snapshot_remove "$snap"
+    release_fail plan plan_invalid "cannot check out origin/$src for the plan: $(tail -c 300 "$RUN/$label-worktree.log")"
+    return
+  fi
+  release_plan_facts "$label" "$snap" "$tags" "$latest" || rp_problem="${rp_problem:-the plan could not collect its facts}"
+  release_plan_snapshot_remove "$snap"
+  if [[ -z "$rp_version" ]]; then
+    release_fail plan plan_invalid "$rp_problem"
+    return
+  fi
+  state_set '.release.version = $v | .release.version_source = $vs
     | .release.tag = (.policy.release.tag_prefix + $v) | .release.branch = (.policy.release.branch_prefix + $v)
-    | .release.latest_tag = (if $l == "" then null else .policy.release.tag_prefix + $l end)' --arg v "$version" --arg l "$latest"
-  cp "$out" "$RUN/brief.json"
-  jq -r --arg v "$version" --arg tag "$(state .release.tag)" --arg br "$(state .release.branch)" --arg stage "$(state .release.stage)" \
-    '"# Release v\($v)\n\n태그 \($tag) · 릴리스 브랜치 \($br) · 단계 \($stage)\n\n" + .brief + if (.decisions // [] | length) > 0
-    then "\n\n## 결정 사항\n\n" + (.decisions | map("- \(.question) → \(.choice) — \(.rationale)") | join("\n")) else "" end' "$out" >"$RUN/brief.md"
+    | .release.latest_tag = (if $l == "" then null else .policy.release.tag_prefix + $l end)
+    | .release.plan = {reason: $why, source_commit: $h, current_version: (if $c == "" then null else $c end),
+        commits_since_tag: (if $n == "" then null else ($n | tonumber) end), prepare_changed: $pc}
+    | .checks = ([.cli_checks[], (.policy.release.checks // [])[]] | map(select(length > 0)) | unique)
+    | .final_checks = (((.policy.release.final_checks // []) | map(select(length > 0)) | unique) - .checks)
+    | .presented_at = $t | .feedback = null | .approval = null' \
+    --arg v "$rp_version" --arg vs "$rp_source" --arg l "$latest" --arg why "$rp_reason" --arg h "$rp_head" --arg c "$rp_current" \
+    --arg n "$rp_since" --arg pc "$rp_changed" --arg t "$(now_utc)"
+  jq -r --arg fb "$feedback" 'def items: if length == 0 then "- 없음" else map("- " + .) | join("\n") end;
+    .release as $r | .policy.release as $p | $r.plan as $f
+    | "# Release v\($r.version)\n\n태그 \($r.tag) · 릴리스 브랜치 \($r.branch) · 단계 \($r.stage)\n\n## 버전\n\n"
+    + "- v\($r.version) — \($f.reason)\n- 최신 태그: \($r.latest_tag // "없음")\n- 버전 파일 현재 값: "
+    + (if $f.current_version then "\($f.current_version) (version_cmd: \($p.version_cmd))" else "확인하지 않음 — release_policy.version_cmd가 비어 있다" end)
+    + "\n\n## 내용\n\n- snapshot: origin/\($p.source) \($f.source_commit)\n- 최신 태그 이후 커밋: "
+    + (if $f.commits_since_tag == null then "셀 수 없음" else "\($f.commits_since_tag)개" end)
+    + "\n- prepare_cmd 미리 실행이 바꾼 파일: "
+    + (if ($p.prepare_cmd // "") == "" then "prepare_cmd 없음" elif $f.prepare_changed == "" then "없음" else $f.prepare_changed end)
+    + "\n\n## 검증 명령\n\nchecks:\n" + (.checks | items) + "\n\nfinal_checks:\n" + (.final_checks // [] | items)
+    + (if $fb == "" then "" else "\n\n## 사람 피드백\n\n" + $fb + "\n\n러너는 같은 계산을 다시 했다. 버전을 바꾸려면 --version으로 다시 시작한다." end)' "$STATE" >"$RUN/brief.md"
   printf '\n\n---\n승인 모드: %s (출처: %s)\n' "$(state '.policy.approval // "human"')" "$(state '.policy.approval_source // "legacy"')" >>"$RUN/brief.md"
-  state_set '.checks = ([.cli_checks[], $b[0].checks[]] | map(select(length > 0)) | unique)
-    | .final_checks = (($b[0].final_checks // []) | map(select(length > 0)) | unique) - .checks
-    | .presented_at = $t | .feedback = null | .approval = null' --slurpfile b "$RUN/brief.json" --arg t "$(now_utc)"
+  jq --rawfile b "$RUN/brief.md" '{version: .release.version, brief: $b, checks: .checks, final_checks: (.final_checks // []), decisions: [], needs_human: [], open_questions: []}' \
+    "$STATE" >"$RUN/brief.json"
   state_set '.brief_hash = $h' --arg h "$({ cat "$RUN/brief.md"; state '.checks[], (.final_checks // [])[]'; } | git hash-object --stdin)"
-  if [[ -n "$problem" ]]; then
-    release_fail plan plan_invalid "$problem"
+  format="$(check_format_gap "$RUN/brief.json")"
+  [[ -z "$format" ]] || rp_problem="${rp_problem:+$rp_problem; }$format"
+  if [[ -n "$rp_problem" ]]; then
+    release_fail plan plan_invalid "$rp_problem"
   else
+    log "release plan: v$rp_version ($rp_reason)"
     go plan plan_valid
   fi
 }
@@ -5282,6 +5425,7 @@ execute() {
       await_repair "$node" "$(state .awaiting.edge)"
       continue
     fi
+    NODE_T0="$SECONDS" NODE_T0_NAME="$node"
     case "$node" in
       measure)
         local m_label m_ev m_out
@@ -5988,6 +6132,10 @@ $DESIGN_REVIEW_RULE"
           # 기획 저장소 연결(#1004)이 있는 런은 근거 정책 절과 diff의 값을 대조한다. 없으면 프롬프트는 그대로다.
           [[ -z "$POLICY_REVIEW_RULE" ]] || rv_design+="
 $POLICY_REVIEW_RULE"
+          # UX 라이팅 규칙이 있는 화면 없는 저장소(#1005)는 러너가 먼저 린터를 돌린다. 채점한 라운드에만 규칙 한 줄을 붙인다.
+          ux_writing_review "$rv_start" "$rv_ui" "$rv_label"
+          [[ "$UXW_JSON" != *'"scored":true'* ]] || rv_design+="
+$UX_WRITING_REVIEW_RULE"
           run_node review "$rv_label" "$CONTEXT
 
 You are the review node. Do not edit any file. Review every change since $rv_start (git diff $rv_start, which includes the driver's checkpoint commits, and untracked files) against the approved brief, including its completion-condition map, and against every completion condition of the original request below and of any issue it quotes or links. The driver already ran the required checks and they passed.
@@ -6009,6 +6157,9 @@ $rv_request
 $(brief_context)" "$REVIEW_SCHEMA"
           # 증거 없는 finding이면 같은 review를 다시 돈다. 검사는 이미 통과했으니 다시 돌리지 않는다(#968).
           review_output "$RUN/$rv_label.out" || { state_set '.checks_verified_attempt = .attempts'; continue; }
+          # review가 화면 시나리오를 더했으면 문구는 ui_review 몫이라 점검 결과를 남기지 않는다.
+          [[ -z "$UXW_JSON" ]] || state_set 'if (.ui_scenarios // [] | length) > 0 then del(.ux_writing)
+            else .findings += $u.f | .ux_writing = $u.st end' --argjson u "$UXW_JSON"
         fi
         route_review review
         ;;
@@ -6592,7 +6743,9 @@ case "$CMD" in
       release_policy="$(jq -c '{flow, evidence: (.evidence // []), base: (.base // "main"), source: (.source // "develop"),
         branch_prefix: (.branch_prefix // "release/v"), tag_prefix: (.tag_prefix // "v"), prepare_cmd: (.prepare_cmd // ""), notes_cmd: (.notes_cmd // ""),
         generate_notes: (.generate_notes // false), verify_cmd: (.verify_cmd // ""), verify_timeout_minutes: (.verify_timeout_minutes // 60),
-        record_cmds: ([(.record_cmds // [])[] | select(type == "string" and length > 0)])}' <<<"$release_policy")"
+        record_cmds: ([(.record_cmds // [])[] | select(type == "string" and length > 0)]),
+        version_cmd: (.version_cmd // ""), bump_cmd: (.bump_cmd // ""),
+        checks: ([(.checks // [])[] | select(type == "string" and length > 0)]), final_checks: ([(.final_checks // [])[] | select(type == "string" and length > 0)])}' <<<"$release_policy")"
       jq -e '.verify_timeout_minutes | type == "number" and . > 0' <<<"$release_policy" >/dev/null \
         || { printf 'release_policy.verify_timeout_minutes in .ai-harness/harness.json must be a number above 0\n' >&2; exit 2; }
       [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]] \
@@ -6970,9 +7123,6 @@ fi
 # 화면 밖 동작 검증(behavior_checks, #974)은 feature·bug-fix Brief만 낸다. 다른 워크플로에서만 jq로 빼서 feature 경로의 jq 호출 수를 늘리지 않는다.
 [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || { jq '.required -= ["behavior_checks"] | del(.properties.behavior_checks)' \
   "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"; }
-# release plan은 Brief와 같은 승인 형식에 버전을 더한다(화면 시나리오·디자인 절·새 화면 시안·완료 조건 대응표·결정 묻기·원문 근거 재진술·외부 증거는 없다 — 이슈가 아니라 버전·노트를 승인한다).
-[[ "$WORKFLOW" != release ]] || jq '.required = ((.required - ["ui_scenarios", "design", "design_options", "acceptance_map", "ask", "restatement", "external_evidence"]) + ["version"]) | del(.properties.ui_scenarios, .properties.design, .properties.design_options, .properties.acceptance_map, .properties.ask, .properties.restatement, .properties.external_evidence) | .properties.version = {"type": "string"}' \
-  "$BRIEF_SCHEMA" >"$RELEASE_PLAN_SCHEMA"
 cat >"$REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns"],
  "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding","evidence"],
@@ -7188,10 +7338,6 @@ EOF
 
   return { probe: "layout-probe/1", viewport: { w: VW, h: VH }, document: { w: de.scrollWidth, h: DOC_H }, issues };
 })()
-EOF
-cat >"$PUBLISH_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","branch","pr_url"],
- "properties":{"summary":{"type":"string"},"branch":{"type":"string"},"pr_url":{"type":"string"}}}
 EOF
 cat >"$PUBLISH_TEXT_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","branch","title","body","commit_message","milestone"],
