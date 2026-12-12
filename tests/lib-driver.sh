@@ -97,3 +97,42 @@ commit_review_doc() {
   printf '%s\n' "${FAKE_CHECK:-true}" >"$DRIVER_REPO/AGENTS.md"
   git -C "$DRIVER_REPO" add AGENTS.md && git -C "$DRIVER_REPO" commit -q -m docs
 }
+# 고치기 전/후 나란히 비교(#969): 같은 시나리오 함수를 기준 러너와 현재 러너로 한 번씩 돌린다 → BASE_RC·BASE_OUT·BASE_TRANSITIONS, HEAD_RC·HEAD_OUT·HEAD_TRANSITIONS.
+# 기준은 ref(빈 값이면 merge-base HEAD origin/develop) 또는 러너 파일 경로다. ref면 그 커밋의 templates/를 $TEST_TMP에 풀어 그래프가 러너 옆에 있게 한다.
+# 시나리오 함수는 쪽 이름(base|head)을 인자로 받고 driver로 런을 돌린다. 두 쪽은 호출마다 DRIVER_TMP를 따로 둬(접미사 -sbs<n>-base·-head) 저장소·런이 섞이지 않는다.
+# ref를 풀지 못하면(CI의 얕은 checkout) 이유를 stderr에 적고 77을 돌려준다 — 부른 쪽은 기록된 기대 전이와 비교한다.
+driver_side_by_side() { # base-ref|runner-file scenario-fn
+  local base="${1:-}" fn="$2" base_driver dir saved_driver="$DRIVER" saved_tmp="$DRIVER_TMP" side
+  SBS_CALLS=$((${SBS_CALLS:-0} + 1))
+  if [[ -n "$base" && -f "$base" ]]; then
+    base_driver="$base"
+  else
+    if [[ -z "$base" ]]; then
+      base="$(git -C "$ROOT" merge-base HEAD origin/develop 2>/dev/null)" \
+        || { printf 'driver_side_by_side: merge-base HEAD origin/develop is not available (shallow checkout or no origin/develop)\n' >&2; return 77; }
+    fi
+    git -C "$ROOT" rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1 \
+      || { printf 'driver_side_by_side: base ref %s is not a commit in this checkout\n' "$base" >&2; return 77; }
+    dir="$TEST_TMP/side-by-side-$(git -C "$ROOT" rev-parse --short "$base^{commit}")"
+    if [[ ! -f "$dir/templates/workflow-driver/workflow-driver.sh" ]]; then
+      mkdir -p "$dir"
+      git -C "$ROOT" archive "$base" templates | tar -x -C "$dir" 2>/dev/null \
+        && [[ -f "$dir/templates/workflow-driver/workflow-driver.sh" ]] \
+        || { printf 'driver_side_by_side: cannot read templates/workflow-driver/workflow-driver.sh at %s\n' "$base" >&2; return 77; }
+    fi
+    base_driver="$dir/templates/workflow-driver/workflow-driver.sh"
+  fi
+  for side in base head; do
+    DRIVER_TMP="$saved_tmp-sbs$SBS_CALLS-$side"
+    mkdir -p "$DRIVER_TMP"
+    if [[ "$side" == base ]]; then DRIVER="$base_driver"; else DRIVER="$saved_driver"; fi
+    DRIVER_RC=0 DRIVER_OUT=""
+    "$fn" "$side"
+    if [[ "$side" == base ]]; then
+      BASE_RC="$DRIVER_RC" BASE_OUT="$DRIVER_OUT" BASE_TRANSITIONS="$(run_state '[.history[] | .from + "->" + .to] | join(" ")' 2>/dev/null || true)"
+    else
+      HEAD_RC="$DRIVER_RC" HEAD_OUT="$DRIVER_OUT" HEAD_TRANSITIONS="$(run_state '[.history[] | .from + "->" + .to] | join(" ")' 2>/dev/null || true)"
+    fi
+  done
+  DRIVER="$saved_driver" DRIVER_TMP="$saved_tmp"
+}

@@ -20,11 +20,11 @@
   "harness_version": "0.127.0",
   "managed_files": {
     ".ai-harness/workflows/feature-delivery-graph.json": {
-      "content_sha256": "41c70988e46c4f9abc1ccb090f1f35d8925e15d617520e596e7fc05f756e2315",
+      "content_sha256": "000327a9ff5e14a1cbdf0aafe51cf275441151e9763eadcc19b88d0726128d0a",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "d2bdbad6164144aceceb249c897c570455c6861e12bf13b69b4deec8b6352e3c",
+      "content_sha256": "fc0e972b755a55856d4aceca5ba55c904447d1ccafe0d682be14b800a0913fd1",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -32,40 +32,40 @@
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/bug-fix-graph.json": {
-      "content_sha256": "77978207fdfb136e2d51f6c08c128c52bef658ed5c5fa5125e0a7d3d1f6e1e13",
+      "content_sha256": "015e8aa104e85a742acf6ae2fee82ae3a64a07e9771a67747a4bf1217a90801e",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/review-graph.json": {
-      "content_sha256": "3cf7f961eeb61a735d82a61e799e8e94f6ab53e5d564e8a8408b8d0031a0211b",
+      "content_sha256": "c7fbe660e274b481613ff30befdf6a418bf6f1a7bec15fb9c06a57aec0bec36d",
       "template_version": "0.127.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "29768b00450d1a9784e845467f82fa5928f6dcc1b5acaa1d603d91912696995e",
+      "content_sha256": "93c7f66ee354a9639e93a34eebc676f4701d570711e38e2c1daa96612da27e0c",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "0497d19085a952de42f89eef57ccd4096fde5e345da9d837b3e6c9b31efa0ae0",
+      "content_sha256": "a3a92a09bc5a5424336363b07a09c5a67302fef59f66d5b248b4ceaca6ce0dd4",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "06a75f3d5e099604947a3e514ac95e3233f86648f68044cef449e5ba9f911cb9",
+      "content_sha256": "efcc2fd814d92c462ebf58a031191d431c072e0e77f320a2fcaef42ab3a7d799",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "18b5da9eda684429067946447ebd21454e7653eab3ac592566570bb46900bbf9",
+      "content_sha256": "846fdf699a34fa3aa570a599e0f6d17ae7f0e05e9e458e6069d5b4eabec2004a",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "d5a1391020de598105a896ec6ed19eb313fdda367e5adb88c66aa7e9c62af2c8",
+      "content_sha256": "4ecdcb2a4c77f8e39df8e97191c9ccdc2c8eb0d7e2ccced089dfebe872b38a3e",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "1a373a17685d988838dbf9c5a39e6c329885c18325a94facd2d0ad502e39ef48",
+      "content_sha256": "92f9a445bd6f949b36045f3bfe9368816981776b81be95143ae1fc75842e76bc",
       "template_version": "0.127.0",
       "renderer": 1
     },
@@ -84,7 +84,7 @@
       "renderer": 1
     },
     ".ai-harness/workflows/ui-review-graph.json": {
-      "content_sha256": "0569a030dca736f391f1892691bfc6df50a3014d511ef446a025c65a45bb8254",
+      "content_sha256": "87fb87237943154c18052c4657203dc0dfba22d6aae45b4d042f1ab8cd1fe21b",
       "template_version": "0.127.0"
     },
     ".agents/skills/ui-review/SKILL.md": {
@@ -170,12 +170,12 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "e4c05cb24bff0c0f588987bdaa782b4a9f589fddcb8307dbe19e34a91ba06663",
+      "content_sha256": "9bf51fdde7bf350b31ebe6e1158097aef1ecf8a6bebe1682b04a58496060e515",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
-      "content_sha256": "762e95bc3e144b63d8390ef750b1ce4cb9c5ff3c01c727934d06dc22bebef7dd",
+      "content_sha256": "49d024e0731e0d7e730d56c531f6b16a4e12f2624efb41ae1caf29fcd41f5800",
       "template_version": "0.127.0",
       "renderer": 1
     },
@@ -203,6 +203,17 @@
     "verify_timeout_minutes": 60,
     "record_cmds": [
       "scripts/release-milestone.sh \"$HM_RELEASE_VERSION\""
+    ],
+    "version_cmd": "jq -r .version release.json",
+    "bump_cmd": "if cat changelog.d/*.md 2>/dev/null | grep -qE '^### (새 기능|동작 변경)' || awk '/^## Unreleased/ { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md | grep -qE '^### (새 기능|동작 변경)'; then echo minor; else echo patch; fi",
+    "checks": [
+      "scripts/release-prep.sh --check",
+      "bash tests/run.sh --lint"
+    ],
+    "final_checks": [
+      "bash tests/run.sh",
+      "bash -n scripts/*.sh scripts/board/*.sh tests/*.sh",
+      "npx --yes shellcheck -S style -x scripts/*.sh scripts/board/*.sh tests/*.sh"
     ]
   }
 }

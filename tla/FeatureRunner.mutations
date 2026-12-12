@@ -74,3 +74,9 @@ cfg FeatureRunner.cfg
 detects AcceptedReviseHonored
 - ELSE UNCHANGED <<reqFile, fate, accepted, lostRevise>>  \* taken: honored; dropped: id match, exit 2
 + ELSE lostRevise' = (lostRevise \/ fate = "dropped") /\ UNCHANGED <<reqFile, fate, accepted>>
+
+mutation interrogate 회차 한도를 리뷰 출구에서 보지 않는다 (#969 IQ_STATE_JQ의 rounds < max_interrogations 제거)
+cfg FeatureRunner.cfg
+detects WithinLimits
+- ELSE IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate"
++ ELSE IF InterrogateOn THEN "interrogate"

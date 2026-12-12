@@ -121,7 +121,7 @@ if [[ "${1:-} ${2:-}" == "pr create" ]]; then
   [[ "$scenario" != pub_no_url ]] || exit 0
   case "$scenario" in
     dl_bb_*|bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
-    merge_*|pm_*|dl_*|wtc_*|rvd_*|pub_*) url="https://github.com/acme/app/pull/7" ;;
+    merge_*|pm_*|dl_*|wtc_*|rvd_*|pub_*|rel_*) url="https://github.com/acme/app/pull/7" ;;
     *) url="https://example.test/pr/7" ;;
   esac
   url="${FAKE_PR_URL:-$url}"

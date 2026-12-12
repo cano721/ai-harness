@@ -21,6 +21,9 @@ pass "release merges only with a merge commit"
 
 # 10. 그래프 계약과 검증 스크립트.
 bash "$ROOT/scripts/validate-release-graph.sh" "$RELEASE_GRAPH" >/dev/null || fail "the release graph is valid"
+bash "$ROOT/scripts/validate-release-graph.sh" "$ROOT/.ai-harness/workflows/release-graph.json" >/dev/null || fail "the generated release graph copy is valid"
+# plan·publish는 러너가 한다(#1027).
+assert_eq "driver:driver" "$(jq -r '"\(.nodes.plan.actor):\(.nodes.publish.actor)"' "$RELEASE_GRAPH")" "plan and publish are driver nodes"
 # snapshot 릴리스(#925): 따라잡기 노드나 source_moved 전이가 있거나 snapshot·sync 불변식이 빠진 그래프는 무효다.
 jq '.nodes.revalidate = {"write": true, "actor": "driver", "output": "caught_up_branch"}' "$RELEASE_GRAPH" >"$DRIVER_TMP/bad-graph.json"
 if bash "$ROOT/scripts/validate-release-graph.sh" "$DRIVER_TMP/bad-graph.json" >/dev/null 2>&1; then fail "a release graph with a revalidate node is invalid"; fi

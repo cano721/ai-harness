@@ -125,18 +125,24 @@ def parse_doc_text(text):
         if bad:
             terms.append((bad, parts[1].strip().strip("`") if len(parts) > 1 else "", "금지 표현"))
 
-    excludes = []
-    for line in pick("검사 제외 경로", "제외 경로", "excluded paths", "exclude paths"):
-        m = re.match(r"^\s*[-*]\s+`?([^`\s]+)`?", line)
-        if m:
-            excludes.append(m.group(1).lstrip("/"))
+    def paths(*names):
+        found = []
+        for line in pick(*names):
+            m = re.match(r"^\s*[-*]\s+`?([^`\s]+)`?", line)
+            if m:
+                found.append(m.group(1).lstrip("/"))
+        return found
+
+    excludes = paths("검사 제외 경로", "제외 경로", "excluded paths", "exclude paths")
+    # 선택 절(#1005): 있으면 diff·untracked 중 이 경로만 본다(확장자·기본 제외 규칙에 더해 좁힌다). 제외 경로가 우선한다.
+    targets = paths("검사 대상 경로", "대상 경로", "target paths", "included paths")
 
     style = None
     for line in pick("문체", "language and style", "style"):
         m = STYLE_LINE.match(line)
         if m:
             style = STYLE_ALIASES.get(m.group(2).strip().lower())
-    return {"terms": terms, "style": style, "excludes": excludes}
+    return {"terms": terms, "style": style, "excludes": excludes, "targets": targets}
 
 
 # 개발자만 보는 문자열: 로그·예외·단언. 사용자 화면 문구가 아니다.
@@ -456,7 +462,7 @@ def is_ui_path(rel, doc_rel=None):
     return not any(p in part for part in low.split("/") for p in SKIP_PARTS)
 
 
-def iter_lines(args, root, doc_rel=None, excludes=None):
+def iter_lines(args, root, doc_rel=None, excludes=None, targets=None):
     """(위치, 확장자, 줄) 을 낸다. diff는 추가된 줄만 새 파일 기준 줄번호로, untracked 파일은 전체를."""
     if args.text is not None:
         # --text 를 여러 번 주면 모두 검사한다. 줄 번호는 이어서 센다.
@@ -500,11 +506,11 @@ def iter_lines(args, root, doc_rel=None, excludes=None):
         if m:
             lineno = int(m.group(1))
             continue
-        if line.startswith("+") and path and path != "/dev/null" and is_ui_path(path, doc_rel) and not excluded_path(path, excludes):
+        if line.startswith("+") and path and path != "/dev/null" and inspected(path, doc_rel, excludes, targets):
             yield f"{path}:{lineno}", os.path.splitext(path)[1].lower(), line[1:]
             lineno += 1
     for rel in untracked:
-        if not is_ui_path(rel, doc_rel) or excluded_path(rel, excludes):
+        if not inspected(rel, doc_rel, excludes, targets):
             continue
         try:
             with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
@@ -512,6 +518,12 @@ def iter_lines(args, root, doc_rel=None, excludes=None):
                     yield f"{rel}:{i}", os.path.splitext(rel)[1].lower(), line.rstrip("\n")
         except OSError:
             continue
+
+
+def inspected(rel, doc_rel, excludes, targets):
+    """diff·untracked 경로를 검사하는가: 화면 문구 파일이고, 대상 경로가 있으면 그 안이며, 제외 경로가 아니다."""
+    return (is_ui_path(rel, doc_rel) and (not targets or excluded_path(rel, targets))
+            and not excluded_path(rel, excludes))
 
 
 def excluded_path(rel, patterns):
@@ -671,11 +683,11 @@ def cmd_check(args):
     doc_rel, doc_text = resolved
     if doc_text is None:
         msg = f"미채점: UX 라이팅 규칙 문서가 없습니다 ({doc_rel}). /ux-writing-builder로 먼저 만드세요."
-        print(json.dumps({"scored": False, "reason": msg}, ensure_ascii=False) if args.json else msg)
+        print(json.dumps({"scored": False, "doc": doc_rel, "reason": msg}, ensure_ascii=False) if args.json else msg)
         return 3
     rules = parse_doc_text(doc_text)
     findings = []
-    entries = merge_jsx_runs(list(iter_lines(args, root, doc_rel, rules["excludes"])), root)
+    entries = merge_jsx_runs(list(iter_lines(args, root, doc_rel, rules["excludes"], rules["targets"])), root)
     logical = []
     block = []
     block_where = None
@@ -745,9 +757,8 @@ def cmd_check(args):
                 findings.append({"where": where, "text": seg, "fix": fix, "rule": rule})
     product = doc_rel.startswith("product_repo:")
     if args.json:
-        out = {"scored": True, "rules": {"terms": len(rules["terms"]), "style": rules["style"]}, "findings": findings}
-        if product:
-            out["doc"] = doc_rel
+        out = {"scored": True, "doc": doc_rel, "rules": {"terms": len(rules["terms"]), "style": rules["style"]},
+               "findings": findings}
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print("| 위치 | 원문 | 수정안 | 위반 규칙 |")
