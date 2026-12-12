@@ -166,6 +166,8 @@ DeliverSessionEnd ==
   /\ UNCHANGED <<status, briefVer, approval, nh, oq, gap, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, lostRevise, cli, iqRounds>>
 
 \* deliver end: fp_now, "changed nothing" check, checkpoint (git), then the closed marker (#966).
+\* After a check command fix (#1020, .command_fix) a session that changed nothing also goes on when the run
+\* already made changes; changed = TRUE covers it, because the choice is free.
 DeliverFinish ==
   /\ Run /\ node = "deliver" /\ dphase = "post"
   /\ \E changed \in BOOLEAN :
@@ -229,17 +231,27 @@ Interrogate ==
   /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History, Rev>>
 
 \* repair 5376-5430, with note_check_failure 2135-2156 for the streak limit.
+\* cmdErr (#1020, anchor check_command_error): the failed check's own command is wrong. It is read before attempts
+\* goes up: back to brief while brief_rewrites is under the limit, else user_decision (also a --check command or a
+\* graph without the edge, which ends the same way as the limit). The record comes from the last check run; a free
+\* choice here covers it (B2).
 Repair ==
   /\ Run /\ node = "repair"
-  /\ IF needsUD \/ attempts >= MaxRepair
-       THEN Go("user_decision") /\ UNCHANGED <<attempts, needsUD>>             \* 5379-5389
-     ELSE IF ~Approved
-       THEN Go("invariant_violation") /\ UNCHANGED <<attempts, needsUD>>       \* run_node 1925
-     ELSE /\ attempts' = attempts + 1                                          \* 5391
-          /\ \E pass \in BOOLEAN, stall \in BOOLEAN :
-               IF pass THEN Go("review") /\ needsUD' = FALSE                   \* 5424-5427
-               ELSE Go("repair") /\ needsUD' = stall                           \* 5429, 2149-2150
-  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, baseSyncs, reqFile, human, History, Rev, iqRounds>>
+  /\ \E cmdErr \in BOOLEAN :
+     IF cmdErr /\ rewrites < MaxBriefRewrites
+       THEN Go("brief") /\ rewrites' = rewrites + 1 /\ needsUD' = FALSE /\ UNCHANGED attempts
+     ELSE IF cmdErr
+       THEN Go("user_decision") /\ UNCHANGED <<attempts, needsUD, rewrites>>
+     ELSE /\ UNCHANGED rewrites
+          /\ IF needsUD \/ attempts >= MaxRepair
+               THEN Go("user_decision") /\ UNCHANGED <<attempts, needsUD>>             \* 5379-5389
+             ELSE IF ~Approved
+               THEN Go("invariant_violation") /\ UNCHANGED <<attempts, needsUD>>       \* run_node 1925
+             ELSE /\ attempts' = attempts + 1                                          \* 5391
+                  /\ \E pass \in BOOLEAN, stall \in BOOLEAN :
+                       IF pass THEN Go("review") /\ needsUD' = FALSE                   \* 5424-5427
+                       ELSE Go("repair") /\ needsUD' = stall                           \* 5429, 2149-2150
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 Publish ==
   /\ Run /\ node = "publish"

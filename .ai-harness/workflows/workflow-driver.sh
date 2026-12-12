@@ -1595,13 +1595,16 @@ issue_acceptance_gap() { # brief-json
 # checks·final_checks 중 bash -c로 그대로 실행할 명령 한 줄이 아닌 항목(없으면 빈 값, #376). 백틱(감싼 항목·legacy 명령 치환),
 # 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
 # \uac19\uc740 jq\uac00 \uc678\ubd80 \uc99d\uac70(external_evidence, #967)\uc758 check \uc911 checks\uc5d0 \uac19\uc740 \uba85\ub839(\uc55e\ub4a4 \uacf5\ubc31 \ubb34\uc2dc)\uc774 \uc5c6\ub294 \uac83\ub3c4 \uc7a1\ub294\ub2e4 \u2014 \uba85\ub839\uc73c\ub85c \ud655\uc778\ud560 \uc99d\uac70\ub294 checks\ub85c \uc62e\uae34\ub2e4.
+# 깨진 문자(U+FFFD, #1020)가 든 항목은 원래 경로를 알 수 없어 고치지 않고 거부한다.
 check_format_gap() { # brief-json
   jq -r 'def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
     [(.checks // [])[] | strings | trim] as $cmds
     | [(.checks // [])[], (.final_checks // [])[] | strings
       | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r]") or (sub("^\\s+"; "") | test("^([-*] |#)")))] as $bad
+    | [(.checks // [])[], (.final_checks // [])[] | strings | select(test("\ufffd"))] as $broken
     | [(.external_evidence // [])[]? | objects | (.check // "") | strings | trim | select(length > 0) | select(IN($cmds[]) | not)] as $ev
     | [(if ($bad | length) == 0 then empty else "check commands that are not a single shell command line: " + ($bad | join("; ")) end),
+       (if ($broken | length) == 0 then empty else "check commands with 깨진 문자(U+FFFD): " + ($broken | join("; ")) end),
        (if ($ev | length) == 0 then empty else "external_evidence checks that are not in checks: " + ($ev | join("; ")) end)]
     | join("; ")' "$1"
 }
@@ -2663,10 +2666,71 @@ verify_checks() { # label → 통과면 0. 실패면 findings·다음에 다시 
   return 1
 }
 
-# 검사 실패마다 부른다(findings를 기록한 뒤). repair 뒤의 실패는 시그니처 연속 횟수를 센다.
+# 실패한 검사가 명령 자체의 오류(#1020)면 그 이유를, 코드 실패면 빈 값을 낸다. 종료 코드만으로는 판정하지 않는다 — tsc·make는 코드 실패에도 2를 낸다.
+# 명령을 돌린 셸의 오류(문법·명령 없음)는 `bash: ` 줄만 본다. 스크립트 안에서 난 `x.sh: line 3: …`은 코드 실패다.
+check_command_error() { # command exit log → 이유 또는 빈 값
+  local cmd="$1" rc="$2" log="$3" line path delim=$' \t\n"\'=<>();&|'
+  [[ -f "$log" ]] || return 0
+  if [[ "$rc" == 2 ]]; then
+    line="$(LC_ALL=C awk '/^([^: \t]*\/)?bash: -c: line [0-9]+: / { print; exit }' "$log")"
+    if [[ -n "$line" ]]; then printf 'shell syntax error: %s' "${line#*: -c: }"; return 0; fi
+  fi
+  if [[ "$rc" == 127 ]]; then
+    line="$(LC_ALL=C awk '/^([^: \t]*\/)?bash: (line [0-9]+: )?[^:]+: command not found$/ { print; exit }' "$log")"
+    if [[ -n "$line" ]]; then line="${line%: command not found}"; printf 'command not found: %s' "${line##*: }"; return 0; fi
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    path="${line%: No such file or directory}"
+    path="${path##*: }"
+    # GNU 도구는 경로를 따옴표로 감싼다(cannot access 'x').
+    case "$path" in
+      *\'*\'*) path="${path#*\'}"; path="${path%\'*}" ;;
+      *"‘"*"’"*) path="${path#*"‘"}"; path="${path%"’"*}" ;;
+    esac
+    # 경로가 명령에 낱말로 그대로 있고 저장소에 없을 때만이다.
+    [[ -n "$path" && " $cmd " == *["$delim"]"$path"["$delim"]* ]] || continue
+    if [[ "$path" == /* ]]; then [[ ! -e "$path" && ! -L "$path" ]] || continue
+    else [[ ! -e "$REPO/$path" && ! -L "$REPO/$path" ]] || continue; fi
+    printf 'missing file: %s is not in the repository' "$path"
+    return 0
+  done <<<"$(LC_ALL=C awk '/^[^ \t:][^:]*: .*: No such file or directory$/ || /^[^ \t:][^:]*: [^:]*: No such file or directory$/ { print; if (++n >= 50) exit }' "$log")"
+  if [[ "$rc" == 2 || "$rc" == 64 ]] \
+    && LC_ALL=C awk 'NF { if (tolower($0) ~ /^[ \t]*(usage:|사용법:)/) { found = 1; exit } if (++n >= 5) exit } END { exit !found }' "$log" \
+    && ! LC_ALL=C grep -aqE '(^|[^A-Za-z])FAIL(ED|URES?)?([^A-Za-z]|$)|(^|[[:space:]])not ok([[:space:]]|$)|make(\[[0-9]+\])?: \*\*\*' "$log"; then
+    printf 'usage error: the command was called with missing or wrong arguments'
+  fi
+}
+
+# checks.json의 실패 중 명령 자체의 오류만 모은다. from_cli는 사람이 --check로 준 명령이라 Brief를 다시 써도 고쳐지지 않는다.
+check_command_errors() { # checks.json → JSON 배열 [{command, exit, reason, from_cli, excerpt}]
+  local commands=() exits=() logs=() reasons=() any="" i
+  eval "$(jq -r '[.[] | select(.exit != 0)] | "commands=(" + (map(.command | @sh) | join(" ")) + ") exits=(" + (map(.exit | tostring | @sh) | join(" "))
+    + ") logs=(" + (map(.log // "" | @sh) | join(" ")) + ")"' "$1")"
+  for ((i = 0; i < ${#commands[@]}; i++)); do
+    reasons[i]="$(check_command_error "${commands[i]}" "${exits[i]}" "${logs[i]}")"
+    any+="${reasons[i]}"
+  done
+  [[ -n "$any" ]] || { printf '[]'; return 0; }
+  jq -c --slurpfile s "$STATE" '[.[] | select(.exit != 0)] | to_entries | map(.key as $k | .value
+    | {command, exit, reason: $ARGS.positional[$k], from_cli: (.command | IN(($s[0].cli_checks // [])[])),
+       excerpt: (.excerpt // .tail // "" | split("\n") | .[:20] | join("\n"))} | select(.reason != ""))' "$1" --args "${reasons[@]}"
+}
+
+# 검사 실패마다 부른다(findings를 기록한 뒤). 명령 자체의 오류(#1020)가 있으면 기록만 하고 repair 노드가 attempts를 쓰기 전에 본다 —
+# 진짜 실패가 섞여 있어도 명령부터 고친다. repair가 없는 그래프(polish)는 예전 그대로다.
+# 나머지 실패는 이렇게 센다. repair 뒤의 실패는 시그니처 연속 횟수를 센다.
 # 확정된 환경 오류이거나 같은 실패가 그래프 limit만큼 이어지면 사람의 판단을 요청한다 — 전이는 그래프의 repair 단계가 고른다.
 note_check_failure() { # checks.json
-  local checks="$1" signature streak=1 location
+  local checks="$1" signature streak=1 location command_errors
+  if has_node repair; then
+    command_errors="$(check_command_errors "$checks")"
+    if [[ "$command_errors" != "[]" ]]; then
+      state_set '.check_command_error = $ce' --argjson ce "$command_errors"
+      log "the check command itself is wrong, not the code: $(check_command_summary)"
+      return 0
+    fi
+  fi
   signature="$(check_signature "$checks")"
   if [[ "$(state .attempts)" -gt 0 ]]; then
     if [[ "$signature" == "$(state '.repair_failure_signature // ""')" ]]; then
@@ -2680,6 +2744,32 @@ note_check_failure() { # checks.json
   elif [[ "$(state .attempts)" -gt 0 ]] && ((streak >= MAX_IDENTICAL_FAILURES)); then
     request_user_decision "the same required-check failure repeated in $streak consecutive repair rounds (limit $MAX_IDENTICAL_FAILURES): $(jq -r 'map(.command + ": " + (.error | gsub("\n"; " / "))) | join(" | ")' <<<"$signature")"
   fi
+}
+
+check_command_summary() { state '.check_command_error | map("\(.command) (exit \(.exit); \(.reason))") | join(" | ")'; }
+
+# 명령 자체의 오류를 Brief로 돌려보낼 때의 피드백(#1020). Brief 본문에는 검사 목록이 없으므로 지금 목록도 준다.
+check_command_feedback() {
+  state '"[runner] these check commands are wrong themselves, so the driver did not repair the code:\n"
+    + (.check_command_error | map("- \(.command) (exit \(.exit)): \(.reason)\n" + (.excerpt | split("\n") | map("  " + .) | join("\n"))
+      + (if .from_cli then "\n  (given with --check; a person must fix it)" else "" end)) | join("\n"))
+    + "\nCurrent checks:\n" + (.checks | map("- " + .) | join("\n"))
+    + (if (.final_checks // [] | length) > 0 then "\nCurrent final_checks:\n" + (.final_checks | map("- " + .) | join("\n")) else "" end)
+    + "\nFix only the wrong commands in checks and final_checks (the form the project documents give, with every required argument and the real path), keep the other items as they are, and do not change the scope. When a missing file is one this change must create, keep the command and say clearly in the brief that this change creates that file."'
+}
+
+# 명령을 고친 뒤에는 attempts가 그대로라 다음 검사가 같은 라벨의 결과·로그를 덮는다. 잘못된 명령의 기록을 <라벨>.command-error-<n>으로 남긴다.
+keep_command_error_checks() {
+  local label kept n=1 file
+  label="$(state '.last_checks // ""')"
+  [[ -n "$label" && -f "$RUN/$label.checks.json" ]] || return 0
+  while [[ -e "$RUN/$label.command-error-$n.checks.json" ]]; do n=$((n + 1)); done
+  kept="$label.command-error-$n"
+  for file in "$RUN/$label".check[0-9]*.log; do
+    [[ ! -f "$file" ]] || cp "$file" "$RUN/$kept${file#"$RUN/$label"}"
+  done
+  jq --arg from "$RUN/$label.check" --arg to "$RUN/$kept.check" 'def moved: if type == "string" and startswith($from) then $to + .[($from | length):] else . end;
+    map(if .log then .log |= moved else . end | if .rerun then .rerun.log |= moved else . end)' "$RUN/$label.checks.json" >"$RUN/$kept.checks.json"
 }
 
 request_user_decision() { # reason → 다음 repair 단계가 그래프의 user_decision 전이로 넘긴다
@@ -4772,7 +4862,7 @@ CHECK_SPLIT_RULE="Split the verification commands in two. checks: fast, targeted
 TEST_JOBS_RULE="The driver decides the test runner's concurrency and exports it as \$HM_TEST_JOBS to every check. When the runner reads HM_TEST_JOBS itself (as a tests/run.sh does when -j is absent), leave its parallelism option out of checks and final_checks; otherwise pass it \"\${HM_TEST_JOBS:-2}\" (for example -n, --workers, --parallel), never a literal number."
 # checks 항목이 bash -c로 그대로 실행되는 명령 한 줄이게 한다(#376). 백틱은 명령 치환이 되어 exit 127 같은 거짓 실패를 낸다.
 CHECK_127_HINT="검사 명령 형식 확인: command not found — check that the item is one shell command line with no backticks, descriptions, or comments"
-CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지)"
+CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지) Write every path exactly as it is in the repository, in plain UTF-8 and never shortened or escaped, and write a command the project documents give in its documented form, with every required argument. (경로는 UTF-8 원문 그대로, 프로젝트 문서에 있는 명령은 필수 인자까지 문서의 형태 그대로)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
@@ -4955,7 +5045,7 @@ decisions_prompt() {
   jq -r "$DEC_JQ_LIB"'.[] | "- \(.id) [\(.status // "open")\(if .status == "answered" then ": " + dec_answer_text else "" end)] \(.question)"' "$RUN/decisions.json"
 }
 
-# revise로 쓰기 노드에서 Brief로 돌아왔으면 그 실행이 이미 바꾼 것을 Brief에 알린다. 되돌리지 않고 그 위에서 이어 간다.
+# revise나 검사 명령 오류(#1020)로 쓰기 노드에서 Brief로 돌아왔으면 그 실행이 이미 바꾼 것을 Brief에 알린다. 되돌리지 않고 그 위에서 이어 간다.
 brief_changes_so_far() {
   local stat
   [[ "$bp_revised" -gt 0 ]] || return 0
@@ -5943,7 +6033,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         # 프롬프트와 승인 모드 표시에 쓰는 값을 jq 한 번에 읽는다(#640). 에이전트는 상태를 쓰지 않고, policy·request·start_head는 바뀌지 않는다.
         state_vars 'bp_hist=(.history | length)' 'bp_request=.request' 'bp_approval=(.policy.approval // "human")' \
           'bp_source=(.policy.approval_source // "legacy")' 'bp_feedback=(.feedback // "")' \
-          'bp_revised=([.history[] | select(.outcome == "brief_revised")] | length)' 'bp_start=.start_head' 'bp_unattended=(.policy.unattended // false)'
+          'bp_revised=([.history[] | select(.outcome == "brief_revised" or .outcome == "check_command_error")] | length)' 'bp_start=.start_head' 'bp_unattended=(.policy.unattended // false)'
         b_label="brief-$bp_hist"
         run_node brief "$b_label" "$(brief_prompt)" "$BRIEF_SCHEMA"
         brief="$RUN/$b_label.out"
@@ -6081,7 +6171,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         if gap="$(check_format_gap "$brief")" && [[ -n "$gap" ]]; then
           if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
             state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
-              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments. Every non-empty external_evidence check must also be in checks as the same command; leave check empty when no command can confirm the evidence."
+              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments. Every non-empty external_evidence check must also be in checks as the same command; leave check empty when no command can confirm the evidence.$([[ "$gap" != *U+FFFD* ]] || printf ' A path in those commands was broken before it reached the driver: look up the real path in the repository (git -c core.quotepath=false ls-files) and write it exactly as it is.')"
             log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
             continue
           fi
@@ -6234,15 +6324,16 @@ $(<"$RUN/brief.md")"
         fi
         ;;
       deliver)
-        local before dl_checks dl_commits dl_ui dl_choice dl_design=""
+        local before dl_checks dl_commits dl_ui dl_choice dl_design="" dl_command_fix dl_start
         # 다른 세션의 revise 요청(revise-request.json)은 세션 전후에 받는다. 세션을 중간에 끊지 않는다.
         if take_revise_request; then
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
         # 프롬프트의 검증 명령·체크포인트 정책·화면 변경 여부를 jq 한 번에 읽는다(#640). 모두 승인 뒤에는 바뀌지 않는다.
         # 새 화면이면 승인 때 고른 시안(#882)을 그대로 넘긴다. 자유 서술 답은 그 문장을 넘긴다.
         state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)' \
+          'dl_command_fix=(.command_fix // false)' 'dl_start=.start_head' \
           'dl_choice=(.design_choice // null | if . == null then "" elif .key != "" then "Build the chosen design option \(.key) — \(.title) (HTML \(.html), capture \(.png)); do not build the other options."
             else "The person chose the design of this new screen in their own words: \(.answer // ""). Build that; do not build the other design options unless the answer names one." end)'
         # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
@@ -6266,23 +6357,27 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
         if take_revise_request; then
           # 바뀐 것은 되돌리지 않고 남긴다. 새 Brief가 승인되기 전에는 쓰기 노드로 돌아오지 않는다.
           checkpoint deliver
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
         fp_now
         if [[ "$FP" == "$before" ]]; then
-          record_resolution deliver deliver
-          finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+          # 검사 명령만 고치고 돌아온 길(#1020)은 이 런이 이미 만든 변경이 있으면 그대로 review로 간다. 이 허용은 deliver를 떠날 때 지운다.
+          if [[ "$dl_command_fix" != true ]] || git -C "$REPO" diff --quiet "$dl_start" "$(worktree_tree)" 2>/dev/null; then
+            record_resolution deliver deliver
+            finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+          fi
+          log "deliver changed nothing after the check command was fixed; reviewing the changes this run already made"
         fi
         checkpoint deliver "$dl_commits"
         # 요청 수령 마감(#966): 표식 파일을 만든 뒤에 마지막으로 확인한다. 표식을 못 본 revise CLI의 요청은 이 확인보다 먼저 쓰였고,
         # 표식을 본 CLI는 요청을 회수한다. 표식은 다음 전이(go)나 이어 가는 러너가 지운다. 상태가 아닌 파일이라 jq를 더 부르지 않는다.
         : >"$REVISE_CLOSED"
         if take_revise_request; then
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
-        go deliver ""
+        go deliver "" '.command_fix = null'
         ;;
       regression)
         # regression이 바꾼 경로(#699): 미추적 파일을 포함한 트리끼리 비교해 체크포인트 커밋 여부와 상관없이 같다.
@@ -6792,7 +6887,23 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
         fi
         ;;
       repair)
-        local before_fix denied
+        local before_fix denied rp_command_error rp_rewrites rp_fixable
+        # 명령 자체의 오류(#1020)는 attempts를 올리기 전에 Brief로 돌려보내 명령을 고친다. 작업 트리는 그대로 두고 수리 기록만 비운다.
+        # 재작성 한도를 넘었거나, 전이가 없는 그래프거나, 모두 --check로 준 명령이면 사람에게 넘긴다.
+        IFS=$'\037' read -r rp_command_error rp_fixable rp_rewrites <<<"$(state_fields '((.check_command_error // []) | length), ([(.check_command_error // [])[] | select(.from_cli | not)] | length), (.brief_rewrites // 0)')"
+        if [[ "$rp_command_error" -gt 0 ]]; then
+          if [[ "$rp_fixable" -gt 0 && "$rp_rewrites" -lt "$MAX_BRIEF_REWRITES" ]] && has_edge repair check_command_error; then
+            keep_command_error_checks
+            go repair check_command_error '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f | .command_fix = true | .check_command_error = null
+              | .findings = [] | .needs_user_decision = false | .repair_stall = null | .repair_checks = []
+              | .repair_failure_signature = "" | .repair_failure_streak = 0 | .checks_verified_attempt = null' --arg f "$(check_command_feedback)"
+            continue
+          fi
+          request_user_decision "fix the check command, not the code: $(check_command_summary)$(
+            if [[ "$rp_fixable" -eq 0 ]]; then printf '; it was not written by the brief (--check), so start again with a working --check'
+            elif has_edge repair check_command_error; then printf '; it is still wrong after %s brief rewrites' "$MAX_BRIEF_REWRITES"
+            else printf '; this graph cannot return to the brief to fix a command'; fi)"
+        fi
         # 수리 한도·제품 판단으로 사람에게 넘기는 엣지는 그래프가 정한다(review는 re_review가 한도를 본다).
         if [[ "$(state '.needs_user_decision // false')" == true || "$(state .attempts)" -ge "$MAX_REPAIR" ]]; then
           local escalate
