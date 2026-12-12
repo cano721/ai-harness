@@ -99,7 +99,7 @@ bash_doc_line() { # $1=tool name, $2=input json
 } >"$BASH_DOC_FIXTURE"
 HARNESS_METRICS_DIR="$EXTRACT_DATA" "$ROOT/scripts/extract-claude.sh" "$BASH_DOC_FIXTURE" "user_exit"
 assert_eq ".ai-harness/docs/testing.md=1 .ai-harness/docs/한글문서.md=1 .ai-harness/workflows/fix-bug.md=1 .ai-harness/workflows/implement-feature.md=2 AGENTS.md=1" \
-  "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$EXTRACT_DATA/events/claude-ffffffff-1111-2222-3333-aaaaaaaaaaaa.jsonl" | sort | paste -sd " " -)" \
+  "$(jq -r 'select(.kind=="doc_read") | "\(.target)=\(.n)"' "$EXTRACT_DATA/events/claude-ffffffff-1111-2222-3333-aaaaaaaaaaaa.jsonl" | LC_ALL=C sort | paste -sd " " -)" \
   "Claude doc_read counts harness docs read through Bash read commands, not searches, redirects, heredocs or sed -i"
 # Codex doc_read는 셸 명령의 읽기 동사 구간만 센다(#139). apply_patch·검색·리다이렉트·heredoc 쓰기 대상은
 # 도구 입력에 .ai-harness/ 경로가 보여도 읽음이 아니다. shell 배열(bash -lc)·exec_command·브리지 exec(이스케이프된 \n·\")를 모두 본다.

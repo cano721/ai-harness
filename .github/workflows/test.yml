@@ -37,6 +37,45 @@ jobs:
       - name: Regression tests
         timeout-minutes: 15
         run: bash tests/run.sh --shard ${{ matrix.shard }}/5
+  # macOS 기본 bash(3.2)·BSD 도구로 전체 회귀를 돈다. 스텝 셸과 PATH의 bash를 모두 /bin/bash로 고정한다.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    defaults:
+      run:
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: command -v jq || brew install jq
+      # Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
+      - name: Pin PATH bash and jq to the system tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf /bin/bash "$RUNNER_TEMP/bin/bash"
+          if [ -x /usr/bin/jq ]; then ln -sf /usr/bin/jq "$RUNNER_TEMP/bin/jq"; fi
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Tool versions
+        run: |
+          /bin/bash --version
+          command -v bash
+          bash --version
+          major="$(bash -c 'echo "${BASH_VERSINFO[0]}"')"
+          if [ "$major" != 3 ]; then
+            echo "PATH bash is not 3.x (major=$major)"
+            exit 1
+          fi
+          command -v jq python3 git
+          jq --version
+          python3 --version
+          python3 -c 'import socket, time; t = time.time(); socket.getfqdn("127.0.0.1"); print("getfqdn(127.0.0.1) %.1fs" % (time.time() - t))'
+      - name: Regression tests
+        timeout-minutes: 25
+        run: /bin/bash tests/run.sh --shard ${{ matrix.part }}/4
   windows:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -110,7 +149,7 @@ jobs:
           done
   test:
     runs-on: ubuntu-latest
-    needs: [lint, shard, windows]
+    needs: [lint, shard, windows, macos]
     if: always()
     timeout-minutes: 5
     steps:

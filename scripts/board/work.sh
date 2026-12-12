@@ -48,18 +48,18 @@ with_timeout() { # $1=출력 파일, 나머지=명령. 성공하면 종료 코�
   "$@" >"$out" 2>/dev/null &
   pid=$!
   # sleep을 백그라운드로 띄워 wait한다 — foreground sleep은 서브셸에 보낸 kill을 받지 못해 고아로 남는다(#1044).
+  # 서브셸은 sleep을 띄운 뒤 대상이 없으면 그 sleep을 끄고 끝나고, 본 셸은 대상을 회수한 뒤 서브셸의 sleep만 끈다.
+  # SIGSTOP으로 멈추지 않는다 — 고아가 된 프로세스 그룹에 멈춘 프로세스가 있으면 그룹 전체가 SIGHUP을 받는다(lib.sh hm_run_with_timeout, #1029).
   (
-    sleep "${BOARD_AGENTS_TIMEOUT:-20}" & wait $!
+    nap() { sleep "$1" & kill -0 "$pid" 2>/dev/null || { kill $! 2>/dev/null; return 1; }; wait $! && kill -0 "$pid" 2>/dev/null; }
+    nap "${BOARD_AGENTS_TIMEOUT:-20}" || exit 0
     kill -TERM "$pid" 2>/dev/null
-    sleep 3 & wait $!
+    nap 3 || exit 0
     kill -KILL "$pid" 2>/dev/null
   ) >/dev/null 2>&1 &
   watchdog=$!
   wait "$pid" || rc=$?
-  # 서브셸을 멈춰 더 fork하지 못하게 한 뒤 그 자식을 모두 끄고 서브셸을 끈다 — trap은 `sleep &` 직후 신호에 sleep을 놓쳤다(#1076).
-  kill -STOP "$watchdog" 2>/dev/null || true
   pkill -KILL -P "$watchdog" 2>/dev/null || true
-  kill -KILL "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
   return "$rc"
 }

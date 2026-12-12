@@ -3383,7 +3383,8 @@ pub_in_repo() { (cd "$REPO" && "$@"); }
 pub_note() { log "publish: $1"; PUB_NOTES="$(jq -c --arg n "$1" '. + [$n]' <<<"$PUB_NOTES")"; }
 pub_git() { GIT_TERMINAL_PROMPT=0 git -C "$REPO" "$@"; }
 brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " 제목 앞까지, 끝 빈 줄 제외)
-  awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
+  # LC_ALL=C: macOS 26 awk의 strcoll 비교는 공백 수만 같은 한글 제목을 같게 본다 — 바이트로 비교한다.
+  LC_ALL=C awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
     | awk '{ lines[NR] = $0 } NF { last = NR } END { for (i = 1; i <= last; i++) print lines[i] }'
 }
 pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
