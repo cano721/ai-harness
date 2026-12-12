@@ -77,6 +77,16 @@ assert_eq "1" "$(grep -c '^post_merge_verify ' "$FAKE_LOG" || true)" "post_merge
 assert_eq "passed" "$(run_state .post_merge.target_ci.status)" "the CI on main is recorded"
 [[ "$(run_state '.post_merge.target_ci.reported')" != same_tree ]] || fail "the moved main is not treated as the same tree"
 assert_contains "$(<"$(rel_run_dir)/progress.log")" "are not the base tip" "progress gives why the CI on main is awaited"
+# 릴리스 PR CI가 도는 동안 main이 움직였으면 PR CI가 본 base가 아니므로 base 끝을 남기지 않고 main CI를 기다린다.
+rel_repo rel_gate_ci_moved '.' merge ci
+main_at_push="$(remote_ref refs/heads/main)"
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a release whose base moved during its PR CI finishes"
+assert_eq "$main_at_push" "$(run_state .publish.base_head)" "publish records the base tip before the push"
+assert_eq "passed:null" "$(run_state '.remote_ci | "\(.status):\(.base_head)"')" "remote_ci does not record a base tip that moved during CI"
+assert_file "$(rel_run_dir)/post-merge-ci.out"
+[[ "$(run_state '.post_merge.target_ci.reported')" != same_tree ]] || fail "a main that moved during the PR CI is not treated as the same tree"
+assert_contains "$(<"$(rel_run_dir)/progress.log")" "moved or was unreadable while the release PR CI ran" "progress gives why the base tip is not recorded"
 # 호스트가 보고한 병합 커밋을 받아 올 수 없으면(판단할 수 없음) 기다린다.
 rel_repo rel_gate_unknown '.' merge ci
 driver start --runtime codex --workflow release --version 1.3.0

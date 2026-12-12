@@ -170,7 +170,7 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "9bf51fdde7bf350b31ebe6e1158097aef1ecf8a6bebe1682b04a58496060e515",
+      "content_sha256": "4a47794863b7361a2aff860c0cf3ed82b7cdce59990787b2f8f950e129ecb36a",
       "template_version": "0.127.0",
       "renderer": 1
     },

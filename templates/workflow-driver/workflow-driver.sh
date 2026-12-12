@@ -3358,7 +3358,7 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
 # 기능 publish의 git·PR 조작(#309). 모델은 브랜치 이름·커밋 메시지·PR 제목·본문만 JSON으로 내고, 러너가 모델 밖에서
 # 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
 # 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
-PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT="" PUB_NOTES="[]" PUB_TOOL="" PUB_BB_SLUG="" PUB_BRANCH=""
+PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT="" PUB_NOTES="[]" PUB_TOOL="" PUB_BB_SLUG="" PUB_BRANCH="" PUB_BASE_HEAD=""
 pub_classify() { # stderr-file → authentication | git metadata write | other
   if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
     echo authentication
@@ -3682,6 +3682,8 @@ release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish
   local branch base version
   IFS=$'\037' read -r branch base version <<<"$(state_fields '.release.branch, .policy.release.base, .release.version')"
   PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_NOTES="[]"
+  # push 전 base 끝(#1025): PR CI는 이 base로 merge ref를 만든다. remote_ci가 통과 때 base 끝과 대조해 그사이 움직였으면 같은 트리로 보지 않는다.
+  PUB_BASE_HEAD="$(pub_git ls-remote origin "refs/heads/$base" 2>/dev/null | cut -f1 || true)"
   : >"$RUN/publish-git.log"
   pub_step push pub_git push -q -u origin "refs/heads/$branch:refs/heads/$branch" || { pub_fail "$PUB_FAIL"; return 1; }
   { cat "$RUN/brief.md"; printf '\n\n## Snapshot\n\n%s\n\n## Checks\n\n%s\n' "$(release_drift_text)" "$(checks_ran_text)"; } >"$RUN/pr-body.md"
@@ -3819,6 +3821,9 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
     fi
     rv_filter=" | .publish.revert_check = $RV_JQ"
     rv_args=("${RV_ARGS[@]}")
+  else
+    rv_filter=' | .publish.base_head = (if $pbh == "" then null else $pbh end)'
+    rv_args=(--arg pbh "$PUB_BASE_HEAD")
   fi
   # 이슈 참조가 런의 커밋에 없으면 기록만 한다(#714). 이미 push한 작업을 이것만으로 막지 않는다.
   if [[ -n "$is_src" ]]; then
@@ -3907,9 +3912,18 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
   local rci_filter='.remote_ci = ($r[0] + {head: $h, pr_url: $u, at: $t})' rci_to
   local rci_args=(--slurpfile r "$out" --arg h "$head" --arg u "$pr_url" --arg t "$(now_utc)")
   # 릴리스(#1025): 통과한 PR CI가 본 base 끝을 남긴다. post_merge_verify가 병합 커밋 부모와 대조해 같은 트리면 main CI를 기다리지 않는다.
+  # PR CI는 push 때의 base로 merge ref를 만들고 base가 움직여도 다시 돌지 않는다. publish가 push 전에 읽은 base 끝과
+  # 지금 base 끝이 같을 때만 남긴다. 다르거나 읽을 수 없으면 비워 두어 main CI를 기다리게 한다.
   if [[ "$WORKFLOW" == release && "$status" == passed ]]; then
+    local pub_bh now_bh rel_base
+    IFS=$'\037' read -r pub_bh rel_base <<<"$(state_fields '(.publish.base_head // ""), .policy.release.base')"
+    now_bh="$(git -C "$REPO" ls-remote origin "refs/heads/$rel_base" 2>/dev/null | cut -f1 || true)"
+    if [[ -z "$pub_bh" || "$pub_bh" != "$now_bh" ]]; then
+      log "remote_ci: $rel_base moved or was unreadable while the release PR CI ran (${pub_bh:-unknown} at push, ${now_bh:-unknown} now); the CI on $rel_base will be awaited after the merge"
+      now_bh=""
+    fi
     rci_filter+=' | .remote_ci.base_head = (if $bh == "" then null else $bh end)'
-    rci_args+=(--arg bh "$(git -C "$REPO" ls-remote origin "refs/heads/$(state .policy.release.base)" 2>/dev/null | cut -f1)")
+    rci_args+=(--arg bh "$now_bh")
   fi
   if [[ "$status" == passed || "$status" == none ]]; then
     IFS=$'\037' read -r git_pol unattended <<<"$(state_fields '.policy.git, (.policy.unattended // false)')"

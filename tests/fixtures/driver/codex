@@ -400,6 +400,10 @@ case "$node:$scenario" in
   remote_ci:ci_stale) jq -n --arg c "$(git rev-parse HEAD~1)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
   remote_ci:ci_rewrites_remote) git push -qf origin HEAD~1:refs/heads/feat/add-feature 2>/dev/null
     jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
+  # rel_gate_ci_moved(#1025): 릴리스 PR CI가 도는 동안 원격 main에 hotfix가 들어온 뒤 통과를 보고한다.
+  remote_ci:rel_gate_ci_moved) git fetch -q origin main
+    git push -q origin "$(git commit-tree -p FETCH_HEAD -m "chore: hotfix on main" "FETCH_HEAD^{tree}"):refs/heads/main"
+    jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
   remote_ci:rel_gate_ci_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): release check red"]}' >"$out" ;;
   remote_ci:merge_ci_none) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:ci_none*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;

@@ -10,6 +10,7 @@ scenario="${FAKE_SCENARIO:-ok}"
 #   rel_release_fail은 release create가 실패한다. gh run list는 FAKE_RUN_STATUS(completed:success 기본)를 답한다.
 #   rel_gate_same·rel_gate_moved(#1025)는 실제 병합 커밋(부모: 원격 main, 릴리스 브랜치 head)을 원격 main에 push하고 그 oid를
 #   $FAKE_LOG.merge-oid에 남겨 pr view의 mergeCommit으로 답한다. rel_gate_moved는 병합 직전에 원격 main에 커밋 하나를 먼저 올린다.
+#   rel_gate_ci_moved도 실제 병합 커밋을 만든다(원격 main은 가짜 codex remote_ci가 CI 도중에 옮긴다).
 #   rel_gate_ci_fail은 릴리스 PR 체크가 실패한다.
 # 이슈 만들기(#1070): FAKE_ISSUE_LOG가 있으면 label list(빈 목록)·label create·issue create(주소 하나)를 받고 인자를 그 파일에,
 #   issue create의 --body-file 내용을 <FAKE_ISSUE_LOG>.body에 남긴다.
@@ -142,7 +143,7 @@ if [[ "$sub" == merge ]]; then
   touch "$FAKE_LOG.merged"
   # 릴리스: 호스트가 병합한 것처럼 원격 main을 릴리스 브랜치 head로 옮긴다(main → develop ff 판정이 실제 ref를 본다).
   case "$scenario" in
-    rel_gate_same|rel_gate_moved)
+    rel_gate_same|rel_gate_moved|rel_gate_ci_moved)
       git fetch -q origin main
       main="$(git rev-parse FETCH_HEAD)"
       if [[ "$scenario" == rel_gate_moved ]]; then
