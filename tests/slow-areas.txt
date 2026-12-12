@@ -55,6 +55,7 @@ workflow
 design-landing-capture-refs
 workflow-publish
 workflow-publish-approval
+workflow-release-same-tree
 workflow-release
 workflow-runs-review-limits
 workflow-feature-checks
@@ -66,6 +67,7 @@ board-status-refresh
 workflow-feature-revise
 workflow-publish-ui-unverified
 workflow-behavior-review
+workflow-release-gate
 workflow-release-develop-conflict
 workflow-polish
 workflow-merge-tci
