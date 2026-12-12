@@ -395,6 +395,7 @@ case "$node:$scenario" in
         failures:["test (ubuntu): expected 12:00:00.123456 but was 12:00:00.123456789"]}' >"$out"
     fi ;;
   remote_ci:ci_always_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): still red"]}' >"$out" ;;
+  remote_ci:rel_ci_fail*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out" ;;
   remote_ci:ci_unverified) jq -n '{status:"unverified", commit:"", summary:"no CI tool or token for this host", failures:[]}' >"$out" ;;
   remote_ci:ci_pending) jq -n --arg c "$(git rev-parse HEAD)" '{status:"pending", commit:$c, summary:"build still running", failures:[]}' >"$out" ;;
   remote_ci:ci_stale) jq -n --arg c "$(git rev-parse HEAD~1)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
@@ -424,6 +425,12 @@ case "$node:$scenario" in
     jq -n --arg s "$tci" '{status:$s, commit:"1111111111111111111111111111111111111111", summary:("main is " + $s), failures:(if $s == "failed" then ["integration: db migration timed out"] else [] end)}' >"$out" ;;
   post_merge_verify:pm_ci_fail) jq -n '{status:"failed", commit:"1111111111111111111111111111111111111111", summary:"build on main failed", failures:["integration: db migration timed out"]}' >"$out" ;;
   post_merge_verify:pm_ci_other) jq -n '{status:"passed", commit:"3333333", summary:"green", failures:[]}' >"$out" ;;
+  # 릴리스(#1025): 가짜 gh가 실제 병합 커밋을 만들었으면 그 SHA의 main CI를 답한다. FAKE_MAIN_CI=passed|failed(기본 passed).
+  post_merge_verify:rel_*)
+    main_sha=1111111111111111111111111111111111111111
+    [[ ! -f "$FAKE_LOG.merge-sha" ]] || main_sha="$(<"$FAKE_LOG.merge-sha")"
+    jq -n --arg s "${FAKE_MAIN_CI:-passed}" --arg c "$main_sha" \
+      '{status:$s, commit:$c, summary:("main is " + $s), failures:(if $s == "failed" then ["integration: db migration timed out"] else [] end)}' >"$out" ;;
   post_merge_verify:*) jq -n '{status:"passed", commit:"1111111111111111111111111111111111111111", summary:"main is green", failures:[]}' >"$out" ;;
   review:bad_review) printf 'looks good to me\n' >"$out" ;;
   review:missing_criterion)

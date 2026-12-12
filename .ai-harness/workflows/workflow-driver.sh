@@ -58,8 +58,9 @@
 #     publish 밖에서 이 스크립트가 아닌 누군가 HEAD를 움직이면 멈춘다.
 #   - 원격 CI: push했으면 remote_ci 노드가 그 커밋의 원격 CI가 끝날 때까지 본다. 실패는 repair로 돌아가 다시 push하고,
 #     볼 수단이 없으면 done이 아니라 사람에게 미확인으로 넘긴다. 로컬에서 같은 명령이 통과해도 원격 CI를 대신하지 못한다.
-#     그래서 push하는 feature·bug-fix 런이 CI 설정이 있는 저장소에서 돌면 원격 CI가 최종 관문이고(policy.final_gate=remote_ci),
+#     그래서 push하는 feature·bug-fix·release 런이 CI 설정이 있는 저장소에서 돌면 원격 CI가 최종 관문이고(policy.final_gate=remote_ci),
 #     Brief의 final_checks(전체 회귀 같은 넓은 검사)는 로컬에서 돌리지 않는다. 원격 CI가 없거나 push하지 않으면 지금처럼 로컬에서 돈다.
+#     release는 prepare가 딴 릴리스 브랜치로 관문을 확정하고, checks는 늘 로컬에서 돈다(#1025).
 #   - 병합: 개인 자동화 단계가 merge·deploy면 원격 CI 뒤 merge 노드에서 이 스크립트가 PR 호스트(gh·Bitbucket API)에서 직접 읽은 상태로
 #     저장소 호스트 규칙(브랜치 보호의 필수 승인·필수 체크)과 충돌 없음·draft 아님·변경 요청 없음을 판정하고, 모두 맞을 때만 head를 고정해 병합한다.
 #     조건이 아직 안 맞으면 exit 30으로 멈추고 resume이 다시 본다. 무인 실행(HM_INTERNAL_SESSION=1)은 병합하지 않는다.
@@ -68,6 +69,7 @@
 #     remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
 #     병합 뒤 post_merge_verify가 단계에 맞는 검증(타깃 CI·배포 확인 명령·스모크 명령)을 확인한다. 실패는 되돌리지 않고 사람에게 넘긴다.
+#     release는 병합 커밋이 릴리스 PR CI가 검사한 병합 결과와 같은 트리면(부모·트리 SHA 비교) 타깃 CI를 기다리지 않는다(#1025).
 #     개인 설정 HM_TARGET_CI=notify(저장소별 HM_TARGET_CI_REPOS)면 타깃 CI를 기다리지 않고 한 번만 읽는다. 진행 중이면 분리 감시
 #     (watch-target-ci)를 띄우고 다음 단계로 가며, 감시가 실패를 progress.log ALERT·상태 alerts에 남기고 고칠 이슈를 감시 큐에 연다
 #     (#1070, 이슈를 열지 못하면 데스크톱 알림).
@@ -218,7 +220,7 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   자동화 단계: ~/.ai-harness/config의 HM_DELIVERY_LEVEL·HM_DELIVERY_LEVEL_REPOS(pr|merge|deploy)만 병합 여부를 정한다. 없으면 PR까지다.
         병합 뒤 병합 커밋 CI: HM_TARGET_CI_REPOS(저장소별) > HM_TARGET_CI(wait|notify, 기본 wait). notify는 한 번만 읽고, 진행 중이면
         분리 감시(watch-target-ci)에 맡기고 끝난다.
-  최종 관문: feature·bug-fix 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
+  최종 관문: feature·bug-fix·release 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
 exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단·abandoned · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
 exit(abandon): 0 abandoned로 끝냄 · 2 --reason 없음·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
@@ -2493,7 +2495,8 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   done
   # 원격 CI가 최종 관문이면 push한 커밋의 전체 회귀를 CI가 돈다. 같은 목록에 영역 이름 검사가 있으면 공용 파일 하나로
   # 수십 영역까지 넓어지는 --changed는 로컬에서 돌리지 않는다(#1065). 영역 검사가 없으면 --changed가 유일한 테스트 근거라 돈다.
-  if [[ "$gate" == remote_ci && -z "$full" ]]; then
+  # release의 checks는 관문과 상관없이 모두 로컬에서 돈다(#1025).
+  if [[ "$gate" == remote_ci && "$WORKFLOW" != release && -z "$full" ]]; then
     for cmd in ${cmds[@]+"${cmds[@]}"}; do
       if is_area_regression "$cmd"; then area="$cmd"; break; fi
     done
@@ -2993,6 +2996,11 @@ ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review�
     | .ui_scenarios_forced = true' --arg f "$ui_files"
 }
 
+# 넓은 검사를 원격 CI에 맡겼다고 progress·상태에 남긴다(#557). release의 prepare도 쓴다(#1025).
+leave_final_checks_to_ci() {
+  log "final checks left to remote CI: $(state '.final_checks | join(" ; ")')"
+  state_set '.final_gate = {mode: "remote_ci", deferred: .final_checks}'
+}
 # 넓은 검사(final_checks, #462): 라운드마다 돌리지 않고 리뷰가 blocking 없이 끝난 트리에서 한 번만 돌린다(feature·bug-fix의 brief만 낸다).
 # 실패하면 그 출력이 blocking finding이 되어 수리로 간다. 수리 뒤에는 실패한 명령을 먼저 다시 돌린다(repair_checks).
 # 검사가 파일을 만들거나 고치면 그 변경은 리뷰를 받지 않았으므로 통과로 치지 않고 수리·재리뷰로 보낸다.
@@ -3002,10 +3010,7 @@ final_gate() { # → 통과(또는 넓은 검사 없음)면 0, 실패면 finding
   [[ "$n_final" -gt 0 ]] || return 0
   # 원격 CI가 최종 관문인 런(.policy.final_gate, #557)은 로컬에서 돌리지 않는다. push한 커밋은 remote_ci가 끝까지 본다.
   if [[ "$gate" == remote_ci ]]; then
-    if [[ "$deferred" != true ]]; then
-      log "final checks left to remote CI: $(state '.final_checks | join(" ; ")')"
-      state_set '.final_gate = {mode: "remote_ci", deferred: .final_checks}'
-    fi
+    [[ "$deferred" == true ]] || leave_final_checks_to_ci
     return 0
   fi
   before="$(worktree_tree)"
@@ -3678,6 +3683,22 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
   log "publish: pull request ${PUB_PR_URL:-(no URL)}"
 }
 
+# push 직전의 base 끝을 남긴다(#1025): CI 통과 뒤에도 같으면 그 값이 릴리스 PR CI가 본 base다(release_tested_merge).
+# 같은 head의 기록은 덮지 않는다(publish 재시도). 기록 없이 원격 브랜치가 이미 그 head면 CI가 언제의 base를 봤는지 몰라 비워 둔다.
+# 읽지 못해도 런을 멈추지 않는다 — 기록이 없으면 병합 뒤 main CI를 기다린다.
+release_note_ci_base() { # branch base
+  local head refs tip=""
+  head="$(git -C "$REPO" rev-parse HEAD)"
+  [[ "$(state '.release.ci_base.head // ""')" != "$head" ]] || return 0
+  refs="$(GIT_TERMINAL_PROMPT=0 git -C "$REPO" ls-remote origin "refs/heads/$1" "refs/heads/$2" 2>>"$RUN/publish-git.log" </dev/null)" \
+    || { log "cannot read origin/$2 before the push, so the base the release CI tests is unknown"; return 0; }
+  if [[ "$(awk -v r="refs/heads/$1" '$2 == r { print $1 }' <<<"$refs")" == "$head" ]]; then
+    log "$1 is already on origin at ${head:0:12}, so the base its CI tested is unknown"
+  else
+    tip="$(awk -v r="refs/heads/$2" '$2 == r { print $1 }' <<<"$refs")"
+  fi
+  state_set '.release.ci_base = {head: $h, base: $b}' --arg h "$head" --arg b "$tip"
+}
 # release publish(#1027): 모델 없이 러너가 prepare가 만든 릴리스 브랜치를 일반 push하고 release_policy.base로 PR을 연다.
 # 열린 PR이 있으면 그것을 쓴다. 커밋·squash·브랜치 이름 바꾸기·force push는 하지 않는다 — 원격에 조상이 아닌 같은 이름 브랜치가 있으면 push가 실패해 사람에게 간다.
 release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
@@ -3685,6 +3706,7 @@ release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish
   IFS=$'\037' read -r branch base version <<<"$(state_fields '.release.branch, .policy.release.base, .release.version')"
   PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_NOTES="[]"
   : >"$RUN/publish-git.log"
+  release_note_ci_base "$branch" "$base"
   pub_step push pub_git push -q -u origin "refs/heads/$branch:refs/heads/$branch" || { pub_fail "$PUB_FAIL"; return 1; }
   { cat "$RUN/brief.md"; printf '\n\n## Snapshot\n\n%s\n\n## Checks\n\n%s\n' "$(release_drift_text)" "$(checks_ran_text)"; } >"$RUN/pr-body.md"
   pub_open_pr "$branch" "$base" "chore: release v$version" "v$version" || { pub_fail "$PUB_FAIL"; return 1; }
@@ -3853,6 +3875,43 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
   fi
 }
 
+# 릴리스 PR CI가 검사한 병합 결과(#1025): 모델의 보고가 아니라 러너가 호스트와 git 객체에서 직접 읽는다.
+# push 전후의 base 끝이 같고, 그 head의 pull_request run이 모두 성공했고, merge ref의 부모가 정확히 [base, head]일 때만 근거로 남긴다.
+# 하나라도 확인하지 못하면 {reason}만 남기고 런은 계속한다 — 병합 뒤 main CI를 기다린다(release_same_tree).
+release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree} 또는 {reason}
+  local head="$1" url="$2" base noted_head noted now="" runs="" ref="" merged="" parents="" tree="" why=""
+  IFS=$'\037' read -r base noted_head noted <<<"$(state_fields '.policy.release.base, (.release.ci_base.head // ""), (.release.ci_base.base // "")')"
+  [[ ! "$url" =~ /pull/([0-9]+) ]] || ref="refs/pull/${BASH_REMATCH[1]}/merge"
+  if [[ "$(pr_provider "$url")" != github || -z "$ref" ]]; then
+    why="the merge result the CI tested can be read only on GitHub"
+  elif [[ "$noted_head" != "$head" || -z "$noted" ]]; then
+    why="the tip of origin/$base before the push was not recorded"
+  elif ! now="$(GIT_TERMINAL_PROMPT=0 git -C "$REPO" ls-remote origin "refs/heads/$base" 2>"$RUN/tested-merge.log" </dev/null | cut -f1)" || [[ -z "$now" ]]; then
+    why="cannot read origin/$base after the CI"
+  elif [[ "$now" != "$noted" ]]; then
+    why="origin/$base moved during the CI (${noted:0:12} to ${now:0:12})"
+  elif ! runs="$(cd "$REPO" && gh run list --commit "$head" --event pull_request --limit 100 --json status,conclusion 2>>"$RUN/tested-merge.log" </dev/null)"; then
+    why="cannot list the pull_request CI runs of ${head:0:12}"
+  elif ! jq -e 'type == "array" and any(.[]; .conclusion == "success")
+      and all(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))' <<<"$runs" >/dev/null 2>&1; then
+    why="no pull_request CI run of ${head:0:12} succeeded, or some did not"
+  elif ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q --no-tags origin "$ref" >>"$RUN/tested-merge.log" 2>&1 </dev/null \
+    || ! parents="$(git -C "$REPO" rev-list --parents -n 1 FETCH_HEAD 2>>"$RUN/tested-merge.log")" \
+    || ! tree="$(git -C "$REPO" rev-parse -q --verify "${parents%% *}^{tree}" 2>>"$RUN/tested-merge.log")"; then
+    why="cannot read $ref"
+  else
+    merged="${parents%% *}"
+    [[ "$parents" == "$merged $noted $head" ]] || why="the parents of $ref are not origin/$base ${noted:0:12} and the release head ${head:0:12}"
+  fi
+  if [[ -n "$why" ]]; then
+    log "the merge result the release CI tested is unknown: $why"
+    jq -cn --arg r "$why" '{reason: $r}'
+  else
+    log "the release CI tested $ref: base $noted, head $head, merge $merged, tree $tree"
+    jq -cn --arg b "$noted" --arg h "$head" --arg m "$merged" --arg t "$tree" '{base: $b, head: $h, merge_ref: $m, tree: $t}'
+  fi
+}
+
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
 remote_ci() {
   local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended
@@ -3912,6 +3971,11 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
     IFS=$'\037' read -r git_pol unattended <<<"$(state_fields '.policy.git, (.policy.unattended // false)')"
     rci_to="$(edge_when remote_ci merge)"
     if [[ "$git_pol" == merge && -n "$pr_url" && "$unattended" != true && -n "$rci_to" ]]; then
+      # 병합 뒤에는 merge ref가 남는다는 보장이 없어, CI가 검사한 병합 결과를 병합 전에 읽어 둔다(#1025).
+      if [[ "$WORKFLOW" == release && "$status" == passed ]]; then
+        rci_filter+=' | .remote_ci.tested_merge = $tm'
+        rci_args+=(--argjson tm "$(release_tested_merge "$head" "$pr_url")")
+      fi
       # 원격 CI 결과와 merge로 가는 전이를 한 번에 쓴다.
       go remote_ci "$rci_to" "$rci_filter" "${rci_args[@]}"
       return
@@ -4609,6 +4673,36 @@ cleanup_merged_worktree() {
   fi
 }
 
+# 병합 커밋이 릴리스 PR CI가 통과시킨 병합 결과와 같은 트리인지 본다(#1025). 같으면 main CI를 기다리지 않고 통과로 기록한다.
+# 다르거나 확인할 수 없으면 이유를 남기고 1 — 부른 쪽이 예전처럼 세션으로 main CI를 기다린다.
+release_same_tree() { # commit base
+  local commit="$1" base="$2" head rci_status rci_head t_base t_head t_ref t_tree why="" parents="" tree=""
+  IFS=$'\037' read -r head rci_status rci_head t_base t_head t_ref t_tree why <<<"$(state_fields '(.head // ""), (.remote_ci.status // ""), (.remote_ci.head // ""),
+    (.remote_ci.tested_merge | (.base // ""), (.head // ""), (.merge_ref // ""), (.tree // ""), (.reason // "" | gsub("\\s+"; " ")))')"
+  if [[ -n "$why" ]]; then :
+  elif [[ "$rci_status" != passed || -z "$head" || "$rci_head" != "$head" || "$t_head" != "$head" ]]; then
+    why="no passed release CI is recorded for the pushed head"
+  elif [[ -z "$t_base" || -z "$t_ref" || -z "$t_tree" ]]; then
+    why="the merge result the release CI tested was not recorded"
+  elif ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$base" >"$RUN/same-tree.log" 2>&1 </dev/null \
+    || ! parents="$(git -C "$REPO" rev-list --parents -n 1 "$commit" 2>>"$RUN/same-tree.log")" \
+    || ! tree="$(git -C "$REPO" rev-parse -q --verify "$commit^{tree}" 2>>"$RUN/same-tree.log")"; then
+    why="cannot read the merge commit $commit"
+  elif [[ "${parents#* }" != "$t_base $head" ]]; then
+    why="the parents of the merge commit (${parents#* }) are not the base the CI tested and the release head ($t_base $head)"
+  elif [[ "$tree" != "$t_tree" ]]; then
+    why="the tree of the merge commit ($tree) is not the tree the CI tested ($t_tree)"
+  fi
+  if [[ -n "$why" ]]; then
+    log "waiting for the CI on $base: $why"
+    return 1
+  fi
+  state_set '.post_merge.target_ci = {status: "passed", reported: "same_tree", commit: $c, summary: $s,
+      evidence: {base: $b, head: $h, merge_ref: $m, tree: $tr}, at: $t}' \
+    --arg c "$commit" --arg b "$t_base" --arg h "$head" --arg m "$t_ref" --arg tr "$tree" --arg t "$(now_utc)" \
+    --arg s "the merge commit has the same tree the passed release CI tested, so the CI on $base was not awaited"
+  log "not waiting for the CI on $base: merge commit $commit (base $t_base, head $head) has the same tree $tree as the merge ref $t_ref the release CI passed"
+}
 # post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
 # 실패해도 되돌리지 않는다. 되돌릴지는 사람이 정한다.
 post_merge_verify() {
@@ -4620,6 +4714,7 @@ post_merge_verify() {
     ! [[ "$(jq -r --arg s "$step" '.post_merge[$s].status // ""' "$STATE")" =~ ^(passed|tracked|skipped)$ ]] || continue
     case "$step" in
       target_ci)
+        if [[ "$WORKFLOW" == release ]] && release_same_tree "$commit" "$base"; then continue; fi
         label="post-merge-ci"
         mode="$(state '.policy.merge.target_ci // "wait"')"
         run_node post_merge_verify "$label" "$(target_ci_prompt "$commit" "$base" "$mode")" "$REMOTE_CI_SCHEMA"
@@ -5244,11 +5339,21 @@ release_prepare_commit() { # label
   state_set '.head = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
   return 0
 }
-# checks와 final_checks를 릴리스 브랜치에서 실행한다. 통과한 트리를 publish가 비교할 기준으로 남긴다.
+# push할 릴리스 브랜치로 최종 관문을 확정한다(#1025). start는 작업 브랜치를 봤으므로 CI 설정 유무가 다를 수 있다.
+release_settle_gate() {
+  local was now=local git_pol
+  IFS=$'\037' read -r was git_pol <<<"$(state_fields '(.policy.final_gate // "local"), (.policy.git // "")')"
+  if [[ "$git_pol" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then now=remote_ci; fi
+  [[ "$now" != "$was" ]] || return 0
+  state_set '.policy.final_gate = $g' --arg g "$now"
+  log "final gate changed from $was to $now: the release branch decides whether the repository has CI configuration"
+}
+# checks와(최종 관문이 local이면) final_checks를 릴리스 브랜치에서 실행한다. 원격 CI가 관문이면 final_checks는 릴리스 PR의 CI에 맡긴다(#1025). 통과한 트리를 publish가 비교할 기준으로 남긴다.
 release_checks() { # label
-  local before
+  local before gate n_final
+  IFS=$'\037' read -r gate n_final <<<"$(state_fields '(.policy.final_gate // "local"), (.final_checks // [] | length)')"
   before="$(worktree_tree)"
-  if ! run_checks "$1" "$(state '(.checks // []) + (.final_checks // [])')"; then
+  if ! run_checks "$1" "$(state '(.checks // []) + (if .policy.final_gate == "remote_ci" then [] else (.final_checks // []) end)')"; then
     printf 'required checks failed on the release branch: %s' "$(jq -r '[.[] | select(.exit != 0) | "\(.command) (exit \(.exit))"] | join("; ")' "$RUN/$1.checks.json")" >"$RUN/release-step.why"
     return 1
   fi
@@ -5256,6 +5361,7 @@ release_checks() { # label
     printf 'the checks changed files on the release branch: %s' "$(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -)" >"$RUN/release-step.why"
     return 1
   fi
+  if [[ "$gate" == remote_ci && "$n_final" -gt 0 ]]; then leave_final_checks_to_ci; fi
   state_set '.reviewed_tree = $t' --arg t "$before"
   save_baseline
   return 0
@@ -5413,6 +5519,8 @@ release_plan() {
     + "\n- prepare_cmd 미리 실행이 바꾼 파일: "
     + (if ($p.prepare_cmd // "") == "" then "prepare_cmd 없음" elif $f.prepare_changed == "" then "없음" else $f.prepare_changed end)
     + "\n\n## 검증 명령\n\nchecks:\n" + (.checks | items) + "\n\nfinal_checks:\n" + (.final_checks // [] | items)
+    + (if .policy.final_gate == "remote_ci" and (.final_checks // [] | length) > 0
+       then "\n\nfinal_checks는 로컬에서 돌리지 않고 릴리스 PR의 원격 CI에 맡긴다(릴리스 브랜치에 CI 설정이 없으면 prepare가 로컬에서 돌린다)." else "" end)
     + (if $fb == "" then "" else "\n\n## 사람 피드백\n\n" + $fb + "\n\n러너는 같은 계산을 다시 했다. 버전을 바꾸려면 --version으로 다시 시작한다." end)' "$STATE" >"$RUN/brief.md"
   printf '\n\n---\n승인 모드: %s (출처: %s)\n' "$(state '.policy.approval // "human"')" "$(state '.policy.approval_source // "legacy"')" >>"$RUN/brief.md"
   jq --rawfile b "$RUN/brief.md" '{version: .release.version, brief: $b, checks: .checks, final_checks: (.final_checks // []), decisions: [], needs_human: [], open_questions: []}' \
@@ -5450,6 +5558,7 @@ release_prepare() {
   fi
   state_set '.start_head = $h | .head = $h | .release.source_commit = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
   log "cut $branch from origin/$src ($(git -C "$REPO" rev-parse --short HEAD))"
+  release_settle_gate
   if ! release_prepare_commit prepare || ! release_checks prepare; then
     release_fail prepare prepare_failed "$(<"$RUN/release-step.why")"
     return
@@ -5596,6 +5705,7 @@ release_finish() {
   finish "done" "$(state '.release as $r | "release \($r.tag) (stage \($r.stage))"
     + (if ($r.pr_url // "") != "" then "; PR: " + $r.pr_url else "" end)
     + (if .remote_ci then "; remote CI: " + .remote_ci.status else "" end)
+    + (if .final_gate.mode == "remote_ci" then "; final checks left to remote CI: " + (.final_gate.deferred | join(" ; ")) else "" end)
     + (if $r.source_commit then "; released snapshot " + $r.source_commit[:12] + (($r.source_drift // {}).behind as $b
         | if $b == null then " (commits on origin/" + .policy.release.source + " after it not counted)"
           else ", \($b) commit(s) on origin/" + .policy.release.source + " after it go to the next release" end) else "" end)
@@ -7284,9 +7394,10 @@ case "$CMD" in
         fi
       fi
     fi
-    # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
+    # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix·release 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
+    # release는 prepare가 릴리스 브랜치에서 다시 판정해 확정한다(release_settle_gate, #1025).
     final_gate_mode=local
-    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
+    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || "$WORKFLOW" == release || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
       final_gate_mode=remote_ci
     fi
     monitor_error=null
@@ -7765,8 +7876,9 @@ case "$CMD" in
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
       + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
       + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
-    [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
+    [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | (.final_gate // {}) as $fg | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
+      + (if $fg.mode == "remote_ci" then "\nfinal checks left to remote CI: " + ($fg.deferred | join(" ; ")) else "" end)
       + (if .source_commit then "\nreleased snapshot \(.source_commit[:12])" + ((.source_drift // {}).behind as $b
           | if $b == null then "" else "; \($b) commit(s) on origin/\($src) after it go to the next release" end) else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command + (if .sync.fast_forward == false then " — " + (.sync.reason // "")

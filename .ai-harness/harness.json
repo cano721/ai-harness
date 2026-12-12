@@ -170,12 +170,12 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/release/SKILL.md": {
-      "content_sha256": "9bf51fdde7bf350b31ebe6e1158097aef1ecf8a6bebe1682b04a58496060e515",
+      "content_sha256": "dbe36b2e3ac3821d7726d3f4a4a4b2c20dee0e8f288e752660a83e99f8114e1b",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
-      "content_sha256": "49d024e0731e0d7e730d56c531f6b16a4e12f2624efb41ae1caf29fcd41f5800",
+      "content_sha256": "98e80e97c5d4e061899313a8ae7359a55d560ff9d12dcf6d8815c7e34aed0358",
       "template_version": "0.127.0",
       "renderer": 1
     },
