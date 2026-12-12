@@ -700,7 +700,7 @@ for f in skills/issue/SKILL.md docs/automation.md docs/configuration.md skills/h
     assert_contains "$(cat "$ROOT/$f")" "$k" "$f mentions $k"
   done
 done
-assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
+assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
 pass "docs describe the issue label settings"
 
 # T15 status는 저장소 목록 명령을 매번 부르지 않는다(#829): TTL 안의 두 번째 status는 캐시를 쓰고, 허용 프로젝트가 캐시에 없거나 TTL=0이면 다시 부른다.

@@ -369,7 +369,7 @@ for WQ_OLD in scripts/web-qa.py scripts/web-qa-cdp.js tests/web-qa.sh tests/fixt
   [ ! -e "$ROOT/$WQ_OLD" ] || fail "old path is gone: $WQ_OLD"
 done
 # 릴리스 준비가 조각을 CHANGELOG.md로 합치고 지우므로 조각 또는 CHANGELOG.md에서 찾는다(#697).
-WQ_CL_TEXT="$(cat "$ROOT"/changelog.d/744-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)"
+WQ_CL_TEXT="$(cat "$ROOT"/changelog.d/744-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)"
 for WQ_T in "### 새 기능" "### 동작 변경" "### 업데이트 후 해야 할 일" "/web-qa" "/qa" "v0.115.0" "#744" "WEB_QA_CDP_URL" "mask-image" "api-map"; do
   assert_contains "$WQ_CL_TEXT" "$WQ_T" "changelog entry mentions $WQ_T"
 done
