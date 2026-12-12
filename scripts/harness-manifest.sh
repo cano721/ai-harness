@@ -12,7 +12,10 @@ set -euo pipefail
 #     ux_writing {rules} — UX 라이팅 규칙 문서 위치(#445, rules 규칙은 design_system.rules와 같다),
 #     entrypoints (#799) {claude: ".claude/commands"(생략과 같음) | "none"} — "none"이면 Claude 진입점(.claude/commands)을 만들지 않는다,
 #     related_repos (#970) [{name, path, contract_paths}] — 같은 계약을 쓰는 다른 저장소(name·path 필수, name 중복 불가, contract_paths는
-#     선택이고 상대 경로 배열). reviewer가 경계 밖 영향을 볼 때 읽기 전용으로 조회한다
+#     선택이고 상대 경로 배열). reviewer가 경계 밖 영향을 볼 때 읽기 전용으로 조회한다,
+#     framework_traps (#1008) {acknowledged: [{id, reason}]} — 의도된 구성으로 인정한 프레임워크 함정. id는 정의 폴더
+#     (${HM_FRAMEWORK_TRAPS_DIR:-scripts/framework-traps}/*.json)에 있어야 하고 중복 불가, reason은 공백만이 아닌 문자열.
+#     sync plan은 인정된 함정을 제안하지 않고 acknowledged_traps로 사유와 함께 보고한다
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). 상대 경로는 --root 기준, 링크된 worktree면 메인
 # worktree 루트 기준으로도 찾고 그렇게 찾았을 때만 path 줄이 절대 경로다(#955). code_repos 실재는 보지 않는다.
@@ -23,7 +26,7 @@ set -euo pipefail
 # related-repos는 저장소마다 repo<TAB>name<TAB>path 줄과 이어서 contract<TAB>name<TAB>contract_path 줄을 낸다. path는 product-repo와
 # 같은 규칙으로 해석하고, 이 PC에 git 저장소로 없으면 그 저장소는 stdout에 내지 않고 stderr 경고 한 줄 뒤 진행한다(exit 0).
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
-# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos·framework_traps는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 # --root를 생략하면 현재 git 저장소 루트(git rev-parse --show-toplevel, 링크된 worktree면 그 worktree 루트)를, git 밖이면 $PWD를 쓴다(#1059).
@@ -192,6 +195,26 @@ def violations:
                  end)
          end)
        else empty end),
+      (if has("framework_traps") then
+        (if (.framework_traps | type) != "object" then "framework_traps: must be an object {acknowledged}"
+         elif (.framework_traps | has("acknowledged") | not) then empty
+         elif (.framework_traps.acknowledged | type) != "array" then "framework_traps.acknowledged: must be an array of {id, reason}"
+         else .framework_traps.acknowledged as $ack
+           | ($ack | to_entries[]
+               | .key as $i | "framework_traps.acknowledged[\(.key)]" as $at | .value
+               | if type != "object" then "\($at): must be an object {id, reason}"
+                 else
+                   (if (.id | nonempty | not) then "\($at).id: required non-empty string"
+                    elif (.id as $id | $known_traps | any(.[]; . == $id) | not)
+                      then "\($at).id: unknown trap \(.id | tojson) (known: \(if ($known_traps | length) > 0 then ($known_traps | join(", ")) else "none" end))"
+                    elif ([$ack[:$i][] | objects | select(.id == $ack[$i].id)] | length) > 0
+                      then "\($at).id: duplicate id \(.id | tojson)"
+                    else empty end),
+                   (if (.reason | type) == "string" and (.reason | gsub("\\s"; "") | length) > 0 then empty
+                    else "\($at).reason: required non-empty string" end)
+                 end)
+         end)
+       else empty end),
       (if has("issue_source") then (.issue_source | il_violations[]) else empty end)
     ]
   end;
@@ -309,7 +332,15 @@ manifest="$root/.ai-harness/harness.json"
   usage
 }
 
-facts="$(jq -r "$(cat "$DIR/issue-labels.jq")$FACTS_JQ" "$manifest" 2>/dev/null)" || {
+# framework_traps.acknowledged[].id 검증 기준: 함정 정의 폴더의 *.json 이름(sync 스캐너와 같은 덮어쓰기). 폴더가 없으면 빈 목록이다.
+known_traps="[]"
+for trap_def in "${HM_FRAMEWORK_TRAPS_DIR:-$DIR/framework-traps}"/*.json; do
+  [[ -f "$trap_def" ]] || continue
+  trap_id="$(basename "$trap_def" .json)"
+  known_traps="$(jq -c --arg id "$trap_id" '. + [$id]' <<<"$known_traps")"
+done
+
+facts="$(jq -r --argjson known_traps "$known_traps" "$(cat "$DIR/issue-labels.jq")$FACTS_JQ" "$manifest" 2>/dev/null)" || {
   printf 'harness.json: (root): not valid JSON\n' >&2
   exit 1
 }

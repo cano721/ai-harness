@@ -714,6 +714,37 @@ hmf_surface "$SURF_PR_ROOT" plain
 assert_eq "0|" "$hmf_code|$(cat "$TEST_TMP/hmf.err")" "inherited plain rules does not warn"
 pass "surfaces-only manifest and surface product_repo rules warning (#1033)"
 
+# #1008 framework_traps.acknowledged: 의도된 구성으로 인정한 함정. id는 정의 폴더에 있어야 하고 reason은 비어 있지 않아야 한다.
+FT_OK='{"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":"multi datasource by design"}]}}'
+FT_ROOT="$(hmf_project ft-ok "$FT_OK")"
+code=0; "$HMF" validate --root "$FT_ROOT" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq "0::" "$code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "framework_traps.acknowledged validates silently"
+FT_EMPTY_ROOT="$(hmf_project ft-empty '{"framework_traps":{"acknowledged":[]}}')"
+"$HMF" validate --root "$FT_EMPTY_ROOT" || fail "empty acknowledged validates"
+pass "framework_traps.acknowledged validates with a known id and reason (#1008)"
+
+hmf_invalid '{"framework_traps":{"acknowledged":[{"id":"no-such-trap","reason":"x"}]}}' 'framework_traps.acknowledged[0].id: unknown trap "no-such-trap"' "framework_traps unknown id"
+hmf_invalid '{"framework_traps":{"acknowledged":[{"reason":"x"}]}}' 'framework_traps.acknowledged[0].id: required non-empty string' "framework_traps missing id"
+hmf_invalid '{"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":""}]}}' 'framework_traps.acknowledged[0].reason: required non-empty string' "framework_traps empty reason"
+hmf_invalid '{"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":"  "}]}}' 'framework_traps.acknowledged[0].reason: required non-empty string' "framework_traps blank reason"
+hmf_invalid '{"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager"}]}}' 'framework_traps.acknowledged[0].reason: required non-empty string' "framework_traps missing reason"
+hmf_invalid '{"framework_traps":{"acknowledged":[{"id":"chained-transaction-manager","reason":"a"},{"id":"chained-transaction-manager","reason":"b"}]}}' 'framework_traps.acknowledged[1].id: duplicate id "chained-transaction-manager"' "framework_traps duplicate id"
+hmf_invalid '{"framework_traps":[]}' 'framework_traps: must be an object {acknowledged}' "framework_traps array"
+hmf_invalid '{"framework_traps":{"acknowledged":{}}}' 'framework_traps.acknowledged: must be an array of {id, reason}' "framework_traps acknowledged object"
+hmf_invalid '{"framework_traps":{"acknowledged":["chained-transaction-manager"]}}' 'framework_traps.acknowledged[0]: must be an object {id, reason}' "framework_traps string entry"
+pass "framework_traps.acknowledged rejects unknown ids, blank reasons, duplicates and wrong shapes (#1008)"
+
+mkdir -p "$TEST_TMP/ft-defs"
+printf '{"title":"custom"}\n' >"$TEST_TMP/ft-defs/custom-trap.json"
+FT_CUSTOM_ROOT="$(hmf_project ft-custom '{"framework_traps":{"acknowledged":[{"id":"custom-trap","reason":"r"}]}}')"
+HM_FRAMEWORK_TRAPS_DIR="$TEST_TMP/ft-defs" "$HMF" validate --root "$FT_CUSTOM_ROOT" || fail "custom defs dir id validates"
+code=0; HM_FRAMEWORK_TRAPS_DIR="$TEST_TMP/ft-defs" "$HMF" validate --root "$FT_ROOT" 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 1 "$code" "id outside custom defs dir"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" 'unknown trap "chained-transaction-manager" (known: custom-trap)' "known list from custom defs dir"
+code=0; HM_FRAMEWORK_TRAPS_DIR="$TEST_TMP/ft-missing" "$HMF" validate --root "$FT_CUSTOM_ROOT" 2>"$TEST_TMP/hmf.err" || code=$?
+assert_eq 1 "$code" "missing defs dir reports every id unknown"
+pass "framework_traps known ids follow HM_FRAMEWORK_TRAPS_DIR (#1008)"
+
 # #1059 --root 없이 부르면 cwd의 git 최상위(링크된 worktree 포함, 하위 폴더에서도)를 root로 쓴다. 같은 위치의 --root . 결과와 같아야 한다.
 # 위치 하나에서 세 호출의 stdout·exit를 --root 유무로 비교한다(stderr 경로 표기는 절대 경로로 달라져 비교하지 않는다). --root . 쪽이 exit 0·비어 있지 않아야 비교가 공허하지 않다.
 hmf_same_without_root() { # dir label
