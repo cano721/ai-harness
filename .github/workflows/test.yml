@@ -50,8 +50,11 @@ jobs:
         shell: /bin/bash --noprofile --norc -eo pipefail {0}
     steps:
       - uses: actions/checkout@v4
+      # shellcheck가 없으면 테스트가 npx로 넘어가 GitHub 릴리스에서 바이너리를 받다가 rate limit(403)로 실패한다(#1135).
       - name: Install dependencies
-        run: command -v jq || brew install jq
+        run: |
+          command -v jq || brew install jq
+          command -v shellcheck || brew install shellcheck
       # Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
       - name: Pin PATH bash and jq to the system tools
         run: |
@@ -69,8 +72,9 @@ jobs:
             echo "PATH bash is not 3.x (major=$major)"
             exit 1
           fi
-          command -v jq python3 git
+          command -v jq python3 git shellcheck
           jq --version
+          shellcheck --version
           python3 --version
           python3 -c 'import socket, time; t = time.time(); socket.getfqdn("127.0.0.1"); print("getfqdn(127.0.0.1) %.1fs" % (time.time() - t))'
       - name: Regression tests
