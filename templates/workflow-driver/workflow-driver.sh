@@ -1593,13 +1593,13 @@ issue_acceptance_gap() { # brief-json
 }
 
 # checks·final_checks 중 bash -c로 그대로 실행할 명령 한 줄이 아닌 항목(없으면 빈 값, #376). 백틱(감싼 항목·legacy 명령 치환),
-# 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
+# 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 잘린 멀티바이트(U+FFFD, #1020), 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
 # \uac19\uc740 jq\uac00 \uc678\ubd80 \uc99d\uac70(external_evidence, #967)\uc758 check \uc911 checks\uc5d0 \uac19\uc740 \uba85\ub839(\uc55e\ub4a4 \uacf5\ubc31 \ubb34\uc2dc)\uc774 \uc5c6\ub294 \uac83\ub3c4 \uc7a1\ub294\ub2e4 \u2014 \uba85\ub839\uc73c\ub85c \ud655\uc778\ud560 \uc99d\uac70\ub294 checks\ub85c \uc62e\uae34\ub2e4.
 check_format_gap() { # brief-json
   jq -r 'def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
     [(.checks // [])[] | strings | trim] as $cmds
     | [(.checks // [])[], (.final_checks // [])[] | strings
-      | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r]") or (sub("^\\s+"; "") | test("^([-*] |#)")))] as $bad
+      | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r\ufffd]") or (sub("^\\s+"; "") | test("^([-*] |#)")))] as $bad
     | [(.external_evidence // [])[]? | objects | (.check // "") | strings | trim | select(length > 0) | select(IN($cmds[]) | not)] as $ev
     | [(if ($bad | length) == 0 then empty else "check commands that are not a single shell command line: " + ($bad | join("; ")) end),
        (if ($ev | length) == 0 then empty else "external_evidence checks that are not in checks: " + ($ev | join("; ")) end)]
@@ -2472,7 +2472,7 @@ failure_excerpt() { # log
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
   local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
-  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args gate="local" area="" left=""
+  local check_log check_tail cmd_error rerun rerun_rc flaky="" flaky_args=() state_filter state_args gate="local" area="" left=""
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
   eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
@@ -2527,8 +2527,9 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     check_log="$RUN/$label.check$i.log"
     run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$check_log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
+    check_tail="$(tail -n 40 "$check_log")"
     results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}"
-    result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$check_log")")
+    result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$check_tail")
     # 명령 없음(exit 127)은 대개 백틱·설명이 섞인 항목이다(#376). command·tail은 그대로 둬 check_signature의 같은 실패 판정을 바꾸지 않는다.
     hint=""
     if ((rc == 127)); then
@@ -2536,11 +2537,17 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       results+=" + {hint:\$rs_h$i}"
       result_args+=(--arg "rs_h$i" "$hint")
     fi
+    # 명령 자체 오류(#1020): exit 127, 또는 exit 2와 사용법·파일 없음·옵션 오류 출력. 저장소 수리가 아니라 checks를 고칠 일이라 다시 돌리지 않는다.
+    cmd_error=""
+    if ((rc == 127)) || { ((rc == 2)) && grep -Eiq '^[[:space:]]*usage:|No such file or directory|unrecognized option|invalid option|missing (required )?argument' <<<"$check_tail"; }; then
+      cmd_error=1
+      results+=" + {command_error:true}"
+    fi
     # 실패한 tests/run.sh 검사는 실패 영역만 한 번 다시 돈다(#981). 재실행이 통과하면 흔들림 의심으로 통과시키고 tail은 원래 로그 그대로 둔다.
     rerun="" rerun_rc=0
     if ((rc != 0)); then
       log "check failed: $cmd (exit $rc, ${seconds}s)${hint:+; $hint}"
-      rerun="$(rerun_command "$cmd" "$check_log")"
+      [[ -n "$cmd_error" ]] || rerun="$(rerun_command "$cmd" "$check_log")"
     fi
     if [[ -n "$rerun" ]]; then
       run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$rerun" >"$RUN/$label.check$i.rerun.log" 2>&1 </dev/null || rerun_rc=$?
@@ -2662,9 +2669,9 @@ verify_checks() { # label → 통과면 0. 실패면 findings·다음에 다시 
 }
 
 # 검사 실패마다 부른다(findings를 기록한 뒤). repair 뒤의 실패는 시그니처 연속 횟수를 센다.
-# 확정된 환경 오류이거나 같은 실패가 그래프 limit만큼 이어지면 사람의 판단을 요청한다 — 전이는 그래프의 repair 단계가 고른다.
+# 검사 명령 자체 오류(#1020)·확정된 환경 오류이거나 같은 실패가 그래프 limit만큼 이어지면 사람의 판단을 요청한다 — 전이는 그래프의 repair 단계가 고른다.
 note_check_failure() { # checks.json
-  local checks="$1" signature streak=1 location
+  local checks="$1" signature streak=1 location invalid
   signature="$(check_signature "$checks")"
   if [[ "$(state .attempts)" -gt 0 ]]; then
     if [[ "$signature" == "$(state '.repair_failure_signature // ""')" ]]; then
@@ -2673,7 +2680,10 @@ note_check_failure() { # checks.json
     state_set '.repair_failure_signature = $s | .repair_failure_streak = $n' --arg s "$signature" --argjson n "$streak"
   fi
   location="$(dependency_failure_location "$checks")"
-  if [[ -n "$location" ]]; then
+  invalid="$(jq -r '[.[] | select(.exit != 0 and .command_error) | "\(.command): exit \(.exit)"] | join("; ")' "$checks")"
+  if [[ -n "$invalid" ]]; then
+    request_user_decision "required check command itself is invalid ($invalid); revise the brief's checks, not the repository code"
+  elif [[ -n "$location" ]]; then
     request_user_decision "a required check failed at a dependency outside the changed files ($location); fix the environment (install or rebuild dependencies), not the code"
   elif [[ "$(state .attempts)" -gt 0 ]] && ((streak >= MAX_IDENTICAL_FAILURES)); then
     request_user_decision "the same required-check failure repeated in $streak consecutive repair rounds (limit $MAX_IDENTICAL_FAILURES): $(jq -r 'map(.command + ": " + (.error | gsub("\n"; " / "))) | join(" | ")' <<<"$signature")"

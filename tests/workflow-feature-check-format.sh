@@ -118,4 +118,59 @@ assert_eq "0" "$(jq -s '[.[][] | select(.exit == 2)] | length' "$(run_dir)"/*.ch
 [[ "$(brief_history)" != *repair* ]] || fail "the run went to repair: $(brief_history)"
 pass "a multi-line --check runs once as a whole and is recorded as written (#549)"
 
+# 9. 한글 파일명을 쓰는 check는 깨지지 않고 실행되고, 경로가 checks.json·progress.log·state에 바이트 그대로 남는다(#1020).
+CF_KO_PATH='docs/한글-규칙.md'
+CF_KO_CHECK="grep -q rule '$CF_KO_PATH'"
+CF_FFFD="$(printf '\357\277\275')"
+new_driver_repo cf_korean
+mkdir -p "$DRIVER_REPO/docs"
+printf 'rule\n' >"$DRIVER_REPO/$CF_KO_PATH"
+git -C "$DRIVER_REPO" add docs && git -C "$DRIVER_REPO" commit -q -m docs
+FAKE_CHECK="$CF_KO_CHECK" driver start --runtime codex --request "add feature"
+assert_eq 10 "$DRIVER_RC" "a brief with a Korean path check waits for approval ($DRIVER_OUT)"
+say_in_claude "승인"
+FAKE_CHECK="$CF_KO_CHECK" driver resume
+grep -qF "check passed: $CF_KO_CHECK" "$(run_dir)/progress.log" \
+  || fail "the Korean path check passed: $(grep 'check ' "$(run_dir)/progress.log")"
+assert_eq "$CF_KO_CHECK" "$(run_state '.checks[0]')" "state .checks keeps the Korean path byte for byte"
+assert_eq "$CF_KO_CHECK" "$(jq -s -r --arg c "$CF_KO_CHECK" '[.[][] | select(.command == $c) | .command] | unique | join(",")' "$(run_dir)"/*.checks.json)" "checks.json keeps the Korean path byte for byte"
+assert_eq "0" "$(jq -s '[.[][] | select(.exit != 0)] | length' "$(run_dir)"/*.checks.json)" "the Korean path check exited 0"
+! grep -rqF "$CF_FFFD" "$(run_dir)" || fail "a run artifact holds U+FFFD: $(grep -rlF "$CF_FFFD" "$(run_dir)")"
+pass "a check with a Korean file path runs and its path stays byte for byte in checks.json, progress.log, and state (#1020)"
+
+# 10. 잘린 멀티바이트(U+FFFD)가 든 check는 승인 전에 거부되고 Brief를 다시 받는다(#1020).
+CF_BROKEN="grep -q rule 'docs/한$CF_FFFD-규칙.md'"
+new_driver_repo cf_fffd
+FAKE_CHECK="$CF_BROKEN" FAKE_CHECK_REWRITE=true driver start --runtime codex --request "add feature"
+assert_eq "10:1" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "a check with U+FFFD sends the brief back once before approval ($DRIVER_OUT)"
+CF_LOG="$(<"$(run_dir)/progress.log")"
+assert_contains "$CF_LOG" "rejected" "progress.log says the brief was rejected"
+assert_contains "$CF_LOG" "$CF_BROKEN" "progress.log names the check with U+FFFD"
+assert_eq '["true"]' "$(run_state '.checks | tojson')" "the approved checks are the rewritten ones"
+pass "a check holding U+FFFD is rejected before approval and the brief is rewritten (#1020)"
+
+# 11. usage 출력과 exit 2로 끝난 check는 명령 자체 오류다. repair를 돌리지 않고 repair 횟수도 쓰지 않은 채 사람에게 넘긴다(#1020).
+CF_USAGE_CHECK="echo 'usage: scan.sh --all|<path>...' >&2; exit 2"
+FAKE_CHECK="$CF_USAGE_CHECK" start_and_approve cf_usage
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a usage error check ends in user_decision ($DRIVER_OUT)"
+assert_eq "0" "$(run_state .attempts)" "the usage error used no repair attempt"
+assert_eq "0" "$(grep -c '^repair ' "$FAKE_LOG")" "no repair session ran"
+assert_eq "true" "$(jq -s -r --arg c "$CF_USAGE_CHECK" '[.[][] | select(.command == $c and .exit == 2) | .command_error] | all' "$(run_dir)"/*.checks.json)" "checks.json marks the usage error as a command error"
+assert_contains "$(<"$(run_dir)/progress.log")" "revise the brief's checks" "progress.log tells to revise the brief's checks"
+assert_contains "$(run_state '.findings[0]')" "revise the brief's checks" "the first finding tells to revise the brief's checks"
+assert_contains "$(run_state '.findings[0]')" "$CF_USAGE_CHECK" "the first finding names the command"
+assert_contains "$(run_state '.findings[0]')" "exit 2" "the first finding names the exit code"
+pass "a check that fails with usage and exit 2 goes to a person without a repair attempt (#1020)"
+
+# 12. 없는 파일을 읽어 exit 2로 끝난 check도 명령 오류다. 일반 실패(exit 1)는 기존대로 repair로 간다(#1020).
+FAKE_CHECK="grep -q x 'docs/없는-파일.md'" start_and_approve cf_nofile
+assert_eq "20:user_decision:0" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a missing-file check goes to a person without a repair attempt ($DRIVER_OUT)"
+assert_eq "0" "$(grep -c '^repair ' "$FAKE_LOG")" "no repair session ran for the missing-file check"
+FAKE_CHECK=false start_and_approve cf_plain_fail
+[[ "$(run_state .attempts)" -ge 1 ]] || fail "an exit 1 check went to repair: attempts=$(run_state .attempts)"
+assert_eq "0" "$(jq -s '[.[][] | select(.command_error)] | length' "$(run_dir)"/*.checks.json)" "an exit 1 failure is not a command error"
+FAKE_CHECK=no-such-command-376 start_and_approve cf_127_decision
+assert_eq "user_decision:0" "$(run_state .status):$(run_state .attempts)" "an exit 127 check goes to a person without a repair attempt"
+pass "a missing-file exit 2 is a command error, an exit 1 failure still goes to repair (#1020)"
+
 finish_tests
