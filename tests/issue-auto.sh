@@ -1312,4 +1312,105 @@ ia run >/dev/null 2>&1
 assert_eq "failed|runner_exit_2|null" "$(ia_rec 404 '| "\(.status)|\(.reason)|\(.net_retries)"')" "network retry off keeps the failure"
 pass "issue-auto network retry can be turned off"
 
+# D(#1132) 러너가 PR을 연 채 사용량 한도로 끝난 이슈를 다음 회차가 다시 시작해도 앞 PR이 고아로 남지 않아야 한다.
+# 공통 준비: 1회차는 PR #7을 연 채 사용량 한도로 끝나 queued로 되돌린다. 2회차는 사용량 휴지를 끄고(HM_LLM_BACKOFF_HOURS=0) 돌린다.
+D_PR7="https://github.com/acme/svc/pull/7"
+D_PR8="https://github.com/acme/svc/pull/8"
+d_round1() { # $1=이슈 번호 — PR #7을 연 채 사용량 한도로 끝나는 1회차
+  ia_reset
+  ia_mode "$(jq -cn --arg pr "$D_PR7" '{exit:1, status:"incomplete", usage:true, pr:$pr}')"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+}
+d_gone_clone() { # $1=이슈 번호 — 이어 갈 clone이 사라진 상황(clone 삭제)
+  local c=""
+  c="$(ia_rec "$1" .clone)"
+  [[ "$c" == null || -z "$c" ]] || rm -rf "$c"
+}
+
+# R1(#1132) 사용량 한도로 끝난 런의 clone이 남아 있으면 다음 회차는 새 start가 아니라 그 런의 resume이다. 같은 PR #7을 이어 쓰므로
+# 새 PR(pr create)도 앞 PR 닫기(pr close)도 없다.
+d_round1 50
+assert_eq 'queued|usage_limit' "$(ia_rec 50 '| "\(.status)|\(.reason)"')" "the usage-limited run is requeued"
+assert_eq "true" "$(ia_rec 50 .requeue_resume)" "a usage requeue that opened a PR keeps the run resumable"
+d1_run="$(ia_rec 50 .run_id)"
+d1_clone="$(ia_rec 50 .clone)"
+assert_file "$d1_clone/.ai-harness/workflows/workflow-driver.sh"
+ia_mode "$(jq -cn --arg pr "$D_PR7" '{exit:0, status:"done", pr:$pr}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq "resume --run $d1_run --repo $d1_clone" "$(sed -n 2p "$IA_STUB/runner.log")" "the second round resumes the first run in the same clone"
+assert_eq 1 "$(ia_starts)" "only the first run starts"
+assert_eq 1 "$(grep '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" | jq -s '[.[] | select(.requeued == true)] | length')" "the resumed event marks the requeue resume"
+assert_eq "$D_PR7" "$(ia_rec 50 .pr)" "the record keeps PR 7"
+assert_eq 0 "$(grep -c '^pr create' "$IA_STUB/gh.log" || true)" "no new PR is created"
+assert_eq 0 "$(grep -c '^pr close' "$IA_STUB/gh.log" || true)" "no PR is closed"
+pass "issue-auto resumes a usage-limited run that opened a PR"
+
+# R2(#1132) clone이 없어 resume할 수 없으면 OPEN인 앞 PR의 head 브랜치(feat/51-x)에서 이어 간다: clone 뒤 fetch·checkout -B·upstream을 맞춘 다음 start.
+# 러너가 그 브랜치에 push해도 같은 PR #7이라 새 PR·닫기가 없다.
+d_round1 51
+d_gone_clone 51
+ia_pr "$D_PR7" OPEN feat/51-x
+ia_remote_branch feat/51-x "feature work"
+cat >"$IA_STUB/branch-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+br="$(git symbolic-ref -q --short HEAD)" || br=detached
+up=""
+[[ "$br" == detached ]] || up="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$br")"
+printf 'branch=%s upstream=%s\n' "$br" "$up" >>"$IA_STUB/branch-hook.out"
+echo work >runner-work.txt
+git add runner-work.txt
+git commit -qm "runner work"
+git push -q origin HEAD:refs/heads/feat/51-x >/dev/null 2>&1
+exit 0
+EOF
+rm -f "$IA_STUB/branch-hook.out"
+ia_mode "$(jq -cn --arg pr "$D_PR7" --arg h "bash $IA_STUB/branch-hook.sh" '{exit:0, status:"done", pr:$pr, hook:$h}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq "branch=feat/51-x upstream=origin/feat/51-x" "$(cat "$IA_STUB/branch-hook.out" 2>/dev/null || true)" "the runner starts on the open PR's head branch tracking origin"
+assert_eq "runner work|feature work" "$(git -C "$IA_ORIGIN" log -2 --format=%s feat/51-x | paste -sd'|' -)" "the runner's push lands on the PR head branch"
+assert_eq 1 "$(grep -c '"event":"continued_pr"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "a continued_pr event is logged"
+assert_eq "$D_PR7" "$(ia_rec 51 .pr)" "the record keeps PR 7"
+assert_eq 0 "$(grep -c '^pr create' "$IA_STUB/gh.log" || true)" "no new PR is created"
+assert_eq 0 "$(grep -c '^pr close' "$IA_STUB/gh.log" || true)" "no PR is closed"
+pass "issue-auto continues the open PR's head branch when the clone is gone"
+
+# R3(#1132) 앞 PR #7은 OPEN이지만 head가 원격에 없으면 detached 새 시작으로 떨어지고, 러너가 새 PR #8을 열면 앞 PR에 대체 코멘트를 달고 닫는다(브랜치는 지우지 않는다).
+d_round1 52
+d_gone_clone 52
+ia_pr "$D_PR7" OPEN feat/52-gone
+ia_mode "$(jq -cn --arg pr "$D_PR8" '{exit:0, status:"done", pr:$pr}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_starts)" "the second round starts a new run"
+assert_eq "$D_PR8" "$(ia_rec 52 .pr)" "the record points at the new PR"
+d3_log="$(cat "$IA_STUB/gh.log")"
+assert_contains "$d3_log" "pr comment $D_PR7" "the old PR gets a comment"
+assert_contains "$d3_log" "#8로 대체됨" "the comment names the replacing PR"
+assert_contains "$d3_log" "pr close $D_PR7" "the old PR is closed"
+[[ "$d3_log" != *--delete-branch* ]] || fail "the superseded PR's branch must be kept (--delete-branch found)"
+assert_eq "$D_PR7|$D_PR8" "$(jq -r 'select(.event == "superseded") | "\(.pr)|\(.by)"' "$IA_DATA/issue-auto/runs.jsonl")" "a superseded event records the old and new PR"
+pass "issue-auto closes the superseded PR when a fresh run opens a new one"
+
+# R4(#1132) 같은 이슈의 러너 PR(기록 .pr ∪ runs.jsonl finished 이벤트 pr)이 둘 이상 OPEN이면 tick이 duplicate_prs를 한 번만 남긴다. 집합이 같으면 다시 남기지 않는다(sync 포함).
+ia_reset
+jq '.issues["acme#61"] = {project:"acme", id:"61", status:"needs-review", pr:"https://github.com/acme/svc/pull/8", result:"pr_opened", reason:"pr_opened"}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/ia-state" && mv "$TEST_TMP/ia-state" "$IA_DATA/issue-auto/state.json"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pr "$D_PR7" '{at:$at, event:"finished", project:"acme", issue:"acme#61", outcome:"pr_opened", pr:$pr}' >"$IA_DATA/issue-auto/runs.jsonl"
+ia run >/dev/null 2>&1
+d4_n() { grep -c '"event":"duplicate_prs"' "$IA_DATA/issue-auto/runs.jsonl" || true; }
+assert_eq 1 "$(d4_n)" "tick reports the duplicate runner PRs once"
+assert_eq "acme#61|$D_PR7,$D_PR8" "$(jq -r 'select(.event == "duplicate_prs") | "\(.issue)|\(.prs | sort | join(","))"' "$IA_DATA/issue-auto/runs.jsonl")" "the event names the key and both PRs"
+ia run >/dev/null 2>&1
+ia sync >/dev/null 2>&1
+assert_eq 1 "$(d4_n)" "the same duplicate set is not reported again"
+pass "issue-auto reports duplicate open runner PRs once"
+
+# R5(#1132) 중복이 하나 이하로 줄면(앞 PR을 사람이 닫음) duplicate_prs_cleared를 한 번 남긴다. 보드가 그 이슈의 알림을 걷는다.
+ia_pr "$D_PR7" CLOSED feat/61-x
+ia sync >/dev/null 2>&1
+ia sync >/dev/null 2>&1
+assert_eq 1 "$(grep -c '"event":"duplicate_prs_cleared"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "closing the extra PR clears the duplicate report once"
+assert_eq "acme#61" "$(jq -r 'select(.event == "duplicate_prs_cleared") | .issue' "$IA_DATA/issue-auto/runs.jsonl")" "the cleared event names the key"
+pass "issue-auto clears the duplicate report when one PR is left"
+
 finish_tests

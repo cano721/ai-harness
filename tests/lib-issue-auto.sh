@@ -69,7 +69,13 @@ case "$1 $2" in
   "label create") printf '%s\n' "$3" >>"$IA_STUB/gh-labels" ;;
   "pr view")
     if [[ "$*" == *mergeCommit* ]]; then o=""; [[ ! -f "$IA_STUB/pr-merge-commit" ]] || o="$(<"$IA_STUB/pr-merge-commit")"; jq -cn --arg o "$o" '{mergeCommit: (if $o == "" then null else {oid: $o} end)}'
-    else jq -cn --arg s "$(jq -r --arg u "$3" '.[$u] // "OPEN"' "$IA_STUB/prs.json" 2>/dev/null || echo OPEN)" '{state: $s}'; fi ;;
+    else
+      # prs.json 값은 상태 문자열이거나 {state, head} 객체다(#1132). headRefName은 요청했을 때만 싣는다.
+      h=""; [[ "$*" != *headRefName* ]] || h=1
+      jq -c --arg u "$3" --arg h "$h" '(.[$u] // "OPEN") as $v | (if ($v | type) == "object" then $v else {state: $v} end) as $p
+        | {state: ($p.state // "OPEN")} + (if $h == "1" then {headRefName: ($p.head // "")} else {} end)' "$IA_STUB/prs.json" 2>/dev/null || echo '{"state":"OPEN"}'
+    fi ;;
+  "pr comment" | "pr close") ;; # 인자는 맨 위에서 gh.log에 남았다(#1132)
   "run list") if [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
@@ -211,4 +217,13 @@ ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $
 ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
   jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
     && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+}
+ia_pr() { # $1=PR URL $2=상태(OPEN|MERGED|CLOSED) [$3=head 브랜치] — prs.json의 그 PR 항목을 정한다
+  jq --arg u "$1" --arg s "$2" --arg h "${3:-}" '.[$u] = {state:$s, head:$h}' "$IA_STUB/prs.json" >"$IA_STUB/prs.tmp" && mv "$IA_STUB/prs.tmp" "$IA_STUB/prs.json"
+}
+ia_remote_branch() { # $1=브랜치 $2=커밋 제목 — 원격(bare)에 origin/develop 위로 커밋 하나를 얹은 PR head 브랜치를 둔다
+  local c=""
+  c="$(GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com \
+    git -C "$IA_REPO" commit-tree "origin/develop^{tree}" -p origin/develop -m "$2")"
+  git -C "$IA_REPO" push -q origin "$c:refs/heads/$1"
 }
