@@ -20,11 +20,11 @@
   "harness_version": "0.127.0",
   "managed_files": {
     ".ai-harness/workflows/feature-delivery-graph.json": {
-      "content_sha256": "ceea9e6ac6dbd034b263f8515490d355eb9fedc5c7b109f878835f74775e9b79",
+      "content_sha256": "41c70988e46c4f9abc1ccb090f1f35d8925e15d617520e596e7fc05f756e2315",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "bf7bc250a1b2b2bbc16b018d9c9c990751c07547a29972abdf8c64cf0b5224ff",
+      "content_sha256": "4fa910ce4bc332836e02809ae7e1e1ed003d9a3e75b4f2168d02c7d1e6b23a81",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -32,7 +32,7 @@
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/bug-fix-graph.json": {
-      "content_sha256": "f3530790b7b53598aa3f71f65c59943c15b30b1cff31398ef8934dde61d99ece",
+      "content_sha256": "77978207fdfb136e2d51f6c08c128c52bef658ed5c5fa5125e0a7d3d1f6e1e13",
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/review-graph.json": {
@@ -40,12 +40,12 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "3eb3dd9b8f42d0f3d3bb8cdca4829f8c6e34aca229c56d62b3ee097c52873591",
+      "content_sha256": "e1a872b03dfd9ede0c3236e7a6cdd19f3bd95e1be17b381ab1075ac2139df08c",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "a014c87616b0f0a2dca603ff576d73b7ea8abd10554a0cfb6164e5d4d23d9452",
+      "content_sha256": "77444fc267ef23eef4ebf3c94b914818cbbc4f72344b6e91f8a6d8151e77246b",
       "template_version": "0.127.0",
       "renderer": 1
     },
@@ -55,12 +55,12 @@
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "869603e6fe667a716de5746d49e7fdb85233f18e1aa27d7a2d84d99b18c859cd",
+      "content_sha256": "64515d6f0638680683aa709e6081774cad21a72587cb8639724a1e64f717e860",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "a3f563eb1e474f51c558dfefeaa29cd843850f8ca757078fbce37378db967409",
+      "content_sha256": "1c3d688b29490a67dbb239a066986a8d98060c7d57f655a8d4805368fc8ea2c6",
       "template_version": "0.127.0",
       "renderer": 1
     },
