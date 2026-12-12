@@ -22,6 +22,7 @@ board-launcher
 automation-chain-auth
 design-landing-measure-good
 workflow-merge-cleanup
+workflow-feature-check-command-error
 workflow-runs-bugfix-verify
 automation-sync-supersede
 board
