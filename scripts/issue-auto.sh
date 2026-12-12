@@ -1101,6 +1101,20 @@ launch_resume() { # $1=key
 
 # 러너 진행 줄 "run <id> · progress: <실행 디렉토리>/progress.log · follow with: …"에서 실행 ID와 실행 디렉토리를 읽는다.
 # 대기 루프가 poll마다 부르므로 앞 200줄은 bash 정규식으로 읽는다(#1063, sed·head exec 없이). 거기 없으면 전체를 sed로 본다.
+# 동시 worker는 같은 원본에서 fetch와 로컬 clone을 겹쳐 돌린다 — fetch가 바꾸는 pack·lock 파일 때문에 clone이 잠깐 실패할 수 있다(#1118).
+# 실패하면 부분 생성된 디렉토리를 지우고 최대 3번까지 다시 한다. git 오류(stderr)는 시도마다 로그에 덧붙인다.
+clone_with_retry() { # $1=repo $2=base $3=work_dir $4=로그
+  local attempt=1
+  while :; do
+    make_work_dir "$1" "$2" "$3" >/dev/null 2>>"$4" && return 0
+    rm -rf "$3"
+    ((attempt < 3)) || return 1
+    printf '작업 디렉토리 생성 재시도 (%d/3)\n' "$((attempt + 1))" >>"$4"
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+}
+
 runner_info() { # $1=로그 → RUNNER_ID, RUNNER_DIR
   local line="" n=0 re_id='\] run ([^ ]*) · progress: ' re_dir=' · progress: (.*)/progress\.log · follow with'
   RUNNER_ID="" RUNNER_DIR=""
@@ -1301,11 +1315,11 @@ command_worker() {
   base="$(hm_resolve_base "$repo")"
   work_dir="$WORK_TREES_DIR/issue-$(hm_short_key "$project")-$start_epoch-$$"
   mkdir -p "$WORK_TREES_DIR"
-  if ! make_work_dir "$repo" "$base" "$work_dir" >/dev/null 2>&1; then
-    printf '작업 디렉토리 생성 실패: %s (%s)\n' "$repo" "$base" >"$log_file"
+  if ! clone_with_retry "$repo" "$base" "$work_dir" "$log_file"; then
+    printf '작업 디렉토리 생성 실패: %s (%s)\n' "$repo" "$base" >>"$log_file"
     fail="clone_failed"
   elif [[ ! -f "$work_dir/$RUNNER_REL" ]]; then
-    printf '프로젝트 러너가 없습니다: %s\n' "$RUNNER_REL" >"$log_file"
+    printf '프로젝트 러너가 없습니다: %s\n' "$RUNNER_REL" >>"$log_file"
     fail="no_runner"
   fi
   if [[ -z "$fail" && "$action" == triage ]]; then
@@ -1329,7 +1343,7 @@ command_worker() {
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
     (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
-      ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
+      ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
       if [[ -z "$RUNNER_ID" ]]; then
