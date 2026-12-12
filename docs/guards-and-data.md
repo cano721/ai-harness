@@ -32,12 +32,12 @@
 
 개인 자동화 단계가 `merge`·`deploy`인 저장소에서 러너 밖 `gh pr create`로 연 PR은 병합 없이 끝납니다. 병합은 그래프 러너 merge 노드 하나가 맡으므로, Claude Code의 Bash 실행 전에 `PreToolUse` hook(`scripts/pr-delivery-guard.sh`)이 이런 직접 PR 생성을 막고 [review 전달](workflows.md#review-delivery)로 안내합니다. 기본으로 켜져 있습니다.
 
-- 판정: `;`·`&&`·`||`·`|`·`&`·줄바꿈으로 나눈 조각마다 앞쪽 변수 대입(`FOO=bar`)을 건너뛰고, `gh`(또는 경로로 부른 `*/gh`)와 그 전역 옵션 다음이 `pr create`인 조각이 있을 때만 봅니다. 저장소는 hook 입력의 `tool_input.cwd` → `cwd` → 현재 위치에서 `git rev-parse --show-toplevel`로 구합니다(명령 안의 `cd`는 따라가지 않습니다). 그 저장소에 러너(`.ai-harness/workflows/workflow-driver.sh`)와 `publish` 노드가 있는 review 그래프가 있을 때만 판정합니다 — 이어 갈 경로가 없는 저장소는 막지 않습니다
+- 판정: 명령을 따옴표·주석·heredoc을 지켜 `;`·`&&`·`||`·`|`·`&`·줄바꿈 단위로 나누고(`$(…)`·`<(…)` 안은 따로 판정), 조각마다 앞쪽 변수 대입(`FOO=bar`)을 건너뛴 뒤 `gh`(또는 경로로 부른 `*/gh`)와 그 전역 옵션 다음이 `pr create`인 호출을 찾습니다. 한 명령 안의 모든 `gh pr create`를 봅니다. 저장소는 hook 입력의 `tool_input.cwd` → `cwd` → 현재 위치에서 `git rev-parse --show-toplevel`로 구합니다(명령 안의 `cd`는 따라가지 않습니다). 그 저장소에 러너(`.ai-harness/workflows/workflow-driver.sh`)와 `publish` 노드가 있는 review 그래프가 있을 때만 판정합니다 — 이어 갈 경로가 없는 저장소는 막지 않습니다
 - 단계: 러너와 같은 규칙입니다. project key는 `.ai-harness/harness.json`의 `project_id` → origin URL 끝 이름(`.git` 제외) → git common dir 이름 → 루트 디렉터리 이름 순, 단계는 `HM_DELIVERY_LEVEL_REPOS`의 `<key>=<값>`(쉼표·공백 구분, 같은 키는 마지막 값) → `HM_DELIVERY_LEVEL` 순입니다. `merge`·`deploy`일 때만 stderr에 `[PR delivery guard]`로 시작하는 안내를 쓰고 exit 2로 막습니다. `pr`·미설정·잘못된 값은 통과합니다
 - 안내: 변경을 커밋한 뒤 `/review`로 이어 가면 리뷰·PR·원격 CI·병합·병합 뒤 검증까지 합니다. PR만 필요하면 보드 하네스 설정에서 그 저장소 단계를 `pr`로 바꿉니다
-- 통과: 러너·무인 실행이 띄운 세션(`AI_HARNESS_HEADLESS=1` 또는 `HM_INTERNAL_SESSION=1`)은 보지 않습니다 — 러너 publish 노드가 바로 이 명령을 씁니다. `gh pr view`·`gh pr list` 같은 다른 명령, 인자 안의 문자열(`echo "gh pr create"`)도 통과합니다. jq가 없거나 입력을 읽지 못하는 등 판정할 수 없으면 통과합니다(fail-open)
+- 통과: 러너·무인 실행이 띄운 세션(`AI_HARNESS_HEADLESS=1` 또는 `HM_INTERNAL_SESSION=1`)은 보지 않습니다 — 러너 publish 노드가 바로 이 명령을 씁니다. `gh pr view`·`gh pr list` 같은 다른 명령도 통과합니다. 예외 두 가지가 더 있습니다. (1) `.ai-harness/harness.json`의 `release_policy`가 정한 동기화 쌍, 곧 릴리스 뒤 `--base <source> --head <base>`(예: `--base develop --head main`)로 여는 PR입니다. 두 값이 모두 명시되고 정확히 같을 때만 통과하며(옵션을 여러 번 주면 마지막 값), 빠진 `base`·`source`는 `main`·`develop`으로 보고, `release_policy` 객체가 없으면 예외도 없습니다. 같은 명령에 다른 `gh pr create`가 하나라도 있으면 막습니다. (2) heredoc 본문과 따옴표 인자 안의 문자열(`echo "gh pr create"`, `cat <<EOF … EOF`)은 실행되지 않으므로 통과합니다. jq가 없거나 입력을 읽지 못하는 등 판정할 수 없으면 통과합니다(fail-open)
 - 끄기: `HM_PR_DELIVERY_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
-- 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다(Codex 플러그인에는 hook이 없습니다). `gh pr create` 밖의 PR 생성 수단(`hub`·API 직접 호출·Bitbucket)은 보지 않습니다
+- 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다(Codex 플러그인에는 hook이 없습니다). `gh pr create` 밖의 PR 생성 수단(`hub`·API 직접 호출·Bitbucket)은 보지 않습니다. `bash <<EOF`·`bash -c "…"`처럼 본문이 다른 셸에서 실행되는 형태, heredoc 본문 안의 `$(…)`, 큰따옴표 안 백틱 치환, 64KB를 넘는 명령은 보지 않습니다
 
 <a id="data-retention"></a>
 
