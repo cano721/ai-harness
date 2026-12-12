@@ -39,14 +39,16 @@ case "$1 $2" in
     add=""; rm=""; prev=""
     for a in "$@"; do
       if [[ "$prev" == --add-label ]]; then
-        grep -qxF -- "$a" "$IA_STUB/gh-labels" 2>/dev/null || { echo "'$a' not found" >&2; exit 1; }
+        # grep -qxF 대신 bash로(#1063)
+        found=0; while IFS= read -r l; do [[ "$l" != "$a" ]] || { found=1; break; }; done <"$IA_STUB/gh-labels" 2>/dev/null || true
+        (( found )) || { echo "'$a' not found" >&2; exit 1; }
         add="$add$a"$'\n'
       fi
       [[ "$prev" != --remove-label ]] || rm="$rm$a"$'\n'
       prev="$a"
     done
-    jq --arg n "$3" --arg add "$add" --arg rm "$rm" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
-      ($add | split("\n") | map(select(. != ""))) as $a | ($rm | split("\n") | map(select(. != ""))) as $r
+    jq --arg n "$3" --arg add "$add" --arg rm "$rm" '(now | todate) as $now
+      | ($add | split("\n") | map(select(. != ""))) as $a | ($rm | split("\n") | map(select(. != ""))) as $r
       | map(if (.number | tostring) == $n then
           .labels = ([.labels[] | select(.name as $x | $r | index($x) | not)] + [$a[] | {name: .}] | unique_by(.name)) | .updatedAt = $now
         else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
@@ -54,18 +56,21 @@ case "$1 $2" in
     jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
   "pr list")
     printf '%s\n' "$(arg --search "$@")" >>"$IA_STUB/pr-search.log"
-    cat "$IA_STUB/prs-list.json" 2>/dev/null || echo '[]' ;;
+    if [[ -f "$IA_STUB/prs-list.json" ]]; then printf '%s\n' "$(<"$IA_STUB/prs-list.json")"; else echo '[]'; fi ;;
   "issue comment")
     f="$(arg --body-file "$@")"
-    printf '%s\t%s\n' "$3" "$(head -n 1 "$f")" >>"$IA_STUB/comments.log"
+    first=""; IFS= read -r first <"$f" || true
+    printf '%s\t%s\n' "$3" "$first" >>"$IA_STUB/comments.log"
     { printf '=== %s\n' "$3"; cat "$f"; } >>"$IA_STUB/comments-full.log"
     echo "https://github.com/acme/svc/issues/$3#issuecomment-1" ;;
-  "label list") jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$IA_STUB/gh-labels" 2>/dev/null || echo '[]' ;;
+  "label list") # jq 없이 같은 배열(#1063). 라벨 이름의 \ · "만 escape한다(시험 라벨에 제어 문자는 없다).
+    out=""; while IFS= read -r l || [[ -n "$l" ]]; do [[ -n "$l" ]] || continue; l="${l//\\/\\\\}"; l="${l//\"/\\\"}"; out+="${out:+,}{\"name\":\"$l\"}"; done <"$IA_STUB/gh-labels" 2>/dev/null
+    printf '[%s]\n' "$out" ;;
   "label create") printf '%s\n' "$3" >>"$IA_STUB/gh-labels" ;;
   "pr view")
-    if [[ "$*" == *mergeCommit* ]]; then jq -cn --arg o "$(cat "$IA_STUB/pr-merge-commit" 2>/dev/null)" '{mergeCommit: (if $o == "" then null else {oid: $o} end)}'
+    if [[ "$*" == *mergeCommit* ]]; then o=""; [[ ! -f "$IA_STUB/pr-merge-commit" ]] || o="$(<"$IA_STUB/pr-merge-commit")"; jq -cn --arg o "$o" '{mergeCommit: (if $o == "" then null else {oid: $o} end)}'
     else jq -cn --arg s "$(jq -r --arg u "$3" '.[$u] // "OPEN"' "$IA_STUB/prs.json" 2>/dev/null || echo OPEN)" '{state: $s}'; fi ;;
-  "run list") cat "$IA_STUB/ci-runs.json" 2>/dev/null || echo '[]' ;;
+  "run list") if [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -80,7 +85,10 @@ if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
 printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
 # HM_TEST_JOBS는 받았을 때만 남긴다(동시 실행 1이면 worker가 더하지 않는다, #1041).
 [[ -z "${HM_TEST_JOBS+x}" ]] || printf 'HM_TEST_JOBS=%s\n' "$HM_TEST_JOBS" >>"$IA_STUB/runner-env.log"
-mode() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$IA_STUB/runner-mode.json" 2>/dev/null; }
+# runner-mode.json을 jq 한 번으로 셸 변수 M_<키>에 읽어 둔다(#1063) — 키마다 jq를 띄우지 않는다. null·false는 비어 있는 값(.[$k] // empty와 같다).
+eval "$(jq -r 'to_entries[] | select(.value != null and .value != false) | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))
+  | "M_\(.key)=\(.value | tostring | @sh)"' "$IA_STUB/runner-mode.json" 2>/dev/null)"
+mode() { local v="M_$1"; [[ -z "${!v+x}" ]] || printf '%s\n' "${!v}"; }
 ref=""; req=""; rid=""
 while (( $# > 0 )); do
   case "$1" in

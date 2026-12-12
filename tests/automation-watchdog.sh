@@ -268,8 +268,9 @@ mkdir -p "$HS_RACE_LOCK" && printf '%s\n' "$HS_DEAD_LOCK" >"$HS_RACE_LOCK/pid"
 HS_RACE_ROUND="$TEST_TMP/race.round"
 : >"$HS_RACE_ROUND"
 assert_eq "1|$$" "$(
-  sed() { # 첫 owner 읽기 직후 다른 살아 있는 프로세스(이 테스트)가 lock을 새로 잡은 상황을 만든다
-    command sed "$@"
+  eval "_hs_first_line() $(declare -f hm_first_line | sed 1d)"
+  hm_first_line() { # 첫 owner 읽기 직후 다른 살아 있는 프로세스(이 테스트)가 lock을 새로 잡은 상황을 만든다
+    _hs_first_line "$@"
     if [[ ! -s "$HS_RACE_ROUND" ]]; then printf x >"$HS_RACE_ROUND"; printf '%s\n' "$$" >"$HS_RACE_LOCK/pid"; fi
   }
   hm_acquire_lock "$HS_RACE_LOCK" 3 && r=0 || r=1

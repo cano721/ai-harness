@@ -9,12 +9,47 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-issue-auto.sh"
 
 # 가짜 auto-merge: 받은 인자와 그때 --objects clone의 HEAD를 남기고 am-reply 한 줄을 낸다.
-cat >"$IA_STUB/auto-merge" <<'EOF'
+# am-real이 있으면(#1061 통합) enqueue는 실제 형식의 대기열 파일·auto_merge_queued 기록을 남기고,
+# sweep은 실제 scripts/auto-merge.sh sweep을 가짜 호스트(ia-pr-host: pr-ci 값의 CI, 병합은 merged.log)로 돌린다.
+cat >"$IA_STUB/auto-merge" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$IA_STUB/am.log"
-prev=""; for a in "$@"; do [[ "$prev" != --objects ]] || git -C "$a" rev-parse HEAD >>"$IA_STUB/am-head.log" 2>/dev/null; prev="$a"; done
-cat "$IA_STUB/am-reply" 2>/dev/null || echo auto_merge_queued
+AM_SCRIPT="$ROOT/scripts/auto-merge.sh"
 EOF
+cat >>"$IA_STUB/auto-merge" <<'EOF'
+printf '%s\n' "$*" >>"$IA_STUB/am.log"
+if [[ "$1" == sweep ]]; then
+  [[ -f "$IA_STUB/am-real" ]] || exit 0
+  HM_ISSUE_AUTO_MERGE=1 HM_OPEN_PR_CMD="$IA_STUB/ia-pr-host" exec "$AM_SCRIPT" "$@"
+fi
+prev=""; declare -a kv=()
+for a in "$@"; do [[ "$prev" != --objects ]] || git -C "$a" rev-parse HEAD >>"$IA_STUB/am-head.log" 2>/dev/null; [[ "$prev" != --* ]] || kv+=("${prev#--}=$a"); prev="$a"; done
+reply="$(cat "$IA_STUB/am-reply" 2>/dev/null || echo auto_merge_queued)"
+if [[ -f "$IA_STUB/am-real" && "$reply" == auto_merge_queued ]]; then
+  val() { local e=""; for e in "${kv[@]}"; do [[ "${e%%=*}" != "$1" ]] || { printf '%s' "${e#*=}"; return; }; done; }
+  pr="$(val pr)"; data="${HARNESS_METRICS_DIR:?}"
+  mkdir -p "$data/auto-merge/pending" "$data/harvest-auto"
+  printf '%s\n' "$(val head)" >"$IA_STUB/pr-head"
+  jq -cn --arg p "$(val project)" --arg pr "$pr" --arg h "$(val head)" --arg r "$(val repo)" --arg b "$(val base)" --arg s "$(val since)" \
+    '{project:$p,scope:"issue",pr:$pr,head:$h,method:"default",repo:$r,base:$b,since:$s[0:19],at:(now | todate),
+      result:"improved",review:"",acceptance:"",url:"",diff_key:""}' \
+    >"$data/auto-merge/pending/$(printf '%s' "$pr" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
+  jq -cn --arg pr "$pr" '{at:(now | todate),event:"auto_merge_queued",project:"acme",scope:"issue",artifact:$pr}' >>"$data/harvest-auto/runs.jsonl"
+fi
+echo "$reply"
+EOF
+# 가짜 PR 호스트(open-pr.sh 대역): 열린 PR, head는 enqueue한 커밋, CI는 pr-ci(기본 success). 병합은 merged.log에 남기고 이후 merged.
+cat >"$IA_STUB/ia-pr-host" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  --status)
+    if [[ -s "$IA_STUB/merged.log" ]]; then jq -cn '{state:"merged", merge_commit:"abcdef1234567890abcdef1234567890abcdef12"}'; exit 0; fi
+    jq -cn --arg h "$(cat "$IA_STUB/pr-head")" --arg ci "$(cat "$IA_STUB/pr-ci" 2>/dev/null || echo success)" \
+      '{state:"open",head:$h,base:"develop",created:"2099-01-01T00:00:00",activity:0,mergeable:"mergeable",ci:$ci,draft:true}' ;;
+  --merge) printf '%s|%s\n' "$2" "$4" >>"$IA_STUB/merged.log" ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$IA_STUB/ia-pr-host"
 # 가짜 smoke: 받은 HM_MERGE_COMMIT·작업 디렉토리를 남기고 smoke-fail 횟수만큼 실패한다.
 cat >"$IA_STUB/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -288,5 +323,92 @@ ia_issue 142 alice "" "$ACC"
 ia run >/dev/null 2>&1
 case "$(cat "$IA_STUB/comments-full.log")" in *"독립 리뷰 지적"*) fail "no review findings for a size skip" ;; esac
 pass "issue-auto needs-review comment carries the independent review findings"
+
+# IA-11(#1058). 독립 리뷰가 일시 오류라 auto-merge가 PR을 review_pending으로 대기열에 남기면(auto_merge_review_pending <사유>)
+# 사람에게 넘기지 않고 queued로 다룬다: 기록 merge-queued, 라벨 pr-open, 관문 코멘트 없음. pending이 있는 동안 다음 회차도 기다린다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_review_pending independent_review_error:usage_limit' >"$IA_STUB/am-reply"
+ia_issue 160 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq '["harness:pr-open"]' "$(ia_labels 160)" "a review-pending PR keeps pr-open"
+assert_eq "merge-queued" "$(ia_rec 160 .status)" "a review-pending PR is recorded merge-queued"
+assert_eq 0 "$(cat "$IA_STUB/comments-full.log" 2>/dev/null | grep -c . || true)" "no gate comment while the review is pending"
+fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq queued "$(jq -r .merge_gate <<<"$fin")" "finished records merge_gate queued for a pending review"
+ia_am_record auto_merge_review_pending independent_review_error:usage_limit
+mkdir -p "$IA_DATA/auto-merge/pending"
+touch "$IA_DATA/auto-merge/pending/$(printf '%s' "$IA_PR" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16).json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:pr-open"]|merge-queued' "$(ia_labels 160)|$(ia_rec 160 .status)" "the next round keeps waiting while the pending file exists"
+assert_eq 0 "$(cat "$IA_STUB/comments-full.log" 2>/dev/null | grep -c . || true)" "still no gate comment on the next round"
+pass "issue-auto treats auto_merge_review_pending as queued"
+
+# IA-12(#1058). 재시도를 포기했다는 기록(auto_merge_skipped independent_review_error:<원인>)이 오면 그때 needs-review와 사유 코멘트로 넘긴다.
+ia_queued 161 'HM_ISSUE_AUTO_MERGE=1'
+ia_am_record auto_merge_skipped independent_review_error:error
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-review"]|needs-review' "$(ia_labels 161)|$(ia_rec 161 .status)" "a given-up review retry goes to human review"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "자동 병합 조건 미충족: independent_review_error:error" "the give-up reason is commented"
+pass "issue-auto hands a PR to a person only when the review retry is given up"
+
+# IA-M(#1061) 관문 통과 직후 그 PR만 바로 sweep한다: 가짜 auto-merge가 실제 대기열 형식을 쓰고 sweep은 실제 auto-merge.sh로 넘긴다.
+ia_real_reset() { rm -f "$IA_STUB"/{am-real,merged.log,pr-head,pr-ci}; }
+ia_am_sweeps() { cat "$IA_STUB/am.log" 2>/dev/null | grep -c '^sweep' || true; }
+ia_am_pfile() { printf '%s/auto-merge/pending/%s.json' "$IA_DATA" "$(printf '%s' "$IA_PR" | { shasum 2>/dev/null || sha1sum; } | cut -c1-16)"; }
+
+# IA-M1. 관문 통과 + CI 통과 → 같은 ia run 안에서 enqueue 다음 sweep --pr 1회, 병합되고 레코드는 병합 뒤 검증 단계다.
+ia_reset; ia_real_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+touch "$IA_STUB/am-real"
+ia_issue 170 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "enqueue|sweep --pr $IA_PR" "$(cut -d' ' -f1 "$IA_STUB/am.log" | sed -n 1p)|$(sed -n 2p "$IA_STUB/am.log")" "IA-M1 sweep --pr follows the enqueue"
+assert_eq 1 "$(ia_am_sweeps)" "IA-M1 one immediate sweep"
+assert_eq 1 "$(grep -c . "$IA_STUB/merged.log" 2>/dev/null || true)" "IA-M1 merged inside the worker"
+assert_contains "$(cat "$IA_DATA/harvest-auto/runs.jsonl")" '"event":"auto_merged"' "IA-M1 auto_merged is recorded"
+st="$(ia_rec 170 .status)"
+[[ "$st" == verifying || "$st" == "done" ]] || fail "IA-M1 record moves to post-merge verification without a tick (got $st)"
+assert_eq abcdef1234567890abcdef1234567890abcdef12 "$(ia_rec 170 .merge_commit)" "IA-M1 merge commit is kept"
+assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"auto_merged"' "IA-M1 the worker logs auto_merged"
+# IA-M4. 같은 PR에 정기 회차(ia run·정기 sweep)를 다시 돌려도 병합은 1회다.
+ia run >/dev/null 2>&1
+HARNESS_METRICS_DIR="$IA_DATA" HM_ISSUE_AUTO_MERGE=1 HM_OPEN_PR_CMD="$IA_STUB/ia-pr-host" "$ROOT/scripts/auto-merge.sh" sweep
+assert_eq 1 "$(grep -c . "$IA_STUB/merged.log")" "IA-M4 a later round does not merge again"
+pass "IA-M1 a gate pass with green CI merges inside the worker; IA-M4 later rounds merge once"
+
+# IA-M2. CI 진행 중 → sweep은 불리지만 결론이 없다: merge-queued 그대로, pending 남음, 코멘트 없음.
+ia_reset; ia_real_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+touch "$IA_STUB/am-real"; echo pending >"$IA_STUB/pr-ci"
+ia_issue 171 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_am_sweeps)" "IA-M2 the immediate sweep runs"
+assert_eq "" "$(cat "$IA_STUB/merged.log" 2>/dev/null)" "IA-M2 pending CI does not merge"
+assert_eq '["harness:pr-open"]|merge-queued' "$(ia_labels 171)|$(ia_rec 171 .status)" "IA-M2 the PR stays queued"
+assert_file "$(ia_am_pfile)"
+assert_eq 0 "$(grep -c . "$IA_STUB/comments.log" || true)" "IA-M2 no comment while CI runs"
+# 이어서 CI가 통과하면 정기 sweep → 다음 회차가 병합을 이어받는다(1회).
+rm -f "$IA_STUB/pr-ci"
+HARNESS_METRICS_DIR="$IA_DATA" HM_ISSUE_AUTO_MERGE=1 HM_OPEN_PR_CMD="$IA_STUB/ia-pr-host" "$ROOT/scripts/auto-merge.sh" sweep
+ia run >/dev/null 2>&1
+assert_eq 1 "$(grep -c . "$IA_STUB/merged.log")" "IA-M2 the periodic sweep merges once"
+st="$(ia_rec 171 .status)"
+[[ "$st" == verifying || "$st" == "done" ]] || fail "IA-M2 the next tick verifies the merge (got $st)"
+pass "IA-M2 a gate pass with running CI stays queued for the periodic sweep"
+
+# IA-M3. review_pending·skipped·관문 꺼짐이면 바로 sweep하지 않는다.
+for IA_REPLY in 'auto_merge_review_pending independent_review_error:usage_limit' 'auto_merge_skipped too_many_files:12' off; do
+  ia_reset; ia_real_reset
+  if [[ "$IA_REPLY" == off ]]; then ia_gate_conf; else ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'; echo "$IA_REPLY" >"$IA_STUB/am-reply"; fi
+  ia_mode "$IA_MODE_OK"
+  ia_issue 172 alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  assert_eq 0 "$(ia_am_sweeps)" "IA-M3 no immediate sweep for $IA_REPLY"
+done
+pass "IA-M3 only auto_merge_queued triggers the immediate sweep"
 
 finish_tests

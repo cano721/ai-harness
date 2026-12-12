@@ -41,6 +41,7 @@ usage:
   harvest-auto.sh agent                                              # 자동 실행에 쓸 에이전트(claude|codex)
   harvest-auto.sh runs [--limit N]                                   # 최근 자동 실행 기록
   harvest-auto.sh notify                                             # 세션 시작 안내: 무인 실행이 로그인 만료로 멈췄는지
+  harvest-auto.sh prune-orphans [--apply]                            # 고아 batch 목록(--apply: 원본으로 합치거나 harvest-orphans/로 이동)
 EOF
   exit 2
 }
@@ -241,7 +242,8 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
   while IFS= read -r ev; do
     [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
     [[ -f "$ev" ]] || continue
-    IFS=$'\t' read -r cwd src <<<"$(jq -r 'select(.kind=="session") | [(.cwd // ""), (.src // "claude")] | @tsv' "$ev" 2>/dev/null | head -n 1)"
+    # 빈 cwd는 탭 IFS에서 접혀 src가 cwd 자리로 밀린다 — 경로가 있는 세션 줄만 읽는다.
+    IFS=$'\t' read -r cwd src <<<"$(jq -r 'select(.kind=="session" and (.cwd // "") != "") | [.cwd, (.src // "claude")] | @tsv' "$ev" 2>/dev/null | head -n 1)"
     [[ -n "$cwd" ]] || continue
     [[ -n "$first" ]] || first="$cwd"$'\t'"$src"
     root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
@@ -252,26 +254,28 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
   done < <(jq -r '.event_files[]?' "$1" 2>/dev/null)
   # batch 세션의 작업 경로가 지워진 worktree뿐이면, 같은 프로젝트의 다른 세션 기록에서
   # 지금 살아 있고 프로젝트 ID가 일치하는 하네스 저장소를 찾는다(최근 기록부터 200개).
-  local project=""
+  local project="" index=""
   project="$(jq -r '.project // empty' "$1" 2>/dev/null)"
-  if [[ -n "$project" ]]; then
-    while IFS= read -r ev; do
-      IFS=$'\t' read -r cwd src <<<"$(jq -r 'select(.kind=="session") | [(.cwd // ""), (.src // "claude")] | @tsv' "$ev" 2>/dev/null | head -n 1)"
+  # 대체 탐색은 batch마다 events 전체를 다시 훑지 않고 sweep마다 한 번 만든 색인을 함께 쓴다(#1053).
+  [[ -z "$project" ]] || index="$(origin_index)"
+  if [[ -n "$index" ]]; then
+    while IFS=$'\t' read -r cwd src; do
       [[ -n "$cwd" && -d "$cwd" ]] || continue
       root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
       [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]] || continue
       [[ "$(project_id_for_cwd "$root")" == "$project" ]] || continue
       printf '%s\t%s\n' "$root" "$src"
       return
-    done < <(grep -l -F "\"project\":$(jq -cn --arg p "$project" '$p')" "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null \
-      | while IFS= read -r f; do printf '%s\t%s\n' "$(mtime "$f")" "$f"; done | sort -rn | cut -f2- | head -n 200)
+    done <<<"$(P="$project" awk -F'\t' '$1 == ENVIRON["P"] { print $4 "\t" $2 "\t" $3 }' "$index" \
+      | while IFS=$'\t' read -r f cwd src; do printf '%s\t%s\t%s\n' "$(mtime "$f")" "$cwd" "$src"; done \
+      | sort -rn | cut -f2- | head -n 200)"
   fi
   # 그래도 없으면 기록에 나온 workspace 루트의 멤버 목록(.ai-harness/workspace.json)에서 찾는다.
   # Orca worktree에서만 작업한 저장소는 원본 체크아웃 경로가 세션 기록에 한 번도 나오지 않는다.
-  if [[ -n "$project" ]]; then
+  if [[ -n "$index" ]]; then
     local ws="" member=""
     while IFS= read -r ws; do
-      [[ -f "$ws/.ai-harness/workspace.json" ]] || continue
+      [[ -n "$ws" && -f "$ws/.ai-harness/workspace.json" ]] || continue
       member="$(jq -r --arg p "$project" '.members[]? | select(.project_id == $p) | .path' "$ws/.ai-harness/workspace.json" 2>/dev/null | head -n 1)"
       [[ -n "$member" ]] || continue
       member="$ws/$member"
@@ -279,10 +283,95 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
         printf '%s\t%s\n' "$member" "claude"
         return
       fi
-    done < <(grep -ho '"cwd":"[^"]*"' "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null | sort -u \
-      | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null)
+    done <<<"$(cut -f2 "$index" | sort -u)"
   fi
   [[ -n "$first" ]] && printf '%s\n' "$first"
+}
+
+# 세션 기록 색인(project<TAB>cwd<TAB>src<TAB>event_file, 파일마다 첫 session 줄)을 sweep마다 한 번 만든다.
+# batch_origin은 하위 셸에서 돌므로 경로는 sweep이 ORIGIN_INDEX_DIR로 정해 두고, 파일은 처음 필요할 때 만든다.
+# 수정 시각은 프로젝트가 맞는 파일만 조회할 때 잰다. ORIGIN_INDEX_DIR이 없으면(단독 호출) 탐색을 건너뛴다.
+ORIGIN_INDEX_DIR=""
+origin_index() {
+  local index="" files=()
+  [[ -n "$ORIGIN_INDEX_DIR" && -d "$ORIGIN_INDEX_DIR" ]] || return 0
+  index="$ORIGIN_INDEX_DIR/index.tsv"
+  if [[ ! -f "$index" ]]; then
+    shopt -s nullglob
+    files=("$HM_DATA_DIR"/events/*.jsonl)
+    shopt -u nullglob
+    if (( ${#files[@]} > 0 )); then
+      jq -Rr 'fromjson? | objects | select(.kind == "session" and (.project // "") != "" and (.cwd // "") != "")
+        | [.project, .cwd, (.src // "claude"), input_filename] | @tsv' "${files[@]}" 2>/dev/null \
+        | awk -F'\t' '!seen[$4]++' >"$index.tmp"
+    else
+      : >"$index.tmp"
+    fi
+    mv "$index.tmp" "$index"
+  fi
+  printf '%s\n' "$index"
+}
+
+origin_index_open() { ORIGIN_INDEX_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hm-batch-origin.XXXXXX" 2>/dev/null)" || ORIGIN_INDEX_DIR=""; }
+origin_index_close() {
+  [[ -z "$ORIGIN_INDEX_DIR" ]] || find "$ORIGIN_INDEX_DIR" -depth -delete 2>/dev/null || true
+  ORIGIN_INDEX_DIR=""
+}
+
+# 같은 batch에 이미 끝난 판정(실행·정책상 건너뜀·orphaned)이 있으면 command_trigger도 아무것도 하지 않는다.
+# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·failed·gave_up)만 넘긴다.
+batch_settled() { # $1=marker $2=batch_id
+  local result=""
+  [[ -f "$1" && -n "$2" ]] || return 1
+  result="$(jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null)"
+  case "$result" in
+    ""|no_harness|skipped|failed|gave_up) return 1 ;;
+  esac
+  return 0
+}
+
+batch_marker_result() { # $1=marker $2=batch_id
+  [[ -f "$1" ]] || return 0
+  jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null || true
+}
+
+# 지워진 무인 작업 clone 세션의 batch를 원본 프로젝트 큐로 합친다. 세션 기록의 project를 고쳐 다시 기록하면
+# harvest-queue의 adopt_moved_session이 대기 세션을 옮기고 빈 batch를 해산한다(backfill relabel과 같은 경로).
+merge_orphan_batch() { # $1=batch_file → 원본으로 옮긴 세션이 있으면 0
+  local batch="$1" ev="" cwd="" old="" origin="" tmp="" moved=1
+  while IFS= read -r ev; do
+    [[ -n "$ev" ]] || continue
+    [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
+    [[ -f "$ev" ]] || continue
+    IFS=$'\t' read -r old cwd <<<"$(jq -r 'select(.kind=="session" and (.project // "") != "" and (.cwd // "") != "") | [.project, .cwd] | @tsv' "$ev" 2>/dev/null | head -n 1)"
+    [[ -n "$cwd" && ! -d "$cwd" ]] || continue
+    origin="$(hm_auto_clone_project "$cwd")" || continue
+    origin="$(hm_nfc "$origin")"
+    [[ -n "$origin" && "$origin" != "$old" ]] || continue
+    tmp="$(mktemp "${ev%/*}/.relabel.XXXXXX")" || continue
+    if jq -c --arg p "$origin" 'if has("project") then .project = $p else . end' "$ev" >"$tmp" 2>/dev/null; then
+      touch -r "$ev" "$tmp"
+      mv "$tmp" "$ev"
+      "$DIR/harvest-queue.sh" record "$ev" >/dev/null 2>&1 || true
+      moved=0
+    else
+      find "$tmp" -maxdepth 0 -type f -delete 2>/dev/null || true
+    fi
+  done <<<"$(jq -r '.event_files[]?' "$batch" 2>/dev/null)"
+  return "$moved"
+}
+
+# batch_origin이 하네스 저장소를 못 찾았고 남은 경로도 없으면 고아다. 원본으로 합칠 수 있으면 합치고,
+# 아니면 같은 batch를 다시 훑지 않게 orphaned로 표시한다. batch와 세션은 지우지 않는다(#1053).
+settle_orphan() { # $1=batch_file $2=project $3=batch_id $4=cwd
+  local marker=""
+  merge_orphan_batch "$1" || true
+  [[ -f "$1" ]] || return 0
+  marker="$(attempt_marker "$2")"
+  mkdir -p "${marker%/*}"
+  jq -cn --arg b "$3" --arg at "$(now_iso)" \
+    '{batch_id:$b,at:$at,result:"orphaned",orphaned_at:$at,fails:0,auth_checked:true}' >"$marker"
+  log_skip "$2" "$3" orphaned "$4"
 }
 
 # 세션 종료 hook에 기대지 않고, backfill이 끝난 뒤 batch가 있는 프로젝트를 모두 확인한다.
@@ -298,18 +387,26 @@ command_sweep() {
 
 sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분석은 정기 sweep에만 둔다]
   local chain="${1:-}"
-  local batch="" status="" origin="" cwd="" src="" project=""
+  local batch="" status="" origin="" cwd="" src="" project="" batch_id=""
   shopt -s nullglob
   local batches=("$HM_DATA_DIR"/harvest-queue/*/analysis-batch.json)
   shopt -u nullglob
   (( ${#batches[@]} > 0 )) || { [[ -n "$chain" ]] || maybe_global_run; return 0; }
+  origin_index_open
   while IFS= read -r batch; do
+    [[ -f "$batch" ]] || continue
     status="$(jq -c '. + {has_analysis_batch:true}' "$batch" 2>/dev/null)" || continue
     project="$(jq -r '.project // empty' <<<"$status")"
     [[ -n "$project" ]] || continue
+    batch_id="$(jq -r '.batch_id // .created_at // empty' <<<"$status")"
+    batch_settled "$(attempt_marker "$project")" "$batch_id" && continue
     origin="$(batch_origin "$batch")"
     [[ -n "$origin" ]] || continue
     IFS=$'\t' read -r cwd src <<<"$origin"
+    if [[ ! -d "$cwd" ]]; then
+      settle_orphan "$batch" "$project" "$batch_id" "$cwd"
+      continue
+    fi
     # 이번 호출에서 실제로 띄웠을 때만 멈춘다. 지난 sweep에서 띄운 batch가 남아 있다고 멈추면
     # 그 뒤 프로젝트들은 차례가 오지 않는다.
     LAUNCHED_NOW=0
@@ -318,6 +415,7 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
   done < <(for batch in "${batches[@]}"; do
       printf '%s\t%s\n' "$(jq -r '.created_at // ""' "$batch" 2>/dev/null)" "$batch"
     done | sort | cut -f2-)
+  origin_index_close
   (( LAUNCHED_NOW == 1 )) || [[ -n "$chain" ]] || maybe_global_run
   return 0
 }
@@ -693,14 +791,14 @@ command_run() {
         # stream-json 출력은 도구 호출 진행 줄과 result만 남겨 로그에 쓴다(파일 내용·모델 문장은 디스크에 두지 않는다).
         # pipefail이라 종료 코드는 에이전트 쪽이 남는다. 에이전트를 끝내도 그 자식이 출력을 물고 살아 있으면 필터가
         # 끝나지 않아 실행 lock을 계속 쥐므로, 필터에도 시간 제한(에이전트 + 20초)을 둔다.
-        (cd "$work_dir" && hm_run_with_timeout "$((${HM_HARVEST_AUTO_TIMEOUT_MIN:-45} * 60))" \
+        (cd "$work_dir" && hm_account_pin_env "$repo_root" && hm_run_with_timeout "$((${HM_HARVEST_AUTO_TIMEOUT_MIN:-45} * 60))" \
           env HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 "${AGENT_CMD[@]}" 2>&1 \
           | hm_run_with_timeout "$((${HM_HARVEST_AUTO_TIMEOUT_MIN:-45} * 60 + 20))" \
             jq -R -c --unbuffered -f "$DIR/agent-progress.jq") </dev/null >"$log_file" 2>&1 || exit_code=$?
         # 아무것도 남기지 못한 실행의 0바이트 로그는 지운다(finished 기록의 log 경로는 그대로 둔다).
         find "$log_file" -maxdepth 0 -type f -empty -delete 2>/dev/null || true
       else
-        (cd "$work_dir" && hm_run_with_timeout "$((${HM_HARVEST_AUTO_TIMEOUT_MIN:-45} * 60))" \
+        (cd "$work_dir" && hm_account_pin_env "$repo_root" && hm_run_with_timeout "$((${HM_HARVEST_AUTO_TIMEOUT_MIN:-45} * 60))" \
           env HM_HARVEST_RUNNING=1 HM_INTERNAL_SESSION=1 AI_HARNESS_HEADLESS=1 "${AGENT_CMD[@]}") </dev/null >"$log_file" 2>&1 || exit_code=$?
       fi
       # 에이전트가 PR로 올린 커밋. 자동 병합 판정은 이 커밋을 기준으로 하고, 병합할 때 head가 같은지 다시 본다.
@@ -813,6 +911,85 @@ command_run() {
   fi
 }
 
+# 쌓인 고아 batch(orphaned 표시, 또는 작업 경로가 없고 하네스 저장소도 못 찾는 batch)를 정리한다(#1053).
+# 기본은 목록만 출력하고 파일을 바꾸지 않는다. --apply면 원본으로 되돌릴 수 있는 batch는 합치고, 나머지는
+# batch와 대기 세션을 $HM_DATA_DIR/harvest-orphans/<큐 키>-<시각>/로 옮긴다(지우지 않는다). 큐 seen/에 orphaned
+# 기록을 남겨 backfill이 같은 세션을 다시 기록해도 batch가 되살아나지 않게 한다.
+command_prune_orphans() {
+  local apply=0 batch="" qdir="" qkey="" project="" batch_id="" origin="" cwd="" src="" target="" found=0
+  case "${1:-}" in
+    "") ;;
+    --apply) apply=1 ;;
+    *) usage ;;
+  esac
+  shopt -s nullglob
+  local batches=("$HM_DATA_DIR"/harvest-queue/*/analysis-batch.json)
+  shopt -u nullglob
+  origin_index_open
+  for batch in "${batches[@]}"; do
+    qdir="${batch%/*}"
+    qkey="${qdir##*/}"
+    project="$(jq -r '.project // empty' "$batch" 2>/dev/null)"
+    [[ -n "$project" ]] || continue
+    batch_id="$(jq -r '.batch_id // .created_at // empty' "$batch" 2>/dev/null)"
+    cwd=""
+    target=""
+    if [[ "$(batch_marker_result "$(attempt_marker "$project")" "$batch_id")" != "orphaned" ]]; then
+      origin="$(batch_origin "$batch")"
+      [[ -n "$origin" ]] || continue
+      IFS=$'\t' read -r cwd src <<<"$origin"
+      [[ ! -d "$cwd" ]] || continue
+      if target="$(hm_auto_clone_project "$cwd")"; then
+        target="$(hm_nfc "$target")"
+        [[ "$target" != "$project" ]] || target=""
+      else
+        target=""
+      fi
+    fi
+    found=$((found + 1))
+    if [[ -n "$target" ]]; then
+      printf '%s\t%s\tmerge:%s\t%s\n' "$qkey" "$project" "$target" "$cwd"
+    else
+      printf '%s\t%s\torphaned\t%s\n' "$qkey" "$project" "$cwd"
+    fi
+    (( apply == 1 )) || continue
+    if [[ -n "$target" ]]; then
+      merge_orphan_batch "$batch" || true
+      [[ -f "$batch" ]] || continue
+    fi
+    move_orphan_queue "$qdir" "$project" "$batch_id"
+  done
+  origin_index_close
+  if (( found == 0 )); then
+    printf '고아 batch 없음\n' >&2
+  elif (( apply == 0 )); then
+    printf '%s개. 옮기려면 --apply\n' "$found" >&2
+  fi
+  return 0
+}
+
+move_orphan_queue() { # $1=qdir $2=project $3=batch_id
+  local qdir="$1" dest="" lock="" f="" name="" at=""
+  at="$(now_iso)"
+  dest="$HM_DATA_DIR/harvest-orphans/${qdir##*/}-$(date -u +%Y%m%dT%H%M%SZ)"
+  lock="$qdir/.queue-lock"
+  hm_acquire_lock "$lock" 50 || { printf '큐 lock 실패: %s\n' "$qdir" >&2; return 0; }
+  mkdir -p "$dest/sessions" "$qdir/seen"
+  shopt -s nullglob
+  for f in "$qdir"/sessions/*.json; do
+    name="${f##*/}"
+    [[ -f "$qdir/seen/$name" ]] || jq -c --arg at "$at" '. + {orphaned:true,orphaned_at:$at}' "$f" >"$qdir/seen/$name" 2>/dev/null \
+      || find "$qdir/seen/$name" -maxdepth 0 -type f -delete 2>/dev/null || true
+    mv "$f" "$dest/sessions/$name"
+  done
+  shopt -u nullglob
+  [[ ! -f "$qdir/notified-analysis-batch" ]] || mv "$qdir/notified-analysis-batch" "$dest/"
+  mv "$qdir/analysis-batch.json" "$dest/analysis-batch.json"
+  jq -cn --arg b "$3" --arg at "$at" \
+    '{batch_id:$b,at:$at,result:"orphaned",orphaned_at:$at,fails:0,auth_checked:true}' >"$(attempt_marker "$2")"
+  hm_release_lock "$lock"
+}
+
 command_runs() {
   local limit=20
   [[ "${1:-}" == "--limit" && "${2:-}" =~ ^[0-9]+$ ]] && limit="$2"
@@ -862,5 +1039,6 @@ case "$command" in
   run) [[ $# -eq 4 || $# -eq 5 ]] || usage; command_run "$@" ;;
   runs) command_runs "$@" ;;
   notify) command_notify ;;
+  prune-orphans) [[ $# -le 1 ]] || usage; command_prune_orphans "$@" ;;
   *) usage ;;
 esac

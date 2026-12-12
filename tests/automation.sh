@@ -464,6 +464,37 @@ mv "$DIGEST_FILE.orig" "$DIGEST_FILE"
 # (실측: LLM 정리가 2026-10-12부터 빈 입력을 받아 findings가 늘 0건)
 printf 'source "%s/scripts/lib.sh"\nprintf piped-input | hm_run_with_timeout 5 cat\n' "$ROOT" >"$TEST_TMP/timeout-stdin.sh"
 assert_eq "piped-input" "$(/bin/bash "$TEST_TMP/timeout-stdin.sh" </dev/null)" "hm_run_with_timeout passes piped stdin inside a script"
+# 감시 서브셸만 kill하면 그 foreground 자식 sleep이 PPID 1 고아로 남는다(#1044) — 정상 종료·시간 초과 두 경로 모두 남기지 않아야 한다.
+# 출력은 파일로 받는다(고아가 파이프를 쥐면 $(...)가 그 sleep까지 기다린다). 대상이 잠시 살아 있어야 경합 없이 재현된다.
+printf 'source "%s/scripts/lib.sh"\nhm_run_with_timeout 7341 sleep 0.3\necho $?\n' "$ROOT" >"$TEST_TMP/timeout-orphan-ok.sh"
+/bin/bash "$TEST_TMP/timeout-orphan-ok.sh" >"$TEST_TMP/timeout-orphan-ok.out" 2>&1 </dev/null
+assert_eq "0" "$(<"$TEST_TMP/timeout-orphan-ok.out")" "hm_run_with_timeout returns the command's exit code"
+for _ in $(seq 1 20); do pgrep -f 'sleep 7341' >/dev/null || break; sleep 0.1; done
+TIMEOUT_ORPHAN_OK="$(pgrep -fl 'sleep 7341' || true)"
+[ -z "$TIMEOUT_ORPHAN_OK" ] || { pkill -f 'sleep 7341' || true; fail "hm_run_with_timeout leaves no watchdog sleep behind after a normal exit (left: $TIMEOUT_ORPHAN_OK)"; }
+# 시간 초과 경로: 유예 sleep 10은 이름이 고유하지 않으므로 스크립트를 자체 프로세스 그룹에서 돌려 그 그룹의 잔여 sleep으로 판정한다.
+printf 'source "%s/scripts/lib.sh"\nps -o pgid= -p $$ | tr -d " " >"%s/timeout-orphan-slow.pgid"\nhm_run_with_timeout 1 sleep 7342\necho $?\n' \
+  "$ROOT" "$TEST_TMP" >"$TEST_TMP/timeout-orphan-slow.sh"
+perl -e 'setpgrp(0,0); exec @ARGV' /bin/bash "$TEST_TMP/timeout-orphan-slow.sh" >"$TEST_TMP/timeout-orphan-slow.out" 2>/dev/null </dev/null
+assert_eq "143" "$(<"$TEST_TMP/timeout-orphan-slow.out")" "hm_run_with_timeout reports 143 when the command is cut off"
+TIMEOUT_ORPHAN_PGID="$(<"$TEST_TMP/timeout-orphan-slow.pgid")"
+for _ in $(seq 1 20); do pgrep -g "$TIMEOUT_ORPHAN_PGID" sleep >/dev/null || break; sleep 0.1; done
+TIMEOUT_ORPHAN_SLOW="$(pgrep -g "$TIMEOUT_ORPHAN_PGID" -l sleep || true)"
+[ -z "$TIMEOUT_ORPHAN_SLOW" ] || { pkill -g "$TIMEOUT_ORPHAN_PGID" || true; pkill -f 'sleep 7342' || true; fail "hm_run_with_timeout leaves no grace sleep behind after a timeout (left: $TIMEOUT_ORPHAN_SLOW)"; }
+pass "hm_run_with_timeout leaves no orphan sleep after a normal exit or a timeout"
+# 감시 서브셸이 `sleep 10 &`와 `s=$!` 사이에 TERM을 받으면 $s가 이전 sleep이라 유예 sleep이 고아로 남는다(#1076).
+# 경합은 확률적(타임아웃당 약 5%)이라 한 번으로는 놓친다 — 20번 반복해 같은 프로세스 그룹의 잔여 sleep으로 판정한다.
+# shellcheck disable=SC2016
+printf 'source "%s/scripts/lib.sh"\nps -o pgid= -p $$ | tr -d " " >"%s/timeout-race.pgid"\nfor _ in $(seq 1 20); do hm_run_with_timeout 0.2 sleep 7344; echo $?; done\n' \
+  "$ROOT" "$TEST_TMP" >"$TEST_TMP/timeout-race.sh"
+perl -e 'setpgrp(0,0); exec @ARGV' /bin/bash "$TEST_TMP/timeout-race.sh" >"$TEST_TMP/timeout-race.out" 2>/dev/null </dev/null
+assert_eq "20" "$(grep -c '^143$' "$TEST_TMP/timeout-race.out")" "hm_run_with_timeout reports 143 on all 20 timeouts"
+assert_eq "20" "$(wc -l <"$TEST_TMP/timeout-race.out" | tr -d ' ')" "hm_run_with_timeout printed one exit code per timeout"
+TIMEOUT_RACE_PGID="$(<"$TEST_TMP/timeout-race.pgid")"
+for _ in $(seq 1 20); do pgrep -g "$TIMEOUT_RACE_PGID" sleep >/dev/null || break; sleep 0.1; done
+TIMEOUT_RACE_LEFT="$(pgrep -g "$TIMEOUT_RACE_PGID" -l sleep || true)"
+[ -z "$TIMEOUT_RACE_LEFT" ] || { pkill -g "$TIMEOUT_RACE_PGID" || true; pkill -f 'sleep 7344' || true; fail "hm_run_with_timeout leaves no grace sleep behind across 20 timeouts (left: $TIMEOUT_RACE_LEFT)"; }
+pass "hm_run_with_timeout leaves no grace sleep behind across 20 timeouts"
 HARNESS_METRICS_DIR="$DIGEST_DATA" HM_HARVEST_SESSION_THRESHOLD=0 HM_HARVEST_CORRECTION_THRESHOLD=0 \
   HM_HARVEST_ERROR_THRESHOLD=0 HM_HARVEST_GUARD_THRESHOLD=0 HM_HARVEST_PERMISSION_THRESHOLD=0 \
   HM_HARVEST_INSIGHT_THRESHOLD=2 HM_HARVEST_INSIGHT_SESSION_THRESHOLD=1 \

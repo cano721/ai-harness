@@ -84,6 +84,7 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
   - Brief: bug-fix Brief는 `impact`·`defensive_fix`·`data_origin`·`origin_action`(`fix_origin`|`followup`|`none`)·`followups`를 낸다. 러너는 빈 `impact`, 출처 없는 방어 수정, 근거 없는 `저장소 밖:`, 저장소 안 출처의 `none`, 빈 `followup`을 거부하고 다시 요청한다. 승인된 Brief의 `followups`는 시그니처 상태 `followups`로 옮긴다.
   - 결과 대응: 병합됨 → `verifying`, PR이 열리고 병합 전 → `pr_open`, 승인 대기(exit 10) → `awaiting_approval`, reproduce에서 사람 판단 → `skipped`(`not_reproducible`), 그 밖의 PR 없는 사람 판단 → `skipped`(`left_for_user`), 시작 뒤 실패·PR 없는 시간 초과 → `failed`. 실행 기록(`runs.jsonl`)의 `started`·`finished`와 시그니처에 러너 실행 ID(`runner_run`·`runner.run_id`)를 남긴다.
   - 승인 대기·미완료·멈춤으로 끝난 러너는 clone을 남긴다(이어 가기에 필요). 다음 `verify`가 러너 state를 LLM 없이 읽어 같은 대응표로 옮기고, 러너가 끝나면 clone을 지운다. 미완료 러너를 자동으로 `resume`하지는 않는다 — PR이 있으면 PR 상태 검증이 병합을 따라간다.
+  - 같은 에러로 새 러너 런을 띄우면(`retry`·`stale_attempt`·`regressed`·`reappeared`) 새 실행 ID가 정해진 즉시 이전 런을 닫는다: 실행 중이면 `stop`, 이어 `abandon --reason "superseded by <새 실행 ID>"`, 그 뒤 이전 clone을 지운다. 이미 끝난 런(`done`·`fix_list`·`abandoned`)은 건드리지 않는다. 정리 실패는 실행 로그에만 남기고 새 런을 막지 않는다.
   - 단계 `deploy`에서 러너 post_merge monitor가 이 시그니처를 track하면(실행 ID를 넘긴다) 시도 횟수를 다시 세지 않는다.
   - 러너가 run을 만들기 전에 끝나면(옛 러너의 `unknown option: --guard`, 시작 조건 불만족) 같은 clone에서 아래 headless 경로로 돌아간다.
 - **headless 경로**: 러너가 없으면 이 Skill을 `--auto`로 띄운다(아래).
