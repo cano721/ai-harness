@@ -232,7 +232,9 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 결정 답 resume이 exit 2(알 수 없는 id·아직 묻지 않은 결정·반영된 답) | `needs-decision` 유지, `decision_rejected` 기록 |
 | 러너가 `skipped:`(수용 기준 없음) | `needs-info`+코멘트 |
 | PR 없는 exit 30(러너 상태 `incomplete`)이고 러너가 근거와 함께 "이미 해결됨"(state `.resolution`: `already_resolved:true`, refs·검증 명령 각 1개 이상)을 남겼으며 모든 ref(커밋 SHA는 기준 브랜치의 조상, `경로:줄`은 기준 브랜치 트리에 있는 파일)가 확인됨 | `needs-review`(사유 `already_resolved`)+결론·근거·검증 결과 코멘트. 이슈는 자동으로 닫지 않으므로 사람이 확인 뒤 닫습니다 |
-| exit 2·30·40(위 경우 밖), 시간 상한, 예산 초과, PR 없는 exit 0, clone·fetch 실패 | `failed`+사유 코멘트, 자동 재시도 없음 |
+| 연결 오류: 런 없는 exit 2이고 worker 로그의 `cannot read the issue (adapter exit 3)` 줄에 연결 문구(`error connecting`·`Could not resolve host`·`Connection refused`·`Connection reset`·`timed out`), PR 없는 exit 20이고 러너 state `.publish.revert_check.error`(stale revert 확인용 fetch 실패), 3회 다시 해도 안 된 clone 실패(`clone_failed`)·이슈 fetch 실패(`fetch_failed`) | `queued`(사유 `network_retry`, 기록 `net_retries`·`retry_after`·`net_cause`), 코멘트 없음, 오늘 시작 수에서 뺌. clone을 지우고 `retry_after`(지금 + `HM_ISSUE_AUTO_NET_RETRY_MINUTES`, 기본 30분)가 지난 회차에 새 clone·새 런으로 다시 시도. 그 전 회차는 이벤트 없이 건너뜀 |
+| 연결 오류 재시도를 `HM_ISSUE_AUTO_NET_RETRY_MAX`(기본 3)번 한 뒤 또 연결 오류 | `failed`(사유 `network_retry_exhausted`)+재시도 횟수·`harness:retry` 안내 코멘트. `harness:retry`로 다시 넣으면 횟수를 0부터 셈. `HM_ISSUE_AUTO_NET_RETRY_MAX=0`이면 재시도 없이 아래 행처럼 `failed` |
+| exit 2·30·40(위 경우 밖, 연결 문구 없는 어댑터 exit 3 포함), 시간 상한, 예산 초과, PR 없는 exit 0 | `failed`+사유 코멘트, 자동 재시도 없음 |
 | 사용량 한도·로그인 만료 | 실패로 세지 않고 `queued`로 되돌림, 오늘 시작 수에서 뺌 |
 
 상태 라벨 이름은 이슈 소스 설정의 `state_labels`(`{<상태>: <라벨>}`)로 바꿀 수 있습니다. 지정하지 않은 상태는 `harness:<상태>`이고, 어댑터는 상태를 바꿀 때 8개 상태 각각의 매핑 이름과 `harness:<상태>` 이름을 모두 뗍니다(매핑을 바꾼 뒤에도 옛 라벨이 남지 않게). 큐는 두 이름을 모두 상태로 읽습니다.

@@ -1232,4 +1232,84 @@ assert_eq 2 "$b_runs" "second round runs issue-auto run again"
 assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
 pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
 
+
+# N1(#1120) 이슈 어댑터 연결 오류(start가 런 없이 exit 2, 로그에 'cannot read the issue (adapter exit 3)' + 연결 문구)는
+# failed 대신 queued로 되돌린다: 기록 network_retry·net_retries 1·net_cause·미래의 retry_after, 라벨 queued, 코멘트 없음, finished requeued.
+ia_reset
+ia_mode '{"early":"start --issue 401: cannot read the issue (adapter exit 3): error connecting to api.github.com","exit":2}'
+ia_issue 401 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|1|adapter_unreachable" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)|\(.net_cause)"')" "adapter connection error is requeued"
+assert_eq true "$(ia_rec 401 '.retry_after | fromdateiso8601 > now')" "retry_after is in the future"
+assert_eq "null|null|null" "$(ia_rec 401 '| "\(.run_id)|\(.clone)|\(.resume_args)"')" "a network retry starts a fresh run"
+assert_eq '["harness:queued"]' "$(ia_labels 401)" "network retry keeps the queued label"
+assert_eq "" "$(cat "$IA_STUB/comments.log")" "network retry posts no comment"
+n1_fin="$(jq -c 'select(.event == "finished" and .issue == "acme#401")' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq "requeued|network_retry|true|adapter_unreachable|1" "$(jq -r '"\(.outcome)|\(.reason)|\(.requeued)|\(.net_cause)|\(.net_retry)"' <<<"$n1_fin")" "finished event records the network retry"
+assert_eq true "$(jq -r '.retry_after | fromdateiso8601 > now' <<<"$n1_fin")" "finished event carries retry_after"
+pass "issue-auto requeues an adapter connection error"
+
+# N2(#1120) retry_after 전(기본 30분)인 회차는 그 이슈를 띄우지 않는다. skipped 이벤트도 쌓지 않는다.
+n2_starts="$(ia_starts)"
+n2_events="$(wc -l <"$IA_DATA/issue-auto/runs.jsonl" | tr -d ' ')"
+ia run >/dev/null 2>&1
+assert_eq "$n2_starts" "$(ia_starts)" "the runner is not called before retry_after"
+assert_eq queued "$(ia_rec 401 .status)" "the record stays queued before retry_after"
+assert_eq 0 "$(tail -n +"$((n2_events + 1))" "$IA_DATA/issue-auto/runs.jsonl" | jq -s '[.[] | select(.event == "skipped" and .issue == "acme#401")] | length')" "waiting for retry_after leaves no skipped event"
+pass "issue-auto waits for retry_after before retrying"
+
+# N3(#1120) 간격 0이면 다음 회차에 다시 시도한다. 상한(3회)까지 queued로 net_retries가 늘고, 4번째 연결 오류는
+# failed(network_retry_exhausted) + 재시도 횟수 코멘트 + finished net_retries다.
+ia_conf 'HM_ISSUE_AUTO_NET_RETRY_MINUTES=0'
+# N1이 잡은 retry_after(30분 뒤)를 과거로 돌린다 — 이후 회차는 간격 0으로 잡힌다.
+jq '.issues["acme#401"].retry_after = "2020-01-01T00:00:00Z"' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/ia-state" \
+  && mv "$TEST_TMP/ia-state" "$IA_DATA/issue-auto/state.json"
+for want in 2 3; do
+  ia run >/dev/null 2>&1
+  assert_eq "queued|network_retry|$want" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)"')" "network retry $want stays queued"
+done
+ia run >/dev/null 2>&1
+assert_eq "failed|network_retry_exhausted|3" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)"')" "the fourth connection error is failed"
+assert_eq '["harness:failed"]' "$(ia_labels 401)" "exhausted network retry has the failed label"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "연결 오류로 3회 자동 재시도했지만 실패했습니다" "the failed comment names the retry count"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the failed comment keeps the retry guide"
+assert_eq "failed|network_retry_exhausted|adapter_unreachable|3" "$(jq -r 'select(.event == "finished" and .issue == "acme#401") | "\(.outcome)|\(.reason)|\(.net_cause)|\(.net_retries)"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "finished event records the exhausted retries"
+assert_eq 4 "$(ia_starts)" "one first run and three network retries"
+pass "issue-auto stops network retries at the limit"
+
+# N6(#1120) 사람이 harness:retry로 다시 넣으면 연결 오류 재시도 횟수를 0부터 센다.
+ia_edit_issue 401 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq "needs-review|null|null|null" "$(ia_rec 401 '| "\(.status)|\(.net_retries)|\(.retry_after)|\(.net_cause)"')" "a human retry resets the network retry count"
+pass "issue-auto human retry resets network retries"
+
+# N4(#1120) PR 없는 exit 20이 stale revert 확인용 fetch 실패(.publish.revert_check.error)면 needs-decision이 아니라
+# 연결 오류 재시도다. clone은 남기지 않는다.
+ia_reset
+ia_mode '{"exit":20,"status":"publish_failed","revert_error":"cannot read origin/develop to check for stale reverts"}'
+ia_issue 402 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|revert_fetch_failed|null" "$(ia_rec 402 '| "\(.status)|\(.reason)|\(.net_cause)|\(.clone)"')" "revert fetch failure is a network retry"
+assert_eq '["harness:queued"]' "$(ia_labels 402)" "revert fetch failure keeps the queued label"
+assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "revert fetch retry leaves no clone"
+pass "issue-auto requeues a stale revert fetch failure"
+
+# N5(#1120) 연결 문구가 없는 어댑터 exit 3(이슈 없음 등)은 지금처럼 failed다.
+ia_reset
+ia_mode '{"early":"start --issue 403: cannot read the issue (adapter exit 3): issue not found","exit":2}'
+ia_issue 403 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_2|null" "$(ia_rec 403 '| "\(.status)|\(.reason)|\(.net_retries)"')" "a non-network adapter error is failed"
+pass "issue-auto keeps non-network adapter errors failed"
+
+# N7(#1120) HM_ISSUE_AUTO_NET_RETRY_MAX=0이면 재시도를 끈다 — 연결 오류도 failed다.
+ia_reset
+ia_conf 'HM_ISSUE_AUTO_NET_RETRY_MAX=0'
+ia_mode '{"early":"start --issue 404: cannot read the issue (adapter exit 3): error connecting to api.github.com","exit":2}'
+ia_issue 404 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_2|null" "$(ia_rec 404 '| "\(.status)|\(.reason)|\(.net_retries)"')" "network retry off keeps the failure"
+pass "issue-auto network retry can be turned off"
+
 finish_tests

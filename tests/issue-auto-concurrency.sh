@@ -238,7 +238,9 @@ chmod +x "$CLONE_SHIM/git"
 ia_shim() { PATH="$CLONE_SHIM:$PATH" ia "$@"; }
 
 # AC2(#1118) clone이 계속 실패하면 worker 로그에 git stderr 원문과 '작업 디렉토리 생성 실패' 줄이 남고 reason은 clone_failed다.
+# 연결 오류 재시도(#1120)를 끄고 본다 — 켜져 있으면 reason은 network_retry다(AC4).
 ia_reset
+ia_conf 'HM_ISSUE_AUTO_NET_RETRY_MAX=0'
 ia_issue 41 alice "" "$ACC"
 echo always >"$IA_STUB/clone-fail"
 ia_shim run >/dev/null 2>&1
@@ -273,5 +275,16 @@ assert_eq 1 "$(ia_starts)" "the runner starts after a retried clone"
 assert_eq 0 "$(ev_count finished clone_failed)" "a transient clone failure is not clone_failed"
 assert_contains "$(cat "$(ia_rec 41 .log)")" "fatal: shim clone race #1118" "the retried clone error stays in the log"
 pass "issue-auto worker retries a transient clone failure"
+
+
+# AC4(#1120) 재시도 3회 뒤에도 clone이 실패하면(기본 설정) failed가 아니라 연결 오류 재시도로 queued에 되돌린다.
+ia_reset
+ia_issue 41 alice "" "$ACC"
+echo always >"$IA_STUB/clone-fail"
+ia_shim run >/dev/null 2>&1
+assert_eq "queued|network_retry|clone_failed|1" "$(ia_rec 41 '| "\(.status)|\(.reason)|\(.net_cause)|\(.net_retries)"')" "a clone that keeps failing is a network retry"
+assert_eq 1 "$(ev_count finished network_retry acme#41)" "finished records the network retry"
+assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "a requeued clone failure leaves no work dir"
+pass "issue-auto requeues a clone failure as a network retry"
 
 finish_tests

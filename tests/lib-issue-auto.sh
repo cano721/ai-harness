@@ -102,6 +102,8 @@ done
 issue() { [[ -z "$ref" ]] || bash "$HM_PLUGIN_ROOT/scripts/issue-source.sh" "$@" >/dev/null 2>&1 || true; }
 trace() { [[ -z "$ref" ]] || jq -c --arg n "$ref" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json" >>"$IA_STUB/label-trace.log"; }
 if [[ "$(mode skipped)" == true ]]; then echo "skipped: issue $ref has no acceptance criteria (unattended run)" >&2; exit 0; fi
+# early: 런을 만들기 전에 stderr로 그 문구를 내고 exit 값으로 끝난다(이슈를 읽지 못한 start 등, #1120).
+if [[ -n "$(mode early)" ]]; then mode early >&2; exit "$(mode exit)"; fi
 id="${rid:-r$$}"; run="$IA_STUB/runs/$id"; mkdir -p "$run"
 printf '[00:00:00] run %s · progress: %s/progress.log · follow with: bash x\n' "$id" "$run"
 trace
@@ -122,9 +124,11 @@ if [[ -n "$pr" ]]; then issue set_state "$ref" pr-open; trace; fi
 if [[ "$(mode commit)" == true ]]; then echo y >c.txt; git add c.txt && git commit -qm c; fi
 comment=""
 if [[ -n "$(mode comment)" ]]; then comment="$run/report.comment.md"; mode comment >"$comment"; fi
-jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" \
+# revert_error: publish의 stale revert 확인이 기준 브랜치를 읽지 못했을 때 남기는 .publish.revert_check.error(#1120).
+jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" --arg rv "$(mode revert_error)" \
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
-    + (if $acc == null then {} else {issue:{acceptance:$acc}} end)' >"$run/state.json"
+    + (if $acc == null then {} else {issue:{acceptance:$acc}} end)
+    + (if $rv == "" then {} else {publish:((if $pr == "" then {} else {pr_url:$pr} end) + {revert_check:{base:"develop", error:$rv}})} end)' >"$run/state.json"
 # resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
 if [[ -n "$(mode resolution)" ]]; then
   jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
@@ -162,6 +166,7 @@ ia() {
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
     -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
+    -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
