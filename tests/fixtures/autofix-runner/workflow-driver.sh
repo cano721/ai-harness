@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016  # write에 넘기는 작은따옴표 인자는 jq 식이다($pr는 jq 변수)
 # autofix-runner 영역의 가짜 프로젝트 러너. 받은 인자·환경·후보·guard를 $AF_STUB에 남기고,
-# FAKE_RUNNER_MODE(pr·merged·approval·norepro·decision·fail30·fail40·tracked·old)대로 state.json과 exit를 낸다.
+# FAKE_RUNNER_MODE(pr·merged·approval·waitdec·norepro·decision·fail30·fail40·tracked·old)대로 state.json과 exit를 낸다.
 set -uo pipefail
 cmd="${1:-}"
 shift || true
@@ -58,6 +58,7 @@ case "$mode" in
   pr) write '{status:"done", publish:{pr_url:$pr, branch:"fix/x"}}'; exit 0 ;;
   merged) write '{status:"done", publish:{pr_url:$pr, branch:"fix/x"}, merge:{commit:"abc1234", merged_at:"2026-12-01T00:00:00Z"}}'; exit 0 ;;
   approval) write '{status:"waiting_approval", node:"approval"}'; exit 10 ;;
+  waitdec) write '{status:"waiting_decision", node:"brief"}'; exit 10 ;;
   norepro) write '{status:"user_decision", node:"user_decision", history:[{from:"triage",to:"reproduce"},{from:"reproduce",to:"user_decision"}]}'; exit 20 ;;
   decision) write '{status:"user_decision", node:"user_decision", history:[{from:"review",to:"repair"},{from:"repair",to:"user_decision"}]}'; exit 20 ;;
   fail30) write '{status:"incomplete", node:"fix", message:"fix session failed"}'; exit 30 ;;

@@ -33,7 +33,7 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 | 상태 | 뜻 |
 |---|---|
 | `pr_open` | PR이 열려 있다(headless는 draft, 러너 경로는 draft 아님). 병합을 기다린다 |
-| `awaiting_approval` | 러너 경로에서 러너가 수정 계획(Brief) 승인을 기다린다 — 사람 판단. 보드 러너 카드의 `workflow-driver.sh approve --run <id>`(또는 대화의 "승인" 뒤 `resume`)로 잇는다. 이 상태인 동안 같은 에러를 다시 시작하지 않는다 |
+| `awaiting_approval` | 러너 경로에서 러너가 수정 계획(Brief) 승인 또는 Brief가 연 결정(`waiting_decision`)을 기다린다 — 사람 판단. 승인 대기는 보드 러너 카드의 `workflow-driver.sh approve --run <id>`(또는 대화의 "승인" 뒤 `resume`)로, 결정 대기는 `workflow-driver.sh resume --run <id> --decide ...`로 잇는다. 이 상태인 동안 같은 에러를 다시 시작하지 않는다 |
 | `verifying` | 병합됨. 배포 반영 → 유예 → 관찰 창 동안 같은 에러가 다시 나오는지 본다 |
 | `resolved` | 관찰 창 내내 재발 없음 — 해결 확인 |
 | `regressed` | 배포 뒤에도 같은 에러가 나왔다. 다음 정기 실행이 지난 PR과 재발 근거를 넘겨 다시 고친다 |
@@ -82,8 +82,8 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 - **러너 경로**: clone에 `.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`이 있으면 `workflow-driver.sh start --workflow bug-fix --runtime claude --request "<에러 요약>" --monitor-error <후보 파일> --guard <권한 경계 파일>`로 고친다. 그래프가 review를 publish 앞에 강제하고, 리뷰 finding은 그래프 수리 한도 안에서 고치며 넘으면 사람에게 넘긴다. 후보·권한 경계 파일은 clone 밖(`~/.ai-harness/autofix/pending/`)에 둔다.
   - 권한 경계(`--guard`): 노드 세션의 Bash는 headless와 같은 목록(빌드·테스트 도구, `HM_AUTOFIX_BASH_ALLOW`, 좁은 git — push는 `fix/*`만)에 CI 조회용 `gh pr view|checks`·`gh run view|list`와 origin에 고정된 PR 도구(`open-pr.sh`)만 더한다. PR 도구는 draft가 아닌 PR 생성(`--ready`)과 조회(`--list-open`·`--status`·`--check`)만 허용한다 — 러너 merge 노드는 draft PR을 병합하지 않기 때문이다. `gh pr create`·`gh pr merge`는 없고, `--repo`·`-R`로 다른 저장소를 겨눈 gh는 막는다. 모니터링 자격증명은 노드 세션 환경에서 지우고, 하네스 데이터 디렉토리·러너 실행 디렉토리 쓰기와 자격증명 파일 읽기는 막는다. 러너는 이 값을 실행 state에 두어 `resume`·`approve`·`revise`도 같은 제한을 쓰고, 끄는 옵션은 없다. 러너가 직접 돌리는 Brief의 검사 명령도 같은 Bash 목록 안이어야 하며, 밖이면 정책 승인 없이 사람의 승인을 기다린다(`awaiting_approval`).
   - Brief: bug-fix Brief는 `impact`·`defensive_fix`·`data_origin`·`origin_action`(`fix_origin`|`followup`|`none`)·`followups`를 낸다. 러너는 빈 `impact`, 출처 없는 방어 수정, 근거 없는 `저장소 밖:`, 저장소 안 출처의 `none`, 빈 `followup`을 거부하고 다시 요청한다. 승인된 Brief의 `followups`는 시그니처 상태 `followups`로 옮긴다.
-  - 결과 대응: 병합됨 → `verifying`, PR이 열리고 병합 전 → `pr_open`, 승인 대기(exit 10) → `awaiting_approval`, reproduce에서 사람 판단 → `skipped`(`not_reproducible`), 그 밖의 PR 없는 사람 판단 → `skipped`(`left_for_user`), 시작 뒤 실패·PR 없는 시간 초과 → `failed`. 실행 기록(`runs.jsonl`)의 `started`·`finished`와 시그니처에 러너 실행 ID(`runner_run`·`runner.run_id`)를 남긴다.
-  - 승인 대기·미완료·멈춤으로 끝난 러너는 clone을 남긴다(이어 가기에 필요). 다음 `verify`가 러너 state를 LLM 없이 읽어 같은 대응표로 옮기고, 러너가 끝나면 clone을 지운다. 미완료 러너를 자동으로 `resume`하지는 않는다 — PR이 있으면 PR 상태 검증이 병합을 따라간다.
+  - 결과 대응: 병합됨 → `verifying`, PR이 열리고 병합 전 → `pr_open`, 승인 대기·결정 대기(exit 10, `waiting_approval`·`waiting_decision`) → `awaiting_approval`, reproduce에서 사람 판단 → `skipped`(`not_reproducible`), 그 밖의 PR 없는 사람 판단 → `skipped`(`left_for_user`), 시작 뒤 실패·PR 없는 시간 초과 → `failed`. 실행 기록(`runs.jsonl`)의 `started`·`finished`와 시그니처에 러너 실행 ID(`runner_run`·`runner.run_id`)를 남긴다.
+  - 승인 대기·결정 대기·미완료·멈춤으로 끝난 러너는 clone을 남긴다(이어 가기에 필요). 다음 `verify`가 러너 state를 LLM 없이 읽어 같은 대응표로 옮기고, 러너가 끝나면 clone을 지운다. 미완료 러너를 자동으로 `resume`하지는 않는다 — PR이 있으면 PR 상태 검증이 병합을 따라간다.
   - 같은 에러로 새 러너 런을 띄우면(`retry`·`stale_attempt`·`regressed`·`reappeared`) 새 실행 ID가 정해진 즉시 이전 런을 닫는다: 실행 중이면 `stop`, 이어 `abandon --reason "superseded by <새 실행 ID>"`, 그 뒤 이전 clone을 지운다. 이미 끝난 런(`done`·`fix_list`·`abandoned`)은 건드리지 않는다. 정리 실패는 실행 로그에만 남기고 새 런을 막지 않는다.
   - 단계 `deploy`에서 러너 post_merge monitor가 이 시그니처를 track하면(실행 ID를 넘긴다) 시도 횟수를 다시 세지 않는다.
   - 러너가 run을 만들기 전에 끝나면(옛 러너의 `unknown option: --guard`, 시작 조건 불만족) 같은 clone에서 아래 headless 경로로 돌아간다.

@@ -96,6 +96,7 @@ ar_case merged "verifying||1|0" "a runner merge is verifying"
 assert_eq "abc1234|2026-12-01T00:00:00Z|https://github.com/acme/svc/pull/77" "$(jq -r '.signatures["sentry:101"] | "\(.merge_commit)|\(.merged_at)|\(.pr)"' "$AF_DATA/autofix/p-af-svc/state.json")" "the merge commit, time and PR are recorded"
 assert_eq "null" "$(jq -c '.signatures["sentry:101"].deployed_at' "$AF_DATA/autofix/p-af-svc/state.json")" "with a deploy branch the deploy is still to be observed"
 ar_case approval "awaiting_approval||1|0" "a runner waiting for approval is awaiting_approval"
+ar_case waitdec "awaiting_approval||1|0" "#1034: a runner waiting for a decision (exit 10) is awaiting_approval, not failed"
 ar_case norepro "skipped|not_reproducible|0|0" "reproduce → user_decision is not_reproducible"
 ar_case decision "skipped|left_for_user|0|0" "another user_decision without a PR is left_for_user"
 ar_case fail30 "failed||0|1" "an incomplete runner without a PR is failed"
@@ -238,5 +239,26 @@ assert_eq "done" "$(jq -r '.status' "$AR2_OLD_STATE")" "a finished previous run 
 assert_not_file "$AF_STUB/runner-calls"
 assert_eq "awaiting_approval" "$(af_sig '.status')" "the new run proceeds as usual"
 pass "#1035: a finished previous run is left alone"
+
+# #1034: 러너는 waiting_approval·waiting_decision 모두 exit 10을 낸다. exit 코드 없이 state.json만 보는 verify 경로에서도
+# waiting_decision은 승인 대기로 분류하고(fail·재시도 후보 아님) clone을 남겨야 한다.
+af_reset
+FAKE_RUNNER_MODE=approval af_auto sweep
+AR3_CLONE="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
+AR3_STATE="$(jq -r '.signatures["sentry:101"].runner.state' "$AF_DATA/autofix/p-af-svc/state.json")"
+jq '.status = "waiting_decision" | .node = "brief"' "$AR3_STATE" >"$AR3_STATE.tmp" && mv "$AR3_STATE.tmp" "$AR3_STATE"
+af_auto verify
+assert_eq "awaiting_approval|0" "$(af_sig '"\(.status)|\(.fails // 0)"')" "#1034: verify keeps a waiting_decision run awaiting_approval without a fail"
+if [[ "$(af_sig '.last_reason // ""')" == runner_waiting_decision ]]; then fail "#1034: waiting_decision is not the failure reason runner_waiting_decision"; fi
+if af_auto candidates --project af-svc | grep -q '"sentry:101"'; then fail "#1034: a waiting_decision run is not a retry candidate"; fi
+[[ -d "$AR3_CLONE/.git" ]] || fail "#1034: verify keeps the clone of a waiting_decision run ($AR3_CLONE)"
+pass "#1034: verify treats a waiting_decision runner state as awaiting_approval and keeps its clone"
+
+# #1034: start 경로(exit 10 + waiting_decision)도 시그니처는 승인 대기이고 clone(runner.repo)이 남아야 한다.
+af_reset
+FAKE_RUNNER_MODE=waitdec af_auto sweep
+AR4_CLONE="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
+[[ -n "$AR4_CLONE" && -d "$AR4_CLONE/.git" ]] || fail "#1034: the start path keeps the clone of a waiting_decision run ($AR4_CLONE)"
+pass "#1034: the start path keeps the clone of a waiting_decision run"
 
 finish_tests
