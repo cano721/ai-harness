@@ -24,7 +24,7 @@
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "bf7ad92de5bbf36ee2c78d98d6774bc5485f9da6a4a33e5bc10eb41f0c4cb59a",
+      "content_sha256": "4fa910ce4bc332836e02809ae7e1e1ed003d9a3e75b4f2168d02c7d1e6b23a81",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -40,12 +40,12 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "f052ed2e342e6fc930184fda4dc813ed3922b42efce6429467ce706f05b1bfd0",
+      "content_sha256": "e1a872b03dfd9ede0c3236e7a6cdd19f3bd95e1be17b381ab1075ac2139df08c",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "c13b6e0068d14bca268d8cc507cbd6df9efb804e87ca030eff263916435e4bd1",
+      "content_sha256": "77444fc267ef23eef4ebf3c94b914818cbbc4f72344b6e91f8a6d8151e77246b",
       "template_version": "0.127.0",
       "renderer": 1
     },
@@ -55,12 +55,12 @@
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "80cfddfcf0e9c9ad24bc6622e8f883690b013702b1824ad0fbf0f8f9978dff3a",
+      "content_sha256": "64515d6f0638680683aa709e6081774cad21a72587cb8639724a1e64f717e860",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "34f56e6792b0dc41a50ce5fc3d9bf660fe0cb17370262b6bb0ad2ea1c2273ac8",
+      "content_sha256": "1c3d688b29490a67dbb239a066986a8d98060c7d57f655a8d4805368fc8ea2c6",
       "template_version": "0.127.0",
       "renderer": 1
     },
