@@ -37,6 +37,9 @@
 #     승인 전에 거부해 한도까지 다시 요청한다. brief.md(곧 PR 본문)에 데이터 출처·영향·후속 조치 절이 붙는다.
 #     manifest에 product_repo가 있는 feature·bug-fix 런(#1004)은 러너가 기획 저장소의 읽을 브랜치·커밋을 정하고 Brief에 policy_refs를 받는다.
 #     빈 절은 승인 전에 다시 요청하고, review는 "## 근거 정책" 절과 diff의 값을 대조하며, 정책 변경 제안은 PR 본문 절로 옮긴다.
+#     ux_writing 규칙(manifest 키 또는 .ai-harness/docs/ux-writing.md)이 있는 화면 없는 저장소의 feature·bug-fix review(#1005)는
+#     러너가 ux-writing-lint.py check --diff <start_head>를 먼저 돌려 결정적 위반을 blocking finding으로 합치고, 결과(또는 미채점)를
+#     상태 .ux_writing과 PR 본문 "## UX 라이팅 점검" 절에 남긴다. stacks에 ui가 있거나 ui_scenarios가 있는 런은 ui_review 몫이라 건너뛴다.
 #     원인 위치 cause_location(production|tests, #699)도 필수다. tests로 적었고 regression 노드의 변경이 모두 tests/** 안이면
 #     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
@@ -3085,7 +3088,7 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안)
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검)
   local sec
   {
     if [[ "$2" == github ]]; then
@@ -3098,14 +3101,64 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
       sec="$(brief_section "$sec")"
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
     done
-    sec="$(policy_proposals_section)"
-    [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    for sec in "$(policy_proposals_section)" "$(ux_writing_section)"; do
+      [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
+    done
   } >"$RUN/pr-body.md"
 }
 # review가 낸 정책 변경 제안(#1004)을 "## 정책 변경 제안" 절로. product_repo가 없거나 제안이 없으면 빈 값이고 jq를 띄우지 않는다.
 policy_proposals_section() {
   [[ "$PRODUCT_JSON" != null ]] || return 0
   state '(.policy_proposals // []) | if length == 0 then "" else "## 정책 변경 제안\n\n" + (map("- " + .) | join("\n")) end'
+}
+# review의 UX 라이팅 점검 결과(#1005)를 "## UX 라이팅 점검" 절로. 규칙이 없는 저장소는 jq를 띄우지 않고, 점검이 돌지 않은 런은 빈 값이다.
+ux_writing_section() {
+  ux_writing_configured || return 0
+  state '.ux_writing // empty | "## UX 라이팅 점검\n\n" + if .scored then "결정적 위반 \(.violations)건 (규칙 문서 \(.doc))" else "미채점: \(.reason)" end'
+}
+
+# UX 라이팅 결정적 점검(#1005): ux_writing 규칙이 있는 화면 없는 저장소의 feature·bug-fix review가 agent review 전에
+# ux-writing-lint.py check --diff <start_head>를 돌리고, 위반을 blocking finding으로 합친다. 화면 저장소(stacks에 ui)와
+# 화면 시나리오가 있는 런은 ui_review(design-audit 문구 축)가 문구를 보므로 건너뛴다. 린터가 없거나 실패해도 런을 막지 않고 미채점으로 남긴다.
+UX_WRITING_REVIEW_RULE="UX writing: the driver already ran ux-writing-lint.py check on this diff and recorded each deterministic violation (glossary, forbidden expressions, sentence ending) as a blocking finding that starts with ux-writing:. Do not raise those violations again."
+ux_writing_configured() { # → 0: 저장소가 ux_writing을 쓴다(기본 문서 또는 manifest의 ux_writing 키). jq·python을 띄우지 않는 판정이다
+  [[ -f "$REPO/.ai-harness/docs/ux-writing.md" ]] && return 0
+  [[ -f "$REPO/.ai-harness/harness.json" ]] && grep -q '"ux_writing"[[:space:]]*:' "$REPO/.ai-harness/harness.json"
+}
+UXW_JSON=""
+ux_writing_review() { # start-head ui-scenario-count label → UXW_JSON({f: finding 배열, st: 상태 .ux_writing}, 점검하지 않으면 빈 값)
+  local start="$1" root lint out="$RUN/ux-writing-$3.json" err="$RUN/ux-writing-$3.err" rc=0 reason=""
+  UXW_JSON=""
+  [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || return 0
+  if ! ux_writing_configured; then
+    log "ux-writing: no UX writing rules (ux_writing or .ai-harness/docs/ux-writing.md); the review copy check is skipped"
+    return 0
+  fi
+  if [[ "$2" -gt 0 ]] || [[ "$(jq -r '(.stacks // []) | arrays | index("ui") != null' "$REPO/.ai-harness/harness.json" 2>/dev/null)" == true ]]; then
+    log "ux-writing: screen changes go through ui_review, which checks the copy; the review copy check is skipped"
+    return 0
+  fi
+  root="$(plugin_root)"
+  lint="$root/scripts/ux-writing-lint.py"
+  if [[ -z "$root" || ! -f "$lint" ]]; then
+    reason="ux-writing-lint.py not found (plugin root: ${root:-unknown})"
+  elif ! command -v python3 >/dev/null 2>&1; then
+    reason="python3 not found"
+  else
+    [[ "$start" != none ]] || start=""
+    python3 "$lint" check --diff ${start:+"$start"} --json --root "$REPO" >"$out" 2>"$err" </dev/null || rc=$?
+    case "$rc" in
+      0|1|3)
+        UXW_JSON="$(jq -c --arg s "${start:-HEAD}" 'if .scored then
+            {f: [.findings[] | "ux-writing: \(.where) \"\(.text)\"\(if .fix == "" then "" else " → \(.fix)" end) (\(.rule)) (evidence: ux-writing-lint.py check --diff \($s))"],
+             st: {scored: true, violations: (.findings | length), reason: "", doc: .doc}}
+          else {f: [], st: {scored: false, violations: 0, reason: (.reason | sub("^미채점: "; "")), doc: (.doc // "")}} end' "$out" 2>/dev/null)" \
+          || reason="ux-writing-lint.py output is not JSON (see $out)" ;;
+      *) reason="ux-writing-lint.py exited $rc: $(grep -v '^[[:space:]]*$' "$err" | tail -n 1 | cut -c1-200)" ;;
+    esac
+  fi
+  [[ -z "$reason" ]] || UXW_JSON="$(jq -cn --arg r "$reason" '{f: [], st: {scored: false, violations: 0, reason: $r, doc: ""}}')"
+  log "ux-writing: $(jq -r '.st | if .scored then "\(.violations) deterministic violation(s) (\(.doc))" else "not scored: \(.reason)" end' <<<"$UXW_JSON")"
 }
 # PR을 찾거나 만든 뒤 호스트가 답한 대상 브랜치(destination)를 PUB_PR_DEST에 둔다(#957). 모르면 빈 값이다(pr_tool이 base를 주지 않은 경우 등).
 # pr_tool(scripts/open-pr.sh)의 --list-open은 {url, head}만 낸다 — 대상은 --status의 base로 읽는다. 읽지 못하면 미검증으로 둔다.
@@ -3259,14 +3312,15 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
     step=commit
     [[ -z "$squash" ]] || step=squash
     printf '%s\n' "$pub_msg" >"$RUN/publish-commit.txt"
-    # direct는 PR이 없으므로 원문 근거 재진술·근거 정책·결정 사항·결정 기록·검증하지 못한 증거(·정책 변경 제안)를 커밋 메시지 본문에 남긴다.
+    # direct는 PR이 없으므로 원문 근거 재진술·근거 정책·결정 사항·결정 기록·검증하지 못한 증거(·정책 변경 제안·UX 라이팅 점검)를 커밋 메시지 본문에 남긴다.
     if [[ "$policy" == direct ]]; then
       for sec in "원문 근거 재진술" "근거 정책" "결정 사항" "결정 기록" "디자인 시안" "검증하지 못한 증거"; do
         sec="$(brief_section "$sec")"
         [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
       done
-      sec="$(policy_proposals_section)"
-      [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
+      for sec in "$(policy_proposals_section)" "$(ux_writing_section)"; do
+        [[ -z "$sec" || "$pub_msg" == *"$sec"* ]] || decisions+=$'\n'"$sec"$'\n'
+      done
       [[ -z "$decisions" ]] || printf '%s' "$decisions" >>"$RUN/publish-commit.txt"
     fi
     [[ -z "$dirty" ]] || pub_step "$step" pub_git add -A || { pub_fail "$PUB_FAIL"; return 1; }
@@ -3376,6 +3430,8 @@ $(brief_context)" "$PUBLISH_SCHEMA"
   # 기획 저장소 연결(#1004)이 있는 런만 근거 정책·정책 변경 제안 절을 러너가 붙인다고 알린다.
   local pub_policy_secs=""
   [[ "$PRODUCT_JSON" == null ]] || pub_policy_secs=", its \"근거 정책\" section, and the review's \"정책 변경 제안\""
+  # UX 라이팅 점검(#1005)을 돌린 런은 그 결과 절도 러너가 붙인다고 알린다.
+  [[ -z "$(ux_writing_section)" ]] || pub_policy_secs+=" and the driver's \"UX 라이팅 점검\" result"
   run_agent publish publish "$CONTEXT
 
 You are the publish node. The approved change below passed the checks the driver ran and a review with no blocking findings. git_policy in .ai-harness/harness.json is \"$policy\"${RV_BASE:+ and the base branch is $RV_BASE}. The driver itself commits, squashes its checkpoint commits, pushes, and opens or finds the pull request; you only write the text for them. Do not run git, gh, or any command that changes the repository or talks to a host, and do not change any file. Without asking anyone anything, return:
@@ -5987,6 +6043,10 @@ $DESIGN_REVIEW_RULE"
           # 기획 저장소 연결(#1004)이 있는 런은 근거 정책 절과 diff의 값을 대조한다. 없으면 프롬프트는 그대로다.
           [[ -z "$POLICY_REVIEW_RULE" ]] || rv_design+="
 $POLICY_REVIEW_RULE"
+          # UX 라이팅 규칙이 있는 화면 없는 저장소(#1005)는 러너가 먼저 린터를 돌린다. 채점한 라운드에만 규칙 한 줄을 붙인다.
+          ux_writing_review "$rv_start" "$rv_ui" "$rv_label"
+          [[ "$UXW_JSON" != *'"scored":true'* ]] || rv_design+="
+$UX_WRITING_REVIEW_RULE"
           run_node review "$rv_label" "$CONTEXT
 
 You are the review node. Do not edit any file. Review every change since $rv_start (git diff $rv_start, which includes the driver's checkpoint commits, and untracked files) against the approved brief, including its completion-condition map, and against every completion condition of the original request below and of any issue it quotes or links. The driver already ran the required checks and they passed.
@@ -6008,6 +6068,9 @@ $rv_request
 $(brief_context)" "$REVIEW_SCHEMA"
           # 증거 없는 finding이면 같은 review를 다시 돈다. 검사는 이미 통과했으니 다시 돌리지 않는다(#968).
           review_output "$RUN/$rv_label.out" || { state_set '.checks_verified_attempt = .attempts'; continue; }
+          # review가 화면 시나리오를 더했으면 문구는 ui_review 몫이라 점검 결과를 남기지 않는다.
+          [[ -z "$UXW_JSON" ]] || state_set 'if (.ui_scenarios // [] | length) > 0 then del(.ux_writing)
+            else .findings += $u.f | .ux_writing = $u.st end' --argjson u "$UXW_JSON"
         fi
         route_review review
         ;;

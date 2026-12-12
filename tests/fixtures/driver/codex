@@ -363,8 +363,12 @@ case "$node:$scenario" in
   deliver:pub_merge_range) git fetch -q origin develop; git merge -q --no-ff --no-commit origin/develop; echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   # 근거 정책 대조(#1004): policy_mismatch는 정책 상한(10)과 다른 상한을 넣고, repair가 정책 값으로 고친다.
   deliver:policy_mismatch) echo v1 >feature.txt; echo daily_limit=20 >limit.txt; printf 'delivered\n' >"$out" ;;
+  # UX 라이팅 점검(#1005): uxw_clean*은 규칙을 지킨 백엔드 메시지, 그 밖의 uxw_*는 금지 표현(실패하였습니다)을 넣고 repair가 고친다.
+  deliver:uxw_clean*) mkdir -p src/main/resources; echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
+  deliver:uxw_*) mkdir -p src/main/resources; echo 'error.save=저장에 실패하였습니다' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:policy_mismatch) echo daily_limit=10 >limit.txt; printf 'repaired\n' >"$out" ;;
+  repair:uxw_*) echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'repaired\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
   #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다. FAKE_PUBLISH_MILESTONE은 milestone 값(기본 빈 값)이다.
