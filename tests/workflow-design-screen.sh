@@ -78,9 +78,10 @@ jq -e '(.required | index("design")) or .properties.design' "$(ds_run_file brief
   && fail "the bug-fix brief schema has no design"
 rel_repo ds_schema_release
 driver start --runtime codex --workflow release --version 1.3.0
-[[ -f "$(ds_run_file release-plan-schema.json)" ]] || fail "the release run writes its plan schema"
-jq -e '(.required | index("design")) or .properties.design' "$(ds_run_file release-plan-schema.json)" >/dev/null \
-  && fail "the release plan schema has no design"
+# release plan은 러너가 쓴다(#1027): 모델 스키마가 없고 brief.json에 design이 없다.
+[[ ! -e "$(ds_run_file release-plan-schema.json)" ]] || fail "the release run writes no plan schema"
+[[ -f "$(ds_run_file brief.json)" ]] || fail "the release run writes its plan"
+jq -e 'has("design")' "$(ds_run_file brief.json)" >/dev/null && fail "the release plan has no design"
 pass "AC7: only the feature brief schema has design"
 
 # (e) design.reuse/design.new 대조는 feature review 노드가 한다(#963). 화면 Brief 런의 review 프롬프트에만 대조 문장이 있고,

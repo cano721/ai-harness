@@ -8,7 +8,7 @@
 #   bash tests/run.sh --fast           느린 영역(tests/slow-areas.txt)을 뺀다. 다른 선택과 같이 쓸 수 있다
 #   bash tests/run.sh -j 2             최대 2개 영역을 병렬 실행한다 (없으면 HM_TEST_JOBS, 그것도 없으면 max(1, min(CPU/2, 6))). 직렬은 -j 1
 #   bash tests/run.sh --profile        끝에 블록(직전 ok부터 그 ok까지)별 시간을 느린 순서로 30개 낸다
-#   bash tests/run.sh --shard 1/4      고른 영역을 느린 영역 먼저 순서로 4몫에 번갈아 나눈 첫째 몫만 (CI matrix용)
+#   bash tests/run.sh --shard 1/5      고른 영역을 실측 소요(tests/area-times.txt) 합이 고르게 5몫으로 나눈 첫째 몫만 (CI matrix용)
 #   bash tests/run.sh --lint           바뀐 셸 파일만 bash -n + shellcheck -S style -x + bash 3.2 중괄호 검사 (파일마다 따로)
 #   bash tests/run.sh --list           영역 목록
 set -euo pipefail
@@ -23,6 +23,13 @@ slow_area_lines() { # file
   sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" | grep -v '^$' || true
 }
 SLOW_AREAS="$(slow_area_lines "$SLOW_AREAS_FILE" | tr '\n' ' ')"
+AREA_TIMES_FILE="$TESTS_DIR/area-times.txt"
+
+# 영역별 실측 소요(한 줄에 `<영역> <초>`, # 주석·빈 줄 무시). --shard가 샤드 합을 맞추는 가중치다. 파일이 없으면 빈 목록.
+area_time_lines() { # file
+  [[ -f "$1" ]] || return 0
+  sed -e 's/#.*//' "$1" | sed -nE 's/^[[:space:]]*([^[:space:]]+)[[:space:]]+0*([0-9]+)[[:space:]]*$/\1 \2/p'
+}
 
 usage() {
   sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -284,20 +291,49 @@ if [[ "$explain" == 1 ]]; then
   printf '# 선택: %s\n' "$chosen"
   exit 0
 fi
-# 샤드: 느린 영역(SLOW_AREAS 순서) 다음 나머지 순서로 놓고 위치 k가 k % n == i-1인 영역만 남긴다. 실행 순서는 위 선택 순서다.
-if [[ "$shard_n" -gt 0 ]]; then
-  k=0
-  in_shard=" "
+# 샤드: 느린 영역(SLOW_AREAS 순서) 다음 나머지 순서로 놓고, 소요(AREA_TIMES_FILE, 기록 없으면 기록값의 중앙값,
+# 기록이 하나도 없으면 1) 내림차순(같으면 그 순서)으로 하나씩 합이 가장 작은 샤드(같으면 번호가 작은 샤드)에 넣는다.
+# 소요가 모두 같으면 라운드로빈과 같은 배치다. 실행 순서는 위 선택 순서다.
+if [[ "$shard_n" -gt 0 && -n "${areas// /}" ]]; then
+  ordered=()
   for s in $SLOW_AREAS; do
-    case " $areas " in *" $s "*) ;; *) continue ;; esac
-    [[ $((k % shard_n)) != $((shard_i - 1)) ]] || in_shard="$in_shard$s "
-    k=$((k + 1))
+    case " $areas " in *" $s "*) ordered+=("$s") ;; esac
   done
   for a in $areas; do
     case " $SLOW_AREAS " in *" $a "*) continue ;; esac
-    [[ $((k % shard_n)) != $((shard_i - 1)) ]] || in_shard="$in_shard$a "
-    k=$((k + 1))
+    ordered+=("$a")
   done
+  t_names=()
+  t_secs=()
+  while read -r n secs; do
+    [[ -n "$n" ]] || continue
+    t_names+=("$n")
+    t_secs+=("$secs")
+  done <<<"$(area_time_lines "$AREA_TIMES_FILE")"
+  default_secs=1
+  if [[ "${#t_secs[@]}" -gt 0 ]]; then
+    default_secs="$(printf '%s\n' "${t_secs[@]}" | sort -n | sed -n "$(( (${#t_secs[@]} - 1) / 2 + 1 ))p")"
+  fi
+  weighted=""
+  for k in "${!ordered[@]}"; do
+    w="$default_secs"
+    for j in "${!t_names[@]}"; do
+      [[ "${t_names[$j]}" != "${ordered[$k]}" ]] || { w="${t_secs[$j]}"; break; }
+    done
+    weighted="$weighted$w ${ordered[$k]}"$'\n'
+  done
+  sums=()
+  for ((j = 0; j < shard_n; j++)); do sums[j]=0; done
+  in_shard=" "
+  while read -r w a; do
+    [[ -n "$a" ]] || continue
+    min=0
+    for ((j = 1; j < shard_n; j++)); do
+      [[ "${sums[j]}" -ge "${sums[min]}" ]] || min="$j"
+    done
+    sums[min]=$((sums[min] + w))
+    [[ "$min" != $((shard_i - 1)) ]] || in_shard="$in_shard$a "
+  done <<<"$(printf '%s' "$weighted" | sort -s -k1,1nr)"
   kept=""
   for a in $areas; do
     case "$in_shard" in *" $a "*) kept="$kept $a" ;; esac

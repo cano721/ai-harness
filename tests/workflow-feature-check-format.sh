@@ -73,17 +73,16 @@ FAKE_CHECK='x=$(echo ok) && test "$x" = ok && git diff --quiet HEAD -- a b # 끝
 assert_eq "10:0" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "plain commands with --, \$(...), && reach approval without a rewrite ($DRIVER_OUT)"
 pass "plain check commands pass the format check (#376)"
 
-# 6. release plan의 checks도 같은 형식 검사를 받는다. 백틱 항목이면 plan_invalid로 user_decision에 가고, 정상이면 plan_valid다.
+# 6. release plan의 checks(release_policy.checks, #1027)도 같은 형식 검사를 받는다. 백틱 항목이면 plan_invalid로 user_decision에 가고, 정상이면 plan_valid다.
 # shellcheck source=tests/lib-release.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-release.sh"
-rel_repo cf_rel_bad
+rel_repo cf_rel_bad ".release_policy.checks = [$(jq -n --arg c "$CF_BACKTICK" '$c')]"
 : >"$DRIVER_TMP/data/config"
-FAKE_CHECK="$CF_BACKTICK" driver start --runtime codex --workflow release --version 1.3.0
+driver start --runtime codex --workflow release --version 1.3.0
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a release plan with a backtick check goes to a person ($DRIVER_OUT)"
 assert_contains "$(brief_history)" "plan --plan_invalid--> user_decision" "the plan is invalid"
 assert_contains "$(run_state .release.blocked)" "$CF_BACKTICK" "release.blocked names the offending check"
 assert_contains "$(run_state '.findings | join("\n")')" "$CF_BACKTICK" "findings name the offending check"
-assert_contains "$(<"$FAKE_LOG.plan.prompt")" "$CF_RULE" "the release plan prompt names the check format rule"
 rel_repo cf_rel_ok
 : >"$DRIVER_TMP/data/config"
 driver start --runtime codex --workflow release --version 1.3.0

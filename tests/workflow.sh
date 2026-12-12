@@ -553,7 +553,7 @@ for pair in "validate-feature-graph.sh:$FEATURE_GRAPH" "validate-bug-fix-graph.s
   "$ROOT/scripts/$IQ_VALIDATOR" "$IQ_GRAPH" >/dev/null || fail "$IQ_VALIDATOR accepts the graph with interrogate"
   assert_eq "false" "$(jq -r '.nodes.interrogate.write' "$IQ_GRAPH")" "$IQ_VALIDATOR: interrogate is read-only"
   assert_eq "2" "$(jq -r '.limits.max_interrogations' "$IQ_GRAPH")" "$IQ_VALIDATOR: the interrogate round limit is 2"
-  assert_eq "interrogate>publish:no_verified_findings interrogate>repair:verified_findings interrogate>user_decision:interrogate_unverified_or_limit_reached review>interrogate:no_blocking_findings_interrogate ui_review>interrogate:ui_verified_interrogate" \
+  assert_eq "behavior_review>interrogate:behavior_verified_interrogate interrogate>publish:no_verified_findings interrogate>repair:verified_findings interrogate>user_decision:interrogate_unverified_or_limit_reached review>interrogate:no_blocking_findings_interrogate ui_review>interrogate:ui_verified_interrogate" \
     "$(jq -r '[.transitions[] | select(.from == "interrogate" or .to == "interrogate") | "\(.from)>\(.to):\(.when)"] | sort | join(" ")' "$IQ_GRAPH")" "$IQ_VALIDATOR: interrogate transitions"
   for mutation in '.nodes.interrogate.write = true' '.transitions += [{"from": "deliver", "to": "interrogate", "when": "x"}]' \
     '.invariants |= map(select(test("interrogate") | not))'; do

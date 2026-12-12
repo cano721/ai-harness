@@ -196,12 +196,19 @@ Review ==
        THEN /\ reqFile' = FALSE /\ accepted' = FALSE /\ lostRevise' = (lostRevise \/ accepted)
             /\ fate' = (IF fate = "pending" THEN "dropped" ELSE fate)
             /\ Go("incomplete")
-       ELSE /\ \E findings \in BOOLEAN, ui \in BOOLEAN :
-                 Go(IF findings THEN "repair" ELSE IF ui THEN "ui_review"
+       ELSE /\ \E findings \in BOOLEAN, behavior \in BOOLEAN, ui \in BOOLEAN :
+                 Go(IF findings THEN "repair" ELSE IF behavior THEN "behavior_review" ELSE IF ui THEN "ui_review"
                     ELSE IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate"   \* route_review: IQ_STATE_JQ run
                     ELSE "publish")
             /\ UNCHANGED <<reqFile, accepted, lostRevise, fate>>
   /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed, cli, iqRounds>>
+
+\* behavior_review (#974): read-only; drives behavior_checks, then publish (or interrogate when it is on and no ui_scenarios),
+\* ui_review (when ui_scenarios), repair (blocking), or user_decision (unverified, helper missing). Same shape as UIReview.
+BehaviorReview ==
+  /\ Run /\ node = "behavior_review"
+  /\ \E to \in {IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate" ELSE "publish", "ui_review", "repair", "user_decision"} : Go(to)   \* behavior_verified[_ui_affected|_interrogate]
+  /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 UIReview ==
   /\ Run /\ node = "ui_review"
@@ -266,7 +273,7 @@ PostMerge ==
   /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, human, History, Rev, iqRounds>>
 
 Runner == Discover \/ Brief \/ DesignOptions \/ ApprovalNode \/ DeliverEnter \/ DeliverSessionEnd \/ DeliverFinish
-          \/ DeliverClose \/ DeliverLeave \/ Review \/ UIReview \/ Interrogate \/ Repair \/ Publish \/ RemoteCI \/ Merge \/ SyncBase \/ PostMerge
+          \/ DeliverClose \/ DeliverLeave \/ Review \/ BehaviorReview \/ UIReview \/ Interrogate \/ Repair \/ Publish \/ RemoteCI \/ Merge \/ SyncBase \/ PostMerge
 
 \* ---- people, from another shell ----
 \* approve + resume: the transcript/terminal approval is recorded for the current hash (2377-2380).
@@ -312,7 +319,7 @@ Next == Runner \/ People \/ Halt
 Spec == Init /\ [][Next]_vars /\ WF_vars(Runner)
 
 \* ---- properties ----
-TypeOK == /\ node \in {"discover", "brief", "design_options", "approval", "deliver", "review", "ui_review", "interrogate",
+TypeOK == /\ node \in {"discover", "brief", "design_options", "approval", "deliver", "review", "behavior_review", "ui_review", "interrogate",
                        "repair", "publish", "remote_ci", "merge", "sync_base", "post_merge_verify"} \cup Terminals
           /\ status \in {"running", "waiting"} /\ dphase \in {"enter", "session", "post", "closing", "leaving"}
           /\ closed \in BOOLEAN /\ cli \in {"idle", "wrote"} /\ fate \in {"none", "pending", "taken", "dropped", "withdrawn"}

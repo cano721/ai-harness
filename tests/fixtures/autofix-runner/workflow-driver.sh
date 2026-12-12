@@ -7,7 +7,7 @@ cmd="${1:-}"
 shift || true
 n=$(( $(find "$AF_STUB" -maxdepth 1 -name 'runner-args-*' | wc -l) + 1 ))
 [[ "$cmd" != start ]] || printf '%s\n' "$cmd" "$@" >"$AF_STUB/runner-args-$n"
-repo="" run="" monitor="" guard="" request=""
+repo="" run="" monitor="" guard="" request="" reason=""
 while (($#)); do
   case "$1" in
     --repo) repo="$2"; shift 2 ;;
@@ -15,12 +15,22 @@ while (($#)); do
     --monitor-error) monitor="$2"; shift 2 ;;
     --guard) guard="$2"; shift 2 ;;
     --request) request="$2"; shift 2 ;;
+    --reason) reason="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
+# stop·abandon 호출은 순서를 단언할 수 있게 runner-calls에 `<cmd> <run>` 한 줄씩 남긴다(start는 runner-args-*에만 쓴다).
+[[ "$cmd" != stop && "$cmd" != abandon ]] || printf '%s %s\n' "$cmd" "$run" >>"$AF_STUB/runner-calls"
 if [[ "$cmd" == stop ]]; then
   st="$AF_RUNNER_RUNS/$run/state.json"
   jq '.status = "stopped"' "$st" >"$st.tmp" && mv "$st.tmp" "$st"
+  exit 0
+fi
+# abandon: 끝 상태(done·fix_list·abandoned)는 거절(exit 2), 그 밖은 abandoned로 바꾸고 사유·직전 상태를 남긴다.
+if [[ "$cmd" == abandon ]]; then
+  st="$AF_RUNNER_RUNS/$run/state.json"
+  case "$(jq -r '.status // ""' "$st" 2>/dev/null)" in done|fix_list|abandoned) exit 2 ;; esac
+  jq --arg r "$reason" '.abandoned = {reason:$r, from_status:.status} | .status = "abandoned"' "$st" >"$st.tmp" && mv "$st.tmp" "$st"
   exit 0
 fi
 [[ "$cmd" == start ]] || exit 2

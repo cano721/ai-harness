@@ -1162,4 +1162,74 @@ assert_eq 0 "$(grep -c '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" || t
 assert_eq 'usage_backoff|true|true' "$(grep '"event":"skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1 | jq -r '"\(.reason)|\(.resume)|\(.lost)"')" "the skip is logged with resume and lost"
 pass "issue-auto sync leaves a resumable record alone and tick skips it under limits"
 
+# B(#1050). 느린 harvest sweep이 같은 회차의 issue-auto run을 막지 않고, worker lock을 쥔 채 다음 회차까지 막지도 않는다:
+# worker는 issue-auto run·auto-merge·sync를 먼저 돌리고 worker lock을 놓은 뒤 sweep 레인(digest→harvest→autofix)을 별도 lock으로 돈다.
+# 레인이 이미 돌고 있으면 다음 회차는 레인만 건너뛴다. scripts 사본의 harvest-auto.sh를 풀어 줄 때까지 기다리는 스텁으로 바꿔 재현한다.
+b_dir="$TEST_TMP/ia-b1050"
+b_data="$b_dir/data"
+b_rel="$b_dir/release"
+b_hv="$b_dir/harvest-start"
+b_is="$b_dir/issue-calls"
+mkdir -p "$b_data" "$b_dir/claude" "$b_dir/codex"
+cp -R "$ROOT/scripts" "$b_dir/scripts"
+cat >"$b_dir/scripts/harvest-auto.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "sweep" ]] || exit 0
+echo sweep >>"$b_hv"
+for _ in \$(seq 1 300); do
+  [[ -e "$b_rel" ]] && exit 0
+  sleep 0.1
+done
+EOF
+cat >"$b_dir/scripts/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$b_is"
+EOF
+for stub in autofix-auto.sh check-update.sh backfill.sh auto-merge.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$b_dir/scripts/$stub"
+done
+chmod +x "$b_dir"/scripts/*.sh
+printf 'HM_ISSUE_AUTO_REPOS=acme\n' >"$b_data/config"
+b_round() { # 백그라운드로 한 회차(foreground worker)를 돌린다. pid는 b_pid에 남긴다.
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$b_data" HARNESS_CLAUDE_PROJECTS_DIR="$b_dir/claude" HARNESS_CODEX_SESSIONS_DIR="$b_dir/codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_ISSUE_AUTO=1 HM_HARVEST_AUTO=1 HM_BACKFILL_FOREGROUND=1 HM_IDLE_MINUTES=0 \
+    "$b_dir/scripts/backfill-due.sh" >/dev/null 2>&1 &
+  b_pid=$!
+}
+b_cleanup() {
+  : >"$b_rel"
+  wait "${b_pid1:-}" 2>/dev/null || true
+  wait "${b_pid2:-}" 2>/dev/null || true
+  pkill -P "${b_pid1:-0}" 2>/dev/null || true
+  pkill -P "${b_pid2:-0}" 2>/dev/null || true
+}
+b_count() { [[ -f "$1" ]] || { echo 0; return; }; grep -c "^$2\$" "$1" || true; } # $1=파일 $2=정확히 일치할 줄
+b_round
+b_pid1=$b_pid
+for _ in $(seq 1 50); do [[ -e "$b_hv" ]] && break; sleep 0.1; done
+[[ -e "$b_hv" ]] || { b_cleanup; fail "harvest sweep never started in the first round"; }
+for _ in $(seq 1 30); do [[ "$(b_count "$b_is" run)" != 0 ]] && break; sleep 0.1; done
+b_run_before_release="$(b_count "$b_is" run)"
+[[ -e "$b_rel" ]] && { b_cleanup; fail "release file must not exist before the first assertion"; }
+if [[ "$b_run_before_release" != 1 ]]; then
+  b_cleanup
+  fail "issue-auto run must run while the harvest sweep is blocked (expected=1 actual=$b_run_before_release)"
+fi
+rm -f "$b_data/.auto-tick-at"
+jq -n '{components:{backfill:{last_attempt_at:"2020-01-01T00:00:00Z"}}}' >"$b_data/health.json"
+b_round
+b_pid2=$b_pid
+for _ in $(seq 1 50); do kill -0 "$b_pid2" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$b_pid2" 2>/dev/null; then
+  b_cleanup
+  fail "second round must return promptly while the sweep lane is held"
+fi
+b_runs="$(b_count "$b_is" run)"
+b_sweeps="$(b_count "$b_hv" sweep)"
+b_cleanup
+assert_eq 2 "$b_runs" "second round runs issue-auto run again"
+assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
+pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
+
 finish_tests

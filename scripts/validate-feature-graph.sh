@@ -64,6 +64,23 @@ if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then
   }
 fi
 
+# behavior_review는 선택 노드다(#974). 있으면 화면 밖 동작 검증을 건너뛰는 경로가 없어야 한다: 읽기 노드이고, publish로 가는 출구는 behavior_verified 하나다.
+if jq -e '(.nodes | has("behavior_review")) or any(.transitions[]; .from == "behavior_review" or .to == "behavior_review")' "$graph_path" >/dev/null; then
+  has_transition review behavior_review no_blocking_findings_behavior_affected
+  has_transition behavior_review publish behavior_verified
+  # 화면 검증 노드가 있는 그래프면 둘 다 필요한 변경이 behavior_review → ui_review 순서로 간다.
+  if jq -e '.nodes | has("ui_review")' "$graph_path" >/dev/null; then has_transition behavior_review ui_review behavior_verified_ui_affected; fi
+  has_transition behavior_review repair behavior_issues
+  has_transition behavior_review user_decision behavior_unverified
+  jq -e '.nodes.behavior_review.write == false and (.invariants | any(test("behavior_review")))
+    and ([.transitions[] | select(.from == "behavior_review" and .to == "publish") | .when] == ["behavior_verified"])
+    and ([.transitions[] | select(.from == "behavior_review") | .to] | unique | . - ["interrogate"] | . == ["publish", "repair", "ui_review", "user_decision"] or . == ["publish", "repair", "user_decision"])
+    and ([.transitions[] | select(.from == "behavior_review") | .when] | length == (unique | length))' "$graph_path" >/dev/null || {
+    printf 'invalid behavior_review node\n' >&2
+    exit 1
+  }
+fi
+
 # design_options는 선택 노드다(#882). 있으면 brief에서만 들어오는 읽기 노드이고 approval·user_decision으로만 나간다 — 승인 전 쓰기 노드가 없다.
 if jq -e '(.nodes | has("design_options")) or any(.transitions[]; .from == "design_options" or .to == "design_options")' "$graph_path" >/dev/null; then
   has_transition brief design_options new_screen
@@ -77,7 +94,7 @@ if jq -e '(.nodes | has("design_options")) or any(.transitions[]; .from == "desi
   }
 fi
 
-# interrogate는 선택 노드다(#969). 있으면 review·ui_review 통과 뒤에만 닿는 읽기 노드이고 publish·repair·user_decision으로만 나간다.
+# interrogate는 선택 노드다(#969). 있으면 review·behavior_review·ui_review 통과 뒤에만 닿는 읽기 노드이고 publish·repair·user_decision으로만 나간다.
 # 없는 예전 그래프는 그대로 받는다.
 if jq -e '(.nodes | has("interrogate")) or any(.transitions[]; .from == "interrogate" or .to == "interrogate")' "$graph_path" >/dev/null; then
   has_transition review interrogate no_blocking_findings_interrogate
@@ -86,9 +103,9 @@ if jq -e '(.nodes | has("interrogate")) or any(.transitions[]; .from == "interro
   has_transition interrogate user_decision interrogate_unverified_or_limit_reached
   jq -e '.nodes.interrogate.write == false
     and (.invariants | any(test("interrogate")))
-    and ([.transitions[] | select(.to == "interrogate") | .from] | unique | . - ["review", "ui_review"] | length == 0)
+    and ([.transitions[] | select(.to == "interrogate") | .from] | unique | . - ["review", "ui_review", "behavior_review"] | length == 0)
     and ([.transitions[] | select(.from == "interrogate") | .to] | unique == ["publish", "repair", "user_decision"])' "$graph_path" >/dev/null || {
-    printf 'invalid interrogate node: write must be false, only review and ui_review lead to it, it leads only to publish, repair, and user_decision, and an invariant must name it\n' >&2
+    printf 'invalid interrogate node: write must be false, only review, behavior_review, and ui_review lead to it, it leads only to publish, repair, and user_decision, and an invariant must name it\n' >&2
     exit 1
   }
 fi

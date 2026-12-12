@@ -12,6 +12,7 @@
     "deliver": {"write": true, "actor": "agent", "output": "slice_evidence"},
     "review": {"write": false, "actor": "agent", "commands": true, "output": "findings"},
     "ui_review": {"write": false, "actor": "agent", "browser": true, "output": "ui_review_report"},
+    "behavior_review": {"write": false, "actor": "agent", "network": true, "commands": true, "output": "behavior_review_report"},
     "interrogate": {"write": false, "actor": "agent", "commands": true, "output": "interrogation_report"},
     "repair": {"write": true, "actor": "agent", "output": "repair_evidence"},
     "publish": {"write": true, "actor": "agent", "network": true, "output": "pull_request"},
@@ -40,6 +41,12 @@
     {"from": "ui_review", "to": "publish", "when": "ui_verified"},
     {"from": "ui_review", "to": "repair", "when": "ui_issues"},
     {"from": "ui_review", "to": "user_decision", "when": "ui_unverified"},
+    {"from": "review", "to": "behavior_review", "when": "no_blocking_findings_behavior_affected"},
+    {"from": "behavior_review", "to": "publish", "when": "behavior_verified"},
+    {"from": "behavior_review", "to": "ui_review", "when": "behavior_verified_ui_affected"},
+    {"from": "behavior_review", "to": "repair", "when": "behavior_issues"},
+    {"from": "behavior_review", "to": "user_decision", "when": "behavior_unverified"},
+    {"from": "behavior_review", "to": "interrogate", "when": "behavior_verified_interrogate"},
     {"from": "review", "to": "interrogate", "when": "no_blocking_findings_interrogate"},
     {"from": "ui_review", "to": "interrogate", "when": "ui_verified_interrogate"},
     {"from": "interrogate", "to": "publish", "when": "no_verified_findings"},
@@ -76,6 +83,7 @@
     "The delivery node follows the project test policy: TDD, required, recommended, or no automated-test requirement.",
     "design_options draws the design options of a new screen (2 to 3, from the brief) as static HTML with a capture each in the run directory outside the repository, does not change the working tree, and is reached only from brief; it goes to approval only when every option has its HTML and capture, otherwise to user_decision as unverified. A run a person started asks which option to build as a decision before any change; an unattended run adopts the recommended option and records why with the captures of the others.",
     "A change with ui_scenarios is not done until ui_review has rendered and operated them in the render target .ai-harness/docs/ui.md declares for each screen (chromium when it declares none; a simulator or emulator for native screens), never another engine in its place, with no blocking UI finding; ui_review follows the project ui-review contract, does not change the working tree, and a UI that could not be verified ends at user_decision as unverified, never as done.",
-  "interrogate is optional and off unless .ai-harness/harness.json interrogate is always, or risky with the approved brief marking interrogate.enabled; it is read-only and reached only after review or ui_review passed, each perspective runs in its own copy outside the working tree, the driver reruns every finding command there and sends only findings whose output it reproduced to repair, a finding it could not reproduce stays in the pull request body as an unproven concern, it runs at most limits.max_interrogations times in a run and verified findings in the last allowed round go to user_decision, and when it is off review and ui_review go to publish as before."
+    "A change with behavior_checks is not done until behavior_review has started the app the way the app-run section of .ai-harness/docs/ui.md says, run its Doctor check, and driven every listed entry point (HTTP request or CLI command) through the plugin helper scripts/behavior-probe.sh, observing the response or output, the exit code or status, and the stored value its side effect check names, with no blocking finding; behavior_review keeps that evidence in the run directory, does not change the working tree, sends requests only to loopback addresses, and behavior it could not drive ends at user_decision as unverified, never as done. When the change also has ui_scenarios, ui_review follows behavior_review.",
+    "interrogate is optional and off unless .ai-harness/harness.json interrogate is always, or risky with the approved brief marking interrogate.enabled; it is read-only and reached only after review, behavior_review, or ui_review passed, each perspective runs in its own copy outside the working tree, the driver reruns every finding command there and sends only findings whose output it reproduced to repair, a finding it could not reproduce stays in the pull request body as an unproven concern, it runs at most limits.max_interrogations times in a run and verified findings in the last allowed round go to user_decision, and when it is off review, behavior_review, and ui_review go to publish as before."
   ]
 }
