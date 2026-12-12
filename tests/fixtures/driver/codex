@@ -357,6 +357,10 @@ case "$node:$scenario" in
   deliver:uxw_*) mkdir -p src/main/resources; echo 'error.save=저장에 실패하였습니다' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:policy_mismatch) echo daily_limit=10 >limit.txt; printf 'repaired\n' >"$out" ;;
+  # 기준점 자동 수용(#1010): 첫 repair 세션은 실패해 런이 repair에서 멈춘다. resume 뒤에는 고친다.
+  repair:bl_auto*)
+    if [[ ! -f "$FAKE_LOG.repair_failed" ]]; then touch "$FAKE_LOG.repair_failed"; exit 1; fi
+    echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   repair:uxw_*) echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'repaired\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
@@ -466,6 +470,14 @@ case "$node:$scenario" in
   review:review_string_finding) jq -n '{summary:"x", blocking_findings:["missing case"], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out" ;;
   review:review_blocks) jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:"feature.txt:1 has no case"}], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   review:decision|review:is_decision) jq -n '{summary:"x", blocking_findings:[{finding:"pricing rule unclear", evidence:"the request and the issue state different prices"}], non_blocking_findings:[], needs_user_decision:true}' >"$out" ;;
+  # 기준점 자동 수용(#1010): 첫 review만 src/a.sh를 근거로 막는다.
+  review:bl_auto*)
+    if [[ -f "$FAKE_LOG.bl_reviewed" ]]; then
+      jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+    else
+      touch "$FAKE_LOG.bl_reviewed"
+      jq -n '{summary:"x", blocking_findings:[{finding:"empty input is not handled", evidence:"src/a.sh:3 returns before the check"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
+    fi ;;
   review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   # 시안 그리기(#882): 저장소 밖 증거 디렉터리에 시안마다 HTML·캡처를 쓴다. design_missing_capture는 B.png를 빠뜨린다.
   design_options:*) for k in A B C; do
@@ -515,6 +527,11 @@ case "$node:$scenario" in
   # #952: 강제 실행에서 ui_review가 화면 둘을 시나리오 하나로 묶거나(forced_ok), 하나도 기록하지 않거나(forced_none), 캡처 파일 없이 기록한다(forced_nocapture).
   ui_review:forced_none) jq -n '{status:"verified", summary:"looks fine", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:forced_nocapture) jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"승인 화면 묶음", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["shots/forced-952.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
+  # #1010: 실제 앱 대신 storybook 대체 렌더로 검증했다. ui_sub_ok*는 차이 0, ui_sub_diff*는 차이 3.
+  ui_review:ui_sub_*) echo capture >"$adddir/story.png"
+    sd=0; [[ "$scenario" != ui_sub_diff* ]] || sd=3
+    jq -n --argjson d "$sd" '{status:"verified", summary:"storybook으로 렌더링했다", scenarios:[{scenario:"심사자: 반려", viewport:"1440", theme:"light", actions:"click", engine:"storybook", captures:["story.png"], result:"ok",
+      not_renderable_reason:"", alternative_verification:"", substitute:{kind:"storybook", diff:$d}}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:*) [[ -n "$adddir" ]] && echo capture >"$adddir/default.png"
     jq -n '{status:"verified", summary:"모든 시나리오를 렌더링·조작했다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   # 화면 밖 동작 검증(#974): 프롬프트가 준 헬퍼로 CLI 진입점과 저장 값 재조회를 실제로 돌려 증거 폴더($adddir)에 남긴다.

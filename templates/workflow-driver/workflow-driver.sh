@@ -1293,16 +1293,22 @@ issue_close() { # ref
 }
 
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed=""
+  local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed="" autoacc=""
+  local autoacc_jq='(.auto_accepted // []) | map("; auto-accepted: " + .rule + " (" + .node + ": " + ((.files // .scenarios // []) | join(", ")) + ")") | join("")'
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
   # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
   # 재실행으로 통과한 흔들림 의심 검사(#981)도 결과·이슈 코멘트에 남겨 숨기지 않는다.
-  [[ "$code" != 0 && "$code" != 20 ]] || state_vars 'merged=(.merge.commit // "")' \
-    'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'pnotes=((.publish.notes // []) | map("; publish: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
-    'flaky=((.flaky_suspects // []) | map("; flaky suspected: " + .command + " (rerun " + .rerun + " passed)") | unique | join(""))' \
-    'is_closed=(.issue.closed_at // "")'
-  message+="${flaky:-}${pnotes:-}${notes:-}"
+  # 자동 수용(#1010)은 종료 상태와 관계없이 붙인다. 다른 종료 코드는 기록이 있을 때만 jq로 읽는다.
+  if [[ "$code" == 0 || "$code" == 20 ]]; then
+    state_vars 'merged=(.merge.commit // "")' \
+      'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'pnotes=((.publish.notes // []) | map("; publish: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
+      'flaky=((.flaky_suspects // []) | map("; flaky suspected: " + .command + " (rerun " + .rerun + " passed)") | unique | join(""))' \
+      'is_closed=(.issue.closed_at // "")' "autoacc=($autoacc_jq)"
+  elif grep -q '"auto_accepted"' "$STATE" 2>/dev/null; then
+    autoacc="$(state "$autoacc_jq")"
+  fi
+  message+="${flaky:-}${pnotes:-}${autoacc:-}${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
@@ -1738,9 +1744,9 @@ baseline_warn() { # node head message — 상태는 그대로 두고 경고만 �
   exit "$(status_exit_code baseline_changed)"
 }
 check_baseline() {
-  local saved_head saved_fp saved_tree warned head node report tree same=""
+  local saved_head saved_fp saved_tree warned head node report tree same="" auto_on auto_why="" auto_files="" auto_rule=baseline.accept_repair_scope
   state_vars 'saved_head=(.repo_baseline.head // .head // .start_head)' 'saved_fp=(.repo_baseline.fingerprint // "")' 'saved_tree=(.repo_baseline.tree // "")' \
-    'warned=(.baseline_warning != null)'
+    'warned=(.baseline_warning != null)' 'auto_on=(.policy.baseline_accept_repair_scope // false)'
   head="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf none)"
   if [[ "$head" == "$saved_head" ]]; then
     if [[ -z "$saved_fp" ]]; then
@@ -1789,15 +1795,76 @@ check_baseline() {
     if [[ "$CMD" == approve ]]; then
       baseline_warn "$node" "$head" "the repository changed after the runner stopped at $node; nothing was approved and the run still waits for approval. Undo the change and approve again, or take it into this run with resume --accept-changes (or approve --accept-changes) (see $report)"
     fi
+    # 자동 수용 opt-in(#1010): 꺼져 있으면 아래 판정을 하지 않아 메시지·동작이 예전과 같다.
+    [[ "$auto_on" != true ]] || baseline_auto_scope "$node" "$head" "$saved_head" "$saved_tree" "$tree"
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
-    if [[ "$(state .status)" == running ]]; then
-      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)"
+    if [[ -z "$auto_files" && "$(state .status)" == running ]]; then
+      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)${auto_why:+; $auto_why}"
     fi
-    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)"
+    [[ -n "$auto_files" ]] \
+      || finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)${auto_why:+; $auto_why}"
+  fi
+  if [[ -n "$auto_files" ]]; then
+    state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t, rule: $r}]
+      | .auto_accepted += [{rule: $r, node: .node, at: $t, files: ($f | split("\n") | map(select(. != "")))}]' \
+      --arg h "$head" --arg t "$(now_utc)" --arg r "$auto_rule" --arg f "$auto_files"
+    save_baseline
+    log "auto-accepted the changes since the baseline by rule $auto_rule ($(printf '%s' "$auto_files" | paste -sd ',' - | sed 's/,/, /g')); continuing at $node"
+    return 0
   fi
   state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t}]' --arg h "$head" --arg t "$(now_utc)"
   save_baseline
   log "accepted the changes since the baseline (--accept-changes); continuing at $node"
+}
+
+# 기준점 자동 수용 판정(#1010, manifest baseline.accept_repair_scope). check_baseline의 지역 변수 auto_files·auto_why를 채운다:
+# 수용하면 auto_files에 바뀐 경로(줄마다 하나), 범위 밖 파일이 있으면 그 파일로 바로 멈추고, 다른 조건이 안 맞으면 auto_why에 이유만 남긴다.
+# repair 범위 = 지금 findings가 온전한 토큰으로 인용한 경로(dir/는 그 아래 전부) ∪ 직전 실패 검사(repair_checks) 명령의 경로 토큰 ∪ 이 실행이 시작 HEAD부터 저장된 기준점까지 바꾼 파일.
+baseline_auto_scope() { # node head saved_head saved_tree tree
+  local node="$1" head="$2" saved_head="$3" saved_tree="$4" tree="$5" status n_findings start_head tokens scope p op outside="" line
+  state_vars 'status=.status' 'n_findings=(.findings // [] | length)' 'start_head=(.start_head // "none")' \
+    'tokens=([((.findings // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&=]+") | sub(":[0-9]+(:[0-9]+)?(-[0-9]+)?[.:]*$"; "")),
+      ((.repair_checks // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&]+"))]
+      | map(sub("[.:,]+$"; "") | sub("^\\./"; "")) | map(select(length > 0 and . != "/" and . != ".")) | unique | join("\n"))'
+  if [[ "$CMD" != resume ]]; then auto_why="the command is $CMD, not resume"
+  elif [[ "$node" != repair ]]; then auto_why="the run stopped at $node, not repair"
+  elif [[ "$n_findings" == 0 ]]; then auto_why="the run has no findings to repair"
+  elif [[ "$status" == running ]]; then auto_why="the runner was cut off (status running)"
+  elif [[ "$head" != "$saved_head" ]]; then auto_why="HEAD moved from $saved_head to $head"
+  elif [[ -z "$saved_tree" || -z "$tree" ]] || ! git -C "$REPO" cat-file -e "$saved_tree^{tree}" 2>/dev/null; then auto_why="no baseline tree was recorded"
+  else
+    for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+      p="$(git -C "$REPO" rev-parse --git-path "$op" 2>/dev/null || true)"
+      [[ -z "$p" || "$p" == /* ]] || p="$REPO/$p"
+      if [[ -n "$p" && -e "$p" ]]; then auto_why="a git operation is in progress outside the runner ($op)"; break; fi
+    done
+  fi
+  if [[ -n "$auto_why" ]]; then auto_why="auto-accept skipped: $auto_why"; return 0; fi
+  # 인용 경로가 저장소 절대경로면 저장소 기준 상대경로로 본다.
+  tokens="${tokens//"$REPO/"/}"
+  scope=$'\n'"$tokens"$'\n'
+  if [[ "$start_head" != none ]] && git -C "$REPO" cat-file -e "$start_head^{commit}" 2>/dev/null; then
+    scope+="$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only "$start_head" "$saved_tree" 2>/dev/null || true)"$'\n'
+  fi
+  # 따옴표로 감싼 이름(줄바꿈 등 특수 문자)은 인용 경로와 맞지 않아 범위 밖이 된다.
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$scope" != *$'\n'"$p"$'\n'* ]]; then
+      op=""
+      while IFS= read -r line; do
+        if [[ "$line" == */ && "$p" == "$line"* ]]; then op=1; break; fi
+      done <<<"$tokens"
+      [[ -n "$op" ]] || { outside+="${outside:+, }$p"; continue; }
+    fi
+    auto_files+="$p"$'\n'
+  done <<<"$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only "$saved_tree" "$tree" 2>/dev/null || true)"
+  if [[ -n "$outside" ]]; then
+    auto_files=""
+    printf 'outside the repair scope: %s\n' "$outside" >>"$RUN/baseline-changes.txt"
+    log "outside the repair scope: $outside"
+    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Not auto-accepted ($auto_rule): outside the repair scope: $outside. Undo the change and resume, or take it into this run with resume --accept-changes (see $RUN/baseline-changes.txt)"
+  fi
+  [[ -n "$auto_files" ]] || auto_why="auto-accept skipped: no changed file was found"
 }
 
 # 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive·child_alive는 ps 분기 앞(파일 위쪽)에 있다.
@@ -3353,6 +3420,11 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
     for sec in "$(policy_proposals_section)" "$(ux_writing_section)"; do
       [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
     done
+    # 대체 렌더로 받은 화면 시나리오(#1010). 기록이 없으면 jq를 띄우지 않는다. 모델 본문에 이미 있으면 붙이지 않는다.
+    if [[ "$1" != *"실제 앱 미검증 범위"* ]] && grep -q '"substitute_accepted"' "$STATE" 2>/dev/null; then
+      sec="$(state '(.ui_review.substitute_accepted // []) | if length == 0 then "" else "실제 앱 미검증 범위: " + (map("\(.scenario) (\(.kind), 차이 0)") | join("; ")) end')"
+      [[ -z "$sec" ]] || printf '\n%s\n' "$sec"
+    fi
     # interrogate(#969)가 재현하지 못한 finding은 막지 않는 우려로 싣는다. 파일만 보고 jq는 쓰지 않는다.
     if [[ -s "$RUN/interrogate/unproven.md" ]]; then
       printf '\n## 미증명 우려\n\nnon-blocking — interrogate 검토자가 냈지만 러너가 명령을 다시 실행해 같은 출력을 얻지 못한 finding이다.\n\n%s\n' "$(<"$RUN/interrogate/unproven.md")"
@@ -6488,8 +6560,14 @@ $(brief_context)" "$REVIEW_SCHEMA"
         route_review re_review
         ;;
       ui_review)
-        local ui_label ui_out evidence ui_attempts ui_deliver ui_iq
-        IFS=$'\037' read -r ui_attempts ui_deliver ui_iq <<<"$(state_fields '.attempts, (.review_delivery.eligible // false), '"$IQ_STATE_JQ")"
+        local ui_label ui_out evidence ui_attempts ui_deliver ui_iq ui_sub_kinds ui_sub_rule
+        IFS=$'\037' read -r ui_attempts ui_deliver ui_iq ui_sub_kinds <<<"$(state_fields '.attempts, (.review_delivery.eligible // false), '"$IQ_STATE_JQ"', (.policy.ui_accept_substitute // [] | join(", "))')"
+        # 대체 렌더(#1010): manifest ui_review.accept_substitute가 켜졌을 때만 그 종류의 대체 렌더 증거를 받는다.
+        if [[ -n "$ui_sub_kinds" ]]; then
+          ui_sub_rule="When the app cannot be started, a scenario you verified in an accepted substitute render ($ui_sub_kinds: computed styles and the pixel difference against the expected rendering) records substitute.kind as that kind and substitute.diff as the pixel difference, with engine set to that kind and its captures under $evidence; do not put it in unverified. Every scenario rendered in the real app sets substitute to kind \"\" and diff 0."
+        else
+          ui_sub_rule="Set substitute to kind \"\" and diff 0 for every scenario. This repository accepts no substitute render (such as Storybook) in place of the app; a scenario you could only check in one goes in unverified."
+        fi
         ui_label="ui-review-$ui_attempts"
         evidence="$RUN/$ui_label"
         # resume이 같은 시도를 다시 돌 때 이전 캡처가 이번 근거로 섞이지 않게 한다.
@@ -6508,6 +6586,7 @@ If the change added or changed a design-system example or reference screen, open
 If .ai-harness/docs/features/ has a feature map for the changed screens, drive every entry point it lists (screen, HTTP, CLI) and prove the side effects by observation, not by a mock's name: re-read the stored value, re-open the screen on the other side, and confirm no request leaked to an external host. Run the Doctor check from .ai-harness/docs/ui.md before the first action and again after a failure (if ui.md has no ## Doctor section, proceed without it and say so in your notes; that alone does not make the review unverified), and copy the logs of a failed attempt into $evidence before cleanup.
 These are not evidence of a usable screen: a test that found and clicked an element by its text, a shared class or token in the markup, an attribute such as data-theme or aria-expanded being set, a screenshot file existing, or an earlier claim that something was fixed.
 Report one scenarios entry per scenario, viewport, and theme you actually rendered and operated, with the URL you opened and the capture files you saved under $evidence. Write each capture path relative to $evidence (for example shots/default.png), set engine to the engine or device you actually rendered it in (for example webkit, chromium, simulator:iPhone 16), and set not_renderable_reason and alternative_verification to empty strings for these scenarios.
+$ui_sub_rule
 A scenario that a browser or simulator cannot render (terminal output, a downloaded file, an email, and the like) may leave captures and engine empty: set not_renderable_reason to why it cannot be rendered and alternative_verification to what you checked instead; you may save that check's output under $evidence and list it in captures. Do not put such a scenario in unverified.
 status: verified when you rendered and operated every scenario, found no blocking UI issue, and have nothing in unverified; issues when there is at least one; unverified when you could not start the app, could not use the declared render target, could not check any required scenario, viewport, or theme, or missed any entry point the feature map lists. A blocking UI issue means a user cannot find or misreads a key action, an action's name does not match its result, a required input or an error cannot be recovered from, a scenario cannot be finished with a keyboard or in a supported viewport or theme, a shared component exists for the role but a one-off was built, or a hard-to-reverse action has no confirmation.
 Return only JSON matching the schema.
@@ -6520,7 +6599,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         jq -e '(.status | IN("verified", "issues", "unverified")) and (.blocking_findings | type) == "array" and (.unverified | type) == "array"' "$ui_out" >/dev/null 2>&1 \
           || finish incomplete "ui_review output does not match the schema; the change is not done ($ui_out)"
         state_set '.ui_review = ($r[0] | {status, summary, unverified, evidence_dir: $e,
-          engines: ([.scenarios[]? | select((.not_renderable_reason // "") == "") | .engine // "" | select(. != "")] | unique)})' --slurpfile r "$ui_out" --arg e "$evidence"
+          engines: ([.scenarios[]? | select((.not_renderable_reason // "") == "" and ((.substitute | objects | .kind) // "") == "") | .engine // "" | select(. != "")] | unique)})' --slurpfile r "$ui_out" --arg e "$evidence"
         # 검증하지 못했는데 문제만 적은 경우도 사람에게 넘긴다. issues인데 발견 사항이 비면 검증 근거가 없는 것이다.
         # verified는 발견 없음·미검증 없음·시나리오마다 조작 기록이 있을 때만 믿는다. 기록 없는 verified는 근거 없는 통과다.
         # 브라우저로 렌더링할 수 없는 시나리오는 캡처 대신 이유와 대체 검증을 남긴다(#592). 걸린 이유는 시나리오·경로별로 남긴다(#606).
@@ -6530,7 +6609,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         if [[ "$(state .ui_review.status)" == verified ]]; then
           ui_gaps="$(jq -r --slurpfile st "$STATE" '
             ($st[0].ui_scenarios // []) as $want | ($want | length) as $n
-            | [.scenarios[] | .scenario // "" | tostring] as $got
+            | [.scenarios[] | .scenario // "" | tostring] as $got | ($st[0].policy.ui_accept_substitute // []) as $kinds
             | (if ($st[0].ui_scenarios_forced // false) then
                 (if (.scenarios | length) == 0 then ["forced ui_review recorded no scenarios"] else [] end)
               elif (.scenarios | length) < $n then
@@ -6542,17 +6621,33 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
               | "\(.scenario): no capture and no reason with an alternative verification"]
             + [.scenarios[] | select(((.not_renderable_reason // "") == "") and ((.engine // "") == ""))
               | "\(.scenario): no render engine recorded"]
+            + [.scenarios[] | select(((.substitute | objects | .kind) // "") != "") | .substitute.kind as $k | (.substitute.diff // 0) as $d
+                | if ($kinds | length) == 0 then "\(.scenario): substitute render \($k) is not accepted (ui_review.accept_substitute is off)"
+                  elif ($kinds | any(. == $k) | not) then "\(.scenario): substitute render \($k) is not in ui_review.accept_substitute (\($kinds | join(", ")))"
+                  elif $d != 0 then "\(.scenario): substitute render \($k) differs (diff \($d))"
+                  elif (.captures | length) == 0 then "\(.scenario): substitute render \($k) has no capture"
+                  else empty end]
             | .[]' "$ui_out")"
           ui_gaps="$(printf '%s\n%s' "$ui_gaps" "$(captures_present "$ui_out" "$evidence" || true)" | grep . || true)"
         fi
         if [[ "$(state .ui_review.status)" == verified && -z "$ui_gaps" ]] \
           && jq -e '(.blocking_findings | length) == 0 and (.unverified | length) == 0' "$ui_out" >/dev/null; then
+          # 대체 렌더로 받은 시나리오(#1010)는 gap 계산이 허용 종류·차이 0·캡처를 이미 확인했다. 수용 기록을 남기고 PR 본문이 "실제 앱 미검증 범위"로 적는다.
           state_set '.reviewed_tree = $t
+            | [$r[0].scenarios[] | select(((.substitute | objects | .kind) // "") != "") | {scenario, kind: .substitute.kind}] as $sub
             | .ui_review.summary = ([$r[0].scenarios[] | select(((.not_renderable_reason // "") != "") and ((.alternative_verification // "") != ""))
                 | .scenario + " — " + .alternative_verification] as $alt
               | (.ui_review.summary | sub("\\s+\\z"; "")) + (if ($alt | length) > 0 then "; not renderable: " + ($alt | join("; ")) else "" end)
-                + (if (.ui_review.engines | length) > 0 then "; rendered in: " + (.ui_review.engines | join(", ")) else "" end))' \
-            --arg t "$(worktree_tree)" --slurpfile r "$ui_out"
+                + (if (.ui_review.engines | length) > 0 then "; rendered in: " + (.ui_review.engines | join(", ")) else "" end)
+                + (if ($sub | length) > 0 then "; substitute render, not verified in the real app: " + ($sub | map("\(.scenario) (\(.kind), diff 0)") | join("; ")) else "" end))
+            | if ($sub | length) > 0 then .ui_review.substitute_accepted = $sub
+                | .auto_accepted += [{rule: "ui_review.accept_substitute", node: "ui_review", at: $at, scenarios: ($sub | map("\(.scenario) (\(.kind))"))}]
+              else . end' \
+            --arg t "$(worktree_tree)" --slurpfile r "$ui_out" --arg at "$(now_utc)"
+          if [[ -n "$ui_sub_kinds" ]]; then
+            ui_sub_rule="$(state '(.ui_review.substitute_accepted // []) | if length == 0 then "" else "auto-accepted substitute renders by rule ui_review.accept_substitute (" + (map("\(.scenario) (\(.kind), diff 0)") | join("; ")) + ")" end')"
+            [[ -z "$ui_sub_rule" ]] || log "$ui_sub_rule"
+          fi
           if [[ "$ui_deliver" == true ]] && has_edge ui_review ui_verified_and_delivery; then
             review_delivery_go ui_review ui_verified_and_delivery
           elif [[ "$ui_iq" == run ]] && has_edge ui_review ui_verified_interrogate; then
@@ -7016,14 +7111,20 @@ case "$CMD" in
       fi
     fi
     # manifest에서 시작 판단에 쓰는 값을 jq 한 번에 읽는다. 읽지 못하면(파일 없음·객체 아님) 모두 빈 값·false다.
+    # 자동 수용 opt-in(#1010)도 같이 읽는다: baseline.accept_repair_scope는 true만 켜고, ui_review.accept_substitute는 문자열·문자열 배열만 받는다(그 밖은 꺼짐).
     # interrogate(#969)는 off(기본, 키 없음)·risky·always 중 하나다. 그 밖의 값은 off로 읽는다.
-    manifest_git_policy="" manifest_has_approval="" manifest_legacy_merge="" manifest_base="" manifest_product_path="" manifest_product_glob="" manifest_base_rules="" manifest_interrogate=""
+    manifest_git_policy="" manifest_has_approval="" manifest_legacy_merge="" manifest_base="" manifest_product_path="" manifest_product_glob="" manifest_base_rules=""
+    manifest_accept_repair="" manifest_accept_substitute="" manifest_interrogate=""
     [[ ! -f "$REPO/.ai-harness/harness.json" ]] \
-      || IFS=$'\037' read -r manifest_git_policy manifest_has_approval manifest_legacy_merge manifest_base manifest_product_path manifest_product_glob manifest_base_rules manifest_interrogate <<<"$(jq -r '[(.git_policy // ""), (has("approval") and .approval != null),
+      || IFS=$'\037' read -r manifest_git_policy manifest_has_approval manifest_legacy_merge manifest_base manifest_product_path manifest_product_glob manifest_base_rules \
+        manifest_accept_repair manifest_accept_substitute manifest_interrogate <<<"$(jq -r '[(.git_policy // ""), (has("approval") and .approval != null),
       ((.merge_policy | objects | has("require") or has("min_approvals") or has("method")) // false),
       ((.merge_policy | objects | .base) // ""),
       ((.product_repo | objects | .path | strings) // ""), ((.product_repo | objects | .policy_glob | strings) // ""),
       ((.merge_policy | objects | .base_rules | select(. != null) | tojson) // ""),
+      ([.baseline | objects | .accept_repair_scope] == [true]),
+      ([.ui_review | objects | .accept_substitute][0] | if type == "string" then [.] elif type == "array" then map(strings) else [] end
+        | map(select(test("\\S"))) | unique | tojson),
       (.interrogate | if IN("risky", "always") then . else "off" end)] | map(tostring) | join("\u001f")' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
     [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || manifest_interrogate=""
     git_policy="$manifest_git_policy"
@@ -7230,6 +7331,7 @@ case "$CMD" in
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
       --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" --arg ig "$manifest_interrogate" \
+      --arg acc_bl "$manifest_accept_repair" --argjson acc_sub "${manifest_accept_substitute:-[]}" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
         origin:(if $origin == "" then null else $origin end), git_common_dir:(if $common | startswith("/") then $common else null end),
@@ -7239,7 +7341,9 @@ case "$CMD" in
             | select(type == "string" and length > 0 and (test("[\n\r]") | not))]) catch [])}
           + (if $guard == null then {} else {guard:$guard} end) + (if $rb == "" then {} else {base:({branch:$rb, source:$rb_src} + (if $rb_tie == "" then {} else {fork_tie:($rb_tie | split(" "))} end)
             + (if $rb_fs == "" then {} else {fork_source:{branch:$rb_fs, via:$rb_fv}} end) + (if $rb_rf == "" then {} else {rule:{from:$rb_rf, base:$rb_rb}} end))} end)
-          + (if $prod == null then {} else {product:$prod} end) + (if $ig == "" or $ig == "off" then {} else {interrogate:$ig} end)),
+          + (if $prod == null then {} else {product:$prod} end)
+          + (if $acc_bl == "true" then {baseline_accept_repair_scope:true} else {} end) + (if ($acc_sub | length) > 0 then {ui_accept_substitute:$acc_sub} else {} end)
+          + (if $ig == "" or $ig == "off" then {} else {interrogate:$ig} end)),
         release:(if $wf == "release" then {version:(if $ver == "" then null else $ver end), version_source:(if $ver == "" then null else "flag" end), stage:$stage,
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
@@ -7443,10 +7547,11 @@ EOF
 cat >"$UI_REVIEW_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["status","summary","scenarios","blocking_findings","non_blocking_findings","unverified"],
  "properties":{"status":{"type":"string","enum":["verified","issues","unverified"]},"summary":{"type":"string"},
-  "scenarios":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["scenario","viewport","theme","engine","actions","captures","result","not_renderable_reason","alternative_verification"],
+  "scenarios":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["scenario","viewport","theme","engine","actions","captures","result","not_renderable_reason","alternative_verification","substitute"],
    "properties":{"scenario":{"type":"string"},"viewport":{"type":"string"},"theme":{"type":"string"},"engine":{"type":"string"},"actions":{"type":"string"},
     "captures":{"type":"array","items":{"type":"string"}},"result":{"type":"string"},
-    "not_renderable_reason":{"type":"string"},"alternative_verification":{"type":"string"}}}},
+    "not_renderable_reason":{"type":"string"},"alternative_verification":{"type":"string"},
+    "substitute":{"type":"object","additionalProperties":false,"required":["kind","diff"],"properties":{"kind":{"type":"string"},"diff":{"type":"number"}}}}}},
   "blocking_findings":{"type":"array","items":{"type":"string"}},"non_blocking_findings":{"type":"array","items":{"type":"string"}},
   "unverified":{"type":"array","items":{"type":"string"}}}}
 EOF
