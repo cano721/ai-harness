@@ -10,7 +10,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 
 remote_ref() { git --git-dir "$DRIVER_TMP/remote-$FAKE_SCENARIO.git" rev-parse -q --verify "refs/heads/$1" 2>/dev/null || true; }
 publish_edge() { run_state '.history[] | select(.from == "publish") | "\(.outcome):\(.to)"'; }
-# 원격 HEAD=master, 원격 develop = master + 커밋 하나(ahead=1이면). 로컬 origin/HEAD → origin/master. 작업 브랜치 work는 origin/<from>에서 딴다.
+# 원격 HEAD=master, 원격 develop = master + 커밋 하나(ahead=1이면). 로컬 origin/HEAD → origin/master. 작업 브랜치 work는 origin/<from>의 커밋에서 딴다.
+# 해시에서 따서 reflog 출처(#1022)가 없게 한다 — 이 영역은 fork_scan 경로를 본다. reflog 경로는 tests/workflow-base-rules.sh가 본다.
 base_repo() { # scenario from [ahead]
   local remote
   new_driver_repo "$1"
@@ -24,7 +25,7 @@ base_repo() { # scenario from [ahead]
   git --git-dir "$remote" symbolic-ref HEAD refs/heads/master
   git -C "$DRIVER_REPO" fetch -q origin
   git -C "$DRIVER_REPO" remote set-head origin master >/dev/null
-  git -C "$DRIVER_REPO" checkout -q -b work "origin/$2"
+  git -C "$DRIVER_REPO" checkout -q -b work "$(git -C "$DRIVER_REPO" rev-parse "origin/$2")"
 }
 
 # AC1: merge_policy.base 없음, origin/HEAD=master, develop에서 딴 작업 브랜치 → PR은 develop으로, state·보고에 실제 대상이 실린다.

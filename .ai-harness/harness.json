@@ -24,7 +24,7 @@
       "template_version": "0.127.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
-      "content_sha256": "d2bdbad6164144aceceb249c897c570455c6861e12bf13b69b4deec8b6352e3c",
+      "content_sha256": "f7b7ac4e4b2a75d9b88cc8120846eba45d7c8a5b5f57dec139f0b6a7d8a0f533",
       "template_version": "0.124.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
@@ -40,32 +40,32 @@
       "template_version": "0.127.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "1bfdffff2deeb3a9512d21f3209c03fb9d8914495e5fd63c5d5df1fe6e15c511",
+      "content_sha256": "f052ed2e342e6fc930184fda4dc813ed3922b42efce6429467ce706f05b1bfd0",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "55384d17b1d0ebda5582effa54d249c9f5d56a5ce5c8ec8f292b913d9e20b9b4",
+      "content_sha256": "c13b6e0068d14bca268d8cc507cbd6df9efb804e87ca030eff263916435e4bd1",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "efcc2fd814d92c462ebf58a031191d431c072e0e77f320a2fcaef42ab3a7d799",
+      "content_sha256": "06a75f3d5e099604947a3e514ac95e3233f86648f68044cef449e5ba9f911cb9",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "e8cc286c80e6a5a83d8b3047a5a9e196e1b4ede6726f0648849379d0a06593f7",
+      "content_sha256": "80cfddfcf0e9c9ad24bc6622e8f883690b013702b1824ad0fbf0f8f9978dff3a",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "51430b5995498cb6fcb1cac57b44242fadeeb43be81fc5d99408c89b5ac556d7",
+      "content_sha256": "34f56e6792b0dc41a50ce5fc3d9bf660fe0cb17370262b6bb0ad2ea1c2273ac8",
       "template_version": "0.127.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "92f9a445bd6f949b36045f3bfe9368816981776b81be95143ae1fc75842e76bc",
+      "content_sha256": "1a373a17685d988838dbf9c5a39e6c329885c18325a94facd2d0ad502e39ef48",
       "template_version": "0.127.0",
       "renderer": 1
     },
