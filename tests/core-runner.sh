@@ -218,6 +218,8 @@ assert_contains "$macos_job" 'GITHUB_PATH' "the macos job puts the bash shim on 
 # Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
 assert_contains "$macos_job" 'ln -sf /usr/bin/jq' "the macos job pins jq to the system /usr/bin/jq"
 assert_contains "$macos_job" 'BASH_VERSINFO' "the macos job fails unless bash is 3.x"
+# 없으면 handsfree 영역이 npx로 shellcheck를 받다가 GitHub API 한도(403)에 걸린다. (#1020)
+assert_contains "$macos_job" "brew install shellcheck" "the macos job installs shellcheck"
 assert_contains "$macos_job" "timeout-minutes" "the macos job has a timeout"
 macos_line="$(grep -E -- '/bin/bash tests/run\.sh --shard \$\{\{ *matrix\.part *\}\}/[0-9]+' <<<"$macos_job" || true)"
 [[ -n "$macos_line" ]] || fail "the macos job runs /bin/bash tests/run.sh --shard \${{ matrix.part }}/N"

@@ -51,7 +51,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: command -v jq || brew install jq
+        run: |
+          command -v jq || brew install jq
+          # 없으면 tests/handsfree.sh가 npx로 받다가 GitHub API 한도(403)에 걸린다.
+          command -v shellcheck || brew install shellcheck
       # Homebrew jq(macOS 26 bottle)는 impact-evidence 모듈을 컴파일하다 assert로 죽는다 — 사용자 기본인 시스템 jq로 돈다.
       - name: Pin PATH bash and jq to the system tools
         run: |
