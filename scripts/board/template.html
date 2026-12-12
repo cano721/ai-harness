@@ -4628,7 +4628,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const acc = el('section', 'ds-stack'); acc.append(el('h2', 'ds-label b-sechead', '계정'));
     acc.append((X.accounts || []).length ? rows : empty(...T.empty));
     out.push(acc);
-    const KIND = { switch: '전환', manual: '직접 전환', resume: '재개', resume_skip: '재개 건너뜀', owner_copy: '복사 후 계속', owner_copy_skip: '복사 후 계속 건너뜀', defer: '전환 미룸', skip: '건너뜀', bg_move: '위임 세션 옮김', bg_move_skip: '위임 세션 옮기지 못함' };
+    const KIND = { switch: '전환', manual: '직접 전환', pin_outside: '묶음 밖 계정', resume: '재개', resume_skip: '재개 건너뜀', owner_copy: '복사 후 계속', owner_copy_skip: '복사 후 계속 건너뜀', defer: '전환 미룸', skip: '건너뜀', bg_move: '위임 세션 옮김', bg_move_skip: '위임 세션 옮기지 못함' };
     const hist = el('section', 'ds-stack'); const hh = el('h2', 'ds-label b-sechead', '최근 전환·재개'); hh.append(count((X.history || []).length, null, '건')); hist.append(hh);
     if ((X.history || []).length) {
       const ul = el('ul', 'ds-stack');
@@ -4741,7 +4741,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     try { const r = await fetch('/settings/account-pin?t=' + encodeURIComponent(TOKEN)); if (!r.ok) throw new Error(`HTTP ${r.status}`); pdata = await r.json(); perr = null; } catch (e) { perr = e.message; }
     if (view === 'settings' && stab === 'personal') renderAll();
   }
-  const pSaved = () => (pdata.rules || []).map((r) => ({ path: r.path, account: r.account }));
+  // 규칙은 계정 하나({path, account}) 또는 계정 묶음({path, accounts: 'switch' | [이름...]}, 이슈 1054)이다. 묶음 목록의 첫 계정이 기본 계정이다.
+  const pSaved = () => (pdata.rules || []).map((r) => (r.accounts != null ? { path: r.path, accounts: Array.isArray(r.accounts) ? [...r.accounts] : r.accounts } : { path: r.path, account: r.account }));
+  const pSpec = (r) => (r.accounts != null ? JSON.stringify(r.accounts) : `=${r.account}`);
+  const P_SWITCH = '__switch__', P_LIST = '__list__';
   async function savePin(b, enabled, rules) {
     if (b && b.getAttribute('aria-busy') === 'true') return;
     if (b) busy(b, '저장하는 중');
@@ -4758,28 +4761,64 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     missing: ['attention', '계정을 찾지 못함'],
     needs_sign_in: ['attention', '다시 로그인 필요'],
     unknown: ['attention', '계정 목록을 읽지 못함'],
+    fallback: ['attention', '고를 계정 없음 — 기본 계정'],
   };
+  function pinGroupLine(saved) {
+    if (saved.status !== 'ok' && saved.status !== 'fallback') return descLine('이 규칙은 건너뛰고 기본 계정으로 실행합니다.');
+    const names = (saved.members || []).map((m) => `${m.name}${m.found === false ? ' (찾지 못함)' : ''}`).join('·');
+    return descLine(saved.status === 'fallback' ? `묶음: ${names} — 고를 계정이 없어 기본 계정 ${saved.chosen}로 실행합니다` : `묶음: ${names} — 지금 ${saved.chosen}로 실행합니다`);
+  }
+  // 여러 계정 묶음: 체크한 순서가 묶음 순서(첫 계정이 기본 계정). select에서 '여러 계정 묶음'을 고른 목록 규칙에만 보인다.
+  function pinMembers(r, i, names) {
+    const list = r.accounts;
+    const box = el('div', 'ds-stack'); box.id = `set-ap-members-${i}`; box.setAttribute('role', 'group'); box.setAttribute('aria-labelledby', `set-ap-members-${i}-l`);
+    box.append(el('p', 'ds-caption', '여러 계정 묶음')); box.firstChild.id = `set-ap-members-${i}-l`;
+    const all = [...names, ...list.filter((n) => !names.includes(n))];
+    for (const n of all) {
+      const lab = el('label', 'b-check'); const cb = el('input'); cb.type = 'checkbox'; cb.id = `set-ap-m-${i}-${all.indexOf(n)}`; cb.checked = list.includes(n);
+      const tag = list[0] === n ? ' (기본)' : '';
+      lab.append(cb, el('span', null, `${n}${names.includes(n) ? '' : ' (찾지 못함)'}${tag}`));
+      cb.onchange = () => {
+        r.accounts = cb.checked ? [...list.filter((x) => x !== n), n] : list.filter((x) => x !== n);
+        pErr = null; renderAll();
+        const f = $(cb.id); if (f) f.focus();
+      };
+      box.append(lab);
+    }
+    return box;
+  }
   function pinRuleRow(r, i) {
-    const saved = (pdata.rules || []).find((s) => s.path === r.path && s.account === r.account);
+    const saved = (pdata.rules || []).find((s) => s.path === r.path && pSpec(s) === pSpec(r));
+    const group = r.accounts != null;
     const descs = [];
-    if (saved) descs.push(descLine(saved.status === 'ok' ? `이 폴더 아래에서 ${saved.account} 계정으로 실행합니다.` : '이 규칙은 건너뛰고 기본 계정으로 실행합니다.'));
+    if (saved && group) descs.push(pinGroupLine(saved));
+    else if (saved) descs.push(descLine(saved.status === 'ok' ? `이 폴더 아래에서 ${saved.account} 계정으로 실행합니다.` : '이 규칙은 건너뛰고 기본 계정으로 실행합니다.'));
     else descs.push(descLine('저장하지 않은 규칙입니다.'));
     const errOf = (field) => pErr && pErr.index === i && pErr.field === field;
     const inp = el('input', 'ds-input'); inp.type = 'text'; inp.id = `set-ap-path-${i}`; inp.value = r.path; inp.placeholder = '예: /Users/me/work/acme'; inp.setAttribute('aria-label', `규칙 ${i + 1} 폴더 경로`);
     inp.addEventListener('input', () => { r.path = inp.value; });
     const sel = el('select', 'ds-input b-select'); sel.id = `set-ap-acct-${i}`; sel.setAttribute('aria-label', `규칙 ${i + 1} 계정`);
     const names = (pdata.accounts || []).map((a) => a.name);
-    const opts = [['', '계정 고르기'], ...names.map((n) => [n, n])];
-    if (r.account && !names.includes(r.account)) opts.push([r.account, `${r.account} (찾지 못함)`]);
-    for (const [v, t] of opts) { const o = el('option', null, t); o.value = v; if (v === r.account) o.selected = true; sel.append(o); }
-    sel.onchange = () => { r.account = sel.value; };
+    const opts = [['', '계정 고르기'], [P_SWITCH, '자동 전환 묶음(기본·보조 계정)'], ...names.map((n) => [n, n])];
+    if (!group && r.account && !names.includes(r.account)) opts.push([r.account, `${r.account} (찾지 못함)`]);
+    opts.splice(2, 0, [P_LIST, '여러 계정 묶음(아래에서 고름)']);
+    const cur = r.accounts === 'switch' ? P_SWITCH : Array.isArray(r.accounts) ? P_LIST : r.account;
+    for (const [v, t] of opts) { const o = el('option', null, t); o.value = v; if (v === cur) o.selected = true; sel.append(o); }
+    sel.onchange = () => {
+      if (sel.value === P_LIST) { if (!Array.isArray(r.accounts)) { r.accounts = r.account ? [r.account] : []; delete r.account; } }
+      else if (sel.value === P_SWITCH) { delete r.account; r.accounts = 'switch'; } else { delete r.accounts; r.account = sel.value; }
+      pErr = null; renderAll();
+      const f = $(sel.id); if (f) f.focus();
+    };
+    const members = Array.isArray(r.accounts) ? pinMembers(r, i, names) : null;
     const rm = btn('삭제', 'ds-btn--sm ds-btn--ghost', () => { pdraft.rules.splice(i, 1); pErr = null; renderAll(); }); rm.setAttribute('aria-label', `규칙 ${i + 1} 삭제`);
     let err = null;
     if (pErr && pErr.index === i) {
       err = el('p', 'ds-field__error'); err.id = `set-ap-err-${i}`; err.append(icon('danger'), el('span', null, pErr.message));
-      const t = errOf('account') ? sel : inp; t.setAttribute('aria-invalid', 'true'); t.setAttribute('aria-describedby', err.id);
+      const targets = errOf('accounts') ? [sel, members].filter(Boolean) : [errOf('account') ? sel : inp];
+      for (const t of targets) { t.setAttribute('aria-invalid', 'true'); t.setAttribute('aria-describedby', err.id); }
     }
-    const ctl = [inp, sel, rm, err];
+    const ctl = [inp, sel, members, rm, err];
     if (saved) { const [st, word] = P_STATUS[saved.status] || P_STATUS.unknown; const b = el('span', 'ds-badge'); b.dataset.status = st; b.append(icon(st), word); ctl.unshift(b); }
     return settingRow(`set-ap-rule-${i}`, `규칙 ${i + 1}`, descs, ctl, false);
   }
@@ -4796,6 +4835,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const sec = el('section', 'ds-stack'); sec.setAttribute('aria-labelledby', 'set-ap-head');
     const h = el('h2', 'ds-label b-sechead', '폴더별 계정 고정'); h.id = 'set-ap-head'; sec.append(h);
     sec.append(el('p', 'ds-caption', '고른 폴더 아래(그 저장소의 worktree 포함)에서 새로 띄우는 claude를 정한 계정으로 실행합니다. 자동 전환이 고른 계정보다 우선하고, CLAUDE_CONFIG_DIR를 직접 준 실행은 바꾸지 않습니다. 여러 규칙이 걸리면 가장 긴 폴더가 이깁니다.'));
+    sec.append(el('p', 'ds-caption', '계정 묶음 규칙은 그 묶음 안에서만 자동 전환을 따릅니다. 활성 계정이 묶음 안이면 그 계정, 아니면 사용량 임계값 아래인 기본 계정, 그다음 보조 계정 순서로 고르고, 직접 준 CLAUDE_CONFIG_DIR도 묶음 밖 계정이면 묶음 계정으로 바꿉니다. 무인 실행도 같은 계정을 씁니다.'));
     if (!pdata) {
       if (perr) sec.append(errorBox('폴더별 계정 고정 상태를 불러오지 못했습니다', `보드 서버가 상태를 읽지 못했습니다(${perr}).`, () => loadPin()));
       else { sec.append(...loading('폴더별 계정 고정 상태를 불러오는 중')); loadPin(); }
@@ -4805,6 +4845,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (!P.supported) { sec.append(notice('info', '계정 제공자가 없어 쓸 수 없습니다. Orca를 쓰거나 아래 자체 계정 제공자에서 계정을 등록하면 쓸 수 있습니다.')); return [sec]; }
     if (!pdraft) pdraft = { rules: pSaved() };
     if (P.accounts_error) sec.append(notice('danger', P.accounts_error));
+    if (P.outside) sec.append(notice('attention', `활성 계정이 묶음 밖(${P.outside.to || '알 수 없는 계정'})으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다.`));
     if (P.shell_warning) sec.append(notice('attention', `새 셸에서 claude가 고정 연결이 아닌 다른 것으로 풀립니다(${P.shell_warning}). 셸 함수·alias가 앞서 있으면 고정이 반영되지 않습니다. 그 함수·alias를 지우거나 이 연결로 옮기십시오.`));
     const rows = el('div', 'ds-rows');
     const tdesc = [P.enabled ? (P.installed ? '켜짐. claude 실행 연결과 셸 PATH 설정이 설치돼 있습니다. 새 터미널부터 적용됩니다.' : '켜짐으로 저장됐지만 claude 실행 연결이 없습니다. 끄고 다시 켜십시오.')

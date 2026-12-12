@@ -169,63 +169,53 @@ case "$command_name" in
     # 진입점 위치(#799): entrypoints.claude "none"이면 .claude/commands/ 카탈로그 항목(모두 Claude 진입점)을 만들지도,
     # drift로 잡지도 않는다. 이전에 관리하던 것은 orphaned(entrypoints_disabled)로 올린다.
     claude_entrypoints="$(jq -r '.entrypoints.claude? // ".claude/commands"' "$manifest")"
-    plan_items="$(
-      while IFS= read -r artifact; do
-        path="$(jq -r '.path' <<<"$artifact")"
-        artifact_level="$(jq -r '.level // ""' <<<"$artifact")"
-        integration="$(jq -r '.integration // ""' <<<"$artifact")"
-        # stack은 문자열 또는 배열이다. 배열이면 전부 manifest stacks에 있어야 한다(예: fe-designer = frontend-team + design-system).
-        required_stacks="$(jq -c '[.stack // empty] | flatten | map(select(. != ""))' <<<"$artifact")"
-        [[ "$artifact_level" == "$level" ]] || continue
-        [[ "$claude_entrypoints" != none || "$path" != .claude/commands/* ]] || continue
-        case "$(jq -r '.kind // ""' <<<"$artifact")" in
-          (product) [[ "$repo_kind" == product ]] || continue ;;
-          (code) [[ "$code_gate" == true ]] || continue ;;
-        esac
-        if [[ -n "$integration" ]] && ! jq -e --arg integration "$integration" 'index($integration)' <<<"$integrations" >/dev/null; then
-          continue
-        fi
-        if ! jq -e --argjson required "$required_stacks" '. as $have | $required | all(. as $s | $have | index($s) != null)' <<<"$stacks" >/dev/null; then
-          continue
-        fi
-        target="$root/$path"
-        if jq -e --arg path "$path" '(.excluded // {}) | has($path)' "$manifest" >/dev/null; then
-          # 사람이 뺀 생성물은 다시 제안하지 않는다. 되돌리기는 include로만.
-          jq -cn --arg path "$path" --arg reason "$(jq -r --arg path "$path" '.excluded[$path].reason // ""' "$manifest")" \
-            --arg workflow "$(jq -r '.workflow // ""' <<<"$artifact")" \
-            '{path:$path,state:"excluded",action:"excluded",reason:$reason}
-              + (if $workflow == "" then {} else {workflow: $workflow} end)'
-          continue
-        fi
-        baseline="$(jq -r --arg path "$path" '.managed_files[$path].content_sha256 // ""' "$manifest")"
-        state="missing"
-        action="add"
-        if [[ -f "$target" ]]; then
-          current_sha="$(sha256_file "$target")"
-          if [[ -z "$baseline" ]]; then
-            state="untracked"
-            action="approval_required"
-          elif [[ "$current_sha" == "$baseline" ]]; then
-            state="unchanged"
-            action="refresh"
-          elif [[ "$(jq -r '.mode' <<<"$artifact")" == copy && -f "$plugin_root/$(jq -r '.source' <<<"$artifact")" \
-            && "$current_sha" == "$(sha256_file "$plugin_root/$(jq -r '.source' <<<"$artifact")")" ]]; then
-            # 기록 해시가 낡았어도 원본과 바이트가 같은 copy 생성물은 사람이 고친 것이 아니다(#1030). 생성물을 고치는 PR이
-            # harness.json 해시 줄을 함께 쓰지 않아도 되게 해, 같은 생성물을 고친 PR끼리 그 줄에서 충돌하지 않게 한다.
-            state="unchanged"
-            action="refresh"
-          else
-            state="modified"
-            action="approval_required"
-          fi
-        fi
-        jq -cn --arg path "$path" --arg state "$state" --arg action "$action" \
-          --arg source "$(jq -r '.source' <<<"$artifact")" --arg mode "$(jq -r '.mode' <<<"$artifact")" \
-          --arg workflow "$(jq -r '.workflow // ""' <<<"$artifact")" \
-          '{path:$path,state:$state,action:$action,source:$source,mode:$mode}
-            + (if $workflow == "" then {} else {workflow: $workflow} end)'
-      done < <(jq -c '.artifacts[]' "$catalog") | jq -s '.'
+    # 대상 고르기·제외·기록 해시는 jq 한 번으로 정하고 셸은 파일 해시만 잰다(#1063) — 항목마다 jq를 열 번 넘게 띄우지 않는다.
+    # stack은 문자열 또는 배열이다. 배열이면 전부 manifest stacks에 있어야 한다(예: fe-designer = frontend-team + design-system).
+    plan_cands="$(jq -c --slurpfile m "$manifest" --arg level "$level" --arg ce "$claude_entrypoints" --arg rk "$repo_kind" \
+      --arg cg "$code_gate" --argjson integrations "$integrations" --argjson stacks "$stacks" '
+      $m[0] as $m | [.artifacts[] | (.path | tostring) as $path | (.integration // "") as $integration
+        | ([.stack // empty] | flatten | map(select(. != ""))) as $required
+        | select((.level // "") == $level)
+        | select($ce != "none" or ($path | startswith(".claude/commands/") | not))
+        | select(if .kind == "product" then $rk == "product" elif .kind == "code" then $cg == "true" else true end)
+        | select($integration == "" or ($integrations | index($integration)) != null)
+        | select($stacks as $have | $required | all(. as $s | $have | index($s) != null))
+        | {path: $path, source: (.source | tostring), mode: (.mode | tostring), workflow: (.workflow // "" | tostring),
+           excluded: (($m.excluded // {}) | has($path)), reason: ($m.excluded[$path].reason // "" | tostring),
+           baseline: ($m.managed_files[$path].content_sha256 // "" | tostring)}]' "$catalog")"
+    plan_states="$(
+      jq -r '.[] | select(.excluded | not) | [.path, .baseline, .mode, .source] | join("\u001f")' <<<"$plan_cands" \
+        | while IFS=$'\037' read -r path baseline mode source; do
+            target="$root/$path"
+            state="missing"
+            action="add"
+            if [[ -f "$target" ]]; then
+              current_sha="$(sha256_file "$target")"
+              if [[ -z "$baseline" ]]; then
+                state="untracked"
+                action="approval_required"
+              elif [[ "$current_sha" == "$baseline" ]]; then
+                state="unchanged"
+                action="refresh"
+              elif [[ "$mode" == copy && -f "$plugin_root/$source" && "$current_sha" == "$(sha256_file "$plugin_root/$source")" ]]; then
+                # 기록 해시가 낡았어도 원본과 바이트가 같은 copy 생성물은 사람이 고친 것이 아니다(#1030). 생성물을 고치는 PR이
+                # harness.json 해시 줄을 함께 쓰지 않아도 되게 해, 같은 생성물을 고친 PR끼리 그 줄에서 충돌하지 않게 한다.
+                state="unchanged"
+                action="refresh"
+              else
+                state="modified"
+                action="approval_required"
+              fi
+            fi
+            printf '%s\t%s\t%s\n' "$path" "$state" "$action"
+          done
     )"
+    # 사람이 뺀 생성물(excluded)은 다시 제안하지 않는다. 되돌리기는 include로만.
+    plan_items="$(jq -c --arg st "$plan_states" '
+      ($st | split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: {state: .[1], action: .[2]}}) | from_entries) as $s
+      | map(if .excluded then {path, state: "excluded", action: "excluded", reason}
+            else {path, state: $s[.path].state, action: $s[.path].action, source, mode} end
+          + (if .workflow == "" then {} else {workflow} end))' <<<"$plan_cands")"
     # 새 진입점(add)이 생기면 보호 파일 쪽 후속 조치를 제안한다: 참조되는
     # 워크플로 본문 부재, AGENTS.md 커맨드 표 미등재. 제안일 뿐 자동 편집 근거가 아니다.
     suggestions="$(
