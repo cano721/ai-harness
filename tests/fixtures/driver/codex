@@ -400,6 +400,7 @@ case "$node:$scenario" in
   remote_ci:ci_stale) jq -n --arg c "$(git rev-parse HEAD~1)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
   remote_ci:ci_rewrites_remote) git push -qf origin HEAD~1:refs/heads/feat/add-feature 2>/dev/null
     jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
+  remote_ci:rel_gate_ci_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): release check red"]}' >"$out" ;;
   remote_ci:merge_ci_none) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:ci_none*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
@@ -422,6 +423,8 @@ case "$node:$scenario" in
       *) for _ in $(seq 1 150); do [[ -z "${FAKE_TCI_WATCH_GATE:-}" || -e "$FAKE_TCI_WATCH_GATE" ]] && break; sleep 0.2; done ;;
     esac
     jq -n --arg s "$tci" '{status:$s, commit:"1111111111111111111111111111111111111111", summary:("main is " + $s), failures:(if $s == "failed" then ["integration: db migration timed out"] else [] end)}' >"$out" ;;
+  # 실제 병합 커밋을 만드는 릴리스 시나리오(#1025)는 그 oid의 main CI 통과를 답한다.
+  post_merge_verify:rel_gate_*) jq -n --arg c "$(cat "$FAKE_LOG.merge-oid" 2>/dev/null || echo 1111111111111111111111111111111111111111)" '{status:"passed", commit:$c, summary:"main is green", failures:[]}' >"$out" ;;
   post_merge_verify:pm_ci_fail) jq -n '{status:"failed", commit:"1111111111111111111111111111111111111111", summary:"build on main failed", failures:["integration: db migration timed out"]}' >"$out" ;;
   post_merge_verify:pm_ci_other) jq -n '{status:"passed", commit:"3333333", summary:"green", failures:[]}' >"$out" ;;
   post_merge_verify:*) jq -n '{status:"passed", commit:"1111111111111111111111111111111111111111", summary:"main is green", failures:[]}' >"$out" ;;

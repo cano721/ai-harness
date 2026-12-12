@@ -17,7 +17,7 @@ scripts/release-prep.sh --check
 bash tests/run.sh --lint
 ```
 
-`release_policy.final_checks`에서 읽는 `final_checks`(같은 시점에 한 번 — 이 저장소의 PR 직전 검사와 같다). 바꿀 때는 이 절과 manifest를 같이 고친다:
+`release_policy.final_checks`에서 읽는 `final_checks`(이 저장소의 PR 직전 검사와 같다). 러너가 릴리스 브랜치를 push하고 이 저장소에 GitHub Actions(`.github/workflows/test.yml`)가 있으므로 릴리스 PR의 원격 CI `test` 워크플로가 같은 전체 회귀·shellcheck를 돌리는 최종 관문이고, prepare는 `final_checks`를 로컬에서 돌리지 않는다(plan·PR 본문·done 보고에 `left to remote CI`로 남는다). 원격 CI가 없거나 push하지 않는 런만 `checks`와 같은 시점에 로컬에서 한 번 돈다. 릴리스 PR CI가 실패하면 병합·태그 없이 사람에게 넘긴다. 병합 커밋의 부모가 PR CI 통과 때의 `main` 끝과 PR head 그대로면 `post_merge_verify`는 `main` CI를 기다리지 않는다. 바꿀 때는 이 절과 manifest를 같이 고친다:
 
 ```bash
 bash tests/run.sh
