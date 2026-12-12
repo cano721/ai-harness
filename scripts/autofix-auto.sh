@@ -592,7 +592,7 @@ RUNNER_TO_STATE='
   (if type == "object" then . else null end) as $s
   | ($s.status // "") as $st
   | (if $rc != "" then ($rc | tonumber)
-     else ({"done":0,"fix_list":0,"waiting_approval":10,"user_decision":20,"baseline_changed":20,"incomplete":30,"stopped":30,"invariant_violation":40}[$st]
+     else ({"done":0,"fix_list":0,"waiting_approval":10,"waiting_decision":10,"user_decision":20,"baseline_changed":20,"incomplete":30,"stopped":30,"invariant_violation":40}[$st]
        // (if $st == "running" then null else 1 end)) end) as $code
   | (($s.publish.pr_url // "") | if startswith("https://") then . else "" end) as $pr
   | ($s.merge.commit // "") as $commit
@@ -730,7 +730,7 @@ remove_runner_clone() { # $1=clone
   return 0
 }
 
-# verify의 LLM 없는 러너 동기화: 승인 대기(awaiting_approval)와 러너가 붙은 pr_open 시그니처의 러너 state를 읽어 같은 대응표로 옮긴다.
+# verify의 LLM 없는 러너 동기화: 승인·결정 대기(awaiting_approval)와 러너가 붙은 pr_open 시그니처의 러너 state를 읽어 같은 대응표로 옮긴다.
 # 러너가 끝 상태가 되면 남긴 clone을 지운다. 이어 가기(resume·approve)는 보드 러너 카드에서 사람이 한다.
 sync_runners() { # $1=project $2=deploy_branch
   local project="$1" deploy="$2" sig="" status="" st_path="" clone="" mapped="" rstatus="" mstatus=""
@@ -755,7 +755,7 @@ sync_runners() { # $1=project $2=deploy_branch
         '{outcome, runner_run:$id} + (if .artifact != "" then {artifact} else {} end) + (if .reason then {reason} else {} end)' <<<"$mapped")"
     fi
     case "$rstatus" in
-      running|waiting_approval|incomplete|stopped) ;;
+      running|waiting_approval|waiting_decision|incomplete|stopped) ;;
       *) remove_runner_clone "$clone" ;;
     esac
   done <<<"$(state_get "$project" | jq -r '.signatures // {} | to_entries[]
@@ -875,9 +875,9 @@ command_run() {
       if [[ -n "$RUNNER_ID" && "$RUNNER_TIMED_OUT" == 1 ]]; then
         bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "autofix time limit (${TIMEOUT_MIN}m)" >>"$log_file" 2>&1 || true
       fi
-      # 러너가 이어 갈 수 있게 멈췄으면(승인 대기·미완료·멈춤) clone을 남긴다. verify의 러너 동기화가 끝난 뒤 지운다.
+      # 러너가 이어 갈 수 있게 멈췄으면(승인 대기·결정 대기·미완료·멈춤) clone을 남긴다. verify의 러너 동기화가 끝난 뒤 지운다.
       case "$(jq -r '.status // ""' "$RUNNER_STATE" 2>/dev/null)" in
-        waiting_approval|incomplete|stopped) [[ -z "$RUNNER_ID" ]] || keep_clone=1 ;;
+        waiting_approval|waiting_decision|incomplete|stopped) [[ -z "$RUNNER_ID" ]] || keep_clone=1 ;;
       esac
     fi
     [[ -n "$keep_clone" ]] || find "$work_dir" -depth -delete 2>/dev/null || true
