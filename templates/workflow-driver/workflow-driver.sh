@@ -1969,13 +1969,15 @@ repo_allow_load() {
 # guard 실행에서 러너가 bash -c로 돌릴 검사 명령(Brief의 checks·final_checks)도 노드 세션과 같은 Bash 허용 목록 안이어야 한다.
 # Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 목록 밖 명령은 정책 승인이나 러너 실행으로 통과시키지 않는다.
 # 셸 제어 문자(; & | < > ` $ 괄호 줄바꿈)가 든 명령은 패턴의 *가 그 뒤를 삼키지 못하게 목록 밖으로 본다.
+# 예외: 러너가 검증된 정수로 export하는 "${HM_TEST_JOBS:-<숫자>}"·"$HM_TEST_JOBS"(큰따옴표 포함, TEST_JOBS_RULE)는 판정 전에 중립 토큰으로 바꾼다(#1031).
 guard_check_gaps() { # commands-json → 허용 목록 밖 명령(한 줄에 하나). guard가 없으면 출력 없음
   [[ "$GUARD_JSON" != null ]] || return 0
   # shellcheck disable=SC2016  # jq 프로그램의 $·백틱을 문자 그대로 넘긴다
   jq -r --argjson c "$1" '[.allow[] | select(startswith("Bash(") and endswith(")")) | .[5:-1]
       | if endswith(":*") then .[:-2] + "*" else . end
       | "^" + (gsub("(?<x>[.^$+?()\\[\\]{}|\\\\])"; "\\\(.x)") | gsub("\\*"; ".*")) + "$"] as $re
-    | $c[] | select(test("[;&|<>`$()\\n\\r]") or (. as $cmd | any($re[]; . as $r | $cmd | test($r)) | not))' <<<"$GUARD_JSON"
+    | $c[] | (gsub("\"\\$\\{HM_TEST_JOBS:-[0-9]+\\}\"|\"\\$HM_TEST_JOBS\""; "HM_TEST_JOBS")) as $n
+    | select(($n | test("[;&|<>`$()\\n\\r]")) or (any($re[]; . as $r | $n | test($r)) | not))' <<<"$GUARD_JSON"
 }
 # guard 실행의 publish 지시(#309): 러너가 push·PR을 하고 이 접두어 밖 브랜치 이름은 거부한다. PR은 러너가 guard pr_tool로 연다.
 guard_publish_rule() {
