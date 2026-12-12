@@ -14,6 +14,10 @@ When you start the runner detached from the session (nohup and the like), wait f
 
 `status` shows a stopped run and a run cut off outside the runner (`stale`); continue either with `resume`. `resume`, `approve`, and `revise` refuse a run whose runner is still alive (exit 2).
 
+## Abandon
+
+To end a run that will not be continued, use `bash .ai-harness/workflows/workflow-driver.sh abandon [--run <id>] [--reason "<why>"]`: it marks the run `abandoned` and records the node, time, previous status, and reason (`manual` when `--reason` is left out) in the state and history, without calling an agent or touching the repository. It refuses (exit 2) a run whose runner or node process group is alive (stop it first), a finished or already abandoned run, and an explicit empty `--reason ""`. With the issue watch queue on, each round also abandons stopped runs whose issue is closed (`issue_closed`), finished release runs (`release_published`), and older runs of the same issue (`superseded by <id>`).
+
 ## Check progress
 
 To check progress from another worktree or session, `bash .ai-harness/workflows/workflow-driver.sh ps` lists the runs of every repository on this machine (add `--all` for finished ones) with node, elapsed time, last progress line, and whether the runner is alive. For a progress check that ends, use `watch --once [--lines N]` (the last N progress lines, 50 by default) instead of `watch`, which follows until Ctrl+C. To judge whether a running run is stuck, read `status`: it shows how long the node and the last progress line are, and a `quiet:` line when a live runner wrote no progress line for `HM_RUN_QUIET_MINUTES` (10 by default).

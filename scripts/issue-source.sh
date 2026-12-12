@@ -11,6 +11,8 @@
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
 #   status <ref>                   선행 확인용 {id,source,open}. 읽지 못하면 exit 3, command 출처는 exit 5
+#   states <ref>...                GitHub 이슈 여럿의 상태 {"<ref>":"OPEN|CLOSED",...}(#1124). 저장소별 alias로 묶은 gh api graphql 한 번.
+#                                  gh 실패·GraphQL 오류·응답 해석 실패는 exit 3, GitHub이 아닌 ref는 gh를 부르기 전에 exit 5
 #   close <ref>                    GitHub: 열린 이슈를 completed로 닫는다 {closed:true}, 이미 닫혔으면 {closed:false,reason:"already"}.
 #                                  Jira·command 출처는 exit 5 — 완료 전환은 조직 workflow마다 달라 이름 없이 고르지 않는다
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
@@ -38,6 +40,7 @@ usage:
   issue-source.sh candidates --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
   issue-source.sh status <ref>
+  issue-source.sh states <ref>...
   issue-source.sh close <ref>
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
@@ -358,6 +361,30 @@ gh_status() {
   raw="$(gh_view state)"
   jq -ce --arg id "$REF_ID" '(.state // "" | tostring | ascii_upcase) as $s | if $s == "" then empty
     else {id: $id, source: "github", open: ($s != "CLOSED")} end' <<<"$raw" 2>/dev/null || die "GitHub 이슈 상태를 읽지 못했습니다: $GH_REPO#$REF_ID" 3
+}
+
+# 끝난 일의 런 정리(#1124)가 회차마다 이슈 여럿의 열림·닫힘을 한 번에 읽는다. 저장소마다 rN, 이슈마다 iN alias를 둔다.
+# owner·name은 gh_setup이 [A-Za-z0-9._-]로 검증해 질의 문자열에 그대로 넣는다. 이슈 하나라도 읽지 못하면 전체를 실패(3)로 본다.
+gh_states() { # $@=ref → {"<ref>":"OPEN|CLOSED"}
+  local ref="" rows="" plan="" raw=""
+  for ref in "$@"; do
+    need_ref "$ref"
+    [[ "$REF_SOURCE" == github ]] || die "states는 GitHub 이슈만 읽습니다: $ref ($REF_SOURCE)" 5
+    gh_setup
+    rows+="$ref"$'\t'"$GH_REPO"$'\t'"$REF_ID"$'\n'
+  done
+  plan="$(jq -cRn '[inputs | split("\t") | select(length == 3) | {ref: .[0], repo: .[1], n: .[2]}] as $all
+    | ($all | map(.repo) | unique) as $repos
+    | ($repos | to_entries | map({key: .value, value: ("r" + (.key | tostring))}) | from_entries) as $alias
+    | {map: [$all[] | {ref, r: $alias[.repo], i: ("i" + .n)}],
+       query: ("query { " + ([$repos[] as $r | ($r | split("/")) as $on
+         | "\($alias[$r]): repository(owner: \"\($on[0])\", name: \"\($on[1])\") { "
+           + ([$all[] | select(.repo == $r) | .n] | unique | map("i\(.): issue(number: \(.)) { state }") | join(" ")) + " }"] | join(" ")) + " }")}' <<<"$rows")"
+  raw="$(gh api graphql -f query="$(jq -r .query <<<"$plan")")" || die "gh api graphql 실패: 이슈 상태를 읽지 못했습니다" 3
+  jq -ce --argjson p "$plan" '(if (.errors // []) | length > 0 then error("graphql") else .data end) as $d
+    | reduce $p.map[] as $m ({}; .[$m.ref] = ($d[$m.r][$m.i].state // "" | tostring | ascii_upcase
+        | if . == "OPEN" or . == "CLOSED" then . else error("state") end))' <<<"$raw" 2>/dev/null \
+    || die "GitHub 이슈 상태 응답을 읽지 못했습니다" 3
 }
 
 # 기준 브랜치가 기본 브랜치가 아니면(develop 병합) PR 본문의 Closes #N이 이슈를 닫지 않아 감시 큐가 직접 닫는다(#838).
@@ -758,6 +785,10 @@ case "$action" in
     need_ref "$1"
     [[ "$REF_SOURCE" != command ]] || die "command 출처는 status(선행 확인)를 지원하지 않습니다" 5
     dispatch status
+    ;;
+  states)
+    [[ $# -ge 1 ]] || usage
+    gh_states "$@"
     ;;
   close)
     [[ $# -eq 1 ]] || usage

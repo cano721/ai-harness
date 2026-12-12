@@ -111,7 +111,7 @@
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 #   - 진행 조회(#809): ps는 저장소와 무관하게 runs 루트의 모든 런을 한 줄씩 읽기만 하고, status는 노드·마지막 활동 경과와 정체(quiet) 경고를,
 #     watch --once는 끝나는 진행 조회를 준다. merge·sync_base는 호스트·원격을 기다리는 동안 wait_note로 대기 줄을 남긴다.
-#   - 포기(abandon, #431): 더 이어 가지 않는 실행을 에이전트·네트워크 없이 abandoned로 끝내고 사유·시각을 .abandoned와 이력에 남긴다.
+#   - 포기(abandon, #431): 더 이어 가지 않는 실행을 에이전트·네트워크 없이 abandoned로 끝내고 사유(없으면 manual, #1124)·시각을 .abandoned와 이력에 남긴다.
 #     프로세스를 끄지 않고(살아 있는 러너는 stop 먼저) 저장소 작업 트리도 읽거나 쓰지 않는다. 실행 폴더와 이력은 그대로 남고,
 #     resume·approve·revise는 abandoned 실행을 2로 거부한다. --run <id>는 저장소(worktree)가 사라진 실행도 runs 루트에서 찾는다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
@@ -186,8 +186,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
-  abandon [--run <id>] --reason "<사유>"                더 이어 가지 않는 실행을 abandoned로 끝낸다. 에이전트를 부르지 않고 프로세스·저장소를 건드리지 않으며,
-                                                        사유와 시각을 상태(.abandoned)와 이력에 남긴다. 실행 폴더와 이력은 그대로 둔다. 그 뒤 resume·approve·revise는 2로 거부한다.
+  abandon [--run <id>] [--reason "<사유>"]              더 이어 가지 않는 실행을 abandoned로 끝낸다. 에이전트를 부르지 않고 프로세스·저장소를 건드리지 않으며,
+                                                        사유(없으면 manual)와 시각을 상태(.abandoned)와 이력에 남긴다. 실행 폴더와 이력은 그대로 둔다. 그 뒤 resume·approve·revise는 2로 거부한다.
                                                         실행 중인 러너는 먼저 stop으로 멈춘다. --run <id>가 이 저장소의 실행이 아니거나 저장소(worktree)가 사라졌으면
                                                         runs 루트(HM_FEATURE_RUNS_DIR) 전체에서 그 id를 찾는다(둘 이상이면 후보를 내고 2)
   wait    [--timeout <초>]                              분리해 띄운 러너가 끝날 때까지 상태에 기록된 러너 프로세스로 기다린다(HM_WAIT_POLL_SECONDS 간격, 기본 2).
@@ -223,7 +223,7 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   최종 관문: feature·bug-fix·release 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
 exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단·abandoned · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
-exit(abandon): 0 abandoned로 끝냄 · 2 --reason 없음·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
+exit(abandon): 0 abandoned로 끝냄 · 2 빈 --reason·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
 exit(stop): 0 멈춤(이미 끊긴 런은 stopped로만 기록) · 2 런이 없거나 실행 중이 아님. 실행 중인 런에 resume·approve·revise는 2로 거부한다
 exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인·결정 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
 EOF
@@ -246,6 +246,7 @@ INVESTIGATION_FILE=""
 ACCEPT_CHANGES=""
 SELECT=""
 REASON=""
+REASON_SET=""
 WAIT_TIMEOUT=""
 VERSION_ARG=""
 REVERT_BASE=""
@@ -270,7 +271,7 @@ while (($#)); do
     --feedback) [[ $# -ge 2 ]] || usage; FEEDBACK="$2"; shift 2 ;;
     --accept-changes) ACCEPT_CHANGES=1; shift ;;
     --select) [[ $# -ge 2 && -n "$2" ]] || usage; SELECT="$2"; shift 2 ;;
-    --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; shift 2 ;;
+    --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; REASON_SET=1; shift 2 ;;
     --timeout) [[ $# -ge 2 && -n "$2" ]] || usage; WAIT_TIMEOUT="$2"; shift 2 ;;
     --version) [[ $# -ge 2 ]] || usage; VERSION_ARG="$2"; shift 2 ;;
     --base) [[ $# -ge 2 && -n "$2" ]] || usage; REVERT_BASE="$2"; shift 2 ;;
@@ -326,8 +327,9 @@ fi
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
 [[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline ]] || { printf -- '--reason is an option of stop, abandon and decline\n' >&2; exit 2; }
-# abandon(#431)은 사유가 이력·지표의 근거라 빈 사유를 받지 않는다. 상태를 읽기 전에 본다.
-[[ "$CMD" != abandon || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs --reason "<why this run is not continued>"\n' >&2; exit 2; }
+# abandon(#431)은 사유가 이력·지표의 근거라 명시한 빈 사유를 받지 않는다. 상태를 읽기 전에 본다. 빠지면 고정 토큰 manual을 남긴다(#1124).
+[[ "$CMD" != abandon || -z "$REASON_SET" || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs a non-empty --reason "<why this run is not continued>" (or no --reason for manual)\n' >&2; exit 2; }
+[[ "$CMD" != abandon || -n "$REASON_SET" ]] || REASON="manual"
 # 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
 [[ ${#DECIDES[@]} -eq 0 || "$CMD" == resume ]] || { printf -- '--decide is an option of resume (answers to the decisions a run waits for)\n' >&2; exit 2; }
 [[ -z "$DECIDED_BY" || ${#DECIDES[@]} -gt 0 ]] || { printf -- '--decided-by goes with --decide\n' >&2; exit 2; }
