@@ -17,171 +17,171 @@
   ],
   "edit_guard": false,
   "initialized": "2026-11-07",
-  "harness_version": "0.127.0",
+  "harness_version": "0.130.0",
   "managed_files": {
     ".ai-harness/workflows/feature-delivery-graph.json": {
       "content_sha256": "000327a9ff5e14a1cbdf0aafe51cf275441151e9763eadcc19b88d0726128d0a",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".ai-harness/workflows/workflow-driver.sh": {
       "content_sha256": "fc0e972b755a55856d4aceca5ba55c904447d1ccafe0d682be14b800a0913fd1",
-      "template_version": "0.124.0"
+      "template_version": "0.130.0"
     },
     ".ai-harness/workflows/implement-feature-driver.sh": {
       "content_sha256": "425b37945a1a45744705e1ec3f832c0f3271e58539c8599e9f6081391e3f56d3",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".ai-harness/workflows/bug-fix-graph.json": {
       "content_sha256": "015e8aa104e85a742acf6ae2fee82ae3a64a07e9771a67747a4bf1217a90801e",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".ai-harness/workflows/review-graph.json": {
       "content_sha256": "c7fbe660e274b481613ff30befdf6a418bf6f1a7bec15fb9c06a57aec0bec36d",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
       "content_sha256": "93c7f66ee354a9639e93a34eebc676f4701d570711e38e2c1daa96612da27e0c",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
       "content_sha256": "a3a92a09bc5a5424336363b07a09c5a67302fef59f66d5b248b4ceaca6ce0dd4",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
       "content_sha256": "efcc2fd814d92c462ebf58a031191d431c072e0e77f320a2fcaef42ab3a7d799",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
       "content_sha256": "846fdf699a34fa3aa570a599e0f6d17ae7f0e05e9e458e6069d5b4eabec2004a",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
       "content_sha256": "4ecdcb2a4c77f8e39df8e97191c9ccdc2c8eb0d7e2ccced089dfebe872b38a3e",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
       "content_sha256": "92f9a445bd6f949b36045f3bfe9368816981776b81be95143ae1fc75842e76bc",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".ai-harness/workflows/investigate-graph.json": {
       "content_sha256": "f66073cb4cc343282a8c0884208caca52ac93a7658306b8f532ac3eae31eece9",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/investigate/SKILL.md": {
       "content_sha256": "550c0b35b5ae5447af5e0d0615d02ba408c9a3a7ca576cc689a7b16693e5c24b",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/investigate.md": {
       "content_sha256": "e4b37366b3553dcc6704547aef3115fa3f1f66e2d7e6fc367e71de6cae5f1214",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".ai-harness/workflows/ui-review-graph.json": {
       "content_sha256": "87fb87237943154c18052c4657203dc0dfba22d6aae45b4d042f1ab8cd1fe21b",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/ui-review/SKILL.md": {
       "content_sha256": "6cf4d972e85986cab71daa3eedf02fa001a22dab700743d94e4e744629c05f18",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/ui-review/references/checklist.md": {
       "content_sha256": "b6490525052c85c7b605b318b23f88dddb618cb5285f0452c12360d18370377d",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/ui-review/SKILL.md": {
       "content_sha256": "6cf4d972e85986cab71daa3eedf02fa001a22dab700743d94e4e744629c05f18",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/ui-review/references/checklist.md": {
       "content_sha256": "b6490525052c85c7b605b318b23f88dddb618cb5285f0452c12360d18370377d",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/ui-review/references/design-handoff.md": {
       "content_sha256": "a779a4ba895551a813a5b261b2e2d9b88e58e4fed3b9da7709854cb7d9ba7bec",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/ui-review/references/design-skills.md": {
       "content_sha256": "a496e77ce1be3a8a39fd1d50e742929e89c731d87db1f8d076f7f9bc27badfd0",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/ui-review/references/web-interface-guidelines.md": {
       "content_sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/ui-review/references/design-handoff.md": {
       "content_sha256": "a779a4ba895551a813a5b261b2e2d9b88e58e4fed3b9da7709854cb7d9ba7bec",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/ui-review/references/design-skills.md": {
       "content_sha256": "a496e77ce1be3a8a39fd1d50e742929e89c731d87db1f8d076f7f9bc27badfd0",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/ui-review/references/web-interface-guidelines.md": {
       "content_sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/design-audit/SKILL.md": {
       "content_sha256": "5b9b5c1a493a8f8f5f4358865fbe0e4a19f308f6c8b10d73f95092f9bcd134c8",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/design-audit/references/design-skills.md": {
       "content_sha256": "a496e77ce1be3a8a39fd1d50e742929e89c731d87db1f8d076f7f9bc27badfd0",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/design-audit/references/figma-mcp.md": {
       "content_sha256": "034bc95139187e77111eb421e7eb57873eb3a837eaf7dfed8cae843112e84e42",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/design-audit/SKILL.md": {
       "content_sha256": "5b9b5c1a493a8f8f5f4358865fbe0e4a19f308f6c8b10d73f95092f9bcd134c8",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/design-audit/references/design-skills.md": {
       "content_sha256": "a496e77ce1be3a8a39fd1d50e742929e89c731d87db1f8d076f7f9bc27badfd0",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".claude/skills/design-audit/references/figma-mcp.md": {
       "content_sha256": "034bc95139187e77111eb421e7eb57873eb3a837eaf7dfed8cae843112e84e42",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".ai-harness/workflows/design-polish-graph.json": {
       "content_sha256": "392f7da1563159553e13f50c071a9ec4786b5a65401f9962d1946404d92c4222",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     },
     ".agents/skills/design-polish/SKILL.md": {
       "content_sha256": "6fd7e8960812516306a0d09a2a55256f1fba39767669f66154692a48eb256586",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/design-polish.md": {
       "content_sha256": "91fa5f27e6dccb22f132bfd9232d9c7553847c0e5c39bb279431690d667847eb",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".ai-harness/workflows/release-graph.json": {
-      "content_sha256": "6ab0e19381b8d3f0c4c117f5a6decd84607207df4cdeee69c807bdb1ddd71580",
-      "template_version": "0.127.0"
+      "content_sha256": "6aeee9c579b69128e5b214774fed0c6ba4d5ad25b9b26880e4eb7944311fe74c",
+      "template_version": "0.130.0"
     },
     ".agents/skills/release/SKILL.md": {
       "content_sha256": "9bf51fdde7bf350b31ebe6e1158097aef1ecf8a6bebe1682b04a58496060e515",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".claude/commands/release.md": {
       "content_sha256": "49d024e0731e0d7e730d56c531f6b16a4e12f2624efb41ae1caf29fcd41f5800",
-      "template_version": "0.127.0",
+      "template_version": "0.130.0",
       "renderer": 1
     },
     ".ai-harness/workflows/runner-control.md": {
       "content_sha256": "8e1e7d1e41eead86ae40c2940ef747dea49cad4f578bbe286a3743836eb300f0",
-      "template_version": "0.127.0"
+      "template_version": "0.130.0"
     }
   },
   "release_policy": {
