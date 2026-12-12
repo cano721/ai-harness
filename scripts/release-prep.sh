@@ -9,6 +9,13 @@
 # 조각 형식(CONTRIBUTING.md "CHANGELOG"): `### <소제목>`(새 기능·버그 수정·동작 변경·업데이트 후 해야 할 일) 아래
 # `- ` 항목, 공백·탭으로 들여쓴 이어지는 줄, 빈 줄, HTML 주석(합칠 때 버린다)만 쓴다.
 set -euo pipefail
+# 문자열 비교·정렬은 바이트 순서로 한다(#1108): macOS 27의 en_US.UTF-8 정렬 규칙은 서로 다른 한글 문자열을 같게
+# 비교해 awk ==·sort가 깨진다. 글자 처리(LC_CTYPE)는 그대로 두고 LC_COLLATE만 C로 — LC_ALL이 있으면 그 값을 항목별로 옮긴다.
+if [[ -n "${LC_ALL:-}" ]]; then
+  export LANG="$LC_ALL" LC_CTYPE="$LC_ALL" LC_MESSAGES="$LC_ALL" LC_NUMERIC="$LC_ALL" LC_TIME="$LC_ALL" LC_MONETARY="$LC_ALL"
+  unset LC_ALL
+fi
+export LC_COLLATE=C
 
 usage() {
   printf 'usage: %s <version> [--date YYYY-MM-DD] [--root <dir>]\n       %s --check [--root <dir>]\n' "$0" "$0" >&2

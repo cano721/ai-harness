@@ -111,6 +111,13 @@
 #     resume·approve·revise는 abandoned 실행을 2로 거부한다. --run <id>는 저장소(worktree)가 사라진 실행도 runs 루트에서 찾는다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
 set -euo pipefail
+# 문자열 비교·정렬은 바이트 순서로 한다(#1108): macOS 27의 en_US.UTF-8 정렬 규칙은 서로 다른 한글 문자열을 같게
+# 비교해 awk ==·sort가 깨진다. 글자 처리(LC_CTYPE)는 그대로 두고 LC_COLLATE만 C로 — LC_ALL이 있으면 그 값을 항목별로 옮긴다.
+if [[ -n "${LC_ALL:-}" ]]; then
+  export LANG="$LC_ALL" LC_CTYPE="$LC_ALL" LC_MESSAGES="$LC_ALL" LC_NUMERIC="$LC_ALL" LC_TIME="$LC_ALL" LC_MONETARY="$LC_ALL"
+  unset LC_ALL
+fi
+export LC_COLLATE=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # macOS 기본 /usr/bin/git은 xcrun으로 실제 git을 찾아 띄우는 껍데기라 호출마다 프로세스가 하나 더 든다(#569).
