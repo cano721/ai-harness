@@ -80,3 +80,9 @@ cfg FeatureRunner.cfg
 detects WithinLimits
 - ELSE IF InterrogateOn /\ iqRounds < MaxInterrogations THEN "interrogate"
 + ELSE IF InterrogateOn THEN "interrogate"
+
+mutation 검사 명령 오류가 Brief 재작성 한도를 보지 않는다 (#1020 repair의 rp_rewrites < MAX_BRIEF_REWRITES 제거)
+cfg FeatureRunner.cfg
+detects WithinLimits
+- IF cmdErr /\ rewrites < MaxBriefRewrites
++ IF cmdErr

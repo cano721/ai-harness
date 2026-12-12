@@ -33,11 +33,21 @@ rel_repo() { # scenario [release_policy-jq-filter] [delivery level]
   export FAKE_CHECK="echo run >>$REL_CHECKS"
 }
 remote_of() { printf '%s' "$DRIVER_TMP/remote-$FAKE_SCENARIO.git"; }
-# 다른 사람이 원격 develop에 커밋을 push한다(bare 원격을 직접 클론해서). file content
+# 다른 사람이 원격 브랜치(기본 develop)에 커밋을 push한다(bare 원격을 직접 클론해서). file content [branch]
 move_develop_cmd() {
   # shellcheck disable=SC2016  # $d는 나중에 그 명령을 실행하는 셸이 펼친다
-  printf 'd=$(mktemp -d "%s/mv.XXXX") && git clone -q -b develop %q "$d/c" && cd "$d/c" && git config user.email t@t && git config user.name t && printf %%s %q >%q && git add -A && git commit -qm "feat: moved" && git push -q origin develop' \
-    "$DRIVER_TMP" "$(remote_of)" "$2" "$1"
+  printf 'd=$(mktemp -d "%s/mv.XXXX") && git clone -q -b %q %q "$d/c" && cd "$d/c" && git config user.email t@t && git config user.name t && printf %%s %q >%q && git add -A && git commit -qm "feat: moved" && git push -q origin %q' \
+    "$DRIVER_TMP" "${3:-develop}" "$(remote_of)" "$2" "$1" "${3:-develop}"
+}
+# CI 설정 파일을 커밋한다(#1025, rel_repo 뒤에 부른다). both: 작업 브랜치와 원격 develop, work: 작업 브랜치만, source: 원격 develop만.
+# 작업 트리에 먼저 만들어 둔 파일도 같은 커밋에 들어간다.
+rel_add_ci() { # [both|work|source]
+  mkdir -p "$DRIVER_REPO/.github/workflows"
+  printf 'name: test\non: [push, pull_request]\n' >"$DRIVER_REPO/.github/workflows/test.yml"
+  git -C "$DRIVER_REPO" add -A
+  git -C "$DRIVER_REPO" commit -qm "chore: ci"
+  [[ "${1:-both}" == work ]] || git -C "$DRIVER_REPO" push -q origin HEAD:refs/heads/develop
+  [[ "${1:-both}" != source ]] || git -C "$DRIVER_REPO" reset -q --hard HEAD~1
 }
 remote_ref() { git --git-dir="$(remote_of)" rev-parse --verify --quiet "$1" || true; }
 rel_run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
