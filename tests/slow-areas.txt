@@ -5,6 +5,7 @@ issue-auto-concurrency
 automation-chain-global
 init
 automation-merge
+automation-merge-retry
 board-agenda
 design-landing-measure-bad
 board-autofix

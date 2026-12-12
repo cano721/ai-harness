@@ -564,10 +564,41 @@ merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=sta
   auto_merge enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
     --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
 }
+# 관문 탈락 사유 → 원인 분류(#1096). 큐가 스스로 재시도할 수 있는 원인(리뷰어 오류·범위 밖 변경·불안정 CI·기준 브랜치 충돌)은
+# auto-merge가 상한까지 재시도한 뒤에만 이 사유로 넘어온다. 보호 경로·리뷰 지적·CI 실패는 사람이 판단할 일이다.
+gate_reason_class() { # $1=reason
+  case "$1" in
+    protected_path:*) echo protected_path ;;
+    independent_review_error:*) echo reviewer_error ;;
+    independent_review_failed:out_of_scope) echo out_of_scope ;;
+    independent_review_failed*) echo review_findings ;;
+    ci_failed:flaky_limit) echo flaky_ci ;;
+    ci_failed*) echo ci_failed ;;
+    head_not_on_base:conflict|conflict) echo base_conflict ;;
+    *) echo other ;;
+  esac
+}
+gate_reason_hint() { # $1=reason → 사람이 볼 것 한 줄
+  case "$(gate_reason_class "$1")" in
+    protected_path) echo "보호 경로(${1#protected_path:}) 변경은 자동으로 병합하지 않습니다. 그 변경이 의도된 것인지 확인하세요." ;;
+    reviewer_error) echo "독립 리뷰가 판정을 내지 못했습니다(재시도 상한 초과). PR diff를 직접 리뷰하세요." ;;
+    out_of_scope) echo "독립 리뷰가 이슈와 무관하다고 지목한 변경을 자동으로 뺄 수 없었습니다(검증 실패 또는 재시도 상한 초과). 지목된 파일을 확인하세요." ;;
+    review_findings) echo "독립 리뷰가 fail로 판정했습니다. 지적 내용을 확인하고 PR을 고치거나 직접 판단하세요." ;;
+    flaky_ci) echo "같은 커밋의 다른 실행에서 통과한 CI job을 다시 돌렸지만 계속 실패합니다(재시도 상한 초과). CI 로그를 확인하세요." ;;
+    ci_failed) echo "원격 CI가 실패했습니다(같은 커밋의 다른 실행에서 통과한 기록 없음). CI 로그를 확인하세요." ;;
+    base_conflict) echo "기준 브랜치와의 충돌을 자동으로 병합해 풀 수 없습니다. 충돌을 풀어 PR 브랜치에 push하세요." ;;
+    *)
+      case "$1" in
+        *_limit) echo "자동 재시도 상한 초과로 멈췄습니다. 사유를 보고 PR을 직접 리뷰한 뒤 병합하세요." ;;
+        *) echo "사유를 보고 PR을 직접 리뷰한 뒤 병합하세요." ;;
+      esac ;;
+  esac
+}
 merge_gate_text() { # $1=reason [$2=PR — 독립 리뷰 탈락이면 지적 요약을 붙인다]
   local summary=""
   [[ -z "${2:-}" ]] || summary="$(gate_review_summary "$2")"
   printf '%s\n' "ai-harness 이슈 감시 큐: 자동 병합 조건 미충족: $1" "" \
+    "원인 분류: $(gate_reason_class "$1") — 사람이 볼 것: $(gate_reason_hint "$1")" "" \
     "PR은 열려 있습니다. 사람이 리뷰한 뒤 병합하세요(자동 병합 대기열에 넣지 않았습니다)."
   [[ -n "$summary" ]] || return 0
   printf '%s\n' "" "독립 리뷰 지적(요약, 전문은 auto-merge 기록의 review_file):" "" '```text' "$summary" '```'
@@ -607,8 +638,8 @@ pr_merge_commit() { # $1=PR URL
 gate_to_review() { # $1=key $2=project $3=id $4=repo $5=pr $6=reason
   set_label "$2" "$4" "$1" "$3" needs-review
   post_comment "$2" "$4" "$1" "$3" "$(merge_gate_text "$6" "$5")"
-  rec_set "$1" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r}' --arg r "$6" || true
-  log_event "$2" merge_gate_skipped "$1" "$(jq -cn --arg u "$5" --arg r "$6" '{pr:$u, reason:$r}')"
+  rec_set "$1" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r, merge_gate_class:$c}' --arg r "$6" --arg c "$(gate_reason_class "$6")" || true
+  log_event "$2" merge_gate_skipped "$1" "$(jq -cn --arg u "$5" --arg r "$6" --arg c "$(gate_reason_class "$6")" '{pr:$u, reason:$r, merge_gate_class:$c}')"
 }
 # merge-queued: sweep 결과를 기다린다. 병합(또는 다른 곳에서 병합)되면 verifying으로 바꾸고 바로 검증을 시작한다.
 gate_poll() { # $1=key $2=project $3=id $4=repo $5=pr
@@ -1222,7 +1253,7 @@ decision_text() { # $1=exit $2=run id
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
-  local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
+  local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" gate_class="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}' lost="" resuming=""
   local -a args=()
   rec="$(rec_get "$key")"
@@ -1451,6 +1482,7 @@ command_worker() {
           "auto_merge_skipped "*) gate=skipped gate_reason="${gate_res#auto_merge_skipped }" ;;
           *) gate=error gate_reason="${gate_res:-no_result}" ;;
         esac
+        [[ "$gate" == queued ]] || gate_class="$(gate_reason_class "$gate_reason")"
       fi
       if [[ "$gate" == queued ]]; then
         next=merge-queued
@@ -1478,18 +1510,20 @@ command_worker() {
       + (if $rd == "" then {} else {runner_dir:$rd} end)
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
-      + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)' \
+      + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)
+      + (if $gc == "" then {} else {merge_gate_class:$gc} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
+    --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rstatus" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
-    --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
+    --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
-      + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)')"
+      + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)
+      + (if $gc == "" then {} else {merge_gate_class:$gc} end)')"
   if [[ "$outcome" == failed ]]; then
     "$DIR/health.sh" failure issue_auto "$reason" >/dev/null 2>&1 || true
   else
