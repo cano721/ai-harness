@@ -131,6 +131,8 @@ if [[ -n "$(mode resolution)" ]]; then
   printf '%s\n' "$(mode resolution)" >"$run/deliver.out"
 fi
 [[ -z "$(mode map)" ]] || jq -n --argjson m "$(mode map)" '{acceptance_map:$m}' >"$run/brief.json"
+# decisions: 런 폴더 decisions.json에 그대로 쓴다(열린 결정 수 판정, #1121).
+[[ -z "$(mode decisions)" ]] || printf '%s\n' "$(mode decisions)" >"$run/decisions.json"
 exit "${code:-0}"
 EOF
 chmod +x "$IA_STUB/bin/gh" "$IA_RUNNER"

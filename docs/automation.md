@@ -227,8 +227,9 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
 | 러너 merge 노드 병합 뒤 검증 통과(사람이 띄운 `--issue` 런) | `done`+이슈 닫음(러너가 결과 코멘트 뒤 처리, 닫기 미지원 출처는 `done` 라벨만, 이미 닫혔으면 그대로) |
 | exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume`·`harness:retry` 안내 코멘트(clone은 이어 가기용으로 남김) |
-| exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김) |
-| `needs-decision`(결정 질문 없음: exit 20·승인 대기)에 `harness:retry`+갱신 | `queued`(사유 `retry`) — 남은 clone을 지우고 최신 기준 브랜치의 새 clone·새 런으로 시작(옛 런은 resume하지 않음). 열린 결정 질문(`waiting_decision`·`decision_rejected`)은 retry로 버리지 않고 `needs-decision` 유지 |
+| exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김). 런 폴더 `decisions.json`에 열린 결정(`status: open`)이 0건이면 결정 대기로 보지 않고 `failed`(사유 `runner_exit_10_no_open_decision`)+러너 상태·`harness:retry` 안내 코멘트 |
+| exit 10인데 러너 상태가 승인·결정 대기가 아님 | `failed`(사유 `runner_exit_10`, 기록에 실제 러너 상태)+코멘트 |
+| `needs-decision`(결정 질문 없음: exit 20·승인 대기·열린 결정 0건)에 `harness:retry`+갱신 | `queued`(사유 `retry`) — 남은 clone을 지우고 최신 기준 브랜치의 새 clone·새 런으로 시작(옛 런은 resume하지 않음). 열린 결정 질문(`decision_rejected`, 또는 `waiting_decision`이면서 `decisions.json`의 열린 결정이 1건 이상이거나 파일을 읽지 못함)은 retry로 버리지 않고 `needs-decision` 유지 |
 | 결정 답 resume이 exit 2(알 수 없는 id·아직 묻지 않은 결정·반영된 답) | `needs-decision` 유지, `decision_rejected` 기록 |
 | 러너가 `skipped:`(수용 기준 없음) | `needs-info`+코멘트 |
 | PR 없는 exit 30(러너 상태 `incomplete`)이고 러너가 근거와 함께 "이미 해결됨"(state `.resolution`: `already_resolved:true`, refs·검증 명령 각 1개 이상)을 남겼으며 모든 ref(커밋 SHA는 기준 브랜치의 조상, `경로:줄`은 기준 브랜치 트리에 있는 파일)가 확인됨 | `needs-review`(사유 `already_resolved`)+결론·근거·검증 결과 코멘트. 이슈는 자동으로 닫지 않으므로 사람이 확인 뒤 닫습니다 |

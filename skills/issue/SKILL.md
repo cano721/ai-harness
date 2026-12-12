@@ -87,7 +87,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 
 ### status
 
-`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·동시 실행(사용 중인 칸 `runner_slots_busy` / 설정 `config.concurrency`)·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다. 결정 질문이 없는 needs-decision(러너 exit 20·승인 대기)은 원인을 고친 뒤 `harness:retry`를 붙이면 최신 기준 브랜치의 새 런으로 다시 처리된다(멈춤 코멘트에도 적힌다)는 것도 사용자에게 알린다. 열린 결정 질문(`waiting_decision`)은 retry로 버리지 않고 아래 `/harness` 답으로만 잇는다.
+`$ROOT/scripts/issue-auto.sh status`의 설정·큐(queue)·진행 중(running)·사람 대기(waiting: needs-review·needs-decision·needs-info)·오늘 시작 수·동시 실행(사용 중인 칸 `runner_slots_busy` / 설정 `config.concurrency`)·커서를 표로 보인다. needs-decision 이슈는 런 ID와 남겨 둔 작업 clone 경로를 함께 보여 주고, 그 clone에서 `workflow-driver.sh status --run <id>`로 내용을 본 뒤 `resume`(승인 대기면 `approve`)으로 잇는다고 안내한다. 결정 질문이 없는 needs-decision(러너 exit 20·승인 대기·런 폴더 `decisions.json`의 열린 결정 0건)은 원인을 고친 뒤 `harness:retry`를 붙이면 최신 기준 브랜치의 새 런으로 다시 처리된다(멈춤 코멘트에도 적힌다)는 것도 사용자에게 알린다. 열린 결정 질문(`waiting_decision`이면서 열린 결정이 있음)은 retry로 버리지 않고 아래 `/harness` 답으로만 잇는다.
 
 ### 결정 답하기 (/harness 코멘트)
 

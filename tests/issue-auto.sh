@@ -882,6 +882,53 @@ ia run >/dev/null 2>&1
 assert_eq 1 "$(ia_starts)" "a legacy exit-20 record with retry starts a new run"
 pass "issue-auto retry on legacy records without runner_status"
 
+# T1(#1121) exit 10·waiting_decision인데 decisions.json에 열린 결정이 없으면 결정 대기로 기록하지 않는다 — failed·retry 안내.
+IA_ANSWERED='[{"id":"D1","status":"answered","answer":"A"}]'
+ia_reset
+ia_mode "$(jq -cn --arg d "$IA_ANSWERED" '{exit:10, status:"waiting_decision", decisions:$d}')"
+ia_issue 306 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_10_no_open_decision" "$(ia_rec 306 '| "\(.status)|\(.reason)"')" "exit 10 with no open decision is a failure"
+assert_eq null "$(ia_rec 306 .runner_status)" "the record does not say waiting_decision"
+assert_eq '["harness:failed"]' "$(ia_labels 306)" "failed label"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the failure comment explains harness:retry"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "waiting_decision" "the failure comment shows the runner status"
+pass "issue-auto does not record exit 10 without open decisions as waiting_decision"
+
+# T2(#1121) exit 10인데 러너 상태가 승인·결정 대기가 아니면 failed, runner_status는 실제 상태.
+ia_reset
+ia_mode '{"exit":10,"status":"incomplete"}'
+ia_issue 307 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_10|incomplete" "$(ia_rec 307 '| "\(.status)|\(.reason)|\(.runner_status)"')" "exit 10 with an unmapped status is a failure"
+pass "issue-auto fails exit 10 with a runner status outside the table"
+
+# T3(#1121) 열린 결정이 없는 needs-decision 기록(decision_cursor.ids [])은 harness:retry로 다시 큐에 들어가 새 런을 시작한다.
+# R2 변형: 열린 결정이 1건 있으면 retry가 막힌다.
+ia_t3() { # $1=번호 $2=decisions.json 내용
+  local rdir="$IA_STUB/runs/old-$1"
+  mkdir -p "$rdir"
+  printf '%s\n' "$2" >"$rdir/decisions.json"
+  ia_issue "$1" alice "harness:needs-decision,harness:retry" "$ACC"
+  jq --arg k "acme#$1" --arg id "$1" --arg rd "$rdir" '.issues[$k] = {project:"acme", id:$id, status:"needs-decision", reason:"runner_exit_10",
+      result:"needs_decision", run_id:"old-\($id)", runner_status:"waiting_decision", runner_dir:$rd, clone:null,
+      decision_cursor:{at:"2026-11-02T00:00:00Z", ids:[]}}' \
+    "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+}
+ia_reset
+ia_t3 308 "$IA_ANSWERED"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "retry on a needs-decision record without open decisions starts a new run"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" '"reason":"retry"' "the queued event says retry"
+ia_reset
+ia_t3 309 '[{"id":"D1","status":"open"}]'
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an open decision blocks retry"
+assert_eq "state:needs-decision" "$(ia_rec 309 .reason)" "the record waiting on an open decision is kept"
+pass "issue-auto retry requeues a needs-decision record without open decisions"
+
 # R4(#811) 제외 라벨(harness:skip)이 붙은 exit 20 needs-decision은 retry가 있어도 큐에 넣지 않는다.
 ia_reset
 ia_mode '{"exit":20,"status":"user_decision"}'
