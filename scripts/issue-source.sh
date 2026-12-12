@@ -143,7 +143,7 @@ def cmd_issue: {
 '
 
 # ── 설정 해석 ──────────────────────────────────────────────────────────────────
-CONFIG=""; CONFIG_FROM=""; CONFIG_LOADED=0; CFG_SOURCE=""; ORIGIN_SEEN=""; PROJECT_ID=""; ORIGIN_HOST=""; ORIGIN_REPO=""
+CONFIG=""; CONFIG_FROM=""; CONFIG_LOADED=0; CFG_SOURCE=""; CFG_GH_READ=0; CFG_REPO=""; CFG_PREFIX=""; ORIGIN_SEEN=""; PROJECT_ID=""; ORIGIN_HOST=""; ORIGIN_REPO=""
 URL_HOST=""; URL_PATH=""
 
 split_url() { # $1=URL·scp 주소 → URL_HOST(소문자, 사용자·포트 제외) URL_PATH(앞 / 없음, 쿼리 제외)
@@ -179,21 +179,44 @@ read_origin() {
 load_config() {
   if (( CONFIG_LOADED )); then return 0; fi
   CONFIG_LOADED=1
-  local manifest="" file="" cfg="" viol="" src=""
+  local manifest="" file="" cfg="" viol="" src="" m_cfg="" m_src="" m_viol="" m_repo="" m_prefix="" have_sv=0
   read_origin # origin 주소를 먼저 읽어 hm_base_manifest가 다시 묻지 않게 한다(#1063)
   manifest="$(hm_base_manifest "$ROOT_DIR" "$ORIGIN_SEEN" || cat "$ROOT_DIR/.ai-harness/harness.json" 2>/dev/null || true)"
-  PROJECT_ID="$(jq -r '.project_id // empty' <<<"$manifest" 2>/dev/null || true)"
+  # manifest에서 project_id·issue_source(객체만)와 그 출처·라벨 위반·repo·state_label_prefix를 jq 한 번으로 읽는다(#1063).
+  # 위반 검사가 오류면 \001을 내고 아래에서 예전과 같은 문구로 바꾼다. manifest를 못 읽으면 모두 빈 값이다.
+  # shellcheck disable=SC2016  # jq 변수
+  IFS=$'\037' read -r PROJECT_ID m_cfg m_src m_viol m_repo m_prefix <<<"$(jq -r "$IL_JQ"'
+    (.issue_source // null | if type == "object" then . else null end) as $c
+    | def sv: if type == "string" then . else tojson end;
+    [(.project_id // "" | sv),
+     (if $c == null then "" else ($c | tojson) end),
+     (if $c == null then "" else ($c.source // "" | tostring) end),
+     (if $c == null then "" else (try ($c | il_violations | first // "") catch "\u0001") end),
+     (if $c == null then "" else (($c.repo // empty | sv) // "") end),
+     (if $c == null then "" else (($c.state_label_prefix // empty | sv) // "") end)] | join("\u001f")' <<<"$manifest" 2>/dev/null || true)"
   [[ -n "$PROJECT_ID" ]] || PROJECT_ID="$(project_id_for_cwd "$ROOT_DIR")"
   if [[ "$PROJECT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -e "$HM_DATA_DIR/issues/$PROJECT_ID.json" ]]; then
     file="$HM_DATA_DIR/issues/$PROJECT_ID.json"
-    cfg="$(jq -cs 'if length == 1 and (.[0] | type == "object" and (.source | type == "string" and length > 0))
-      then .[0] else empty end' "$file" 2>/dev/null || true)"
+    # 형식 검사와 출처·라벨 위반·repo·prefix를 jq 한 번으로(#1063). 위반 검사가 오류면 \001(manifest 경로와 같다).
+    # shellcheck disable=SC2016  # jq 변수
+    IFS=$'\037' read -r cfg m_src m_viol m_repo m_prefix <<<"$(jq -rs "$IL_JQ"'
+      def sv: if type == "string" then . else tojson end;
+      if length == 1 and (.[0] | type == "object" and (.source | type == "string" and length > 0)) then .[0]
+        | [tojson, (.source // "" | tostring), (try (il_violations | first // "") catch "\u0001"),
+           ((.repo // empty | sv) // ""), ((.state_label_prefix // empty | sv) // "")] | join("\u001f")
+      else empty end' "$file" 2>/dev/null || true)"
     [[ -n "$cfg" ]] || die "로컬 이슈 소스 설정이 올바르지 않습니다(JSON 객체 하나, source 필요): $file" 4
     CONFIG_FROM="local"
+    src="$m_src" viol="$m_viol" have_sv=1
+    [[ "$viol" != $'\001' ]] || viol="issue_source: 라벨 설정을 읽지 못했습니다"
+    CFG_GH_READ=1 CFG_REPO="$m_repo" CFG_PREFIX="$m_prefix"
   else
-    cfg="$(jq -c '.issue_source // empty | select(type == "object")' <<<"$manifest" 2>/dev/null || true)"
+    cfg="$m_cfg"
     if [[ -n "$cfg" ]]; then
       CONFIG_FROM="manifest"
+      src="$m_src" viol="$m_viol" have_sv=1
+      [[ "$viol" != $'\001' ]] || viol="issue_source: 라벨 설정을 읽지 못했습니다"
+      CFG_GH_READ=1 CFG_REPO="$m_repo" CFG_PREFIX="$m_prefix"
     elif [[ -n "$ORIGIN_REPO" ]] && is_github_host "$ORIGIN_HOST"; then
       cfg="$(jq -cn --arg r "$ORIGIN_REPO" '{source: "github", repo: $r}')"
       CONFIG_FROM="default"
@@ -201,8 +224,10 @@ load_config() {
   fi
   if [[ -n "$cfg" ]]; then
     # 출처와 라벨 설정 위반을 jq 한 번으로 읽는다(#1063). 출처는 CFG_SOURCE에 두어 cfg_source가 jq를 다시 띄우지 않게 한다.
-    IFS=$'\037' read -r src viol <<<"$(jq -r "$IL_JQ"' [(.source // "" | tostring), (il_violations | first // "")] | join("\u001f")' <<<"$cfg" 2>/dev/null)" \
-      || { src="$(jq -r '.source // "" | tostring' <<<"$cfg")"; viol="issue_source: 라벨 설정을 읽지 못했습니다"; }
+    if (( ! have_sv )); then
+      IFS=$'\037' read -r src viol <<<"$(jq -r "$IL_JQ"' [(.source // "" | tostring), (il_violations | first // "")] | join("\u001f")' <<<"$cfg" 2>/dev/null)" \
+        || { src="$(jq -r '.source // "" | tostring' <<<"$cfg")"; viol="issue_source: 라벨 설정을 읽지 못했습니다"; }
+    fi
     case "$src" in
       github|jira|command) ;;
       *) die "이슈 소스 source는 github·jira·command 중 하나여야 합니다($CONFIG_FROM 설정)" 4 ;;
@@ -303,9 +328,12 @@ GH_FIELDS="number,url,title,body,labels,author,state,createdAt,updatedAt"
 gh_setup() {
   local configured=""
   if [[ "$(cfg_source)" == github ]]; then
-    # repo·state_label_prefix를 jq 한 번으로(#1063). 값 해석은 cfg와 같다(문자열이 아니면 JSON).
-    IFS=$'\037' read -r configured GH_PREFIX <<<"$(jq -r '[.repo, .state_label_prefix]
-      | map((. // empty | if type == "string" then . else tojson end) // "") | join("\u001f")' <<<"$CONFIG")"
+    # repo·state_label_prefix를 jq 한 번으로(#1063). 값 해석은 cfg와 같다(문자열이 아니면 JSON). manifest 설정이면 load_config가 이미 읽었다.
+    if (( CFG_GH_READ )); then configured="$CFG_REPO" GH_PREFIX="$CFG_PREFIX"
+    else
+      IFS=$'\037' read -r configured GH_PREFIX <<<"$(jq -r '[.repo, .state_label_prefix]
+        | map((. // empty | if type == "string" then . else tojson end) // "") | join("\u001f")' <<<"$CONFIG")"
+    fi
     [[ -n "$GH_PREFIX" ]] || GH_PREFIX="harness:"
   fi
   GH_REPO="${REF_REPO:-$configured}"
@@ -344,16 +372,15 @@ gh_close() {
 }
 
 gh_candidates() {
-  local raw="" labels="[]" authors="[]"
-  if [[ "$(cfg_source)" == github ]]; then
-    labels="$(cfg_json labels '[]')"
-    authors="$(cfg_json authors '[]')"
-  fi
+  local raw="" c="{}"
+  # labels·authors는 아래 jq가 설정에서 바로 읽는다(cfg_json 두 번을 줄인다, #1063).
+  if [[ -n "$CONFIG" && "$(cfg_source)" == github ]]; then c="$CONFIG"; fi
   # 오름차순 앞 100건을 받는다 — 100건을 넘으면 호출한 쪽이 커서를 이 페이지의 마지막 시각으로 옮겨 다음 회차에 잇는다.
   raw="$(gh issue list --repo "$GH_REPO" --state open --search "$BY:>=$SINCE sort:$BY-asc" --json "$GH_FIELDS" --limit 100)" \
     || die "gh issue list 실패: $GH_REPO" 3
   # shellcheck disable=SC2016  # jq 변수
-  jq -c --argjson since "$SINCE_EPOCH" --argjson labels "$labels" --argjson authors "$authors" --arg key "${BY}At" "$JQ_LIB"'
+  jq -c --argjson since "$SINCE_EPOCH" --argjson c "$c" --arg key "${BY}At" "$JQ_LIB"'
+    ($c.labels // []) as $labels | ($c.authors // []) as $authors |
     [ .[]? | select(since_ok($since; .[$key] // ""))
       | select(($labels | length) == 0 or any((.labels // [])[]; .name as $n | any($labels[]; . == $n)))
       | select(($authors | length) == 0 or ((.author.login // "") as $a | any($authors[]; . == $a))) ]
@@ -701,7 +728,9 @@ case "$action" in
     [[ $# -eq 0 ]] || usage
     load_config
     [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: $HM_DATA_DIR/issues/${PROJECT_ID:-<project_id>}.json, .ai-harness/harness.json의 issue_source, GitHub origin 중 어느 것도 없습니다" 5
-    jq -c --arg f "$CONFIG_FROM" '. + {from: $f}' <<<"$CONFIG"
+    # from 키가 없는 compact 객체면 jq 없이 붙인다(#1063) — jq '. + {from}'과 같은 출력. 그 밖에는 jq로.
+    if [[ "$CONFIG" == '{'?*'}' && "$CONFIG" != *'"from"'* ]]; then printf '%s,"from":"%s"}\n' "${CONFIG%\}}" "$CONFIG_FROM"
+    else jq -c --arg f "$CONFIG_FROM" '. + {from: $f}' <<<"$CONFIG"; fi
     ;;
   fetch)
     [[ $# -eq 1 ]] || usage
