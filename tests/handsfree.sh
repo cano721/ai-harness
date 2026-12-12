@@ -71,13 +71,26 @@ pass "handsfree skills are published for both hosts and documented"
 
 # statusline.sh 는 CI shellcheck glob(scripts/*.sh) 밖에 있다. 여기서 같은 수준으로 검사한다(run.sh lint_changed 와 같은 방식).
 bash -n "$HF/statusline.sh" || fail "statusline.sh passes bash -n"
+# PATH에 없으면 npx가 바이너리를 내려받는데, 다운로드 거부(403 rate limit 등)는 지적 사항이 아니다. --version으로 먼저 가려
+# 그때만 건너뛴다. shellcheck를 apt로 설치하는 CI shard 잡은 늘 실제로 검사한다.
 sc=(shellcheck)
-command -v shellcheck >/dev/null 2>&1 || sc=(npx --yes shellcheck)
-if ! out="$("${sc[@]}" -S style -x "$HF/statusline.sh" 2>&1)"; then
-  printf '%s\n' "$out" >&2
-  fail "statusline.sh passes shellcheck"
+sc_ready=1
+if ! command -v shellcheck >/dev/null 2>&1; then
+  sc=(npx --yes shellcheck)
+  if ! out="$("${sc[@]}" --version 2>&1)"; then
+    sc_ready=0
+    printf '%s\n' "$out" >&2
+  fi
 fi
-pass "handsfree statusline.sh passes bash -n and shellcheck"
+if [ "$sc_ready" = 1 ]; then
+  if ! out="$("${sc[@]}" -S style -x "$HF/statusline.sh" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    fail "statusline.sh passes shellcheck"
+  fi
+  pass "handsfree statusline.sh passes bash -n and shellcheck"
+else
+  pass "handsfree statusline.sh passes bash -n (shellcheck skipped: binary unavailable)"
+fi
 
 # 플러그인 경로에 따옴표·$·백틱이 있어도 연결 스크립트가 깨지거나 셸에 해석되지 않는다(#511).
 HF_ODD_ROOT="$TEST_TMP/hf-src"
