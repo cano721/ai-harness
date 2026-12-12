@@ -17,7 +17,7 @@ scripts/release-prep.sh --check
 bash tests/run.sh --lint
 ```
 
-`release_policy.final_checks`에서 읽는 `final_checks`(같은 시점에 한 번 — 이 저장소의 PR 직전 검사와 같다). 바꿀 때는 이 절과 manifest를 같이 고친다:
+`release_policy.final_checks`에서 읽는 `final_checks`(이 저장소의 PR 직전 검사와 같다). 이 저장소에는 원격 CI(`test` 워크플로 — 전체 회귀·shellcheck, macOS bash 3.2 포함)가 있으므로 러너는 로컬에서 돌리지 않고 릴리스 PR의 원격 CI를 최종 관문으로 쓴다. 맡긴 명령은 progress·PR 본문·`status`·완료 보고에 남고, 그 CI가 실패하면 병합·태그 없이 사람에게 넘긴다. 릴리스 브랜치에 CI 설정이 없을 때만 prepare가 로컬에서 돌린다. 바꿀 때는 이 절과 manifest를 같이 고친다:
 
 ```bash
 bash tests/run.sh
@@ -29,11 +29,13 @@ npx --yes shellcheck -S style -x scripts/*.sh scripts/board/*.sh tests/*.sh
 
 - 릴리스 브랜치: 러너가 `origin/develop`에서 딴 `release/v<x.y.z>`. 커밋은 러너가 만든 `chore: release v<x.y.z>` 그대로 두고 일반 push한다.
 - PR: 러너가 `gh pr create --base main --title "chore: release v<x.y.z>" --milestone "v<x.y.z>"`(마일스톤이 열려 있을 때, 없으면 마일스톤 없이)로 연다. 본문은 plan(`brief.md`)·snapshot·검사다. 열린 PR이 있으면 그것을 쓰고, 그 PR이 `main`이 아닌 곳을 향하면 사람에게 넘긴다.
-- 원격 CI: GitHub Actions `test` 워크플로 — `gh pr checks <PR> --watch`.
+- 원격 CI: GitHub Actions `test` 워크플로 — `gh pr checks <PR> --watch`. 2절의 `final_checks`를 대신하는 최종 관문이다.
 
 ## 4. 병합은 merge commit만
 
 릴리스 PR만 merge commit으로 병합한다(`gh pr merge --merge`). squash로 넣으면 `develop`의 커밋이 `main`의 조상이 되지 않아 두 브랜치가 영구히 갈라지고, 릴리스 뒤 `develop`의 fast-forward 동기화가 실패하며 다음 릴리스 PR마다 이미 나간 변경이 다시 올라온다. 러너는 병합 방식을 `merge`로 고정하고, 저장소가 merge commit을 허용하지 않으면 병합하지 않는다.
+
+병합 뒤 `main` CI: 병합 커밋의 부모가 릴리스 PR CI가 본 `main` 끝과 PR head이고 트리가 그 CI의 `refs/pull/<N>/merge`와 같으면, 러너는 같은 트리를 다시 검사하는 `main` CI를 기다리지 않고 비교한 SHA를 progress와 `post_merge.target_ci`(`reported: same_tree`)에 남긴다. 그 사이 `main`이 움직였거나 확인할 수 없으면 이유를 남기고 `main` CI를 기다린다.
 
 ## 5. 태그·확인·기록
 

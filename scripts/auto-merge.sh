@@ -70,6 +70,9 @@ record() { # event project scope pr [reason] [merge_commit] [extra JSON object]
     '{at:(now | todate),event:$e,project:$p,scope:$s,artifact:$pr} + (if $r == "" then {} else {reason:$r} end)
       + (if $mc == "" then {} else {merge_commit:$mc} end) + $x')"
 }
+# 소문자·숫자 N자 난수. 무한 입력(</dev/urandom)을 tr에 물리지 않는다 — SIGPIPE를 무시하는 환경(macOS CI 실측)에서는
+# 뒤의 head가 끝나도 tr이 끝나지 않는다(#1029). N×12+64바이트를 읽으면 36/256 비율로 기대값이 N의 1.7배를 넘는다.
+rand_id() { local s=""; s="$(head -c $(( $1 * 12 + 64 )) /dev/urandom | LC_ALL=C tr -dc 'a-z0-9')"; printf '%s\n' "${s:0:$1}"; } # cut 없이(#1063)
 # 마지막 비어 있지 않은 줄(awk 'NF' | tail -n 1과 같다, exec 없이, #1063). 공백·탭만 있는 줄은 빈 줄로 본다(awk 기본 FS와 같다).
 last_nonblank_line() { local l="" last=""; while IFS= read -r l || [[ -n "$l" ]]; do [[ "$l" =~ [^[:blank:]] ]] && last="$l"; l=""; done <<<"$1"; printf '%s\n' "$last"; }
 rm_if() { [[ ! -e "$1" ]] || rm -f "$1"; } # 없는 파일에 rm을 띄우지 않는다(#1063)
@@ -457,7 +460,7 @@ build_review_diff() { # raw files_tsv out → REVIEW_NONCES(마커를 -로 이�
   for (( i = 0; i < n; i++ )); do
     # run_review가 토큰과 함께 받아 둔 무작위 글자(REVIEW_RAND)를 먼저 쓴다 — 리뷰마다 urandom 읽기를 줄인다(#1063).
     if (( ${#REVIEW_RAND} >= 12 )); then nonce="${REVIEW_RAND:0:12}"; REVIEW_RAND="${REVIEW_RAND:12}"
-    else nonce="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 12)"; fi
+    else nonce="$(rand_id 12)"; fi
     [[ ${#nonce} -eq 12 ]] || return 1
     list="${list:+$list }$nonce"
   done
@@ -548,7 +551,7 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
   local diff_file="$1/pr.diff" lines=0 secs="" markers=0
   local -a budget=()
   # 토큰 16자와 체크포인트 nonce 몫(12자 × 12)을 한 번에 받는다(#1063). 모자라면 build_review_diff가 더 받는다.
-  REVIEW_RAND="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 160)"
+  REVIEW_RAND="$(rand_id 160)"
   token="${REVIEW_RAND:0:16}"; REVIEW_RAND="${REVIEW_RAND:16}"
   [[ ${#token} -eq 16 ]] || { REVIEW_ERR=error; return 2; }
   git -C "$repo" diff --no-renames "$base...$head" >"$dir/raw.diff" 2>/dev/null || { REVIEW_ERR=error; return 2; }

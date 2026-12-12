@@ -15,7 +15,7 @@ OAuth 클라이언트는 $HM_DATA_DIR/google-oauth-client.json(사용자가 직�
 (600, 폴더 700)에 둔다. 예전 단일 토큰(google-token.json)은 그대로 쓰다가 처음 수집할 때 계정 주소로 옮긴다.
 scope는 calendar.readonly 하나다. 토큰·client secret은 stdout·stderr에 쓰지 않는다.
 """
-import base64, hashlib, json, os, re, secrets, sys, threading, time, webbrowser
+import base64, hashlib, json, os, re, secrets, socketserver, sys, threading, time, webbrowser
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
@@ -187,6 +187,14 @@ def pkce_pair():
     return verifier, challenge
 
 
+class LoopbackServer(HTTPServer):
+    # HTTPServer.server_bind은 socket.getfqdn(역방향 DNS)을 부른다. 느린 resolver(macOS CI 실측)에서는 동의 URL을 내기 전에
+    # 몇 초를 잃으므로 묶기만 하고 이름은 묶은 주소 그대로 둔다(#1029, board-server.py와 같은 이유).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[0], self.server_address[1]
+
+
 def connect():
     client_id, client_secret = load_client()
     verifier, challenge = pkce_pair()
@@ -214,7 +222,7 @@ def connect():
             self.end_headers()
             self.wfile.write(body)
 
-    srv = HTTPServer(("127.0.0.1", 0), Loopback)
+    srv = LoopbackServer(("127.0.0.1", 0), Loopback)
     redirect = f"http://127.0.0.1:{srv.server_address[1]}"
     url = AUTH_URL + "?" + urlencode({
         "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": SCOPE,

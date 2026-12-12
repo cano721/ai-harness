@@ -106,10 +106,10 @@ PR 본문에는 `Closes #38`을 쓴다. 이슈가 자동으로 닫히고, 릴리
 bash .ai-harness/workflows/workflow-driver.sh start --workflow release --version <version>
 ```
 
-작업 브랜치나 worktree(`main`·`develop`이 아닌 곳)에서 시작한다. 러너가 `origin/develop`에서 `release/v<version>`을 따고 `scripts/release-prep.sh`(= manifest `release_policy.prepare_cmd`)·`chore: release v<version>` 커밋·검증을 한 뒤, `main`으로 PR을 열고 원격 CI를 기다린다. 그 뒤는 개인 배포 단계(`/ai-harness:setup`의 `HM_DELIVERY_LEVEL`)가 정한다.
+작업 브랜치나 worktree(`main`·`develop`이 아닌 곳)에서 시작한다. 러너가 `origin/develop`에서 `release/v<version>`을 따고 `scripts/release-prep.sh`(= manifest `release_policy.prepare_cmd`)·`chore: release v<version>` 커밋·검증을 한 뒤, `main`으로 PR을 열고 원격 CI를 기다린다. 로컬에서는 빠른 검사(`release_policy.checks`)만 돌고, 전체 회귀(`final_checks`)는 릴리스 PR의 원격 CI가 최종 관문이다. 그 뒤는 개인 배포 단계(`/ai-harness:setup`의 `HM_DELIVERY_LEVEL`)가 정한다.
 
 - `pr`(기본): PR에서 멈추고 남은 절차(아래 수동 절차의 병합·태그 단계)를 보고에 남긴다.
-- `merge`: merge commit으로 병합 → 병합 커밋 CI → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` 동기화 명령 보고(ff, 안 되면 merge commit 병합 PR).
+- `merge`: merge commit으로 병합 → 병합 커밋 CI(릴리스 PR CI가 검사한 병합 결과와 같은 트리면 기다리지 않음) → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` 동기화 명령 보고(ff, 안 되면 merge commit 병합 PR).
 - `deploy`: 여기에 `scripts/release-verify.sh`(태그의 `release` 워크플로 성공·`origin/main`의 `release.json` 버전)를 더한다.
 
 릴리스는 러너가 브랜치를 딴 시점의 `develop`(snapshot)이다. 런 도중 `develop`에 커밋이 들어와도 따라잡지 않고 검증을 다시 돌리지 않으며, 보고와 PR 본문에 snapshot 커밋과 빠진 커밋 수만 남긴다 — 빠진 커밋은 다음 릴리스에 실린다.
@@ -192,7 +192,7 @@ bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
 shellcheck -x scripts/*.sh scripts/board/*.sh tests/*.sh     # 미설치 시 npx --yes shellcheck
 ```
 
-CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`와 `shard (1)`~`shard (5)`(`.github/workflows/test.yml`의 matrix job `shard`)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core.sh`가 검사).
+CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`, `shard (1)`~`shard (5)`(`.github/workflows/test.yml`의 matrix job `shard`), `windows`, `macos (1)`~`macos (4)`(macOS 시스템 `/bin/bash` 3.2로 도는 matrix job `macos`)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`macos (n)`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core-runner.sh`가 검사).
 
 공개 저장소라 회사명·사용자 ID·실명 같은 식별자를 커밋하지 않는다. `scripts/identifier-scan.sh`가 저장소 밖의 금지어 목록 `HM_IDENTIFIER_DENYLIST`로 추적 파일 전체(`git ls-files`, 바이너리 제외)를 대소문자 무시 고정 문자열로 검사한다. 경로를 인자로 주면 그 파일·디렉토리만 본다. 목록은 소스에 두지 않는다.
 

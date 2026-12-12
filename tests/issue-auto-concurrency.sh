@@ -15,15 +15,22 @@ ev_count() { # $1=event [$2=reason] [$3=issue]
   jq -Rn --arg e "$1" --arg r "${2:-}" --arg k "${3:-}" '[inputs | fromjson? | objects
     | select(.event == $e and ($r == "" or .reason == $r) and ($k == "" or .issue == $k))] | length' "$IA_RUNS" 2>/dev/null || echo 0
 }
-wait_for() { # $1=설명, 나머지=조건 명령(최대 90초 — 병렬 샤드로 붐비는 CI 러너에서 nohup worker 시작이 30초를 넘긴 적이 있다)
-  local what="$1" f=""
+wait_for() { # $1=설명, 나머지=조건 명령(최대 90초 — 병렬 샤드로 붐비는 CI 러너에서 nohup worker 시작이 30초를 넘긴 적이 있다. IA_WAIT_TICKS는 0.1초 단위 횟수)
+  local what="$1" f="" k=""
   shift
-  for _ in $(seq 1 900); do "$@" && return 0; sleep 0.1; done
+  for _ in $(seq 1 "${IA_WAIT_TICKS:-900}"); do "$@" && return 0; sleep 0.1; done
   for f in "$IA_ST" "$IA_RUNS" "$IA_STUB/runner.log"; do
     printf '# --- %s\n' "$f" >&2
     sed 's/^/# /' "$f" >&2 2>/dev/null || printf '# (없음)\n' >&2
   done
   find "$IA_DATA/issue-auto" -maxdepth 2 2>/dev/null | sed 's/^/# /' >&2 || true
+  # clone 단계에서 끝난 worker의 git 오류 원문은 worker 로그에만 있다(#1118).
+  while IFS=$'\t' read -r k f; do
+    [[ -n "$k" ]] || continue
+    [[ -n "$f" ]] || f="$(jq -r --arg k "$k" '.issues[$k].log // empty' "$IA_ST" 2>/dev/null)"
+    printf '# --- clone_failed %s: %s\n' "$k" "${f:-(로그 경로 없음)}" >&2
+    sed 's/^/# /' "$f" >&2 2>/dev/null || printf '# (없음)\n' >&2
+  done <<<"$(jq -Rr '[inputs | fromjson? | objects | select(.reason == "clone_failed")] | unique_by(.issue)[] | [.issue, (.log // "")] | @tsv' "$IA_RUNS" 2>/dev/null)"
   fail "timed out waiting: $what"
 }
 idle() { # 칸 lock·상태 lock·회차 lock 디렉토리도 working 기록도 없다
@@ -209,5 +216,62 @@ for w in 1~5 부하 사용량 충돌; do assert_contains "$conf_line" "$w" "conf
 assert_contains "$(cat "$ROOT/skills/issue/SKILL.md")" "--concurrency" "the issue skill shows the configure flag"
 assert_contains "$(cat "$ROOT"/changelog.d/901-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
 pass "docs describe the issue-auto concurrency setting"
+
+# #1118 clone 실패 진단·재시도: PATH 앞 git shim이 clone을 실패시킨다. clone-fail 파일의 숫자만큼(always면 매번) 실패하고,
+# 실패할 때 대상 디렉토리를 부분 생성해 둔다 — 재시도가 부분 디렉토리를 지우지 않으면 다음 clone도 실패한다.
+CLONE_SHIM="$TEST_TMP/clone-shim"
+mkdir -p "$CLONE_SHIM"
+cat >"$CLONE_SHIM/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == clone && -f "\$IA_STUB/clone-fail" ]]; then
+  n="\$(cat "\$IA_STUB/clone-fail")"
+  if [[ "\$n" == always || "\$n" -gt 0 ]]; then
+    [[ "\$n" == always ]] || echo \$((n - 1)) >"\$IA_STUB/clone-fail"
+    mkdir -p "\${*: -1}/.git"
+    echo "fatal: shim clone race #1118 (\$n)" >&2
+    exit 128
+  fi
+fi
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$CLONE_SHIM/git"
+ia_shim() { PATH="$CLONE_SHIM:$PATH" ia "$@"; }
+
+# AC2(#1118) clone이 계속 실패하면 worker 로그에 git stderr 원문과 '작업 디렉토리 생성 실패' 줄이 남고 reason은 clone_failed다.
+ia_reset
+ia_issue 41 alice "" "$ACC"
+echo always >"$IA_STUB/clone-fail"
+ia_shim run >/dev/null 2>&1
+assert_eq 1 "$(ev_count finished clone_failed acme#41)" "a clone that keeps failing is recorded as clone_failed"
+assert_eq 0 "$(ia_starts)" "the runner does not start without a clone"
+clone_log="$(ia_rec 41 .log)"
+assert_file "$clone_log"
+assert_contains "$(cat "$clone_log")" "fatal: shim clone race #1118" "the worker log keeps the git error"
+assert_contains "$(cat "$clone_log")" "작업 디렉토리 생성 실패" "the worker log keeps the final failure line"
+assert_eq 3 "$(grep -c 'fatal: shim clone race #1118' "$clone_log")" "the worker tries the clone three times"
+assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "a failed clone leaves no partial work dir"
+pass "issue-auto worker keeps the clone error in its log"
+
+# AC1(#1118) wait_for가 시간 초과되면 clone_failed 이슈의 worker 로그 경로와 원문을 '# ' 접두로 낸다(앞 블록의 기록을 쓴다).
+rc=0
+( IA_WAIT_TICKS=1; wait_for "forced timeout" false ) 2>"$TEST_TMP/wait.err" || rc=$?
+assert_eq 1 "$rc" "a forced wait_for timeout fails"
+wait_out="$(cat "$TEST_TMP/wait.err")"
+assert_contains "$wait_out" "timed out waiting: forced timeout" "the timeout message stays"
+assert_contains "$wait_out" "# --- clone_failed acme#41: $clone_log" "the timeout names the clone_failed worker log"
+assert_contains "$wait_out" "# fatal: shim clone race #1118" "the timeout prints the clone error"
+pass "wait_for prints clone_failed worker logs on timeout"
+
+# AC3(#1118) 첫 clone만 실패하면 worker가 다시 clone해 러너를 시작하고 실패로 끝나지 않는다.
+ia_reset
+ia_issue 41 alice "" "$ACC"
+echo 1 >"$IA_STUB/clone-fail"
+ia_shim run >/dev/null 2>&1
+assert_eq 0 "$(cat "$IA_STUB/clone-fail")" "the shim failed the first clone"
+assert_eq 1 "$(ev_count started "" acme#41)" "started is recorded after a retried clone"
+assert_eq 1 "$(ia_starts)" "the runner starts after a retried clone"
+assert_eq 0 "$(ev_count finished clone_failed)" "a transient clone failure is not clone_failed"
+assert_contains "$(cat "$(ia_rec 41 .log)")" "fatal: shim clone race #1118" "the retried clone error stays in the log"
+pass "issue-auto worker retries a transient clone failure"
 
 finish_tests

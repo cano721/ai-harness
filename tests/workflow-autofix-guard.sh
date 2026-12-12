@@ -110,6 +110,77 @@ assert_not_file "$DRIVER_TMP/pwned"
 # 허용 목록 안 검사(true)는 그대로 정책 승인된다 — 아래 A8이 같은 guard로 병합까지 간다.
 pass "A7: a guarded run never runs brief checks outside the guard allow list without a person"
 
+# A7(#1031): 자리표시자에 무언가를 덧붙이거나 모양이 다른 변형은 계속 허용 목록 밖이다 — 중립 치환은 정확한 두 형태만 건드린다.
+# 목록 밖이면 사람을 기다리고 아무것도 실행하지 않는다.
+gj=0
+# shellcheck disable=SC2016  # ${HM_TEST_JOBS} 자리표시자를 문자 그대로 Brief에 싣는다
+for bad in './gradlew test --max-workers="${HM_TEST_JOBS:-2}"$(touch '"$DRIVER_TMP"'/pwned)' \
+  './gradlew test --max-workers="${HM_TEST_JOBS:-2}"$HOME' \
+  './gradlew test --max-workers="${HM_TEST_JOBS:-2}"; touch '"$DRIVER_TMP"'/pwned' \
+  './gradlew test --max-workers="$HM_TEST_JOBS"; touch '"$DRIVER_TMP"'/pwned' \
+  './gradlew test --max-workers="${HM_TEST_JOBS:-$(touch '"$DRIVER_TMP"'/pwned)}"' \
+  './gradlew test --max-workers=${HM_TEST_JOBS:-2}' \
+  './gradlew test --max-workers="${HM_TEST_JOBS}"' \
+  './gradlew test --max-workers="${HM_TEST_JOBS:=2}"'; do
+  gj=$((gj + 1))
+  new_driver_repo "guard_jobs_bad$gj"
+  with_policy pr-only auto
+  FAKE_CHECK="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+  assert_eq "10:waiting_approval" "$DRIVER_RC:$(run_state .status)" "a check that only looks like the HM_TEST_JOBS placeholder is not auto-approved: $bad"
+  assert_contains "$DRIVER_OUT" "outside the guard allow list" "the wait says why: $bad"
+  assert_eq "null" "$(run_state '.approval // null')" "nothing approved the brief: $bad"
+  assert_not_file "$DRIVER_TMP/pwned"
+done
+pass "A7: HM_TEST_JOBS look-alikes and appended commands stay outside the guard allow list"
+
+# A7(#1031): 자리표시자에 백틱 명령 치환을 붙여도 승인·실행되지 않는다. Brief 경로에서는 check_format_gap(#376)이 승인 전에 거부하고,
+# guard 판정 자체(guard_check_gaps, approval·run_checks·interrogate 공용)도 그 명령을 허용 목록 밖으로 본다.
+# shellcheck disable=SC2016  # 자리표시자와 백틱을 문자 그대로 싣는다
+GJ_BT1='./gradlew test --max-workers="${HM_TEST_JOBS:-2}"`touch '"$DRIVER_TMP"'/pwned`'
+# shellcheck disable=SC2016
+GJ_BT2='./gradlew test --max-workers="$HM_TEST_JOBS"`touch '"$DRIVER_TMP"'/pwned`'
+gj=0
+for bad in "$GJ_BT1" "$GJ_BT2"; do
+  gj=$((gj + 1))
+  new_driver_repo "guard_jobs_backtick$gj"
+  with_policy pr-only auto
+  FAKE_CHECK="$bad" driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+  [[ "$(run_state .status)" != "done" ]] || fail "a backtick check finished the run: $bad"
+  assert_eq "null" "$(run_state '.approval // null')" "nothing approved the backtick brief: $bad"
+  assert_not_file "$DRIVER_TMP/pwned"
+done
+eval "$(sed -n '/^guard_check_gaps() {/,/^}/p' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
+# shellcheck disable=SC2034  # 추출한 guard_check_gaps가 읽는다
+GUARD_JSON="$(<"$GUARD_FILE")"
+# shellcheck disable=SC2016
+assert_eq "" "$(guard_check_gaps "$(jq -nc '["./gradlew test --max-workers=\"${HM_TEST_JOBS:-2}\""]')")" "the extracted guard_check_gaps accepts the plain placeholder"
+assert_eq "$GJ_BT1"$'\n'"$GJ_BT2" "$(guard_check_gaps "$(jq -nc --arg a "$GJ_BT1" --arg b "$GJ_BT2" '[$a, $b]')")" "guard_check_gaps reports backtick checks as gaps"
+unset GUARD_JSON
+assert_not_file "$DRIVER_TMP/pwned"
+pass "A7: HM_TEST_JOBS placeholders with backticks are never approved or run"
+
+# A7(#1031): TEST_JOBS_RULE이 지시한 "${HM_TEST_JOBS:-N}"·"$HM_TEST_JOBS" 검사는 guard 목록 안 명령이다.
+# `$`가 있다는 이유만으로 gap이면 HM_APPROVAL=auto인데도 approval에서 멈춘다. 러너는 검사에 검증된 정수를 export한다.
+gj=0
+# shellcheck disable=SC2016  # ${HM_TEST_JOBS} 자리표시자를 문자 그대로 Brief에 싣는다
+for ok in './gradlew test --max-workers="${HM_TEST_JOBS:-2}"' './gradlew test --max-workers="$HM_TEST_JOBS"'; do
+  gj=$((gj + 1))
+  new_driver_repo "guard_jobs_ok$gj"
+  GJ_ARGS="$DRIVER_TMP/gradlew-args-$gj"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >>"%s"\nexit 0\n' "$GJ_ARGS" >"$DRIVER_REPO/gradlew"
+  chmod +x "$DRIVER_REPO/gradlew"
+  git -C "$DRIVER_REPO" add gradlew && git -C "$DRIVER_REPO" commit -q -m "gradlew stub"
+  with_policy pr-only auto
+  FAKE_CHECK="$ok" driver start --workflow bug-fix --runtime claude --request "total ignores tax" --guard "$GUARD_FILE"
+  assert_eq "auto-policy" "$(run_state '.approval.source // "none"')" "the HM_TEST_JOBS placeholder check is auto-approved: $ok"
+  [[ "$(run_state .status)" != waiting_approval ]] || fail "the run stopped at waiting_approval: $ok"
+  [[ "$DRIVER_OUT" != *"outside the guard allow list"* ]] || fail "the check was treated as outside the guard allow list: $ok"
+  assert_file "$GJ_ARGS"
+  GJ_MW="$(grep '^--max-workers=' "$GJ_ARGS" | head -n 1)"
+  [[ "${GJ_MW#--max-workers=}" =~ ^[1-9][0-9]*$ ]] || fail "the placeholder expanded to a positive integer (got: $GJ_MW): $ok"
+done
+pass "A7: HM_TEST_JOBS placeholder checks are not guard gaps and run with an integer"
+
 # A8: guard 실행은 무인 실행이 아니다 — 개인 단계 merge면 merge 노드가 병합한다.
 export FAKE_PROTECTION=classic
 new_driver_repo merge_ok

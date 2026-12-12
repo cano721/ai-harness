@@ -58,8 +58,9 @@
 #     publish 밖에서 이 스크립트가 아닌 누군가 HEAD를 움직이면 멈춘다.
 #   - 원격 CI: push했으면 remote_ci 노드가 그 커밋의 원격 CI가 끝날 때까지 본다. 실패는 repair로 돌아가 다시 push하고,
 #     볼 수단이 없으면 done이 아니라 사람에게 미확인으로 넘긴다. 로컬에서 같은 명령이 통과해도 원격 CI를 대신하지 못한다.
-#     그래서 push하는 feature·bug-fix 런이 CI 설정이 있는 저장소에서 돌면 원격 CI가 최종 관문이고(policy.final_gate=remote_ci),
+#     그래서 push하는 feature·bug-fix·release 런이 CI 설정이 있는 저장소에서 돌면 원격 CI가 최종 관문이고(policy.final_gate=remote_ci),
 #     Brief의 final_checks(전체 회귀 같은 넓은 검사)는 로컬에서 돌리지 않는다. 원격 CI가 없거나 push하지 않으면 지금처럼 로컬에서 돈다.
+#     release는 prepare가 딴 릴리스 브랜치로 관문을 확정하고, checks는 늘 로컬에서 돈다(#1025).
 #   - 병합: 개인 자동화 단계가 merge·deploy면 원격 CI 뒤 merge 노드에서 이 스크립트가 PR 호스트(gh·Bitbucket API)에서 직접 읽은 상태로
 #     저장소 호스트 규칙(브랜치 보호의 필수 승인·필수 체크)과 충돌 없음·draft 아님·변경 요청 없음을 판정하고, 모두 맞을 때만 head를 고정해 병합한다.
 #     조건이 아직 안 맞으면 exit 30으로 멈추고 resume이 다시 본다. 무인 실행(HM_INTERNAL_SESSION=1)은 병합하지 않는다.
@@ -68,6 +69,7 @@
 #     remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
 #     병합 뒤 post_merge_verify가 단계에 맞는 검증(타깃 CI·배포 확인 명령·스모크 명령)을 확인한다. 실패는 되돌리지 않고 사람에게 넘긴다.
+#     release는 병합 커밋이 릴리스 PR CI가 검사한 병합 결과와 같은 트리면(부모·트리 SHA 비교) 타깃 CI를 기다리지 않는다(#1025).
 #     개인 설정 HM_TARGET_CI=notify(저장소별 HM_TARGET_CI_REPOS)면 타깃 CI를 기다리지 않고 한 번만 읽는다. 진행 중이면 분리 감시
 #     (watch-target-ci)를 띄우고 다음 단계로 가며, 감시가 실패를 progress.log ALERT·상태 alerts에 남기고 고칠 이슈를 감시 큐에 연다
 #     (#1070, 이슈를 열지 못하면 데스크톱 알림).
@@ -218,7 +220,7 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|review|polish|in
   자동화 단계: ~/.ai-harness/config의 HM_DELIVERY_LEVEL·HM_DELIVERY_LEVEL_REPOS(pr|merge|deploy)만 병합 여부를 정한다. 없으면 PR까지다.
         병합 뒤 병합 커밋 CI: HM_TARGET_CI_REPOS(저장소별) > HM_TARGET_CI(wait|notify, 기본 wait). notify는 한 번만 읽고, 진행 중이면
         분리 감시(watch-target-ci)에 맡기고 끝난다.
-  최종 관문: feature·bug-fix 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
+  최종 관문: feature·bug-fix·release 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
 exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단·abandoned · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
 exit(abandon): 0 abandoned로 끝냄 · 2 --reason 없음·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
@@ -1595,13 +1597,16 @@ issue_acceptance_gap() { # brief-json
 # checks·final_checks 중 bash -c로 그대로 실행할 명령 한 줄이 아닌 항목(없으면 빈 값, #376). 백틱(감싼 항목·legacy 명령 치환),
 # 공백으로 둘러싼 설명 구분자(em·en dash), 목록 기호로 시작, 여러 줄, 주석뿐인 항목을 잡는다. ASCII --·옵션·$(...)·줄 끝 주석은 정상이다.
 # \uac19\uc740 jq\uac00 \uc678\ubd80 \uc99d\uac70(external_evidence, #967)\uc758 check \uc911 checks\uc5d0 \uac19\uc740 \uba85\ub839(\uc55e\ub4a4 \uacf5\ubc31 \ubb34\uc2dc)\uc774 \uc5c6\ub294 \uac83\ub3c4 \uc7a1\ub294\ub2e4 \u2014 \uba85\ub839\uc73c\ub85c \ud655\uc778\ud560 \uc99d\uac70\ub294 checks\ub85c \uc62e\uae34\ub2e4.
+# 깨진 문자(U+FFFD, #1020)가 든 항목은 원래 경로를 알 수 없어 고치지 않고 거부한다.
 check_format_gap() { # brief-json
   jq -r 'def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
     [(.checks // [])[] | strings | trim] as $cmds
     | [(.checks // [])[], (.final_checks // [])[] | strings
       | select(test("`") or test(" [\u2014\u2013] ") or test("[\n\r]") or (sub("^\\s+"; "") | test("^([-*] |#)")))] as $bad
+    | [(.checks // [])[], (.final_checks // [])[] | strings | select(test("\ufffd"))] as $broken
     | [(.external_evidence // [])[]? | objects | (.check // "") | strings | trim | select(length > 0) | select(IN($cmds[]) | not)] as $ev
     | [(if ($bad | length) == 0 then empty else "check commands that are not a single shell command line: " + ($bad | join("; ")) end),
+       (if ($broken | length) == 0 then empty else "check commands with 깨진 문자(U+FFFD): " + ($broken | join("; ")) end),
        (if ($ev | length) == 0 then empty else "external_evidence checks that are not in checks: " + ($ev | join("; ")) end)]
     | join("; ")' "$1"
 }
@@ -1969,13 +1974,15 @@ repo_allow_load() {
 # guard 실행에서 러너가 bash -c로 돌릴 검사 명령(Brief의 checks·final_checks)도 노드 세션과 같은 Bash 허용 목록 안이어야 한다.
 # Brief는 외부 입력(에러 본문)을 읽은 노드가 쓰므로, 목록 밖 명령은 정책 승인이나 러너 실행으로 통과시키지 않는다.
 # 셸 제어 문자(; & | < > ` $ 괄호 줄바꿈)가 든 명령은 패턴의 *가 그 뒤를 삼키지 못하게 목록 밖으로 본다.
+# 예외: 러너가 검증된 정수로 export하는 "${HM_TEST_JOBS:-<숫자>}"·"$HM_TEST_JOBS"(큰따옴표 포함, TEST_JOBS_RULE)는 판정 전에 중립 토큰으로 바꾼다(#1031).
 guard_check_gaps() { # commands-json → 허용 목록 밖 명령(한 줄에 하나). guard가 없으면 출력 없음
   [[ "$GUARD_JSON" != null ]] || return 0
   # shellcheck disable=SC2016  # jq 프로그램의 $·백틱을 문자 그대로 넘긴다
   jq -r --argjson c "$1" '[.allow[] | select(startswith("Bash(") and endswith(")")) | .[5:-1]
       | if endswith(":*") then .[:-2] + "*" else . end
       | "^" + (gsub("(?<x>[.^$+?()\\[\\]{}|\\\\])"; "\\\(.x)") | gsub("\\*"; ".*")) + "$"] as $re
-    | $c[] | select(test("[;&|<>`$()\\n\\r]") or (. as $cmd | any($re[]; . as $r | $cmd | test($r)) | not))' <<<"$GUARD_JSON"
+    | $c[] | (gsub("\"\\$\\{HM_TEST_JOBS:-[0-9]+\\}\"|\"\\$HM_TEST_JOBS\""; "HM_TEST_JOBS")) as $n
+    | select(($n | test("[;&|<>`$()\\n\\r]")) or (any($re[]; . as $r | $n | test($r)) | not))' <<<"$GUARD_JSON"
 }
 # guard 실행의 publish 지시(#309): 러너가 push·PR을 하고 이 접두어 밖 브랜치 이름은 거부한다. PR은 러너가 guard pr_tool로 연다.
 guard_publish_rule() {
@@ -2491,7 +2498,8 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
   done
   # 원격 CI가 최종 관문이면 push한 커밋의 전체 회귀를 CI가 돈다. 같은 목록에 영역 이름 검사가 있으면 공용 파일 하나로
   # 수십 영역까지 넓어지는 --changed는 로컬에서 돌리지 않는다(#1065). 영역 검사가 없으면 --changed가 유일한 테스트 근거라 돈다.
-  if [[ "$gate" == remote_ci && -z "$full" ]]; then
+  # release의 checks는 관문과 상관없이 모두 로컬에서 돈다(#1025).
+  if [[ "$gate" == remote_ci && "$WORKFLOW" != release && -z "$full" ]]; then
     for cmd in ${cmds[@]+"${cmds[@]}"}; do
       if is_area_regression "$cmd"; then area="$cmd"; break; fi
     done
@@ -2661,10 +2669,71 @@ verify_checks() { # label → 통과면 0. 실패면 findings·다음에 다시 
   return 1
 }
 
-# 검사 실패마다 부른다(findings를 기록한 뒤). repair 뒤의 실패는 시그니처 연속 횟수를 센다.
+# 실패한 검사가 명령 자체의 오류(#1020)면 그 이유를, 코드 실패면 빈 값을 낸다. 종료 코드만으로는 판정하지 않는다 — tsc·make는 코드 실패에도 2를 낸다.
+# 명령을 돌린 셸의 오류(문법·명령 없음)는 `bash: ` 줄만 본다. 스크립트 안에서 난 `x.sh: line 3: …`은 코드 실패다.
+check_command_error() { # command exit log → 이유 또는 빈 값
+  local cmd="$1" rc="$2" log="$3" line path delim=$' \t\n"\'=<>();&|'
+  [[ -f "$log" ]] || return 0
+  if [[ "$rc" == 2 ]]; then
+    line="$(LC_ALL=C awk '/^([^: \t]*\/)?bash: -c: line [0-9]+: / { print; exit }' "$log")"
+    if [[ -n "$line" ]]; then printf 'shell syntax error: %s' "${line#*: -c: }"; return 0; fi
+  fi
+  if [[ "$rc" == 127 ]]; then
+    line="$(LC_ALL=C awk '/^([^: \t]*\/)?bash: (line [0-9]+: )?[^:]+: command not found$/ { print; exit }' "$log")"
+    if [[ -n "$line" ]]; then line="${line%: command not found}"; printf 'command not found: %s' "${line##*: }"; return 0; fi
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    path="${line%: No such file or directory}"
+    path="${path##*: }"
+    # GNU 도구는 경로를 따옴표로 감싼다(cannot access 'x').
+    case "$path" in
+      *\'*\'*) path="${path#*\'}"; path="${path%\'*}" ;;
+      *"‘"*"’"*) path="${path#*"‘"}"; path="${path%"’"*}" ;;
+    esac
+    # 경로가 명령에 낱말로 그대로 있고 저장소에 없을 때만이다.
+    [[ -n "$path" && " $cmd " == *["$delim"]"$path"["$delim"]* ]] || continue
+    if [[ "$path" == /* ]]; then [[ ! -e "$path" && ! -L "$path" ]] || continue
+    else [[ ! -e "$REPO/$path" && ! -L "$REPO/$path" ]] || continue; fi
+    printf 'missing file: %s is not in the repository' "$path"
+    return 0
+  done <<<"$(LC_ALL=C awk '/^[^ \t:][^:]*: .*: No such file or directory$/ || /^[^ \t:][^:]*: [^:]*: No such file or directory$/ { print; if (++n >= 50) exit }' "$log")"
+  if [[ "$rc" == 2 || "$rc" == 64 ]] \
+    && LC_ALL=C awk 'NF { if (tolower($0) ~ /^[ \t]*(usage:|사용법:)/) { found = 1; exit } if (++n >= 5) exit } END { exit !found }' "$log" \
+    && ! LC_ALL=C grep -aqE '(^|[^A-Za-z])FAIL(ED|URES?)?([^A-Za-z]|$)|(^|[[:space:]])not ok([[:space:]]|$)|make(\[[0-9]+\])?: \*\*\*' "$log"; then
+    printf 'usage error: the command was called with missing or wrong arguments'
+  fi
+}
+
+# checks.json의 실패 중 명령 자체의 오류만 모은다. from_cli는 사람이 --check로 준 명령이라 Brief를 다시 써도 고쳐지지 않는다.
+check_command_errors() { # checks.json → JSON 배열 [{command, exit, reason, from_cli, excerpt}]
+  local commands=() exits=() logs=() reasons=() any="" i
+  eval "$(jq -r '[.[] | select(.exit != 0)] | "commands=(" + (map(.command | @sh) | join(" ")) + ") exits=(" + (map(.exit | tostring | @sh) | join(" "))
+    + ") logs=(" + (map(.log // "" | @sh) | join(" ")) + ")"' "$1")"
+  for ((i = 0; i < ${#commands[@]}; i++)); do
+    reasons[i]="$(check_command_error "${commands[i]}" "${exits[i]}" "${logs[i]}")"
+    any+="${reasons[i]}"
+  done
+  [[ -n "$any" ]] || { printf '[]'; return 0; }
+  jq -c --slurpfile s "$STATE" '[.[] | select(.exit != 0)] | to_entries | map(.key as $k | .value
+    | {command, exit, reason: $ARGS.positional[$k], from_cli: (.command | IN(($s[0].cli_checks // [])[])),
+       excerpt: (.excerpt // .tail // "" | split("\n") | .[:20] | join("\n"))} | select(.reason != ""))' "$1" --args "${reasons[@]}"
+}
+
+# 검사 실패마다 부른다(findings를 기록한 뒤). 명령 자체의 오류(#1020)가 있으면 기록만 하고 repair 노드가 attempts를 쓰기 전에 본다 —
+# 진짜 실패가 섞여 있어도 명령부터 고친다. repair가 없는 그래프(polish)는 예전 그대로다.
+# 나머지 실패는 이렇게 센다. repair 뒤의 실패는 시그니처 연속 횟수를 센다.
 # 확정된 환경 오류이거나 같은 실패가 그래프 limit만큼 이어지면 사람의 판단을 요청한다 — 전이는 그래프의 repair 단계가 고른다.
 note_check_failure() { # checks.json
-  local checks="$1" signature streak=1 location
+  local checks="$1" signature streak=1 location command_errors
+  if has_node repair; then
+    command_errors="$(check_command_errors "$checks")"
+    if [[ "$command_errors" != "[]" ]]; then
+      state_set '.check_command_error = $ce' --argjson ce "$command_errors"
+      log "the check command itself is wrong, not the code: $(check_command_summary)"
+      return 0
+    fi
+  fi
   signature="$(check_signature "$checks")"
   if [[ "$(state .attempts)" -gt 0 ]]; then
     if [[ "$signature" == "$(state '.repair_failure_signature // ""')" ]]; then
@@ -2678,6 +2747,32 @@ note_check_failure() { # checks.json
   elif [[ "$(state .attempts)" -gt 0 ]] && ((streak >= MAX_IDENTICAL_FAILURES)); then
     request_user_decision "the same required-check failure repeated in $streak consecutive repair rounds (limit $MAX_IDENTICAL_FAILURES): $(jq -r 'map(.command + ": " + (.error | gsub("\n"; " / "))) | join(" | ")' <<<"$signature")"
   fi
+}
+
+check_command_summary() { state '.check_command_error | map("\(.command) (exit \(.exit); \(.reason))") | join(" | ")'; }
+
+# 명령 자체의 오류를 Brief로 돌려보낼 때의 피드백(#1020). Brief 본문에는 검사 목록이 없으므로 지금 목록도 준다.
+check_command_feedback() {
+  state '"[runner] these check commands are wrong themselves, so the driver did not repair the code:\n"
+    + (.check_command_error | map("- \(.command) (exit \(.exit)): \(.reason)\n" + (.excerpt | split("\n") | map("  " + .) | join("\n"))
+      + (if .from_cli then "\n  (given with --check; a person must fix it)" else "" end)) | join("\n"))
+    + "\nCurrent checks:\n" + (.checks | map("- " + .) | join("\n"))
+    + (if (.final_checks // [] | length) > 0 then "\nCurrent final_checks:\n" + (.final_checks | map("- " + .) | join("\n")) else "" end)
+    + "\nFix only the wrong commands in checks and final_checks (the form the project documents give, with every required argument and the real path), keep the other items as they are, and do not change the scope. When a missing file is one this change must create, keep the command and say clearly in the brief that this change creates that file."'
+}
+
+# 명령을 고친 뒤에는 attempts가 그대로라 다음 검사가 같은 라벨의 결과·로그를 덮는다. 잘못된 명령의 기록을 <라벨>.command-error-<n>으로 남긴다.
+keep_command_error_checks() {
+  local label kept n=1 file
+  label="$(state '.last_checks // ""')"
+  [[ -n "$label" && -f "$RUN/$label.checks.json" ]] || return 0
+  while [[ -e "$RUN/$label.command-error-$n.checks.json" ]]; do n=$((n + 1)); done
+  kept="$label.command-error-$n"
+  for file in "$RUN/$label".check[0-9]*.log; do
+    [[ ! -f "$file" ]] || cp "$file" "$RUN/$kept${file#"$RUN/$label"}"
+  done
+  jq --arg from "$RUN/$label.check" --arg to "$RUN/$kept.check" 'def moved: if type == "string" and startswith($from) then $to + .[($from | length):] else . end;
+    map(if .log then .log |= moved else . end | if .rerun then .rerun.log |= moved else . end)' "$RUN/$label.checks.json" >"$RUN/$kept.checks.json"
 }
 
 request_user_decision() { # reason → 다음 repair 단계가 그래프의 user_decision 전이로 넘긴다
@@ -2991,6 +3086,11 @@ ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review�
     | .ui_scenarios_forced = true' --arg f "$ui_files"
 }
 
+# 넓은 검사를 원격 CI에 맡겼다고 progress·상태에 남긴다(#557). release의 prepare도 쓴다(#1025).
+leave_final_checks_to_ci() {
+  log "final checks left to remote CI: $(state '.final_checks | join(" ; ")')"
+  state_set '.final_gate = {mode: "remote_ci", deferred: .final_checks}'
+}
 # 넓은 검사(final_checks, #462): 라운드마다 돌리지 않고 리뷰가 blocking 없이 끝난 트리에서 한 번만 돌린다(feature·bug-fix의 brief만 낸다).
 # 실패하면 그 출력이 blocking finding이 되어 수리로 간다. 수리 뒤에는 실패한 명령을 먼저 다시 돌린다(repair_checks).
 # 검사가 파일을 만들거나 고치면 그 변경은 리뷰를 받지 않았으므로 통과로 치지 않고 수리·재리뷰로 보낸다.
@@ -3000,10 +3100,7 @@ final_gate() { # → 통과(또는 넓은 검사 없음)면 0, 실패면 finding
   [[ "$n_final" -gt 0 ]] || return 0
   # 원격 CI가 최종 관문인 런(.policy.final_gate, #557)은 로컬에서 돌리지 않는다. push한 커밋은 remote_ci가 끝까지 본다.
   if [[ "$gate" == remote_ci ]]; then
-    if [[ "$deferred" != true ]]; then
-      log "final checks left to remote CI: $(state '.final_checks | join(" ; ")')"
-      state_set '.final_gate = {mode: "remote_ci", deferred: .final_checks}'
-    fi
+    [[ "$deferred" == true ]] || leave_final_checks_to_ci
     return 0
   fi
   before="$(worktree_tree)"
@@ -3383,7 +3480,8 @@ pub_in_repo() { (cd "$REPO" && "$@"); }
 pub_note() { log "publish: $1"; PUB_NOTES="$(jq -c --arg n "$1" '. + [$n]' <<<"$PUB_NOTES")"; }
 pub_git() { GIT_TERMINAL_PROMPT=0 git -C "$REPO" "$@"; }
 brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " 제목 앞까지, 끝 빈 줄 제외)
-  awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
+  # LC_ALL=C: macOS 26 awk의 strcoll 비교는 공백 수만 같은 한글 제목을 같게 본다 — 바이트로 비교한다.
+  LC_ALL=C awk -v h="## $1" '$0 == h { on = 1; print; next } on && /^## / { exit } on { print }' "$RUN/brief.md" 2>/dev/null \
     | awk '{ lines[NR] = $0 } NF { last = NR } END { for (i = 1; i <= last; i++) print lines[i] }'
 }
 pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
@@ -3675,6 +3773,22 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
   log "publish: pull request ${PUB_PR_URL:-(no URL)}"
 }
 
+# push 직전의 base 끝을 남긴다(#1025): CI 통과 뒤에도 같으면 그 값이 릴리스 PR CI가 본 base다(release_tested_merge).
+# 같은 head의 기록은 덮지 않는다(publish 재시도). 기록 없이 원격 브랜치가 이미 그 head면 CI가 언제의 base를 봤는지 몰라 비워 둔다.
+# 읽지 못해도 런을 멈추지 않는다 — 기록이 없으면 병합 뒤 main CI를 기다린다.
+release_note_ci_base() { # branch base
+  local head refs tip=""
+  head="$(git -C "$REPO" rev-parse HEAD)"
+  [[ "$(state '.release.ci_base.head // ""')" != "$head" ]] || return 0
+  refs="$(GIT_TERMINAL_PROMPT=0 git -C "$REPO" ls-remote origin "refs/heads/$1" "refs/heads/$2" 2>>"$RUN/publish-git.log" </dev/null)" \
+    || { log "cannot read origin/$2 before the push, so the base the release CI tests is unknown"; return 0; }
+  if [[ "$(awk -v r="refs/heads/$1" '$2 == r { print $1 }' <<<"$refs")" == "$head" ]]; then
+    log "$1 is already on origin at ${head:0:12}, so the base its CI tested is unknown"
+  else
+    tip="$(awk -v r="refs/heads/$2" '$2 == r { print $1 }' <<<"$refs")"
+  fi
+  state_set '.release.ci_base = {head: $h, base: $b}' --arg h "$head" --arg b "$tip"
+}
 # release publish(#1027): 모델 없이 러너가 prepare가 만든 릴리스 브랜치를 일반 push하고 release_policy.base로 PR을 연다.
 # 열린 PR이 있으면 그것을 쓴다. 커밋·squash·브랜치 이름 바꾸기·force push는 하지 않는다 — 원격에 조상이 아닌 같은 이름 브랜치가 있으면 push가 실패해 사람에게 간다.
 release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish_failed로 갔다
@@ -3682,6 +3796,7 @@ release_publish_pr() { # → 0이면 사후 판정으로, 1이면 이미 publish
   IFS=$'\037' read -r branch base version <<<"$(state_fields '.release.branch, .policy.release.base, .release.version')"
   PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_NOTES="[]"
   : >"$RUN/publish-git.log"
+  release_note_ci_base "$branch" "$base"
   pub_step push pub_git push -q -u origin "refs/heads/$branch:refs/heads/$branch" || { pub_fail "$PUB_FAIL"; return 1; }
   { cat "$RUN/brief.md"; printf '\n\n## Snapshot\n\n%s\n\n## Checks\n\n%s\n' "$(release_drift_text)" "$(checks_ran_text)"; } >"$RUN/pr-body.md"
   pub_open_pr "$branch" "$base" "chore: release v$version" "v$version" || { pub_fail "$PUB_FAIL"; return 1; }
@@ -3850,6 +3965,43 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
   fi
 }
 
+# 릴리스 PR CI가 검사한 병합 결과(#1025): 모델의 보고가 아니라 러너가 호스트와 git 객체에서 직접 읽는다.
+# push 전후의 base 끝이 같고, 그 head의 pull_request run이 모두 성공했고, merge ref의 부모가 정확히 [base, head]일 때만 근거로 남긴다.
+# 하나라도 확인하지 못하면 {reason}만 남기고 런은 계속한다 — 병합 뒤 main CI를 기다린다(release_same_tree).
+release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree} 또는 {reason}
+  local head="$1" url="$2" base noted_head noted now="" runs="" ref="" merged="" parents="" tree="" why=""
+  IFS=$'\037' read -r base noted_head noted <<<"$(state_fields '.policy.release.base, (.release.ci_base.head // ""), (.release.ci_base.base // "")')"
+  [[ ! "$url" =~ /pull/([0-9]+) ]] || ref="refs/pull/${BASH_REMATCH[1]}/merge"
+  if [[ "$(pr_provider "$url")" != github || -z "$ref" ]]; then
+    why="the merge result the CI tested can be read only on GitHub"
+  elif [[ "$noted_head" != "$head" || -z "$noted" ]]; then
+    why="the tip of origin/$base before the push was not recorded"
+  elif ! now="$(GIT_TERMINAL_PROMPT=0 git -C "$REPO" ls-remote origin "refs/heads/$base" 2>"$RUN/tested-merge.log" </dev/null | cut -f1)" || [[ -z "$now" ]]; then
+    why="cannot read origin/$base after the CI"
+  elif [[ "$now" != "$noted" ]]; then
+    why="origin/$base moved during the CI (${noted:0:12} to ${now:0:12})"
+  elif ! runs="$(cd "$REPO" && gh run list --commit "$head" --event pull_request --limit 100 --json status,conclusion 2>>"$RUN/tested-merge.log" </dev/null)"; then
+    why="cannot list the pull_request CI runs of ${head:0:12}"
+  elif ! jq -e 'type == "array" and any(.[]; .conclusion == "success")
+      and all(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))' <<<"$runs" >/dev/null 2>&1; then
+    why="no pull_request CI run of ${head:0:12} succeeded, or some did not"
+  elif ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q --no-tags origin "$ref" >>"$RUN/tested-merge.log" 2>&1 </dev/null \
+    || ! parents="$(git -C "$REPO" rev-list --parents -n 1 FETCH_HEAD 2>>"$RUN/tested-merge.log")" \
+    || ! tree="$(git -C "$REPO" rev-parse -q --verify "${parents%% *}^{tree}" 2>>"$RUN/tested-merge.log")"; then
+    why="cannot read $ref"
+  else
+    merged="${parents%% *}"
+    [[ "$parents" == "$merged $noted $head" ]] || why="the parents of $ref are not origin/$base ${noted:0:12} and the release head ${head:0:12}"
+  fi
+  if [[ -n "$why" ]]; then
+    log "the merge result the release CI tested is unknown: $why"
+    jq -cn --arg r "$why" '{reason: $r}'
+  else
+    log "the release CI tested $ref: base $noted, head $head, merge $merged, tree $tree"
+    jq -cn --arg b "$noted" --arg h "$head" --arg m "$merged" --arg t "$tree" '{base: $b, head: $h, merge_ref: $m, tree: $t}'
+  fi
+}
+
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
 remote_ci() {
   local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended
@@ -3909,6 +4061,11 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
     IFS=$'\037' read -r git_pol unattended <<<"$(state_fields '.policy.git, (.policy.unattended // false)')"
     rci_to="$(edge_when remote_ci merge)"
     if [[ "$git_pol" == merge && -n "$pr_url" && "$unattended" != true && -n "$rci_to" ]]; then
+      # 병합 뒤에는 merge ref가 남는다는 보장이 없어, CI가 검사한 병합 결과를 병합 전에 읽어 둔다(#1025).
+      if [[ "$WORKFLOW" == release && "$status" == passed ]]; then
+        rci_filter+=' | .remote_ci.tested_merge = $tm'
+        rci_args+=(--argjson tm "$(release_tested_merge "$head" "$pr_url")")
+      fi
       # 원격 CI 결과와 merge로 가는 전이를 한 번에 쓴다.
       go remote_ci "$rci_to" "$rci_filter" "${rci_args[@]}"
       return
@@ -4606,6 +4763,36 @@ cleanup_merged_worktree() {
   fi
 }
 
+# 병합 커밋이 릴리스 PR CI가 통과시킨 병합 결과와 같은 트리인지 본다(#1025). 같으면 main CI를 기다리지 않고 통과로 기록한다.
+# 다르거나 확인할 수 없으면 이유를 남기고 1 — 부른 쪽이 예전처럼 세션으로 main CI를 기다린다.
+release_same_tree() { # commit base
+  local commit="$1" base="$2" head rci_status rci_head t_base t_head t_ref t_tree why="" parents="" tree=""
+  IFS=$'\037' read -r head rci_status rci_head t_base t_head t_ref t_tree why <<<"$(state_fields '(.head // ""), (.remote_ci.status // ""), (.remote_ci.head // ""),
+    (.remote_ci.tested_merge | (.base // ""), (.head // ""), (.merge_ref // ""), (.tree // ""), (.reason // "" | gsub("\\s+"; " ")))')"
+  if [[ -n "$why" ]]; then :
+  elif [[ "$rci_status" != passed || -z "$head" || "$rci_head" != "$head" || "$t_head" != "$head" ]]; then
+    why="no passed release CI is recorded for the pushed head"
+  elif [[ -z "$t_base" || -z "$t_ref" || -z "$t_tree" ]]; then
+    why="the merge result the release CI tested was not recorded"
+  elif ! GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch -q origin "$base" >"$RUN/same-tree.log" 2>&1 </dev/null \
+    || ! parents="$(git -C "$REPO" rev-list --parents -n 1 "$commit" 2>>"$RUN/same-tree.log")" \
+    || ! tree="$(git -C "$REPO" rev-parse -q --verify "$commit^{tree}" 2>>"$RUN/same-tree.log")"; then
+    why="cannot read the merge commit $commit"
+  elif [[ "${parents#* }" != "$t_base $head" ]]; then
+    why="the parents of the merge commit (${parents#* }) are not the base the CI tested and the release head ($t_base $head)"
+  elif [[ "$tree" != "$t_tree" ]]; then
+    why="the tree of the merge commit ($tree) is not the tree the CI tested ($t_tree)"
+  fi
+  if [[ -n "$why" ]]; then
+    log "waiting for the CI on $base: $why"
+    return 1
+  fi
+  state_set '.post_merge.target_ci = {status: "passed", reported: "same_tree", commit: $c, summary: $s,
+      evidence: {base: $b, head: $h, merge_ref: $m, tree: $tr}, at: $t}' \
+    --arg c "$commit" --arg b "$t_base" --arg h "$head" --arg m "$t_ref" --arg tr "$tree" --arg t "$(now_utc)" \
+    --arg s "the merge commit has the same tree the passed release CI tested, so the CI on $base was not awaited"
+  log "not waiting for the CI on $base: merge commit $commit (base $t_base, head $head) has the same tree $tree as the merge ref $t_ref the release CI passed"
+}
 # post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
 # 실패해도 되돌리지 않는다. 되돌릴지는 사람이 정한다.
 post_merge_verify() {
@@ -4617,6 +4804,7 @@ post_merge_verify() {
     ! [[ "$(jq -r --arg s "$step" '.post_merge[$s].status // ""' "$STATE")" =~ ^(passed|tracked|skipped)$ ]] || continue
     case "$step" in
       target_ci)
+        if [[ "$WORKFLOW" == release ]] && release_same_tree "$commit" "$base"; then continue; fi
         label="post-merge-ci"
         mode="$(state '.policy.merge.target_ci // "wait"')"
         run_node post_merge_verify "$label" "$(target_ci_prompt "$commit" "$base" "$mode")" "$REMOTE_CI_SCHEMA"
@@ -4769,7 +4957,7 @@ CHECK_SPLIT_RULE="Split the verification commands in two. checks: fast, targeted
 TEST_JOBS_RULE="The driver decides the test runner's concurrency and exports it as \$HM_TEST_JOBS to every check. When the runner reads HM_TEST_JOBS itself (as a tests/run.sh does when -j is absent), leave its parallelism option out of checks and final_checks; otherwise pass it \"\${HM_TEST_JOBS:-2}\" (for example -n, --workers, --parallel), never a literal number."
 # checks 항목이 bash -c로 그대로 실행되는 명령 한 줄이게 한다(#376). 백틱은 명령 치환이 되어 exit 127 같은 거짓 실패를 낸다.
 CHECK_127_HINT="검사 명령 형식 확인: command not found — check that the item is one shell command line with no backticks, descriptions, or comments"
-CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지)"
+CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지) Write every path exactly as it is in the repository, in plain UTF-8 and never shortened or escaped, and write a command the project documents give in its documented form, with every required argument. (경로는 UTF-8 원문 그대로, 프로젝트 문서에 있는 명령은 필수 인자까지 문서의 형태 그대로)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
@@ -4952,7 +5140,7 @@ decisions_prompt() {
   jq -r "$DEC_JQ_LIB"'.[] | "- \(.id) [\(.status // "open")\(if .status == "answered" then ": " + dec_answer_text else "" end)] \(.question)"' "$RUN/decisions.json"
 }
 
-# revise로 쓰기 노드에서 Brief로 돌아왔으면 그 실행이 이미 바꾼 것을 Brief에 알린다. 되돌리지 않고 그 위에서 이어 간다.
+# revise나 검사 명령 오류(#1020)로 쓰기 노드에서 Brief로 돌아왔으면 그 실행이 이미 바꾼 것을 Brief에 알린다. 되돌리지 않고 그 위에서 이어 간다.
 brief_changes_so_far() {
   local stat
   [[ "$bp_revised" -gt 0 ]] || return 0
@@ -5241,11 +5429,21 @@ release_prepare_commit() { # label
   state_set '.head = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
   return 0
 }
-# checks와 final_checks를 릴리스 브랜치에서 실행한다. 통과한 트리를 publish가 비교할 기준으로 남긴다.
+# push할 릴리스 브랜치로 최종 관문을 확정한다(#1025). start는 작업 브랜치를 봤으므로 CI 설정 유무가 다를 수 있다.
+release_settle_gate() {
+  local was now=local git_pol
+  IFS=$'\037' read -r was git_pol <<<"$(state_fields '(.policy.final_gate // "local"), (.policy.git // "")')"
+  if [[ "$git_pol" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then now=remote_ci; fi
+  [[ "$now" != "$was" ]] || return 0
+  state_set '.policy.final_gate = $g' --arg g "$now"
+  log "final gate changed from $was to $now: the release branch decides whether the repository has CI configuration"
+}
+# checks와(최종 관문이 local이면) final_checks를 릴리스 브랜치에서 실행한다. 원격 CI가 관문이면 final_checks는 릴리스 PR의 CI에 맡긴다(#1025). 통과한 트리를 publish가 비교할 기준으로 남긴다.
 release_checks() { # label
-  local before
+  local before gate n_final
+  IFS=$'\037' read -r gate n_final <<<"$(state_fields '(.policy.final_gate // "local"), (.final_checks // [] | length)')"
   before="$(worktree_tree)"
-  if ! run_checks "$1" "$(state '(.checks // []) + (.final_checks // [])')"; then
+  if ! run_checks "$1" "$(state '(.checks // []) + (if .policy.final_gate == "remote_ci" then [] else (.final_checks // []) end)')"; then
     printf 'required checks failed on the release branch: %s' "$(jq -r '[.[] | select(.exit != 0) | "\(.command) (exit \(.exit))"] | join("; ")' "$RUN/$1.checks.json")" >"$RUN/release-step.why"
     return 1
   fi
@@ -5253,6 +5451,7 @@ release_checks() { # label
     printf 'the checks changed files on the release branch: %s' "$(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -)" >"$RUN/release-step.why"
     return 1
   fi
+  if [[ "$gate" == remote_ci && "$n_final" -gt 0 ]]; then leave_final_checks_to_ci; fi
   state_set '.reviewed_tree = $t' --arg t "$before"
   save_baseline
   return 0
@@ -5410,6 +5609,8 @@ release_plan() {
     + "\n- prepare_cmd 미리 실행이 바꾼 파일: "
     + (if ($p.prepare_cmd // "") == "" then "prepare_cmd 없음" elif $f.prepare_changed == "" then "없음" else $f.prepare_changed end)
     + "\n\n## 검증 명령\n\nchecks:\n" + (.checks | items) + "\n\nfinal_checks:\n" + (.final_checks // [] | items)
+    + (if .policy.final_gate == "remote_ci" and (.final_checks // [] | length) > 0
+       then "\n\nfinal_checks는 로컬에서 돌리지 않고 릴리스 PR의 원격 CI에 맡긴다(릴리스 브랜치에 CI 설정이 없으면 prepare가 로컬에서 돌린다)." else "" end)
     + (if $fb == "" then "" else "\n\n## 사람 피드백\n\n" + $fb + "\n\n러너는 같은 계산을 다시 했다. 버전을 바꾸려면 --version으로 다시 시작한다." end)' "$STATE" >"$RUN/brief.md"
   printf '\n\n---\n승인 모드: %s (출처: %s)\n' "$(state '.policy.approval // "human"')" "$(state '.policy.approval_source // "legacy"')" >>"$RUN/brief.md"
   jq --rawfile b "$RUN/brief.md" '{version: .release.version, brief: $b, checks: .checks, final_checks: (.final_checks // []), decisions: [], needs_human: [], open_questions: []}' \
@@ -5447,6 +5648,7 @@ release_prepare() {
   fi
   state_set '.start_head = $h | .head = $h | .release.source_commit = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
   log "cut $branch from origin/$src ($(git -C "$REPO" rev-parse --short HEAD))"
+  release_settle_gate
   if ! release_prepare_commit prepare || ! release_checks prepare; then
     release_fail prepare prepare_failed "$(<"$RUN/release-step.why")"
     return
@@ -5593,6 +5795,7 @@ release_finish() {
   finish "done" "$(state '.release as $r | "release \($r.tag) (stage \($r.stage))"
     + (if ($r.pr_url // "") != "" then "; PR: " + $r.pr_url else "" end)
     + (if .remote_ci then "; remote CI: " + .remote_ci.status else "" end)
+    + (if .final_gate.mode == "remote_ci" then "; final checks left to remote CI: " + (.final_gate.deferred | join(" ; ")) else "" end)
     + (if $r.source_commit then "; released snapshot " + $r.source_commit[:12] + (($r.source_drift // {}).behind as $b
         | if $b == null then " (commits on origin/" + .policy.release.source + " after it not counted)"
           else ", \($b) commit(s) on origin/" + .policy.release.source + " after it go to the next release" end) else "" end)
@@ -5940,7 +6143,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         # 프롬프트와 승인 모드 표시에 쓰는 값을 jq 한 번에 읽는다(#640). 에이전트는 상태를 쓰지 않고, policy·request·start_head는 바뀌지 않는다.
         state_vars 'bp_hist=(.history | length)' 'bp_request=.request' 'bp_approval=(.policy.approval // "human")' \
           'bp_source=(.policy.approval_source // "legacy")' 'bp_feedback=(.feedback // "")' \
-          'bp_revised=([.history[] | select(.outcome == "brief_revised")] | length)' 'bp_start=.start_head' 'bp_unattended=(.policy.unattended // false)'
+          'bp_revised=([.history[] | select(.outcome == "brief_revised" or .outcome == "check_command_error")] | length)' 'bp_start=.start_head' 'bp_unattended=(.policy.unattended // false)'
         b_label="brief-$bp_hist"
         run_node brief "$b_label" "$(brief_prompt)" "$BRIEF_SCHEMA"
         brief="$RUN/$b_label.out"
@@ -6078,7 +6281,7 @@ $(investigate_inputs)" "$REPORT_SCHEMA"
         if gap="$(check_format_gap "$brief")" && [[ -n "$gap" ]]; then
           if [[ "$(state '.brief_rewrites // 0')" -lt "$MAX_BRIEF_REWRITES" ]]; then
             state_set '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f' \
-              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments. Every non-empty external_evidence check must also be in checks as the same command; leave check empty when no command can confirm the evidence."
+              --arg f "[runner] the brief was rejected: $gap. Put in checks and final_checks only one shell command line per item that runs as is: no backticks, no descriptions, no comments. Every non-empty external_evidence check must also be in checks as the same command; leave check empty when no command can confirm the evidence.$([[ "$gap" != *U+FFFD* ]] || printf ' A path in those commands was broken before it reached the driver: look up the real path in the repository (git -c core.quotepath=false ls-files) and write it exactly as it is.')"
             log "the brief was rejected ($gap); asking for it again ($(state .brief_rewrites)/$MAX_BRIEF_REWRITES)"
             continue
           fi
@@ -6231,15 +6434,16 @@ $(<"$RUN/brief.md")"
         fi
         ;;
       deliver)
-        local before dl_checks dl_commits dl_ui dl_choice dl_design=""
+        local before dl_checks dl_commits dl_ui dl_choice dl_design="" dl_command_fix dl_start
         # 다른 세션의 revise 요청(revise-request.json)은 세션 전후에 받는다. 세션을 중간에 끊지 않는다.
         if take_revise_request; then
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
         # 프롬프트의 검증 명령·체크포인트 정책·화면 변경 여부를 jq 한 번에 읽는다(#640). 모두 승인 뒤에는 바뀌지 않는다.
         # 새 화면이면 승인 때 고른 시안(#882)을 그대로 넘긴다. 자유 서술 답은 그 문장을 넘긴다.
         state_vars 'dl_checks=(.checks | join(" ; "))' 'dl_commits=(.policy.commits // false)' 'dl_ui=(.ui_scenarios // [] | length)' \
+          'dl_command_fix=(.command_fix // false)' 'dl_start=.start_head' \
           'dl_choice=(.design_choice // null | if . == null then "" elif .key != "" then "Build the chosen design option \(.key) — \(.title) (HTML \(.html), capture \(.png)); do not build the other options."
             else "The person chose the design of this new screen in their own words: \(.answer // ""). Build that; do not build the other design options unless the answer names one." end)'
         # 화면이 바뀌면 설치된 design-screen 스킬의 절차를 안내한다(#881). 스킬이 없으면 안내만 뺀다.
@@ -6263,23 +6467,27 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
         if take_revise_request; then
           # 바뀐 것은 되돌리지 않고 남긴다. 새 Brief가 승인되기 전에는 쓰기 노드로 돌아오지 않는다.
           checkpoint deliver
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
         fp_now
         if [[ "$FP" == "$before" ]]; then
-          record_resolution deliver deliver
-          finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+          # 검사 명령만 고치고 돌아온 길(#1020)은 이 런이 이미 만든 변경이 있으면 그대로 review로 간다. 이 허용은 deliver를 떠날 때 지운다.
+          if [[ "$dl_command_fix" != true ]] || git -C "$REPO" diff --quiet "$dl_start" "$(worktree_tree)" 2>/dev/null; then
+            record_resolution deliver deliver
+            finish incomplete "deliver changed nothing; an approved feature cannot be done without a change"
+          fi
+          log "deliver changed nothing after the check command was fixed; reviewing the changes this run already made"
         fi
         checkpoint deliver "$dl_commits"
         # 요청 수령 마감(#966): 표식 파일을 만든 뒤에 마지막으로 확인한다. 표식을 못 본 revise CLI의 요청은 이 확인보다 먼저 쓰였고,
         # 표식을 본 CLI는 요청을 회수한다. 표식은 다음 전이(go)나 이어 가는 러너가 지운다. 상태가 아닌 파일이라 jq를 더 부르지 않는다.
         : >"$REVISE_CLOSED"
         if take_revise_request; then
-          go deliver brief_revised
+          go deliver brief_revised '.command_fix = null'
           continue
         fi
-        go deliver ""
+        go deliver "" '.command_fix = null'
         ;;
       regression)
         # regression이 바꾼 경로(#699): 미추적 파일을 포함한 트리끼리 비교해 체크포인트 커밋 여부와 상관없이 같다.
@@ -6789,7 +6997,23 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
         fi
         ;;
       repair)
-        local before_fix denied
+        local before_fix denied rp_command_error rp_rewrites rp_fixable
+        # 명령 자체의 오류(#1020)는 attempts를 올리기 전에 Brief로 돌려보내 명령을 고친다. 작업 트리는 그대로 두고 수리 기록만 비운다.
+        # 재작성 한도를 넘었거나, 전이가 없는 그래프거나, 모두 --check로 준 명령이면 사람에게 넘긴다.
+        IFS=$'\037' read -r rp_command_error rp_fixable rp_rewrites <<<"$(state_fields '((.check_command_error // []) | length), ([(.check_command_error // [])[] | select(.from_cli | not)] | length), (.brief_rewrites // 0)')"
+        if [[ "$rp_command_error" -gt 0 ]]; then
+          if [[ "$rp_fixable" -gt 0 && "$rp_rewrites" -lt "$MAX_BRIEF_REWRITES" ]] && has_edge repair check_command_error; then
+            keep_command_error_checks
+            go repair check_command_error '.brief_rewrites = ((.brief_rewrites // 0) + 1) | .feedback = $f | .command_fix = true | .check_command_error = null
+              | .findings = [] | .needs_user_decision = false | .repair_stall = null | .repair_checks = []
+              | .repair_failure_signature = "" | .repair_failure_streak = 0 | .checks_verified_attempt = null' --arg f "$(check_command_feedback)"
+            continue
+          fi
+          request_user_decision "fix the check command, not the code: $(check_command_summary)$(
+            if [[ "$rp_fixable" -eq 0 ]]; then printf '; it was not written by the brief (--check), so start again with a working --check'
+            elif has_edge repair check_command_error; then printf '; it is still wrong after %s brief rewrites' "$MAX_BRIEF_REWRITES"
+            else printf '; this graph cannot return to the brief to fix a command'; fi)"
+        fi
         # 수리 한도·제품 판단으로 사람에게 넘기는 엣지는 그래프가 정한다(review는 re_review가 한도를 본다).
         if [[ "$(state '.needs_user_decision // false')" == true || "$(state .attempts)" -ge "$MAX_REPAIR" ]]; then
           local escalate
@@ -7281,9 +7505,10 @@ case "$CMD" in
         fi
       fi
     fi
-    # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
+    # 최종 관문(#557): 러너가 push해 원격 CI를 볼 수 있는 feature·bug-fix·release 런은 원격 CI가 final_checks를 대신한다. 그 밖에는 로컬에서 돈다.
+    # release는 prepare가 릴리스 브랜치에서 다시 판정해 확정한다(release_settle_gate, #1025).
     final_gate_mode=local
-    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
+    if [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix || "$WORKFLOW" == release || -n "$review_delivers" ]] && [[ "$git_policy" =~ ^(pr-only|direct|merge)$ ]] && repo_has_ci_config; then
       final_gate_mode=remote_ci
     fi
     monitor_error=null
@@ -7762,8 +7987,9 @@ case "$CMD" in
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
       + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
       + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
-    [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
+    [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | (.final_gate // {}) as $fg | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
+      + (if $fg.mode == "remote_ci" then "\nfinal checks left to remote CI: " + ($fg.deferred | join(" ; ")) else "" end)
       + (if .source_commit then "\nreleased snapshot \(.source_commit[:12])" + ((.source_drift // {}).behind as $b
           | if $b == null then "" else "; \($b) commit(s) on origin/\($src) after it go to the next release" end) else "" end)
       + (if .sync then "\nsync (run by a person): " + .sync.command + (if .sync.fast_forward == false then " — " + (.sync.reason // "")

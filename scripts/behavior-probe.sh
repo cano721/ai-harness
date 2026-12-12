@@ -5,6 +5,7 @@ set -euo pipefail
 # 증거는 모두 --dir(실행 디렉터리 아래 증거 폴더)에 쓰고 저장소는 건드리지 않는다. HTTP는 루프백 대상만 보낸다 — 외부 호스트로 요청이 새지 않게.
 #   start  --dir <ev> [--ready-url URL] [--timeout N] -- cmd...   앱을 자기 프로세스 그룹으로 띄워 <ev>/app.pid·app.log를 남기고 준비될 때까지 기다린다.
 #                                                                준비 URL이 응답하지 않거나 앱이 먼저 끝나면 띄운 그룹을 끄고 exit 1.
+#                                                                시간 초과 때는 app.log 끝부분(20줄)을 stderr로 함께 낸다.
 #   doctor --dir <ev> -- cmd...                                  점검 명령의 출력(stdout+stderr)과 종료 코드를 <ev>/doctor.out·doctor.exit에 남긴다.
 #   http   --dir <ev> --name <id> --method M --url URL [--data-file F] [--header H]... [--timeout N]
 #                                                                <ev>/<id>/request.txt·response.headers·response.body·status. 루프백이 아닌 URL은 보내지 않고 exit 2,
@@ -124,6 +125,12 @@ case "$action" in
       if ((SECONDS >= limit)); then
         stop_group "$pgid" "$grace" || true
         printf 'the app was not ready within %ss (%s); stopped it; see %s/app.log\n' "$limit" "${ready:-no ready URL}" "$dir" >&2
+        printf -- '--- last lines of %s/app.log ---\n' "$dir" >&2
+        if [[ -s "$dir/app.log" ]]; then
+          tail -n 20 "$dir/app.log" >&2 || true
+        else
+          printf '(app.log is empty)\n' >&2
+        fi
         exit 1
       fi
       sleep 0.2

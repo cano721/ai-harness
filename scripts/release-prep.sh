@@ -69,8 +69,9 @@ list_fragments() {
 parse_entries() {
   local mode="$1" unrel_file="$2" unrel_offset="$3"
   shift 3
+  # LC_ALL=C: macOS 26 awk는 문자열 비교에 strcoll을 써서 공백 수만 같은 한글 소제목을 같게 본다 — 바이트로 비교한다.
   # shellcheck disable=SC2016  # awk 프로그램을 문자 그대로 넘긴다
-  awk -v mode="$mode" -v root="$root/" -v unrel_file="$unrel_file" -v unrel_offset="$unrel_offset" '
+  LC_ALL=C awk -v mode="$mode" -v root="$root/" -v unrel_file="$unrel_file" -v unrel_offset="$unrel_offset" '
     BEGIN {
       name[1] = "업데이트 후 해야 할 일"; name[2] = "새 기능"; name[3] = "동작 변경"; name[4] = "버그 수정"
       errors = 0; total = 0; started = 0
