@@ -161,6 +161,7 @@ workflow-release 7
 workflow-release-deploy 4
 workflow-release-develop-conflict 4
 workflow-release-develop-move 6
+workflow-release-gate 6
 workflow-release-notes 8
 workflow-review-delivery 12
 workflow-runs 3

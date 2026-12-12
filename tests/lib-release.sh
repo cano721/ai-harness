@@ -8,8 +8,9 @@ export FAKE_PROTECTION=none HM_MERGE_POLL_SECONDS=0
 # 릴리스 저장소: bare 원격에 main(릴리스된 상태)·develop(다음 릴리스)·태그 v1.2.0을 두고, 작업 브랜치 work에서 시작한다.
 # release_policy는 manifest에, 단계는 개인 config에 둔다. origin은 github.com/acme/app 주소이고 실제 push는 bare로 간다.
 # plan은 러너가 한다(#1027): version_cmd는 FAKE_CURRENT_VERSION(기본 1.2.0), bump_cmd는 FAKE_BUMP(기본 minor), checks는 FAKE_CHECK를 실행한다.
-rel_repo() { # scenario [release_policy-jq-filter] [delivery level]
-  local s="$1" filter="${2:-.}" level="${3:-}"
+# 네 번째 인자 ci면 develop에 원격 CI 설정(.github/workflows/test.yml)을 함께 커밋·push한다(#1025: 원격 CI가 최종 관문인 저장소).
+rel_repo() { # scenario [release_policy-jq-filter] [delivery level] [ci]
+  local s="$1" filter="${2:-.}" level="${3:-}" ci="${4:-}"
   new_driver_repo "$s"
   with_policy pr-only auto
   as_host_repo github.com/acme/app
@@ -23,6 +24,11 @@ rel_repo() { # scenario [release_policy-jq-filter] [delivery level]
   git -C "$DRIVER_REPO" commit -q --allow-empty -am "release policy"
   printf 'feature\n' >"$DRIVER_REPO/feature.txt"
   git -C "$DRIVER_REPO" add feature.txt
+  if [[ "$ci" == ci ]]; then
+    mkdir -p "$DRIVER_REPO/.github/workflows"
+    printf 'name: test\non: [pull_request, push]\n' >"$DRIVER_REPO/.github/workflows/test.yml"
+    git -C "$DRIVER_REPO" add .github
+  fi
   git -C "$DRIVER_REPO" commit -qm "feat: feature"
   # main·태그는 릴리스 정책 커밋, develop은 기능 커밋 — push 한 번으로 보낸다(#614).
   git -C "$DRIVER_REPO" push -q origin HEAD~1:refs/heads/main HEAD~1:refs/tags/v1.2.0 HEAD:refs/heads/develop

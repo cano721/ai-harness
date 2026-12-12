@@ -8,6 +8,10 @@ scenario="${FAKE_SCENARIO:-ok}"
 #   저장소 설정(허용 병합 방식): FAKE_MERGE_METHODS=all|merge_only|squash_only|rebase_only|unknown|denied (기본 all)
 #   릴리스(rel_* 시나리오): gh release create는 태그를 원격(bare)에 push하고, pr merge는 원격 main을 릴리스 브랜치 head로 옮긴다.
 #   rel_release_fail은 release create가 실패한다. gh run list는 FAKE_RUN_STATUS(completed:success 기본)를 답한다.
+#   rel_gate_same·rel_gate_moved(#1025)는 실제 병합 커밋(부모: 원격 main, 릴리스 브랜치 head)을 원격 main에 push하고 그 oid를
+#   $FAKE_LOG.merge-oid에 남겨 pr view의 mergeCommit으로 답한다. rel_gate_moved는 병합 직전에 원격 main에 커밋 하나를 먼저 올린다.
+#   rel_gate_ci_moved도 실제 병합 커밋을 만든다(원격 main은 가짜 codex remote_ci가 CI 도중에 옮긴다).
+#   rel_gate_ci_fail은 릴리스 PR 체크가 실패한다.
 # 이슈 만들기(#1070): FAKE_ISSUE_LOG가 있으면 label list(빈 목록)·label create·issue create(주소 하나)를 받고 인자를 그 파일에,
 #   issue create의 --body-file 내용을 <FAKE_ISSUE_LOG>.body에 남긴다.
 if [[ -n "${FAKE_ISSUE_LOG:-}" ]]; then
@@ -138,7 +142,19 @@ if [[ "$sub" == merge ]]; then
   [[ "$scenario" != merge_cmd_fail ]] || { echo "GraphQL: Pull request is not mergeable" >&2; exit 1; }
   touch "$FAKE_LOG.merged"
   # 릴리스: 호스트가 병합한 것처럼 원격 main을 릴리스 브랜치 head로 옮긴다(main → develop ff 판정이 실제 ref를 본다).
-  case "$scenario" in rel_*) git push -q origin HEAD:refs/heads/main ;; esac
+  case "$scenario" in
+    rel_gate_same|rel_gate_moved|rel_gate_ci_moved)
+      git fetch -q origin main
+      main="$(git rev-parse FETCH_HEAD)"
+      if [[ "$scenario" == rel_gate_moved ]]; then
+        main="$(git commit-tree -p "$main" -m "chore: hotfix on main" "$main^{tree}")"
+        git push -q origin "$main:refs/heads/main"
+      fi
+      oid="$(git commit-tree -p "$main" -p HEAD -m "Merge pull request #7 from acme/release" "HEAD^{tree}")"
+      git push -q origin "$oid:refs/heads/main"
+      printf '%s\n' "$oid" >"$FAKE_LOG.merge-oid" ;;
+    rel_*) git push -q origin HEAD:refs/heads/main ;;
+  esac
   case "$scenario" in # 병합 뒤 worktree 판정 테스트: 병합 직후 작업 폴더에 미커밋 변경이 생긴다
     wtc_dirty) printf 'stray\n' >"$PWD/stray.txt" ;;
   esac
@@ -164,6 +180,7 @@ case "$scenario" in
   merge_changes|merge_conflict_changes) reviews="[$(r alice MEMBER APPROVED 2026-10-30T01:00:00Z "$head"),$(r bob COLLABORATOR CHANGES_REQUESTED 2026-10-30T02:00:00Z "$head")]" ;;
 esac
 state=OPEN; merge_commit=null; merged_at=""
+[[ ! -f "$FAKE_LOG.merge-oid" ]] || MERGE_SHA="$(<"$FAKE_LOG.merge-oid")"
 if [[ -f "$FAKE_LOG.merged" || "$scenario" == merge_outside ]]; then state=MERGED; merge_commit="{\"oid\":\"$MERGE_SHA\"}"; merged_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi
 # FAKE_MERGE_LAG_N=n: 병합 요청 뒤 처음 n번의 pr view는 호스트가 아직 병합을 반영하지 않은 것처럼 OPEN을 답한다(조회 횟수는 $FAKE_LOG.lag).
 if [[ -n "${FAKE_MERGE_LAG_N:-}" && -f "$FAKE_LOG.merged" ]]; then
@@ -195,6 +212,7 @@ base=main
 # 러너가 push한 브랜치(#309: 이름은 러너가 정한다 — guard 실행은 fix/ 접두어)
 head_ref="$(git rev-parse --abbrev-ref HEAD)"
 checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]'
+[[ "$scenario" != rel_gate_ci_fail ]] || checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]'
 [[ "$scenario" != merge_hostci_fail ]] || checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"StatusContext","state":"SUCCESS"}]'
 draft=false
 [[ "$scenario" != merge_draft ]] || draft=true
