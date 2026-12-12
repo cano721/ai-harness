@@ -781,14 +781,15 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
 # 오늘 시작 수: started 기록에서 사용량 한도·로그인 만료로 큐에 되돌린 실행은 뺀다.
 started_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
-  jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select((.at // "") | startswith($day))] as $e
+  # 오늘(UTC) 날짜는 jq now로 — date exec 없이(#1063). date -u +%Y-%m-%d와 같은 값이다.
+  jq -Rn '(now | todate[0:10]) as $day | [inputs | fromjson? | objects | select((.at // "") | startswith($day))] as $e
     | ([$e[] | select(.event == "started")] | length) - ([$e[] | select(.event == "finished" and .requeued == true)] | length)
     | if . < 0 then 0 else . end' "$RUNS_FILE" 2>/dev/null || printf '999999\n'
 }
 # 오늘(UTC) 끝난 실행의 비용 합계(USD). 예산은 실행당이라 보드가 하루 사용량 옆에 함께 보인다.
 cost_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
-  jq -Rn --arg day "$(date -u +%Y-%m-%d)" '[inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
+  jq -Rn '(now | todate[0:10]) as $day | [inputs | fromjson? | objects | select(.event == "finished" and ((.at // "") | startswith($day)))
     | .cost_usd? | numbers] | add // 0' "$RUNS_FILE" 2>/dev/null || printf '0\n'
 }
 # 실행 칸: 칸 n의 lock 경로와 살아 있는 칸 lock의 pid. 설정을 낮춘 직후 상한 밖 칸에서 도는 실행도 세도록 1~SLOT_MAX를 모두 본다.
@@ -973,7 +974,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
   [[ -z "${HM_HARVEST_RUNNING:-}" && -z "${HM_INTERNAL_SESSION:-}" ]] || return 1
   TICK_ROWS="$(allowed_rows)"
   [[ -n "$TICK_ROWS" ]] || return 1
-  mkdir -p "$IA_DIR"
+  [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR"
   hm_acquire_lock "$TICK_LOCK" 1 || return 1
   trap 'hm_release_lock "$TICK_LOCK"' EXIT
   TICK_STARTED="$(now_iso)"
@@ -1232,7 +1233,7 @@ command_worker() {
     log_event "$project" skipped "$key" '{"reason":"repo_not_allowed"}'
     return 0
   fi
-  mkdir -p "$LOG_DIR" "$IA_DIR"
+  [[ -d "$LOG_DIR" && -d "$IA_DIR" ]] || mkdir -p "$LOG_DIR" "$IA_DIR"
   # 1..CONCURRENCY 칸을 차례로 잡아 본다. 설정을 낮춘 뒤 상한 밖 칸은 잡지 않는다.
   for (( n = 1; n <= CONCURRENCY; n++ )); do
     if hm_acquire_lock "$(slot_lock "$n")" 1; then slot="$n"; break; fi
@@ -1264,9 +1265,10 @@ command_worker() {
   [[ "$action" != merge ]] || merge_gate=true
   # 관문이 켜져 있으면 merge_gate_pending 대신 finished에 실제 enqueue 결과를 남긴다.
   if [[ "$merge_gate" == true && "${HM_ISSUE_AUTO_MERGE:-0}" == "1" ]]; then gate_on=true merge_gate=false; fi
-  start_epoch="$(date +%s)"
-  start_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  log_file="$LOG_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$(hm_short_key "$project")-$$.log"
+  # 시작 시각 세 형식을 date 한 번으로 읽는다(#1063). 경과 시간은 같은 순간을 기준으로 SECONDS로 센다.
+  local log_stamp="" start_sec="$SECONDS"
+  read -r start_epoch start_utc log_stamp <<<"$(date -u '+%s %Y-%m-%dT%H:%M:%SZ %Y%m%dT%H%M%SZ')"
+  log_file="$LOG_DIR/$log_stamp-$(hm_short_key "$project")-$$.log"
   # 이벤트를 먼저 남기고 클레임 표시를 지운다 — 하루 상한 검사가 그 사이 시작을 덜 세지 않는다.
   if [[ -n "$resuming" ]]; then
     # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다. 끊긴 런 이어 가기는 여기서 1회를 쓴다(auto_resumed).
@@ -1326,7 +1328,7 @@ command_worker() {
     # 동시 실행 1이면 실행 env를 예전 그대로 둔다(#1041).
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
-    (cd "$work_dir" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
@@ -1345,7 +1347,7 @@ command_worker() {
     done
     wait "$pid" || rc=$?
     [[ -n "$RUNNER_ID" ]] || runner_info "$log_file"
-    if (( rc == 143 || rc == 137 )) && (( $(date +%s) - start_epoch >= TIMEOUT_MIN * 60 )); then
+    if (( rc == 143 || rc == 137 )) && (( SECONDS - start_sec >= TIMEOUT_MIN * 60 )); then
       timed_out=1
       [[ -z "$RUNNER_ID" ]] || bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "issue-auto time limit (${TIMEOUT_MIN}m)" >>"$log_file" 2>&1 || true
     fi
@@ -1467,7 +1469,7 @@ command_worker() {
     --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
-    --argjson e "$rc" --argjson d "$(( $(date +%s) - start_epoch ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
+    --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref

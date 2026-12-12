@@ -3,6 +3,13 @@
 # 공용: 데이터 디렉토리·설정 결정. 스크립트는 플러그인에, 데이터는 홈에.
 # 도구 중립 경로 — Claude/Codex 어느 쪽 사용자든 자기 도구 폴더 밖(~/.ai-harness)에 쌓인다.
 umask 077
+# 문자열 비교·정렬은 바이트 순서로 한다(#1108): macOS 27의 en_US.UTF-8 정렬 규칙은 서로 다른 한글 문자열을 같게
+# 비교해 awk ==·sort가 깨진다. 글자 처리(LC_CTYPE)는 그대로 두고 LC_COLLATE만 C로 — LC_ALL이 있으면 그 값을 항목별로 옮긴다.
+if [[ -n "${LC_ALL:-}" ]]; then
+  export LANG="$LC_ALL" LC_CTYPE="$LC_ALL" LC_MESSAGES="$LC_ALL" LC_NUMERIC="$LC_ALL" LC_TIME="$LC_ALL" LC_MONETARY="$LC_ALL"
+  unset LC_ALL
+fi
+export LC_COLLATE=C
 # v4 정정: Claude·Codex doc_read가 셸 명령의 읽기 동사 구간만 센다(scripts/doc-read.jq, #139).
 # backfill이 .v가 다른 기존 이벤트를 다시 추출해 부풀려진 doc_read를 고친다.
 HM_EVENT_VERSION=4
@@ -282,6 +289,17 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   mkdir -p "${link%/*}"
   ln -sfn "$1" "$link"
   printf '%s\n' "$link"
+}
+
+# 무인 실행(#1054)이 폴더별 계정 고정을 따르게 한다: 작업 clone은 규칙 폴더 밖이라 원본 저장소 경로를 HM_ACCOUNT_PIN_PATH로 넘기고
+# (shim이 세 번째 후보로 본다), pin shim이 설치돼 있으면 그 폴더를 PATH 맨 앞에 둔다 — LaunchAgent PATH에는 rc 블록이 없다.
+hm_account_pin_env() { # $1=원본 저장소 경로
+  local bin="$HM_DATA_DIR/account-pin/bin"
+  [[ -z "${1:-}" ]] || export HM_ACCOUNT_PIN_PATH="$1"
+  if [[ -x "$bin/claude" && "${PATH%%:*}" != "$bin" ]]; then
+    export PATH="$bin:$PATH"
+  fi
+  return 0
 }
 
 # 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
