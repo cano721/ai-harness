@@ -284,6 +284,17 @@ hm_auto_plugin_link() { # $1=플러그인 루트 → 링크 경로 출력
   printf '%s\n' "$link"
 }
 
+# 무인 실행(#1054)이 폴더별 계정 고정을 따르게 한다: 작업 clone은 규칙 폴더 밖이라 원본 저장소 경로를 HM_ACCOUNT_PIN_PATH로 넘기고
+# (shim이 세 번째 후보로 본다), pin shim이 설치돼 있으면 그 폴더를 PATH 맨 앞에 둔다 — LaunchAgent PATH에는 rc 블록이 없다.
+hm_account_pin_env() { # $1=원본 저장소 경로
+  local bin="$HM_DATA_DIR/account-pin/bin"
+  [[ -z "${1:-}" ]] || export HM_ACCOUNT_PIN_PATH="$1"
+  if [[ -x "$bin/claude" && "${PATH%%:*}" != "$bin" ]]; then
+    export PATH="$bin:$PATH"
+  fi
+  return 0
+}
+
 # 하네스 설치일과 그 출처를 "date<TAB>source"로 낸다: at → harness.json initialized → AGENTS.md 첫 커밋. 없으면 1.
 # impact.sh compare와 digest.sh baseline이 같은 설치일을 쓰게 하는 단일 출처다.
 hm_install_date() { # $1=root $2=at

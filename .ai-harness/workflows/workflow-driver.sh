@@ -1849,7 +1849,10 @@ claude_session() { # label args... — 세션 출력은 도구 호출 줄과 res
   fi
   # 한도 계정 재시도(#781)가 고른 계정 폴더는 이 노드 세션에만 넘긴다(env -u 뒤에 둔다). 러너 자신의 환경은 바꾸지 않는다.
   [[ -z "$SESSION_CONFIG_DIR" ]] || envp+=("CLAUDE_CONFIG_DIR=$SESSION_CONFIG_DIR")
-  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 claude "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
+  # 폴더별 계정 고정(#913·#1054)을 켠 사용자는 그 shim으로 띄운다 — 묶음 규칙 저장소면 물려받은 묶음 밖 CLAUDE_CONFIG_DIR 대신 묶음 계정이 들어간다.
+  local bin=claude pin="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/bin/claude"
+  [[ ! -x "$pin" ]] || bin="$pin"
+  (cd "$REPO" && "${envp[@]}" AI_HARNESS_HEADLESS=1 "$bin" "$@" <"$RUN/$label.prompt") 2>"$RUN/$label.log" | stream_progress "$label" >"$RUN/$label.json"
 }
 stop_run() { # reason
   local status node pid pgid child targets
@@ -2008,13 +2011,18 @@ limit_detect() { # label → 한도면 0. LIMIT_RESET(epoch 초, 모르면 빈 �
   return 0
 }
 limit_next_account() { # node → 시도하지 않은 다음 계정 폴더를 SESSION_CONFIG_DIR에 두면 0. 계정을 선택(select)하지 않는다.
-  local node="$1" root homes pick
+  local node="$1" root homes pick pin=()
   root="$(plugin_root)"
   [[ -n "$root" && -f "$root/scripts/board/account_switch.py" ]] || return 1
-  homes="$(python3 "$root/scripts/board/account_switch.py" homes 2>/dev/null)" || return 1
-  # 물려받은 계정 폴더는 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
+  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 묶음 고정 규칙(#1054)에 걸리면 후보는 그 구성원뿐이다.
+  if [[ -s "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/groups.tsv" ]]; then
+    pin=(--pin-path "$REPO")
+    [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
+  fi
+  homes="$(python3 "$root/scripts/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null)" || return 1
+  # 물려받은 계정 폴더와 고정 shim이 고른 묶음 계정(chosen)은 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
   pick="$(jq -rn --arg tried "$LIMIT_TRIED" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$homes" '
-    ($tried | split("\n") | map(select(. != "")) + [$inh]) as $tried
+    ($tried | split("\n") | map(select(. != "")) + [$inh] + [($h | arrays)[] | select(.chosen == true) | .home]) as $tried
     | if ($h | type) == "array" and ($h | length) >= 2 then
         first($h[] | select((.home | type) == "string" and .home != "" and .needs_sign_in != true
           and (.usage | type) == "number" and .usage < 100 and (.home as $x | $tried | index($x) | not)) | .home) // ""
