@@ -65,7 +65,7 @@ done
 assert_contains "$DL_README" "flowchart LR" "README keeps the overview mermaid"
 for pair in skills:skill-catalog skills:design-skills \
   workflows:project-sync workflows:feature-delivery workflows:feature-driver workflows:merge-policy workflows:delivery-level \
-  workflows:bug-fix workflows:investigate workflows:design-polish workflows:review \
+  workflows:bug-fix workflows:general workflows:investigate workflows:design-polish workflows:review \
   automation:self-learning automation:auto-apply automation:llm-digest automation:auto-harvest automation:auto-sync \
   automation:auto-merge automation:autofix board:board \
   guards-and-data:db-scan-guard guards-and-data:stale-reset-guard guards-and-data:pr-delivery-guard guards-and-data:data-retention configuration:configuration; do

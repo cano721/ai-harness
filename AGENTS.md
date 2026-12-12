@@ -4,7 +4,7 @@ Claude Code·Codex CLI 공용 플러그인 ai-harness의 원본 저장소다. `s
 
 ## Preflight
 
-1. 작업 유형을 고른다: 기능 → `/implement-feature`, 버그 → `/fix-bug`, 수정 전 원인 조사 → `/investigate`, 기존 화면 품질 개선 → `/design-polish`, 변경 검토 → `/review`. 단순 질문·탐색은 워크플로 없이 답한다.
+1. 작업 유형을 고른다: 기능 → `/implement-feature`, 버그 → `/fix-bug`, 기능도 버그도 아닌 저장소 변경(폴더 이동·규칙 문서 정리·설정 제거) → `/general`, 수정 전 원인 조사 → `/investigate`, 기존 화면 품질 개선 → `/design-polish`, 변경 검토 → `/review`. 단순 질문·탐색은 워크플로 없이 답한다. 바꾸는 파일이 1~2개이고 이동·삭제가 없고 규칙 문서가 아니면 `/general` 없이 직접 고쳐도 된다.
 2. 소스를 고치기 전에 `.ai-harness/docs/code-conventions.md`를 Read한다. 테스트를 쓰면 `.ai-harness/docs/testing.md`, 구조를 바꾸면 `.ai-harness/docs/architecture.md`, 사용자 화면(보드·리포트·기준 화면)을 바꾸면 `.ai-harness/docs/ui.md`와 `docs/design-system.md`도 Read한다.
 3. 기준 브랜치는 `develop`이다. 작업은 `origin/develop`에서 딴 작업 브랜치(가능하면 worktree)에서 한다. 사용자의 현재 체크아웃을 바꾸지 않는다.
 
@@ -18,6 +18,7 @@ Claude Code·Codex CLI 공용 플러그인 ai-harness의 원본 저장소다. `s
 |---|---|---|---|---|
 | `/implement-feature` | 프로젝트 로컬 | `.claude/commands/implement-feature.md` | `.agents/skills/implement-feature/` | `.ai-harness/workflows/implement-feature.md` + `feature-delivery-graph.json` |
 | `/fix-bug` | 프로젝트 로컬 | `.claude/commands/fix-bug.md` | `.agents/skills/fix-bug/` | `.ai-harness/workflows/fix-bug.md` + `bug-fix-graph.json` |
+| `/general` | 프로젝트 로컬 | `.claude/commands/general.md` | `.agents/skills/general/` | `.ai-harness/workflows/general.md` + `general-graph.json` |
 | `/investigate` | 프로젝트 로컬 | `.claude/commands/investigate.md` | `.agents/skills/investigate/` | `.ai-harness/workflows/investigate.md` + `investigate-graph.json` |
 | `/design-polish` | 프로젝트 로컬 | `.claude/commands/design-polish.md` | `.agents/skills/design-polish/` | `.ai-harness/workflows/design-polish.md` + `design-polish-graph.json` |
 | `/review` | 프로젝트 로컬 | `.claude/commands/review.md` | `.agents/skills/review/` | `.ai-harness/workflows/review.md` + `review-graph.json` |
@@ -25,7 +26,7 @@ Claude Code·Codex CLI 공용 플러그인 ai-harness의 원본 저장소다. `s
 | `/ai-harness:understand-change` | 플러그인 제공 스킬 | 플러그인 설치로 제공 | 플러그인 설치로 제공 | `.ai-harness/workflows/understand-change.md` (선택 정책) |
 | `/ai-harness:explain-for` | 플러그인 제공 스킬 | 플러그인 설치로 제공 | 플러그인 설치로 제공 | — |
 
-그래프 러너: `bash .ai-harness/workflows/workflow-driver.sh start --workflow feature|bug-fix|review|polish|investigate --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`. 승인 모드는 사용자 설정 `~/.ai-harness/config`의 `HM_APPROVAL_REPOS` > `HM_APPROVAL` > 기본 `human` 순으로 정한다. manifest의 기존 `approval`은 무시하며, 값이 있으면 러너가 개인 설정으로 옮기라는 안내를 남긴다.
+그래프 러너: `bash .ai-harness/workflows/workflow-driver.sh start --workflow feature|bug-fix|general|review|polish|investigate --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`. 승인 모드는 사용자 설정 `~/.ai-harness/config`의 `HM_APPROVAL_REPOS` > `HM_APPROVAL` > 기본 `human` 순으로 정한다. manifest의 기존 `approval`은 무시하며, 값이 있으면 러너가 개인 설정으로 옮기라는 안내를 남긴다.
 
 ## 페르소나
 
@@ -38,6 +39,7 @@ Claude Code·Codex CLI 공용 플러그인 ai-harness의 원본 저장소다. `s
 | developer | `scripts/**`·`skills/**`·`templates/**`·`agents/**`·`hooks/**`·`catalog/**`·`evals/**`·`docs/**`·README·CONTRIBUTING·`changelog.d/*.md`(CHANGELOG 조각) 등 | sonnet | gpt-5.6 · medium |
 | reviewer | 없음 (read-only) | opus | gpt-5.6 · high |
 | docs-updater | `.ai-harness/docs/**` | sonnet | gpt-5.6-terra · medium |
+| maintainer | `AGENTS.md`·`CLAUDE.md`·`.claude/settings.json`·`.ai-harness/agents/`·`.ai-harness/workflows/*.md`·관리 생성물이 아닌 프로젝트 스킬 | sonnet | gpt-5.6-terra · medium |
 
 TDD: test-engineer가 Red(실패 확인) → developer가 Green → Refactor. 위임은 독립적이고 범위가 좁은 작업에만 쓴다.
 

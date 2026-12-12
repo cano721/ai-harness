@@ -38,6 +38,13 @@
       "mode": "copy"
     },
     {
+      "path": ".ai-harness/workflows/general-graph.json",
+      "level": "standard",
+      "workflow": "general",
+      "source": "templates/general/references/general-graph.json",
+      "mode": "copy"
+    },
+    {
       "path": ".ai-harness/workflows/review-graph.json",
       "level": "standard",
       "workflow": "review",
@@ -83,6 +90,14 @@
       "integration": "codex",
       "workflow": "fix-bug",
       "source": "templates/fix-bug/SKILL.md",
+      "mode": "render"
+    },
+    {
+      "path": ".agents/skills/general/SKILL.md",
+      "level": "standard",
+      "integration": "codex",
+      "workflow": "general",
+      "source": "templates/general/SKILL.md",
       "mode": "render"
     },
     {
@@ -138,6 +153,15 @@
       "source": "templates/fix-bug/SKILL.md",
       "mode": "render",
       "argument_hint": "<버그 설명 또는 이슈 번호>"
+    },
+    {
+      "path": ".claude/commands/general.md",
+      "level": "standard",
+      "integration": "claude",
+      "workflow": "general",
+      "source": "templates/general/SKILL.md",
+      "mode": "render",
+      "argument_hint": "<옮기거나 정리하거나 제거할 대상>"
     },
     {
       "path": ".claude/commands/review.md",

@@ -88,7 +88,7 @@ stateDiagram-v2
 
 | 도구 | 실행 방식 |
 |---|---|
-| 그래프 러너 (Codex·Claude 공통) | 러너가 있으면 진입점이 대화 안에서 `start` → `revise` → 사용자가 `승인` 입력 → `resume`으로 그래프를 실행합니다(`HM_APPROVAL=auto`면 `start` 한 번으로 PR까지). 승인 전에 Bash를 쓰는 노드가 돈 실행(bug-fix 재현·review 검사·polish 측정·plan PRD 초안 등)은 대화의 `승인`을 받지 않고 터미널 `approve`로만 승인합니다(아래 [터미널 전용 승인](#terminal-only-approval)). 기능 개발·버그 수정·변경 검토가 같은 러너와 같은 게이트를 씁니다. 아래 [그래프 러너](#feature-driver)를 보세요. |
+| 그래프 러너 (Codex·Claude 공통) | 러너가 있으면 진입점이 대화 안에서 `start` → `revise` → 사용자가 `승인` 입력 → `resume`으로 그래프를 실행합니다(`HM_APPROVAL=auto`면 `start` 한 번으로 PR까지). 승인 전에 Bash를 쓰는 노드가 돈 실행(bug-fix 재현·review 검사·polish 측정·plan PRD 초안 등)은 대화의 `승인`을 받지 않고 터미널 `approve`로만 승인합니다(아래 [터미널 전용 승인](#terminal-only-approval)). 기능 개발·버그 수정·저장소 정리·변경 검토가 같은 러너와 같은 게이트를 씁니다. 아래 [그래프 러너](#feature-driver)를 보세요. |
 | 러너가 없을 때 | skill/command와 역할 agent(또는 단일 세션의 단계 경계)가 현재 세션에서 같은 그래프 계약을 따릅니다. |
 
 예전에 Claude용으로 생성하던 Dynamic Workflow 사본(`.claude/workflows/*.js`)은 러너와 다른 게이트로 같은 그래프를 실행해 더 만들지 않습니다. `/harness-init --sync`가 정리 대상(`retired`)으로 안내합니다.
@@ -97,7 +97,7 @@ stateDiagram-v2
 
 ### 그래프 러너: `workflow-driver.sh`
 
-러너 없이 세션이 그래프를 따르면 승인 여부는 모델이 대화를 읽고 판단하고, 검증은 작업 에이전트의 보고를 믿습니다. 러너는 그래프를 **모델 밖에서 실행**합니다. `--workflow feature|bug-fix|review|polish|investigate|release|plan`(기본 feature)로 실행할 그래프를 고르고(`release`는 `start --workflow release --version <x.y.z>` — 태그 방식 릴리스를 PR까지, 개인 단계 `merge`·`deploy`면 merge commit 병합·태그·기록까지. plan·publish는 모델 없이 러너가 합니다(#1027): plan은 origin 태그를 읽고 `origin/<source>`의 임시 detached worktree(끝나면 지움, 사용자 HEAD는 그대로)에서 `release_policy.version_cmd`(버전 파일 현재 값)·`bump_cmd`(`--version`이 없을 때 `major`·`minor`·`patch` — 최신 태그와 현재 값 중 큰 값에 적용)·`prepare_cmd` 미리 실행을 돌려, 같은 태그·최신 태그 이하·현재 값 이하·명령 실패(조각 형식 오류 등)면 근거와 함께 `plan_invalid`로 멈추고, 아니면 버전·근거·snapshot·바뀔 파일과 `release_policy.checks`·`final_checks`(+`--check`)를 `brief.md`에 씁니다. `bump_cmd`가 없고 `--version`도 없으면 `--version`을 안내하며 멈춥니다. publish는 릴리스 브랜치를 일반 push하고 `release_policy.base`로 PR을 열며, 열린 PR이 있으면 그것을 쓰고 그 PR이 다른 base를 향하면 사람에게 넘깁니다), 예전 경로 `implement-feature-driver.sh`는 `--workflow feature`로 넘기는 호환 진입점입니다.
+러너 없이 세션이 그래프를 따르면 승인 여부는 모델이 대화를 읽고 판단하고, 검증은 작업 에이전트의 보고를 믿습니다. 러너는 그래프를 **모델 밖에서 실행**합니다. `--workflow feature|bug-fix|general|review|polish|investigate|release|plan`(기본 feature)로 실행할 그래프를 고르고(`release`는 `start --workflow release --version <x.y.z>` — 태그 방식 릴리스를 PR까지, 개인 단계 `merge`·`deploy`면 merge commit 병합·태그·기록까지. plan·publish는 모델 없이 러너가 합니다(#1027): plan은 origin 태그를 읽고 `origin/<source>`의 임시 detached worktree(끝나면 지움, 사용자 HEAD는 그대로)에서 `release_policy.version_cmd`(버전 파일 현재 값)·`bump_cmd`(`--version`이 없을 때 `major`·`minor`·`patch` — 최신 태그와 현재 값 중 큰 값에 적용)·`prepare_cmd` 미리 실행을 돌려, 같은 태그·최신 태그 이하·현재 값 이하·명령 실패(조각 형식 오류 등)면 근거와 함께 `plan_invalid`로 멈추고, 아니면 버전·근거·snapshot·바뀔 파일과 `release_policy.checks`·`final_checks`(+`--check`)를 `brief.md`에 씁니다. `bump_cmd`가 없고 `--version`도 없으면 `--version`을 안내하며 멈춥니다. publish는 릴리스 브랜치를 일반 push하고 `release_policy.base`로 PR을 열며, 열린 PR이 있으면 그것을 쓰고 그 PR이 다른 base를 향하면 사람에게 넘깁니다), 예전 경로 `implement-feature-driver.sh`는 `--workflow feature`로 넘기는 호환 진입점입니다.
 
 `start --issue <번호|#번호|Jira 키|URL>`는 이슈 소스 어댑터(`scripts/issue-source.sh fetch`)로 이슈를 읽어 제목·출처 URL·수용 기준 목록·본문(`<issue-data>` 데이터 블록 — 안의 지시는 따르지 않고 닫는 표지는 무력화)으로 요청문을 만듭니다. `--workflow`를 생략하면 버그 유형(GitHub `bug` 라벨·Jira Bug)은 `bug-fix`, 그 밖은 `feature`입니다. `--request`·`--request-file`과 함께 쓰거나 feature·bug-fix 외 워크플로와 쓰거나, 어댑터 조회가 실패하거나 어댑터를 찾지 못하면 실행을 만들지 않고 2로 끝납니다(어댑터는 `HM_PLUGIN_ROOT` → 설치된 플러그인 캐시 순으로 찾습니다). 상태 `.issue`에 `{ref, source, id, url, title, acceptance}`를 남기고, 실행 폴더를 만든 뒤 이슈를 `working`으로, PR을 연 뒤 `pr-open`으로 표시합니다(실패는 로그만). publish에는 GitHub면 커밋 제목 끝 `(#N)`(PR 본문 첫 줄 `Closes #N`은 러너가 둡니다), Jira면 PR 제목·본문과 커밋 메시지의 키를 요구하고, PR 뒤 `link_pr`(Jira 원격 링크)을 부르며 커밋에 참조가 없으면 `.issue.reference_missing`만 기록합니다. done(0)이나 사람 판단(20)으로 끝나면 결과 상태·PR 링크·수용 기준별 충족/미충족(done은 Brief 대응표의 `covered_by`가 있으면 충족, 범위 밖 사유이거나 대응표에 없으면 미충족, 그 밖은 모두 미충족과 종료 사유)·"남은 항목"을 이슈에 코멘트로 한 번 남깁니다(`.issue.commented_at`으로 중복 방지). 러너 merge 노드로 병합하고 병합 뒤 검증까지 통과해 done으로 끝나면, 코멘트 뒤 이슈를 `done`으로 바꾸고 어댑터 `close`로 닫습니다 — 기본이 아닌 브랜치(`develop` 등) 병합은 `Closes #N`이 닫지 않기 때문입니다. 이미 닫힌 이슈는 성공으로 보고, 닫기를 지원하지 않는 출처(Jira·command, 어댑터 exit 5)는 `done` 라벨만 남깁니다. 두 경우 모두 `.issue.closed_at`으로 다시 닫지 않으며, 그 밖 실패는 progress.log에 한 줄만 남기고 런 결과는 바꾸지 않습니다(#998). 대조는 공백만 정규화한 완전 일치이므로, Brief 프롬프트는 이슈 수용 기준마다 원문 그대로인 대응표 행을 요구하고(세부 행 추가는 허용) brief 노드는 승인 모드와 상관없이 원문 행이 없는 기준이 있으면 빠진 기준을 피드백으로 Brief를 다시 쓰게 하며, 다시 쓰기 한도(`max_brief_rewrites`)를 넘으면 `incomplete`로 끝냅니다(#828). 수용 기준이 없는 이슈는 대화형이면 `warning: issue <ref> has no acceptance criteria`를 내고 계속하며, 무인 실행(`HM_INTERNAL_SESSION=1`)은 실행을 만들지 않고 `skipped: …`을 출력한 뒤 0으로 끝납니다. feature·bug-fix의 `--request`·`--request-file`에 같은 저장소 이슈 참조(맨 앞의 `#N` 또는 GitHub 이슈 URL 하나)가 있으면 같은 fetch로 본문을 읽어, `요청 원문:` 아래 원래 문장 뒤에 위와 같은 이슈 요청문을 붙여 discover·Brief에 넣습니다(#967). 상태는 `.issue`가 아니라 `.request_issue`에 남고, 수용 기준 원문 복사 지시·원문 누락 거부는 `--issue`와 같지만 이슈 쓰기(상태 라벨·결과 코멘트)는 하지 않습니다. 이슈 소스가 없거나 github가 아니거나 URL이 다른 저장소면 같은 저장소 이슈인지 판정할 수 없어 읽지 않고 stderr에 `request mentions <ref>: not read (<이유>)`를 남긴 채 요청문 그대로 진행합니다. 읽을 대상인데 조회가 실패하면 `start --request <ref>: cannot read the issue (adapter exit N): <이유>`와 함께 실행을 만들지 않고 2로 끝납니다. 플러그인 수동 진입 [`/ai-harness:issue <id>…`](skills.md)가 이슈마다 worktree를 만들고 러너를 분리해 띄워 `wait`로 기다리며 여러 이슈를 차례로 처리합니다.
 
@@ -129,6 +129,7 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 |---|---|
 | `feature` | discover → brief → approval → deliver → review(러너가 검증 명령 실행) ⇄ repair → behavior_review → ui_review → (interrogate, 선택) → publish → remote_ci. behavior_review는 Brief에 `behavior_checks`가 있을 때만, ui_review는 `ui_scenarios`가 있을 때만 거치고, interrogate는 켜졌을 때만 거칩니다 |
 | `bug-fix` | triage → reproduce → brief → approval → regression → fix → verify(러너가 검증 명령 실행) → review ⇄ repair → behavior_review → ui_review → (interrogate, 선택) → publish → remote_ci(behavior_review·ui_review는 feature와 같이 해당할 때만). reproduce는 명령을 실행할 수 있지만 작업 트리를 바꾸면 멈추고, 메모·로그는 실행 디렉터리의 `reproduce/`에 남깁니다. 재현도 안전한 관측 계획도 없으면(근거 없는 "재현됨" 포함) 승인 전에 사람에게 넘깁니다. fix가 아무것도 바꾸지 않으면 `fix changed nothing`으로 멈추지만(이때 fix가 근거와 함께 낸 "이미 해결됨" 판정은 state `.resolution`에 남깁니다 — feature deliver도 같습니다, #850), 승인된 Brief의 `cause_location`이 `tests`이고 regression 노드가 바꾼 경로가 모두 `tests/**` 안이면 원인이 이미 고쳐진 것으로 보고 verify로 넘어갑니다(state `.fix_skipped`·progress.log `fix skipped: cause fixed in regression`) |
+| `general` | discover(옮기거나 지울 이름 목록 → 러너가 `git grep`으로 참조 전수표) → brief → approval → deliver → verify(러너가 검증 명령과 잔존 참조 검사 실행) → review ⇄ repair → ui_review → publish → remote_ci(ui_review는 `ui_scenarios`가 있을 때만). 새 동작이나 결함 수정이 섞인 요청은 승인 모드와 상관없이 brief에서 멈추고(exit 20) `feature`·`bug-fix` 시작 명령을 냅니다. `--issue`는 받지 않습니다 |
 | `review` | scope(검토 기준 커밋·검증 명령) → inspect → classify → done. blocking finding이 있으면 수리 범위(finding·검증 명령)를 보여 주고 멈춥니다(exit 10). 사용자가 대화에 `승인`을 입력하면(또는 `HM_APPROVAL=auto`) repair → verify → re_review ⇄ repair로 이어 가고, 수리는 커밋하지 않고 작업 트리에 남깁니다. scope는 검증 명령마다 출처 문서(`source`, 저장소 루트 기준 경로)를 내고, 러너는 검토 기준(`diff_base`) 쪽의 같은 문서에 독립된 명령(줄 또는 인라인 백틱 구간과 완전 일치)으로 이미 있던 명령과 `--check` 명령만 실행합니다. 검토 대상 브랜치가 추가한 명령·출처가 비었거나 저장소 밖을 가리키는 명령·기준에 없는 문서의 명령은 승인 모드와 상관없이 실행하지 않고, 수리 동의 화면과 최종 보고에 "검토 대상 브랜치가 추가한 검사 명령(실행 안 함)"으로 남깁니다. 실행 목록이 비면 지금처럼 진행하고 그 사실을 보고에 남깁니다(#895). 동의는 보여 준 finding에 묶여, 재검토·화면 검증에서 범위 밖 finding이 나오면 그 finding을 보여 주고 다시 묻습니다. 검증 실패로 다시 수리할 때 repair는 동의한 finding과 그것을 고치다 생긴 검사 실패만 고치고, 동의 범위 밖 실패는 출력에 보고만 합니다(#896). 수리하지 않으려면 `decline [--run <id>] [--reason "<사유>"]` — 수리 없이 그때까지의 finding을 `unresolved.json`에 남기고 사유와 함께 `user_decision`(exit 20)으로 끝납니다. 터미널이 필요 없어 [터미널 전용 승인](#terminal-only-approval) 실행에서도 쓰고, 수리 동의 대기가 아닌 실행에는 상태를 바꾸지 않고 exit 2입니다. 화면 검토 노드(`ui_review`)가 없는 옛 review 그래프에서 화면 파일이 바뀌면 화면을 검토하지 않았다는 review용 문구로 `user_decision`에 끝납니다. 제품 판단이 필요한 finding은 바로 `user_decision`. 개인 단계가 `merge`·`deploy`이고 검토 대상이 현재 작업 브랜치면 통과 뒤 publish → remote_ci → merge → post_merge_verify로 이어 갑니다([review 전달](#review-delivery)) |
 
 | 그래프 개념 | 러너가 하는 일 |
@@ -198,7 +199,7 @@ deliver 중에 Brief가 요청의 조건을 빠뜨린 것을 알면 `revise --fe
 |---|---|
 | 병합 조건 | 원격 CI 뒤 `merge` 노드에서 **러너가** PR 호스트(GitHub `gh`, Bitbucket Cloud REST — `ATLASSIAN_USER`·`BITBUCKET_API_TOKEN`)에서 PR 상태를 직접 읽어 판정합니다. 모델의 보고로 판정하지 않습니다. PR이 이 저장소(origin)의 것이고, 이 실행이 push한 브랜치에서 `base`로 향하는지 먼저 확인합니다. 조건은 **저장소 호스트 규칙**입니다: 기준 브랜치 보호에 필수 승인이 있으면 작성자·봇이 아닌 쓰기 권한 있는 리뷰어가 **지금 head에** 남긴 승인 그 수만큼(Bitbucket은 승인이 커밋에 묶이지 않아 마지막 push 뒤에 참여한 승인만), 필수 체크가 있으면 remote_ci 노드의 결과와 호스트가 보고한 head의 체크가 모두 통과("CI 없음"은 통과 아님). 보호가 없으면 승인 없이 병합합니다. 충돌 없음·draft 아님·리뷰어의 변경 요청 없음은 항상 봅니다 |
 | 대기·막힘 | 충돌 계산 중은 약 2분(15초 간격) 동안 다시 묻고, 그래도 판정이 없거나 승인 대기·draft이면 exit 30으로 멈추고 `resume`이 다시 봅니다. 변경 요청·PR 닫힘·head 이동·호스트를 읽지 못함·병합 실패, 병합 직전 되돌림 검사(base를 새로 가져와 push한 head가 base의 최근 변경을 옛 내용으로 되돌리거나 다른 이슈의 changelog 조각을 지웠는지)에 걸림은 `merge_blocked` → `user_decision`(exit 20, 파일 목록은 `.merge.blocked`). 사람이 먼저 병합했으면 그 병합 커밋으로 검증을 이어 갑니다 |
-| 기준 브랜치 충돌 (`sync_base`) | 막힘이 기준 브랜치와의 **충돌뿐**이면 사람에게 넘기지 않고 `sync_base` 노드로 갑니다(feature·bug-fix 그래프). 러너가 최신 `origin/<base>`를 일반 merge로 들이고, 충돌이 나면 에이전트 세션이 양쪽 의도를 살려 충돌만 풉니다(커밋·push는 하지 않음). 러너가 충돌 표식이 남지 않았는지 확인해 merge 커밋을 만들고, 런의 검사(`checks`·`final_checks` — 원격 CI가 최종 관문인 런은 `checks`만)를 다시 통과해야 일반 push(fast-forward)한 뒤 `remote_ci` → `merge`를 다시 거칩니다 — 새 head의 승인·CI를 다시 요구합니다. 원격 CI를 기다리는 동안 바깥에서 들어온 기준 브랜치 병합 커밋 하나(GitHub "Update branch" 등)도 같은 경로로 받습니다. 반복 한도(그래프 `limits.max_base_syncs`, 기본 3)를 넘기거나, 풀지 못한 충돌(병합은 abort)이나 검사 실패(push하지 않음)가 남으면 `user_decision`입니다. 충돌과 다른 막힘이 같이 있으면 동기화하지 않고 사람에게 넘깁니다. rebase·force push·기준 브랜치 push는 하지 않습니다 |
+| 기준 브랜치 충돌 (`sync_base`) | 막힘이 기준 브랜치와의 **충돌뿐**이면 사람에게 넘기지 않고 `sync_base` 노드로 갑니다(feature·bug-fix·general 그래프). 러너가 최신 `origin/<base>`를 일반 merge로 들이고, 충돌이 나면 에이전트 세션이 양쪽 의도를 살려 충돌만 풉니다(커밋·push는 하지 않음). 러너가 충돌 표식이 남지 않았는지 확인해 merge 커밋을 만들고, 런의 검사(`checks`·`final_checks` — 원격 CI가 최종 관문인 런은 `checks`만)를 다시 통과해야 일반 push(fast-forward)한 뒤 `remote_ci` → `merge`를 다시 거칩니다 — 새 head의 승인·CI를 다시 요구합니다. 원격 CI를 기다리는 동안 바깥에서 들어온 기준 브랜치 병합 커밋 하나(GitHub "Update branch" 등)도 같은 경로로 받습니다. 반복 한도(그래프 `limits.max_base_syncs`, 기본 3)를 넘기거나, 풀지 못한 충돌(병합은 abort)이나 검사 실패(push하지 않음)가 남으면 `user_decision`입니다. 충돌과 다른 막힘이 같이 있으면 동기화하지 않고 사람에게 넘깁니다. rebase·force push·기준 브랜치 push는 하지 않습니다 |
 | 병합 | 모든 조건이 맞으면 리뷰하고 push한 head를 고정해(`gh pr merge --match-head-commit`) 저장소의 방식으로 병합합니다 — GitHub는 저장소가 허용한 방식 중 squash → merge → rebase 순(허용 방식을 읽지 못하면 사람에게), Bitbucket은 저장소 기본 전략. Bitbucket merge API는 head를 고정할 수 없어 판정 직전에 head를 다시 읽는 것으로 대신합니다 |
 | 병합 후 검증 | `target_ci`(병합 커밋의 원격 CI) → `deploy`(`deploy_check_cmd`가 0이면 배포됨, `deploy_timeout_minutes` 안에 안 보이면 사람에게) → `smoke`(`smoke_cmd`, 실패하면 한 번 더) → `monitor`(이 실행이 고친 운영 에러 — `start --monitor-error <파일>` — 를 병합된 PR과 함께 [`/autofix`](automation.md#autofix) 재발 추적에 올림. 재발 판정은 관찰 창이 길어 `/autofix`의 정기 검증이 이어 하고, 고친 에러가 없는 실행은 건너뜀). 명령은 저장소 루트에서 `HM_MERGE_COMMIT`·`HM_BASE_BRANCH`·`HM_PR_URL`과 함께 실행됩니다. 끝난 단계는 `resume`에서 다시 하지 않습니다 |
 | 병합 커밋 CI 대기 (`HM_TARGET_CI`) | 개인 설정 `HM_TARGET_CI`(`wait` 기본 · `notify`, 저장소별 `HM_TARGET_CI_REPOS`가 우선, 그 밖의 값이면 `start`가 exit 2)를 시작 때 `policy.merge.target_ci`로 고정합니다. `wait`는 위처럼 끝날 때까지 기다리고 진행 중이면 `30`입니다. `notify`는 **기다리지 않고 한 번만 읽습니다**: `passed`·`none`은 통과, `failed`·`unverified`는 되돌리기 안내와 함께 `user_decision`, 진행 중이면 `target_ci`를 `tracked`로 두고 분리 감시(`workflow-driver.sh watch-target-ci`, pid는 `post_merge.target_ci.watcher`)를 띄운 뒤 다음 단계로 가서 `done`으로 끝납니다. 감시는 병합 커밋 CI를 기다려 결과를 `post_merge.target_ci`에 남기고, 실패·미확인이면 progress.log `ALERT:` 줄(되돌리기 안내 포함)과 상태 `alerts`에 남깁니다. 실패(`failed`)는 사람 알림 대신 이슈 소스 어댑터(`issue-source.sh create`, GitHub)로 고칠 이슈를 엽니다 — 병합 커밋·기준 브랜치·PR·요약·되돌리기 안내·수용 기준을 담고 [이슈 감시 큐](automation.md) auto 라벨과 `priority_labels` 첫 라벨을 붙여 큐가 먼저 처리하게 하며, 같은 병합 커밋으로는 하나만 열고 주소를 alert의 `issue`에 남깁니다(#1070). 이슈를 열지 못했거나(어댑터 없음·Jira·command 출처·실패) 미확인이면 데스크톱 알림(macOS `osascript`, Linux `notify-send`가 있을 때만, `HM_DESKTOP_NOTIFY=0`이면 끔)으로 알립니다. 끝난 런의 status는 바꾸지 않고, 되돌리지 않습니다. 감시는 런과 다른 프로세스 그룹이라 `stop`이 끄지 않습니다 — 끄려면 기록된 pid만 `kill <pid>`로 끕니다 |
@@ -295,6 +296,38 @@ stateDiagram-v2
 5. **PR** — 기능 개발과 같이 `git_policy`대로 커밋·push·PR을 합니다.
 
 생성에 쓰는 [버그 수정 템플릿의 그래프 계약](../templates/fix-bug/references/bug-fix-graph.json)은 프로젝트 생성 시 `.ai-harness/workflows/bug-fix-graph.json`으로 복사됩니다. 러너가 있으면 `workflow-driver.sh --workflow bug-fix`로 실행하고, 없으면 같은 흐름을 현재 세션에서 수행합니다. `/investigate`의 조사 보고를 받으면(러너는 `--investigation <보고 파일>`) triage·reproduce를 다시 하지 않고 brief부터 시작합니다. 러너는 프로젝트 그래프에 그 전이(`investigation_report_provided`)가 있을 때만 건너뛰고, sync 전 그래프에서는 보고를 입력으로 두 단계를 다시 돕니다.
+
+<a id="general"></a>
+
+## 저장소 정리 흐름: `/general`
+
+폴더 이동, 규칙 문서 정리, 설정 제거처럼 새 기능도 결함 수정도 아닌 저장소 변경을 다루는 프로젝트 로컬 Skill/command입니다. `standard` 초기화가 코드 저장소와 기획 저장소 모두에 만듭니다. 바꾸는 파일이 1~2개이고 이동·삭제가 없고 규칙 문서도 아니면 워크플로 없이 직접 고쳐도 됩니다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> discover
+    discover --> brief: 대상 목록과 참조 전수표
+    brief --> approval
+    brief --> user_decision: 새 동작·결함 수정이 섞임
+    approval --> brief: 범위 변경 또는 미승인
+    approval --> deliver: 명시적 승인 또는 HM_APPROVAL auto
+    deliver --> verify
+    verify --> review: 필수 검증 통과
+    verify --> repair: 검증 실패 또는 옛 참조가 남음
+    review --> publish: blocking finding 없음
+    review --> repair: blocking finding 있음
+    repair --> verify
+    repair --> user_decision: 그래프 수리 한도 도달·제품·환경 판단
+    publish --> done: git_policy대로 커밋·push·PR
+```
+
+1. **참조 전수표** — 모델은 옮기거나 지우거나 이름을 바꿀 대상만 냅니다. 러너가 대상마다 저장소 전체(추적 파일과 무시되지 않은 새 파일)를 찾아 `파일:줄` 표를 Brief에 싣고, 하네스 관리 파일에는 표시를 붙입니다.
+2. **라우팅** — 요청에 새 동작이나 결함 수정이 조금이라도 섞이면 요청 전체를 돌려보냅니다. 파일도 커밋도 바뀌지 않습니다.
+3. **담당** — `Change Brief`는 경로마다 담당 페르소나와 관리자 검토 필요 여부를 적습니다. 규칙 문서·저장소 구조·도구 설정은 `maintainer`가 맡고, 담당이 없는 경로는 사람에게 묻습니다.
+4. **잔존 참조 검사** — 러너가 대상마다 검사 명령을 만들어 필수 검증에 넣습니다. 이유를 적어 승인받은 파일만 빠지고, 다른 곳에 옛 이름이 남으면 `파일:줄`을 내고 실패합니다. `skills/foo` → `catalog/skills/foo`처럼 새 이름이 옛 이름을 포함하는 경우는 남은 것으로 치지 않습니다. 예외는 파일 경로 단위이고 줄 단위 예외는 없습니다.
+5. **검토와 PR** — 검사가 통과해도 reviewer 판정을 거쳐야 publish합니다. 새 동작이 섞였거나 표에 없는 이동·삭제, 담당 범위 밖 수정, 관리 파일 직접 수정이 있으면 막습니다.
+
+[저장소 정리 그래프 계약](../templates/general/references/general-graph.json)은 `.ai-harness/workflows/general-graph.json`으로 복사됩니다. 러너가 있으면 `workflow-driver.sh start --workflow general --request "<요청>"`으로 실행하고, 없으면 같은 흐름을 현재 세션에서 수행합니다.
 
 <a id="investigate"></a>
 
@@ -455,5 +488,6 @@ stateDiagram-v2
 | test-engineer | `gpt-5.6-terra` / medium | Sonnet | 재현과 테스트 추가 |
 | developer | `gpt-5.6` / medium | Sonnet | 구현과 수정 |
 | reviewer | `gpt-5.6` / high | Opus | 보안·데이터·설계 검토 |
+| maintainer | `gpt-5.6-terra` / medium | Sonnet | 규칙 문서·저장소 구조·도구 설정 변경 |
 
 계정 또는 조직 정책상 모델을 쓸 수 없으면 임의로 다른 모델을 고르지 않고 대체 후보를 안내합니다. 보안, 데이터 마이그레이션, 복잡한 장애 분석은 가벼운 역할에 위임하지 않습니다.

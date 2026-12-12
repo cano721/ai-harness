@@ -66,6 +66,7 @@ board-status-refresh
 workflow-feature-revise
 workflow-publish-ui-unverified
 workflow-behavior-review
+workflow-general
 workflow-release-develop-conflict
 workflow-polish
 workflow-merge-tci
