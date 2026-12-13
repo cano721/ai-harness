@@ -359,6 +359,8 @@ case "$node:$scenario" in
   # UX 라이팅 점검(#1005): uxw_clean*은 규칙을 지킨 백엔드 메시지, 그 밖의 uxw_*는 금지 표현(실패하였습니다)을 넣고 repair가 고친다.
   deliver:uxw_clean*) mkdir -p src/main/resources; echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
   deliver:uxw_*) mkdir -p src/main/resources; echo 'error.save=저장에 실패하였습니다' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
+  # base 대비 비교·repair 범위 가드(#950): bc_*는 FAKE_DELIVER_SH·FAKE_REPAIR_SH 셸이 작업·수리한다.
+  deliver:bc_*) bash -c "${FAKE_DELIVER_SH:-true}"; printf 'delivered\n' >"$out" ;;
   deliver:gen_*) bash -c "${FAKE_DELIVER_SH:-true}"; jq -n '{summary:"delivered", already_resolved:false, resolution_evidence:{refs:[], checks:[]}}' >"$out" ;;
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:policy_mismatch) echo daily_limit=10 >limit.txt; printf 'repaired\n' >"$out" ;;
@@ -367,7 +369,7 @@ case "$node:$scenario" in
     if [[ ! -f "$FAKE_LOG.repair_failed" ]]; then touch "$FAKE_LOG.repair_failed"; exit 1; fi
     echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   repair:uxw_*) echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'repaired\n' >"$out" ;;
-  repair:gen_*) bash -c "${FAKE_REPAIR_SH:-true}"; printf 'repaired\n' >"$out" ;;
+  repair:gen_*|repair:bc_*) bash -c "${FAKE_REPAIR_SH:-true}"; printf 'repaired\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
   #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다. FAKE_PUBLISH_MILESTONE은 milestone 값(기본 빈 값)이다.
