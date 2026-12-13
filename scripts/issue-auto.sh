@@ -7,7 +7,8 @@
 #   queued → working(러너) → pr-open(러너) → needs-review(사람 리뷰·병합 대기) → done(PR 병합) | failed(PR 닫힘)
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
 # 연결 오류 재시도(#1120): 이슈 어댑터 연결 실패(런 없는 exit 2 + 'cannot read the issue (adapter exit 3)' + 연결 문구)·stale revert 확인용
-#   fetch 실패(PR 없는 exit 20 + state .publish.revert_check.error)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
+#   fetch 실패(PR 없는 exit 20 + state .publish.revert_check.error)·러너 재시도 뒤에도 남은 publish GitHub 일시 오류(PR 없는 exit 20 +
+#   .publish.transient, #926)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
 #   되돌리고 retry_after(HM_ISSUE_AUTO_NET_RETRY_MINUTES, 기본 30분)가 지난 회차에 새 clone·새 런으로 다시 한다. 코멘트는 달지 않고 오늘 시작 수에 세지 않는다.
 #   HM_ISSUE_AUTO_NET_RETRY_MAX(기본 3, 0이면 끔)번 되돌린 뒤 또 연결 오류면 failed(network_retry_exhausted)다. harness:retry는 횟수를 0부터 다시 센다.
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
@@ -1563,10 +1564,25 @@ exit10_outcome() {
     *) next=failed reason="runner_exit_10" ;;
   esac
 }
-decision_text() { # $1=exit $2=run id
-  local what="사람의 판단이 필요해 멈췄습니다"
+# 멈춘 사유와 구분(#1156): 러너 state의 첫 finding을 사유로 보이고, 기계적으로 다시 확인할 수 있는 것(publish 실패·증거 기록 빈틈)이
+# 재확인·재시도 뒤에도 남았는지(자동 확인 실패), 러너가 확인할 수 없는 판단인지(결정 필요)를 나눈다. 홈 폴더 경로는 ~로 줄인다.
+decision_reason() { # $1=state file → "사유\037구분" (state가 없으면 빈 값)
+  [[ -n "$1" && -f "$1" ]] || return 0
+  jq -r --arg h "$HOME" '[((.findings // [])[0] // .behavior_review.summary // .message // "" | tostring
+      | gsub("[\r\n\u001f]+"; " ") | (if $h == "" then . else split($h) | join("~") end) | .[0:300]),
+    (if ((.publish.problems // []) | length) > 0 then "자동 확인 실패 — 러너가 재시도한 뒤에도 게시(push·PR)가 실패했습니다. 결정할 내용이 아니라 인증·권한·원격 상태를 고친 뒤 retry 하면 됩니다"
+     elif .behavior_review.status == "unverified" and ((.behavior_review.summary // "") | startswith("reported verified without")) then
+       "자동 확인 실패 — 동작 검증은 verified로 보고됐지만 러너가 다시 물은 뒤에도 증거 기록에 빈틈이 남았습니다. 증거 폴더를 확인한 뒤 retry 하면 됩니다"
+     else "결정 필요 — 러너가 기계적으로 다시 확인할 수 없는 판단입니다" end)] | join("\u001f")' "$1" 2>/dev/null || true
+}
+decision_text() { # $1=exit $2=run id [$3=state file]
+  local what="사람의 판단이 필요해 멈췄습니다" why="" kind=""
   [[ "$1" != 10 ]] || what="Brief 승인을 기다리며 멈췄습니다"
-  printf '%s\n' "ai-harness 이슈 감시 큐: 러너가 $what(종료 코드 $1)." "" "- 런 ID: ${2:-(없음)}" "" \
+  [[ "$1" == 10 ]] || IFS=$'\037' read -r why kind <<<"$(decision_reason "${3:-}")"
+  printf '%s\n' "ai-harness 이슈 감시 큐: 러너가 $what(종료 코드 $1)." ""
+  [[ -z "$why" ]] || printf '%s\n' "- 멈춘 이유: $why"
+  [[ -z "$kind" ]] || printf '%s\n' "- 구분: $kind"
+  printf '%s\n' "- 런 ID: ${2:-(없음)}" "" \
     "이 런을 실행한 기기에서 \`/ai-harness:issue status\`로 작업 clone을 확인하고 \`workflow-driver.sh status --run ${2:-<id>}\`로 내용을 본 뒤 \`resume --run ${2:-<id>}\`(승인 대기면 \`approve\`)로 이어 갑니다." "" \
     "원인을 기준 브랜치에서 고친 뒤 \`${PREFIX}retry\` 라벨을 붙이면 최신 기준 브랜치의 새 clone에서 새 런으로 다시 처리하고, 남은 clone은 정리합니다."
 }
@@ -1575,7 +1591,7 @@ command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
   local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" rec_rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
-  local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err=""
+  local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
   local account_home="" auth_tried="" expired_home="" switch_home=""
   local -a args=() acct_env=()
@@ -1751,9 +1767,10 @@ command_worker() {
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
     # 상태·PR·stale revert 확인 오류·resolution을 jq 한 번으로(#1063).
-    IFS=$'\037' read -r rstatus pr revert_err resolution <<<"$(jq -r '[(.status // "" | tostring),
+    IFS=$'\037' read -r rstatus pr revert_err pub_transient resolution <<<"$(jq -r '[(.status // "" | tostring),
       (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
       (.publish.revert_check.error? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
+      (.publish.transient? == true | tostring),
       (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
@@ -1767,6 +1784,9 @@ command_worker() {
         net_cause=adapter_unreachable
       elif [[ "$rc" == 20 && -z "$pr" && -n "$revert_err" ]]; then
         net_cause=revert_fetch_failed
+      elif [[ "$rc" == 20 && -z "$pr" && "$pub_transient" == true ]]; then
+        # 러너가 재시도한 뒤에도 남은 GitHub 일시 오류로 publish가 실패했다(#926) — 사람의 결정이 아니라 다시 해 볼 일이다.
+        net_cause=publish_transient
       fi
     fi
   fi
@@ -1841,7 +1861,7 @@ command_worker() {
       if [[ "$reason" == decision_rejected ]]; then
         log_event "$project" decision_rejected "$key" "$(jq -cn --arg id "$RUNNER_ID" --arg e "$(tail -n 5 "$log_file" 2>/dev/null | head -c 600)" '{runner_run:$id, error:$e}')"
       elif [[ "$rc" != 10 || "$rstatus" != waiting_decision ]]; then
-        post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID")"
+        post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID" "$st_file")"
       fi
       outcome=needs_decision
       ;;

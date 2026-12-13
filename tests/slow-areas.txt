@@ -80,6 +80,7 @@ workflow-merge-unreadable
 workflow-feature-auto-approval
 workflow-feature-guards
 workflow-feature-repeat-signature
+workflow-feature-base-compare
 workflow-merge-deploy
 workflow-merge-pending
 design

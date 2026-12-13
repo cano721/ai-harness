@@ -104,7 +104,7 @@ if [[ "${1:-}" == api ]]; then
   exit 0
 fi
 # 러너 publish(#309)의 PR 조회·생성. 만든 PR URL은 $FAKE_LOG.pr-created에 남겨 다음 조회(repair 뒤 재publish)가 찾는다.
-#   FAKE_GH_OPEN_PR=<url>: 처음부터 열린 PR이 있다. FAKE_GH_AUTH_FAIL=list|create: 그 호출이 401로 실패한다.
+#   FAKE_GH_OPEN_PR=<url>: 처음부터 열린 PR이 있다. FAKE_GH_AUTH_FAIL=list|create: 그 호출이 401로 실패한다. FAKE_GH_TRANSIENT는 pr create 절 참고.
 #   FAKE_PR_URL=<url>: 만든 PR URL(기본은 시나리오별). pub_no_url 시나리오는 생성이 성공하지만 URL을 내지 않는다.
 #   pr create의 본문 파일 내용은 $FAKE_LOG.pr-body에 복사하고 --base 값은 $FAKE_LOG.pr-base에 남긴다(#957).
 #   PR 대상(baseRefName): pr list --json …baseRefName…과 pr view --json baseRefName은 FAKE_GH_PR_BASE(기본: 기록된 --base, 없으면 develop)를 답한다.
@@ -147,6 +147,17 @@ if [[ "${1:-} ${2:-}" == "pr create" ]]; then
       || { echo "could not add to milestone '$milestone': '$milestone' not found" >&2; exit 1; }
   fi
   [[ "${FAKE_GH_AUTH_FAIL:-}" != create ]] || gh_401
+  # FAKE_GH_TRANSIENT=N(#926): 처음 N번의 pr create가 GitHub GraphQL 일시 오류로 실패한다.
+  #   FAKE_GH_TRANSIENT_CREATED=1이면 실패한 호출도 PR은 만든다(오류 응답 뒤 PR이 생긴 경우) — 다음 pr list가 찾는다.
+  if [[ -n "${FAKE_GH_TRANSIENT:-}" ]]; then
+    tn="$(cat "$FAKE_LOG.transient-n" 2>/dev/null || echo 0)"
+    if (( tn < FAKE_GH_TRANSIENT )); then
+      echo $((tn + 1)) >"$FAKE_LOG.transient-n"
+      [[ -z "${FAKE_GH_TRANSIENT_CREATED:-}" ]] || printf '%s\n' "${FAKE_PR_URL:-https://github.com/acme/app/pull/7}" >"$FAKE_LOG.pr-created"
+      echo "GraphQL: Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug. (createPullRequest)" >&2
+      exit 1
+    fi
+  fi
   [[ "$scenario" != pub_no_url ]] || exit 0
   case "$scenario" in
     dl_bb_*|bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
