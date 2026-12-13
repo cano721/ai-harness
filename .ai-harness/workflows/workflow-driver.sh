@@ -1014,10 +1014,11 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
 # MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
 # MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
+# MAX_REMOTE_CI_RERUNS(limits.max_remote_ci_reruns // 2): 원격 CI 환경 실패를 push한 head마다 다시 돌리는 한도(#1149).
 # MAX_BEHAVIOR_EVIDENCE_RETRIES(limits.max_behavior_evidence_retries // 1): behavior_review가 없는 증거 경로를 적었을 때 같은 시도에서 다시 묻는 한도(#1153).
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
-      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2),
+      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2), (.limits.max_remote_ci_reruns // 2),
       (.limits.max_behavior_evidence_retries // 1)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
@@ -1027,10 +1028,10 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
-while IFS=$'\037' read -r kind a b c d e f g h i; do
+while IFS=$'\037' read -r kind a b c d e f g h i j; do
   case "$kind" in
     L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h"
-       MAX_BEHAVIOR_EVIDENCE_RETRIES="$i" ;;
+       MAX_REMOTE_CI_RERUNS="$i" MAX_BEHAVIOR_EVIDENCE_RETRIES="$j" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -1260,6 +1261,7 @@ decide_resume() {
 # 판정은 모델 없이 결정적으로 한다 — done이면 승인된 Brief acceptance_map에서 같은 기준(공백 정규화)의 covered_by가 있을 때만 충족,
 # done이 아니면 모두 미충족이다. scripts/issue-auto.sh issue_acceptance()와 같은 규칙이다. 기준마다 원문 행이 있는지는
 # brief 노드의 issue_acceptance_gap()이 승인 전에 강제한다(#828). 실패해도 log만 남기고 종료 코드는 바꾸지 않는다.
+# 원격 CI 환경 실패(.remote_ci.environment_failure, #1149)로 멈춘 런은 실패 원문을 코드 블록으로 붙인다.
 issue_comment() { # ref status message
   local file="$RUN/issue-comment.md" bf="$RUN/brief.json"
   [[ -f "$bf" ]] || bf=/dev/null
@@ -1279,7 +1281,13 @@ issue_comment() { # ref status message
       + (if ($rows | length) == 0 then "- 이슈에 수용 기준이 없어 대조하지 않았다"
          else $rows | map("- \(.c) — \(if .met then "충족" else "미충족" end): \(.why)") | join("\n") end)
       + "\n\n### 남은 항목\n\n"
-      + ([$rows[] | select(.met | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)' "$STATE" >"$file" 2>/dev/null \
+      + ([$rows[] | select(.met | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)
+      + (if .remote_ci.environment_failure then
+           "\n\n### 원격 CI 실패 원문\n\n환경 실패로 보고 코드를 고치지 않았다" + (if .environment_failure then " (" + .environment_failure + ")" else "" end) + ".\n\n```\n"
+           + ((if (.remote_ci.failures // [] | length) > 0 then .remote_ci.failures else [.remote_ci.summary // ""] end) | map(tostring) | join("\n")
+              | gsub("```"; "` ` `") | if length > 6000 then .[:6000] + "\n… (truncated)" else . end)
+           + "\n```"
+         else "" end)' "$STATE" >"$file" 2>/dev/null \
     || { log "issue: cannot write the result comment"; return 0; }
   if issue_write comment "$1" "$file"; then
     state_set '.issue.commented_at = $t' --arg t "$(now_utc)"
@@ -4115,9 +4123,64 @@ release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree}
   fi
 }
 
+# 원격 CI 환경 실패(#1149): 실패 원문이 인프라 신호(HTTP 403/429·rate limit·DNS·연결 거부·다운로드 실패·러너 할당 실패)이고
+# 이번 변경 경로(이름 또는 basename)가 원문에 하나도 나오지 않으면 코드 실패가 아니다. 판정은 모델 없이 결정적으로 한다.
+# 변경 경로는 origin/<publish.base>와의 merge-base부터, 그 ref가 없으면 실행 기준(.diff_base // .start_head)부터 센다.
+RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)'
+rci_environmental() { # remote-ci-output
+  local text base from paths p
+  text="$(jq -r '[.summary // ""] + (.failures // []) | map(tostring) | join("\n")' "$1" 2>/dev/null)" || return 1
+  grep -Eiq "$RCI_ENV_RE" <<<"$text" || return 1
+  base="$(state '.publish.base // .policy.merge.base // ""')"
+  from=""
+  [[ -z "$base" ]] || from="$(git -C "$REPO" merge-base "origin/$base" HEAD 2>/dev/null || true)"
+  [[ -n "$from" ]] || from="$(state '.diff_base // .start_head // ""')"
+  [[ -n "$from" ]] || return 1
+  paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$from" HEAD 2>/dev/null)" || return 1
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    [[ "$text" != *"$p"* && "$text" != *"${p##*/}"* ]] || return 1
+  done <<<"$paths"
+}
+# GitHub 저장소면 head의 실패한 Actions 실행마다 실패 job만 다시 돌린다(gh run rerun --failed). 하나도 못 돌리면 1.
+rci_rerun_failed() { # head pr-url
+  local origin ids id
+  origin="$(repo_slug "$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)")"
+  [[ "$(pr_provider "$2")" == github || "$origin" == github.com/* || ( -n "${GH_HOST:-}" && "$origin" == "$GH_HOST"/* ) ]] || return 1
+  command -v gh >/dev/null 2>&1 || return 1
+  ids="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,status,conclusion 2>/dev/null \
+    | jq -r '.[]? | select(.status == "completed" and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))) | .databaseId')" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    (cd "$REPO" && gh run rerun "$id" --failed) >>"$RUN/remote-ci-rerun.log" 2>&1 || return 1
+  done <<<"$ids"
+}
+# 환경 실패를 처리했으면 0(재실행 뒤 remote_ci를 다시 보거나 environment_failure로 사람에게 넘김), 코드 실패면 1.
+# 그래프에 environment_failure 전이가 없는(동기화 전) 프로젝트는 예전처럼 repair로 보낸다.
+rci_reruns() { # head → 그 head에서 이미 다시 돌린 횟수
+  jq -r --arg h "$1" 'if (.remote_ci_reruns.head // "") == $h then .remote_ci_reruns.count else 0 end' "$STATE"
+}
+rci_environment_failure() { # head pr-url remote-ci-output
+  local n
+  has_edge remote_ci environment_failure && rci_environmental "$3" || return 1
+  n="$(rci_reruns "$1")"
+  if ((n < MAX_REMOTE_CI_RERUNS)) && has_edge remote_ci remote_ci_environment_rerun && rci_rerun_failed "$1" "$2"; then
+    log "remote CI failed on an infrastructure signal outside this change; reran the failed jobs ($((n + 1))/$MAX_REMOTE_CI_RERUNS) without changing code"
+    go remote_ci remote_ci_environment_rerun '.remote_ci_reruns = {head: $h, count: ($n | tonumber + 1)} | .remote_ci.environment_rerun = true' \
+      --arg h "$1" --arg n "$n"
+    return 0
+  fi
+  go remote_ci environment_failure '.remote_ci.environment_failure = true | .needs_user_decision = true
+    | .findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI environment failure: " + .))
+    | .environment_failure = $why' \
+    --arg why "$(if ((n >= MAX_REMOTE_CI_RERUNS)); then printf 'the failed jobs were rerun %s time(s) (limits.max_remote_ci_reruns) and still fail' "$n"; else printf 'the failed jobs could not be rerun (not a GitHub Actions run, or gh run rerun failed)'; fi)"
+  return 0
+}
+
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
 remote_ci() {
-  local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended
+  local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended reruns
   IFS=$'\037' read -r skipped pr_url attempts <<<"$(state_fields '(.publish.skipped // ""), (.publish.pr_url // ""), .attempts')"
   if [[ "$skipped" != "" ]]; then
     go remote_ci remote_ci_passed_or_not_required '.remote_ci = {status: "not_required", summary: "nothing was pushed"}'
@@ -4126,6 +4189,9 @@ remote_ci() {
   hb="$(git -C "$REPO" rev-parse HEAD --abbrev-ref HEAD)"
   head="${hb%%$'\n'*}" branch="${hb#*$'\n'}"
   label="remote-ci-$attempts"
+  # 환경 실패 재실행(#1149) 뒤 다시 보는 관찰은 앞 결과를 덮지 않게 다른 이름으로 남긴다.
+  reruns="$(rci_reruns "$head")"
+  [[ "$reruns" == 0 ]] || label+="-rerun-$reruns"
   run_node remote_ci "$label" "$CONTEXT
 
 You are the remote_ci node. Do not edit any file, commit, or push. The publish node pushed commit $head on branch $branch${pr_url:+ (pull request $pr_url)}. Find out whether the remote CI for exactly that commit passed, without asking anyone anything:
@@ -4201,6 +4267,8 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
       go remote_ci remote_ci_passed_or_not_required
       ;;
     failed)
+      # 인프라 신호뿐이고 이번 변경과 무관한 실패는 코드를 고치지 않는다 — 실패 job만 다시 돌리거나 사람에게 넘긴다(#1149).
+      rci_environment_failure "$head" "$pr_url" "$out" && return
       state_set '.findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI failed: " + .))
         | .needs_user_decision = false'
       # review는 원격 CI 실패도 blocking finding과 같은 수리 동의를 거친다(HM_APPROVAL=auto면 바로 진행).
@@ -5082,6 +5150,8 @@ CHECK_127_HINT="검사 명령 형식 확인: command not found — check that th
 CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지) Write every path exactly as it is in the repository, in plain UTF-8 and never shortened or escaped, and write a command the project documents give in its documented form, with every required argument. (경로는 UTF-8 원문 그대로, 프로젝트 문서에 있는 명령은 필수 인자까지 문서의 형태 그대로)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
+# deliver·repair가 원격 CI의 환경 실패(403·rate limit 등)를 CI 설정·테스트 손질로 우회하지 못하게 한다(#1149). 환경 실패 재실행은 러너가 한다.
+CI_GUARD_RULE="Do not change CI configuration, workflows, or test infrastructure (.github/workflows/**, skipping or disabling tests, loosening checks) to get around a failure unless the approved scope is about them; an infrastructure failure outside your change is left to the driver."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
 
 MERGE_BASE_RULE="A check that the branch did not change certain files (version files, generated files) compares against the merge base: git diff --quiet origin/<base>...HEAD -- <files> (three dots), never the base tip, so commits that land on the base during the run do not count as branch changes."
@@ -6080,7 +6150,7 @@ execute() {
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
              + (if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
@@ -6645,7 +6715,7 @@ $dl_choice"
 
 You are the deliver node. Implement the approved $BRIEF_TITLE below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
-Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
+Do not commit, push, create a PR, or change scope. $HEAD_RULE $CI_GUARD_RULE After you finish, the driver itself runs these checks: $dl_checks
 Beyond these checks, $FINAL_CHECKS_RULE$dl_design$GENERAL_WRITE_RULE
 Return JSON matching the schema: summary is a concise summary of changed areas and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
@@ -7255,6 +7325,7 @@ Fix the evidence record so every path names one of these files, or drive the che
         run_node repair "repair-$(state .attempts)" "$CONTEXT
 
 You are the repair node. Fix only these blocking findings. Follow the project test policy. Do not commit, push, create a PR, or change unrelated files; the driver commits checkpoints itself when git_policy allows. $HEAD_RULE
+$CI_GUARD_RULE
 $NODE_TEST_RULE
 After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')$GENERAL_WRITE_RULE
 ${agreed_scope:+

@@ -392,13 +392,33 @@ case "$node:$scenario" in
       jq -n --arg b "$pb" --arg s "$subj" --arg body "$body" --arg ms "${FAKE_PUBLISH_MILESTONE:-}" \
         '{summary:"pull request text", branch:$b, title:$s, body:$body, commit_message:($s + "\n\nAdds feature.txt."), milestone:$ms}' >"$out"
     fi ;;
-  remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
+  remote_ci:ci_fail_once|remote_ci:ci_plain_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
     if [[ -f "$FAKE_LOG.ci_failed" ]]; then
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
     else
       touch "$FAKE_LOG.ci_failed"
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
         failures:["test (ubuntu): expected 12:00:00.123456 but was 12:00:00.123456789"]}' >"$out"
+    fi ;;
+  # 환경 실패 분류(#1149): ci_env_*는 실패 원문이 환경 신호(403 rate limit)다. ci_env_once는 한 번 보이고 다음 관찰에서 통과,
+  #   ci_env_always는 계속 같은 원문(is_ci_env_always는 같은 동작에 이슈용 brief만 다르다), ci_env_in_diff는 같은 신호지만 원문에 이번 변경 파일(feature.txt)이 나와 코드 실패로 봐야 한다.
+  remote_ci:ci_env_once)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["lint: curl: (22) The requested URL returned error: 403 rate limit exceeded while downloading shellcheck"]}' >"$out"
+    fi ;;
+  remote_ci:ci_env_always|remote_ci:is_ci_env_always) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+    failures:["lint: curl: (22) The requested URL returned error: 403 rate limit exceeded while downloading shellcheck"]}' >"$out" ;;
+  remote_ci:ci_env_in_diff)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["lint: feature.txt: HTTP 403 rate limit exceeded while validating the file"]}' >"$out"
     fi ;;
   remote_ci:ci_always_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): still red"]}' >"$out" ;;
   remote_ci:rel_ci_fail*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out" ;;
