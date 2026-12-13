@@ -562,7 +562,9 @@ for pair in "validate-feature-graph.sh:$FEATURE_GRAPH" "validate-bug-fix-graph.s
   assert_eq "behavior_review>interrogate:behavior_verified_interrogate interrogate>publish:no_verified_findings interrogate>repair:verified_findings interrogate>user_decision:interrogate_unverified_or_limit_reached review>interrogate:no_blocking_findings_interrogate ui_review>interrogate:ui_verified_interrogate" \
     "$(jq -r '[.transitions[] | select(.from == "interrogate" or .to == "interrogate") | "\(.from)>\(.to):\(.when)"] | sort | join(" ")' "$IQ_GRAPH")" "$IQ_VALIDATOR: interrogate transitions"
   for mutation in '.nodes.interrogate.write = true' '.transitions += [{"from": "deliver", "to": "interrogate", "when": "x"}]' \
-    '.invariants |= map(select(test("interrogate") | not))'; do
+    '.invariants |= map(select(test("interrogate") | not))' \
+    'del(.transitions[] | select(.from=="behavior_review" and .to=="interrogate"))' \
+    'del(.transitions[] | select(.from=="ui_review" and .to=="interrogate"))'; do
     jq "$mutation" "$IQ_GRAPH" >"$IQ_BAD"
     code=0; "$ROOT/scripts/$IQ_VALIDATOR" "$IQ_BAD" >/dev/null 2>"$TEST_TMP/iq-validator.err" || code=$?
     [[ "$code" -ne 0 ]] || fail "$IQ_VALIDATOR rejects: $mutation"
