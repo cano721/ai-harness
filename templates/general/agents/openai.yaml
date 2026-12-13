@@ -1,0 +1,4 @@
+interface:
+  display_name: "General Change"
+  short_description: "Move, tidy, or remove repository files with no stale references."
+  default_prompt: "Use the generated $general entrypoint to list every reference this change touches, get the brief approved as the project approval policy says, then make and verify the change: $ARGUMENTS"

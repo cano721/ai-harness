@@ -221,4 +221,28 @@ assert_eq "$PC_ORIG" "$(remote_ref feat/add-feature)" "the original remote branc
 assert_eq "" "$(remote_ref feat/add-feature-2)" "no -2 branch reaches the remote"
 pass "AC13: a clashing remote branch with an open PR fails publish naming the PR"
 
+# AC14(#926): PR 생성이 GitHub 일시 오류(GraphQL "Something went wrong"·5xx·rate limit)로 실패하면 간격을 두고 다시 시도한다.
+# 실패한 호출이 PR을 만들었으면 다시 만들지 않고 조회한 PR을 쓴다. 한도를 넘기면 publish_failed에 transient 표시를 남긴다(issue-auto가 자동 재시도로 받는다).
+export HM_PUBLISH_RETRY_SECONDS=0
+pr_repo pub_transient
+FAKE_GH_TRANSIENT=2 driver start --runtime codex --request "add feature"
+assert_eq "0:done:https://github.com/acme/app/pull/7" "$DRIVER_RC:$(run_state .status):$(run_state .publish.pr_url)" "a transient PR create failure is retried ($DRIVER_OUT)"
+assert_eq "3" "$(grep -c '^gh pr create ' "$FAKE_LOG")" "PR create ran until it succeeded"
+assert_contains "$(<"$(run_dir)/progress.log")" "transient" "the retry is logged"
+pr_repo pub_transient_created
+FAKE_GH_TRANSIENT=1 FAKE_GH_TRANSIENT_CREATED=1 driver start --runtime codex --request "add feature"
+assert_eq "0:done:https://github.com/acme/app/pull/7" "$DRIVER_RC:$(run_state .status):$(run_state .publish.pr_url)" "a PR created despite the error is used"
+assert_eq "1" "$(grep -c '^gh pr create ' "$FAKE_LOG")" "no second PR is created when the failed call opened one"
+pr_repo pub_transient_stuck
+FAKE_GH_TRANSIENT=99 HM_PUBLISH_RETRIES=2 driver start --runtime codex --request "add feature"
+assert_eq "20:user_decision:publish_failed" "$DRIVER_RC:$(run_state .status):$(last_outcome)" "a transient failure past the retry limit fails publish"
+assert_eq "3" "$(grep -c '^gh pr create ' "$FAKE_LOG")" "the first try plus two retries"
+assert_contains "$(run_state '.findings | join(";")')" "PR create failed (transient)" "the finding names the transient cause"
+assert_eq "true" "$(run_state .publish.transient)" "the state marks the failure as transient"
+pr_repo pub_auth_create2
+FAKE_GH_AUTH_FAIL=create driver start --runtime codex --request "add feature"
+assert_eq "1:false" "$(grep -c '^gh pr create ' "$FAKE_LOG"):$(run_state '.publish.transient')" "an authentication failure is not retried"
+unset HM_PUBLISH_RETRY_SECONDS
+pass "AC14: transient GitHub failures are retried with backoff and marked transient when they persist"
+
 finish_tests

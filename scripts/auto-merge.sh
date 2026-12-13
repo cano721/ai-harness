@@ -819,6 +819,8 @@ scope_fix() { # pr src base head url since
   [[ ${#since} -eq 19 && ${#created} -eq 19 && ! "$created" < "$since" ]] || { SCOPE_WHY=pr_not_from_this_run; return 1; }
   [[ -n "$ref" && "$ref" != -* ]] || { SCOPE_WHY=no_head_ref; return 1; }
   git -C "$src" check-ref-format --branch "$ref" >/dev/null 2>&1 || { SCOPE_WHY=no_head_ref; return 1; }
+  # head 브랜치가 대상 브랜치면 고치는 커밋이 리뷰 없이 대상 브랜치에 바로 올라간다.
+  [[ "$ref" != "$target" ]] || { SCOPE_WHY=head_is_target; return 1; }
   fork="$(git -C "$src" merge-base "$base" "$head" 2>/dev/null)" || { SCOPE_WHY=bad_base; return 1; }
   base_sha="$(git -C "$src" rev-parse --verify -q "$base^{commit}" 2>/dev/null)" || { SCOPE_WHY=bad_base; return 1; }
   d="$(fresh_objects "$src" "$url")" || { SCOPE_WHY=fetch_failed; return 1; }

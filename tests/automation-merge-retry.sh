@@ -349,6 +349,17 @@ assert_eq "auto_merge_skipped independent_review_failed:out_of_scope" "$(amx_enq
 assert_eq "$AMX_HL" "$(git -C "$AMX/remote" rev-parse 'pr-751~2')" "exactly two fix commits were pushed"
 git -C "$AMX/remote" cat-file -e pr-751:notes/c.txt || fail "the third named file is left alone"
 assert_eq "3" "$(amx_calls)" "the review ran three times"
+# head 브랜치가 PR의 대상 브랜치와 같으면 고치는 커밋을 대상 브랜치에 바로 올리게 되므로 고치지 않고 사람에게.
+amx_start s4
+AMX_HT="$(amx_pr 759 src/t.js notes/t.txt)"
+amx_set 759 '.head_ref = "develop"'
+AMX_DEV="$(git -C "$AMX/remote" rev-parse develop)"
+amx_mode oos
+printf '%s\n' notes/t.txt >"$AMX_OOS"
+assert_eq "auto_merge_skipped independent_review_failed:out_of_scope" "$(amx_enqueue 759 "$AMX_HT")" "a PR whose head branch is the target goes to a person"
+assert_eq "$AMX_DEV" "$(git -C "$AMX/remote" rev-parse develop)" "nothing is pushed to the target branch"
+assert_eq "$AMX_HT" "$(git -C "$AMX/remote" rev-parse pr-759)" "nothing is pushed to the PR branch"
+assert_eq "head_is_target" "$(amx_runs '[.[] | select(.artifact == "'"$(amx_url 759)"'")] | last | .scope_fix // ""')" "the skip names head_is_target"
 pass "AMX-S2 an out_of_scope verdict that cannot be applied safely goes to a person"
 
 # AMX-P1 보호 경로는 지금처럼 즉시 사람에게 — 리뷰·갱신·push 같은 재시도 호출이 없다.

@@ -45,6 +45,8 @@ publish user_decision publish_failed
 remote_ci done remote_ci_passed_or_not_required
 remote_ci repair remote_ci_failed
 remote_ci user_decision remote_ci_unverified
+remote_ci remote_ci remote_ci_environment_rerun
+remote_ci user_decision environment_failure
 remote_ci merge remote_ci_passed_and_merge_policy
 remote_ci sync_base base_merged_outside
 merge post_merge_verify merged

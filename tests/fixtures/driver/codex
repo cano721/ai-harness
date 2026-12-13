@@ -159,6 +159,8 @@ case "$node:$scenario" in
   discover:fp_discover_edits) echo edited >scratch.txt; printf 'contract\n' >"$out" ;;
   # hang: hold 파일이 있는 동안 discover에서 버틴다(러너 stop 테스트). 파일이 없어지면 ok처럼 끝난다.
   discover:hang) while [[ -f "$FAKE_LOG.hold" ]]; do sleep 0.2; done; printf 'contract\n' >"$out" ;;
+  # general(#1019): FAKE_DISCOVER(JSON)가 계약 요약·대상 목록이다. 작업·수리는 FAKE_DELIVER_SH·FAKE_REPAIR_SH 셸이 한다.
+  discover:gen_*) printf '%s\n' "$FAKE_DISCOVER" >"$out" ;;
   discover:*) printf 'contract\n' >"$out" ;;
   triage:*) printf 'observed: total is wrong; expected: total adds tax\n' >"$out" ;;
   reproduce:repro_blocked) jq -n '{status:"blocked", summary:"needs production-like data", evidence:[], hypothesis:"", needed:["a sample order export"]}' >"$out" ;;
@@ -357,6 +359,9 @@ case "$node:$scenario" in
   # UX 라이팅 점검(#1005): uxw_clean*은 규칙을 지킨 백엔드 메시지, 그 밖의 uxw_*는 금지 표현(실패하였습니다)을 넣고 repair가 고친다.
   deliver:uxw_clean*) mkdir -p src/main/resources; echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
   deliver:uxw_*) mkdir -p src/main/resources; echo 'error.save=저장에 실패하였습니다' >src/main/resources/messages.properties; printf 'delivered\n' >"$out" ;;
+  # base 대비 비교·repair 범위 가드(#950): bc_*는 FAKE_DELIVER_SH·FAKE_REPAIR_SH 셸이 작업·수리한다.
+  deliver:bc_*) bash -c "${FAKE_DELIVER_SH:-true}"; printf 'delivered\n' >"$out" ;;
+  deliver:gen_*) bash -c "${FAKE_DELIVER_SH:-true}"; jq -n '{summary:"delivered", already_resolved:false, resolution_evidence:{refs:[], checks:[]}}' >"$out" ;;
   deliver:*) echo v1 >feature.txt; printf 'delivered\n' >"$out" ;;
   repair:policy_mismatch) echo daily_limit=10 >limit.txt; printf 'repaired\n' >"$out" ;;
   # 기준점 자동 수용(#1010): 첫 repair 세션은 실패해 런이 repair에서 멈춘다. resume 뒤에는 고친다.
@@ -364,6 +369,7 @@ case "$node:$scenario" in
     if [[ ! -f "$FAKE_LOG.repair_failed" ]]; then touch "$FAKE_LOG.repair_failed"; exit 1; fi
     echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   repair:uxw_*) echo 'error.save=저장에 실패했어요' >src/main/resources/messages.properties; printf 'repaired\n' >"$out" ;;
+  repair:gen_*|repair:bc_*) bash -c "${FAKE_REPAIR_SH:-true}"; printf 'repaired\n' >"$out" ;;
   repair:*) echo fixed >feature.txt; printf 'repaired\n' >"$out" ;;
   # 기능 publish(#309): 모델은 git·파일을 만지지 않고 PR 텍스트만 낸다. 커밋·squash·push·PR은 러너가 한다.
   #   브랜치는 FAKE_PUBLISH_BRANCH(기본 feat/add-feature, guard 실행은 그 접두어 + add-feature). FAKE_PUBLISH_OUT은 출력 JSON을 통째로 바꾼다. FAKE_PUBLISH_MILESTONE은 milestone 값(기본 빈 값)이다.
@@ -388,13 +394,33 @@ case "$node:$scenario" in
       jq -n --arg b "$pb" --arg s "$subj" --arg body "$body" --arg ms "${FAKE_PUBLISH_MILESTONE:-}" \
         '{summary:"pull request text", branch:$b, title:$s, body:$body, commit_message:($s + "\n\nAdds feature.txt."), milestone:$ms}' >"$out"
     fi ;;
-  remote_ci:ci_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
+  remote_ci:ci_fail_once|remote_ci:ci_plain_fail_once|remote_ci:gate_ci_fail_once|remote_ci:rvd_ci_fail_once)
     if [[ -f "$FAKE_LOG.ci_failed" ]]; then
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
     else
       touch "$FAKE_LOG.ci_failed"
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
         failures:["test (ubuntu): expected 12:00:00.123456 but was 12:00:00.123456789"]}' >"$out"
+    fi ;;
+  # 환경 실패 분류(#1149): ci_env_*는 실패 원문이 환경 신호(403 rate limit)다. ci_env_once는 한 번 보이고 다음 관찰에서 통과,
+  #   ci_env_always는 계속 같은 원문(is_ci_env_always는 같은 동작에 이슈용 brief만 다르다), ci_env_in_diff는 같은 신호지만 원문에 이번 변경 파일(feature.txt)이 나와 코드 실패로 봐야 한다.
+  remote_ci:ci_env_once)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["lint: curl: (22) The requested URL returned error: 403 rate limit exceeded while downloading shellcheck"]}' >"$out"
+    fi ;;
+  remote_ci:ci_env_always|remote_ci:is_ci_env_always) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+    failures:["lint: curl: (22) The requested URL returned error: 403 rate limit exceeded while downloading shellcheck"]}' >"$out" ;;
+  remote_ci:ci_env_in_diff)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["lint: feature.txt: HTTP 403 rate limit exceeded while validating the file"]}' >"$out"
     fi ;;
   remote_ci:ci_always_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): still red"]}' >"$out" ;;
   remote_ci:rel_ci_fail*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out" ;;
@@ -435,6 +461,9 @@ case "$node:$scenario" in
       '{status:$s, commit:$c, summary:("main is " + $s), failures:(if $s == "failed" then ["integration: db migration timed out"] else [] end)}' >"$out" ;;
   post_merge_verify:*) jq -n '{status:"passed", commit:"1111111111111111111111111111111111111111", summary:"main is green", failures:[]}' >"$out" ;;
   review:bad_review) printf 'looks good to me\n' >"$out" ;;
+  review:gen_review_once)
+    if [[ -f "$FAKE_LOG.reviewed" ]]; then jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out"
+    else : >"$FAKE_LOG.reviewed"; jq -n '{summary:"x", blocking_findings:[{finding:"new behavior mixed into the move", evidence:"run.sh:1 adds a flag"}], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out"; fi ;;
   review:missing_criterion)
     if [[ -f "$FAKE_LOG.missing_criterion" ]]; then
       jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out"
@@ -549,6 +578,48 @@ case "$node:$scenario" in
   behavior_review:behavior_hollow) jq -n '{status:"verified", summary:"looks fine", checks:[], blocking_findings:[], unverified:[]}' >"$out" ;;
   behavior_review:behavior_fake_evidence) jq -n '{status:"verified", summary:"ok", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"",
     evidence:["export/response.body"]}], blocking_findings:[], unverified:[]}' >"$out" ;;
+  # behavior_misnamed_once: 첫 시도는 mktemp 접미어가 붙은 채 남은 파일을 원래 이름(runs-before.txt)으로 적는다. 러너가 rename해 통과시키므로(#1156) 둘째 갈래는 러너가 다시 물을 때만 탄다.
+  behavior_review:behavior_misnamed_once)
+    helper="$(sed -n 's/^Behavior probe helper: //p' <<<"$prompt" | head -n 1)"
+    if [[ ! -f "$FAKE_LOG.behavior_misnamed" ]]; then
+      touch "$FAKE_LOG.behavior_misnamed"
+      bash "$helper" cli --dir "$adddir" --name export -- printf 'exported\n'
+      bash "$helper" cli --dir "$adddir" --name export.stored -- printf 'id,total\n'
+      echo before >"$adddir/runs-before.txt.sLDH"
+      jq -n '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+        evidence:["export/stdout", "export/exit_code", "export.stored/stdout", "runs-before.txt"]}], blocking_findings:[], unverified:[]}' >"$out"
+    else
+      jq -n '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+        evidence:["export/stdout", "export/exit_code", "export.stored/stdout", "runs-before.txt.sLDH"]}], blocking_findings:[], unverified:[]}' >"$out"
+    fi ;;
+  # #1156: 증거 경로 오탐. dir_evidence는 헬퍼가 쓴 폴더를 그대로 적고, empty_dir은 빈 폴더만 적는다.
+  # extra_missing은 헬퍼 기록(command.txt·stdout·exit_code)이 다 있는데 없는 메모 파일 하나를 더 적고, outside는 기록이 있어도 증거 폴더 밖 경로를 적는다.
+  # misnamed_hard_once는 헬퍼 없이 직접 저장한 파일을 첫 시도에 다른 이름으로 적고(임시 접미어 아님), 둘째 시도에 고친다.
+  behavior_review:behavior_dir_evidence | behavior_review:behavior_extra_missing | behavior_review:behavior_outside)
+    helper="$(sed -n 's/^Behavior probe helper: //p' <<<"$prompt" | head -n 1)"
+    bash "$helper" cli --dir "$adddir" --name export -- printf 'exported\n'
+    bash "$helper" cli --dir "$adddir" --name export.stored -- printf 'id,total\n'
+    case "$scenario" in
+      behavior_dir_evidence) ev='["export", "export.stored"]' ;;
+      behavior_extra_missing) ev='["export/stdout", "export/exit_code", "notes.txt"]' ;;
+      *) ev='["export/exit_code", "../state.json"]' ;;
+    esac
+    jq -n --argjson ev "$ev" '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+      evidence:$ev}], blocking_findings:[], unverified:[]}' >"$out" ;;
+  behavior_review:behavior_empty_dir)
+    mkdir -p "$adddir/export"
+    jq -n '{status:"verified", summary:"ok", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+      evidence:["export"]}], blocking_findings:[], unverified:[]}' >"$out" ;;
+  behavior_review:behavior_misnamed_hard_once)
+    if [[ ! -f "$FAKE_LOG.behavior_misnamed_hard" ]]; then
+      touch "$FAKE_LOG.behavior_misnamed_hard"
+      printf 'exported\n' >"$adddir/export-run.txt"
+      ev='["export-output.txt"]'
+    else
+      ev='["export-run.txt"]'
+    fi
+    jq -n --argjson ev "$ev" '{status:"verified", summary:"export wrote orders.csv", checks:[{id:"export", observed:"exported", exit_code:"0", side_effect_observed:"orders.csv read back: id,total",
+      evidence:$ev}], blocking_findings:[], unverified:[]}' >"$out" ;;
   behavior_review:*)
     helper="$(sed -n 's/^Behavior probe helper: //p' <<<"$prompt" | head -n 1)"
     if [[ "$scenario" == behavior_issues_once && ! -f "$FAKE_LOG.behavior_failed" ]]; then

@@ -45,6 +45,8 @@
     {"from": "remote_ci", "to": "done", "when": "remote_ci_passed_or_not_required"},
     {"from": "remote_ci", "to": "repair", "when": "remote_ci_failed"},
     {"from": "remote_ci", "to": "user_decision", "when": "remote_ci_unverified"},
+    {"from": "remote_ci", "to": "remote_ci", "when": "remote_ci_environment_rerun"},
+    {"from": "remote_ci", "to": "user_decision", "when": "environment_failure"},
     {"from": "remote_ci", "to": "merge", "when": "remote_ci_passed_and_merge_policy"},
     {"from": "remote_ci", "to": "sync_base", "when": "base_merged_outside"},
     {"from": "merge", "to": "post_merge_verify", "when": "merged"},
@@ -55,8 +57,9 @@
     {"from": "post_merge_verify", "to": "done", "when": "post_merge_verified"},
     {"from": "post_merge_verify", "to": "user_decision", "when": "post_merge_failed_or_unverified"}
   ],
-  "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_base_syncs": 3},
+  "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_base_syncs": 3, "max_remote_ci_reruns": 2},
   "invariants": [
+    "A remote CI failure whose text is only an infrastructure signal (HTTP 403 or 429, rate limit, DNS, refused or reset connection, failed download, runner assignment) and names none of the paths this run changed is not repaired with code: the driver reruns only the failed jobs (gh run rerun --failed) and observes remote_ci again, at most limits.max_remote_ci_reruns times per pushed head; past that limit, on a host it cannot rerun, or when the rerun fails, it goes to user_decision as environment_failure with the original failure text kept. Any other failure follows the usual remote_ci failure edge.",
     "Initial review nodes are read-only.",
     "A blocking finding cannot transition directly to done.",
     "Every repair is followed by required checks and re-review.",

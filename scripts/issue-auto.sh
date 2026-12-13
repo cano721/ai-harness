@@ -7,7 +7,8 @@
 #   queued → working(러너) → pr-open(러너) → needs-review(사람 리뷰·병합 대기) → done(PR 병합) | failed(PR 닫힘)
 #   그 밖: needs-info(수용 기준 없음) · needs-decision(러너 승인·결정 대기·사람 판단) · failed(+사유 코멘트, 자동 재시도 없음)
 # 연결 오류 재시도(#1120): 이슈 어댑터 연결 실패(런 없는 exit 2 + 'cannot read the issue (adapter exit 3)' + 연결 문구)·stale revert 확인용
-#   fetch 실패(PR 없는 exit 20 + state .publish.revert_check.error)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
+#   fetch 실패(PR 없는 exit 20 + state .publish.revert_check.error)·러너 재시도 뒤에도 남은 publish GitHub 일시 오류(PR 없는 exit 20 +
+#   .publish.transient, #926)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
 #   되돌리고 retry_after(HM_ISSUE_AUTO_NET_RETRY_MINUTES, 기본 30분)가 지난 회차에 새 clone·새 런으로 다시 한다. 코멘트는 달지 않고 오늘 시작 수에 세지 않는다.
 #   HM_ISSUE_AUTO_NET_RETRY_MAX(기본 3, 0이면 끔)번 되돌린 뒤 또 연결 오류면 failed(network_retry_exhausted)다. harness:retry는 횟수를 0부터 다시 센다.
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
@@ -22,7 +23,9 @@
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈와, 결정 질문 없이 멈춘 needs-decision(러너 exit 20·승인 대기)이 다시 큐에 들어가
-# 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision)은 retry로 버리지 않는다. `<prefix>skip`은 늘 제외한다.
+# 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision이고 런 폴더 decisions.json에 open 결정이
+# 있거나 그 수를 알 수 없음)은 retry로 버리지 않는다(#1121). decisions.json이 없으면 결정 기록이 없는 런으로 보아 retry를 허용한다
+# (기록의 decision_cursor가 없으면 알 수 없음으로 막는다). `<prefix>skip`은 늘 제외한다.
 # 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
@@ -91,6 +94,9 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   # 연결 오류 재시도(#1120): 되돌리는 최대 횟수(0이면 끔)와 다음 시도까지 간격(분).
   NET_RETRY_MAX="$(int_env HM_ISSUE_AUTO_NET_RETRY_MAX 3)"
   NET_RETRY_MINUTES="$(int_env HM_ISSUE_AUTO_NET_RETRY_MINUTES 30)"
+  # 기준 브랜치 CI 게이트(#1149): 0일 때만 끈다. 그 밖의 값은 켬(기본).
+  BASE_CI_GATE=1
+  [[ "${HM_ISSUE_AUTO_BASE_CI_GATE:-1}" != 0 ]] || BASE_CI_GATE=0
 }
 derive_limits
 POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
@@ -285,8 +291,9 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 # 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on)
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
 # 순서가 보안 경계다: 작성자·auto 라벨 → skip → 제외 라벨 → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문(유래 값)을 쓰지 않는다.
-# retryable(#811): needs-decision 기록이 결정 질문을 기다리지 않으면(runner_status가 waiting_decision이 아니고 reason이 decision_rejected가
-# 아니며, runner_status 없는 옛 기록은 runner_exit_10이 아니면) retry 라벨로 keep을 건너뛰어 큐로 간다. 제외 라벨·skip 판정이 먼저다.
+# retryable(#811·#1121): needs-decision 기록이 결정 질문을 기다리지 않으면 retry 라벨로 keep을 건너뛰어 큐로 간다. 기다린다고 보는 경우는
+# reason이 decision_rejected이거나, (runner_status가 waiting_decision이거나 runner_status 없는 옛 기록의 runner_exit_10)이면서
+# 런 폴더 decisions.json의 열린 결정 수($open: 키→수, 모르면 null)가 0이 아닐 때뿐이다. 제외 라벨·skip 판정이 먼저다.
 # 제외 라벨($excl): 처리 기록이 진행 상태면 큐 자신의 상태 라벨(매핑 이름·<prefix><상태>)은 근거로 보지 않는다. 그 밖의 제외 라벨이
 # 붙으면 시작 전(queued) 기록은 큐에서 빼고(dequeue), 이미 시작한 기록은 런을 끊지 않고 keep한다.
 # 상태 라벨($smap: 상태→라벨)은 매핑 이름과 <prefix><상태>를 둘 다 상태로 읽는다. 큐에서 빠진(ignored) 기록에 남은 큐 자신의
@@ -302,7 +309,8 @@ DECIDE='
         | select(any($l[]; . == $smap[$s] or . == ($p + $s))) ] | first // "") as $label_state
     | (any($l[]; . == ($p + "retry"))) as $retry
     | (($r.runner_status // null) as $rst
-       | ($rst == "waiting_decision" or ($r.reason // "") == "decision_rejected" or ($rst == null and ($r.reason // "") == "runner_exit_10")) | not) as $no_open_question
+       | (($r.reason // "") == "decision_rejected"
+          or (($rst == "waiting_decision" or ($rst == null and ($r.reason // "") == "runner_exit_10")) and ($open[$key] // null) != 0)) | not) as $no_open_question
     | (($rs | IN($active[]))) as $is_active
     | ([$l[] | . as $x | select(any($excl[]; . == $x)) | select(($is_active and any($own[]; . == $x)) | not)] | first) as $hit
     | ($retry and $rs == "needs-decision" and ($label_state | IN("needs-decision", "")) and $hit == null and $no_open_question) as $retryable
@@ -327,9 +335,28 @@ STATES="queued working pr-open done needs-info needs-decision needs-review faile
 # 진행 중 기록 상태: 다시 큐에 넣지 않고 상태를 덮지 않는다. merge-queued·verifying은 자동 병합 관문 뒤 단계(#717)다.
 ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
 
+# 런 폴더 decisions.json의 열린 결정(status=="open") 수. 파일이 없거나 읽지 못하면 null(알 수 없음).
+open_decisions() { # $1=runner dir
+  local n=""
+  [[ -n "$1" && -f "$1/decisions.json" ]] \
+    && n="$(jq -r 'if type == "array" then [.[] | select(type == "object" and .status == "open")] | length else empty end' "$1/decisions.json" 2>/dev/null)"
+  printf '%s\n' "${n:-null}"
+}
+
 decide() { # $1=project $2=candidates json → decisions json (source_info가 정한 PREFIX·SRC_SETTINGS로)
-  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_q -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
-    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" \
+  local iss="" open='{}' key="" rdir="" n="" no_ids=""
+  iss="$(state_q -c '.issues // {}')"
+  # needs-decision 기록마다 열린 결정 수를 읽는다(#1121) — retry가 열린 질문을 버리지 않게.
+  while IFS=$'\037' read -r key rdir no_ids; do
+    [[ -n "$key" ]] || continue
+    # decisions.json이 있으면 그 열린 결정 수(읽지 못하면 null). 없으면 기록의 decision_cursor.ids로 본다(#1121):
+    # 질문 id가 비어 있으면(결정 없이 끝난 런, #1113) 0, 커서가 없으면 알 수 없음(null)으로 retry를 막는다.
+    if [[ -f "$rdir/decisions.json" ]]; then n="$(open_decisions "$rdir")"; elif [[ "$no_ids" == 1 ]]; then n=0; else n=null; fi
+    open="$(jq -c --arg k "$key" --argjson n "$n" '.[$k] = $n' <<<"$open")"
+  done <<<"$(jq -r 'to_entries[] | select(.value.status == "needs-decision" and (.value.runner_dir // "") != "")
+    | [.key, .value.runner_dir, (if (.value.decision_cursor.ids? // null) == [] then "1" else "" end)] | join("\u001f")' <<<"$iss" 2>/dev/null)"
+  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$iss" --argjson active "$ACTIVE_JSON" \
+    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" --argjson open "$open" \
     '($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap | '"$DECIDE" <<<"$2"
 }
 
@@ -345,7 +372,7 @@ NEXT_CURSOR='
 
 scan_repo() { # $1=repo row
   local row="$1" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone=""
+  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone="" prev_rq=""
   IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
   rc=0
   source_info "$repo" || rc=$?
@@ -404,18 +431,21 @@ scan_repo() { # $1=repo row
         # 결정 질문 없이 멈춘 needs-decision을 retry로 다시 큐에 넣는다(#811): 남은 clone을 지우고 옛 런의 resume 상태를 비운다.
         # 안 비우면 command_worker가 옛 런을 resume한다.
         # 기록 하나에서 네 값을 jq 한 번으로 읽는다(#1063). 옛 런 ID는 needs-decision일 때만 남긴다.
-        IFS=$'\037' read -r prev_status prev_run prev_clone prev_args <<<"$(state_q -r --arg k "$key" \
-          '.issues[$k] // {} | [.status // "", .run_id // "", .clone // "", .resume_args // ""] | join("\u001f")')"
+        # 사용량 한도로 되돌리며 이어 가기용으로 남긴 clone(requeue_resume, #1132)도 지운다 — 새 런으로 다시 시작한다.
+        IFS=$'\037' read -r prev_status prev_run prev_clone prev_args prev_rq <<<"$(state_q -r --arg k "$key" \
+          '.issues[$k] // {} | [.status // "", .run_id // "", .clone // "", .resume_args // "", (if .requeue_resume == true then "1" else "" end)] | join("\u001f")')"
         [[ "$prev_status" == needs-decision ]] || prev_run=""
         if [[ "$prev_status" == needs-decision ]]; then
           remove_clone "$prev_clone"
           [[ -z "$prev_args" || ! -f "$prev_args" ]] || find "$prev_args" -delete 2>/dev/null || true
+        elif [[ -n "$prev_rq" ]]; then
+          remove_clone "$prev_clone"
         fi
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
             run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
             runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
-            net_retries:null, retry_after:null, net_cause:null}
+            net_retries:null, retry_after:null, net_cause:null, requeue_resume:null}
             + (if $title == "" then {} else {title:$title} end)
             + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
           --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
@@ -453,6 +483,113 @@ lost_resumable() { # $1=기록 JSON
   local run="" clone="" dir="" once=""
   IFS=$'\037' read -r run clone dir once <<<"$(jq -r '[(.run_id // ""), (.clone // ""), (.runner_dir // ""), (if .auto_resumed == true then "1" else "" end)] | join("\u001f")' <<<"$1")"
   [[ -z "$once" && -n "$run" && -n "$clone" && -n "$dir" && -f "$clone/$RUNNER_REL" ]] && run_resumable "$dir/state.json"
+}
+# 사용량 한도·로그인 만료로 되돌린 런(requeue_resume, #1132)을 같은 clone에서 이어 갈 수 있는가: 런·clone·러너·state가 남아 있고
+# 런이 끝나지(done·abandoned) 않았다. 애매하면 러너 resume의 거부가 마지막 안전망이다.
+requeue_resumable() { # $1=기록 JSON
+  local run="" clone="" dir="" st=""
+  IFS=$'\037' read -r run clone dir <<<"$(jq -r '[(.run_id // ""), (.clone // ""), (.runner_dir // "")] | join("\u001f")' <<<"$1")"
+  [[ -n "$run" && -n "$clone" && -n "$dir" && -f "$clone/$RUNNER_REL" && -f "$dir/state.json" ]] || return 1
+  st="$(jq -r '.status // ""' "$dir/state.json" 2>/dev/null)" || return 1
+  [[ -n "$st" && "$st" != "done" && "$st" != abandoned ]]
+}
+
+# ── 이슈 감시가 연 PR(#1132) ───────────────────────────────────────────────
+# 러너 PR = 기록의 .pr ∪ runs.jsonl에서 그 key의 finished·merged 이벤트 pr. 사람이 연 PR은 넣지 않는다(닫거나 push하면 안 된다).
+runner_prs() { # $1=key → PR URL 줄(먼저 나온 순서, 중복 없음)
+  {
+    [[ ! -f "$RUNS_FILE" ]] || jq -Rr --arg k "$1" 'fromjson? | objects | select(.issue == $k and (.event == "finished" or .event == "merged"))
+      | .pr // empty | strings' "$RUNS_FILE" 2>/dev/null
+    state_q -r --arg k "$1" '.issues[$k].pr // empty | strings'
+  } | awk '/^https:\/\// && !seen[$0]++'
+}
+# 러너 PR 중 OPEN인 것 → "URL<US>head" 줄(오래된 것부터). gh 한 번에 상태와 head를 읽는다.
+open_runner_prs() { # $1=key
+  local u="" line=""
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    line="$(gh pr view "$u" --json state,headRefName 2>/dev/null | jq -r --arg u "$u" \
+      'select((.state // "" | ascii_upcase) == "OPEN") | [$u, (.headRefName // "")] | join("\u001f")' 2>/dev/null)" || line=""
+    [[ -z "$line" ]] || printf '%s\n' "$line"
+  done <<<"$(runner_prs "$1")"
+}
+# clone을 열린 PR의 head 브랜치(upstream 설정)로 옮긴다. 러너 publish는 upstream이 있는 작업 브랜치에 그대로 push하고
+# --head 조회로 같은 PR을 다시 쓴다. 실패하면 detached로 되돌리고 1.
+# clone의 origin 주소는 원본 설정 값 그대로다(출처 판별이 get-url을 본다). 원본에만 둔 주소 바꾸기(url.*.insteadOf)가 있어도 같은
+# 원격에 닿도록, 원본이 실제로 쓰는 fetch 주소로 받고 push 주소가 다르면 clone의 pushurl을 맞춘다.
+continue_pr_branch() { # $1=clone $2=head 브랜치 $3=로그 $4=원본 저장소
+  local before="" furl="" purl=""
+  [[ -n "$2" ]] && git check-ref-format --branch "$2" >/dev/null 2>&1 || return 1
+  before="$(git -C "$1" rev-parse HEAD 2>/dev/null)" || return 1
+  furl="$(git -C "$4" remote get-url origin 2>/dev/null)" || return 1
+  purl="$(git -C "$4" remote get-url --push origin 2>/dev/null)" || purl="$furl"
+  if git -C "$1" fetch -q "$furl" "+refs/heads/$2:refs/remotes/origin/$2" 2>>"$3" \
+    && git -C "$1" checkout -q -B "$2" "origin/$2" 2>>"$3" \
+    && git -C "$1" branch -q --set-upstream-to="origin/$2" "$2" 2>>"$3" \
+    && { [[ "$purl" == "$(git -C "$1" remote get-url --push origin 2>/dev/null)" ]] || git -C "$1" config remote.origin.pushurl "$purl" 2>>"$3"; }; then
+    return 0
+  fi
+  git -C "$1" checkout -q --detach "$before" 2>>"$3" || true
+  git -C "$1" branch -q -D "$2" >/dev/null 2>&1 || true
+  return 1
+}
+# 새 PR이 열렸으면 앞 러너 PR을 "#<새 번호>로 대체됨" 코멘트와 함께 닫는다(브랜치는 남긴다). 실패해도 런 결과는 바꾸지 않는다.
+supersede_prs() { # $1=project $2=key $3=새 PR $4=앞 OPEN PR 줄들
+  local old="" err="" n="${3##*/}"
+  while IFS= read -r old; do
+    [[ -n "$old" && "$old" != "$3" ]] || continue
+    if err="$(gh pr comment "$old" --body "ai-harness 이슈 감시 큐 — #${n}로 대체됨 (${3})" 2>&1 >/dev/null)" \
+      && err="$(gh pr close "$old" 2>&1 >/dev/null)"; then
+      log_event "$1" superseded "$2" "$(jq -cn --arg o "$old" --arg b "$3" '{pr:$o, by:$b}')"
+    else
+      log_event "$1" pr_supersede_failed "$2" "$(jq -cn --arg o "$old" --arg b "$3" --arg e "${err:0:300}" '{pr:$o, by:$b, error:$e}')"
+    fi
+  done <<<"$4"
+}
+# 중복 감지(tick·sync): 한 key에 러너 PR이 둘 이상 OPEN이면 duplicate_prs를, 하나 이하로 줄면 duplicate_prs_cleared를 남긴다.
+# 같은 집합이면 다시 남기지 않는다(기록 dup_prs). gh는 아직 끝났다고 모르는 러너 PR이 둘 이상인 key만 부른다 —
+# merged·pr_closed·superseded 이벤트의 PR과 이미 닫힌 것으로 본 PR(기록 prs_done)은 다시 묻지 않는다. GitHub 출처만 본다.
+DUP_CANDIDATES='
+  [inputs | fromjson? | objects | select((.issue | type) == "string" and ((.pr // "") | type) == "string")] as $ev
+  | ($st.issues // {}) as $iss
+  | (reduce ($ev[] | select((.event == "finished" or .event == "merged") and ((.pr // "") | startswith("https://")))) as $e ({}; .[$e.issue] += [$e.pr])) as $byk
+  | (reduce ($ev[] | select(.event | IN("merged", "pr_closed", "superseded"))) as $e ({}; .[$e.issue] += [$e.pr // empty])) as $term
+  | $iss | to_entries[] | .key as $k | .value as $r
+  | select((($r.project // "") | IN($ps[])))
+  | ((($byk[$k] // []) + [($r.pr // empty) | strings | select(startswith("https://"))]) | unique) as $all
+  | ($all - ($term[$k] // []) - ($r.prs_done // [])) as $cand
+  | select(($cand | length) >= 2 or ($r.dup_prs != null))
+  | [$k, $r.project, ($cand | join(" ")), (if $r.dup_prs == null then "" else ($r.dup_prs | sort | tojson) end), ($r.title // ""), ($r.url // "")]
+  | map(tostring | gsub("[\r\n\u001f]+"; " ")) | join("\u001f")'
+check_duplicates() { # $1=허용 저장소 rows
+  local rows="$1" key="" project="" cands="" known="" title="" url="" repo="" u="" st="" open="" gone="" bad="" set="" n=0
+  [[ -f "$RUNS_FILE" ]] || return 0
+  while IFS=$'\037' read -r key project cands known title url; do
+    [[ -n "$key" ]] || continue
+    repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+    [[ -n "$repo" ]] && source_info "$repo" && [[ "$SRC_KIND" == github ]] || continue
+    open="" gone="" bad="" n=0
+    for u in $cands; do
+      st="$(pr_state "$u")"
+      case "$st" in
+        OPEN) open+="$u"$'\n'; n=$((n + 1)) ;;
+        MERGED | CLOSED) gone+="$u"$'\n' ;;
+        *) bad=1 ;;
+      esac
+    done
+    # 상태를 못 읽은 PR이 있으면 이번 회차는 판단하지 않는다(gh 일시 오류로 알림이 깜빡이지 않게).
+    [[ -z "$bad" ]] || continue
+    if (( n >= 2 )); then
+      set="$(jq -Rsc 'split("\n") | map(select(. != "")) | sort' <<<"$open")"
+      [[ "$set" == "$known" ]] || log_event "$project" duplicate_prs "$key" "$(jq -c --argjson p "$set" '{prs:$p} + .' <<<"$(issue_ref_json "$title" "$url")")"
+      state_update '.issues[$key] |= ((. // {}) + {dup_prs:$s} | .prs_done = (((.prs_done // []) + $g) | unique))' \
+        --arg key "$key" --argjson s "$set" --argjson g "$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"$gone")" || true
+    else
+      [[ -z "$known" ]] || log_event "$project" duplicate_prs_cleared "$key"
+      state_update '.issues[$key] |= ((. // {}) | del(.dup_prs) | .prs_done = (((.prs_done // []) + $g) | unique))' \
+        --arg key "$key" --argjson g "$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"$gone")" || true
+    fi
+  done <<<"$(jq -Rnr --argjson st "$(state_q -c '.')" --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" "$DUP_CANDIDATES" "$RUNS_FILE" 2>/dev/null)"
 }
 
 sync_records() { # $1=허용 저장소 rows
@@ -711,15 +848,44 @@ verify_clone() { # $1=repo $2=merge commit $3=base branch $4=dir
     || hm_run_with_timeout "${HM_FETCH_TIMEOUT_SEC:-60}" git -C "$4" fetch -q origin "$2" >/dev/null 2>&1 || true
   git -C "$4" checkout -q --detach "$2" >/dev/null 2>&1
 }
-# target_ci: 병합 커밋의 GitHub Actions 실행(LLM 없음). passed | failed | pending | none
+# GitHub Actions 실행 목록의 판정(LLM 없음). passed | failed | pending | none
+# 완료된 실행의 실패 결론만 실패로 본다(skipped·neutral은 실패가 아니다).
+CI_RUNS_JQ='if type != "array" then "pending" elif length == 0 then "none"
+    elif any(.[]; (.status // "") != "completed") then "pending"
+    elif any(.[]; (.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")) then "failed"
+    else "passed" end'
+# target_ci: 병합 커밋의 GitHub Actions 실행. passed | failed | pending | none
 target_ci_status() { # $1=repo $2=merge commit
   local runs=""
   runs="$(cd "$1" && gh run list --commit "$2" --json status,conclusion 2>/dev/null)" || { echo pending; return; }
-  # 완료된 실행의 실패 결론만 실패로 본다(skipped·neutral은 실패가 아니다).
-  jq -r 'if type != "array" then "pending" elif length == 0 then "none"
-    elif any(.[]; (.status // "") != "completed") then "pending"
-    elif any(.[]; (.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")) then "failed"
-    else "passed" end' <<<"$runs" 2>/dev/null || echo pending
+  jq -r "$CI_RUNS_JQ" <<<"$runs" 2>/dev/null || echo pending
+}
+# 기준 브랜치 CI(#1149): 기준 브랜치의 최신 headSha 실행만 모아 target_ci_status와 같은 규칙으로 판정한다.
+# 출력 "<passed|failed|pending|none>\037<base>\037<head_sha>". 기준을 못 정하거나 조회가 실패하면 pending(막지 않는다).
+base_ci_status() { # $1=repo
+  local base="" runs=""
+  base="$(hm_resolve_base "$1" --no-fetch)"
+  base="${base#origin/}"
+  [[ -n "$base" && "$base" != HEAD ]] || { printf 'pending\037\037\n'; return; }
+  runs="$(cd "$1" && gh run list --branch "$base" --limit 20 --json headSha,status,conclusion 2>/dev/null)" || { printf 'pending\037%s\037\n' "$base"; return; }
+  jq -r --arg b "$base" '(if type == "array" and length > 0 then (.[0].headSha // "") else "" end) as $h
+    | (if type == "array" then map(select((.headSha // "") == $h)) else . end)
+    | ('"$CI_RUNS_JQ"') + "\u001f" + $b + "\u001f" + $h' <<<"$runs" 2>/dev/null \
+    || printf 'pending\037%s\037\n' "$base"
+}
+# 회차 캐시(줄 목록, 연관 배열 없음): 이 프로세스에서 기준 CI를 이미 본 project. BASE_CI_OK는 통과(막지 않음),
+# BASE_CI_HELD는 실패로 막았고 skipped를 이미 남긴 project다 — 그래서 skipped base_ci_failed는 회차당 project별 한 번이다.
+BASE_CI_OK=$'\n' BASE_CI_HELD=$'\n'
+base_ci_blocked() { # $1=project $2=repo $3=key → 기준 CI가 failed면 0(새 런을 띄우지 않는다)
+  local st="" base="" head=""
+  [[ "$BASE_CI_GATE" == 1 && -n "$2" ]] || return 1
+  [[ "$BASE_CI_OK" != *$'\n'"$1"$'\n'* ]] || return 1
+  [[ "$BASE_CI_HELD" != *$'\n'"$1"$'\n'* ]] || return 0
+  IFS=$'\037' read -r st base head <<<"$(base_ci_status "$2")"
+  if [[ "$st" != failed ]]; then BASE_CI_OK+="$1"$'\n'; return 1; fi
+  BASE_CI_HELD+="$1"$'\n'
+  log_event "$1" skipped "$3" "$(jq -cn --arg b "$base" --arg h "$head" '{reason:"base_ci_failed", base:$b, head_sha:$h}')"
+  return 0
 }
 verify_text() { # $1=통과|실패 $2=pr $3=mc $4=본문 줄들
   printf '%s\n' "ai-harness 이슈 감시 큐: 병합 뒤 검증 $1" "" "- PR: $2" "- 병합 커밋: $3"
@@ -824,11 +990,13 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────
 # 오늘 시작 수: started 기록에서 사용량 한도·로그인 만료로 큐에 되돌린 실행은 뺀다.
+# 되돌린 런을 이어 가는 resumed(requeued, #1132)는 시작 1회로 센다 — 되돌릴 때 이미 1회를 뺐다.
 started_today() {
   [[ -f "$RUNS_FILE" ]] || { printf '0\n'; return; }
   # 오늘(UTC) 날짜는 jq now로 — date exec 없이(#1063). date -u +%Y-%m-%d와 같은 값이다.
   jq -Rn '(now | todate[0:10]) as $day | [inputs | fromjson? | objects | select((.at // "") | startswith($day))] as $e
-    | ([$e[] | select(.event == "started")] | length) - ([$e[] | select(.event == "finished" and .requeued == true)] | length)
+    | ([$e[] | select(.event == "started" or (.event == "resumed" and .requeued == true))] | length)
+      - ([$e[] | select(.event == "finished" and .requeued == true)] | length)
     | if . < 0 then 0 else . end' "$RUNS_FILE" 2>/dev/null || printf '999999\n'
 }
 # 오늘(UTC) 끝난 실행의 비용 합계(USD). 예산은 실행당이라 보드가 하루 사용량 옆에 함께 보인다.
@@ -1084,8 +1252,10 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
   ! auth_waiting || return 1
   while IFS=$'\037' read -r cand project deps prev; do
     [[ -n "$cand" ]] || continue
+    repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+    # 기준 브랜치 CI가 깨진 동안 그 project의 새 런은 띄우지 않는다(#1149) — 기록은 queued 그대로, 다음 회차에 다시 본다.
+    if base_ci_blocked "$project" "$repo" "$cand"; then continue; fi
     if [[ "$deps" != "[]" && -n "$deps" ]]; then
-      repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
       wait="$(deps_wait "$repo" "$deps")"
       reason="${wait%%$'\037'*}" refs="${wait#*$'\037'}"
       if [[ -n "$reason" ]]; then
@@ -1167,6 +1337,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
 command_sync() {
   tick_begin || return 0
   sync_records "$TICK_ROWS"
+  check_duplicates "$TICK_ROWS"
   sync_labeled "$TICK_ROWS"
 }
 
@@ -1175,6 +1346,7 @@ command_tick() {
   tick_begin || return 0
   rows="$TICK_ROWS"
   sync_records "$rows"
+  check_duplicates "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
   # 인증 대기(#1131): 회차마다 로그인 확인 한 번. 대기가 이어지면 결정 답 코멘트만 모으고(resume은 띄우지 않는다) LLM 런 없이 끝낸다.
@@ -1409,30 +1581,62 @@ resolved_text() { # $1=resolution JSON $2=run id
     + "실행한 검증:\n" + (.evidence.checks | map("- `\(.command // "" | tostring | gsub("[\r\n]+"; " "))` → \(.result // "" | tostring | gsub("[\r\n]+"; " "))") | join("\n")) + "\n\n"
     + "확인 뒤 이슈를 닫아 주세요. 큐는 이슈를 자동으로 닫지 않습니다."' <<<"$1"
 }
-decision_text() { # $1=exit $2=run id
-  local what="사람의 판단이 필요해 멈췄습니다"
+# exit 10 결과 판정(#1121): 러너는 승인 대기·결정 대기를 모두 10으로 내므로 상태와 열린 결정 수까지 본다.
+# command_worker의 next·reason·rstatus·RUNNER_DIR을 읽고 next·reason을 정한다.
+exit10_outcome() {
+  case "$rstatus" in
+    waiting_approval) next=needs-decision reason="runner_exit_10" ;;
+    waiting_decision)
+      if [[ "$(open_decisions "$RUNNER_DIR")" == 0 ]]; then
+        next=failed reason="runner_exit_10_no_open_decision"
+      else
+        next=needs-decision reason="runner_exit_10"
+      fi ;;
+    *) next=failed reason="runner_exit_10" ;;
+  esac
+}
+# 멈춘 사유와 구분(#1156): 러너 state의 첫 finding을 사유로 보이고, 기계적으로 다시 확인할 수 있는 것(publish 실패·증거 기록 빈틈)이
+# 재확인·재시도 뒤에도 남았는지(자동 확인 실패), 러너가 확인할 수 없는 판단인지(결정 필요)를 나눈다. 홈 폴더 경로는 ~로 줄인다.
+decision_reason() { # $1=state file → "사유\037구분" (state가 없으면 빈 값)
+  [[ -n "$1" && -f "$1" ]] || return 0
+  jq -r --arg h "$HOME" '[((.findings // [])[0] // .behavior_review.summary // .message // "" | tostring
+      | gsub("[\r\n\u001f]+"; " ") | (if $h == "" then . else split($h) | join("~") end) | .[0:300]),
+    (if ((.publish.problems // []) | length) > 0 then "자동 확인 실패 — 러너가 재시도한 뒤에도 게시(push·PR)가 실패했습니다. 결정할 내용이 아니라 인증·권한·원격 상태를 고친 뒤 retry 하면 됩니다"
+     elif .behavior_review.status == "unverified" and ((.behavior_review.summary // "") | startswith("reported verified without")) then
+       "자동 확인 실패 — 동작 검증은 verified로 보고됐지만 러너가 다시 물은 뒤에도 증거 기록에 빈틈이 남았습니다. 증거 폴더를 확인한 뒤 retry 하면 됩니다"
+     else "결정 필요 — 러너가 기계적으로 다시 확인할 수 없는 판단입니다" end)] | join("\u001f")' "$1" 2>/dev/null || true
+}
+decision_text() { # $1=exit $2=run id [$3=state file]
+  local what="사람의 판단이 필요해 멈췄습니다" why="" kind=""
   [[ "$1" != 10 ]] || what="Brief 승인을 기다리며 멈췄습니다"
-  printf '%s\n' "ai-harness 이슈 감시 큐: 러너가 $what(종료 코드 $1)." "" "- 런 ID: ${2:-(없음)}" "" \
+  [[ "$1" == 10 ]] || IFS=$'\037' read -r why kind <<<"$(decision_reason "${3:-}")"
+  printf '%s\n' "ai-harness 이슈 감시 큐: 러너가 $what(종료 코드 $1)." ""
+  [[ -z "$why" ]] || printf '%s\n' "- 멈춘 이유: $why"
+  [[ -z "$kind" ]] || printf '%s\n' "- 구분: $kind"
+  printf '%s\n' "- 런 ID: ${2:-(없음)}" "" \
     "이 런을 실행한 기기에서 \`/ai-harness:issue status\`로 작업 clone을 확인하고 \`workflow-driver.sh status --run ${2:-<id>}\`로 내용을 본 뒤 \`resume --run ${2:-<id>}\`(승인 대기면 \`approve\`)로 이어 갑니다." "" \
     "원인을 기준 브랜치에서 고친 뒤 \`${PREFIX}retry\` 라벨을 붙이면 최신 기준 브랜치의 새 clone에서 새 런으로 다시 처리하고, 남은 clone은 정리합니다."
 }
 
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
-  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
+  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" rec_rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" gate_class="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
-  local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err=""
+  local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
+  local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
   local account_home="" auth_tried="" expired_home="" switch_home=""
   local -a args=() acct_env=()
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
   local rec_status=""
   # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
+  # 사용량 한도·로그인 만료로 되돌린 런(requeue_resume, #1132): 남긴 clone에서 같은 런을 인자 없이 resume한다.
   # 계정 전환(#1131): account_home이 있으면 러너를 그 계정 폴더(CLAUDE_CONFIG_DIR)로 띄운다. auth_tried는 이번 만료 연쇄에서 이미 만료로 끝난 계정들.
-  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev account_home auth_tried <<<"$(jq -r '[(.status // ""),
+  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev account_home auth_tried requeue <<<"$(jq -r '[(.status // ""),
     (.project | tostring), (.id | tostring), (.type // "feature"), (.resume_args // ""), (.run_id // ""), (.clone // ""),
     (.runner_dir // ""), (if .lost_resume == true then "1" else "" end), (.net_retries // 0), (.account_home // ""),
-    ((.auth_tried // []) | map(tostring) | join("\n") | @json)] | map(tostring) | join("\u001f")' <<<"$rec")"
+    ((.auth_tried // []) | map(tostring) | join("\n") | @json),
+    (if .requeue_resume == true then "1" else "" end)] | map(tostring) | join("\u001f")' <<<"$rec")"
   auth_tried="$(jq -r '.' <<<"${auth_tried:-\"\"}" 2>/dev/null)"
   [[ "$net_prev" =~ ^[0-9]{1,9}$ ]] || net_prev=0
   [[ "$rec_status" == working ]] || return 0
@@ -1442,6 +1646,10 @@ command_worker() {
   [[ -z "$resume_file" ]] || lost=""
   resuming=""
   [[ -z "$resume_file" && -z "$lost" ]] || resuming=1
+  # 되돌린 런을 이어 갈 수 없으면(clone·런이 사라졌거나 끝남) 새로 시작하고, 남은 clone은 새 시작 때 지운다.
+  if [[ -z "$resuming" && -n "$requeue" ]]; then
+    if requeue_resumable "$rec"; then resuming=1 requeued=1; else stale_clone="$resume_clone"; fi
+  fi
   [[ -n "$resuming" ]] || resume_run="" resume_clone="" resume_dir=""
   row="$(allowed_rows "$project" | head -n 1)"
   repo="$(jq -r '.repo // empty' <<<"$row" 2>/dev/null)"
@@ -1489,15 +1697,16 @@ command_worker() {
   # 이벤트를 먼저 남기고 클레임 표시를 지운다 — 하루 상한 검사가 그 사이 시작을 덜 세지 않는다.
   if [[ -n "$resuming" ]]; then
     # 이어 가기는 새 시작이 아니다(하루 상한에 세지 않는다). 런·clone 기록은 그대로 둔다. 끊긴 런 이어 가기는 여기서 1회를 쓴다(auto_resumed).
-    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" --argjson s "$slot_json" --arg lost "$lost" \
-      '{runner_run:$r, log:$l} + (if $lost == "" then {} else {lost:true} end) + $s')"
+    # 되돌린 런의 이어 가기(requeued)는 하루 상한에 시작 1회로 센다(started_today).
+    log_event "$project" resumed "$key" "$(jq -cn --arg r "$resume_run" --arg l "$log_file" --argjson s "$slot_json" --arg lost "$lost" --arg rq "$requeued" \
+      '{runner_run:$r, log:$l} + (if $lost == "" then {} else {lost:true} end) + (if $rq == "" then {} else {requeued:true} end) + $s')"
     state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, log:$l, resume_args:null} + $s
-        + (if $lost == "" then {} else {auto_resumed:true} end) + {at:$now} | del(.launch_pending, .lost_resume))' \
+        + (if $lost == "" then {} else {auto_resumed:true} end) + {at:$now} | del(.launch_pending, .lost_resume, .requeue_resume))' \
       --arg key "$key" --argjson pid "$$" --arg l "$log_file" --argjson s "$slot_json" --arg lost "$lost" || true
   else
     log_event "$project" started "$key" "$(jq -cn --arg a "$action" --arg l "$log_file" --argjson m "$merge_gate" --argjson s "$slot_json" \
       '{action:$a, log:$l} + (if $m then {merge_gate_pending:true} else {} end) + $s')"
-    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null} + $s + {at:$now}
+    state_update '.issues[$key] = ((.issues[$key] // {}) + {worker_pid:$pid, action:$a, log:$l, started_at:$now, run_id:null, clone:null, requeue_resume:null, continued_pr:null} + $s + {at:$now}
         | del(.launch_pending))' \
       --arg key "$key" --argjson pid "$$" --arg a "$action" --arg l "$log_file" --argjson s "$slot_json" || true
   fi
@@ -1515,6 +1724,7 @@ command_worker() {
     fi
     [[ -z "$resume_file" ]] || find "$resume_file" -delete 2>/dev/null || true
   else
+  [[ -z "$stale_clone" ]] || remove_clone "$stale_clone"
   base="$(hm_resolve_base "$repo")"
   work_dir="$WORK_TREES_DIR/issue-$(hm_short_key "$project")-$start_epoch-$$"
   mkdir -p "$WORK_TREES_DIR"
@@ -1536,6 +1746,20 @@ command_worker() {
       args=(start --workflow investigate --request-file "$req" --repo "$work_dir")
     fi
   elif [[ -z "$fail" ]]; then
+    # 앞 런이 연 PR이 열려 있으면(#1132) 새 브랜치 대신 가장 최근 PR의 head 브랜치에서 이어 간다 — publish가 같은 브랜치에 push하고
+    # 같은 PR을 다시 쓴다. 이어 가지 못하면 detached 새 시작이고, 새 PR이 열리면 앞 OPEN PR들을 닫는다(supersede_prs).
+    if [[ "$SRC_KIND" == github ]]; then
+      while IFS=$'\037' read -r p_url p_head; do
+        [[ -n "$p_url" ]] || continue
+        prev_open+="$p_url"$'\n'
+        cont_pr="$p_url" cont_head="$p_head"
+      done <<<"$(open_runner_prs "$key")"
+      if [[ -n "$cont_pr" ]] && continue_pr_branch "$work_dir" "$cont_head" "$log_file" "$repo"; then
+        printf '열린 PR 브랜치에서 이어 갑니다: %s (%s)\n' "$cont_head" "$cont_pr" >>"$log_file"
+        log_event "$project" continued_pr "$key" "$(jq -cn --arg u "$cont_pr" --arg h "$cont_head" '{pr:$u, head:$h}')"
+        rec_set "$key" '{continued_pr:$u}' --arg u "$cont_pr" || true
+      fi
+    fi
     args=(start --issue "$id" --workflow "$type" --repo "$work_dir")
   fi
   fi
@@ -1574,9 +1798,10 @@ command_worker() {
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
     # 상태·PR·stale revert 확인 오류·resolution을 jq 한 번으로(#1063).
-    IFS=$'\037' read -r rstatus pr revert_err resolution <<<"$(jq -r '[(.status // "" | tostring),
+    IFS=$'\037' read -r rstatus pr revert_err pub_transient resolution <<<"$(jq -r '[(.status // "" | tostring),
       (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
       (.publish.revert_check.error? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
+      (.publish.transient? == true | tostring),
       (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
@@ -1590,6 +1815,9 @@ command_worker() {
         net_cause=adapter_unreachable
       elif [[ "$rc" == 20 && -z "$pr" && -n "$revert_err" ]]; then
         net_cause=revert_fetch_failed
+      elif [[ "$rc" == 20 && -z "$pr" && "$pub_transient" == true ]]; then
+        # 러너가 재시도한 뒤에도 남은 GitHub 일시 오류로 publish가 실패했다(#926) — 사람의 결정이 아니라 다시 해 볼 일이다.
+        net_cause=publish_transient
       fi
     fi
   fi
@@ -1619,7 +1847,7 @@ command_worker() {
     next=needs-info reason="no_acceptance"
   elif [[ "$action" == triage ]]; then
     if [[ "$rc" == 10 ]]; then
-      next=needs-decision reason="runner_exit_10"
+      exit10_outcome
     elif [[ "$rc" != 0 ]]; then
       next=failed reason="runner_exit_$rc"
     elif [[ "$(git -C "$work_dir" rev-parse HEAD 2>/dev/null)" != "$head_before" || -n "$(git -C "$work_dir" status --porcelain 2>/dev/null)" ]]; then
@@ -1630,8 +1858,10 @@ command_worker() {
     fi
   elif [[ -n "$pr" ]] && [[ "$rc" == 0 || "$rc" == 20 || "$rc" == 30 ]]; then
     next=needs-review reason="pr_opened"
-  elif [[ "$rc" == 10 || "$rc" == 20 ]]; then
-    next=needs-decision reason="runner_exit_$rc"
+  elif [[ "$rc" == 10 ]]; then
+    exit10_outcome
+  elif [[ "$rc" == 20 ]]; then
+    next=needs-decision reason="runner_exit_20"
   elif [[ -z "$pr" && "$rc" == 30 && "$rstatus" == incomplete && -n "$resolution" ]] \
     && { [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"; resolution_verified "$repo" "$base" "$resolution"; }; then
     # 근거가 기준 브랜치에서 확인된 "이미 해결됨"은 실패가 아니라 사람 확인이다. 이슈는 닫지 않는다.
@@ -1662,7 +1892,7 @@ command_worker() {
       if [[ "$reason" == decision_rejected ]]; then
         log_event "$project" decision_rejected "$key" "$(jq -cn --arg id "$RUNNER_ID" --arg e "$(tail -n 5 "$log_file" 2>/dev/null | head -c 600)" '{runner_run:$id, error:$e}')"
       elif [[ "$rc" != 10 || "$rstatus" != waiting_decision ]]; then
-        post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID")"
+        post_comment "$project" "$repo" "$key" "$id" "$(decision_text "$rc" "$RUNNER_ID" "$st_file")"
       fi
       outcome=needs_decision
       ;;
@@ -1701,10 +1931,18 @@ command_worker() {
   esac
   # 러너가 이어 갈 수 있게 멈췄으면(승인 대기·사람 판단·미완료·멈춤) clone을 남긴다(resume용).
   if [[ -n "$RUNNER_ID" && "$next" == needs-decision ]]; then keep=1; fi
+  # 사용량 한도·로그인 만료로 되돌린 런은 다음 회차가 같은 clone에서 resume으로 잇는다(#1132). 연결 오류 재시도는 새 clone으로 다시 한다.
+  if [[ "$next" == queued && ( "$reason" == usage_limit || "$reason" == auth_expired ) && -n "$RUNNER_ID" && -n "$work_dir" && -f "$work_dir/$RUNNER_REL" ]]; then
+    keep=1
+  fi
   [[ -n "$keep" ]] || { remove_clone "$work_dir"; work_dir=""; }
+  # 열린 결정 없이 exit 10으로 끝난 런은 기록에 waiting_decision을 남기지 않는다(#1121). 코멘트에는 실제 러너 상태를 보인다.
+  rec_rstatus="$rstatus"
+  [[ "$reason" != runner_exit_10_no_open_decision ]] || rec_rstatus=""
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
       + (if $rd == "" then {} else {runner_dir:$rd} end)
+      + {requeue_resume:(if $s == "queued" and $c != "" then true else null end)}
       + (if $sw != "" then {account_home:$sw, auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
          elif $eh != "" then {auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
          elif ($cur.auth_tried // null) != null then {auth_tried:null} else {} end)
@@ -1716,7 +1954,7 @@ command_worker() {
          elif $s == "queued" then {net_retries:$nn, retry_after:$ra, net_cause:$nc, run_id:null, clone:null, resume_args:null}
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
+    --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
     --arg sw "$switch_home" --arg eh "$expired_home" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
@@ -1731,6 +1969,7 @@ command_worker() {
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
       + (if $g == "" then {} else {merge_gate:$g} + (if $gr == "" then {} else {merge_gate_reason:$gr} end) end)
       + (if $gc == "" then {} else {merge_gate_class:$gc} end)')"
+  [[ "$outcome" != pr_opened || -z "$pr" || -z "$prev_open" ]] || supersede_prs "$project" "$key" "$pr" "$prev_open"
   if [[ "$outcome" == failed ]]; then
     "$DIR/health.sh" failure issue_auto "$reason" >/dev/null 2>&1 || true
   else
@@ -1751,7 +1990,8 @@ command_worker() {
 chain_next() {
   local rows="" key=""
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
-    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES; do
+    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
+    HM_ISSUE_AUTO_BASE_CI_GATE; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
@@ -1933,6 +2173,7 @@ command_status() {
          | map({key, status, pr, run_id, clone} + ref + (if (.runner_dir // "") == "" then {} else {runner_dir} end)
            + (if (.resume_args // "") == "" then {} else {answer_pending: true} end))),
        merging: ($all | map(select(.status | IN("merge-queued", "verifying"))) | map({key, status, pr, merge_commit})),
+       duplicates: ($all | map(select((.dup_prs // []) | length >= 2)) | map({key, prs: .dup_prs} + ref)),
        counts: ($all | group_by(.status // "") | map({(.[0].status // "unknown"): length}) | add // {}),
        cursors: ($st.cursors // {})}'
 }
