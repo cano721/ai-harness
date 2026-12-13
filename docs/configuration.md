@@ -93,6 +93,9 @@ HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 
 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
 HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
 HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=2 # 자동 병합 관문이 기준 브랜치 내용 충돌로 탈락시킨 PR을 러너 sync-base로 풀어 보는 PR당 최대 횟수. 넘거나 풀지 못하면 needs-review(conflict_unresolved). 0 = 시도 안 함
+HM_ISSUE_AUTO_CI_RERUN_MAX=1      # 관문이 켜진 merge 단계에서 PR을 연 런이 원격 CI 실패(exit 20)로 끝나면 실패 job을 gh run rerun --failed로 다시 돌리는 이슈당 누적 최대 횟수. 통과하면 관문으로, 넘거나 다시 실패하면 needs-review(ci_failed:rerun_<사유>). 0 = 시도 안 함
+HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다리는 시간(분). 넘으면 needs-review(ci_failed:rerun_timeout)
+HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조회하는 간격(초)
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
