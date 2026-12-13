@@ -1380,9 +1380,9 @@ resume_lost() { # $1=허용 저장소 rows
 }
 
 # ── 실행 중 런과 겹치는 이슈 미루기(#1150) ───────────────────────────────────
-# 실행 중 런(같은 project, working, run_id·runner_dir 있음)의 변경 예정 파일: 승인된 Brief(state.json approval.brief_hash == brief_hash —
+# 실행 중 런(같은 project, working)의 변경 예정 파일: 승인된 Brief(state.json approval.brief_hash == brief_hash —
 # 러너의 승인 판별과 같은 식)의 .brief·design.reuse·design.new에서 뽑은 경로가 1순위, 없거나 승인 전이면 런 clone의 지금까지 diff
-# (diff_base // start_head 기준 작업 트리 + 미추적 파일). 둘 다 비면 그 런은 겹침 판정에서 빠진다. 승인 Brief가 있으면 git은 부르지 않는다.
+# (diff_base // start_head 기준 작업 트리 + 미추적 파일). 둘 다 비면 running_files가 그 기록의 큐 시절 scope로 대신한다. 승인 Brief가 있으면 git은 부르지 않는다.
 run_files() { # $1=runner_dir $2=clone → JSON 배열
   local dir="$1" clone="$2" res="" base=""
   [[ -f "$dir/state.json" ]] || { printf '[]\n'; return 0; }
