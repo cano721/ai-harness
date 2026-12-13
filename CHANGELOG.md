@@ -8,6 +8,17 @@
 
 ## Unreleased
 
+## v0.133.0 (2026-12-14)
+### 새 기능
+
+- `resume --accept-ui [--reason "<사유>"]`로 UI 미검증(`ui_unverified`) 멈춤을 사람이 수용하고 publish → 원격 CI → (개인 단계가 merge·deploy면) 병합까지 러너가 그래프대로 이어 간다. 터미널 확인(승인 전 Bash 노드가 돌지 않은 실행이면 멈춘 뒤 대화의 "승인"도)만 받고, 수용 사실과 사유는 state·progress.log·PR 본문(`UI 미검증 항목을 사람이 수용함: <항목>·<사유>`)에 남는다. 다른 멈춤과 UI blocking finding으로 멈춘 실행은 상태를 바꾸지 않고 2로 거부한다. (#926)
+- 이슈 감시 큐가 동시 실행일 때, 실행 중인 런이 바꿀 파일(승인된 Brief의 경로, 없으면 지금까지의 diff)과 이슈 본문의 경로·`area_labels` 영역이 겹치는 이슈는 시작을 미루고 겹치지 않는 다음 이슈를 띄웁니다(`skipped overlap:<run>`). 모든 후보가 겹치는 회차가 `HM_ISSUE_AUTO_OVERLAP_MAX_TICKS`(기본 3, 0이면 끔)번 이어지면 가장 오래된 이슈를 그대로 시작합니다. (#1150)
+
+### 동작 변경
+
+- `baseline_changed`·`ui_unverified` 멈춤 메시지와 `status`가 approval auto가 대신하지 않는 이유(`approval auto는 Brief 승인만 대신한다. 이 멈춤은 <기준점 변경 수용 / UI 미검증 수용>이라 사람이 정한다`)와 이어 갈 명령을 보인다. `docs/automation.md`에 approval auto가 대신하는/대신하지 않는 게이트 표를 더했다. (#926)
+- interrogate 노드가 있는 사용자 그래프에서 `behavior_review`나 `ui_review`가 interrogate로 가는 전이(`behavior_verified_interrogate`·`ui_verified_interrogate`)가 빠졌으면, 이제 그래프 검증기(`validate-feature-graph.sh`·`validate-bug-fix-graph.sh`)가 그 그래프를 거부한다. 전이가 빠진 채로는 러너가 interrogate를 조용히 건너뛰었다. 기본 템플릿 그래프는 이미 이 전이를 갖고 있다. (#1113)
+
 ## v0.132.0 (2026-12-13)
 ### 업데이트 후 해야 할 일
 
