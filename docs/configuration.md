@@ -88,9 +88,11 @@ HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~5, 틀리면
 HM_ISSUE_AUTO_BUDGET_USD=10      # 실행당 예산(노드 로그 total_cost_usd 합계, codex는 비용 정보 없음). unlimited = 감시 안 함
 HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login·Jira accountId). 비면 harness:auto 라벨 이슈만 처리
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
-HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
+HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
+HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
+HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=2 # 자동 병합 관문이 기준 브랜치 내용 충돌로 탈락시킨 PR을 러너 sync-base로 풀어 보는 PR당 최대 횟수. 넘거나 풀지 못하면 needs-review(conflict_unresolved). 0 = 시도 안 함
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
@@ -303,7 +305,7 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
 - `/harness-init`은 빌드 파일 없이 문서 폴더로 이뤄진 저장소(`scripts/product-scan.sh scan`의 `candidate:true`)를 기획 저장소 후보로 보이고, 사용자가 확정하면 인터뷰 답으로 `kind`·`code_paths`·`code_repos`·`product`를 씁니다. `product_repo`·`design_system`·`ux_writing`은 묻거나 쓰지 않고 그대로 보존합니다. sync는 이 필드를 바꾸지 않고 `validate` 위반을 보고만 하며, `kind`·`code_paths`로 관리 생성물을 거릅니다 — 기획 저장소는 `/product-plan`을 받고, 구현 워크플로(implement-feature·fix-bug·investigate·design-polish)는 `code_paths`가 있을 때만 받습니다. `kind`가 없는 코드 저장소의 sync 결과는 그대로입니다.
 - **진입점 위치(`entrypoints`)**: 저장소의 `.claude-plugin/plugin.json` `commands`가 `.claude/commands`(또는 `.claude` 전체)를 플러그인으로 내보내면 `/harness-init`이 그 사실(`scripts/existing-assets.sh scan`의 `plugin_exports_claude_commands`)을 보고 진입점 위치를 묻습니다 — `.claude/commands`에 만들면 하네스 진입점이 플러그인 명령으로 함께 배포됩니다. "진입점 없음"을 고르면 manifest에 `"entrypoints": {"claude": "none"}`을 씁니다. 감지되지 않으면 묻지 않고 필드도 쓰지 않습니다. `"none"`이면:
   - `.claude/commands/*` 진입점을 만들지 않고, sync(`harness-sync-state.sh plan`)도 그 경로를 생성·갱신·drift(`approval_required`) 대상으로 보지 않습니다. 이전에 관리하던 진입점은 `orphaned`에 사유 `entrypoints_disabled`로 올라 사용자 확인 뒤 지우고 `forget`(또는 `exclude`)합니다.
-  - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
+  - AGENTS.md 워크플로 표는 Claude 진입점 대신 러너 직접 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow <feature|bug-fix|general|investigate|polish|review|plan> --request "<요청>"`, 릴리스는 `start --workflow release --version <x.y.z>`)을 싣습니다. sync의 AGENTS.md 등재 제안은 `/<워크플로>`나 `.ai-harness/workflows/<워크플로>.md`가 있으면 등재로 봅니다.
   - `entrypoints`는 init(인터뷰 답)만 쓰고 sync는 보존합니다. 위치를 바꾸려면 이 필드만 고치고 다음 sync의 orphan 정리를 따릅니다. Codex 진입점(`.agents/skills/*`)과 `.claude/agents`·`.claude/skills`는 영향받지 않습니다.
 - **`product_repo`가 생성물에 주는 효과**: 코드 저장소에 `product_repo`가 있으면 `/harness-init`이 만드는 문서가 기획 저장소 정책을 원본으로 삼습니다. `product_repo`가 없으면 생성물은 지금과 같습니다.
 - **`product_repo`가 러너에 주는 효과(#1004)**: feature·bug-fix 러너는 start 때 기획 저장소와 읽을 브랜치(같은 이름 브랜치, 없으면 런 기준 브랜치와 같은 이름의 브랜치(#1009), 없으면 `origin/HEAD` 기본 브랜치, 그것도 없으면 기획 저장소의 현재 브랜치)·커밋을 정해 Brief에 근거 정책 절(`policy_refs`: 파일·절 제목·브랜치·커밋, 또는 `none`과 한 줄 이유)을 요구하고, 비어 있으면 승인 전에 다시 요청합니다. review는 그 절과 diff의 값을 대조하고, 정책 쪽 변경이 필요하면 PR 본문의 `## 정책 변경 제안`으로 남깁니다. 기획 저장소가 이 PC에 없으면 그 사실만 Brief에 적고 진행합니다([워크플로](workflows.md) "근거 정책").

@@ -214,7 +214,7 @@ assert_contains "$(cat "$ROOT/docs/automation.md")" 'issue-auto/running.<n>.lock
 conf_line="$(grep '^HM_ISSUE_AUTO_CONCURRENCY=' "$ROOT/docs/configuration.md")"
 for w in 1~5 부하 사용량 충돌; do assert_contains "$conf_line" "$w" "configuration line mentions $w"; done
 assert_contains "$(cat "$ROOT/skills/issue/SKILL.md")" "--concurrency" "the issue skill shows the configure flag"
-assert_contains "$(cat "$ROOT"/changelog.d/901-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
+assert_contains "$(cat "$ROOT"/changelog.d/901-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "(#901)" "changelog fragment for #901"
 pass "docs describe the issue-auto concurrency setting"
 
 # #1118 clone 실패 진단·재시도: PATH 앞 git shim이 clone을 실패시킨다. clone-fail 파일의 숫자만큼(always면 매번) 실패하고,
@@ -324,5 +324,17 @@ wait_for "every run is done" idle
 assert_eq 2 "$(ev_count started)" "chain_next does not start the queue during the wait"
 assert_eq 'failed|queued|queued' "$(ia_rec 541 .status)|$(ia_rec 543 .status)|$(ia_rec 544 .status)" "the chain leaves the queue alone"
 pass "issue-auto holds the queue across slots while the login is expired"
+
+# 가짜 이슈 DB(#1166): 테스트의 ia_issue(추가)와 백그라운드 worker가 부르는 가짜 gh issue edit(라벨)가 겹쳐도 이슈가 사라지지 않는다.
+ia_reset
+printf 'harness:working\n' >>"$IA_STUB/gh-labels"
+ia_issue 900 alice "" "$ACC"
+( for _ in $(seq 1 60); do "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working >/dev/null 2>&1; done ) &
+db_edit_pid=$!
+for n in $(seq 901 960); do ia_issue "$n" alice "" "$ACC"; done
+wait "$db_edit_pid"
+assert_eq 61 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when ia_issue and a background gh issue edit overlap"
+assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept"
+pass "the fake issue DB serializes its writers"
 
 finish_tests

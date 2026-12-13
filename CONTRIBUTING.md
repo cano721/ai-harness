@@ -76,6 +76,8 @@ chore/bump-ci-shellcheck
 
 릴리스 때 `scripts/release-prep.sh <version>`이 조각들과 `## Unreleased`에 남은 항목(옛 방식으로 쓴 PR)을 합쳐 버전 절을 만들고 조각 파일을 지운다. 소제목은 `업데이트 후 해야 할 일` → `새 기능` → `동작 변경` → `버그 수정` 순으로 한 번씩 나오고, 소제목 안에서는 `## Unreleased` 항목이 먼저, 그 뒤에 조각이 파일명 앞 이슈 번호의 숫자 오름차순(같으면 파일명순)으로 온다. 한 파일 안의 항목 순서는 그대로다. 결과 CHANGELOG 형식은 이전과 같다.
 
+`CHANGELOG.md`는 에이전트가 한 번에 읽을 수 있게 최근 버전 절만 둔다. 옛 버전 절은 형식 그대로 보관본 `changelog/archive.md`(최신부터)에 있고, 본문 끝의 `## 이전 버전` 꼬리가 보관본을 가리킨다. 릴리스 때 `release-prep.sh`가 새 버전 절을 확정한 뒤 본문이 `HM_CHANGELOG_MAX_BYTES`(기본 80000바이트)를 넘으면 가장 오래된 버전 절부터 하나씩 보관본 맨 위로 옮긴다. 상한 이하가 되거나 버전 절이 하나 남으면 멈춘다. 옮긴 절은 바이트 그대로라 본문 버전 절과 보관본 버전 절을 이어 붙이면 원래 내용과 같다. 이미 나간 항목의 문구는 고치지 않는다. `scripts/changelog-section.sh`와 보드 "바뀐 것"·"릴리스 이력"은 본문에 없는 버전을 보관본에서 읽는다. 이미 있는 버전 검사(`changelog already carries`)도 보관본까지 본다.
+
 사용자가 읽고 판단할 수 있게 쓰고, 내부 리팩터링만 있는 PR은 조각을 남기지 않아도 된다.
 
 항목 바로 아래에 들여쓴 `요약:` 줄을 둔다. 보드 하네스 안내는 항목을 펼치면 이 요약을 먼저 보이고 원문은 "자세히"에 접는다. 요약은 사용자가 처음 읽는 설명이다 — 제목을 되풀이하지 말고, 한두 문장으로 "무엇이 생겼고 어떻게 쓰는지" 또는 "무엇을 해야 하는지"를 말한다. 배경·실측·구현은 원문에 남긴다. 화면을 봐야 이해되는 항목은 `요약:` 아래에 `![무엇을 보여 주는지](assets/release-notes/<버전>-<이름>.png)`를 들여써 두고, 이미지는 `.ai-harness/docs/ui.md`의 격리 보드 절차로 찍어 플러그인 루트 `assets/release-notes/`에 넣는다(png·jpg·webp·gif, SVG는 받지 않는다).
@@ -192,7 +194,7 @@ bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
 shellcheck -x scripts/*.sh scripts/board/*.sh tests/*.sh     # 미설치 시 npx --yes shellcheck
 ```
 
-CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`, `shard (1)`~`shard (5)`(`.github/workflows/test.yml`의 matrix job `shard`), `windows`, `macos (1)`~`macos (4)`(macOS 시스템 `/bin/bash` 3.2로 도는 matrix job `macos`)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`macos (n)`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core-runner.sh`가 검사).
+CI 필수 체크는 집계 job `test` 하나다. `test`는 `lint`, `shard (1)`~`shard (5)`(`.github/workflows/test.yml`의 matrix job `shard`), `windows`, `macos (1)`~`macos (4)`(macOS 시스템 `/bin/bash` 3.2로 전체 회귀를 도는 matrix job `macos`), `macos-light`(macOS `/bin/bash` 3.2 문법 검사만)를 `needs`로 묶어 `if: always()`로 돌고, 그중 하나라도 실패·취소·건너뜀이면 실패한다. 예외는 macOS 한 쌍이다: `macos`는 `main`·`develop` push와 `main` 대상 PR(릴리스)에서만, `macos-light`는 그 밖의 PR(`develop` 대상)에서만 돌아서, 설계상 건너뛴 한쪽만 skipped로 받아들이고 둘 다 건너뛰면 실패한다. 그래서 bash 3.2 실행에서만 드러나는 회귀는 PR이 아니라 병합 뒤 `develop` push의 `macos`에서 잡힌다. `$VAR한글`처럼 bash 3.2가 깨지는 패턴은 `tests/bash32-check.py`가 Linux에서도 정적으로 막는다. 브랜치 보호에는 `test`만 필수 체크로 등록하고 `shard (n)`·`macos (n)`·`macos-light`·`lint`는 등록하지 않는다 — 샤드 수를 바꿔도 보호 규칙은 그대로 둔다. 워크플로에 job을 새로 추가하면 `test`의 `needs`에도 넣는다(`tests/core-runner.sh`가 검사).
 
 공개 저장소라 회사명·사용자 ID·실명 같은 식별자를 커밋하지 않는다. `scripts/identifier-scan.sh`가 저장소 밖의 금지어 목록 `HM_IDENTIFIER_DENYLIST`로 추적 파일 전체(`git ls-files`, 바이너리 제외)를 대소문자 무시 고정 문자열로 검사한다. 경로를 인자로 주면 그 파일·디렉토리만 본다. 목록은 소스에 두지 않는다.
 

@@ -55,6 +55,7 @@ usage:
   autofix-auto.sh track --project <id> --candidate <json> --pr <url>   # 수동으로 연 PR도 검증 대상에 올린다
   autofix-auto.sh run <project> <repo> <candidate-json-file>   # sweep이 띄우는 detached worker
   autofix-auto.sh runs [--limit N]
+  autofix-auto.sh notify                        # 승인·결정 대기로 멈춘 런을 한 번 알린다(SessionStart, systemMessage JSON)
   autofix-auto.sh configure [--auto 0|1] [--add-repo <project_id>] [--remove-repo <project_id>] [--interval-minutes N|off]
                             [--daily-max N|unlimited] [--max-attempts N] [--budget-usd X|unlimited]
                                                 # 무인 실행 설정을 ~/.ai-harness/config에 쓴다(인자 없으면 현재 값만 보여 준다)
@@ -1074,6 +1075,37 @@ command_configure() {
   config_show
 }
 
+# 세션 시작 알림(#1037): 러너 승인 대기·결정 대기로 멈춘 시그니처를 런마다 한 번 알린다. 둘 다 시그니처 상태는
+# awaiting_approval이라 대기 종류는 러너 state.json의 status로 가른다. 알린 런은 wait_notified_run에 남긴다.
+# SessionStart 예산 안에서 돌도록 LLM·네트워크 없이 jq만 쓴다. 알릴 것이 없으면 아무것도 출력하지 않는다.
+command_notify() {
+  local files=() f="" project="" sig="" id="" st="" clone="" title="" kind="" next="" msg="" n=0
+  shopt -s nullglob; files=("$AF_DIR"/*/state.json); shopt -u nullglob
+  for f in ${files[@]+"${files[@]}"}; do
+    project="$(jq -r '.project // empty' "$f" 2>/dev/null)"
+    [[ -n "$project" ]] || continue
+    while IFS=$'\t' read -r sig id st clone title; do
+      [[ -n "$sig" ]] || continue
+      case "$(jq -r '.status // ""' "$st" 2>/dev/null)" in
+        waiting_approval) kind="승인 대기" next="bash $clone/$RUNNER_REL approve --run $id --repo $clone" ;;
+        waiting_decision) kind="결정 대기" next="bash $clone/$RUNNER_REL resume --run $id --repo $clone --decide <ID>=<KEY>" ;;
+        *) continue ;;
+      esac
+      set_sig "$project" "$sig" '{wait_notified_run:$id}' --arg id "$id" || continue
+      [[ -n "$clone" && -d "$clone" ]] || next="$next (clone 경로 없음)"
+      msg="$msg"$'\n'"- $title — $kind: $next"
+      n=$((n + 1))
+    done <<<"$(jq -r '.signatures // {} | to_entries[]
+      | select(.value.status == "awaiting_approval" and (.value.runner.run_id // "") != "" and (.value.runner.state // "") != ""
+          and .value.wait_notified_run != .value.runner.run_id)
+      | [.key, .value.runner.run_id, .value.runner.state, (.value.runner.repo // ""),
+         ((.value.title // "") | tostring | gsub("[[:cntrl:]]+"; " ") | gsub("^ +| +$"; "") | .[0:200] | if . == "" then null else . end) // .key]
+      | @tsv' "$f" 2>/dev/null)"
+  done
+  (( n == 0 )) || jq -cn --arg m "ai-harness 자동 수정: 사람 판단을 기다리는 런 ${n}건 — 아래 명령으로 이어 가세요$msg" '{systemMessage:$m}'
+  return 0
+}
+
 command_runs() {
   local limit=20
   [[ "${1:-}" == "--limit" && "${2:-}" =~ ^[0-9]+$ ]] && limit="$2"
@@ -1091,6 +1123,7 @@ case "$command" in
   track) command_track "$@" ;;
   run) [[ $# -eq 3 ]] || usage; command_run "$@" ;;
   runs) command_runs "$@" ;;
+  notify) [[ $# -eq 0 ]] || usage; command_notify ;;
   configure) command_configure "$@" ;;
   *) usage ;;
 esac

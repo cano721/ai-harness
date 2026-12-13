@@ -180,6 +180,30 @@ class Store:
                 stalled[e["project"]] = e.get("cursor")
         cursors = {p: {"cursor": c, "stalled": stalled.get(p) is not None and stalled.get(p) == c}
                    for p, c in (st.get("cursors") or {}).items() if isinstance(p, str)}
+        # 한 이슈에 이슈 감시가 연 열린 PR이 둘 이상(#1132): 기록의 dup_prs(status duplicates)에서 시작해, 최근 이벤트 창의
+        # duplicate_prs가 덮고 뒤에 온 duplicate_prs_cleared가 걷는다. 이벤트 창(RUNS_LIMIT)을 벗어나도 기록이 알림을 잇는다.
+        def dup_row(k, src, prs):
+            prs = [u for u in (_http(u) for u in (prs if isinstance(prs, list) else [])) if u]
+            if len(prs) < 2:
+                return None
+            return {"key": _text(k), "title": _text(src.get("title") or known.get(k, {}).get("title")),
+                    "url": _http(src.get("url") or known.get(k, {}).get("url")), "prs": prs}
+        dups = {}
+        for d in st.get("duplicates") or []:
+            if isinstance(d, dict) and isinstance(d.get("key"), str):
+                row = dup_row(d["key"], d, d.get("prs"))
+                if row:
+                    dups[d["key"]] = row
+        for e in events:
+            k = e.get("issue")
+            if not isinstance(k, str):
+                continue
+            if e.get("event") == "duplicate_prs":
+                row = dup_row(k, e, e.get("prs"))
+                if row:
+                    dups[k] = row
+            elif e.get("event") == "duplicate_prs_cleared":
+                dups.pop(k, None)
         merge = (self.read_config().get("HM_ISSUE_AUTO_MERGE") or "") == "1"
         return {"ok": True, "on": bool(cfg.get("on")), "last_tick": st.get("last_tick"), "repos": cfg.get("repos") or [],
                 "actions": cfg.get("actions") or {}, "default_action": cfg.get("default_action") or "pr",
@@ -188,7 +212,7 @@ class Store:
                 "budget_usd": cfg.get("budget_usd"), "authors": cfg.get("authors") or [], "merge": merge,
                 "started_today": st.get("started_today") or 0, "cost_today_usd": _num(st.get("cost_today_usd")) or 0,
                 "runner_lock_busy": bool(st.get("runner_lock_busy")), "runner_slots_busy": _num(st.get("runner_slots_busy")) or 0,
-                "cursors": cursors, **lists,
+                "cursors": cursors, "duplicates": list(dups.values()), **lists,
                 "sources": [x for x in (_source(e) for e in (st.get("sources") or [])) if x],
                 "history": history, "runs_error": None if rc == 0 else (_last_line(rerr) or "실행 기록을 읽지 못했습니다")}
 

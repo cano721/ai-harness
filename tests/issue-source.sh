@@ -38,6 +38,7 @@ case "$1 $2" in
   "label list") jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$IS_STUB/gh-labels" 2>/dev/null || echo '[]' ;;
   "label create") printf '%s\n' "$3" >>"$IS_STUB/gh-labels" ;;
   "issue comment") echo "https://github.com/acme/svc/issues/42#issuecomment-1" ;;
+  "api graphql") [[ -z "${IS_GQL_FAIL:-}" ]] || { echo "graphql: could not connect" >&2; exit 1; }; cat "$IS_STUB/gql-reply.json" ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -564,5 +565,56 @@ is_local_rm
 rc=0; is_run create "t" "$TEST_TMP/no-such-body.md" >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "create needs a readable body file"
 pass "create opens an issue labeled for the watch queue"
+
+# clear_state(#1144): 그 상태 라벨만 뗀다(닫힌 이슈에도). 뗄 라벨이 없으면 changed false, command 출처는 exit 5, 인자 없으면 usage와 exit 2.
+jq '.state="CLOSED" | .labels=[{name:"bug"},{name:"harness:queued"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-closed-queued.json"
+is_reset_logs
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-closed-queued.json" is_run clear_state 42 queued 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "clear_state on a closed issue exits 0"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--remove-label harness:queued" "clear_state removes the queued label"
+assert_eq 0 "$(grep -c -- '--add-label' "$IS_STUB/gh.log" || true)" "clear_state adds no label"
+assert_eq true "$(jq -r .changed <<<"$out" 2>/dev/null)" "clear_state reports changed"
+jq '.labels=[{name:"bug"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-no-queued.json"
+is_reset_logs
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-no-queued.json" is_run clear_state 42 queued 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "clear_state without the label exits 0"
+assert_eq false "$(jq -r .changed <<<"$out" 2>/dev/null)" "clear_state without the label reports changed false"
+assert_eq 0 "$(grep -c '^issue edit' "$IS_STUB/gh.log" || true)" "clear_state without the label makes no edit"
+is_local '{"source":"command","command":"tracker.sh"}'
+rc=0; is_run clear_state 7 queued >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "command source cannot clear_state"
+is_local_rm
+rc=0; err="$(is_run clear_state 2>&1 >/dev/null)" || rc=$?
+assert_eq 2 "$rc" "clear_state without arguments"
+assert_contains "$err" "issue-source.sh clear_state <ref> <state>" "usage lists clear_state"
+pass "issue-source clear_state"
+
+# states(#1124): 여러 GitHub 이슈의 열림·닫힘을 저장소별 alias로 묶은 gh api graphql 한 번으로 읽는다.
+# gh 실패·GraphQL 오류는 3, GitHub이 아닌 ref는 gh를 부르지 않고 5, 인자 없음은 2.
+is_local_rm
+is_manifest '{"project_id":"is-svc"}'
+is_reset_logs
+printf '%s\n' '{"data":{"r0":{"i42":{"state":"CLOSED"},"i43":{"state":"OPEN"}},"r1":{"i5":{"state":"OPEN"}}}}' >"$IS_STUB/gql-reply.json"
+out="$(is_run states 42 https://github.com/acme/svc/issues/43 https://github.com/acme/web/issues/5)"
+assert_eq '{"42":"CLOSED","https://github.com/acme/svc/issues/43":"OPEN","https://github.com/acme/web/issues/5":"OPEN"}' "$(jq -cS . <<<"$out")" "states maps every ref to OPEN or CLOSED"
+assert_eq 1 "$(grep -c '^api graphql ' "$IS_STUB/gh.log" || true)" "states makes one graphql call for every ref"
+assert_eq 1 "$(grep -c . "$IS_STUB/gh.log")" "states makes no other gh call"
+assert_contains "$(cat "$IS_STUB/gh.log")" 'r0: repository(owner: "acme", name: "svc") { i42: issue(number: 42) { state } i43: issue(number: 43) { state } }' "the query groups issues of one repository"
+assert_contains "$(cat "$IS_STUB/gh.log")" 'r1: repository(owner: "acme", name: "web") { i5: issue(number: 5) { state } }' "the query names each repository once"
+rc=0; IS_GQL_FAIL=1 is_run states 42 >/dev/null 2>&1 || rc=$?
+assert_eq 3 "$rc" "a failed gh call is exit 3"
+printf '%s\n' '{"data":{"r0":{"i42":null}},"errors":[{"message":"Could not resolve to an Issue"}]}' >"$IS_STUB/gql-reply.json"
+rc=0; is_run states 42 >/dev/null 2>&1 || rc=$?
+assert_eq 3 "$rc" "a GraphQL error is exit 3"
+printf 'not json\n' >"$IS_STUB/gql-reply.json"
+rc=0; is_run states 42 >/dev/null 2>&1 || rc=$?
+assert_eq 3 "$rc" "an unreadable reply is exit 3"
+is_reset_logs
+rc=0; is_run states 42 ABC-123 >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "a Jira ref is exit 5"
+assert_eq "" "$(cat "$IS_STUB/gh.log")" "a Jira ref stops before any gh call"
+rc=0; is_run states >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "states without a ref is exit 2"
+pass "states reads many GitHub issue states in one graphql call"
 
 finish_tests

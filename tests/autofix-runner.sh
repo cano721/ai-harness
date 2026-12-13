@@ -168,7 +168,7 @@ pass "runner outcomes are restored from the run log"
 if grep -q '병합은 언제나 사람' "$ROOT/skills/autofix/SKILL.md"; then fail "SKILL.md no longer says merging is always a person"; fi
 assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "HM_DELIVERY_LEVEL" "SKILL.md explains the personal delivery level"
 assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "awaiting_approval" "SKILL.md explains the approval wait"
-assert_contains "$(cat "$ROOT"/changelog.d/710-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#710)" "changelog entry for #710"
+assert_contains "$(cat "$ROOT"/changelog.d/710-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#710)" "changelog entry for #710"
 pass "A10: autofix docs describe the runner path"
 
 # #729 AC9: autofix 수정 절차와 fix-bug Brief 규칙이 영향·데이터 출처·후속 항목·자체 점검을 적는다.
@@ -180,7 +180,7 @@ AF729_FIX="$(<"$ROOT/templates/fix-bug/SKILL.md")"
 for w in "impact" "data_origin" "followups" "fix_origin" "저장소 밖: <evidence>" "Review treats a defensive fix alone"; do
   assert_contains "$AF729_FIX" "$w" "templates/fix-bug/SKILL.md names $w"
 done
-assert_contains "$(cat "$ROOT"/changelog.d/729-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#729)" "changelog entry for #729"
+assert_contains "$(cat "$ROOT"/changelog.d/729-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#729)" "changelog entry for #729"
 pass "#729 AC9: the autofix procedure and the fix-bug brief describe impact, data origin, and followups"
 
 # #1035: 같은 시그니처로 새 러너 런을 띄우면(retry·stale_attempt·regressed·reappeared) 직전 런을 stop·abandon으로 닫고 그 clone을 지운다.
@@ -260,5 +260,57 @@ FAKE_RUNNER_MODE=waitdec af_auto sweep
 AR4_CLONE="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
 [[ -n "$AR4_CLONE" && -d "$AR4_CLONE/.git" ]] || fail "#1034: the start path keeps the clone of a waiting_decision run ($AR4_CLONE)"
 pass "#1034: the start path keeps the clone of a waiting_decision run"
+
+# #1037: 승인·결정 대기로 멈춘 런은 다음 세션 시작 때 notify가 한 번 알린다(에러 제목·대기 종류·이어 가는 명령).
+af_reset
+AN_OUT="$(af_auto notify)"; AN_RC=$?
+assert_eq "0|" "$AN_RC|$AN_OUT" "#1037 AC4: notify prints nothing without a waiting signature"
+FAKE_RUNNER_MODE="pr" af_auto sweep
+assert_eq "pr_open" "$(af_sig '.status')" "#1037 AC4: the pr run is pr_open"
+AN_OUT="$(af_auto notify)"; AN_RC=$?
+assert_eq "0|" "$AN_RC|$AN_OUT" "#1037 AC4: notify prints nothing for a pr_open signature"
+
+af_reset
+FAKE_RUNNER_MODE=approval af_auto sweep
+AN_ID="$(af_sig '.runner_run_id')"
+AN_CLONE="$(jq -r '.signatures["sentry:101"].runner.repo' "$AF_DATA/autofix/p-af-svc/state.json")"
+AN_OUT="$(af_auto notify)"; AN_RC=$?
+assert_eq "0|1" "$AN_RC|$(printf '%s\n' "$AN_OUT" | grep -c .)" "#1037 AC1: notify exits 0 with one line"
+AN_MSG="$(jq -r '.systemMessage' <<<"$AN_OUT")"
+assert_contains "$AN_MSG" "NullPointerException" "#1037 AC1: the message names the error title"
+assert_contains "$AN_MSG" "승인 대기" "#1037 AC1: the message names the approval wait"
+assert_contains "$AN_MSG" "workflow-driver.sh approve --run $AN_ID --repo $AN_CLONE" "#1037 AC1: the message carries the approve command"
+AN_OUT="$(af_auto notify)"; AN_RC=$?
+assert_eq "0|" "$AN_RC|$AN_OUT" "#1037 AC3: the same approval wait is announced once"
+pass "#1037 AC1·AC3: an approval wait is announced once with the approve command"
+
+af_reset
+FAKE_RUNNER_MODE=waitdec af_auto sweep
+AN_ID="$(af_sig '.runner_run_id')"
+AN_MSG="$(af_auto notify | jq -r '.systemMessage')"
+assert_contains "$AN_MSG" "NullPointerException" "#1037 AC2: the message names the error title"
+assert_contains "$AN_MSG" "결정 대기" "#1037 AC2: the message names the decision wait"
+assert_contains "$AN_MSG" "resume --run $AN_ID --repo " "#1037 AC2: the message carries the resume command"
+assert_contains "$AN_MSG" " --decide <ID>=<KEY>" "#1037 AC2: the resume command asks for the decision"
+AN_REPO="$(sed -n 's/.* resume --run [^ ]* --repo \([^ ]*\) --decide .*/\1/p' <<<"$AN_MSG")"
+[[ -n "$AN_REPO" && -d "$AN_REPO/.git" ]] || fail "#1037 AC2: the resume command points at an existing clone ($AN_REPO)"
+assert_eq "" "$(af_auto notify)" "#1037 AC3: the same decision wait is announced once"
+pass "#1037 AC2·AC3: a decision wait is announced once with a resume command on the kept clone"
+
+# AC6: 같은 시그니처로 새 대기 런(새 run id)이 생기면 다시 알린다. 재시도 후보로 돌려 새 런을 띄운다(#1035 블록과 같은 방식).
+af_state '.signatures["sentry:101"] |= (.status = "failed" | .fails = 0 | .attempts = 0)'
+FAKE_RUNNER_MODE=approval af_auto sweep
+AN_NEW="$(af_sig '.runner_run_id')"
+[[ -n "$AN_NEW" && "$AN_NEW" != "$AN_ID" ]] || fail "#1037 AC6: a new runner run started ($AN_ID -> $AN_NEW)"
+AN_MSG="$(af_auto notify | jq -r '.systemMessage')"
+assert_contains "$AN_MSG" "approve --run $AN_NEW " "#1037 AC6: the new waiting run is announced again"
+assert_eq "" "$(af_auto notify)" "#1037 AC6: the new run is announced once"
+pass "#1037 AC6: a new waiting run of the same signature is announced again"
+
+assert_contains "$(<"$ROOT/scripts/session-start.sh")" 'autofix-auto.sh" notify' "#1037 AC5: SessionStart carries the autofix notice"
+AN_EMPTY="$TEST_TMP/autofix-notify-empty"; mkdir -p "$AN_EMPTY"
+assert_eq "" "$(HARNESS_METRICS_DIR="$AN_EMPTY" "$ROOT/scripts/autofix-auto.sh" notify)" "#1037: notify without autofix state prints nothing"
+assert_not_file "$AN_EMPTY/autofix"
+pass "#1037 AC5: SessionStart calls autofix notify"
 
 finish_tests
