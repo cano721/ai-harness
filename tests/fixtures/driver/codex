@@ -432,8 +432,8 @@ case "$node:$scenario" in
   remote_ci:merge_ci_none) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:ci_none*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
-  # sync_base: 충돌 파일을 양쪽 내용으로 풀고 git add한다. merge_conflict_unresolved는 풀지 못했다고 보고한다.
-  sync_base:merge_conflict_unresolved)
+  # sync_base: 충돌 파일을 양쪽 내용으로 풀고 git add한다. *_unresolved 시나리오(merge_conflict_unresolved 등)는 풀지 못했다고 보고한다.
+  sync_base:*_unresolved)
     jq -n --arg f "$(git diff --name-only --diff-filter=U | paste -sd ',' -)" '{status:"unresolved", summary:"both sides rewrote the same line", unresolved:($f | split(","))}' >"$out" ;;
   sync_base:*)
     while IFS= read -r f; do

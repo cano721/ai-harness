@@ -16,6 +16,7 @@
        2902-2990  remote_ci outcomes, base_merged_outside
        3167-3290  merge outcomes
        3357-3368  sync_base: approval guard, max_base_syncs
+                  sync-base command (#1151): a done run reopens at sync_base (done -> sync_base, gate_base_conflict)
        4749-4893  brief node: new brief_hash, .approval = null (4876)
        4927-4998  approval node: human / auto-policy / rewrite / coverage
        5000-5038  deliver: revise checks before and after the session, closed marker
@@ -321,7 +322,15 @@ ReviseRecheck ==
      ELSE UNCHANGED <<reqFile, fate, accepted, lostRevise>>  \* taken: honored; dropped: id match, exit 2
   /\ UNCHANGED <<node, status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, human, approvedVers, autoUnsound, closed, iqRounds>>
 
-People == PersonApproves \/ PersonRevisesAtApproval \/ PersonRevisesDuringDeliver \/ ReviseRecheck
+\* sync-base command (#1151, another shell: the issue-auto merge gate saw a base conflict on the pushed PR).
+\* Only a done run with an approved brief is admitted; it reopens at sync_base, whose rules (approval guard,
+\* max_base_syncs) are unchanged. Counted against MaxHuman like the other outside actions.
+GateReopensSyncBase ==
+  /\ node = "done" /\ Approved /\ human < MaxHuman
+  /\ human' = human + 1 /\ status' = "running" /\ Go("sync_base")
+  /\ UNCHANGED <<dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, needsUD, baseSyncs, reqFile, History, Rev, iqRounds>>
+
+People == PersonApproves \/ PersonRevisesAtApproval \/ PersonRevisesDuringDeliver \/ ReviseRecheck \/ GateReopensSyncBase
 
 \* A finished or waiting run stays put (no TLC deadlock on valid end states).
 Ended == node \in Terminals \/ status = "waiting"

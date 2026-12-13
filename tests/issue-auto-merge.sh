@@ -75,7 +75,7 @@ ia_queued() { # $1=번호 — 관문 통과(merge-queued)까지
 IA_MAP_OK='[{"criterion":"동작한다","covered_by":"AM-I1"},{"criterion":"문서","covered_by":"docs"}]'
 IA_MODE_OK="{\"exit\":0,\"status\":\"done\",\"pr\":\"$IA_PR\",\"acceptance\":[\"동작한다\",\"문서\"],\"map\":$IA_MAP_OK}"
 
-# IA-2. 관문 켜짐 + auto_merge_queued → enqueue --scope issue 인자, 라벨 pr-open, 기록 merge-queued, finished.merge_gate=queued, clone 삭제.
+# IA-2. 관문 켜짐 + auto_merge_queued → enqueue --scope issue 인자, 라벨 pr-open, 기록 merge-queued, finished.merge_gate=queued, clone은 merge-queued 동안 남김(#1151).
 ia_reset
 ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
 ia_mode "$IA_MODE_OK"
@@ -91,9 +91,10 @@ assert_eq "$(sed -n 's/.*--head \([0-9a-f]*\).*/\1/p' <<<"$am")" "$(cat "$IA_STU
 acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' <<<"$am")"
 assert_eq 'done|true,true' "$(jq -r '"\(.status)|\([.criteria[].met] | map(tostring) | join(","))"' <<<"$acc")" "--acceptance carries met criteria from the runner state and brief"
 assert_eq '["harness:pr-open"]' "$(ia_labels 121)" "queued PR keeps pr-open"
-assert_eq "merge-queued|null" "$(ia_rec 121 '| "\(.status)|\(.clone)"')" "record merge-queued, clone removed"
 objects="$(sed -n 's/.*--objects \([^ ]*\).*/\1/p' <<<"$am")"
-[[ ! -d "$objects" ]] || fail "the clone is removed after the gate"
+# merge-queued 동안은 clone을 남긴다 — sweep이 내용 충돌을 내면 같은 clone에서 러너 sync-base를 돌린다(#1151).
+assert_eq "merge-queued|$objects" "$(ia_rec 121 '| "\(.status)|\(.clone)"')" "record merge-queued keeps the clone"
+[[ -d "$objects" ]] || fail "the clone is kept while merge-queued"
 fin="$(grep '"event":"finished"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
 assert_eq queued "$(jq -r .merge_gate <<<"$fin")" "finished records merge_gate queued"
 if grep -q merge_gate_pending "$IA_DATA/issue-auto/runs.jsonl"; then fail "gate on: no merge_gate_pending"; fi

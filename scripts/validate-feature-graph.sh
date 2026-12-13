@@ -137,6 +137,7 @@ fi
 
 # sync_base는 선택 노드다(#508). 있으면 merge가 충돌로만 막혔을 때와 remote_ci 도중 바깥 base 병합 커밋을 받을 때만 닿는 쓰기 노드이고,
 # 다시 remote_ci(→ merge)를 거치거나 사람에게만 간다 — 병합·완료로 곧장 가는 길이 없다.
+# 끝난 런은 바깥 병합 게이트가 base 충돌을 보고했을 때 sync-base 명령으로만 다시 연다(#1151): done → sync_base는 gate_base_conflict 하나뿐이다(선택).
 if jq -e '.nodes | has("sync_base") or any(.transitions[]; .from == "sync_base" or .to == "sync_base")' "$graph_path" >/dev/null; then
   has_transition merge sync_base base_conflict
   has_transition remote_ci sync_base base_merged_outside
@@ -144,7 +145,8 @@ if jq -e '.nodes | has("sync_base") or any(.transitions[]; .from == "sync_base" 
   has_transition sync_base user_decision base_sync_failed_or_limit_reached
   jq -e '.nodes.sync_base.write == true and .nodes.merge.write == false
     and (.invariants | any(startswith("sync_base")))
-    and ([.transitions[] | select(.to == "sync_base") | .from] | unique == ["merge", "remote_ci"])
+    and ([.transitions[] | select(.to == "sync_base") | .from] | unique | . == ["merge", "remote_ci"] or . == ["done", "merge", "remote_ci"])
+    and ([.transitions[] | select(.from == "done")] | all(.to == "sync_base" and .when == "gate_base_conflict"))
     and ([.transitions[] | select(.from == "sync_base") | .to] | unique == ["remote_ci", "user_decision"])
     and ((.limits.max_base_syncs | type) == "number" and .limits.max_base_syncs >= 1)' "$graph_path" >/dev/null || {
     printf 'invalid sync_base node\n' >&2
