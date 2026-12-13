@@ -90,6 +90,7 @@ HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login�
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
 HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
+HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)

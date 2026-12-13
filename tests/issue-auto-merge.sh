@@ -224,7 +224,7 @@ ia run >/dev/null 2>&1
 printf '{"%s":"MERGED"}\n' "$IA_PR" >"$IA_STUB/prs.json"
 ia run >/dev/null 2>&1
 assert_eq '["harness:done"]|done' "$(ia_labels 133)|$(ia_rec 133 .status)" "human-merged PR is done"
-if grep -q 'run list' "$IA_STUB/gh.log"; then fail "human review path does not verify"; fi
+if grep -q 'run list --commit' "$IA_STUB/gh.log"; then fail "human review path does not verify"; fi
 pass "issue-auto human review path stays done on merge"
 
 # IA-9(#828). 수용 기준 대조 규칙은 그대로다: 기준마다 공백 정규화로 같은 criterion 행이 있고 covered_by가 비어 있지 않을 때만 met:true, done이 아니면 모두 false.

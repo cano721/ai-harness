@@ -94,6 +94,9 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   # 연결 오류 재시도(#1120): 되돌리는 최대 횟수(0이면 끔)와 다음 시도까지 간격(분).
   NET_RETRY_MAX="$(int_env HM_ISSUE_AUTO_NET_RETRY_MAX 3)"
   NET_RETRY_MINUTES="$(int_env HM_ISSUE_AUTO_NET_RETRY_MINUTES 30)"
+  # 기준 브랜치 CI 게이트(#1149): 0일 때만 끈다. 그 밖의 값은 켬(기본).
+  BASE_CI_GATE=1
+  [[ "${HM_ISSUE_AUTO_BASE_CI_GATE:-1}" != 0 ]] || BASE_CI_GATE=0
 }
 derive_limits
 POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
@@ -814,15 +817,44 @@ verify_clone() { # $1=repo $2=merge commit $3=base branch $4=dir
     || hm_run_with_timeout "${HM_FETCH_TIMEOUT_SEC:-60}" git -C "$4" fetch -q origin "$2" >/dev/null 2>&1 || true
   git -C "$4" checkout -q --detach "$2" >/dev/null 2>&1
 }
-# target_ci: 병합 커밋의 GitHub Actions 실행(LLM 없음). passed | failed | pending | none
+# GitHub Actions 실행 목록의 판정(LLM 없음). passed | failed | pending | none
+# 완료된 실행의 실패 결론만 실패로 본다(skipped·neutral은 실패가 아니다).
+CI_RUNS_JQ='if type != "array" then "pending" elif length == 0 then "none"
+    elif any(.[]; (.status // "") != "completed") then "pending"
+    elif any(.[]; (.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")) then "failed"
+    else "passed" end'
+# target_ci: 병합 커밋의 GitHub Actions 실행. passed | failed | pending | none
 target_ci_status() { # $1=repo $2=merge commit
   local runs=""
   runs="$(cd "$1" && gh run list --commit "$2" --json status,conclusion 2>/dev/null)" || { echo pending; return; }
-  # 완료된 실행의 실패 결론만 실패로 본다(skipped·neutral은 실패가 아니다).
-  jq -r 'if type != "array" then "pending" elif length == 0 then "none"
-    elif any(.[]; (.status // "") != "completed") then "pending"
-    elif any(.[]; (.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")) then "failed"
-    else "passed" end' <<<"$runs" 2>/dev/null || echo pending
+  jq -r "$CI_RUNS_JQ" <<<"$runs" 2>/dev/null || echo pending
+}
+# 기준 브랜치 CI(#1149): 기준 브랜치의 최신 headSha 실행만 모아 target_ci_status와 같은 규칙으로 판정한다.
+# 출력 "<passed|failed|pending|none>\037<base>\037<head_sha>". 기준을 못 정하거나 조회가 실패하면 pending(막지 않는다).
+base_ci_status() { # $1=repo
+  local base="" runs=""
+  base="$(hm_resolve_base "$1" --no-fetch)"
+  base="${base#origin/}"
+  [[ -n "$base" && "$base" != HEAD ]] || { printf 'pending\037\037\n'; return; }
+  runs="$(cd "$1" && gh run list --branch "$base" --limit 20 --json headSha,status,conclusion 2>/dev/null)" || { printf 'pending\037%s\037\n' "$base"; return; }
+  jq -r --arg b "$base" '(if type == "array" and length > 0 then (.[0].headSha // "") else "" end) as $h
+    | (if type == "array" then map(select((.headSha // "") == $h)) else . end)
+    | ('"$CI_RUNS_JQ"') + "\u001f" + $b + "\u001f" + $h' <<<"$runs" 2>/dev/null \
+    || printf 'pending\037%s\037\n' "$base"
+}
+# 회차 캐시(줄 목록, 연관 배열 없음): 이 프로세스에서 기준 CI를 이미 본 project. BASE_CI_OK는 통과(막지 않음),
+# BASE_CI_HELD는 실패로 막았고 skipped를 이미 남긴 project다 — 그래서 skipped base_ci_failed는 회차당 project별 한 번이다.
+BASE_CI_OK=$'\n' BASE_CI_HELD=$'\n'
+base_ci_blocked() { # $1=project $2=repo $3=key → 기준 CI가 failed면 0(새 런을 띄우지 않는다)
+  local st="" base="" head=""
+  [[ "$BASE_CI_GATE" == 1 && -n "$2" ]] || return 1
+  [[ "$BASE_CI_OK" != *$'\n'"$1"$'\n'* ]] || return 1
+  [[ "$BASE_CI_HELD" != *$'\n'"$1"$'\n'* ]] || return 0
+  IFS=$'\037' read -r st base head <<<"$(base_ci_status "$2")"
+  if [[ "$st" != failed ]]; then BASE_CI_OK+="$1"$'\n'; return 1; fi
+  BASE_CI_HELD+="$1"$'\n'
+  log_event "$1" skipped "$3" "$(jq -cn --arg b "$base" --arg h "$head" '{reason:"base_ci_failed", base:$b, head_sha:$h}')"
+  return 0
 }
 verify_text() { # $1=통과|실패 $2=pr $3=mc $4=본문 줄들
   printf '%s\n' "ai-harness 이슈 감시 큐: 병합 뒤 검증 $1" "" "- PR: $2" "- 병합 커밋: $3"
@@ -1189,8 +1221,10 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
   ! auth_waiting || return 1
   while IFS=$'\037' read -r cand project deps prev; do
     [[ -n "$cand" ]] || continue
+    repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+    # 기준 브랜치 CI가 깨진 동안 그 project의 새 런은 띄우지 않는다(#1149) — 기록은 queued 그대로, 다음 회차에 다시 본다.
+    if base_ci_blocked "$project" "$repo" "$cand"; then continue; fi
     if [[ "$deps" != "[]" && -n "$deps" ]]; then
-      repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
       wait="$(deps_wait "$repo" "$deps")"
       reason="${wait%%$'\037'*}" refs="${wait#*$'\037'}"
       if [[ -n "$reason" ]]; then
@@ -1922,7 +1956,8 @@ command_worker() {
 chain_next() {
   local rows="" key=""
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
-    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES; do
+    HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
+    HM_ISSUE_AUTO_BASE_CI_GATE; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
