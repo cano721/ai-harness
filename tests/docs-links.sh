@@ -65,7 +65,7 @@ done
 assert_contains "$DL_README" "flowchart LR" "README keeps the overview mermaid"
 for pair in skills:skill-catalog skills:design-skills \
   workflows:project-sync workflows:feature-delivery workflows:feature-driver workflows:merge-policy workflows:delivery-level \
-  workflows:bug-fix workflows:investigate workflows:design-polish workflows:review \
+  workflows:bug-fix workflows:general workflows:investigate workflows:design-polish workflows:review \
   automation:self-learning automation:auto-apply automation:llm-digest automation:auto-harvest automation:auto-sync \
   automation:auto-merge automation:autofix board:board \
   guards-and-data:db-scan-guard guards-and-data:stale-reset-guard guards-and-data:pr-delivery-guard guards-and-data:data-retention configuration:configuration; do
@@ -83,5 +83,11 @@ for want in "scripts/pr-delivery-guard.sh" "HM_PR_DELIVERY_GUARD=0" "fail-open" 
 done
 assert_eq "1" "$(grep -cF '<a id="review-delivery"></a>' "$ROOT/docs/workflows.md")" "docs/workflows.md has the review-delivery anchor once"
 pass "the PR delivery guard and review delivery are documented"
+# #1017: 같은 절이 동기화 쌍 예외와 heredoc 본문·따옴표 인자 예외, 64KB 한계를 적는다(다른 절의 같은 낱말에 속지 않게 절만 자른다).
+DL_PD_SECTION="$(awk '/^## PR delivery guard/ { on = 1; next } /^## / { on = 0 } on' "$ROOT/docs/guards-and-data.md")"
+for want in "release_policy" "heredoc 본문" "따옴표 인자" "64KB"; do
+  assert_contains "$DL_PD_SECTION" "$want" "the PR delivery guard section says: $want"
+done
+pass "the PR delivery guard section documents the sync pair, heredoc, quoted argument, and size limit"
 
 finish_tests

@@ -213,7 +213,7 @@ pass "agenda titles show image thumbnails and a large view"
 assert_contains "$(cat "$ROOT/skills/board/SKILL.md")" "images?" "the board skill documents images"
 assert_contains "$(cat "$ROOT/scripts/board/agenda.py")" "images?" "the agenda module docstring documents images"
 # 릴리스 준비가 조각을 CHANGELOG.md로 옮기므로 둘 중 한 곳에 있으면 된다.
-assert_contains "$(cat "$ROOT"/changelog.d/691-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#691)" "changelog entry for #691"
+assert_contains "$(cat "$ROOT"/changelog.d/691-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#691)" "changelog entry for #691"
 pass "images are documented"
 
 finish_tests

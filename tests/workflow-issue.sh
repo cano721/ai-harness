@@ -230,6 +230,18 @@ assert_eq 0 "$(grep -c -- '— 충족' <<<"$IS_COMMENT" || true)" "no criterion 
 assert_contains "$(grep '내보낸' <<<"$IS_COMMENT" | head -n 1)" "미충족" "even a mapped criterion is unmet when the run did not finish"
 pass "issue run ending at user_decision comments with every criterion unmet"
 
+# 환경 실패 코멘트(#1149): 환경 실패로 user_decision에 선 이슈 런은 결과 코멘트에 원격 CI 실패 원문 절을 넣어 사람이 원인을 바로 본다.
+issue_repo is_ci_env_always
+as_host_repo github.com/acme/app
+issue_driver start --runtime codex --issue 42
+approve_and_resume
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "the issue run stops at user_decision on a persistent environment failure ($DRIVER_OUT)"
+IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
+assert_contains "$IS_COMMENT" "### 원격 CI 실패 원문" "the issue comment has a remote CI failure section"
+assert_contains "$IS_COMMENT" "403 rate limit exceeded while downloading shellcheck" "the issue comment quotes the original failure text"
+pass "issue run comment quotes the remote CI failure text on an environment failure"
+
 # C1(Jira): Jira 런의 publish는 이슈 키를 넣으라는 지시를 받고, PR 뒤 원격 링크를 만든다.
 issue_repo is_jira_done jira
 issue_driver start --runtime codex --workflow feature --issue ACME-7

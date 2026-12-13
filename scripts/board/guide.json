@@ -21,6 +21,7 @@
       "items": [
         { "id": "templates/implement-feature", "since": "0.16.0", "run": "harness", "title": "기능 개발", "summary": "계획 승인 → 테스트 먼저 → 구현 → 리뷰·수리 → 검증 → PR 순서로 기능을 만듭니다.", "ask": "이 기능 만들어줘", "entry": true },
         { "id": "templates/fix-bug", "since": "0.16.0", "run": "harness", "title": "버그 수정", "summary": "재현과 원인 확인부터 하고, 실패하는 테스트로 고친 것을 증명합니다.", "ask": "이 버그 고쳐줘", "entry": true },
+        { "id": "templates/general", "since": "0.132.0", "run": "harness", "title": "저장소 정리", "summary": "폴더 이동·규칙 문서 정리·설정 제거를 옛 참조가 남지 않게 끝냅니다.", "ask": "이 폴더 옮기고 참조도 고쳐줘", "entry": true },
         { "id": "templates/investigate", "since": "0.75.0", "run": "harness", "title": "원인 조사", "summary": "코드를 바꾸지 않고 문제의 원인을 근거와 함께 찾아 보고합니다.", "ask": "왜 이런지 원인만 찾아줘", "entry": true },
         { "id": "templates/review", "since": "0.16.0", "run": "harness", "title": "변경 리뷰", "summary": "PR이나 로컬 변경을 독립적으로 검토하고 고칠 점을 심각도 순으로 냅니다.", "ask": "이 PR 리뷰해줘", "entry": true },
         { "id": "templates/design-polish", "since": "0.83.0", "run": "harness", "title": "화면 다듬기", "summary": "이미 동작하는 화면을 측정해 고칠 목록을 내고, 고른 항목을 고친 뒤 다시 잽니다.", "ask": "이 화면 전반적으로 다듬어줘", "entry": true },
@@ -159,7 +160,7 @@
       "lines": [
         "큐에 넣으려면 이슈에 `harness:auto`를 붙입니다. 허용 작성자의 이슈는 라벨 없이도 들어갑니다.",
         "빼려면 `harness:skip`이나 제외 라벨(기본 `in-progress`·`in-review`·`blocked`·`needs-human`)을 붙입니다.",
-        "다시 돌리려면 `harness:retry`를 붙입니다. 한 번 재판정되면 이 라벨은 떨어집니다.",
+        "다시 돌리려면 `harness:retry`를 붙입니다. 한 번 재판정되면 이 라벨은 떨어집니다. 연결 오류로 끝난 실행은 30분 뒤 자동으로 다시 시도합니다(최대 3회).",
         "상태 라벨은 `harness:queued`→`working`→`pr-open`→`needs-review`→`done`, 막히면 `needs-decision`·`needs-info`·`failed`입니다. Jira는 접두어가 `harness-`입니다.",
         "`needs-decision`이면 허용 작성자가 코멘트 `/harness D1 A`로 답합니다. `needs-info`면 본문에 `## 수용 기준`을 적고 `harness:retry`를 붙입니다."
       ],

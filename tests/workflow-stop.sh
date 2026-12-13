@@ -118,8 +118,8 @@ for phrase in "workflow-driver.sh stop" "pkill" "killall" "pgrep -f" "workflow-d
   "TERM then KILL after 5 seconds" "quiet:" "--all"; do
   assert_contains "$(<"$RC_SRC")" "$phrase" "runner-control.md covers: $phrase"
 done
-for f in "$ROOT"/templates/{implement-feature,fix-bug,review,investigate,design-polish,release}/SKILL.md "$ROOT/skills/harness-init/SKILL.md" \
-  "$ROOT"/.ai-harness/workflows/{implement-feature,fix-bug,review,investigate,design-polish,release}.md; do
+for f in "$ROOT"/templates/{implement-feature,fix-bug,general,review,investigate,design-polish,release}/SKILL.md "$ROOT/skills/harness-init/SKILL.md" \
+  "$ROOT"/.ai-harness/workflows/{implement-feature,fix-bug,general,review,investigate,design-polish,release}.md; do
   assert_contains "$(<"$f")" ".ai-harness/workflows/runner-control.md" "$f points to the runner control guide"
   [[ "$(<"$f")" != *"To stop a running"* ]] || fail "$f does not repeat the stop paragraph"
   [[ "$(<"$f")" != *"pkill"* ]] || fail "$f does not repeat the pattern-kill prohibition"

@@ -446,7 +446,7 @@ assert_contains "$(<"$ROOT/skills/board/SKILL.md")" "board.sh view" "the board s
 assert_contains "$(bash "$ROOT/scripts/board/board.sh" --help 2>&1 || true)" "board.sh view" "usage lists view"
 # V8: changelog 조각.
 # 릴리스 준비가 조각을 CHANGELOG.md로 옮기므로 둘 중 한 곳에 있으면 된다.
-assert_contains "$(cat "$ROOT"/changelog.d/677-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#677)" "changelog entry for #677"
+assert_contains "$(cat "$ROOT"/changelog.d/677-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#677)" "changelog entry for #677"
 bo_reset
 pass "harness board view opens an isolated board in a trial window"
 
@@ -500,7 +500,7 @@ assert_eq "installed|$FH_ISO/board/bin/open-board" \
     BOARD_LAUNCHER_TOOL_LOG="$BL_TOOL_LOG" BOARD_LAUNCHER_PLATFORM=Darwin bash "$ROOT/scripts/board/board.sh" launcher install | jq -r '.action'
   )|$(jq -r '.shim' "$FH_CONF")" "an explicit launcher install from an isolated data directory still rebuilds the app"
 # L7: changelog 조각. 릴리스 준비가 조각을 CHANGELOG.md로 옮기므로 둘 중 한 곳에 있으면 된다.
-assert_contains "$(cat "$ROOT"/changelog.d/686-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#686)" "changelog entry for #686"
+assert_contains "$(cat "$ROOT"/changelog.d/686-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#686)" "changelog entry for #686"
 pass "an isolated board does not rebuild the user window app"
 
 # Windows(Git Bash·MSYS·Cygwin, #618): 브라우저는 cmd.exe /c start "" <url>, 없거나 실패하면 explorer.exe <url>로 연다.

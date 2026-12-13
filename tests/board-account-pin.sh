@@ -333,7 +333,7 @@ AP_DOC="$(<"$ROOT/docs/configuration.md")"
 assert_contains "$AP_DOC" '<a id="account-pin"></a>' "configuration has the account-pin section"
 assert_contains "$AP_DOC" "scripts/account-pin.sh uninstall" "configuration documents removal"
 assert_contains "$(<"$ROOT/docs/privacy.md")" "account-pin/homes.tsv" "privacy documents the cache"
-assert_contains "$(cat "$ROOT"/changelog.d/913-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#913" "changelog records folder pins"
+assert_contains "$(cat "$ROOT"/changelog.d/913-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "#913" "changelog records folder pins"
 AP_FRAG=""
 for f in "$ROOT"/changelog.d/913-*.md; do if [[ -f "$f" ]]; then AP_FRAG="$f"; fi; done
 bash "$ROOT/scripts/identifier-scan.sh" "$AP_PY" "$AP_SCRIPT" "$ROOT/tests/board-account-pin.sh" "$ROOT/docs/configuration.md" "$ROOT/docs/privacy.md" \
@@ -517,7 +517,7 @@ for f in homes.tsv groups.tsv fallback.tsv outside.json; do assert_not_file "$AP
 assert_contains "$(<"$ROOT/docs/configuration.md")" '"accounts": "switch"' "configuration documents group rules"
 assert_contains "$(<"$ROOT/docs/privacy.md")" "account-pin/groups.tsv" "privacy documents groups.tsv"
 assert_contains "$(<"$ROOT/docs/privacy.md")" "account-pin/outside.json" "privacy documents outside.json"
-assert_contains "$(cat "$ROOT"/changelog.d/1054-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#1054" "changelog records group rules"
+assert_contains "$(cat "$ROOT"/changelog.d/1054-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "#1054" "changelog records group rules"
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/lib.sh" "$ROOT/scripts/session-start.sh" "$ROOT/scripts/board/template.html" \
   "$AP_PY" "$AP_SCRIPT" "$ROOT/tests/board-account-pin.sh" >/dev/null || fail "identifier scan passes"
 pass "G7 turning off removes every cache file; docs"

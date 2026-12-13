@@ -8,6 +8,8 @@ IA_DATA="$TEST_TMP/ia-data"
 IA_HOME="$TEST_TMP/ia-home"
 IA_ORIGIN="$TEST_TMP/ia-origin.git"
 IA_REPO="$TEST_TMP/ia-repo"
+# 러너 runs 루트: 끝난 일의 런 정리(#1124)가 사용자 runs 루트를 읽거나 바꾸지 않게 ia가 늘 이 경로를 넘긴다.
+IA_RUNS="$TEST_TMP/ia-runs"
 mkdir -p "$IA_STUB/bin" "$IA_STUB/cpu" "$IA_DATA" "$IA_HOME"
 export IA_STUB
 
@@ -17,6 +19,8 @@ cat >"$IA_STUB/bin/gh" <<'EOF'
 printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 # gh-hook: 호출 인자를 받는 테스트용 끼움 지점(예: 선행 조회 중 다른 쪽이 기록을 가져가는 경쟁 재현).
 [[ ! -f "$IA_STUB/gh-hook" ]] || bash "$IA_STUB/gh-hook" "$@"
+# gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
+[[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
@@ -69,8 +73,28 @@ case "$1 $2" in
   "label create") printf '%s\n' "$3" >>"$IA_STUB/gh-labels" ;;
   "pr view")
     if [[ "$*" == *mergeCommit* ]]; then o=""; [[ ! -f "$IA_STUB/pr-merge-commit" ]] || o="$(<"$IA_STUB/pr-merge-commit")"; jq -cn --arg o "$o" '{mergeCommit: (if $o == "" then null else {oid: $o} end)}'
-    else jq -cn --arg s "$(jq -r --arg u "$3" '.[$u] // "OPEN"' "$IA_STUB/prs.json" 2>/dev/null || echo OPEN)" '{state: $s}'; fi ;;
-  "run list") if [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+    else
+      # prs.json 값은 상태 문자열이거나 {state, head} 객체다(#1132). headRefName은 요청했을 때만 싣는다.
+      h=""; [[ "$*" != *headRefName* ]] || h=1
+      jq -c --arg u "$3" --arg h "$h" '(.[$u] // "OPEN") as $v | (if ($v | type) == "object" then $v else {state: $v} end) as $p
+        | {state: ($p.state // "OPEN")} + (if $h == "1" then {headRefName: ($p.head // "")} else {} end)' "$IA_STUB/prs.json" 2>/dev/null || echo '{"state":"OPEN"}'
+    fi ;;
+  "pr comment" | "pr close") ;; # 인자는 맨 위에서 gh.log에 남았다(#1132)
+  "run list")
+    # --branch 조회(기준 브랜치 CI 게이트, #1149)는 base-ci-runs.json을, --commit 조회(병합 뒤 target_ci)는 ci-runs.json을 답한다.
+    # base-ci-error 파일이 있으면 --branch 조회만 exit 1로 실패한다.
+    if [[ -n "$(arg --branch "$@")" ]]; then
+      [[ ! -f "$IA_STUB/base-ci-error" ]] || { echo "gh: run list failed" >&2; exit 1; }
+      if [[ -f "$IA_STUB/base-ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/base-ci-runs.json")"; else echo '[]'; fi
+    elif [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+  "api graphql") # 이슈 상태 묶음 조회(#1124): 저장소 alias(rN) 아래 이슈 alias(iN)를 issues.json의 같은 번호 state로 답한다(저장소는 구분하지 않는다).
+    [[ ! -f "$IA_STUB/graphql-fail" ]] || { echo "graphql: could not connect" >&2; exit 1; }
+    q="$(arg -f "$@")"; q="${q#query=}"
+    jq -cn --arg q "$q" --slurpfile db "$DB" '($q | [match("(r[0-9]+): repository"; "g") | {a: .captures[0].string, o: .offset}]) as $rs
+      | {data: (reduce ($q | match("i([0-9]+): issue"; "g") | {n: .captures[0].string, o: .offset}) as $i ({};
+          ([$rs[] | select(.o < $i.o)] | last.a) as $r
+          | ([$db[0][] | select((.number | tostring) == $i.n)] | first) as $x
+          | .[$r]["i" + $i.n] = (if $x == null then null else {state: $x.state} end)))}' ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -83,6 +107,8 @@ printf '%s\n' "$*" >>"$IA_STUB/runner.log"
 cmd="$1"; shift
 if [[ "$cmd" == stop ]]; then touch "$IA_STUB/stop-requested"; exit 0; fi
 printf 'HM_INTERNAL_SESSION=%s\n' "${HM_INTERNAL_SESSION:-}" >>"$IA_STUB/runner-env.log"
+# 실행마다 받은 CLAUDE_CONFIG_DIR(없으면 빈 줄)을 따로 남긴다 — runner-env.log는 정확한 내용을 단언하는 테스트가 있다.
+printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" >>"$IA_STUB/runner-config-dir.log"
 # HM_TEST_JOBS는 받았을 때만 남긴다(동시 실행 1이면 worker가 더하지 않는다, #1041).
 [[ -z "${HM_TEST_JOBS+x}" ]] || printf 'HM_TEST_JOBS=%s\n' "$HM_TEST_JOBS" >>"$IA_STUB/runner-env.log"
 # runner-mode.json을 jq 한 번으로 셸 변수 M_<키>에 읽어 둔다(#1063) — 키마다 jq를 띄우지 않는다. null·false는 비어 있는 값(.[$k] // empty와 같다).
@@ -102,6 +128,8 @@ done
 issue() { [[ -z "$ref" ]] || bash "$HM_PLUGIN_ROOT/scripts/issue-source.sh" "$@" >/dev/null 2>&1 || true; }
 trace() { [[ -z "$ref" ]] || jq -c --arg n "$ref" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json" >>"$IA_STUB/label-trace.log"; }
 if [[ "$(mode skipped)" == true ]]; then echo "skipped: issue $ref has no acceptance criteria (unattended run)" >&2; exit 0; fi
+# early: 런을 만들기 전에 stderr로 그 문구를 내고 exit 값으로 끝난다(이슈를 읽지 못한 start 등, #1120).
+if [[ -n "$(mode early)" ]]; then mode early >&2; exit "$(mode exit)"; fi
 id="${rid:-r$$}"; run="$IA_STUB/runs/$id"; mkdir -p "$run"
 printf '[00:00:00] run %s · progress: %s/progress.log · follow with: bash x\n' "$id" "$run"
 trace
@@ -111,6 +139,8 @@ c="$(mode cost)"
 printf '{"type":"result","total_cost_usd":%s}\n' "${c:-0}" >"$run/deliver.json"
 # usage: 결과 줄이 사용량 한도로 끝난다. hook: 실행 중에 돌릴 셸 명령(예: 다른 무인 실행의 한도 기록 남기기).
 [[ "$(mode usage)" != true ]] || echo '{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","total_cost_usd":0}'
+# auth: 결과 줄이 로그인 만료(401)로 끝난다(runner exit·status는 mode가 정한다).
+[[ "$(mode auth)" != true ]] || echo '{"type":"result","is_error":true,"api_error_status":401,"result":"Failed to authenticate: this login reached its time limit. Run claude auth login","total_cost_usd":0}'
 [[ -z "$(mode hook)" ]] || bash -c "$(mode hook)"
 status="$(mode status)"; code="$(mode exit)"; pr="$(mode pr)"
 if [[ "$(mode hang)" == true ]]; then
@@ -122,15 +152,21 @@ if [[ -n "$pr" ]]; then issue set_state "$ref" pr-open; trace; fi
 if [[ "$(mode commit)" == true ]]; then echo y >c.txt; git add c.txt && git commit -qm c; fi
 comment=""
 if [[ -n "$(mode comment)" ]]; then comment="$run/report.comment.md"; mode comment >"$comment"; fi
-jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" \
+# revert_error: publish의 stale revert 확인이 기준 브랜치를 읽지 못했을 때 남기는 .publish.revert_check.error(#1120).
+jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment" --argjson acc "$(mode acceptance | grep . || echo null)" --arg rv "$(mode revert_error)" \
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
-    + (if $acc == null then {} else {issue:{acceptance:$acc}} end)' >"$run/state.json"
+    + (if $acc == null then {} else {issue:{acceptance:$acc}} end)
+    + (if $rv == "" then {} else {publish:((if $pr == "" then {} else {pr_url:$pr} end) + {revert_check:{base:"develop", error:$rv}})} end)' >"$run/state.json"
+# state: state.json에 덮어 합칠 객체(멈춘 사유 findings·publish.transient 등, #1156).
+[[ -z "$(mode state)" ]] || { jq --argjson x "$(mode state)" '. * $x' "$run/state.json" >"$run/state.json.x" && mv "$run/state.json.x" "$run/state.json"; }
 # resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
 if [[ -n "$(mode resolution)" ]]; then
   jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
   printf '%s\n' "$(mode resolution)" >"$run/deliver.out"
 fi
 [[ -z "$(mode map)" ]] || jq -n --argjson m "$(mode map)" '{acceptance_map:$m}' >"$run/brief.json"
+# decisions: 런 폴더 decisions.json에 그대로 쓴다(열린 결정 수 판정, #1121).
+[[ -z "$(mode decisions)" ]] || printf '%s\n' "$(mode decisions)" >"$run/decisions.json"
 exit "${code:-0}"
 EOF
 chmod +x "$IA_STUB/bin/gh" "$IA_RUNNER"
@@ -160,9 +196,10 @@ CUR0="2026-11-01T00:00:00Z"
 ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
-    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
-    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
+    -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
@@ -179,8 +216,12 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count,gh-hook}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
+  # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.
+  rm -f "$IA_STUB"/{runner-config-dir.log,auth-check.log,auth-check-ok,homes.json} "$IA_DATA/account-switch.json"
+  unset HM_ISSUE_AUTO_AUTH_CHECK_CMD HM_ISSUE_AUTO_HOMES_CMD CLAUDE_CONFIG_DIR
   touch "$IA_STUB/gh.log" "$IA_STUB/runner.log" "$IA_STUB/comments.log" "$IA_STUB/gh-labels"
   printf '[]\n' >"$IA_STUB/issues.json"
   printf '{}\n' >"$IA_STUB/prs.json"
@@ -200,10 +241,48 @@ ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
 ia_starts() { grep -c '^start ' "$IA_STUB/runner.log" || true; }
+ia_launches() { grep -cE '^(start|resume) ' "$IA_STUB/runner.log" || true; } # 새 시작 + 남긴 clone에서 잇기(#1132)
 ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $1(JSON 객체, 예: 라벨 설정)
   jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
 }
 ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
   jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
     && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+}
+ia_pr() { # $1=PR URL $2=상태(OPEN|MERGED|CLOSED) [$3=head 브랜치] — prs.json의 그 PR 항목을 정한다
+  jq --arg u "$1" --arg s "$2" --arg h "${3:-}" '.[$u] = {state:$s, head:$h}' "$IA_STUB/prs.json" >"$IA_STUB/prs.tmp" && mv "$IA_STUB/prs.tmp" "$IA_STUB/prs.json"
+}
+ia_remote_branch() { # $1=브랜치 $2=커밋 제목 — 원격(bare)에 origin/develop 위로 커밋 하나를 얹은 PR head 브랜치를 둔다
+  local c=""
+  c="$(GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com \
+    git -C "$IA_REPO" commit-tree "origin/develop^{tree}" -p origin/develop -m "$2")"
+  git -C "$IA_REPO" push -q origin "$c:refs/heads/$1"
+}
+
+# ── 로그인 만료 대기(#1131) 이음매: 가짜 로그인 확인(HM_ISSUE_AUTO_AUTH_CHECK_CMD)과 계정 목록(HM_ISSUE_AUTO_HOMES_CMD) ──
+# 확인: 호출마다 받은 CLAUDE_CONFIG_DIR을 auth-check.log에 한 줄 남기고, auth-check-ok 파일이 있으면 성공(JSON loggedIn true, exit 0)·없으면 실패(loggedIn false, exit 1).
+# 계정 목록: homes.json을 그대로 낸다 — 형식은 account_switch.py homes와 같은 JSON 배열 [{name, home, needs_sign_in, usage}].
+cat >"$IA_STUB/auth-check.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'CLAUDE_CONFIG_DIR=%s\n' "${CLAUDE_CONFIG_DIR:-}" >>"$IA_STUB/auth-check.log"
+if [[ -f "$IA_STUB/auth-check-ok" ]]; then echo '{"loggedIn":true}'; exit 0; fi
+echo '{"loggedIn":false}'; exit 1
+EOF
+cat >"$IA_STUB/homes.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ -f "$IA_STUB/homes.json" ]]; then cat "$IA_STUB/homes.json"; else echo '[]'; fi
+EOF
+chmod +x "$IA_STUB/auth-check.sh" "$IA_STUB/homes.sh"
+ia_auth_seam() { # 이음매 env를 켠다(ia_reset이 비운다)
+  export HM_ISSUE_AUTO_AUTH_CHECK_CMD="bash $IA_STUB/auth-check.sh"
+  export HM_ISSUE_AUTO_HOMES_CMD="bash $IA_STUB/homes.sh"
+}
+ia_auth_calls() { # 가짜 로그인 확인이 불린 횟수
+  local n=0
+  [[ ! -f "$IA_STUB/auth-check.log" ]] || n="$(wc -l <"$IA_STUB/auth-check.log" | tr -d ' ')"
+  printf '%s\n' "$n"
+}
+ia_ev_count() { # $1=event [$2=reason] — issue-auto runs.jsonl의 이벤트 수
+  [[ -f "$IA_DATA/issue-auto/runs.jsonl" ]] || { echo 0; return; }
+  jq -Rn --arg e "$1" --arg r "${2:-}" '[inputs | fromjson? | objects | select(.event == $e and ($r == "" or .reason == $r))] | length' "$IA_DATA/issue-auto/runs.jsonl"
 }

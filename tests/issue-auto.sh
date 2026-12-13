@@ -700,7 +700,7 @@ for f in skills/issue/SKILL.md docs/automation.md docs/configuration.md skills/h
     assert_contains "$(cat "$ROOT/$f")" "$k" "$f mentions $k"
   done
 done
-assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
+assert_contains "$(cat "$ROOT"/changelog.d/777-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "(#777)" "changelog entry for #777"
 pass "docs describe the issue label settings"
 
 # T15 status는 저장소 목록 명령을 매번 부르지 않는다(#829): TTL 안의 두 번째 status는 캐시를 쓰고, 허용 프로젝트가 캐시에 없거나 TTL=0이면 다시 부른다.
@@ -881,6 +881,71 @@ jq '.issues["acme#304"] = {project:"acme", id:"304", status:"needs-decision", re
 ia run >/dev/null 2>&1
 assert_eq 1 "$(ia_starts)" "a legacy exit-20 record with retry starts a new run"
 pass "issue-auto retry on legacy records without runner_status"
+
+# T1(#1121) exit 10·waiting_decision인데 decisions.json에 열린 결정이 없으면 결정 대기로 기록하지 않는다 — failed·retry 안내.
+IA_ANSWERED='[{"id":"D1","status":"answered","answer":"A"}]'
+ia_reset
+ia_mode "$(jq -cn --arg d "$IA_ANSWERED" '{exit:10, status:"waiting_decision", decisions:$d}')"
+ia_issue 306 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_10_no_open_decision" "$(ia_rec 306 '| "\(.status)|\(.reason)"')" "exit 10 with no open decision is a failure"
+assert_eq null "$(ia_rec 306 .runner_status)" "the record does not say waiting_decision"
+assert_eq '["harness:failed"]' "$(ia_labels 306)" "failed label"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the failure comment explains harness:retry"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "waiting_decision" "the failure comment shows the runner status"
+pass "issue-auto does not record exit 10 without open decisions as waiting_decision"
+
+# T2(#1121) exit 10인데 러너 상태가 승인·결정 대기가 아니면 failed, runner_status는 실제 상태.
+ia_reset
+ia_mode '{"exit":10,"status":"incomplete"}'
+ia_issue 307 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_10|incomplete" "$(ia_rec 307 '| "\(.status)|\(.reason)|\(.runner_status)"')" "exit 10 with an unmapped status is a failure"
+pass "issue-auto fails exit 10 with a runner status outside the table"
+
+# T3(#1121) 열린 결정이 없는 needs-decision 기록(decision_cursor.ids [])은 harness:retry로 다시 큐에 들어가 새 런을 시작한다.
+# R2 변형: 열린 결정이 1건 있으면 retry가 막힌다.
+ia_t3() { # $1=번호 $2=decisions.json 내용(- 이면 파일을 두지 않는다)
+  local rdir="$IA_STUB/runs/old-$1"
+  mkdir -p "$rdir"
+  [[ "$2" == - ]] || printf '%s\n' "$2" >"$rdir/decisions.json"
+  ia_issue "$1" alice "harness:needs-decision,harness:retry" "$ACC"
+  jq --arg k "acme#$1" --arg id "$1" --arg rd "$rdir" '.issues[$k] = {project:"acme", id:$id, status:"needs-decision", reason:"runner_exit_10",
+      result:"needs_decision", run_id:"old-\($id)", runner_status:"waiting_decision", runner_dir:$rd, clone:null,
+      decision_cursor:{at:"2026-11-02T00:00:00Z", ids:[]}}' \
+    "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+}
+ia_reset
+ia_t3 308 "$IA_ANSWERED"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "retry on a needs-decision record without open decisions starts a new run"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+assert_contains "$(grep '"event":"queued"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" '"reason":"retry"' "the queued event says retry"
+ia_reset
+ia_t3 309 '[{"id":"D1","status":"open"}]'
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an open decision blocks retry"
+assert_eq "state:needs-decision" "$(ia_rec 309 .reason)" "the record waiting on an open decision is kept"
+# decisions.json이 없는 런(#1113처럼 결정 없이 끝난 런)은 열린 결정이 없다 — retry로 새 런을 시작한다.
+ia_reset
+ia_t3 310 -
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "retry on a needs-decision record whose run has no decisions.json starts a new run"
+# decisions.json이 있는데 읽지 못하면 열린 결정을 알 수 없다 — 버리지 않고 needs-decision으로 둔다.
+ia_reset
+ia_t3 311 '{broken'
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an unreadable decisions.json blocks retry"
+assert_eq "state:needs-decision" "$(ia_rec 311 .reason)" "the record with an unreadable decisions.json is kept"
+# decisions.json도 decision_cursor도 없으면 열린 결정 여부를 알 수 없다 — 막는다.
+ia_reset
+ia_t3 312 -
+jq '.issues["acme#312"] |= del(.decision_cursor)' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "no decisions.json and no decision cursor blocks retry"
+pass "issue-auto retry requeues a needs-decision record without open decisions"
 
 # R4(#811) 제외 라벨(harness:skip)이 붙은 exit 20 needs-decision은 retry가 있어도 큐에 넣지 않는다.
 ia_reset
@@ -1231,5 +1296,450 @@ b_cleanup
 assert_eq 2 "$b_runs" "second round runs issue-auto run again"
 assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
 pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
+
+
+# N1(#1120) 이슈 어댑터 연결 오류(start가 런 없이 exit 2, 로그에 'cannot read the issue (adapter exit 3)' + 연결 문구)는
+# failed 대신 queued로 되돌린다: 기록 network_retry·net_retries 1·net_cause·미래의 retry_after, 라벨 queued, 코멘트 없음, finished requeued.
+ia_reset
+ia_mode '{"early":"start --issue 401: cannot read the issue (adapter exit 3): error connecting to api.github.com","exit":2}'
+ia_issue 401 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|1|adapter_unreachable" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)|\(.net_cause)"')" "adapter connection error is requeued"
+assert_eq true "$(ia_rec 401 '.retry_after | fromdateiso8601 > now')" "retry_after is in the future"
+assert_eq "null|null|null" "$(ia_rec 401 '| "\(.run_id)|\(.clone)|\(.resume_args)"')" "a network retry starts a fresh run"
+assert_eq '["harness:queued"]' "$(ia_labels 401)" "network retry keeps the queued label"
+assert_eq "" "$(cat "$IA_STUB/comments.log")" "network retry posts no comment"
+n1_fin="$(jq -c 'select(.event == "finished" and .issue == "acme#401")' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)"
+assert_eq "requeued|network_retry|true|adapter_unreachable|1" "$(jq -r '"\(.outcome)|\(.reason)|\(.requeued)|\(.net_cause)|\(.net_retry)"' <<<"$n1_fin")" "finished event records the network retry"
+assert_eq true "$(jq -r '.retry_after | fromdateiso8601 > now' <<<"$n1_fin")" "finished event carries retry_after"
+pass "issue-auto requeues an adapter connection error"
+
+# N2(#1120) retry_after 전(기본 30분)인 회차는 그 이슈를 띄우지 않는다. skipped 이벤트도 쌓지 않는다.
+n2_starts="$(ia_starts)"
+n2_events="$(wc -l <"$IA_DATA/issue-auto/runs.jsonl" | tr -d ' ')"
+ia run >/dev/null 2>&1
+assert_eq "$n2_starts" "$(ia_starts)" "the runner is not called before retry_after"
+assert_eq queued "$(ia_rec 401 .status)" "the record stays queued before retry_after"
+assert_eq 0 "$(tail -n +"$((n2_events + 1))" "$IA_DATA/issue-auto/runs.jsonl" | jq -s '[.[] | select(.event == "skipped" and .issue == "acme#401")] | length')" "waiting for retry_after leaves no skipped event"
+pass "issue-auto waits for retry_after before retrying"
+
+# N3(#1120) 간격 0이면 다음 회차에 다시 시도한다. 상한(3회)까지 queued로 net_retries가 늘고, 4번째 연결 오류는
+# failed(network_retry_exhausted) + 재시도 횟수 코멘트 + finished net_retries다.
+ia_conf 'HM_ISSUE_AUTO_NET_RETRY_MINUTES=0'
+# N1이 잡은 retry_after(30분 뒤)를 과거로 돌린다 — 이후 회차는 간격 0으로 잡힌다.
+jq '.issues["acme#401"].retry_after = "2020-01-01T00:00:00Z"' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/ia-state" \
+  && mv "$TEST_TMP/ia-state" "$IA_DATA/issue-auto/state.json"
+for want in 2 3; do
+  ia run >/dev/null 2>&1
+  assert_eq "queued|network_retry|$want" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)"')" "network retry $want stays queued"
+done
+ia run >/dev/null 2>&1
+assert_eq "failed|network_retry_exhausted|3" "$(ia_rec 401 '| "\(.status)|\(.reason)|\(.net_retries)"')" "the fourth connection error is failed"
+assert_eq '["harness:failed"]' "$(ia_labels 401)" "exhausted network retry has the failed label"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "연결 오류로 3회 자동 재시도했지만 실패했습니다" "the failed comment names the retry count"
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "harness:retry" "the failed comment keeps the retry guide"
+assert_eq "failed|network_retry_exhausted|adapter_unreachable|3" "$(jq -r 'select(.event == "finished" and .issue == "acme#401") | "\(.outcome)|\(.reason)|\(.net_cause)|\(.net_retries)"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "finished event records the exhausted retries"
+assert_eq 4 "$(ia_starts)" "one first run and three network retries"
+pass "issue-auto stops network retries at the limit"
+
+# N6(#1120) 사람이 harness:retry로 다시 넣으면 연결 오류 재시도 횟수를 0부터 센다.
+ia_edit_issue 401 '.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z"'
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq "needs-review|null|null|null" "$(ia_rec 401 '| "\(.status)|\(.net_retries)|\(.retry_after)|\(.net_cause)"')" "a human retry resets the network retry count"
+pass "issue-auto human retry resets network retries"
+
+# N4(#1120) PR 없는 exit 20이 stale revert 확인용 fetch 실패(.publish.revert_check.error)면 needs-decision이 아니라
+# 연결 오류 재시도다. clone은 남기지 않는다.
+ia_reset
+ia_mode '{"exit":20,"status":"publish_failed","revert_error":"cannot read origin/develop to check for stale reverts"}'
+ia_issue 402 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|revert_fetch_failed|null" "$(ia_rec 402 '| "\(.status)|\(.reason)|\(.net_cause)|\(.clone)"')" "revert fetch failure is a network retry"
+assert_eq '["harness:queued"]' "$(ia_labels 402)" "revert fetch failure keeps the queued label"
+assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "revert fetch retry leaves no clone"
+pass "issue-auto requeues a stale revert fetch failure"
+
+# N8(#926) PR 없는 exit 20이 publish의 GitHub 일시 오류(러너가 재시도한 뒤에도 남은 .publish.transient)면 needs-decision이 아니라
+# 연결 오류 재시도다. 일시 오류가 아닌 publish 실패(인증 등)는 지금처럼 needs-decision이다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (transient): GraphQL: Something went wrong"],"publish":{"pr_url":"","transient":true}}}'
+ia_issue 405 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|publish_transient" "$(ia_rec 405 '| "\(.status)|\(.reason)|\(.net_cause)"')" "a transient publish failure is a network retry"
+assert_eq '["harness:queued"]' "$(ia_labels 405)" "a transient publish failure keeps the queued label"
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (authentication): HTTP 401"],"publish":{"pr_url":"","transient":false}}}'
+ia_issue 406 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 406 '| "\(.status)|\(.reason)"')" "a non-transient publish failure still asks a person"
+pass "issue-auto requeues a transient publish failure"
+
+# C1(#1156) 사람에게 올릴 때 코멘트가 멈춘 이유와 그것이 진짜 결정인지(결정 필요) 기계적 확인이 남은 것인지(자동 확인 실패)를 구분해 적는다.
+# 홈 폴더 경로는 ~로 줄여 공개 이슈에 사용자 이름이 남지 않게 한다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["design choice: keep the old flag or drop it"]}}'
+ia_issue 407 alice "" "$ACC"
+ia run >/dev/null 2>&1
+C1_TXT="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$C1_TXT" "멈춘 이유: design choice: keep the old flag or drop it" "the comment names the reason"
+assert_contains "$C1_TXT" "구분: 결정 필요" "a judgement call is marked as a decision"
+ia_reset
+ia_mode "$(jq -cn --arg h "$HOME" '{exit:20, status:"user_decision", state:{findings:["export: export-output.txt: missing", ("evidence: " + $h + "/runs/x")],
+  behavior_review:{status:"unverified", summary:"reported verified without a record and evidence for every check: ok"}}}')"
+ia_issue 408 alice "" "$ACC"
+ia run >/dev/null 2>&1
+C1_TXT="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$C1_TXT" "구분: 자동 확인 실패" "an evidence gap is marked as a mechanical check"
+[[ "$C1_TXT" != *"$HOME/runs"* ]] || fail "the comment does not carry the home folder path"
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (authentication): HTTP 401"],"publish":{"pr_url":"","problems":["PR create failed (authentication): HTTP 401"],"transient":false}}}'
+ia_issue 409 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "구분: 자동 확인 실패" "a publish failure is marked as a mechanical check"
+pass "issue-auto marks whether a stop needs a real decision"
+
+# N5(#1120) 연결 문구가 없는 어댑터 exit 3(이슈 없음 등)은 지금처럼 failed다.
+ia_reset
+ia_mode '{"early":"start --issue 403: cannot read the issue (adapter exit 3): issue not found","exit":2}'
+ia_issue 403 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_2|null" "$(ia_rec 403 '| "\(.status)|\(.reason)|\(.net_retries)"')" "a non-network adapter error is failed"
+pass "issue-auto keeps non-network adapter errors failed"
+
+# N7(#1120) HM_ISSUE_AUTO_NET_RETRY_MAX=0이면 재시도를 끈다 — 연결 오류도 failed다.
+ia_reset
+ia_conf 'HM_ISSUE_AUTO_NET_RETRY_MAX=0'
+ia_mode '{"early":"start --issue 404: cannot read the issue (adapter exit 3): error connecting to api.github.com","exit":2}'
+ia_issue 404 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "failed|runner_exit_2|null" "$(ia_rec 404 '| "\(.status)|\(.reason)|\(.net_retries)"')" "network retry off keeps the failure"
+pass "issue-auto network retry can be turned off"
+
+# D(#1132) 러너가 PR을 연 채 사용량 한도로 끝난 이슈를 다음 회차가 다시 시작해도 앞 PR이 고아로 남지 않아야 한다.
+# 공통 준비: 1회차는 PR #7을 연 채 사용량 한도로 끝나 queued로 되돌린다. 2회차는 사용량 휴지를 끄고(HM_LLM_BACKOFF_HOURS=0) 돌린다.
+D_PR7="https://github.com/acme/svc/pull/7"
+D_PR8="https://github.com/acme/svc/pull/8"
+d_round1() { # $1=이슈 번호 — PR #7을 연 채 사용량 한도로 끝나는 1회차
+  ia_reset
+  ia_mode "$(jq -cn --arg pr "$D_PR7" '{exit:1, status:"incomplete", usage:true, pr:$pr}')"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+}
+d_gone_clone() { # $1=이슈 번호 — 이어 갈 clone이 사라진 상황(clone 삭제)
+  local c=""
+  c="$(ia_rec "$1" .clone)"
+  [[ "$c" == null || -z "$c" ]] || rm -rf "$c"
+}
+
+# R1(#1132) 사용량 한도로 끝난 런의 clone이 남아 있으면 다음 회차는 새 start가 아니라 그 런의 resume이다. 같은 PR #7을 이어 쓰므로
+# 새 PR(pr create)도 앞 PR 닫기(pr close)도 없다.
+d_round1 50
+assert_eq 'queued|usage_limit' "$(ia_rec 50 '| "\(.status)|\(.reason)"')" "the usage-limited run is requeued"
+assert_eq "true" "$(ia_rec 50 .requeue_resume)" "a usage requeue that opened a PR keeps the run resumable"
+d1_run="$(ia_rec 50 .run_id)"
+d1_clone="$(ia_rec 50 .clone)"
+assert_file "$d1_clone/.ai-harness/workflows/workflow-driver.sh"
+ia_mode "$(jq -cn --arg pr "$D_PR7" '{exit:0, status:"done", pr:$pr}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq "resume --run $d1_run --repo $d1_clone" "$(sed -n 2p "$IA_STUB/runner.log")" "the second round resumes the first run in the same clone"
+assert_eq 1 "$(ia_starts)" "only the first run starts"
+assert_eq 1 "$(grep '"event":"resumed"' "$IA_DATA/issue-auto/runs.jsonl" | jq -s '[.[] | select(.requeued == true)] | length')" "the resumed event marks the requeue resume"
+assert_eq "$D_PR7" "$(ia_rec 50 .pr)" "the record keeps PR 7"
+assert_eq 0 "$(grep -c '^pr create' "$IA_STUB/gh.log" || true)" "no new PR is created"
+assert_eq 0 "$(grep -c '^pr close' "$IA_STUB/gh.log" || true)" "no PR is closed"
+pass "issue-auto resumes a usage-limited run that opened a PR"
+
+# R2(#1132) clone이 없어 resume할 수 없으면 OPEN인 앞 PR의 head 브랜치(feat/51-x)에서 이어 간다: clone 뒤 fetch·checkout -B·upstream을 맞춘 다음 start.
+# 러너가 그 브랜치에 push해도 같은 PR #7이라 새 PR·닫기가 없다.
+d_round1 51
+d_gone_clone 51
+ia_pr "$D_PR7" OPEN feat/51-x
+ia_remote_branch feat/51-x "feature work"
+cat >"$IA_STUB/branch-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+br="$(git symbolic-ref -q --short HEAD)" || br=detached
+up=""
+[[ "$br" == detached ]] || up="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$br")"
+printf 'branch=%s upstream=%s\n' "$br" "$up" >>"$IA_STUB/branch-hook.out"
+echo work >runner-work.txt
+git add runner-work.txt
+git commit -qm "runner work"
+git push -q origin HEAD:refs/heads/feat/51-x >/dev/null 2>&1
+exit 0
+EOF
+rm -f "$IA_STUB/branch-hook.out"
+ia_mode "$(jq -cn --arg pr "$D_PR7" --arg h "bash $IA_STUB/branch-hook.sh" '{exit:0, status:"done", pr:$pr, hook:$h}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq "branch=feat/51-x upstream=origin/feat/51-x" "$(cat "$IA_STUB/branch-hook.out" 2>/dev/null || true)" "the runner starts on the open PR's head branch tracking origin"
+assert_eq "runner work|feature work" "$(git -C "$IA_ORIGIN" log -2 --format=%s feat/51-x | paste -sd'|' -)" "the runner's push lands on the PR head branch"
+assert_eq 1 "$(grep -c '"event":"continued_pr"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "a continued_pr event is logged"
+assert_eq "$D_PR7" "$(ia_rec 51 .pr)" "the record keeps PR 7"
+assert_eq 0 "$(grep -c '^pr create' "$IA_STUB/gh.log" || true)" "no new PR is created"
+assert_eq 0 "$(grep -c '^pr close' "$IA_STUB/gh.log" || true)" "no PR is closed"
+pass "issue-auto continues the open PR's head branch when the clone is gone"
+
+# R3(#1132) 앞 PR #7은 OPEN이지만 head가 원격에 없으면 detached 새 시작으로 떨어지고, 러너가 새 PR #8을 열면 앞 PR에 대체 코멘트를 달고 닫는다(브랜치는 지우지 않는다).
+d_round1 52
+d_gone_clone 52
+ia_pr "$D_PR7" OPEN feat/52-gone
+ia_mode "$(jq -cn --arg pr "$D_PR8" '{exit:0, status:"done", pr:$pr}')"
+HM_LLM_BACKOFF_HOURS=0 ia run >/dev/null 2>&1
+assert_eq 2 "$(ia_starts)" "the second round starts a new run"
+assert_eq "$D_PR8" "$(ia_rec 52 .pr)" "the record points at the new PR"
+d3_log="$(cat "$IA_STUB/gh.log")"
+assert_contains "$d3_log" "pr comment $D_PR7" "the old PR gets a comment"
+assert_contains "$d3_log" "#8로 대체됨" "the comment names the replacing PR"
+assert_contains "$d3_log" "pr close $D_PR7" "the old PR is closed"
+[[ "$d3_log" != *--delete-branch* ]] || fail "the superseded PR's branch must be kept (--delete-branch found)"
+assert_eq "$D_PR7|$D_PR8" "$(jq -r 'select(.event == "superseded") | "\(.pr)|\(.by)"' "$IA_DATA/issue-auto/runs.jsonl")" "a superseded event records the old and new PR"
+pass "issue-auto closes the superseded PR when a fresh run opens a new one"
+
+# R4(#1132) 같은 이슈의 러너 PR(기록 .pr ∪ runs.jsonl finished 이벤트 pr)이 둘 이상 OPEN이면 tick이 duplicate_prs를 한 번만 남긴다. 집합이 같으면 다시 남기지 않는다(sync 포함).
+ia_reset
+jq '.issues["acme#61"] = {project:"acme", id:"61", status:"needs-review", pr:"https://github.com/acme/svc/pull/8", result:"pr_opened", reason:"pr_opened"}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/ia-state" && mv "$TEST_TMP/ia-state" "$IA_DATA/issue-auto/state.json"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pr "$D_PR7" '{at:$at, event:"finished", project:"acme", issue:"acme#61", outcome:"pr_opened", pr:$pr}' >"$IA_DATA/issue-auto/runs.jsonl"
+ia run >/dev/null 2>&1
+d4_n() { grep -c '"event":"duplicate_prs"' "$IA_DATA/issue-auto/runs.jsonl" || true; }
+assert_eq 1 "$(d4_n)" "tick reports the duplicate runner PRs once"
+assert_eq "acme#61|$D_PR7,$D_PR8" "$(jq -r 'select(.event == "duplicate_prs") | "\(.issue)|\(.prs | sort | join(","))"' "$IA_DATA/issue-auto/runs.jsonl")" "the event names the key and both PRs"
+ia run >/dev/null 2>&1
+ia sync >/dev/null 2>&1
+assert_eq 1 "$(d4_n)" "the same duplicate set is not reported again"
+pass "issue-auto reports duplicate open runner PRs once"
+
+# R5(#1132) 중복이 하나 이하로 줄면(앞 PR을 사람이 닫음) duplicate_prs_cleared를 한 번 남긴다. 보드가 그 이슈의 알림을 걷는다.
+ia_pr "$D_PR7" CLOSED feat/61-x
+ia sync >/dev/null 2>&1
+ia sync >/dev/null 2>&1
+assert_eq 1 "$(grep -c '"event":"duplicate_prs_cleared"' "$IA_DATA/issue-auto/runs.jsonl" || true)" "closing the extra PR clears the duplicate report once"
+assert_eq "acme#61" "$(jq -r 'select(.event == "duplicate_prs_cleared") | .issue' "$IA_DATA/issue-auto/runs.jsonl")" "the cleared event names the key"
+pass "issue-auto clears the duplicate report when one PR is left"
+
+# Q1(#1144) 큐에 든 뒤 닫힌 이슈는 claim 전에 다시 조회해 시작하지 않는다: skipped issue_closed, 기록 ignored, harness:queued 라벨 제거.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 501 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 501 .status)" "the issue is queued before it closes"
+assert_eq '["harness:queued"]' "$(ia_labels 501)" "the queued issue has the queued label"
+ia_edit_issue 501 '.state = "CLOSED"'
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a closed queued issue does not start the runner"
+assert_eq ignored "$(ia_rec 501 .status)" "a closed queued issue is recorded as ignored"
+assert_eq issue_closed "$(ia_rec 501 .reason)" "the ignored reason is issue_closed"
+assert_eq '[]' "$(ia_labels 501)" "the queued label is removed from the closed issue"
+assert_eq issue_closed "$(jq -r 'select(.event == "skipped" and .issue == "acme#501") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as issue_closed"
+pass "issue-auto drops a queued issue that closed before it started"
+
+# Q2(#1144) 큐에 든 뒤 대상 판정이 거짓이 된 이슈(허용 작성자 밖 + auto 라벨 제거)도 시작하지 않는다: label_removed.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 502 mallory "harness:auto" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 502 .status)" "the auto-labeled issue is queued"
+ia_edit_issue 502 '.labels |= map(select(.name != "harness:auto"))'
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an issue that lost its auto label does not start the runner"
+assert_eq ignored "$(ia_rec 502 .status)" "an untargeted queued issue is recorded as ignored"
+assert_eq label_removed "$(ia_rec 502 .reason)" "the ignored reason is label_removed"
+assert_eq '[]' "$(ia_labels 502)" "the queued label is removed from the untargeted issue"
+assert_eq label_removed "$(jq -r 'select(.event == "skipped" and .issue == "acme#502") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as label_removed"
+pass "issue-auto drops a queued issue that is no longer a target"
+
+# Q3(#1144) 다시 조회가 실패하면(gh issue view 실패) 시작하지 않고 queued로 둔다: skipped issue_unreadable, 다음 회차에 다시 본다.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 503 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 503 .status)" "the issue is queued before the lookup fails"
+touch "$IA_STUB/gh-view-fail"
+ia_conf
+ia run >/dev/null 2>&1
+rm -f "$IA_STUB/gh-view-fail"
+assert_eq 0 "$(ia_starts)" "an unreadable queued issue does not start the runner"
+assert_eq queued "$(ia_rec 503 .status)" "an unreadable queued issue stays queued"
+assert_eq issue_unreadable "$(jq -r 'select(.event == "skipped" and .issue == "acme#503") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as issue_unreadable"
+pass "issue-auto keeps a queued issue queued when it cannot be read"
+
+# ── 로그인 만료 큐 대기(#1131) ──────────────────────────────────────────────
+# 로그인 만료로 끝난 실행은 queued로 되돌아가는데, 같은 tick 안 차단(HM_LLM_TICK_STARTED_AT)만 있어 다음 tick이 같은 큐를 또 띄웠다.
+# 계약: 만료 뒤 다른 유효 계정이 없으면 state.json 최상위 auth_wait {since, home, notified_session, checked_tick}를 남기고 큐 전체가 인증 대기다.
+# 이음매 env: HM_ISSUE_AUTO_AUTH_CHECK_CMD(대기 중 tick마다 1회 로그인 확인, exit 0이고 출력 JSON의 loggedIn이 false가 아니면 성공),
+# HM_ISSUE_AUTO_HOMES_CMD(계정 목록 JSON 배열 [{name, home, needs_sign_in, usage}] — account_switch.py homes와 같은 형식).
+ia_enter_auth_wait() { # $1=만료로 끝낼 이슈 번호 — 만료 한 번으로 인증 대기 상태를 만들고 러너를 정상으로 돌려 둔다
+  ia_reset
+  ia_auth_seam
+  ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+}
+
+# AW1(#1131) 로그인 만료 뒤 다음 tick은 큐를 또 띄우지 않는다: 시작 수가 늘지 않고, tick당 skipped(reason auth_expired) 1건과 로그인 확인 1회,
+# state.json 최상위 auth_wait에 since·home·notified_session·checked_tick이 남는다.
+ia_enter_auth_wait 501
+assert_eq 1 "$(ia_starts)" "the expiring run started once"
+assert_eq 'queued|auth_expired' "$(ia_rec 501 '| "\(.status)|\(.reason)"')" "the expired issue is requeued"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "the next tick does not start the queue again after an expired login"
+assert_eq 1 "$(ia_ev_count skipped auth_expired)" "one skipped auth_expired event for the waiting tick"
+assert_eq 1 "$(ia_auth_calls)" "one login check for the waiting tick"
+assert_eq '["checked_tick","home","notified_session","since"]' "$(jq -c '.auth_wait | keys' "$IA_DATA/issue-auto/state.json")" "state.json top level holds auth_wait"
+assert_eq true "$(jq -r '(.auth_wait.since // "") != ""' "$IA_DATA/issue-auto/state.json")" "auth_wait records since"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a later waiting tick still starts nothing"
+assert_eq 2 "$(ia_ev_count skipped auth_expired)" "exactly one skipped event per waiting tick"
+assert_eq 2 "$(ia_auth_calls)" "exactly one login check per waiting tick"
+pass "issue-auto holds the whole queue while the login is expired"
+
+# AW2(#1131) 인증 대기 중에는 끊긴 worker의 런 이어 가기(resume_lost)도 띄우지 않는다. 기록은 working 그대로 두고 skipped는 tick당 1건이다.
+ia_enter_auth_wait 502
+ia_lost 503 "" full
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_resumes)" "a lost run is not resumed while the login is expired"
+assert_eq working "$(ia_rec 503 .status)" "the lost record stays working"
+assert_eq 1 "$(ia_starts)" "no new run starts either"
+assert_eq 1 "$(ia_ev_count skipped auth_expired)" "one skipped auth_expired for a tick with a queued and a lost run"
+pass "issue-auto does not resume a lost run while the login is expired"
+
+# AW3(#1131) 인증 대기 중에는 받아 둔 결정 답의 resume(collect_decisions)도 띄우지 않는다. 기록은 needs-decision·답 인자 파일 그대로다.
+ia_enter_auth_wait 504
+dclone="$TEST_TMP/ia-wait-clone-505"; drdir="$IA_STUB/runs/wait-run-505"; dargs="$TEST_TMP/ia-wait-505.args"
+mkdir -p "$dclone/.ai-harness/workflows" "$drdir"
+cp "$IA_RUNNER" "$dclone/.ai-harness/workflows/workflow-driver.sh"
+printf -- '--decide\nD1=A\n' >"$dargs"
+ia_issue 505 alice "harness:needs-decision" "$ACC"
+jq --arg c "$dclone" --arg d "$drdir" --arg f "$dargs" \
+  '.issues["acme#505"] = {project:"acme", id:"505", status:"needs-decision", action:"pr", run_id:"wait-run-505", clone:$c, runner_dir:$d, resume_args:$f, started_at:"2026-11-02T00:00:00Z"}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_resumes)" "a received decision answer is not resumed while the login is expired"
+assert_eq needs-decision "$(ia_rec 505 .status)" "the decision record keeps waiting"
+assert_file "$dargs"
+assert_eq 1 "$(ia_starts)" "no new run starts either"
+assert_eq 1 "$(ia_ev_count skipped auth_expired)" "one skipped auth_expired for the waiting tick"
+pass "issue-auto does not resume a decision answer while the login is expired"
+
+# AW4(#1131) 대기 중 tick마다 가벼운 로그인 확인을 한 번 하고, 실패하면 대기를 유지한다. 성공하면 auth_wait를 지우고 auth_recovered 이벤트를 남기며
+# 그 tick부터 정상으로 시작한다(그 tick의 확인도 1회).
+ia_enter_auth_wait 511
+ia run >/dev/null 2>&1
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "a failing login check keeps the queue waiting"
+assert_eq 2 "$(ia_auth_calls)" "one login check per waiting tick"
+assert_eq true "$(jq -r '.auth_wait != null' "$IA_DATA/issue-auto/state.json")" "the wait stays while the check fails"
+assert_eq 0 "$(ia_ev_count auth_recovered)" "no auth_recovered while the check fails"
+: >"$IA_STUB/auth-check-ok"
+ia run >/dev/null 2>&1
+assert_eq null "$(jq -c '.auth_wait' "$IA_DATA/issue-auto/state.json")" "a successful check clears auth_wait"
+assert_eq 1 "$(ia_ev_count auth_recovered)" "auth_recovered is logged once"
+# 만료로 멈춘 런은 clone을 남기고 requeue_resume으로 되돌아가므로(#1132) 복구된 tick은 새 start 대신 같은 런을 resume한다.
+assert_eq 1 "$(ia_starts)" "the recovered tick does not start a second fresh run"
+assert_eq 1 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the queue resumes the requeued run in the tick that recovered"
+assert_eq needs-review "$(ia_rec 511 .status)" "the recovered run reaches the PR"
+assert_eq 3 "$(ia_auth_calls)" "the recovering tick checked once"
+pass "issue-auto leaves the login wait when the check succeeds"
+
+# AW5(#1131) 계정 전환이 켜져 있고(account-switch.json enabled) 만료 계정과 다른 유효 계정이 있으면 기다리지 않는다:
+# auth_wait 없이 기록에 account_home을 남기고 queued로 되돌리며, 다음 실행의 러너 env에 CLAUDE_CONFIG_DIR=<그 계정>을 준다.
+ia_reset
+ia_auth_seam
+acct_main="$TEST_TMP/ia-acct-main"; acct_sub="$TEST_TMP/ia-acct-sub"
+mkdir -p "$acct_main" "$acct_sub"
+printf '{"enabled":true}\n' >"$IA_DATA/account-switch.json"
+jq -n --arg m "$acct_main" --arg s "$acct_sub" \
+  '[{name:"main", home:$m, needs_sign_in:false, usage:80}, {name:"sub", home:$s, needs_sign_in:false, usage:10}]' >"$IA_STUB/homes.json"
+export CLAUDE_CONFIG_DIR="$acct_main"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia_issue 521 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|$acct_sub" "$(ia_rec 521 '| "\(.status)|\(.account_home)"')" "an expired run switches to the other valid account and is requeued"
+assert_eq null "$(jq -c '.auth_wait' "$IA_DATA/issue-auto/state.json")" "no auth_wait while another account is valid"
+assert_eq 0 "$(ia_auth_calls)" "no login check without a wait"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+# 만료로 멈춘 런은 clone을 남겨 requeue_resume으로 되돌아가므로(#1132) 다음 tick은 다른 계정으로 같은 런을 resume한다.
+assert_eq 1 "$(ia_starts)" "the requeued issue does not start a second fresh run"
+assert_eq 1 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the requeued issue resumes on the next tick"
+assert_eq "$acct_sub" "$(tail -n 1 "$IA_STUB/runner-config-dir.log")" "the next run gets CLAUDE_CONFIG_DIR of the other account"
+unset CLAUDE_CONFIG_DIR
+pass "issue-auto switches to another valid account instead of waiting"
+
+# AW6(#1131) 계정 전환이 켜져 있어도 다른 계정이 모두 재로그인 필요(needs_sign_in)거나 만료 계정뿐이면 기다린다: auth_wait.home은 만료 계정이고 account_home은 없다.
+# 대기 중 확인은 그 home(CLAUDE_CONFIG_DIR)으로 한다.
+ia_reset
+ia_auth_seam
+acct_main="$TEST_TMP/ia-acct-main"; acct_sub="$TEST_TMP/ia-acct-sub"
+mkdir -p "$acct_main" "$acct_sub"
+printf '{"enabled":true}\n' >"$IA_DATA/account-switch.json"
+jq -n --arg m "$acct_main" --arg s "$acct_sub" \
+  '[{name:"main", home:$m, needs_sign_in:false, usage:80}, {name:"sub", home:$s, needs_sign_in:true, usage:null}]' >"$IA_STUB/homes.json"
+export CLAUDE_CONFIG_DIR="$acct_main"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia_issue 531 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "$acct_main" "$(jq -r '.auth_wait.home' "$IA_DATA/issue-auto/state.json")" "with no valid other account the queue waits on the expired home"
+assert_eq null "$(ia_rec 531 .account_home)" "no account_home is recorded"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "the queue keeps waiting"
+assert_eq "CLAUDE_CONFIG_DIR=$acct_main" "$(cat "$IA_STUB/auth-check.log")" "the login check runs with the waiting home"
+unset CLAUDE_CONFIG_DIR
+pass "issue-auto waits when no other account is valid"
+
+# AW6b(#1131) 묶음 안 계정이 모두 서버 측에서 만료되면(자격 파일이 남아 needs_sign_in=false) 만료된 계정을 오가지 않고 대기에 머문다:
+# 계정마다 한 번씩만 시작하고, 대기 진입·알림은 1회, 이후 tick은 skipped뿐이며 대기 중 계정 전환으로 풀리지 않는다.
+ia_reset
+ia_auth_seam
+acct_main="$TEST_TMP/ia-acct-main"; acct_sub="$TEST_TMP/ia-acct-sub"
+mkdir -p "$acct_main" "$acct_sub"
+printf '{"enabled":true}\n' >"$IA_DATA/account-switch.json"
+jq -n --arg m "$acct_main" --arg s "$acct_sub" \
+  '[{name:"main", home:$m, needs_sign_in:false, usage:80}, {name:"sub", home:$s, needs_sign_in:false, usage:10}]' >"$IA_STUB/homes.json"
+export CLAUDE_CONFIG_DIR="$acct_main"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia_issue 535 alice "" "$ACC"
+for _ in 1 2 3 4 5; do ia run >/dev/null 2>&1; done
+assert_eq 2 "$(ia_launches)" "each server-expired account runs at most once (start, then resume of the requeued run)"
+assert_eq 1 "$(ia_ev_count auth_wait_started)" "the wait is entered once"
+assert_eq 0 "$(ia_ev_count auth_recovered)" "an already-expired account does not release the wait"
+assert_eq 3 "$(ia_ev_count skipped auth_expired)" "later ticks only skip"
+assert_eq true "$(jq -r '.auth_wait != null' "$IA_DATA/issue-auto/state.json")" "the queue stays waiting"
+unset CLAUDE_CONFIG_DIR
+pass "issue-auto does not cycle between server-expired accounts"
+
+# AW7(#1131) none→waiting 전환은 auth_wait_started 이벤트 1건이다. 같은 대기 중 다른 칸이 또 만료돼도(worker 직접 실행) 이벤트가 늘지 않는다.
+ia_enter_auth_wait 541
+assert_eq 1 "$(ia_ev_count auth_wait_started)" "entering the wait logs auth_wait_started once"
+ia_issue 542 alice "" "$ACC"
+jq '.issues["acme#542"] = {project:"acme", id:"542", status:"working", action:"pr", launch_pending:"start", worker_pid:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia worker "acme#542" >/dev/null 2>&1
+assert_eq 2 "$(ia_ev_count finished auth_expired)" "the second slot also ended with an expired login"
+assert_eq 1 "$(ia_ev_count auth_wait_started)" "a second expiry in the same wait adds no auth_wait_started"
+pass "issue-auto logs auth_wait_started once per wait"
+
+# AW8(#1131) notify는 같은 대기에 systemMessage를 한 번만 낸다(claude auth login 안내). 두 번째는 빈 출력이고 둘 다 exit 0이며,
+# 표시는 auth_wait.notified_session에 남는다. 같은 대기 중 다른 칸이 또 만료돼도 다시 알리지 않는다.
+ia_enter_auth_wait 551
+rc=0; out1="$(ia notify 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "the first notify exits 0"
+assert_contains "$(jq -r '.systemMessage // ""' <<<"$out1")" "claude auth login" "the first notify tells the user to log in"
+assert_eq true "$(jq -r '.auth_wait.notified_session | . != null and . != false and . != ""' "$IA_DATA/issue-auto/state.json")" "notified_session marks the wait as told"
+rc=0; out2="$(ia notify 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "the second notify exits 0"
+assert_eq "" "$out2" "the second notify of the same wait is empty"
+ia_issue 552 alice "" "$ACC"
+jq '.issues["acme#552"] = {project:"acme", id:"552", status:"working", action:"pr", launch_pending:"start", worker_pid:null}' \
+  "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia worker "acme#552" >/dev/null 2>&1
+assert_eq "" "$(ia notify 2>/dev/null)" "a second expiry in the same wait is not told again"
+pass "issue-auto notify tells an expired-login wait once"
 
 finish_tests
