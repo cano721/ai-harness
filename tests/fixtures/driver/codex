@@ -195,7 +195,7 @@ case "$node:$scenario" in
   scope:*) jq -n --arg c "$check" --argjson o "${FAKE_SCOPE_CHECKS:-null}" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"],
     checks:($o // [{command:$c, source:"AGENTS.md"}]), target:"local"}' >"$out" ;;
   inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:"feature.txt:1 has no case for empty input"}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
-  inspect:rvd_ui) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
+  inspect:rvd_ui*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_clean*|inspect:scope_bad_base) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rv_decision) jq -n '{summary:"x", blocking_findings:[{finding:"pricing rule unclear", evidence:"the request and the issue state different prices"}], non_blocking_findings:[], needs_user_decision:true, ui_scenarios:[]}' >"$out" ;;
@@ -307,8 +307,10 @@ case "$node:$scenario" in
     jq -n --arg c "$check" --argjson ui "$ui" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[], ui_scenarios:$ui,
       behavior_checks:[{id:"export", kind:"cli", feature_id:"F-EXPORT", command:"app export --out orders.csv",
         expect:"exit 0 and orders.csv starts with the header id,total", side_effect_check:"read orders.csv back (stored value)"}]}' >"$out" ;;
-  brief:ui_*) jq -n --arg c "$check" '{brief:"# Brief\n- add feature.txt", checks:[$c], open_questions:[],
-    ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}' >"$out" ;;
+  # approval auto면(받은 스키마) 대응표·결정을 함께 낸다(#926 — auto 실행도 ui_unverified에서 멈추는지 본다).
+  brief:ui_*) jq -n --arg c "$check" --arg auto "$auto" --argjson m "$covered" '{brief:"# Brief\n- add feature.txt", checks:[$c],
+    ui_scenarios:["심사자: 승인 대기 목록 진입 -> 반려 사유 입력 후 반려 -> 반려됨 확인 -> 목록 복귀 (접힌 기본 상태, 데스크톱·390px, 라이트)"]}
+    + if $auto == "yes" then {acceptance_map:$m, decisions:[], needs_human:[]} else {open_questions:[]} end' >"$out" ;;
   brief:*)
     # FAKE_FINAL_CHECK: 리뷰가 깨끗해진 뒤 한 번 도는 넓은 검사(final_checks). 없으면 예전 brief 모양 그대로.
     # FAKE_EXTRA_CHECK: checks에 FAKE_CHECK 다음으로 붙는 두 번째 검사(#1065).
@@ -502,7 +504,8 @@ case "$node:$scenario" in
     done
     printf 'drew A B C\n' >"$out" ;;
   ui_review:ui_writes) echo capture >capture.png; jq -n '{status:"verified", summary:"ok", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
-  ui_review:ui_issues_once)
+  # ui_issues_once*·rvd_ui_issues*: 처음에는 blocking finding(issues), 수리 뒤에는 verified. resume --accept-ui 거부 회귀(#926)도 쓴다.
+  ui_review:ui_issues_once*|ui_review:rvd_ui_issues*)
     if [[ -f "$FAKE_LOG.ui_failed" ]]; then
       echo capture >"$adddir/default.png"
       jq -n '{status:"verified", summary:"반려 버튼이 기본 상태에서 버튼으로 보인다", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out"
@@ -511,7 +514,11 @@ case "$node:$scenario" in
       jq -n '{status:"issues", summary:"반려하기가 일반 텍스트처럼 보인다", scenarios:[], non_blocking_findings:[], unverified:[],
         blocking_findings:["반려하기 summary에 펼침 표시가 없어 기본 상태에서 조작 요소로 보이지 않는다"]}' >"$out"
     fi ;;
-  ui_review:ui_unverified) jq -n '{status:"unverified", summary:"앱 서버를 띄우지 못했다", scenarios:[], blocking_findings:[], non_blocking_findings:[],
+  # ui_blkunv*·ui_blkver*: blocking finding을 내면서 status를 unverified·verified로 보고한다(#926 리뷰). 러너는 issues로 다뤄야 한다.
+  ui_review:ui_blkunv*|ui_review:ui_blkver*) st=unverified; [[ "$scenario" != ui_blkver* ]] || st=verified
+    jq -n --arg st "$st" '{status:$st, summary:"반려 버튼 확인", scenarios:[], non_blocking_findings:[],
+      blocking_findings:["반려 버튼이 클릭되지 않는다"], unverified:["모바일 미확인"]}' >"$out" ;;
+  ui_review:ui_unverified*|ui_review:rvd_ui_unverified*) jq -n '{status:"unverified", summary:"앱 서버를 띄우지 못했다", scenarios:[], blocking_findings:[], non_blocking_findings:[],
     unverified:["모든 시나리오: 로그인 계정이 문서에 없다"]}' >"$out" ;;
   ui_review:ui_hollow) jq -n '{status:"verified", summary:"looks fine", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   ui_review:ui_partial) jq -n '{status:"verified", summary:"desktop ok", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:["390px: 브라우저 에뮬레이션 실패"]}' >"$out" ;;

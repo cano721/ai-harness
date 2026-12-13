@@ -261,6 +261,23 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 ## approval auto 게이트 (opt-in 자동 수용)
 
+### approval auto가 대신하는 게이트 / 대신하지 않는 게이트
+
+`HM_APPROVAL=auto`(또는 `HM_APPROVAL_REPOS`)는 Brief 승인만 대신합니다. 아래 "대신하지 않음" 멈춤은 승인 모드와 상관없이 사람이 정하고, 러너는 멈춤 메시지와 `status`에 `approval auto는 Brief 승인만 대신한다. 이 멈춤은 <기준점 변경 수용 / UI 미검증 수용>이라 사람이 정한다`와 이어 갈 명령을 함께 보입니다(#926).
+
+| 게이트 | approval auto | 이어 가는 명령 |
+|---|---|---|
+| Brief 승인(`approval`) | 대신함 — 결정 사항·대응표가 다 찼을 때 정책이 승인 | — |
+| review 수리 동의(`await_repair`) | 대신함 — 정책이 수리 범위에 동의 | — |
+| `baseline_changed` — 러너가 멈춘 뒤 저장소가 바뀜 | 대신하지 않음 | 바뀐 것을 이 실행에 넣으려면 `resume --run <id> --accept-changes`, 아니면 되돌린 뒤 `resume`. review를 지난 노드(publish 이후)는 되돌린 뒤 `resume`하거나 새 실행 |
+| `ui_unverified` — 실제 앱에서 화면을 검증하지 못해 `user_decision` | 대신하지 않음 | 증거를 그대로 받아 publish하려면 `resume --run <id> --accept-ui [--reason "<사유>"]`, 아니면 검증할 수 있게 고친 뒤 새 실행 |
+| 결정 질문(Brief `ask`, `waiting_decision`) | 대신하지 않음 | `resume --run <id> --decide <ID>=<답>`(추천안 일괄은 `--decide all=recommended`) |
+| `needs_human` — Brief가 사람에게 남긴 판단 | 대신하지 않음 — 승인 게이트에서 기다림 | 대화에 "승인" 뒤 `resume`(터미널이면 `approve`), 바꿀 점은 `revise --feedback` |
+
+**`resume --accept-ui`**: `ui_review`가 화면을 검증하지 못해(`ui_unverified`) `user_decision`에 멈춘 실행만 받습니다(노드 `user_decision`·`.ui_review.status == "unverified"`·마지막 이력이 `ui_review → user_decision`). 수용 근거는 `approve`·수리 동의와 같은 규칙입니다 — 터미널 `[y/N]` 확인, 승인 전 Bash 노드(bug-fix `reproduce`, review `inspect`)가 돌지 않은 실행이면 멈춘 뒤 대화에 친 "승인"도 받습니다. `HM_APPROVAL=auto`는 대신하지 않고, 근거가 없으면 상태를 그대로 두고 `20`으로 끝납니다. 수용하면 state `.ui_review.accepted_by_user`(`at`·`source`·`reason`·`items`)와 이력 `ui_accepted_by_user`, progress.log `accepted unverified UI by <출처> (resume --accept-ui): <항목>; reason: <사유>`를 남기고, `ui_review` 통과와 같은 엣지(`ui_verified`·`ui_verified_interrogate`·review 전달이면 `ui_verified_and_delivery`)로 publish → 원격 CI → (개인 단계가 merge·deploy면) 병합까지 그래프대로 잇습니다. PR 본문에는 `UI 미검증 항목을 사람이 수용함: <항목>·<사유>`가 들어가고, `.ui_review.status`는 `unverified`로 남아 실제 검증과 사람 수용을 구분합니다. 다른 멈춤, UI blocking finding으로 멈춘 실행(`.ui_review.status == "issues"`), `--accept-changes`·`--decide`와 함께 쓰면 상태를 바꾸지 않고 `2`입니다. 멈춘 뒤 작업 트리가 바뀌었으면 기준점 대조가 먼저 멈춥니다. 사유를 주지 않으면 `accepted with resume --accept-ui`를 남깁니다.
+
+### opt-in 자동 수용
+
 개인 승인 모드가 `HM_APPROVAL=auto`여도 그래프 러너는 아래 두 지점에서 사람을 기다립니다. 저장소가 `.ai-harness/harness.json`에 opt-in 키를 두면, 기계로 확인할 수 있는 근거가 다 맞을 때만 러너가 스스로 받아들입니다. 키는 `start` 때 한 번 읽어 실행 상태의 `.policy`에 고정하므로, 실행 도중 manifest를 바꿔도 그 실행에는 반영되지 않습니다. 타입이 틀린 값은 꺼짐으로 봅니다(#1010).
 
 | 게이트 | 기본 동작 | opt-in 키 (기본 꺼짐) | 자동 수용 조건 (모두 만족) | 기록 위치 |
