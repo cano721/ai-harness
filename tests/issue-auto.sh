@@ -1360,6 +1360,45 @@ assert_eq '["harness:queued"]' "$(ia_labels 402)" "revert fetch failure keeps th
 assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "revert fetch retry leaves no clone"
 pass "issue-auto requeues a stale revert fetch failure"
 
+# N8(#926) PR 없는 exit 20이 publish의 GitHub 일시 오류(러너가 재시도한 뒤에도 남은 .publish.transient)면 needs-decision이 아니라
+# 연결 오류 재시도다. 일시 오류가 아닌 publish 실패(인증 등)는 지금처럼 needs-decision이다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (transient): GraphQL: Something went wrong"],"publish":{"pr_url":"","transient":true}}}'
+ia_issue 405 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "queued|network_retry|publish_transient" "$(ia_rec 405 '| "\(.status)|\(.reason)|\(.net_cause)"')" "a transient publish failure is a network retry"
+assert_eq '["harness:queued"]' "$(ia_labels 405)" "a transient publish failure keeps the queued label"
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (authentication): HTTP 401"],"publish":{"pr_url":"","transient":false}}}'
+ia_issue 406 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(ia_rec 406 '| "\(.status)|\(.reason)"')" "a non-transient publish failure still asks a person"
+pass "issue-auto requeues a transient publish failure"
+
+# C1(#1156) 사람에게 올릴 때 코멘트가 멈춘 이유와 그것이 진짜 결정인지(결정 필요) 기계적 확인이 남은 것인지(자동 확인 실패)를 구분해 적는다.
+# 홈 폴더 경로는 ~로 줄여 공개 이슈에 사용자 이름이 남지 않게 한다.
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["design choice: keep the old flag or drop it"]}}'
+ia_issue 407 alice "" "$ACC"
+ia run >/dev/null 2>&1
+C1_TXT="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$C1_TXT" "멈춘 이유: design choice: keep the old flag or drop it" "the comment names the reason"
+assert_contains "$C1_TXT" "구분: 결정 필요" "a judgement call is marked as a decision"
+ia_reset
+ia_mode "$(jq -cn --arg h "$HOME" '{exit:20, status:"user_decision", state:{findings:["export: export-output.txt: missing", ("evidence: " + $h + "/runs/x")],
+  behavior_review:{status:"unverified", summary:"reported verified without a record and evidence for every check: ok"}}}')"
+ia_issue 408 alice "" "$ACC"
+ia run >/dev/null 2>&1
+C1_TXT="$(cat "$IA_STUB/comments-full.log")"
+assert_contains "$C1_TXT" "구분: 자동 확인 실패" "an evidence gap is marked as a mechanical check"
+[[ "$C1_TXT" != *"$HOME/runs"* ]] || fail "the comment does not carry the home folder path"
+ia_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"findings":["PR create failed (authentication): HTTP 401"],"publish":{"pr_url":"","problems":["PR create failed (authentication): HTTP 401"],"transient":false}}}'
+ia_issue 409 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "구분: 자동 확인 실패" "a publish failure is marked as a mechanical check"
+pass "issue-auto marks whether a stop needs a real decision"
+
 # N5(#1120) 연결 문구가 없는 어댑터 exit 3(이슈 없음 등)은 지금처럼 failed다.
 ia_reset
 ia_mode '{"early":"start --issue 403: cannot read the issue (adapter exit 3): issue not found","exit":2}'
