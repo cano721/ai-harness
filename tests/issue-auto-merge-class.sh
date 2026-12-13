@@ -47,11 +47,13 @@ done
 pass "IAC-1 a gate skip right after the run comments the cause class"
 
 # IAC-2 재시도 상한을 넘어 sweep이 넘긴 경우(gate_poll → gate_to_review)도 같은 분류를 쓰고, 재시도하는 원인은 안내에 상한 초과를 밝힌다.
+# 기준 브랜치 충돌은 먼저 러너 sync_base로 풀어 본다(#1151) — 자동 해결 상한(0)에 닿아 conflict_unresolved로 넘길 때 분류가 base_conflict다.
 for IA_CASE in 'independent_review_error:no_verdict|reviewer_error' 'ci_failed|ci_failed' 'ci_failed:flaky_limit|flaky_ci' \
   'head_not_on_base:conflict|base_conflict'; do
   IFS='|' read -r IA_R IA_C <<<"$IA_CASE"
   IA_N=$((IA_N + 1))
   ia_reset; ia_gate_conf
+  [[ "$IA_C" != base_conflict ]] || printf '%s\n' 'HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=0' >>"$IA_DATA/config"
   ia_issue "$IA_N" alice "" "$ACC"
   ia run >/dev/null 2>&1
   [[ "$(ia_rec "$IA_N" .status)" == merge-queued ]] || fail "issue $IA_N should be merge-queued (got $(ia_rec "$IA_N" .status))"
@@ -62,6 +64,7 @@ for IA_CASE in 'independent_review_error:no_verdict|reviewer_error' 'ci_failed|c
   assert_eq "needs-review|$IA_C" "$(ia_rec "$IA_N" '| "\(.status)|\(.merge_gate_class)"')" "a sweep hand-over keeps merge_gate_class for $IA_R"
   assert_contains "$full" "원인 분류: $IA_C — 사람이 볼 것: " "the sweep hand-over comment classifies $IA_R"
   case "$IA_C" in reviewer_error|flaky_ci) assert_contains "$full" "재시도 상한 초과" "the $IA_C hint says the retry limit was exceeded" ;; esac
+  [[ "$IA_C" != base_conflict ]] || assert_contains "$full" "자동 병합 조건 미충족: conflict_unresolved (limit_reached)" "an unresolved base conflict names conflict_unresolved"
   assert_contains "$(grep '"event":"merge_gate_skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "\"merge_gate_class\":\"$IA_C\"" "merge_gate_skipped logs the class for $IA_R"
 done
 pass "IAC-2 a sweep hand-over after the retry limit comments the same cause class"

@@ -201,6 +201,13 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
                                                         실패·미확인은 progress.log ALERT·상태 alerts. 실패는 이슈 소스에 고칠 이슈(감시 큐 auto·우선 라벨, 병합 커밋당 하나)를
                                                         열고, 열지 못했거나 미확인이면 데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
+  sync-base --run <id> [--run-dir <원래 실행 폴더>]       바깥 병합 게이트(이슈 감시 큐 auto-merge)가 이 런이 push한 PR의 기준 브랜치 충돌을 보고했을 때 끝난(done) 런을
+                                                        그래프 전이 done → sync_base(gate_base_conflict)로 다시 연다(#1151). 이후는 sync_base 그대로다: 최신 origin/<base>를
+                                                        일반 merge로 들이고 충돌은 에이전트가 풀고, 검사를 다시 통과해야 일반 push한 뒤 remote_ci를 다시 거친다(rebase·force push 없음,
+                                                        limits.max_base_syncs 적용). status·node가 done이고 publish.branch·publish.pr_url·승인된 brief가 있고 --repo의 HEAD가
+                                                        그 브랜치(state .head 또는 origin/<branch>)이며 작업 트리가 깨끗한 런만 받는다. 그 밖이면 아무것도 바꾸지 않고 사유 한 줄과 2.
+                                                        --run-dir: clone을 새로 만들어 실행 폴더 위치(저장소 경로 해시)가 바뀌었을 때 원래 실행 폴더의 파일을 새 clone의
+                                                        실행 폴더로 같은 run id로 복사(adopt)한 뒤 진행한다. 원래 폴더는 바꾸지 않는다
   revert-check --base <branch> [--since <commit>] [--issue <n>]...
                                                         HEAD가 origin/<branch>의 최근 변경을 옛 내용으로 되돌리거나 다루지 않는 이슈의 changelog.d 조각을
                                                         지웠는지 본다(#601, 수동 병합 전 검사). fetch하지 않는다 — 먼저 git fetch origin <branch>.
@@ -273,6 +280,7 @@ WATCH_ONCE=""
 WATCH_LINES=""
 PS_ALL=""
 PS_LINE=""
+SB_RUN_DIR=""
 while (($#)); do
   case "$1" in
     --repo) [[ $# -ge 2 ]] || usage; REPO="$2"; shift 2 ;;
@@ -309,6 +317,7 @@ while (($#)); do
     --lines) [[ $# -ge 2 ]] || usage; WATCH_LINES="$2"; shift 2 ;;
     --all) PS_ALL=1; shift ;;
     --line) PS_LINE=1; shift ;;
+    --run-dir) [[ $# -ge 2 && -n "$2" ]] || usage; SB_RUN_DIR="$2"; shift 2 ;;
     # base-compare(#950): -- 뒤는 모두 검사 명령이다(여러 낱말이면 공백으로 잇는다).
     --) [[ "$CMD" == base-compare ]] || usage; shift; BC_COMMAND="$*"; BC_GIVEN=1; break ;;
     -h|--help) usage ;;
@@ -364,6 +373,9 @@ unset decide_arg
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
+# sync-base(#1151)는 다시 열 런을 이름으로만 받는다. 최근 런으로 짐작하지 않는다.
+[[ -z "$SB_RUN_DIR" || "$CMD" == sync-base ]] || { printf -- '--run-dir is an option of sync-base\n' >&2; usage; }
+[[ "$CMD" != sync-base || -n "$RUN_ID" ]] || { printf 'sync-base needs --run <id> (the run whose pull request conflicts with its base)\n' >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
 
@@ -1015,6 +1027,24 @@ elif [[ -z "$RUN_ID" ]]; then
 fi
 RUN="$RUNS_DIR/$RUN_ID"
 STATE="$RUN/state.json"
+# sync-base --run-dir(#1151): clone을 새로 만들면 실행 폴더 위치(저장소 경로 해시)가 바뀐다. 이 저장소의 실행 폴더에 그 런이 없으면
+# 원래 실행 폴더의 파일(state·brief·검사 기록)을 같은 run id로 복사해 받는다. 원래 폴더는 읽기만 한다. 아래 진입 검사에서 거부되면
+# 복사한 폴더를 지워 아무것도 남기지 않는다.
+SB_ADOPTED=""
+if [[ "$CMD" == sync-base && -n "$SB_RUN_DIR" && ! -f "$STATE" ]]; then
+  [[ "$RUN_ID" != */* && "$RUN_ID" != .* && -f "$SB_RUN_DIR/state.json" ]] \
+    || { printf 'run not found: %s (no state.json in --run-dir %s)\n' "$RUN_ID" "$SB_RUN_DIR" >&2; exit 2; }
+  [[ "$(jq -r '.run_id // ""' "$SB_RUN_DIR/state.json" 2>/dev/null)" == "$RUN_ID" ]] \
+    || { printf 'sync-base refused for run %s: %s/state.json belongs to another run; nothing was changed\n' "$RUN_ID" "$SB_RUN_DIR" >&2; exit 2; }
+  SB_RUN_DIR="$(cd "$SB_RUN_DIR" && pwd -P)"
+  mkdir -p "$RUN"
+  chmod 700 "$RUN" 2>/dev/null || true
+  for sb_file in "$SB_RUN_DIR"/*; do
+    [[ ! -f "$sb_file" ]] || cp -p "$sb_file" "$RUN/"
+  done
+  unset sb_file
+  SB_ADOPTED=1
+fi
 # deliver의 revise 요청 수령 마감 표식(#966). 러너만 만들고 지운다.
 REVISE_CLOSED="$RUN/revise-closed"
 
@@ -4859,6 +4889,23 @@ outside_base_merge() { # commit
   [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]]
 }
 
+# origin/<branch>가 HEAD 위에 바깥 게이트가 얹은 base 병합 커밋(#1096 update_branch)만 쌓아 앞섰는가: 첫 부모 사슬이 HEAD로 이어지고,
+# 사슬의 커밋마다 부모가 정확히 둘이며 둘째 부모가 origin/<base>의 조상이다. 그 밖의 바깥 커밋은 받지 않는다(일반 push가 거절돼 사람에게 간다).
+outside_base_merges_ahead() { # base branch
+  local head cur second n=0
+  head="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)" || return 1
+  cur="$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$2^{commit}" 2>/dev/null)" || return 1
+  [[ "$cur" != "$head" ]] || return 1
+  while [[ "$cur" != "$head" ]]; do
+    n=$((n + 1))
+    ((n <= 20)) || return 1
+    second="$(git -C "$REPO" rev-parse -q --verify "$cur^2" 2>/dev/null)" || return 1
+    if git -C "$REPO" rev-parse -q --verify "$cur^3" >/dev/null 2>&1; then return 1; fi
+    git -C "$REPO" merge-base --is-ancestor "$second" "refs/remotes/origin/$1" 2>/dev/null || return 1
+    cur="$(git -C "$REPO" rev-parse -q --verify "$cur^1" 2>/dev/null)" || return 1
+  done
+}
+
 base_sync_fail() { # reason [findings-json]
   state_set '.findings = ($f // [$r]) | .base_sync_failed = $r | del(.base_sync_outside)' --arg r "$1" --argjson f "${2:-null}"
   log "base sync failed: $1"
@@ -4870,7 +4917,8 @@ base_sync_fail() { # reason [findings-json]
 # rebase·force push·base push는 하지 않는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패는 사람에게 넘긴다.
 sync_base() {
   local base branch from n label log target files f markers="" unresolved status conflicts="[]" resolved_by=driver rc=0 to
-  base="$(state '.policy.merge.base // ""')"
+  # 병합 단계가 아닌 런(sync-base로 다시 연 PR 단계 런, #1151)은 merge_policy가 없다 — PR 대상(publish.base)을 기준으로 쓴다.
+  base="$(state '.policy.merge.base // .publish.base // ""')"
   branch="$(state '.publish.branch // ""')"
   n="$(state '(.base_syncs // []) | length')"
   label="sync-base-$((n + 1))"
@@ -4904,6 +4952,15 @@ sync_base() {
       return
     fi
   else
+    # 남은 clone은 게이트가 PR 브랜치에 push한 base 병합 커밋을 모른다. 그 위에서 merge해야 일반 push가 받아들여진다(#1151).
+    if outside_base_merges_ahead "$base" "$branch"; then
+      log "origin/$branch has base merges pushed from outside on top of ${from:0:12}; fast-forwarding to $(git -C "$REPO" rev-parse --short=12 "origin/$branch") first"
+      if ! git -C "$REPO" merge --ff-only "refs/remotes/origin/$branch" >>"$log" 2>&1; then
+        base_sync_fail "cannot fast-forward to the base merges pushed to origin/$branch from outside: $(tail -c 300 "$log")"
+        return
+      fi
+      state_set '.head = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
+    fi
     if git -C "$REPO" merge-base --is-ancestor "origin/$base" HEAD 2>/dev/null; then
       base_sync_fail "the branch already contains origin/$base, but the host still reports a conflict with it"
       return
@@ -7832,7 +7889,35 @@ default_runtime() {
   return 1
 }
 
+# sync-base(#1151): 받는 런은 바깥 병합 게이트가 이 런이 push한 PR을 보고 base 충돌을 알린 끝난 런뿐이다. 거부는 상태를 바꾸지 않는다
+# (--run-dir로 방금 복사한 폴더는 지운다). 받으면 아래 실행 시작에서 done → sync_base(gate_base_conflict) 전이로 다시 연다.
+sync_base_refuse() { # reason
+  [[ -z "$SB_ADOPTED" ]] || rm -rf "${RUN:?}"
+  printf 'sync-base refused for run %s: %s; nothing was changed\n' "$RUN_ID" "$1" >&2
+  exit 2
+}
+sync_base_admit() {
+  local st node branch pr approved base hb head ob
+  IFS=$'\037' read -r st node branch pr approved base hb <<<"$(state_fields '(.status // ""), (.node // ""), (.publish.branch // ""), (.publish.pr_url // ""),
+    ((.approval.brief_hash // "") != "" and .approval.brief_hash == .brief_hash), (.policy.merge.base // .publish.base // ""), (.head // "")')"
+  [[ "$st" == "done" && "$node" == "done" ]] || sync_base_refuse "the run is not finished as done (status ${st:-unknown}, node ${node:-unknown})"
+  has_edge "done" gate_base_conflict || sync_base_refuse "the $WORKFLOW graph has no done -> sync_base (gate_base_conflict) transition; sync the harness (/harness-init --sync)"
+  [[ -n "$branch" && -n "$pr" ]] || sync_base_refuse "the run has no pushed branch and pull request (publish.branch, publish.pr_url)"
+  [[ "$approved" == true ]] || sync_base_refuse "the run has no approved brief"
+  [[ -n "$base" ]] || sync_base_refuse "the run has no base branch (merge_policy.base or publish.base)"
+  head="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null || true)"
+  ob="$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$branch^{commit}" 2>/dev/null || true)"
+  [[ -n "$head" ]] && [[ "$head" == "$hb" || "$head" == "$ob" ]] \
+    || sync_base_refuse "HEAD of $REPO (${head:0:12}) is not the run's branch $branch (run head ${hb:0:12}${ob:+, origin/$branch ${ob:0:12}})"
+  [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)" ]] || sync_base_refuse "the working tree of $REPO has uncommitted changes"
+  refuse_claude_protected "$RUN_RUNTIME"
+}
+
 case "$CMD" in
+  sync-base)
+    [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+    sync_base_admit
+    ;;
   start)
     PROJECT_KEY="$(project_key)"
     case "${RUNTIME:-}" in
@@ -8727,5 +8812,15 @@ else
   rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
   [[ "$CMD" != resume || -n "$run_awaiting" ]] || GO_NODE="$run_node"
+fi
+# sync-base(#1151): 끝난 런을 그래프 전이 done → sync_base(gate_base_conflict)로 다시 연다. 지난 결과(메시지·끝난 시각)는 지우고,
+# 기준 head는 지금 clone의 HEAD(바깥 base 갱신으로 origin/<branch>가 앞섰으면 그 커밋)로 둔다. 이후는 sync_base 그대로다.
+if [[ "$CMD" == sync-base ]]; then
+  sb_head="$(git -C "$REPO" rev-parse HEAD)"
+  [[ "$sb_head" == "$(state .head)" ]] || log "the clone is at origin/$(state .publish.branch) ${sb_head:0:12}, ahead of the run's head $(state '.head[:12]'); syncing from there"
+  go "done" gate_base_conflict '.findings = [] | del(.message, .finished_at, .baseline_warning, .base_sync_failed, .base_sync_outside)
+    | .repo = $sb_repo | .head = $sb_head | if $sb_from == "" then . else .adopted_from = {run_dir: $sb_from, at: $sb_at} end' \
+    --arg sb_repo "$REPO" --arg sb_head "$sb_head" --arg sb_from "${SB_ADOPTED:+$SB_RUN_DIR}" --arg sb_at "$(now_utc)"
+  unset sb_head
 fi
 execute
