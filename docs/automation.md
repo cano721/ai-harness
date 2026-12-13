@@ -234,13 +234,25 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **풀리면**: 같은 PR을 새 head로 관문에 다시 넣습니다 — head가 바뀌어 관문 독립 리뷰가 새 diff로 다시 돌고, 통과하면 `merge-queued` → sweep → 병합 → 병합 뒤 검증입니다. 다시 충돌하면 상한 안에서 또 시도합니다.
 - **못 풀면**: 러너 `sync-base`가 실패(exit 20 — 풀지 못한 충돌·검사 실패·한도 등, 또는 진입 거부 exit 2)했거나(`sync_failed`), 러너 실행 폴더가 없거나(`no_run`), 새 clone을 받지 못했거나(`clone_failed`), 상한에 닿았으면(`limit_reached`) `needs-review`로 넘깁니다. 코멘트는 관문 미충족 형식에 사유 `conflict_unresolved`(원인 분류 `base_conflict`)와 세부 사유, 러너 실패 요약(로컬 경로·토큰은 가림)을 남기고, 기록 `merge_gate_reason: "conflict_unresolved"`·`conflict_detail`, 이벤트 `merge_gate_skipped`(`reason:"conflict_unresolved"`, `detail`, `merge_gate_class:"base_conflict"`)를 남깁니다.
 
+<a id="issue-auto-ci-rerun"></a>
+
+**원격 CI 실패 job 재실행(#1170)** — 불안정 테스트 하나로 원격 CI가 실패해도 사람에게 바로 넘기지 않도록, 관문 앞에서 실패한 job만 한 번 다시 돌립니다.
+
+- **대상**: 조치 단계 `merge` + `HM_ISSUE_AUTO_MERGE=1`이고, 런이 PR을 연 뒤 러너 원격 CI 단계가 실패해 exit 20으로 끝났을 때(러너 state `.remote_ci.status == "failed"`)만입니다. `remote_ci`가 실패가 아닌 exit 20(사람 판단·결정 필요)은 지금처럼 관문에 `--result runner_exit_20`으로 넘어가 `needs-review`가 되고, PR 없는 exit 20은 `needs-decision`, 관문이 꺼진 `pr` 단계는 `needs-review`입니다. 관문 충돌 자동 해결 worker도 재실행하지 않습니다.
+- **상한**: 이슈당 누적 횟수(기록 `.ci_reruns`)가 `HM_ISSUE_AUTO_CI_RERUN_MAX`(기본 1, 0이면 시도하지 않음)보다 작을 때만 횟수를 1 올리고 이벤트 `ci_rerun_started`(`pr`·`attempt`·`runner_run`)를 남깁니다. 같은 이슈의 다음 런도 이 횟수를 이어 셉니다.
+- **재실행**: 작업 clone의 PR head로 `gh run list --commit <head>`를 읽어 완료된 실행 중 `failure`·`timed_out`·`startup_failure`마다 `gh run rerun <id> --failed`를 부릅니다(러너 원격 CI 노드와 같은 규칙).
+- **대기**: 한 간격(`HM_ISSUE_AUTO_CI_RERUN_POLL_SEC`, 기본 30초)씩 쉬며 같은 head의 실행 목록을 병합 뒤 검증(`target_ci`)과 같은 규칙으로 판정합니다. 대기 상한은 `HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES`(기본 30분)입니다. 그동안 worker가 그 칸을 잡고 있습니다.
+- **통과하면**: 러너는 원격 CI 앞 노드를 모두 통과했으므로 관문에 `--result improved`를 넘기고, 수용 기준 대조의 러너 status는 `done`으로 봅니다(독립 리뷰·내용 조건은 그대로 적용). 그 뒤는 일반 관문 경로입니다 — 통과면 `merge-queued`·`pr-open`과 즉시 sweep, 내용 충돌이면 관문 충돌 자동 해결로 갑니다.
+- **못 하면**: 관문을 부르지 않고 `needs-review`로 넘깁니다. 사유는 `ci_failed:rerun_<limit|failed|timeout|unavailable>`입니다 — `limit` 상한 도달, `failed` 다시 돌려도 실패, `timeout` 대기 상한 초과, `unavailable` 다시 돌릴 실패 실행이 없거나 실행 목록을 읽지 못했거나(GitHub Actions가 아님 등) `gh run rerun`이 실패. 코멘트는 관문 미충족 형식(원인 분류 `ci_failed`)에 `원격 CI 실패 job 다시 실행 N회(상한 M, HM_ISSUE_AUTO_CI_RERUN_MAX).`를 더하고, 기록에 `merge_gate_reason`·`merge_gate_class: "ci_failed"`·`ci_reruns`가 남습니다.
+
 **라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
 
 | 결과 | 이슈 상태 |
 |---|---|
 | 대상 확정 | `queued` |
 | 러너 시작 · publish | `working` · `pr-open`(러너가 표시) |
-| 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 |
+| 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 (관문이 켜져 있으면 아래 관문 행. 원격 CI 실패 exit 20은 먼저 실패 job 재실행) |
+| 관문 켜짐, PR 있는 exit 20이고 러너 원격 CI 실패(`remote_ci.status` failed) | 실패 job `gh run rerun --failed`(이슈당 `HM_ISSUE_AUTO_CI_RERUN_MAX`, 기본 1회) 뒤 통과면 관문 → `pr-open`(`merge-queued`) / 상한·다시 실패·대기 초과·재실행 불가면 `needs-review`+`ci_failed:rerun_<사유>`·다시 실행 횟수 코멘트 |
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`, 그 자리에서 바로 sweep — 병합되면 병합 뒤 검증으로. 리뷰 재시도·불안정 CI 재실행·충돌 갱신·범위 밖 변경 제거 중에도 그대로) / `needs-review`+사유·원인 분류 코멘트(기록 `merge_gate_class`) |
 | 관문 내용 충돌(`head_not_on_base:conflict`·`conflict`) 자동 해결 성공 / 실패·런 없음·clone 실패·상한 | 러너 `sync-base` 뒤 다시 관문 → `pr-open`(`merge-queued`) / `needs-review`+`conflict_unresolved`(세부 사유) 코멘트 |
@@ -260,7 +272,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 상태 라벨 이름은 이슈 소스 설정의 `state_labels`(`{<상태>: <라벨>}`)로 바꿀 수 있습니다. 지정하지 않은 상태는 `harness:<상태>`이고, 어댑터는 상태를 바꿀 때 8개 상태 각각의 매핑 이름과 `harness:<상태>` 이름을 모두 뗍니다(매핑을 바꾼 뒤에도 옛 라벨이 남지 않게). 큐는 두 이름을 모두 상태로 읽습니다.
 
-`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈와 결정 질문 없이 멈춘 `needs-decision` 이슈(러너 exit 20·승인 대기)가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
+`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈와 결정 질문 없이 멈춘 `needs-decision` 이슈(러너 exit 20·승인 대기)가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `needs-review`는 `harness:retry` 대상이 아닙니다 — `needs-review`(PR이 열려 사람 리뷰·병합을 기다림, 관문 미충족·`already_resolved` 포함)에 붙인 retry는 무시되고 새 런도 관문 재시도도 하지 않습니다(사람이 PR을 리뷰·병합하거나 닫습니다. 닫히면 `failed`가 되고 그때부터 retry 대상입니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
 
 - **결정 답(`/harness`, #716)**: 회차마다 러너 런·작업 clone이 남은 `needs-decision` 기록의 새 코멘트를 어댑터 `comments --since <커서>`로 읽습니다. 허용 작성자(`HM_ISSUE_AUTO_AUTHORS`, 코멘트의 `author_id`로 비교)의 `/harness D1 A`(→ `--decide D1=A`)·`/harness D2 <자유 서술>`(→ `D2=<글>`)·`/harness all recommended`(→ `all=recommended`) 줄을 모아(한 코멘트에 여러 줄 가능) 같은 lock으로 `workflow-driver.sh resume --run <id> --repo <clone> --decide … --decided-by issue:<author_id>`를 띄웁니다. 인자는 기록 디렉토리의 파일로 넘기고, 기록은 `working`으로 두되 라벨은 러너가 바꿉니다(모든 결정이 확정됐을 때만 `working`). 허용되지 않은 작성자의 `/harness` 코멘트는 쓰지 않고 `decision_comment_ignored`(author_id·코멘트 id)로 남깁니다. 기록의 `decision_cursor`(마지막 코멘트 시각과 그 시각의 코멘트 id들)로 같은 코멘트를 다시 처리하지 않고, lock 때문에 못 띄운 답은 다음 회차에 같은 인자로 띄웁니다. 새 코멘트가 없으면 resume을 부르지 않습니다 — 시간이 지났다고 이어 가거나 기본값을 확정하지 않습니다. 이어 가기는 하루 시작 수에 세지 않습니다(`resumed` 기록).
 - **제외 라벨(`exclude_labels`)**: [이슈 소스 설정](configuration.md#issue-source)의 `exclude_labels`(키가 없으면 `in-progress`·`in-review`·`blocked`·`needs-human`, `[]`이면 끔)가 붙은 이슈는 허용 작성자·`harness:auto`여도 큐에 넣지 않고 처리 기록에 `ignored`(`excluded_label:<첫 일치 라벨>`)를 남깁니다. 처리 기록이 진행 상태인 이슈는 큐 자신이 붙인 상태 라벨(매핑 이름·`harness:<상태>`)을 근거로 보지 않습니다 — `state_labels`로 `working`을 `in-progress`로 바꿔도 처리 중인 이슈가 제외되지 않습니다. 시작 전(`queued`) 기록에 다른 제외 라벨이 붙으면 큐에서 빼고(라벨은 건드리지 않음), 이미 시작한 런은 끊지 않습니다. 큐에서 빠진 이슈에 남은 `harness:queued`(또는 매핑 이름)는 상태로 읽지 않으므로, 제외 라벨을 떼면 queued 라벨을 손으로 떼지 않아도 다음 tick에 다시 판정해 큐에 넣습니다.

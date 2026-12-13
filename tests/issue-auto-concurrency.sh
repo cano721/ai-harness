@@ -342,7 +342,7 @@ ia_db_lock
 printf '1\n' >"$IA_STUB/issues.lock/owner"
 ia_db_unlock
 [[ -d "$IA_STUB/issues.lock" ]] || fail "an unlock by a process that does not own the lock leaves it"
-printf '%s\n' "$$" >"$IA_STUB/issues.lock/owner"
+printf '%s\n' "$IA_DB_TOKEN" >"$IA_STUB/issues.lock/owner"
 ia_db_unlock
 [[ ! -d "$IA_STUB/issues.lock" ]] || fail "the owner's unlock removes the lock"
 pass "only the owner releases the fake issue DB lock"
