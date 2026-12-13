@@ -8,6 +8,41 @@
 
 ## Unreleased
 
+## v0.132.0 (2026-12-13)
+### 업데이트 후 해야 할 일
+
+- 기존 프로젝트는 `/ai-harness:harness-init --sync`로 진입점과 그래프를 받고, `maintainer`·`general.md`·AGENTS.md 제안을 검토해 반영한다. (#1019)
+
+### 새 기능
+
+- 폴더 이동·규칙 문서 정리·설정 제거처럼 기능도 버그도 아닌 저장소 변경을 다루는 `general` 워크플로와 `maintainer` 페르소나를 추가했다. 옛 참조가 남으면 검사가 실패하고, 새 동작이 섞인 요청은 `feature`로 돌려보낸다. (#1019)
+- 자동 수정(autofix) 무인 실행이 러너 승인 대기·결정 대기로 멈추면 다음 세션 시작 때 에러 제목·대기 종류·이어 가는 명령을 한 번 알립니다 (#1037)
+- issue-auto 회차가 이슈가 닫혔거나 릴리스(태그·PR 병합·develop 동기화)가 끝난 멈춘 러너 런을 `abandoned`로 닫고, 같은 이슈의 오래된 런은 `superseded by <id>` 사유로 닫는다. `workflow-driver.sh abandon`의 `--reason`은 선택이 됐다(기본 `manual`). #1124
+- 이슈 감시 큐의 자동 병합 게이트가 기준 브랜치와의 내용 충돌을 만나면 PR을 만든 러너 런을 `sync_base`부터 다시 돌려(같은 브랜치, 일반 merge) 충돌을 풀고 checks·원격 CI·게이트 리뷰를 다시 거쳐 병합합니다. PR당 `HM_ISSUE_AUTO_CONFLICT_SYNC_MAX`(기본 2)회까지 시도하고, 풀지 못하면 `conflict_unresolved` 분류와 함께 needs-review로 넘깁니다. (#1151)
+
+### 동작 변경
+
+- **옛 릴리스 노트를 보관 파일로 나눔** — `CHANGELOG.md`에는 최근 버전 절만 남고(80KB 이하), 그보다 오래된 절은 형식 그대로 `changelog/archive.md`에 있습니다. 릴리스 때 `scripts/release-prep.sh`가 상한을 넘은 옛 절을 보관본으로 자동으로 옮기고, `scripts/changelog-section.sh`와 보드 "바뀐 것"·"릴리스 이력"은 보관본까지 읽어 지금과 같은 범위를 보여 줍니다. (#1039)
+- 이슈 감시 큐가 독립 리뷰 판정 실패(no_verdict·budget), 같은 커밋의 다른 실행에서 통과한 불안정 CI job, 병합 시점 기준 브랜치 충돌(merge 방식 갱신), 리뷰가 지목한 이슈 범위 밖 변경을 상한까지 스스로 재시도하고, 그래도 안 되면 needs-review 코멘트에 원인 분류를 남깁니다. 보호 경로 변경은 지금처럼 사람 확인으로 넘깁니다. (#1096)
+- **이슈 감시 큐가 연결 오류로 끝난 실행을 failed 대신 queued로 되돌려 30분 뒤 다시 시도한다(최대 3회, `HM_ISSUE_AUTO_NET_RETRY_MAX`·`HM_ISSUE_AUTO_NET_RETRY_MINUTES`)** — 이슈 어댑터 연결 실패·stale revert 확인용 fetch 실패·clone·이슈 fetch 실패 같은 일시 장애에도 이슈가 failed로 멈춰, 사람이 `harness:retry`를 붙이기 전까지 그대로 있었다. 상한에 닿으면 `network_retry_exhausted`로 failed가 된다. (#1120)
+  요약: 잠깐 네트워크가 끊겨도 이슈가 자동으로 다시 처리된다. 재시도를 끄려면 `HM_ISSUE_AUTO_NET_RETRY_MAX=0`.
+
+### 버그 수정
+
+- base 대비 검사가 base 쪽 임시 경로 표기 차이만으로 새 오류를 잡아 repair가 반복되던 문제를 고칩니다. 러너 `base-compare` 하위 명령이 base를 별도 worktree에서 돌리고 경로를 정규화해 (코드·경로·메시지) 기준으로 새 오류만 셉니다. repair가 base에서 이미 실패하던 범위 밖 파일을 고치면 되돌리고 보고합니다. (#950)
+- PR delivery guard가 릴리스 뒤 동기화 PR(`release_policy`의 source ← base, 예: `gh pr create --base develop --head main`)과, heredoc·따옴표 인자 안에 `gh pr create` 문자열만 든 명령을 막던 문제를 고쳤다. 작업 브랜치의 직접 `gh pr create`는 계속 막는다. (#1017)
+- issue-auto: 결정 질문 없이 exit 10으로 끝난 런을 결정 대기(`waiting_decision`)로 기록하지 않고, 열린 결정 질문이 없는 needs-decision 기록은 `harness:retry`로 다시 큐에 넣습니다. (#1121)
+- 이슈 감시가 로그인 만료(auth_expired)로 끝나면 다음 회차마다 다시 띄우지 않고 큐 전체를 "인증 대기"로 둡니다. 회차마다 `claude auth status`로 한 번 확인해 로그인이 돌아오면 이어 가고, 계정 자동 전환이 켜져 있으면 유효한 다른 계정으로 이어 갑니다. 대기에 들어갈 때 보드 카드와 세션 시작 안내로 한 번 알립니다. (#1131)
+- 이슈 감시 큐: 사용량 한도·로그인 만료로 큐에 되돌린 이슈를 다시 돌릴 때 앞 런을 이어 가거나 열린 PR 브랜치에서 이어 가, 같은 이슈에 PR을 겹쳐 열지 않습니다. 이어 가지 못해 새 PR을 열면 앞 PR을 "#<새 PR>로 대체됨" 코멘트와 함께 닫고(브랜치는 남김), 한 이슈에 열린 PR이 둘 이상이면 보드에 알립니다. (#1132)
+- **issue-auto 큐가 큐에 든 뒤 닫혔거나 대상에서 빠진(auto 라벨 제거) 이슈를 시작하던 문제를 고쳤습니다** — 시작 직전에 이슈를 다시 읽어 `skipped`(`issue_closed`·`label_removed`)를 남기고 큐와 `queued` 라벨에서 뺍니다. 조회가 실패하면 시작하지 않고 다음 회차에 다시 봅니다. 이슈 어댑터에 상태 라벨만 떼는 `clear_state <ref> <state>`를 더했습니다. (#1144)
+  요약: 중복·철회로 닫힌 이슈가 큐에서 무인 런을 띄우지 않는다.
+- 원격 CI가 403·rate limit·DNS·연결 거부·다운로드·러너 할당 같은 환경 문제로 실패하고 실패 지점이 변경 밖이면, 러너가 코드를 고치지 않고 실패 job만 다시 돌립니다. 재실행 상한을 넘으면 `environment_failure`로 멈추고 이슈 코멘트에 실패 로그 원문을 남깁니다. (#1149)
+- 이슈 감시 큐가 기준 브랜치의 최신 CI가 실패한 동안 새 런을 시작하지 않고(`skipped base_ci_failed`), CI가 다시 통과하면 재개합니다. `HM_ISSUE_AUTO_BASE_CI_GATE=0`으로 끌 수 있습니다. (#1149)
+- behavior_review가 증거 경로를 잘못 적으면 사람에게 넘기기 전에 빠진 경로와 실제 파일 목록을 주고 한 번 다시 묻습니다(`limits.max_behavior_evidence_retries`, 기본 1). 재시도도 틀리면 이유에 같은 접두어의 실제 파일을 적습니다. behavior_review 지시에 헬퍼가 만든 경로나 최종 이름의 파일만 증거로 적으라는 규칙을 더했습니다. (#1153)
+- behavior_review 증거로 비어 있지 않은 폴더를 적으면 통과합니다(빈 폴더는 `empty directory`로 구분해 막습니다). mktemp 접미어만 붙어 남은 증거 파일(`runs-before.txt.sLDH`)은 러너가 적힌 이름으로 rename해 통과시키고, 헬퍼 기록(command·stdout·exit_code 또는 http status)이 다 있는 검사는 없는 경로 하나 때문에 사람 판단으로 멈추지 않습니다. 증거 폴더 밖·`..` 경로는 지금처럼 막습니다. (#1156)
+- 러너 publish가 GitHub 일시 오류(GraphQL `Something went wrong`·5xx·rate limit·연결 끊김)를 만나면 간격을 늘려 가며 다시 시도합니다(`HM_PUBLISH_RETRIES` 기본 3, `HM_PUBLISH_RETRY_SECONDS` 기본 10초). 실패 응답 뒤 PR이 이미 생겼으면 다시 만들지 않습니다. 그래도 남으면 이슈 감시 큐가 사람 판단 대신 연결 오류 재시도(`network_retry`)로 다시 큐에 넣습니다. (#926)
+- 이슈 감시 큐가 사람 판단(exit 20)으로 멈출 때 코멘트에 멈춘 이유와, 그것이 진짜 결정인지(`결정 필요`) 재시도 뒤에도 남은 기계적 확인 실패인지(`자동 확인 실패`)를 적습니다. (#1156)
+
 ## v0.131.0 (2026-12-13)
 ### 동작 변경
 
@@ -318,68 +353,6 @@
   요약: 저장에 성공하면 보낸 값을 바로 그리고, 진행 중인 읽기가 끝난 뒤 한 번 더 읽어 서버 값과 맞춥니다. 이슈 감시 상태 읽기는 저장소 목록을 5분 동안 재사용해 빨라졌습니다.
 - Claude 런타임의 리뷰 노드(feature·bug-fix·design-polish review, review 그래프 inspect·re_review)가 diff·테스트를 실행하지 못하던 문제를 고쳤습니다. 이제 리뷰 노드는 Bash로 diff를 직접 보고 관련 테스트·재현을 실행합니다. 저장소를 바꾸면 기존 읽기 노드처럼 런이 멈춥니다. 실행하지 못한 것은 리뷰 결과에 남기고, 바뀐 동작의 skills·docs 갱신도 확인합니다. (#834)
 - 이슈 감시 큐: 연결 PR이 기본 브랜치가 아닌 기준 브랜치(예: develop)에 병합돼도 다음 회차에 이슈를 닫고 상태 라벨을 done으로 정리한다. PR 동기화는 사용자 활동 중에도 매 회차 돌고, 큐 기록 없이 `pr-open`·`needs-review` 라벨만 남은 이슈(수동 러너)도 정리한다 (#838)
-
-## v0.116.0 (2026-12-06)
-### 새 기능
-
-- Orca 없이도 Claude 계정 자동 전환을 쓸 수 있습니다. `scripts/account-local.sh install`로 claude 실행 연결과 상태 표시줄 사용량 기록기를 설치하고, 하네스 설정 > 개인에서 계정을 등록하면 새로 띄운 claude가 선택된 계정으로 뜹니다. 설정·지침·확장은 공유하고 대화 기록·로그인은 계정마다 따로 둡니다. Orca가 있으면 Orca가 우선합니다. (#780)
-- 러너 노드(claude)가 사용량 한도로 끝나면 리셋 시각까지 기다렸다가 같은 노드부터 자동으로 이어 갑니다. 대기 중에는 status·ps·보드에 "사용량 한도 · HH:MM에 이어 감"이 보이고 stop으로 멈출 수 있습니다. 끄려면 `~/.ai-harness/config`에 `HM_RUNNER_LIMIT_RESUME=0`을 둡니다. `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`을 켜면 계정 자동 전환에 등록한 다른 계정 폴더로 그 노드만 먼저 다시 시도합니다. codex 노드는 대상이 아닙니다. (#781)
-- 러너: `workflow-driver.sh ps`로 모든 저장소의 진행 중 런(`--all`이면 끝난 런 포함)을 저장소·노드·경과·마지막 진행 줄·러너 생존과 함께 한 줄씩 본다. `status`는 노드 진입·마지막 활동 경과와 정체 경고(`HM_RUN_QUIET_MINUTES`, 기본 10분)를, `watch --once [--lines N]`은 끝나는 진행 조회를 준다. `merge`·`sync_base`는 기다리는 동안 무엇을 기다리는지 진행 줄에 남긴다. (#809)
-- 조율 세션 상태 표시줄에 진행 중·대기 중인 러너 요약(이슈·노드·경과·마지막 활동)을 붙일 수 있습니다. `scripts/runner-statusline.sh on`으로 켜고 `off`로 원래 상태 표시줄로 돌아갑니다. 기본은 꺼져 있고 handsfree 상태 표시줄과 함께 쓸 수 있으며, 켜면 `refreshInterval`(30초, 이미 있으면 그대로)로 대화가 조용할 때도 갱신됩니다. 요약은 `workflow-driver.sh ps --line`이 만듭니다. (#810)
-
-### 동작 변경
-
-- **호출어 없는 주변 말은 기록에 글자를 남기지 않습니다** — 호출어 오인식을 찾으려고 무시한 말마다 앞머리를 적어, 며칠 켜 두면 주변 대화의 첫마디가 수천 줄 쌓였습니다. 이제 길이만 적고, 호출어와 비슷하게 받아써진 말(부르려다 빗나간 호출)만 앞머리를 남깁니다. 그런 말에는 짧은 소리로 받지 않았음을 알립니다(상태 화면 설정 "빗나간 호출 알림"으로 끕니다). (#807)
-  요약: 기록에는 호출어와 비슷했던 말만 앞머리가 남습니다. 부르려다 빗나가면 낮은 소리가 나니 다시 부르세요.
-- **한 단어 호출어의 변형이 늘었습니다** — 호출어를 "하네스"로 바꾸면 자동으로 채워지는 변형이 3개뿐이었고, 합성 음성 9종 실측에서 놓친 호출의 3분의 2가 "하니스"였습니다. ㅔ가 ㅣ로 받아써지는 모양과 "harness"·"안네스"를 변형에 넣습니다. (#807)
-  요약: 이미 호출어를 바꿔 쓰고 있으면 상태 화면 설정에서 호출어를 다시 저장해 변형을 새로 채우세요.
-
-### 버그 수정
-
-- **핸즈프리가 켜져 있는데 말을 못 듣는 상태를 스스로 고칩니다** — 녹음 프로세스는 살아 있는데 소리가 들어오지 않으면 `handsfree status`는 "켜짐"인 채 아무 반응도 기록도 없었습니다. 프레임이 끊기거나 완전한 무음만 30초(`mic_stall_sec`) 이어지면 녹음을 다시 띄우고 한 번 소리로 알리며, `status`와 상태 화면이 마이크 상태와 마지막으로 소리를 들은 때를 보입니다. (#807)
-  요약: 말해도 반응이 없으면 `handsfree status`의 "마이크" 줄을 보세요. 소리가 오지 않으면 녹음을 저절로 다시 띄웁니다.
-- **플러그인을 업데이트하면 `handsfree start`가 듣기를 새 버전으로 다시 띄웁니다** — 떠 있던 듣기 프로세스가 옛 코드로 계속 돌아 고친 것이 닿지 않았고, `start`는 "이미 듣는 중"으로 끝났습니다. `status`도 이전 설치본으로 실행 중이면 알립니다. (#807)
-  요약: 업데이트 뒤 `handsfree start`를 한 번 실행하면 지금 버전으로 다시 시작합니다. 입력 대상 세션은 그대로입니다.
-- **`handsfree hooks`·`statusline`이 세션이 실제로 읽는 설정 파일을 고칩니다** — `CLAUDE_CONFIG_DIR`로 설정 폴더를 바꿔 쓰는 환경에서 `~/.claude/settings.json`만 고쳐 읽어 주기 훅과 상태 표시줄이 붙지 않았습니다. 이제 그 폴더의 `settings.json`을 고치고 고친 경로를 출력합니다. (#807)
-  요약: 설정 폴더를 여럿 쓰면 쓰는 폴더의 세션에서 `handsfree hooks`·`statusline`을 한 번씩 실행하세요. `~/.claude`에 넣어 둔 것을 걷어 내려면 `CLAUDE_CONFIG_DIR` 없이 `handsfree unhook`을 실행합니다.
-- 계정 자동 전환 뒤 끊긴 세션 재개: 다시 뜨는 중이라 화면에 입력 줄이 없는 세션에는 "이어서 진행해 주세요"와 Enter를 보내지 않고 다음 확인 때 다시 봅니다. 전환 직전 세션을 찾지 못하면 이력에 '세션을 찾지 못함'을 남깁니다. (#818)
-
-## v0.115.0 (2026-12-06)
-### 업데이트 후 해야 할 일
-
-- 기획 저장소는 `/ai-harness:harness-init --sync`로 `product-plan-graph.json`·`/product-plan`을 갱신합니다. (#798)
-
-### 새 기능
-
-- 기획 저장소 manifest `product.node_skills`로 `policy_apply`·`story` 단계가 쓸 스킬을 바꿀 수 있습니다. 그래프 러너가 실행할 때 반영하고, `harness-manifest.sh validate`가 형식을 검사합니다. (#798)
-- 저장소 `.claude-plugin/plugin.json`이 `.claude/commands`(또는 `.claude`)를 플러그인으로 내보내면 `/harness-init`이 하네스 진입점 위치를 묻습니다. manifest `entrypoints.claude: "none"`을 고르면 `.claude/commands` 진입점을 만들지 않고, sync가 그 파일을 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled`로 정리 제안), AGENTS.md에는 러너 직접 시작 명령이 실립니다 (#799)
-- 하네스 설정 > 개인에서 사용량에 따라 Claude 계정을 자동으로 바꾸고, 전환으로 끊긴 세션에 이어서 하라는 지시를 보낼 수 있습니다. 기본은 꺼져 있습니다. Orca가 주는 활성·비활성 계정 사용량(세션·주간 중 큰 값)으로 판단하고, 턴이 도는 세션은 `claude agents --json`으로 봅니다. (#738)
-
-### 동작 변경
-
-- 기획 그래프(`/product-plan`)의 정책 반영 단계(`policy_apply`)가 기본으로 `/policy-sync` 스킬을 씁니다(이전 `/policy-code-check`). (#798)
-- 하네스 설정 `개인` 탭이 늘 보입니다. Orca가 없으면 계정 자동 전환 섹션에 안내만 보이고 저장되지 않습니다. `/ai-harness:setup`은 Orca가 있으면 계정 자동 전환을 켤 수 있다는 한 줄 안내를 냅니다. (#738)
-
-### 버그 수정
-
-- 워크플로 계약 검사와 러너가 한글 등 ASCII 밖 이름의 경로를 git 이스케이프 없이 원래 경로로 비교한다. 페르소나 쓰기 범위에 비ASCII 폴더를 넣어도 `write_scope_unmatched` 오탐이 나지 않고, 되돌림 검사·화면 변경 감지가 그런 파일을 놓치지 않는다. (#797)
-- 보드: 작업 폴더(worktree)가 지워진 러너는 PR이 있어도 결정 대기·실패·저장소 변경 멈춤 상태로 '할 일'·'막힘'에 남지 않고 '작업 폴더가 지워져 이어 갈 수 없음' 끝난 일로 내려갑니다(PR 링크는 유지). (#801)
-- 무인 러너(issue-auto·자동 harvest·sync·autofix) 안에서 돌린 `tests/run.sh`가 러너의 `HM_HARVEST_RUNNING`·`HM_INTERNAL_SESSION`을 물려받아 automation·autofix·workflow-merge 등 영역이 늘 실패하던 문제를 고쳤다. 테스트 하네스가 시작할 때 이 변수를 비운다. (#805)
-
-## v0.114.0 (2026-12-05)
-### 새 기능
-
-- 이슈 감시 큐: 이슈 소스 설정(`issue_source`)에 `exclude_labels`(기본 in-progress·in-review·blocked·needs-human 제외)·`priority_labels`(기본 priority:high 먼저)·`state_labels`(상태 라벨 이름 매핑)를 추가하고, 본문 `Depends on #N`·`Blocked by #N`과 Jira "is blocked by" 선행 이슈가 닫힐 때까지 기다립니다. `issue-auto.sh status`·`candidates`와 보드 '이슈 감시'가 적용 중인 값과 대기 사유를 보여 줍니다. (#777)
-- **보드 자동 종료 시간을 하네스 설정에서 고를 수 있다** — 하네스 설정 > 하네스 동작에서 보드가 꺼지는 시간을 바꿀 수 있다. 환경변수 없이도 창 앱에 적용된다. (#783)
-- `/ai-harness:setup`에 macOS용 선택 옵션 추가: Gradle 테스트·JavaExec JVM을 headless로 돌리는 전역 init script(`~/.gradle/init.d/ai-harness-headless.gradle`, `GRADLE_USER_HOME` 존중)를 설치·제거한다. 여러 worktree에서 `./gradlew test`를 돌려도 Dock에 Java 아이콘이 쌓이거나 포커스를 뺏기지 않는다. `setup.sh gradle-headless status|install|remove`, 사용자가 고친 사본·직접 둔 파일은 건드리지 않는다. (#787)
-
-### 동작 변경
-
-- 설정이 없어도 `in-progress`·`in-review`·`blocked`·`needs-human` 라벨이 붙은 이슈는 이슈 감시 큐에 들어가지 않습니다. 끄려면 `issue_source.exclude_labels`를 `[]`로 둡니다. (#777)
-
-### 버그 수정
-
-- 무인 동기화가 PR 상태를 읽지 못해 멈출 때 실패 요약(종료 코드, HTTP 코드 또는 curl 오류)을 기록하고, 보드가 HTTP 401/403이면 로그인 확인을, 429·5xx·네트워크 오류면 일시 장애로 안내합니다. 이후 같은 저장소 실행이 다시 돌면 건너뜀 카드를 내립니다. (#776)
 
 ## 이전 버전
 
