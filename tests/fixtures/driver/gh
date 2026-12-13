@@ -47,10 +47,20 @@ if [[ "${1:-}" == release ]]; then
 fi
 if [[ "${1:-} ${2:-}" == "run list" ]]; then
   printf 'gh run list %s\n' "${*:3}" >>"$FAKE_LOG"
+  # 환경 실패 재실행(#1149): ci_env_* 시나리오에서 --commit으로 물으면 실패한 run 하나를 답한다.
+  if [[ "$scenario" == ci_env_* && " $* " == *" --commit "* ]]; then
+    echo '[{"databaseId":4242,"status":"completed","conclusion":"failure"}]'; exit 0
+  fi
   # FAKE_NO_PR_RUNS=1: pull_request 이벤트 run이 없는 저장소(push 이벤트 CI만 있음).
   if [[ -n "${FAKE_NO_PR_RUNS:-}" && " $* " == *" --event pull_request "* ]]; then echo '[]'; exit 0; fi
   status="${FAKE_RUN_STATUS:-completed:success}"
   jq -cn --arg s "${status%%:*}" --arg c "${status#*:}" '[{status:$s, conclusion:(if $c == "" then null else $c end), headBranch:"v1.3.0"}]'
+  exit 0
+fi
+# gh run rerun <id> --failed(#1149): 인자를 $FAKE_LOG에 남긴다. FAKE_RERUN_FAIL=1이면 실패한다.
+if [[ "${1:-} ${2:-}" == "run rerun" ]]; then
+  printf 'gh run rerun %s\n' "${*:3}" >>"$FAKE_LOG"
+  [[ -z "${FAKE_RERUN_FAIL:-}" ]] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
   exit 0
 fi
 #   gh api …milestones…(#997): 열린 마일스톤 목록 FAKE_GH_MILESTONES(JSON 배열, 기본 [])를 답한다. fail이면 HTTP 403으로 실패한다.
