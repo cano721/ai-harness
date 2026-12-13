@@ -79,7 +79,7 @@ done
 pass "README, docs/skills.md, and the repo kind section list the planning skills (#765)"
 
 # CHANGELOG(#765): 릴리스 전에는 조각, 릴리스 뒤에는 CHANGELOG.md에 항목이 있다.
-assert_contains "$(cat "$ROOT"/changelog.d/765-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#765)" "changelog entry for #765"
+assert_contains "$(cat "$ROOT"/changelog.d/765-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#765)" "changelog entry for #765"
 pass "changelog entry for the planning skills (#765)"
 
 finish_tests

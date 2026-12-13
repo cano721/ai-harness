@@ -408,8 +408,9 @@ import changes
 st = changes.state(sys.argv[1], tempfile.mkdtemp(dir=sys.argv[2]))
 assert st["recent"]["versions"] == [st["current"]] and st["recent"]["groups"], st["recent"]
 # 옛 절의 코드 블록은 앞 항목의 본문이고(울타리·빈 제목 항목이 생기지 않음), "#### 업데이트 후 해야 할 일"도 소제목이다.
-text = open(sys.argv[1] + "/CHANGELOG.md", encoding="utf-8").read()
-items = [(v["version"], b, it) for v in changes.parse(text) for b, it in v["items"]]
+# 옛 절은 보관본 changelog/archive.md에 있으므로 본문과 보관본을 합쳐 본다(#1039).
+texts = [open(sys.argv[1] + rel, encoding="utf-8").read() for rel in ("/CHANGELOG.md", "/changelog/archive.md")]
+items = [(v["version"], b, it) for t in texts for v in changes.parse(t) for b, it in v["items"]]
 bad = [(v, it["title"]) for v, b, it in items if not it["title"].strip() or it["title"].startswith("```")]
 assert not bad, bad[:5]
 assert any(v == "0.17.0" and b == "todo" for v, b, it in items), "v0.17.0 #### heading"
@@ -558,5 +559,57 @@ assert_contains "$BTIPS_FN" "id = 'guide-tips'" "the tips section has its own he
 assert_contains "$BTIPS_FN" "textLink(" "tip links open the docs in a new window"
 assert_contains "$(<"$ROOT/docs/board.md")" "운영 팁" "board docs mention the tips"
 pass "harness board guide: operation tips for auto PRs, the issue queue and getting unstuck, checked against docs anchors (#893)"
+
+# 보관본(#1039): 옛 버전 절은 changelog/archive.md로 옮겨진다. 보드 "바뀐 것"·"릴리스 이력"은 본문과 보관본을 이어 읽어
+# 확인한 버전이 보관본 버전보다 오래되면 두 곳의 버전을 함께 보여 준다.
+BARCH_ROOT="$TEST_TMP/changelog-archive"
+mkdir -p "$BARCH_ROOT/.claude-plugin" "$BARCH_ROOT/changelog"
+printf '{"version": "0.3.0"}\n' >"$BARCH_ROOT/.claude-plugin/plugin.json"
+cat >"$BARCH_ROOT/CHANGELOG.md" <<'DOC'
+# Changelog
+
+## Unreleased
+
+## v0.3.0 (2026-03-03)
+
+### 새 기능
+
+- **본문 기능** — 본문에 남은 절. (#3)
+
+## 이전 버전
+
+더 오래된 버전 절은 [changelog/archive.md](changelog/archive.md)에 있습니다.
+DOC
+cat >"$BARCH_ROOT/changelog/archive.md" <<'DOC'
+# Changelog archive
+
+`CHANGELOG.md`에서 옮긴 옛 버전 절입니다. 최신 버전부터 적습니다.
+
+## v0.2.0 (2026-02-02)
+
+### 버그 수정
+
+- **보관본 수정** — 보관본으로 옮긴 절. (#2)
+
+## v0.1.0 (2026-01-01)
+
+### 업데이트 후 해야 할 일
+
+- **보관본 할 일** — 가장 오래된 절. (#1)
+DOC
+BARCH_DATA="$TEST_TMP/changelog-archive-data"; mkdir -p "$BARCH_DATA/board"
+printf '{"seen": "0.0.9"}\n' >"$BARCH_DATA/board/version-seen.json"
+python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts/board")
+import changes
+st = changes.state(sys.argv[2], sys.argv[3])
+assert st["unseen"] is True and st["versions"] == ["0.3.0", "0.2.0", "0.1.0"], st["versions"]
+titles = {g["key"]: [i["title"] for i in g["items"]] for g in st["groups"]}
+assert titles == {"todo": ["보관본 할 일"], "feature": ["본문 기능"], "fix": ["보관본 수정"]}, titles
+assert [r["version"] for r in st["releases"]] == ["0.3.0", "0.2.0", "0.1.0"], st["releases"]
+assert all("이전 버전" not in i["title"] and "archive.md" not in i["body"] for g in st["groups"] for i in g["items"]), st["groups"]
+' "$ROOT" "$BARCH_ROOT" "$BARCH_DATA" || fail "board changes and release history read the changelog archive"
+pass "harness board guide: changes and release history include versions moved to changelog/archive.md (#1039)"
 
 finish_tests
