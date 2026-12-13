@@ -22,7 +22,9 @@
 # 결정 대기(#716): 러너가 결정을 물으며 멈춘 needs-decision 이슈는 tick마다 새 코멘트를 읽어 허용 작성자의 `/harness <ID> <답>` 줄을
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈와, 결정 질문 없이 멈춘 needs-decision(러너 exit 20·승인 대기)이 다시 큐에 들어가
-# 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision)은 retry로 버리지 않는다. `<prefix>skip`은 늘 제외한다.
+# 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision이고 런 폴더 decisions.json에 open 결정이
+# 있거나 그 수를 알 수 없음)은 retry로 버리지 않는다(#1121). decisions.json이 없으면 결정 기록이 없는 런으로 보아 retry를 허용한다
+# (기록의 decision_cursor가 없으면 알 수 없음으로 막는다). `<prefix>skip`은 늘 제외한다.
 # 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
@@ -285,8 +287,9 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 # 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on)
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
 # 순서가 보안 경계다: 작성자·auto 라벨 → skip → 제외 라벨 → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문(유래 값)을 쓰지 않는다.
-# retryable(#811): needs-decision 기록이 결정 질문을 기다리지 않으면(runner_status가 waiting_decision이 아니고 reason이 decision_rejected가
-# 아니며, runner_status 없는 옛 기록은 runner_exit_10이 아니면) retry 라벨로 keep을 건너뛰어 큐로 간다. 제외 라벨·skip 판정이 먼저다.
+# retryable(#811·#1121): needs-decision 기록이 결정 질문을 기다리지 않으면 retry 라벨로 keep을 건너뛰어 큐로 간다. 기다린다고 보는 경우는
+# reason이 decision_rejected이거나, (runner_status가 waiting_decision이거나 runner_status 없는 옛 기록의 runner_exit_10)이면서
+# 런 폴더 decisions.json의 열린 결정 수($open: 키→수, 모르면 null)가 0이 아닐 때뿐이다. 제외 라벨·skip 판정이 먼저다.
 # 제외 라벨($excl): 처리 기록이 진행 상태면 큐 자신의 상태 라벨(매핑 이름·<prefix><상태>)은 근거로 보지 않는다. 그 밖의 제외 라벨이
 # 붙으면 시작 전(queued) 기록은 큐에서 빼고(dequeue), 이미 시작한 기록은 런을 끊지 않고 keep한다.
 # 상태 라벨($smap: 상태→라벨)은 매핑 이름과 <prefix><상태>를 둘 다 상태로 읽는다. 큐에서 빠진(ignored) 기록에 남은 큐 자신의
@@ -302,7 +305,8 @@ DECIDE='
         | select(any($l[]; . == $smap[$s] or . == ($p + $s))) ] | first // "") as $label_state
     | (any($l[]; . == ($p + "retry"))) as $retry
     | (($r.runner_status // null) as $rst
-       | ($rst == "waiting_decision" or ($r.reason // "") == "decision_rejected" or ($rst == null and ($r.reason // "") == "runner_exit_10")) | not) as $no_open_question
+       | (($r.reason // "") == "decision_rejected"
+          or (($rst == "waiting_decision" or ($rst == null and ($r.reason // "") == "runner_exit_10")) and ($open[$key] // null) != 0)) | not) as $no_open_question
     | (($rs | IN($active[]))) as $is_active
     | ([$l[] | . as $x | select(any($excl[]; . == $x)) | select(($is_active and any($own[]; . == $x)) | not)] | first) as $hit
     | ($retry and $rs == "needs-decision" and ($label_state | IN("needs-decision", "")) and $hit == null and $no_open_question) as $retryable
@@ -327,9 +331,28 @@ STATES="queued working pr-open done needs-info needs-decision needs-review faile
 # 진행 중 기록 상태: 다시 큐에 넣지 않고 상태를 덮지 않는다. merge-queued·verifying은 자동 병합 관문 뒤 단계(#717)다.
 ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
 
+# 런 폴더 decisions.json의 열린 결정(status=="open") 수. 파일이 없거나 읽지 못하면 null(알 수 없음).
+open_decisions() { # $1=runner dir
+  local n=""
+  [[ -n "$1" && -f "$1/decisions.json" ]] \
+    && n="$(jq -r 'if type == "array" then [.[] | select(type == "object" and .status == "open")] | length else empty end' "$1/decisions.json" 2>/dev/null)"
+  printf '%s\n' "${n:-null}"
+}
+
 decide() { # $1=project $2=candidates json → decisions json (source_info가 정한 PREFIX·SRC_SETTINGS로)
-  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$(state_q -c '.issues // {}')" --argjson active "$ACTIVE_JSON" \
-    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" \
+  local iss="" open='{}' key="" rdir="" n="" no_ids=""
+  iss="$(state_q -c '.issues // {}')"
+  # needs-decision 기록마다 열린 결정 수를 읽는다(#1121) — retry가 열린 질문을 버리지 않게.
+  while IFS=$'\037' read -r key rdir no_ids; do
+    [[ -n "$key" ]] || continue
+    # decisions.json이 있으면 그 열린 결정 수(읽지 못하면 null). 없으면 기록의 decision_cursor.ids로 본다(#1121):
+    # 질문 id가 비어 있으면(결정 없이 끝난 런, #1113) 0, 커서가 없으면 알 수 없음(null)으로 retry를 막는다.
+    if [[ -f "$rdir/decisions.json" ]]; then n="$(open_decisions "$rdir")"; elif [[ "$no_ids" == 1 ]]; then n=0; else n=null; fi
+    open="$(jq -c --arg k "$key" --argjson n "$n" '.[$k] = $n' <<<"$open")"
+  done <<<"$(jq -r 'to_entries[] | select(.value.status == "needs-decision" and (.value.runner_dir // "") != "")
+    | [.key, .value.runner_dir, (if (.value.decision_cursor.ids? // null) == [] then "1" else "" end)] | join("\u001f")' <<<"$iss" 2>/dev/null)"
+  jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$iss" --argjson active "$ACTIVE_JSON" \
+    --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" --argjson open "$open" \
     '($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap | '"$DECIDE" <<<"$2"
 }
 
@@ -1492,6 +1515,20 @@ resolved_text() { # $1=resolution JSON $2=run id
     + "실행한 검증:\n" + (.evidence.checks | map("- `\(.command // "" | tostring | gsub("[\r\n]+"; " "))` → \(.result // "" | tostring | gsub("[\r\n]+"; " "))") | join("\n")) + "\n\n"
     + "확인 뒤 이슈를 닫아 주세요. 큐는 이슈를 자동으로 닫지 않습니다."' <<<"$1"
 }
+# exit 10 결과 판정(#1121): 러너는 승인 대기·결정 대기를 모두 10으로 내므로 상태와 열린 결정 수까지 본다.
+# command_worker의 next·reason·rstatus·RUNNER_DIR을 읽고 next·reason을 정한다.
+exit10_outcome() {
+  case "$rstatus" in
+    waiting_approval) next=needs-decision reason="runner_exit_10" ;;
+    waiting_decision)
+      if [[ "$(open_decisions "$RUNNER_DIR")" == 0 ]]; then
+        next=failed reason="runner_exit_10_no_open_decision"
+      else
+        next=needs-decision reason="runner_exit_10"
+      fi ;;
+    *) next=failed reason="runner_exit_10" ;;
+  esac
+}
 decision_text() { # $1=exit $2=run id
   local what="사람의 판단이 필요해 멈췄습니다"
   [[ "$1" != 10 ]] || what="Brief 승인을 기다리며 멈췄습니다"
@@ -1502,7 +1539,7 @@ decision_text() { # $1=exit $2=run id
 
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
-  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
+  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" rec_rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
@@ -1725,7 +1762,7 @@ command_worker() {
     next=needs-info reason="no_acceptance"
   elif [[ "$action" == triage ]]; then
     if [[ "$rc" == 10 ]]; then
-      next=needs-decision reason="runner_exit_10"
+      exit10_outcome
     elif [[ "$rc" != 0 ]]; then
       next=failed reason="runner_exit_$rc"
     elif [[ "$(git -C "$work_dir" rev-parse HEAD 2>/dev/null)" != "$head_before" || -n "$(git -C "$work_dir" status --porcelain 2>/dev/null)" ]]; then
@@ -1736,8 +1773,10 @@ command_worker() {
     fi
   elif [[ -n "$pr" ]] && [[ "$rc" == 0 || "$rc" == 20 || "$rc" == 30 ]]; then
     next=needs-review reason="pr_opened"
-  elif [[ "$rc" == 10 || "$rc" == 20 ]]; then
-    next=needs-decision reason="runner_exit_$rc"
+  elif [[ "$rc" == 10 ]]; then
+    exit10_outcome
+  elif [[ "$rc" == 20 ]]; then
+    next=needs-decision reason="runner_exit_20"
   elif [[ -z "$pr" && "$rc" == 30 && "$rstatus" == incomplete && -n "$resolution" ]] \
     && { [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"; resolution_verified "$repo" "$base" "$resolution"; }; then
     # 근거가 기준 브랜치에서 확인된 "이미 해결됨"은 실패가 아니라 사람 확인이다. 이슈는 닫지 않는다.
@@ -1811,6 +1850,9 @@ command_worker() {
     keep=1
   fi
   [[ -n "$keep" ]] || { remove_clone "$work_dir"; work_dir=""; }
+  # 열린 결정 없이 exit 10으로 끝난 런은 기록에 waiting_decision을 남기지 않는다(#1121). 코멘트에는 실제 러너 상태를 보인다.
+  rec_rstatus="$rstatus"
+  [[ "$reason" != runner_exit_10_no_open_decision ]] || rec_rstatus=""
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
       + (if $rd == "" then {} else {runner_dir:$rd} end)
@@ -1825,7 +1867,7 @@ command_worker() {
          elif $s == "queued" then {net_retries:$nn, retry_after:$ra, net_cause:$nc, run_id:null, clone:null, resume_args:null}
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
     --arg sw "$switch_home" --arg eh "$expired_home" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
