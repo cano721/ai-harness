@@ -100,6 +100,7 @@ flowchart LR
 |---|---|
 | `/implement-feature` | 기능 개발: 계획 승인 → 구현 → 검토·수정·재검토 |
 | `/fix-bug` | 버그 수정: 재현 → 수정 → 회귀 검증 |
+| `/general` | 저장소 정리: 폴더 이동·규칙 문서 정리·설정 제거를 옛 참조가 남지 않게 끝냅니다 |
 | `/investigate` | 원인 조사: 코드를 바꾸지 않고 원인 보고를 씁니다 |
 | `/design-polish` | 기존 화면 품질 개선: 측정·채점 뒤 고른 항목만 고칩니다 |
 | `/review` | 코드 검토: risk 기반 검토·수정·재검토. 개인 단계 merge·deploy면 현재 작업 브랜치를 PR·병합까지 잇습니다 |
@@ -150,7 +151,7 @@ codex plugin add ai-harness@ai-harness
 
 ### 3. 평소처럼 개발
 
-일반 작업은 프로젝트의 `AGENTS.md`와 `.ai-harness` 규칙을 따릅니다. `standard` 초기화로 생성된 프로젝트에서는 신규 기능을 `/implement-feature`, 결함 수정을 `/fix-bug`, 수정 전 원인 조사만 할 때는 `/investigate`로 시작해 각각의 계획 검토를 먼저 할 수 있습니다. 세션 종료 시 활동이 자동으로 기록되며, 별도 스케줄러를 돌릴 필요는 없습니다.
+일반 작업은 프로젝트의 `AGENTS.md`와 `.ai-harness` 규칙을 따릅니다. `standard` 초기화로 생성된 프로젝트에서는 신규 기능을 `/implement-feature`, 결함 수정을 `/fix-bug`, 폴더 이동·규칙 문서 정리·설정 제거를 `/general`, 수정 전 원인 조사만 할 때는 `/investigate`로 시작해 각각의 계획 검토를 먼저 할 수 있습니다. 세션 종료 시 활동이 자동으로 기록되며, 별도 스케줄러를 돌릴 필요는 없습니다.
 
 <a id="updates"></a>
 

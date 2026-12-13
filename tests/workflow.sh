@@ -375,7 +375,7 @@ pass "release graph adapters"
 
 # 개인 기본 런타임(#488): 어댑터가 습관적으로 --runtime을 넘기면 개인 설정이 무력해진다. 다섯 어댑터와 렌더 생성물이 우선순위를 안내한다.
 # shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
-for wf in implement-feature fix-bug review design-polish investigate release; do
+for wf in implement-feature fix-bug general review design-polish investigate release; do
   for f in "$ROOT/templates/$wf/SKILL.md" "$ROOT/.agents/skills/$wf/SKILL.md" "$ROOT/.claude/commands/$wf.md"; do
     assert_contains "$(<"$f")" 'then `HM_RUNTIME_REPOS` (matching repository), then `HM_RUNTIME` in `~/.ai-harness/config`' "$f explains the runtime precedence"
     assert_contains "$(<"$f")" 'pass `--runtime` only when the user asks for a specific CLI' "$f keeps --runtime for explicit requests"
@@ -503,7 +503,7 @@ assert_contains "$MB_RULE_LINE" "merge base" "MERGE_BASE_RULE explains the merge
 MB_BRIEF_BODY="$(sed -n '/^brief_prompt() {/,/^}/p' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
 # shellcheck disable=SC2016  # literal $MERGE_BASE_RULE를 센다
 MB_BRIEF_USES="$(printf '%s\n' "$MB_BRIEF_BODY" | grep -o '\$MERGE_BASE_RULE' | wc -l | tr -d ' ' || true)"
-assert_eq "2" "$MB_BRIEF_USES" "both brief roles append MERGE_BASE_RULE"
+assert_eq "3" "$MB_BRIEF_USES" "every brief role (feature, bug-fix, general) appends MERGE_BASE_RULE"
 pass "merge-base version check: document command and brief rule (#543)"
 
 # 렌더 대상(#678): 화면 검증 문구는 "real browser"가 아니라 ui.md가 화면에 선언한 렌더 대상이다. 이 저장소 ui.md는 화면마다 엔진을 적는다.
@@ -515,11 +515,11 @@ RT_SECTION="$(sed -n '/^## 렌더 대상/,/^## /p' "$ROOT/.ai-harness/docs/ui.md
 assert_contains "$RT_SECTION" "launchBrowser({ engine" "the section says how to pick the engine"
 assert_contains "$RT_SECTION" "사용자 승인 뒤에만" "a missing engine is installed only after the user approves"
 assert_contains "$RT_SECTION" "다른 엔진으로 대신" "the section forbids rendering with another engine"
-for f in "$ROOT"/templates/{implement-feature,fix-bug,review,ui-review,design-polish}/references/*-graph.json \
-  "$ROOT"/templates/{design-polish,fix-bug,implement-feature,review}/SKILL.md "$ROOT/templates/workflow-driver/workflow-driver.sh"; do
+for f in "$ROOT"/templates/{implement-feature,fix-bug,general,review,ui-review,design-polish}/references/*-graph.json \
+  "$ROOT"/templates/{design-polish,fix-bug,general,implement-feature,review}/SKILL.md "$ROOT/templates/workflow-driver/workflow-driver.sh"; do
   if grep -nE 'real browser|in a browser \(a simulator' "$f"; then fail "$f still says real browser instead of the render target"; fi
 done
-for f in "$ROOT"/templates/{implement-feature,fix-bug,review,ui-review,design-polish}/references/*-graph.json; do
+for f in "$ROOT"/templates/{implement-feature,fix-bug,general,review,ui-review,design-polish}/references/*-graph.json; do
   assert_contains "$(jq -r '.invariants // .rules | if type == "array" then join("\n") else tostring end' "$f")" "render target" "$f invariant names the render target"
 done
 RT_DRIVER="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
