@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — Brief checks 형식 검사(#376): 백틱·설명·목록 기호가 섞인 항목은 승인 전에 거부하고, exit 127이면 안내를 남긴다
+# 회귀 테스트 — 그래프 러너 — Brief checks 형식 검사(#376): 백틱·설명·목록 기호가 섞인 항목은 승인 전에 거부하고, exit 127이면 안내를 남긴다. 깨진 문자(U+FFFD)도 거부하고 한글 경로는 그대로 돌린다(#1020)
 # 실행: bash tests/run.sh workflow-feature-check-format
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -117,5 +117,49 @@ assert_eq "[0]" "$CF_ML_RAN" "checks.json has one entry with the whole multi-lin
 assert_eq "0" "$(jq -s '[.[][] | select(.exit == 2)] | length' "$(run_dir)"/*.checks.json)" "no line of the check ran on its own"
 [[ "$(brief_history)" != *repair* ]] || fail "the run went to repair: $(brief_history)"
 pass "a multi-line --check runs once as a whole and is recorded as written (#549)"
+
+# 9. 한글 경로(#1020): 한글 디렉토리·파일명이 든 check는 원문 그대로 실행돼 통과하고, 기록된 command가 원문과 바이트까지 같다.
+CF_KO_CHECK="grep -q 규칙 'design/ux/한글-규칙.md'"
+new_driver_repo cf_korean
+mkdir -p "$DRIVER_REPO/design/ux"
+printf '규칙\n' >"$DRIVER_REPO/design/ux/한글-규칙.md"
+git -C "$DRIVER_REPO" add design && git -C "$DRIVER_REPO" commit -qm design
+FAKE_CHECK="$CF_KO_CHECK" driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+FAKE_CHECK="$CF_KO_CHECK" driver resume
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a check with a Korean path runs and the run ends done ($DRIVER_OUT)"
+CF_KO_RAN="$(jq -s -r '[.[][] | select((.reused | not) and (.skipped | not)) | "\(.exit) \(.command)"] | unique | join("\n")' "$(run_dir)"/*.checks.json)"
+assert_eq "$(printf '0 %s' "$CF_KO_CHECK" | od -An -tx1)" "$(printf '%s' "$CF_KO_RAN" | od -An -tx1)" "checks.json keeps the Korean command byte for byte"
+pass "a check with a Korean path runs as written (#1020)"
+
+# 10. 깨진 문자(U+FFFD)가 든 checks·final_checks는 승인 전에 거부하고 원문 경로로 다시 쓰게 한다. 계속 깨져 있으면 승인 없이 끝난다.
+CF_BROKEN="grep -q 규칙 'design/ux/한"$'\xef\xbf\xbd\xef\xbf\xbd'"-규칙.md'"
+cf_broken_rejected() { # 설명 — 한 번 거부된 뒤 고친 Brief만 승인으로 간다
+  assert_eq "10:1" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "$1 sends the brief back once before approval ($DRIVER_OUT)"
+  assert_contains "$(<"$(run_dir)/progress.log")" "깨진 문자(U+FFFD)" "$1: the log names the reason"
+  assert_contains "$(<"$(run_dir)/progress.log")" "$CF_BROKEN" "$1: the log names the item"
+  CF_BP="$(<"$FAKE_LOG.brief.prompt")"
+  assert_contains "${CF_BP#*Revise it with this feedback}" "$CF_BROKEN" "$1: the feedback quotes the item"
+  assert_contains "${CF_BP#*Revise it with this feedback}" "look up the real path in the repository" "$1: the feedback asks for the original path"
+  assert_eq "1" "$(run_state '[.history[] | select(.to == "approval")] | length')" "$1: only the rewritten brief reaches approval"
+}
+new_driver_repo cf_broken
+FAKE_CHECK="$CF_BROKEN" FAKE_CHECK_REWRITE=true driver start --runtime codex --request "add feature"
+cf_broken_rejected "a check with U+FFFD"
+new_driver_repo cf_broken_final
+FAKE_FINAL_CHECK="$CF_BROKEN" FAKE_FINAL_CHECK_REWRITE="echo final" driver start --runtime codex --request "add feature"
+cf_broken_rejected "a final check with U+FFFD"
+new_driver_repo cf_broken_keep
+FAKE_CHECK="$CF_BROKEN" driver start --runtime codex --request "add feature"
+assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a check that stays broken ends incomplete ($DRIVER_OUT)"
+assert_eq "0" "$(run_state '[.history[] | select(.to == "approval")] | length')" "the broken brief never reached approval"
+pass "checks and final_checks with a broken character are rejected before approval (#1020)"
+
+# 11. Brief 프롬프트는 경로를 원문 그대로, 문서의 명령은 필수 인자까지 문서의 형태 그대로 쓰라고 지시한다.
+new_driver_repo cf_path_rule
+driver start --runtime codex --request "add feature"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "경로는 UTF-8 원문 그대로" "the brief prompt asks for paths as they are"
+assert_contains "$(<"$FAKE_LOG.brief.prompt")" "프로젝트 문서에 있는 명령은 필수 인자까지 문서의 형태 그대로" "the brief prompt asks for documented command forms"
+pass "the brief prompt asks for original paths and documented command forms (#1020)"
 
 finish_tests
