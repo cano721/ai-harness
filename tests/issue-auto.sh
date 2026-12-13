@@ -1413,6 +1413,54 @@ assert_eq 1 "$(grep -c '"event":"duplicate_prs_cleared"' "$IA_DATA/issue-auto/ru
 assert_eq "acme#61" "$(jq -r 'select(.event == "duplicate_prs_cleared") | .issue' "$IA_DATA/issue-auto/runs.jsonl")" "the cleared event names the key"
 pass "issue-auto clears the duplicate report when one PR is left"
 
+# Q1(#1144) 큐에 든 뒤 닫힌 이슈는 claim 전에 다시 조회해 시작하지 않는다: skipped issue_closed, 기록 ignored, harness:queued 라벨 제거.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 501 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 501 .status)" "the issue is queued before it closes"
+assert_eq '["harness:queued"]' "$(ia_labels 501)" "the queued issue has the queued label"
+ia_edit_issue 501 '.state = "CLOSED"'
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "a closed queued issue does not start the runner"
+assert_eq ignored "$(ia_rec 501 .status)" "a closed queued issue is recorded as ignored"
+assert_eq issue_closed "$(ia_rec 501 .reason)" "the ignored reason is issue_closed"
+assert_eq '[]' "$(ia_labels 501)" "the queued label is removed from the closed issue"
+assert_eq issue_closed "$(jq -r 'select(.event == "skipped" and .issue == "acme#501") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as issue_closed"
+pass "issue-auto drops a queued issue that closed before it started"
+
+# Q2(#1144) 큐에 든 뒤 대상 판정이 거짓이 된 이슈(허용 작성자 밖 + auto 라벨 제거)도 시작하지 않는다: label_removed.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 502 mallory "harness:auto" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 502 .status)" "the auto-labeled issue is queued"
+ia_edit_issue 502 '.labels |= map(select(.name != "harness:auto"))'
+ia_conf
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "an issue that lost its auto label does not start the runner"
+assert_eq ignored "$(ia_rec 502 .status)" "an untargeted queued issue is recorded as ignored"
+assert_eq label_removed "$(ia_rec 502 .reason)" "the ignored reason is label_removed"
+assert_eq '[]' "$(ia_labels 502)" "the queued label is removed from the untargeted issue"
+assert_eq label_removed "$(jq -r 'select(.event == "skipped" and .issue == "acme#502") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as label_removed"
+pass "issue-auto drops a queued issue that is no longer a target"
+
+# Q3(#1144) 다시 조회가 실패하면(gh issue view 실패) 시작하지 않고 queued로 둔다: skipped issue_unreadable, 다음 회차에 다시 본다.
+ia_reset
+ia_conf HM_ISSUE_AUTO_DAILY_MAX=0
+ia_issue 503 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq queued "$(ia_rec 503 .status)" "the issue is queued before the lookup fails"
+touch "$IA_STUB/gh-view-fail"
+ia_conf
+ia run >/dev/null 2>&1
+rm -f "$IA_STUB/gh-view-fail"
+assert_eq 0 "$(ia_starts)" "an unreadable queued issue does not start the runner"
+assert_eq queued "$(ia_rec 503 .status)" "an unreadable queued issue stays queued"
+assert_eq issue_unreadable "$(jq -r 'select(.event == "skipped" and .issue == "acme#503") | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "the skip is logged as issue_unreadable"
+pass "issue-auto keeps a queued issue queued when it cannot be read"
+
 # ── 로그인 만료 큐 대기(#1131) ──────────────────────────────────────────────
 # 로그인 만료로 끝난 실행은 queued로 되돌아가는데, 같은 tick 안 차단(HM_LLM_TICK_STARTED_AT)만 있어 다음 tick이 같은 큐를 또 띄웠다.
 # 계약: 만료 뒤 다른 유효 계정이 없으면 state.json 최상위 auth_wait {since, home, notified_session, checked_tick}를 남기고 큐 전체가 인증 대기다.

@@ -10,6 +10,8 @@
 #                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
+#   clear_state <ref> <state>      그 상태의 라벨(매핑 이름과 <prefix><상태>)만 뗀다. 붙이는 라벨은 없고 닫힌 이슈에도 적용한다(#1144)
+#                                  뗄 라벨이 없으면 {changed:false}. command 출처는 exit 5
 #   status <ref>                   선행 확인용 {id,source,open}. 읽지 못하면 exit 3, command 출처는 exit 5
 #   close <ref>                    GitHub: 열린 이슈를 completed로 닫는다 {closed:true}, 이미 닫혔으면 {closed:false,reason:"already"}.
 #                                  Jira·command 출처는 exit 5 — 완료 전환은 조직 workflow마다 달라 이름 없이 고르지 않는다
@@ -37,6 +39,7 @@ usage:
   issue-source.sh fetch <ref>
   issue-source.sh candidates --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
+  issue-source.sh clear_state <ref> <state>
   issue-source.sh status <ref>
   issue-source.sh close <ref>
   issue-source.sh comment <ref> <file>
@@ -258,6 +261,10 @@ state_map() { # $1=prefix $2=출처 → {상태: 라벨} 실효 매핑. 설정 �
 # set_state 계획: 붙일 라벨은 매핑 이름, 뗄 후보는 8개 상태의 매핑 이름과 <prefix><상태> 모두(매핑을 바꾼 뒤 옛 라벨이 남지 않게).
 # 입력 {labels:[이름], ...} → {target, has, cur, remove}
 # shellcheck disable=SC2016  # jq 변수
+# clear_state 계획: 그 상태의 매핑 이름과 <prefix><상태> 중 지금 붙어 있는 것. 입력 {labels:[이름]} → [뗄 라벨]
+# shellcheck disable=SC2016  # jq 변수
+CLEAR_PLAN='([$m[$t], $p + $t] | map(select(. != null and . != ""))) as $sl | [.labels[] | select(. as $n | any($sl[]; . == $n))] | unique'
+# shellcheck disable=SC2016  # jq 변수
 SET_PLAN='(($m | to_entries | map(.value)) + ($states | split(" ") | map($p + .))
     + (if $t == "queued" or $t == "needs-info" then [$p + "retry"] else [] end)) as $sl | $m[$t] as $target
   | [.labels[] | select(. as $n | any($sl[]; . == $n))] as $cur
@@ -444,6 +451,25 @@ gh_set_state() {
   result_json true applied
 }
 
+# 큐에서 뺀 이슈(닫힘 포함)의 상태 라벨을 지운다(#1144) — set_state는 닫힌 이슈를 건드리지 않아 쓰지 않는다.
+gh_clear_state() {
+  local raw="" plan="" r=""
+  local -a args=() rm=()
+  raw="$(gh_view labels)"
+  # shellcheck disable=SC2016  # jq 변수
+  plan="$(jq -r --arg p "$GH_PREFIX" --arg t "$STATE" --argjson m "$(state_map "$GH_PREFIX" github)" '
+    {labels: [(.labels // [])[] | .name]} | '"$CLEAR_PLAN"' | join("\u001f")' <<<"$raw")" || die "gh 응답을 읽지 못했습니다" 3
+  IFS=$'\037' read -r -a rm <<<"$plan"
+  args=(issue edit "$REF_ID")
+  for r in "${rm[@]+"${rm[@]}"}"; do
+    if [[ -n "$r" ]]; then args+=(--remove-label "$r"); fi
+  done
+  if [[ ${#args[@]} -eq 3 ]]; then result_json false already; return 0; fi
+  args+=(--repo "$GH_REPO")
+  gh "${args[@]}" >/dev/null || die "gh issue edit 실패: $GH_REPO#$REF_ID (-$STATE)" 3
+  result_json true removed
+}
+
 gh_comment() {
   local url=""
   url="$(gh issue comment "$REF_ID" --body-file "$FILE" --repo "$GH_REPO")" || die "gh issue comment 실패: $GH_REPO#$REF_ID" 3
@@ -613,6 +639,18 @@ jira_set_state() {
   if [[ "$changed" == true ]]; then result_json true applied; else result_json false already; fi
 }
 
+jira_clear_state() {
+  local raw="" remove=""
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID?fields=labels")"
+  # shellcheck disable=SC2016  # jq 변수
+  remove="$(jq -c --arg p "$JIRA_PREFIX" --arg t "$STATE" --argjson m "$(state_map "$JIRA_PREFIX" jira)" '
+    {labels: [(.fields.labels // [])[] | tostring]} | '"$CLEAR_PLAN" <<<"$raw")" || die "Jira 응답을 읽지 못했습니다" 3
+  if [[ "$remove" == "[]" ]]; then result_json false already; return 0; fi
+  # shellcheck disable=SC2016  # jq 변수
+  http PUT "$JIRA_BASE/rest/api/3/issue/$REF_ID" "$(jq -cn --argjson rm "$remove" '{update: {labels: ($rm | map({remove: .}))}}')" >/dev/null
+  result_json true removed
+}
+
 jira_comment() {
   local body="" resp=""
   body="$(jq -cRs '{body: {type: "doc", version: 1, content: (sub("\n+$"; "") | split("\n")
@@ -752,6 +790,14 @@ case "$action" in
     STATE="$2"
     need_ref "$1"
     dispatch set_state
+    ;;
+  clear_state)
+    [[ $# -eq 2 ]] || usage
+    is_state "$2" || die "알 수 없는 상태: $2 (가능: $STATES)" 2
+    STATE="$2"
+    need_ref "$1"
+    [[ "$REF_SOURCE" != command ]] || die "command 출처는 clear_state를 지원하지 않습니다" 5
+    dispatch clear_state
     ;;
   status)
     [[ $# -eq 1 ]] || usage
