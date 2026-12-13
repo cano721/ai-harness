@@ -6,6 +6,7 @@ issue-auto-merge-conflict
 automation-chain-global
 init
 automation-merge
+automation-merge-retry
 board-agenda
 design-landing-measure-bad
 board-autofix
@@ -82,6 +83,7 @@ workflow-merge-unreadable
 workflow-feature-auto-approval
 workflow-feature-guards
 workflow-feature-repeat-signature
+workflow-feature-base-compare
 workflow-merge-deploy
 workflow-merge-pending
 design

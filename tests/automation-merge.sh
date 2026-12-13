@@ -342,8 +342,9 @@ HM_HARVEST_AUTO_MERGE=1 am enqueue --project am-svc --scope project --repo "$AM_
 assert_eq "auto_merge_queued" "$(am_runs 'last | .event')" "after the notice the old switch is not recorded again"
 rm -f "$AM_DATA"/auto-merge/pending/*.json
 : >"$AM_PR_LOG"
+# 병합 시점 충돌(#1096)은 기준 브랜치를 merge 방식으로 들여 다시 판정한다 — 이 가짜 호스트는 갱신을 지원하지 않아(exit 2) head_not_on_base다.
 for AM_CASE in 'head|.head = "0000000000000000"|head_moved' 'short|.head = "'"${AM_SYNC_OK:0:6}"'"|head_moved' 'base|.base = "main"|pr_base_mismatch' \
-  'activity|.activity = 1|human_activity' 'ci|.ci = "failure"|ci_failed' 'conflict|.mergeable = "conflicting"|conflict' 'closed|.state = "closed"|closed' \
+  'activity|.activity = 1|human_activity' 'ci|.ci = "failure"|ci_failed' 'conflict|.mergeable = "conflicting"|head_not_on_base' 'closed|.state = "closed"|closed' \
   'old|.created = "2026-11-02T23:59:59"|pr_not_from_this_run'; do
   IFS='|' read -r AM_N AM_F AM_R <<<"$AM_CASE"
   am_sync_enqueue "https://github.com/acme/am/pull/$AM_N"
@@ -577,17 +578,18 @@ assert_eq "@@ AUTO_MERGE_REVIEW_CHECKPOINT" "$(tail -n 1 "$AM_REVIEW_INPUT.diff"
 assert_eq "0" "$(awk 'length($0) > 1510' "$AM_REVIEW_INPUT.diff" | wc -l | tr -d ' ')" "long lines are wrapped for the Read tool"
 assert_contains "$(<"$AM_REVIEW_INPUT.diff")" "-tail" "the wrapped long line keeps its end"
 grep -q '^» ' "$AM_REVIEW_INPUT.diff" || fail "wrapped pieces start with the continuation mark"
-# 마커가 없거나 빠지거나 틀린 pass는 끝까지 읽었다는 증명이 없어 판정 못 함(no_verdict)이다.
+# 마커가 없거나 빠지거나 틀린 pass는 끝까지 읽었다는 증명이 없어 판정 못 함(no_verdict)이다 — 사람에게 넘기지 않고 다시 리뷰한다(#1096).
 AM_HUGE="$(git -C "$AM_OBJ" rev-parse HEAD)"
-assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=none AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/106)" "a pass without checkpoints is no verdict"
-assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=partial AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/107)" "a pass missing a checkpoint is no verdict"
-assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_NONCE_MODE=wrong AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/108)" "a pass with a wrong checkpoint is no verdict"
+assert_eq "auto_merge_review_pending independent_review_error:no_verdict" "$(AM_NONCE_MODE=none AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/106)" "a pass without checkpoints is no verdict"
+assert_eq "auto_merge_review_pending independent_review_error:no_verdict" "$(AM_NONCE_MODE=partial AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/107)" "a pass missing a checkpoint is no verdict"
+assert_eq "auto_merge_review_pending independent_review_error:no_verdict" "$(AM_NONCE_MODE=wrong AM_I_HEAD="$AM_HUGE" am_ion https://github.com/acme/am/pull/108)" "a pass with a wrong checkpoint is no verdict"
 rm -f "$AM_DATA"/auto-merge/pending/*.json
 pass "issue scope queues only after the independent review"
 
 # AM-I5: 호스트 조건은 같은 코드다. 같은 가짜 호스트 상태에 project·issue 결과가 같다.
+# 병합 시점 충돌은 브랜치 갱신 경로라(#1096) 여기서 빼고 automation-merge-retry가 issue scope로 본다.
 AM_N=200
-for AM_CASE in 'head_moved|.head = "0000000000000000"' 'ci_failed|.ci = "failure"' 'human_activity|.activity = 1' 'conflict|.mergeable = "conflicting"' \
+for AM_CASE in 'head_moved|.head = "0000000000000000"' 'ci_failed|.ci = "failure"' 'human_activity|.activity = 1' \
   'pr_base_mismatch|.base = "main"' 'auto_merged|.merge_commit = "1111111111111111111111111111111111111111"'; do
   IFS='|' read -r AM_R AM_F <<<"$AM_CASE"
   AM_N=$((AM_N + 2))
@@ -625,7 +627,7 @@ pass "issue scope guard name patterns skip tests, changelog fragments and docs"
 
 # AM-I7(#869): 독립 리뷰 판정 본문을 PR별 파일로 남기고 skip 기록에 경로·지적 요약을 넣는다.
 # 시간 초과·예산 초과·실행 오류·판정 없음은 independent_review_failed가 아니라 independent_review_error:<원인>이다.
-# 일시 오류(error·timeout·unavailable)는 건너뛰지 않고 review_pending으로 대기열에 남기며(#1058), budget·no_verdict는 바로 사람에게 넘긴다.
+# 판정을 못 낸 리뷰(error·timeout·unavailable, #1096부터 budget·no_verdict도)는 건너뛰지 않고 review_pending으로 대기열에 남긴다(#1058).
 cat >"$TEST_TMP/am-review-869" <<'STUB'
 #!/usr/bin/env bash
 IFS= read -r -d '' in || true # cat 없이 표준 입력 전체(#1063)
@@ -659,7 +661,7 @@ assert_file "$AM_RF2"
 [[ "$AM_RF2" != "$AM_RF" ]] || fail "each PR gets its own review file"
 assert_eq "true" "$(jq -r '.review_pending' "$(am_pfile https://github.com/acme/am/pull/302)")" "a crashing review leaves a review_pending entry"
 assert_eq "auto_merge_review_pending independent_review_error:timeout" "$(AM_REVIEW_MODE=sleep HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC=1 am_irev https://github.com/acme/am/pull/303)" "a review timeout stays queued as such"
-assert_eq "auto_merge_skipped independent_review_error:no_verdict" "$(AM_REVIEW_MODE=noverdict am_irev https://github.com/acme/am/pull/304)" "output without a verdict line is an error"
+assert_eq "auto_merge_review_pending independent_review_error:no_verdict" "$(AM_REVIEW_MODE=noverdict am_irev https://github.com/acme/am/pull/304)" "output without a verdict line is an error that stays queued"
 # 예산 초과: claude -p --output-format json의 result subtype error_max_budget_usd.
 mkdir -p "$TEST_TMP/am-claude-bin"
 cat >"$TEST_TMP/am-claude-bin/claude" <<'STUB'
@@ -668,9 +670,9 @@ printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":true
 exit 1
 STUB
 chmod +x "$TEST_TMP/am-claude-bin/claude"
-assert_eq "auto_merge_skipped independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such"
-assert_eq "$((AM_PEND0 + 2))" "$(am_pending)" "only the transient errors (error, timeout) leave a pending entry; budget and no_verdict do not"
-rm -f "$(am_pfile https://github.com/acme/am/pull/302)" "$(am_pfile https://github.com/acme/am/pull/303)"
+assert_eq "auto_merge_review_pending independent_review_error:budget" "$(PATH="$TEST_TMP/am-claude-bin:$PATH" AM_RCMD="" am_irev https://github.com/acme/am/pull/305)" "a review over budget is recorded as such and stays queued"
+assert_eq "$((AM_PEND0 + 4))" "$(am_pending)" "every review that gave no verdict (error, timeout, no_verdict, budget) leaves a pending entry"
+rm -f "$(am_pfile https://github.com/acme/am/pull/302)" "$(am_pfile https://github.com/acme/am/pull/303)" "$(am_pfile https://github.com/acme/am/pull/304)" "$(am_pfile https://github.com/acme/am/pull/305)"
 pass "independent review keeps its verdict body and tells errors from fails"
 
 # AM-R1(#903·#916): 리뷰는 diff를 프롬프트에 넣지 않고 리뷰 세션이 읽을 수 있는 파일(--add-dir로 허용한 임시 디렉터리)로 넘긴다.

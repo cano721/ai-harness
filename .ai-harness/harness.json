@@ -180,7 +180,7 @@
       "renderer": 1
     },
     ".ai-harness/workflows/runner-control.md": {
-      "content_sha256": "8e1e7d1e41eead86ae40c2940ef747dea49cad4f578bbe286a3743836eb300f0",
+      "content_sha256": "e72437c9ffc66c01b340eac40210b41ed8088393e0f5da68d1b426710247ba49",
       "template_version": "0.127.0"
     },
     ".agents/skills/general/SKILL.md": {

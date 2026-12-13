@@ -33,7 +33,7 @@ $ROOT/scripts/autofix-auto.sh runs --limit 20
 | 상태 | 뜻 |
 |---|---|
 | `pr_open` | PR이 열려 있다(headless는 draft, 러너 경로는 draft 아님). 병합을 기다린다 |
-| `awaiting_approval` | 러너 경로에서 러너가 수정 계획(Brief) 승인 또는 Brief가 연 결정(`waiting_decision`)을 기다린다 — 사람 판단. 승인 대기는 보드 러너 카드의 `workflow-driver.sh approve --run <id>`(또는 대화의 "승인" 뒤 `resume`)로, 결정 대기는 `workflow-driver.sh resume --run <id> --decide ...`로 잇는다. 이 상태인 동안 같은 에러를 다시 시작하지 않는다 |
+| `awaiting_approval` | 러너 경로에서 러너가 수정 계획(Brief) 승인 또는 Brief가 연 결정(`waiting_decision`)을 기다린다 — 사람 판단. 승인 대기는 보드 러너 카드의 `workflow-driver.sh approve --run <id>`(또는 대화의 "승인" 뒤 `resume`)로, 결정 대기는 `workflow-driver.sh resume --run <id> --decide ...`로 잇는다. 대기에 들어간 런은 다음 세션 시작 때 `autofix-auto.sh notify`가 이어 가는 명령과 함께 한 번 알린다. 이 상태인 동안 같은 에러를 다시 시작하지 않는다 |
 | `verifying` | 병합됨. 배포 반영 → 유예 → 관찰 창 동안 같은 에러가 다시 나오는지 본다 |
 | `resolved` | 관찰 창 내내 재발 없음 — 해결 확인 |
 | `regressed` | 배포 뒤에도 같은 에러가 나왔다. 다음 정기 실행이 지난 PR과 재발 근거를 넘겨 다시 고친다 |

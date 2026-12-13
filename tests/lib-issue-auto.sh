@@ -8,6 +8,8 @@ IA_DATA="$TEST_TMP/ia-data"
 IA_HOME="$TEST_TMP/ia-home"
 IA_ORIGIN="$TEST_TMP/ia-origin.git"
 IA_REPO="$TEST_TMP/ia-repo"
+# 러너 runs 루트: 끝난 일의 런 정리(#1124)가 사용자 runs 루트를 읽거나 바꾸지 않게 ia가 늘 이 경로를 넘긴다.
+IA_RUNS="$TEST_TMP/ia-runs"
 mkdir -p "$IA_STUB/bin" "$IA_STUB/cpu" "$IA_DATA" "$IA_HOME"
 export IA_STUB
 
@@ -85,6 +87,14 @@ case "$1 $2" in
       [[ ! -f "$IA_STUB/base-ci-error" ]] || { echo "gh: run list failed" >&2; exit 1; }
       if [[ -f "$IA_STUB/base-ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/base-ci-runs.json")"; else echo '[]'; fi
     elif [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+  "api graphql") # 이슈 상태 묶음 조회(#1124): 저장소 alias(rN) 아래 이슈 alias(iN)를 issues.json의 같은 번호 state로 답한다(저장소는 구분하지 않는다).
+    [[ ! -f "$IA_STUB/graphql-fail" ]] || { echo "graphql: could not connect" >&2; exit 1; }
+    q="$(arg -f "$@")"; q="${q#query=}"
+    jq -cn --arg q "$q" --slurpfile db "$DB" '($q | [match("(r[0-9]+): repository"; "g") | {a: .captures[0].string, o: .offset}]) as $rs
+      | {data: (reduce ($q | match("i([0-9]+): issue"; "g") | {n: .captures[0].string, o: .offset}) as $i ({};
+          ([$rs[] | select(.o < $i.o)] | last.a) as $r
+          | ([$db[0][] | select((.number | tostring) == $i.n)] | first) as $x
+          | .[$r]["i" + $i.n] = (if $x == null then null else {state: $x.state} end)))}' ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -147,6 +157,8 @@ jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment"
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
     + (if $acc == null then {} else {issue:{acceptance:$acc}} end)
     + (if $rv == "" then {} else {publish:((if $pr == "" then {} else {pr_url:$pr} end) + {revert_check:{base:"develop", error:$rv}})} end)' >"$run/state.json"
+# state: state.json에 덮어 합칠 객체(멈춘 사유 findings·publish.transient 등, #1156).
+[[ -z "$(mode state)" ]] || { jq --argjson x "$(mode state)" '. * $x' "$run/state.json" >"$run/state.json.x" && mv "$run/state.json.x" "$run/state.json"; }
 # resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
 if [[ -n "$(mode resolution)" ]]; then
   jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
@@ -187,7 +199,7 @@ ia() {
     -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES \
-    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
@@ -204,7 +216,8 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
   # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.
   rm -f "$IA_STUB"/{runner-config-dir.log,auth-check.log,auth-check-ok,homes.json} "$IA_DATA/account-switch.json"
