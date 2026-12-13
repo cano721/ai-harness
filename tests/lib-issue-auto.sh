@@ -22,6 +22,10 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 # gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
+# 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
+# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
+ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
       | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);'
@@ -51,13 +55,15 @@ case "$1 $2" in
       [[ "$prev" != --remove-label ]] || rm="$rm$a"$'\n'
       prev="$a"
     done
+    ia_db_lock
     jq --arg n "$3" --arg add "$add" --arg rm "$rm" '(now | todate) as $now
       | ($add | split("\n") | map(select(. != ""))) as $a | ($rm | split("\n") | map(select(. != ""))) as $r
       | map(if (.number | tostring) == $n then
           .labels = ([.labels[] | select(.name as $x | $r | index($x) | not)] + [$a[] | {name: .}] | unique_by(.name)) | .updatedAt = $now
-        else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+        else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB"; rc=$?; ia_db_unlock; exit "$rc" ;;
   "issue close")
-    jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+    ia_db_lock
+    jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB"; rc=$?; ia_db_unlock; exit "$rc" ;;
   "pr list")
     printf '%s\n' "$(arg --search "$@")" >>"$IA_STUB/pr-search.log"
     if [[ -f "$IA_STUB/prs-list.json" ]]; then printf '%s\n' "$(<"$IA_STUB/prs-list.json")"; else echo '[]'; fi ;;
@@ -216,6 +222,7 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
+  rm -rf "$IA_STUB/issues.lock"
   rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
   rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
@@ -232,11 +239,17 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   # shellcheck disable=SC2119  # 기본 설정만 쓴다
   ia_conf
 }
+# 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
+# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
+ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
 ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
+  ia_db_lock
   jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
     '. + [{number:$n, url:"https://github.com/acme/svc/issues/\($n)", title:"issue \($n)", body:$b,
       labels:([$l | splits(",") | select(. != "")] | map({name:.})), author:{login:$a}, state:"OPEN", createdAt:$u, updatedAt:$u}]' \
     "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+  ia_db_unlock
 }
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
@@ -246,8 +259,10 @@ ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $
   jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
 }
 ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
+  ia_db_lock
   jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
     && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+  ia_db_unlock
 }
 ia_pr() { # $1=PR URL $2=상태(OPEN|MERGED|CLOSED) [$3=head 브랜치] — prs.json의 그 PR 항목을 정한다
   jq --arg u "$1" --arg s "$2" --arg h "${3:-}" '.[$u] = {state:$s, head:$h}' "$IA_STUB/prs.json" >"$IA_STUB/prs.tmp" && mv "$IA_STUB/prs.tmp" "$IA_STUB/prs.json"
