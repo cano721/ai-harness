@@ -55,6 +55,7 @@
     {"from": "repair", "to": "review", "when": "required_checks_pass"},
     {"from": "repair", "to": "repair", "when": "required_checks_fail"},
     {"from": "repair", "to": "user_decision", "when": "repair_limit_reached_or_product_decision"},
+    {"from": "repair", "to": "brief", "when": "check_command_error"},
     {"from": "publish", "to": "remote_ci", "when": "published_or_not_required"},
     {"from": "publish", "to": "user_decision", "when": "publish_failed"},
     {"from": "remote_ci", "to": "done", "when": "remote_ci_passed_or_not_required"},
@@ -72,7 +73,7 @@
   ],
   "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_brief_rewrites": 2, "max_base_syncs": 3, "max_interrogations": 2},
   "invariants": [
-    "No write-capable node is reachable before the current brief is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the brief records its choices as decisions with nothing left in needs_human or open_questions. Auto approval also needs every acceptance_map criterion covered or out of scope with a reason; deliver returns to brief only through revise, and the new brief needs approval again.",
+    "No write-capable node is reachable before the current brief is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the brief records its choices as decisions with nothing left in needs_human or open_questions. Auto approval also needs every acceptance_map criterion covered or out of scope with a reason; deliver returns to brief only through revise, and repair returns to brief only through check_command_error: a required check failed because its command is wrong (usage error, missing file, missing command, shell syntax), which uses limits.max_brief_rewrites and not a repair attempt; either way the new brief needs approval again.",
     "A blocking finding cannot transition directly to done.",
     "Every repair is followed by required checks and re-review.",
     "publish commits, pushes, and opens a PR only as .ai-harness/harness.json git_policy allows; it never merges, force-pushes, or pushes to the base branch.",

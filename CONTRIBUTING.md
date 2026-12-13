@@ -76,6 +76,8 @@ chore/bump-ci-shellcheck
 
 릴리스 때 `scripts/release-prep.sh <version>`이 조각들과 `## Unreleased`에 남은 항목(옛 방식으로 쓴 PR)을 합쳐 버전 절을 만들고 조각 파일을 지운다. 소제목은 `업데이트 후 해야 할 일` → `새 기능` → `동작 변경` → `버그 수정` 순으로 한 번씩 나오고, 소제목 안에서는 `## Unreleased` 항목이 먼저, 그 뒤에 조각이 파일명 앞 이슈 번호의 숫자 오름차순(같으면 파일명순)으로 온다. 한 파일 안의 항목 순서는 그대로다. 결과 CHANGELOG 형식은 이전과 같다.
 
+`CHANGELOG.md`는 에이전트가 한 번에 읽을 수 있게 최근 버전 절만 둔다. 옛 버전 절은 형식 그대로 보관본 `changelog/archive.md`(최신부터)에 있고, 본문 끝의 `## 이전 버전` 꼬리가 보관본을 가리킨다. 릴리스 때 `release-prep.sh`가 새 버전 절을 확정한 뒤 본문이 `HM_CHANGELOG_MAX_BYTES`(기본 80000바이트)를 넘으면 가장 오래된 버전 절부터 하나씩 보관본 맨 위로 옮긴다. 상한 이하가 되거나 버전 절이 하나 남으면 멈춘다. 옮긴 절은 바이트 그대로라 본문 버전 절과 보관본 버전 절을 이어 붙이면 원래 내용과 같다. 이미 나간 항목의 문구는 고치지 않는다. `scripts/changelog-section.sh`와 보드 "바뀐 것"·"릴리스 이력"은 본문에 없는 버전을 보관본에서 읽는다. 이미 있는 버전 검사(`changelog already carries`)도 보관본까지 본다.
+
 사용자가 읽고 판단할 수 있게 쓰고, 내부 리팩터링만 있는 PR은 조각을 남기지 않아도 된다.
 
 항목 바로 아래에 들여쓴 `요약:` 줄을 둔다. 보드 하네스 안내는 항목을 펼치면 이 요약을 먼저 보이고 원문은 "자세히"에 접는다. 요약은 사용자가 처음 읽는 설명이다 — 제목을 되풀이하지 말고, 한두 문장으로 "무엇이 생겼고 어떻게 쓰는지" 또는 "무엇을 해야 하는지"를 말한다. 배경·실측·구현은 원문에 남긴다. 화면을 봐야 이해되는 항목은 `요약:` 아래에 `![무엇을 보여 주는지](assets/release-notes/<버전>-<이름>.png)`를 들여써 두고, 이미지는 `.ai-harness/docs/ui.md`의 격리 보드 절차로 찍어 플러그인 루트 `assets/release-notes/`에 넣는다(png·jpg·webp·gif, SVG는 받지 않는다).
@@ -106,10 +108,10 @@ PR 본문에는 `Closes #38`을 쓴다. 이슈가 자동으로 닫히고, 릴리
 bash .ai-harness/workflows/workflow-driver.sh start --workflow release --version <version>
 ```
 
-작업 브랜치나 worktree(`main`·`develop`이 아닌 곳)에서 시작한다. 러너가 `origin/develop`에서 `release/v<version>`을 따고 `scripts/release-prep.sh`(= manifest `release_policy.prepare_cmd`)·`chore: release v<version>` 커밋·검증을 한 뒤, `main`으로 PR을 열고 원격 CI를 기다린다. 그 뒤는 개인 배포 단계(`/ai-harness:setup`의 `HM_DELIVERY_LEVEL`)가 정한다.
+작업 브랜치나 worktree(`main`·`develop`이 아닌 곳)에서 시작한다. 러너가 `origin/develop`에서 `release/v<version>`을 따고 `scripts/release-prep.sh`(= manifest `release_policy.prepare_cmd`)·`chore: release v<version>` 커밋·검증을 한 뒤, `main`으로 PR을 열고 원격 CI를 기다린다. 로컬에서는 빠른 검사(`release_policy.checks`)만 돌고, 전체 회귀(`final_checks`)는 릴리스 PR의 원격 CI가 최종 관문이다. 그 뒤는 개인 배포 단계(`/ai-harness:setup`의 `HM_DELIVERY_LEVEL`)가 정한다.
 
 - `pr`(기본): PR에서 멈추고 남은 절차(아래 수동 절차의 병합·태그 단계)를 보고에 남긴다.
-- `merge`: merge commit으로 병합 → 병합 커밋 CI → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` 동기화 명령 보고(ff, 안 되면 merge commit 병합 PR).
+- `merge`: merge commit으로 병합 → 병합 커밋 CI(릴리스 PR CI가 검사한 병합 결과와 같은 트리면 기다리지 않음) → CHANGELOG 절로 태그·릴리스(`--generate-notes`) → 마일스톤 정리(`scripts/release-milestone.sh`) → `develop` 동기화 명령 보고(ff, 안 되면 merge commit 병합 PR).
 - `deploy`: 여기에 `scripts/release-verify.sh`(태그의 `release` 워크플로 성공·`origin/main`의 `release.json` 버전)를 더한다.
 
 릴리스는 러너가 브랜치를 딴 시점의 `develop`(snapshot)이다. 런 도중 `develop`에 커밋이 들어와도 따라잡지 않고 검증을 다시 돌리지 않으며, 보고와 PR 본문에 snapshot 커밋과 빠진 커밋 수만 남긴다 — 빠진 커밋은 다음 릴리스에 실린다.

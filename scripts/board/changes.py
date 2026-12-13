@@ -5,7 +5,8 @@
   확인한 뒤에도 "최근 업데이트"를 다시 펼쳐 볼 범위다.
 - 상태가 없으면(첫 설치, 이 기능이 생기기 전부터 쓰던 사람) 현재 버전으로 조용히 기록한다. 둘을 가를 확실한 근거가 없고,
   첫 설치에 수십 개 버전의 변경을 쏟아내는 것보다 이 기능이 처음 깔린 한 번을 건너뛰는 편이 낫다. 다음 업데이트부터 보인다.
-- 출처: 플러그인과 함께 배포되는 CHANGELOG.md. 확인한 버전 초과 ~ 현재 버전 이하의 절을 모두 합친다(건너뛴 버전 포함, Unreleased 제외).
+- 출처: 플러그인과 함께 배포되는 CHANGELOG.md(최근 버전 절)와 changelog/archive.md(릴리스 때 옮긴 옛 버전 절, #1039)를
+  이어 읽는다. 확인한 버전 초과 ~ 현재 버전 이하의 절을 모두 합친다(건너뛴 버전 포함, Unreleased 제외).
   버전은 숫자 튜플로 견준다(0.9.1 < 0.10.0). 현재 버전은 .claude-plugin/plugin.json(없으면 .codex-plugin) — release.json과 같다.
 - 항목: "- **제목** — 본문"이면 굵은 제목과 나머지 본문, 굵은 제목이 없으면 첫 문장이 제목이고 본문은 전문이다. 들여쓴 줄은 같은 항목이다.
 - 쉬운 설명(#457): 항목 안 "요약: 한 줄"은 사용자용 설명(summary)으로 떼어 내고, ![설명](assets/release-notes/<파일>)은
@@ -132,11 +133,14 @@ def parse(text):
 
 
 def _read_changelog(root):
-    try:
-        with open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8") as f:
-            return parse(f.read())
-    except OSError:
-        return []
+    versions = []
+    for rel in ("CHANGELOG.md", os.path.join("changelog", "archive.md")):
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                versions.extend(parse(f.read()))
+        except OSError:
+            continue
+    return versions
 
 
 def _range(versions, lo, hi):

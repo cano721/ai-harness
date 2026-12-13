@@ -168,7 +168,7 @@ pass "runner outcomes are restored from the run log"
 if grep -q '병합은 언제나 사람' "$ROOT/skills/autofix/SKILL.md"; then fail "SKILL.md no longer says merging is always a person"; fi
 assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "HM_DELIVERY_LEVEL" "SKILL.md explains the personal delivery level"
 assert_contains "$(<"$ROOT/skills/autofix/SKILL.md")" "awaiting_approval" "SKILL.md explains the approval wait"
-assert_contains "$(cat "$ROOT"/changelog.d/710-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#710)" "changelog entry for #710"
+assert_contains "$(cat "$ROOT"/changelog.d/710-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#710)" "changelog entry for #710"
 pass "A10: autofix docs describe the runner path"
 
 # #729 AC9: autofix 수정 절차와 fix-bug Brief 규칙이 영향·데이터 출처·후속 항목·자체 점검을 적는다.
@@ -180,7 +180,7 @@ AF729_FIX="$(<"$ROOT/templates/fix-bug/SKILL.md")"
 for w in "impact" "data_origin" "followups" "fix_origin" "저장소 밖: <evidence>" "Review treats a defensive fix alone"; do
   assert_contains "$AF729_FIX" "$w" "templates/fix-bug/SKILL.md names $w"
 done
-assert_contains "$(cat "$ROOT"/changelog.d/729-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#729)" "changelog entry for #729"
+assert_contains "$(cat "$ROOT"/changelog.d/729-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#729)" "changelog entry for #729"
 pass "#729 AC9: the autofix procedure and the fix-bug brief describe impact, data origin, and followups"
 
 # #1035: 같은 시그니처로 새 러너 런을 띄우면(retry·stale_attempt·regressed·reappeared) 직전 런을 stop·abandon으로 닫고 그 clone을 지운다.
