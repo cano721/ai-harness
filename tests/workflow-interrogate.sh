@@ -165,4 +165,28 @@ assert_eq "77" "$SBS_RC" "an unknown base ref returns 77"
 assert_contains "$(<"$TEST_TMP/sbs-bad.err")" "no-such-ref-969" "the reason names the ref"
 pass "AC9: driver_side_by_side fills both sides and returns 77 for a base it cannot resolve"
 
+# AC10(#1113): behavior_checks만 있으면 behavior_review가 검증한 뒤 interrogate를 거쳐 publish로 간다.
+# behavior_review 노드는 플러그인 scripts/behavior-probe.sh를 쓴다. 테스트는 이 저장소를 플러그인 위치로 준다.
+export HM_PLUGIN_ROOT="$ROOT"
+# 가짜 CLI의 behavior_* Brief에는 개인 승인 auto가 요구하는 필드가 없어 위험 표시와 함께 덮는다.
+FAKE_BRIEF_EXTRA='{"interrogate":{"enabled":true,"reason":"changes the runner"},"acceptance_map":[{"criterion":"add feature","covered_by":"feature.txt exists (checks)","out_of_scope_reason":""}],"decisions":[],"needs_human":[]}'
+FAKE_INTERROGATE=none
+iq_repo behavior_ok risky
+driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the behavior run is done"
+assert_contains "$(transitions)" "review->behavior_review behavior_review->interrogate interrogate->publish" "review -> behavior_review -> interrogate -> publish"
+assert_not_contains "$(transitions)" "behavior_review->publish" "behavior_review does not skip interrogate"
+assert_not_contains "$(transitions)" "behavior_review->ui_review" "no UI scenarios, so no ui_review"
+pass "AC10: with behavior checks only, interrogate runs after behavior_review"
+
+# AC11(#1113): behavior·ui·interrogate가 모두 켜지면 interrogate는 ui_review 뒤에서 정확히 한 번 돈다.
+iq_repo behavior_ui risky
+driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the behavior and screen run is done"
+assert_contains "$(transitions)" "behavior_review->ui_review ui_review->interrogate interrogate->publish" "behavior_review -> ui_review -> interrogate -> publish"
+assert_not_contains "$(transitions)" "behavior_review->interrogate" "interrogate does not run before ui_review"
+assert_eq "1" "$(run_state '[.history[] | select(.to=="interrogate")] | length')" "interrogate runs once"
+pass "AC11: with behavior and UI checks, interrogate runs once after ui_review"
+FAKE_BRIEF_EXTRA="" FAKE_INTERROGATE=""
+
 finish_tests

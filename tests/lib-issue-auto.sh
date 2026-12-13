@@ -23,9 +23,9 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
-# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
-ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
-ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
+# lock을 잡은 프로세스가 죽어 남은 lock만 가져간다 — 기다린 시간으로 가져가면 느린 CI에서 쓰는 중인 lock을 빼앗아 쓰기를 잃는다.
+ia_db_lock() { local o=""; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do o="$(cat "$IA_STUB/issues.lock/pid" 2>/dev/null)"; [[ -z "$o" ]] || kill -0 "$o" 2>/dev/null || rm -rf "$IA_STUB/issues.lock"; sleep 0.01; done; printf '%s\n' "$$" >"$IA_STUB/issues.lock/pid"; }
+ia_db_unlock() { rm -rf "$IA_STUB/issues.lock"; }
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
       | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);'
@@ -240,9 +240,9 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   ia_conf
 }
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
-# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
-ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
-ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
+# lock을 잡은 프로세스가 죽어 남은 lock만 가져간다 — 기다린 시간으로 가져가면 느린 CI에서 쓰는 중인 lock을 빼앗아 쓰기를 잃는다.
+ia_db_lock() { local o=""; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do o="$(cat "$IA_STUB/issues.lock/pid" 2>/dev/null)"; [[ -z "$o" ]] || kill -0 "$o" 2>/dev/null || rm -rf "$IA_STUB/issues.lock"; sleep 0.01; done; printf '%s\n' "$$" >"$IA_STUB/issues.lock/pid"; }
+ia_db_unlock() { rm -rf "$IA_STUB/issues.lock"; }
 ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
   ia_db_lock
   jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
