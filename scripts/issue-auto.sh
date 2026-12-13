@@ -261,6 +261,12 @@ set_label() { # $1=project $2=repo $3=key $4=id $5=state
   err="$(src "$2" set_state "$4" "$5" 2>&1 >/dev/null)" \
     || log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "${err:0:300}" '{state:$s,error:$e}')"
 }
+# 상태 라벨 떼기(#1144, 닫힌 이슈 포함)도 같은 관례다. 지원하지 않는 출처(어댑터 exit 5: command)는 조용히 넘긴다.
+clear_label() { # $1=project $2=repo $3=key $4=id $5=state
+  local err="" rc=0
+  err="$(src "$2" clear_state "$4" "$5" 2>&1 >/dev/null)" || rc=$?
+  (( rc == 0 || rc == 5 )) || log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "${err:0:300}" '{state:$s,error:$e}')"
+}
 # 이슈 닫기도 같은 관례다. 닫기를 지원하지 않는 출처(어댑터 exit 5: Jira·command)는 done 라벨만 남긴다.
 close_issue() { # $1=project $2=repo $3=key $4=id
   local err="" rc=0
@@ -1035,11 +1041,37 @@ resume_lost() { # $1=허용 저장소 rows
     | [.key, .value.project, (.value.worker_pid | tostring)] | join("\u001f")')"
 }
 
+# 시작 직전 재확인(#1144): 큐에 든 뒤 닫혔거나 대상 판정(DECIDE의 허용식: author_id∈HM_ISSUE_AUTO_AUTHORS 또는 <prefix>auto 라벨)이
+# 거짓이 된 이슈를 띄우지 않는다. 출력: open | issue_closed | label_removed | unreadable.
+# status(열림)를 먼저 보고, command 출처(status exit 5)는 열림 확인을 건너뛴다. 그 밖의 실패·fetch 실패는 unreadable.
+issue_gate() { # $1=repo $2=key $3=id
+  local out="" rc=0
+  source_info "$1" || { printf 'unreadable\n'; return 0; }
+  out="$(src "$1" status "$3" 2>/dev/null)" || rc=$?
+  if (( rc == 0 )); then
+    case "$(jq -r '.open | if type == "boolean" then tostring else "" end' <<<"$out" 2>/dev/null)" in
+      false) printf 'issue_closed\n'; return 0 ;;
+      true) ;;
+      *) printf 'unreadable\n'; return 0 ;;
+    esac
+  elif (( rc != 5 )); then
+    printf 'unreadable\n'; return 0
+  fi
+  rc=0
+  out="$(src "$1" fetch "$3" 2>/dev/null)" || rc=$?
+  if (( rc != 0 )) || ! jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1; then printf 'unreadable\n'; return 0; fi
+  jq -r --arg p "$PREFIX" --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" '(.labels // []) as $l
+    | if ((.author_id // "") as $aid | $aid != "" and any($authors[]; . == $aid)) or any($l[]; . == ($p + "auto"))
+      then "open" else "label_removed" end' <<<"$out" 2>/dev/null || printf 'unreadable\n'
+}
+
 # 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
 # 연결 오류 재시도 간격(retry_after)이 아직 지나지 않은 기록도 이벤트 없이 건너뛴다(#1120).
+# 한도 뒤·클레임 전에 이슈를 다시 읽는다(issue_gate): 닫혔거나 대상에서 빠졌으면 skipped를 남기고 큐(기록·queued 라벨)에서 뺀 뒤
+# 다음 후보를 본다. 읽지 못하면 skipped(issue_unreadable)만 남기고 기록은 queued로 두어 다음 회차에 다시 본다.
 # 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
 launch_next() { # $1=허용 저장소 rows [$2=quiet]
-  local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0
+  local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0 id="" gate=""
   # 인증 대기(#1131) 중에는 띄우지 않는다 — skipped는 command_tick 게이트가 회차당 한 번만 남긴다(chain_next도 여기서 멈춘다).
   ! auth_waiting || return 1
   while IFS=$'\037' read -r cand project deps prev; do
@@ -1073,6 +1105,25 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
     log_event "$project" skipped "$key" '{"reason":"auth_expired"}'
     return 1
   fi
+  repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+  id="$(rec_get "$key" | jq -r '.id // "" | tostring')"
+  [[ -n "$id" ]] || id="${key##*#}"
+  gate="$(issue_gate "$repo" "$key" "$id")"
+  case "$gate" in
+    open) ;;
+    issue_closed|label_removed)
+      log_event "$project" skipped "$key" "$(jq -cn --arg r "$gate" '{reason:$r}')"
+      state_update '.issues[$k] = ((.issues[$k] // {}) + {status:"ignored", reason:$r, at:$now} | del(.waiting_on, .wait_reason))' \
+        --arg k "$key" --arg r "$gate" || true
+      clear_label "$project" "$repo" "$key" "$id" queued
+      launch_next "$rows" "$quiet"
+      return
+      ;;
+    *)
+      log_event "$project" skipped "$key" '{"reason":"issue_unreadable"}'
+      return 1
+      ;;
+  esac
   # 다음 회차가 같은 이슈를 또 띄우지 않게 띄우기 전에 working으로 표시한다(worker가 칸을 못 잡으면 queued로 되돌린다).
   # 이어 가는 worker·정기 회차·다른 칸이 같은 후보를 동시에 고를 수 있어 queued일 때만 바꾼다 — 지면 띄우지 않는다.
   # 하루 상한은 이 클레임과 같은 임계 구역에서 모든 칸을 합쳐 다시 본다.

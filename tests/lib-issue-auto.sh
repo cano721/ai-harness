@@ -17,6 +17,8 @@ cat >"$IA_STUB/bin/gh" <<'EOF'
 printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 # gh-hook: 호출 인자를 받는 테스트용 끼움 지점(예: 선행 조회 중 다른 쪽이 기록을 가져가는 경쟁 재현).
 [[ ! -f "$IA_STUB/gh-hook" ]] || bash "$IA_STUB/gh-hook" "$@"
+# gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
+[[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
