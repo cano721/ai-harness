@@ -97,6 +97,14 @@ if jq -e '(.nodes | has("interrogate")) or any(.transitions[]; .from == "interro
   has_transition interrogate publish no_verified_findings
   has_transition interrogate repair verified_findings
   has_transition interrogate user_decision interrogate_unverified_or_limit_reached
+  # behavior_review·ui_review가 있으면 interrogate로 가는 전이도 있어야 한다 — 빠지면 러너가 조용히 interrogate를 건너뛴다(#1113).
+  for iq_from in behavior_review:behavior_verified_interrogate ui_review:ui_verified_interrogate; do
+    jq -e --arg n "${iq_from%%:*}" '.nodes | has($n)' "$graph_path" >/dev/null || continue
+    has_transition "${iq_from%%:*}" interrogate "${iq_from#*:}" || {
+      printf 'invalid interrogate node: %s must lead to interrogate when %s\n' "${iq_from%%:*}" "${iq_from#*:}" >&2
+      exit 1
+    }
+  done
   jq -e '.nodes.interrogate.write == false
     and (.invariants | any(test("interrogate")))
     and ([.transitions[] | select(.to == "interrogate") | .from] | unique | . - ["review", "ui_review", "behavior_review"] | length == 0)
