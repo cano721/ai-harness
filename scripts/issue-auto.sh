@@ -14,7 +14,9 @@
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
 #   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
 #   병합은 auto-merge sweep(호스트 조건)이 한다 — 통과 직후 worker가 그 PR만 바로 sweep하고(#1061), 조건이 아직 안 맞으면 정기 sweep이
-#   이어서 처리한다. 미충족이면 needs-review + 사유 코멘트. 병합되면 verifying으로 바꾸고 tick마다
+#   이어서 처리한다. 미충족이면 needs-review + 사유 코멘트. 런이 PR을 연 뒤 러너 원격 CI 실패(exit 20, state .remote_ci.status failed)로
+#   끝났으면 관문 전에 실패 job만 다시 실행(gh run rerun --failed)하고 결과를 기다린다(#1170, 이슈당 HM_ISSUE_AUTO_CI_RERUN_MAX 기본 1회,
+#   대기 HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES 기본 30분). 통과하면 관문으로, 아니면 needs-review(ci_failed:rerun_<사유>)다. 병합되면 verifying으로 바꾸고 tick마다
 #   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
@@ -104,6 +106,11 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   [[ "${HM_ISSUE_AUTO_BASE_CI_GATE:-1}" != 0 ]] || BASE_CI_GATE=0
   # 관문 내용 충돌 자동 해결(#1151): PR당 러너 sync-base 시도 상한(0이면 시도하지 않고 바로 needs-review).
   CONFLICT_SYNC_MAX="$(int_env HM_ISSUE_AUTO_CONFLICT_SYNC_MAX 2)"
+  # 원격 CI 실패 job 재실행(#1170): 이슈당 누적 상한(0이면 시도하지 않고 바로 needs-review), 결과 대기 상한(분)과 조회 간격(초).
+  CI_RERUN_MAX="$(int_env HM_ISSUE_AUTO_CI_RERUN_MAX 1)"
+  CI_RERUN_WAIT_MIN="$(int_env HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES 30)"
+  CI_RERUN_POLL_SEC="${HM_ISSUE_AUTO_CI_RERUN_POLL_SEC:-30}"
+  [[ "$CI_RERUN_POLL_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] || CI_RERUN_POLL_SEC=30
 }
 derive_limits
 POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
@@ -714,12 +721,13 @@ SMOKE_TIMEOUT_MIN=15
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
 # 결정적 규칙(공백 정규화 일치, covered_by가 비어 있지 않을 때만 충족, done이 아니면 모두 미충족)으로 계산한다.
 # 기준마다 원문 행이 있는지는 driver brief 노드(issue_acceptance_gap)가 승인 전에 강제한다(#828). 판정 규칙을 바꾸면 양쪽을 함께 바꾼다.
-issue_acceptance() { # $1=state.json $2=brief.json → {status, criteria:[{c, met}]}
+# $3(선택)는 러너 status 대신 쓸 값이다 — 원격 CI 실패 job 재실행이 통과하면(#1170) 러너는 그 앞 노드를 모두 통과했으므로 done으로 본다.
+issue_acceptance() { # $1=state.json $2=brief.json [$3=status override] → {status, criteria:[{c, met}]}
   local bf="$2"
   [[ -n "$bf" && -f "$bf" ]] || bf=/dev/null
-  jq -c --slurpfile b "$bf" '
+  jq -c --slurpfile b "$bf" --arg ov "${3:-}" '
     def norm: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
-    (($b[0] // {}).acceptance_map // []) as $map | (.status // "" | tostring) as $st
+    (($b[0] // {}).acceptance_map // []) as $map | (if $ov != "" then $ov else (.status // "" | tostring) end) as $st
     | {status: $st, criteria: [(.issue.acceptance // [])[] | . as $c | norm as $n
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
         | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
@@ -731,12 +739,12 @@ auto_merge() { # auto-merge.sh(테스트는 HM_AUTO_MERGE_CMD)에 인자를 그�
 }
 # 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
 # auto_merge_queued면 worker가 이어서 merge_sweep_now로 그 PR만 바로 sweep한다(#1061).
-merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log
+merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log [$11=수용 기준 대조의 status override]
   local head="" base="" result="improved" acc=""
   head="$(git -C "$3" rev-parse HEAD 2>/dev/null)"
   base="$(git -C "$3" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || base="$7"
   [[ "$5" == 0 ]] || result="runner_exit_$5"
-  acc="$(issue_acceptance "$8" "$9")"
+  acc="$(issue_acceptance "$8" "$9" "${11:-}")"
   auto_merge enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
     --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1
 }
@@ -765,6 +773,9 @@ gate_reason_class() { # $1=reason
   esac
 }
 gate_reason_hint() { # $1=reason → 사람이 볼 것 한 줄
+  case "$1" in
+    ci_failed:rerun_*) echo "원격 CI 실패 job을 자동으로 다시 실행했지만 통과를 확인하지 못했습니다(${1#ci_failed:rerun_}: limit 상한 도달·failed 다시 실패·timeout 대기 초과·unavailable 다시 실행 불가). CI 로그를 확인하세요."; return 0 ;;
+  esac
   case "$(gate_reason_class "$1")" in
     protected_path) echo "보호 경로(${1#protected_path:}) 변경은 자동으로 병합하지 않습니다. 그 변경이 의도된 것인지 확인하세요." ;;
     reviewer_error) echo "독립 리뷰가 판정을 내지 못했습니다(재시도 상한 초과). PR diff를 직접 리뷰하세요." ;;
@@ -1021,6 +1032,48 @@ target_ci_status() { # $1=repo $2=merge commit
   local runs=""
   runs="$(cd "$1" && gh run list --commit "$2" --json status,conclusion 2>/dev/null)" || { echo pending; return; }
   jq -r "$CI_RUNS_JQ" <<<"$runs" 2>/dev/null || echo pending
+}
+# ── 원격 CI 실패 job 재실행(#1170) ──────────────────────────────────────────
+# 런이 PR을 연 뒤 러너 원격 CI 단계가 실패(exit 20, state .remote_ci.status failed)로 끝나면 관문에 넘기기 전에 PR head의 완료된 실행 중
+# failure·timed_out·startup_failure를 gh run rerun --failed로 다시 돌리고(러너 rci_rerun_failed와 같은 규칙), target_ci_status로 결과를 기다린다.
+# 이슈당 누적 HM_ISSUE_AUTO_CI_RERUN_MAX(기본 1)번까지. 0 통과. 1 못 함 — CR_DETAIL(limit·failed·timeout·unavailable), CR_COUNT(누적 횟수).
+CR_DETAIL="" CR_COUNT=0
+ci_rerun_attempt() { # $1=key $2=project $3=repo $4=pr $5=clone $6=로그
+  local n=0 head="" runs="" ids="" id="" st="" deadline=0
+  CR_DETAIL=""
+  n="$(state_q -r --arg k "$1" '.issues[$k].ci_reruns // 0')"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  CR_COUNT="$n"
+  if (( n >= CI_RERUN_MAX )); then CR_DETAIL=limit; return 1; fi
+  CR_COUNT=$((n + 1))
+  state_update '.issues[$key].ci_reruns = ((.issues[$key].ci_reruns // 0) + 1)' --arg key "$1" || true
+  log_event "$2" ci_rerun_started "$1" "$(jq -cn --arg u "$4" --argjson a "$CR_COUNT" --arg id "$RUNNER_ID" \
+    '{pr:$u, attempt:$a} + (if $id == "" then {} else {runner_run:$id} end)')"
+  head="$(git -C "$5" rev-parse HEAD 2>/dev/null)"
+  if [[ -n "$head" ]]; then runs="$(cd "$3" && gh run list --commit "$head" --json databaseId,status,conclusion 2>>"$6")" || runs=""; fi
+  ids="$(jq -r 'if type == "array" then .[] | select((.status // "") == "completed"
+      and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))) | .databaseId // empty else empty end' <<<"$runs" 2>/dev/null)"
+  if [[ -z "$ids" ]]; then CR_DETAIL=unavailable; return 1; fi
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    if ! (cd "$3" && gh run rerun "$id" --failed) >>"$6" 2>&1; then CR_DETAIL=unavailable; return 1; fi
+  done <<<"$ids"
+  printf '원격 CI 실패 job 다시 실행(%s회): %s\n' "$CR_COUNT" "$(printf '%s' "$ids" | tr '\n' ' ')" >>"$6"
+  # 재실행 직후에는 이전 실행 결과가 남아 있을 수 있어 한 간격을 기다린 뒤 조회한다. 대기 상한을 넘기면 timeout.
+  deadline=$((SECONDS + CI_RERUN_WAIT_MIN * 60))
+  while :; do
+    sleep "$CI_RERUN_POLL_SEC"
+    st="$(target_ci_status "$3" "$head")"
+    case "$st" in
+      passed) return 0 ;;
+      failed) CR_DETAIL=failed; return 1 ;;
+    esac
+    if (( SECONDS >= deadline )); then CR_DETAIL=timeout; return 1; fi
+  done
+}
+ci_rerun_text() { # $1=reason $2=pr $3=다시 실행 횟수
+  merge_gate_text "$1" "$2"
+  printf '%s\n' "" "원격 CI 실패 job 다시 실행 ${3}회(상한 ${CI_RERUN_MAX}, HM_ISSUE_AUTO_CI_RERUN_MAX)."
 }
 # 기준 브랜치 CI(#1149): 기준 브랜치의 최신 headSha 실행만 모아 target_ci_status와 같은 규칙으로 판정한다.
 # 출력 "<passed|failed|pending|none>\037<base>\037<head_sha>". 기준을 못 정하거나 조회가 실패하면 pending(막지 않는다).
@@ -1968,6 +2021,7 @@ command_worker() {
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
   local account_home="" auth_tried="" expired_home="" switch_home=""
+  local remote_ci="" gate_rc="" gate_st="" ci_reruns=""
   local -a args=() acct_env=()
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
@@ -2164,11 +2218,12 @@ command_worker() {
     if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && (( COST_OVER )); then budget_hit=1; fi
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
-    # 상태·PR·stale revert 확인 오류·resolution을 jq 한 번으로(#1063).
-    IFS=$'\037' read -r rstatus pr revert_err pub_transient resolution <<<"$(jq -r '[(.status // "" | tostring),
+    # 상태·PR·stale revert 확인 오류·원격 CI 결과(#1170)·resolution을 jq 한 번으로(#1063).
+    IFS=$'\037' read -r rstatus pr revert_err pub_transient remote_ci resolution <<<"$(jq -r '[(.status // "" | tostring),
       (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
       (.publish.revert_check.error? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
       (.publish.transient? == true | tostring),
+      (.remote_ci.status? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
       (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
@@ -2272,9 +2327,21 @@ command_worker() {
         if [[ -n "$csmode" ]]; then
           gate=skipped gate_reason="$cs_reason"
         else
-          # clone을 지우기 전에 판정한다 — 내용 조건과 리뷰는 clone의 객체로, pending 저장소는 원본(repo)으로.
-          gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file")"
-          gate_parse
+          gate_rc="$rc" gate_st=""
+          # 원격 CI 실패(#1170): 실패 job을 다시 실행해 통과하면 관문에 결과 improved·수용 기준 done으로 넘긴다. 못 하면 관문 없이 needs-review.
+          if [[ "$rc" == 20 && "$remote_ci" == failed ]]; then
+            if ci_rerun_attempt "$key" "$project" "$repo" "$pr" "$work_dir" "$log_file"; then
+              gate_rc=0 gate_st="done"
+            else
+              gate=skipped gate_reason="ci_failed:rerun_$CR_DETAIL"
+            fi
+            ci_reruns="$CR_COUNT"
+          fi
+          if [[ -z "$gate" ]]; then
+            # clone을 지우기 전에 판정한다 — 내용 조건과 리뷰는 clone의 객체로, pending 저장소는 원본(repo)으로.
+            gate_res="$(merge_gate "$project" "$repo" "$work_dir" "$pr" "$gate_rc" "$start_utc" "$base" "$st_file" "${RUNNER_DIR:+$RUNNER_DIR/brief.json}" "$log_file" "$gate_st")"
+            gate_parse
+          fi
         fi
         # 내용 충돌(#1151): 러너 sync-base로 풀면 새 head로 다시 판정한다(게이트 독립 리뷰도 새 지문으로 다시 돈다). 못 풀면 conflict_unresolved.
         while [[ "$gate" == skipped ]] && conflict_reason "$gate_reason"; do
@@ -2296,6 +2363,8 @@ command_worker() {
         if [[ "$gate_reason" == conflict_unresolved ]]; then
           post_comment "$project" "$repo" "$key" "$id" "$(conflict_text "$cs_detail" "$CS_SUMMARY")"
           log_event "$project" merge_gate_skipped "$key" "$(jq -cn --arg u "$pr" --arg d "$cs_detail" '{pr:$u, reason:"conflict_unresolved", detail:$d, merge_gate_class:"base_conflict"}')"
+        elif [[ "$gate_reason" == ci_failed:rerun_* ]]; then
+          post_comment "$project" "$repo" "$key" "$id" "$(ci_rerun_text "$gate_reason" "$pr" "$ci_reruns")"
         elif [[ -n "$gate" ]]; then
           post_comment "$project" "$repo" "$key" "$id" "$(merge_gate_text "$gate_reason" "$pr")"
         fi
@@ -2336,12 +2405,13 @@ command_worker() {
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)
       + {conflict_sync:null} + (if $cd == "" then {} else {conflict_detail:$cd} end)
       + (if $gc == "" then {} else {merge_gate_class:$gc} end)
+      + (if $cr == "" then {} else {ci_reruns:($cr | tonumber)} end)
       + (if $nc == "" then {}
          elif $s == "queued" then {net_retries:$nn, retry_after:$ra, net_cause:$nc, run_id:null, clone:null, resume_args:null}
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
-    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" || true
+    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
@@ -2378,7 +2448,8 @@ chain_next() {
   local rows="" key=""
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
-    HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS; do
+    HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS HM_ISSUE_AUTO_CI_RERUN_MAX HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES \
+    HM_ISSUE_AUTO_CI_RERUN_POLL_SEC; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
