@@ -6,12 +6,17 @@ bash 3.2는 큰따옴표로 감싼 명령 치환 "...$(...)" 이 명령 인자�
 변수 대입(x="$(...)")과 [[ ]] 안, 작은따옴표 문자열은 안전하다.
 고치는 법: 안쪽 문자열을 먼저 변수에 담거나(js='...') 작은따옴표로 쓰고 환경변수로 넘긴다.
 
+붙은 멀티바이트(#1167): "$VAR한글" 처럼 $VAR 바로 뒤에 ASCII 가 아닌 글자가 붙으면 bash 3.2 는 그 바이트까지
+변수 이름으로 읽어 set -u 에서 unbound variable 로 죽는다(v0.116.0 릴리스 prepare). 고치는 법: "${VAR}한글".
+줄 전체 주석과 " #" 뒤 꼬리 주석은 보지 않는다.
+
 사용: python3 -I tests/bash32-check.py FILE...   (찾으면 FILE:줄 을 찍고 1로 끝난다)
 """
 import re
 import sys
 
 HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+GLUED = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]")
 ASSIGN_BEFORE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=$")
 
 
@@ -143,13 +148,29 @@ def scan(text):
     return hits
 
 
+def glued(text):
+    """$VAR 바로 뒤에 ASCII 가 아닌 글자가 붙은 줄 번호 목록."""
+    hits = []
+    for ln, raw in enumerate(text.split("\n"), 1):
+        if raw.lstrip().startswith("#"):
+            continue
+        code = re.split(r"[ \t]#", raw, maxsplit=1)[0]
+        if GLUED.search(code):
+            hits.append(ln)
+    return hits
+
+
 def main(paths):
     rc = 0
     for path in paths:
         with open(path, encoding="utf-8", errors="replace") as f:
-            for ln in sorted(set(scan(f.read()))):
-                print(f"{path}:{ln}: bash 3.2가 \"$(... \"{{a, b}}\" ...)\" 안 중괄호를 펼친다 — 안쪽 문자열을 변수·작은따옴표로 옮긴다")
-                rc = 1
+            text = f.read()
+        for ln in sorted(set(scan(text))):
+            print(f"{path}:{ln}: bash 3.2가 \"$(... \"{{a, b}}\" ...)\" 안 중괄호를 펼친다 — 안쪽 문자열을 변수·작은따옴표로 옮긴다")
+            rc = 1
+        for ln in glued(text):
+            print(f"{path}:{ln}: bash 3.2가 $VAR 바로 뒤 멀티바이트 글자까지 변수 이름으로 읽는다 — ${{VAR}}로 감싼다")
+            rc = 1
     return rc
 
 
