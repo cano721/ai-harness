@@ -282,7 +282,7 @@ done
 assert_contains "$(sed -n '1,60p' "$ROOT/scripts/board/agenda.py")" "personal?" "the agenda.py header lists personal in the item format"
 assert_contains "$(sed -n '1,60p' "$ROOT/scripts/board/agenda.py")" "personal.json" "the agenda.py header lists personal.json"
 assert_contains "$(sed -n '1,80p' "$ROOT/scripts/board/board-server.py")" "/agenda/personal" "the server header lists the personal API"
-assert_contains "$(cat "$ROOT"/changelog.d/734-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#734)" "the changelog mentions the issue"
+assert_contains "$(cat "$ROOT"/changelog.d/734-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#734)" "the changelog mentions the issue"
 pass "agenda personal is documented"
 
 finish_tests

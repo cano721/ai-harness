@@ -170,7 +170,7 @@ assert resident_host.HostClient(os.path.join(sys.argv[2], "data"), lambda: None)
 ' || fail "non-Windows platforms keep the resident notice empty"
 pass "non-Windows platforms keep today's resident behavior"
 
-assert_contains "$(cat "$ROOT"/changelog.d/618-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#618)" "changelog entry for #618"
+assert_contains "$(cat "$ROOT"/changelog.d/618-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#618)" "changelog entry for #618"
 pass "changelog entry for the Windows board (#618)"
 
 # #979: .github/workflows/test.yml의 windows job이 windows-latest Git Bash에서 격리 HOME으로 보드를 띄우고(status.json·Windows 판정),
