@@ -170,4 +170,42 @@ cmp -s "$FEATURE_GRAPH" "$ROOT/.ai-harness/workflows/feature-delivery-graph.json
 cmp -s "$BUG_FIX_GRAPH" "$ROOT/.ai-harness/workflows/bug-fix-graph.json" || fail "the generated bug-fix graph copy matches the template"
 pass "A9: the validators check behavior_review and both graphs pass"
 
+# #1153: verified인데 evidence 경로만 증거 폴더에 없으면(파일명 오기·임시 접미어) 같은 노드를 한 번 더 부르고, 틀리면 가까운 실제 파일을 붙여 user_decision으로 보낸다.
+# 앞 블록이 같은 시나리오로 남긴 저장소·런·fake 마커($FAKE_LOG.*)를 지워 새 런으로 시작한다(남은 런이 있으면 start가 그 런을 이어 쓰려 한다).
+br_fresh() { rm -rf "$DRIVER_TMP/repo-$1" "$DRIVER_TMP/runs/repo-$1-"* "$DRIVER_TMP/$1.log."*; }
+start_and_approve behavior_misnamed_once
+assert_eq "2" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a missing evidence path calls behavior_review once more"
+assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "the corrected evidence record ends verified"
+assert_contains "$(br_path)" "behavior_review;publish" "the retried behavior_review goes on to publish"
+assert_file "$(br_run_dir)/behavior-review-0/export/exit_code"
+assert_file "$(br_run_dir)/behavior-review-0/runs-before.txt.sLDH"
+assert_not_file "$(br_run_dir)/behavior-review-0.evidence-feedback"
+BR_RETRY_PROMPT="$(<"$FAKE_LOG.behavior_review.prompt")"
+for item in "runs-before.txt" "runs-before.txt.sLDH" "behavior-probe.sh" "final name" "temporary suffix"; do
+  assert_contains "$BR_RETRY_PROMPT" "$item" "the behavior_review prompt covers: $item"
+done
+br_fresh behavior_fake_evidence
+start_and_approve behavior_fake_evidence
+assert_eq "2" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "evidence that stays missing is retried only once"
+assert_eq "20:user_decision:unverified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "evidence missing after the retry goes to a person"
+assert_contains "$(run_state '.findings | join(";")')" "export/response.body: missing" "the finding names the missing path after the retry"
+assert_contains "$(run_state '.findings | join(";")')" "no file with the same prefix" "the finding says no file shares the prefix"
+br_fresh behavior_ok
+start_and_approve behavior_ok
+assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "complete evidence needs no retry"
+assert_not_file "$(br_run_dir)/behavior-review-0.evidence-feedback"
+br_fresh behavior_misnamed_once
+new_driver_repo behavior_misnamed_once
+jq '.limits.max_behavior_evidence_retries = 0' "$FEATURE_GRAPH" >"$TEST_TMP/behavior-nolimit-graph.json"
+mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
+cp "$TEST_TMP/behavior-nolimit-graph.json" "$DRIVER_REPO/.ai-harness/workflows/feature-delivery-graph.json"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
+driver start --runtime codex --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a graph retry limit of 0 never retries"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "without a retry the missing evidence goes to a person"
+assert_contains "$(run_state '.findings | join(";")')" "runs-before.txt: missing (nearest: runs-before.txt.sLDH)" "the finding names the nearest real file"
+pass "#1153: missing evidence paths are retried within the graph limit, then handed over with the nearest file"
+
 finish_tests
