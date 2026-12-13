@@ -58,7 +58,7 @@ scripts/release-prep.sh --check                                          # 버�
 - git이 필요한 테스트는 `make_repo dir [origin]`을 쓰면 된다 — `$TEST_TMP` 아래에 `user.email test@example.com`·빈 커밋 하나를 갖춘 저장소를 만들고 origin은 선택이다(user 설정·origin을 `.git/config`에 직접 써 git 프로세스를 줄인다. 따옴표가 필요한 주소만 `git remote add`). 원격은 `git init --bare` 로컬 경로. 공용 프로젝트 저장소(`PROJECT_REPO`)가 필요하면 영역 머리에서 `make_project_repo`를 부른다.
 - fixture는 `tests/fixtures/<종류>/`(`claude/`·`codex/` 세션 기록, `driver/` 러너용 가짜 CLI, `ab/` A/B 정답 구현, `discord-hub/` 가짜 Discord 서버(Gateway·REST·webhook 수신기)와 순수 함수 회귀). 실제 사람·회사 식별자 금지.
 - 외부 서비스(GitHub·Bitbucket·LLM)는 호출하지 않는다 — 가짜 실행 파일 디렉토리를 `PATH` 앞에 두는 방식이 기존 관례다(예: 러너 테스트의 `PATH="$ROOT/tests/fixtures/driver:$PATH"`).
-- macOS `/bin/bash` 3.2에서도 돌아야 한다(`tests/core.sh`가 fd 누수 패턴을 검사). 명령 인자인 `"$(... "{a, b}" ...)"`의 안쪽 큰따옴표 문자열에 든 쉼표 중괄호도 3.2가 펼치므로, 안쪽 문자열은 변수나 작은따옴표로 뺀다(`tests/bash32-check.py`가 `--lint`·core 영역에서 검사).
+- macOS `/bin/bash` 3.2에서도 돌아야 한다(`tests/core.sh`가 fd 누수 패턴을 검사). 명령 인자인 `"$(... "{a, b}" ...)"`의 안쪽 큰따옴표 문자열에 든 쉼표 중괄호도 3.2가 펼치므로, 안쪽 문자열은 변수나 작은따옴표로 뺀다. `$VAR` 바로 뒤에 한글 같은 멀티바이트 글자를 붙이면(`"$VAR에"`) 3.2가 그 바이트까지 변수 이름으로 읽어 `set -u`에서 죽으므로 `${VAR}에`로 쓴다(둘 다 `tests/bash32-check.py`가 `--lint`·core 영역에서 검사). CI의 macOS 전체 회귀(`macos`)는 `develop`·`main` push와 `main` 대상 PR에서만 돌고, `develop` 대상 PR은 `/bin/bash -n` 문법 검사(`macos-light`)만 돈다(#1167).
 
 ## 평가(evals)는 별개
 
