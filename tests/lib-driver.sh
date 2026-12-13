@@ -20,6 +20,7 @@ driver() { # args... → DRIVER_RC, DRIVER_OUT
 # 인자를 주면 approve 대신 그 명령·인자를 돌린다(예: resume --accept-ui --reason "…", #926). 답은 DRIVER_TTY_ANSWER(기본 y).
 # 러너에는 테스트용 tty 우회 경로가 없다 — script(BSD/macOS: script -q /dev/null cmd…, util-linux: script -qec "…" /dev/null)로 진짜 pty를 연다.
 # BSD script는 stdin이 끝나면 pty에 EOF를 먼저 흘려 read가 빈 답을 받으므로, approve가 끝날 때까지 stdin을 열어 둔다.
+# shellcheck disable=SC2120  # 인자 없이 부르면 approve를 돈다
 driver_tty_approve() { # [command args...]
   local done_mark="$DRIVER_TMP/tty-approve.done" cmd args=("$@") answer="${DRIVER_TTY_ANSWER:-y}"
   [[ $# -gt 0 ]] || args=(approve)
