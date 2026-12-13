@@ -218,6 +218,7 @@ ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
 ia_starts() { grep -c '^start ' "$IA_STUB/runner.log" || true; }
+ia_launches() { grep -cE '^(start|resume) ' "$IA_STUB/runner.log" || true; } # 새 시작 + 남긴 clone에서 잇기(#1132)
 ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $1(JSON 객체, 예: 라벨 설정)
   jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
 }

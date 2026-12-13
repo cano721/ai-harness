@@ -1485,7 +1485,9 @@ assert_eq 0 "$(ia_ev_count auth_recovered)" "no auth_recovered while the check f
 ia run >/dev/null 2>&1
 assert_eq null "$(jq -c '.auth_wait' "$IA_DATA/issue-auto/state.json")" "a successful check clears auth_wait"
 assert_eq 1 "$(ia_ev_count auth_recovered)" "auth_recovered is logged once"
-assert_eq 2 "$(ia_starts)" "the queue starts in the tick that recovered"
+# 만료로 멈춘 런은 clone을 남기고 requeue_resume으로 되돌아가므로(#1132) 복구된 tick은 새 start 대신 같은 런을 resume한다.
+assert_eq 1 "$(ia_starts)" "the recovered tick does not start a second fresh run"
+assert_eq 1 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the queue resumes the requeued run in the tick that recovered"
 assert_eq needs-review "$(ia_rec 511 .status)" "the recovered run reaches the PR"
 assert_eq 3 "$(ia_auth_calls)" "the recovering tick checked once"
 pass "issue-auto leaves the login wait when the check succeeds"
@@ -1508,7 +1510,9 @@ assert_eq null "$(jq -c '.auth_wait' "$IA_DATA/issue-auto/state.json")" "no auth
 assert_eq 0 "$(ia_auth_calls)" "no login check without a wait"
 ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
 ia run >/dev/null 2>&1
-assert_eq 2 "$(ia_starts)" "the requeued issue starts on the next tick"
+# 만료로 멈춘 런은 clone을 남겨 requeue_resume으로 되돌아가므로(#1132) 다음 tick은 다른 계정으로 같은 런을 resume한다.
+assert_eq 1 "$(ia_starts)" "the requeued issue does not start a second fresh run"
+assert_eq 1 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the requeued issue resumes on the next tick"
 assert_eq "$acct_sub" "$(tail -n 1 "$IA_STUB/runner-config-dir.log")" "the next run gets CLAUDE_CONFIG_DIR of the other account"
 unset CLAUDE_CONFIG_DIR
 pass "issue-auto switches to another valid account instead of waiting"
@@ -1548,7 +1552,7 @@ export CLAUDE_CONFIG_DIR="$acct_main"
 ia_mode '{"exit":1,"status":"incomplete","auth":true}'
 ia_issue 535 alice "" "$ACC"
 for _ in 1 2 3 4 5; do ia run >/dev/null 2>&1; done
-assert_eq 2 "$(ia_starts)" "each server-expired account starts at most once"
+assert_eq 2 "$(ia_launches)" "each server-expired account runs at most once (start, then resume of the requeued run)"
 assert_eq 1 "$(ia_ev_count auth_wait_started)" "the wait is entered once"
 assert_eq 0 "$(ia_ev_count auth_recovered)" "an already-expired account does not release the wait"
 assert_eq 3 "$(ia_ev_count skipped auth_expired)" "later ticks only skip"
