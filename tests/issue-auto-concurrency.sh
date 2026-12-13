@@ -325,4 +325,16 @@ assert_eq 2 "$(ev_count started)" "chain_next does not start the queue during th
 assert_eq 'failed|queued|queued' "$(ia_rec 541 .status)|$(ia_rec 543 .status)|$(ia_rec 544 .status)" "the chain leaves the queue alone"
 pass "issue-auto holds the queue across slots while the login is expired"
 
+# 가짜 이슈 DB(#1166): 테스트의 ia_issue(추가)와 백그라운드 worker가 부르는 가짜 gh issue edit(라벨)가 겹쳐도 이슈가 사라지지 않는다.
+ia_reset
+printf 'harness:working\n' >>"$IA_STUB/gh-labels"
+ia_issue 900 alice "" "$ACC"
+( for _ in $(seq 1 60); do "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working >/dev/null 2>&1; done ) &
+db_edit_pid=$!
+for n in $(seq 901 960); do ia_issue "$n" alice "" "$ACC"; done
+wait "$db_edit_pid"
+assert_eq 61 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when ia_issue and a background gh issue edit overlap"
+assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept"
+pass "the fake issue DB serializes its writers"
+
 finish_tests
