@@ -23,7 +23,8 @@
 # 러너 resume --decide로 넘긴다(작업 clone·같은 lock). 시간이 지났다고 이어 가거나 추천안으로 확정하지 않는다.
 # `<prefix>retry`를 붙이면 failed·needs-info·done 이슈와, 결정 질문 없이 멈춘 needs-decision(러너 exit 20·승인 대기)이 다시 큐에 들어가
 # 새 런을 시작한다(#811, 남은 clone은 지운다). 결정 질문이 열린 needs-decision(waiting_decision이고 런 폴더 decisions.json에 open 결정이
-# 있거나 그 수를 알 수 없음)은 retry로 버리지 않는다(#1121). `<prefix>skip`은 늘 제외한다.
+# 있거나 그 수를 알 수 없음)은 retry로 버리지 않는다(#1121). decisions.json이 없으면 결정 기록이 없는 런으로 보아 retry를 허용한다
+# (기록의 decision_cursor가 없으면 알 수 없음으로 막는다). `<prefix>skip`은 늘 제외한다.
 # 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.

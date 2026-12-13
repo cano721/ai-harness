@@ -939,6 +939,12 @@ ia_t3 311 '{broken'
 ia run >/dev/null 2>&1
 assert_eq 0 "$(ia_starts)" "an unreadable decisions.json blocks retry"
 assert_eq "state:needs-decision" "$(ia_rec 311 .reason)" "the record with an unreadable decisions.json is kept"
+# decisions.json도 decision_cursor도 없으면 열린 결정 여부를 알 수 없다 — 막는다.
+ia_reset
+ia_t3 312 -
+jq '.issues["acme#312"] |= del(.decision_cursor)' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/st" && mv "$TEST_TMP/st" "$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq 0 "$(ia_starts)" "no decisions.json and no decision cursor blocks retry"
 pass "issue-auto retry requeues a needs-decision record without open decisions"
 
 # R4(#811) 제외 라벨(harness:skip)이 붙은 exit 20 needs-decision은 retry가 있어도 큐에 넣지 않는다.
