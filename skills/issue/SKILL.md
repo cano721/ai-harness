@@ -63,7 +63,7 @@ description: 이슈 번호·Jira 키·이슈 URL만으로 프로젝트 그래프
 - `priority_labels`(기본 `["priority:high"]`, 앞일수록 먼저): 큐에서 먼저 꺼낸다. 같은 우선순위 안은 들어온 순서다.
 - `state_labels`(`{<상태>: <라벨>}`): 상태 라벨 이름을 바꾼다(예: `{"working": "in-progress"}`). 지정하지 않은 상태는 `harness:<상태>`다.
 - 선행 작업: GitHub 본문의 `Depends on #N`·`Blocked by #N`(같은 저장소, 대소문자 무관), Jira "is blocked by" 링크가 열려 있으면 queued에 두고 `waiting_on`·`wait_reason`(`waiting_on:#N` 또는 `dependency_unreadable:#N`)을 남긴 채 다음 이슈를 띄운다. 선행이 닫히면 다음 tick에 진행한다.
-- 겹침 미루기(#1150): 실행 중 런(같은 저장소 `working`)이 바꿀 파일(승인된 Brief의 경로, 없으면 지금까지의 diff)과 이슈의 예상 범위(본문의 경로, `area_labels` `{<라벨>: [<경로 접두어>]}`에 맞는 라벨의 영역)가 겹치면 queued에 두고 `wait_reason:"overlap:<run>"`(`skipped overlap:<run>`)를 남긴 채 다음 이슈를 띄운다. 범위를 모르면 막지 않고, 겹치던 런이 끝나면 다시 후보가 된다. 모든 후보가 겹친 tick이 `HM_ISSUE_AUTO_OVERLAP_MAX_TICKS`(기본 3, 0이면 끔)번 이어지면 가장 오래된 이슈를 그대로 시작한다(`overlap_forced`).
+- 겹침 미루기(#1150): 실행 중 런(같은 저장소 `working`)이 바꿀 파일(승인된 Brief의 경로, 없으면 지금까지의 diff, 둘 다 없으면 그 기록의 큐 시절 scope)과 이슈의 예상 범위(본문의 경로, `area_labels` `{<라벨>: [<경로 접두어>]}`에 맞는 라벨의 영역)가 겹치면 queued에 두고 `wait_reason:"overlap:<run>"`(`skipped overlap:<run>`)를 남긴 채 다음 이슈를 띄운다. 범위를 모르면 막지 않고, 겹치던 런이 끝나면 다시 후보가 된다. 모든 후보가 겹친 tick이 `HM_ISSUE_AUTO_OVERLAP_MAX_TICKS`(기본 3, 0이면 끔)번 이어지면 가장 오래된 이슈를 그대로 시작한다(`overlap_forced`).
 - 형식이 틀리면(배열·객체 아님, 빈 문자열·쉼표, 모르는 상태, 겹치는 라벨, 제어 라벨과 같은 이름) 그 저장소는 감시를 멈추고 `source_error`(`invalid_config`)를 남긴다. `issue-auto.sh status`의 `sources`와 `candidates` 첫 줄(`settings`), 보드 '이슈 감시'의 '라벨 설정'이 적용 중인 값을 보여 준다.
 
 ### setup

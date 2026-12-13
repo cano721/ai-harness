@@ -131,6 +131,24 @@ assert_eq 1 "$(ia_ev_count overlap_forced)" "one overlap_forced event"
 assert_eq none "$(overlap_ticks)" "the starvation counter is cleared"
 pass "issue-auto starts the oldest overlapping issue after the starvation limit"
 
+# 시작 직후 런(리뷰 지적): 클레임만 되고 runner_dir·run_id가 아직 없는 working 기록, 그리고 runner_dir는 있지만 Brief 승인 전·diff 없는 런은
+# 기록에 남은 큐 시절 scope로 겹침을 본다 — 같은 회차의 두 번째 칸이 같은 파일을 고치는 이슈를 띄우지 않는다.
+ov_reset
+jq --argjson pid "$$" '.issues["acme#1"] = {project:"acme", id:"1", status:"working", scope:["scripts/issue-auto.sh"], worker_pid:$pid, started_at:"2026-11-01T00:00:00Z"}' \
+  "$IA_ST" >"$IA_ST.tmp" && mv "$IA_ST.tmp" "$IA_ST"
+ia_issue 2 alice "" "$ACC"$'\nscripts/issue-auto.sh' 2026-11-02T00:00:00Z
+ia run >/dev/null 2>&1
+assert_eq 0 "$(starts_of 2)" "a claimed run without runner_dir still blocks an overlapping issue"
+assert_eq 'overlap:acme#1' "$(ia_rec 2 .wait_reason)" "the wait reason names the claimed issue"
+ov_reset
+ov_run R 'Change scripts/issue-auto.sh' unapproved
+jq '.issues["acme#1"].scope = ["scripts/issue-auto.sh"]' "$IA_ST" >"$IA_ST.tmp" && mv "$IA_ST.tmp" "$IA_ST"
+ia_issue 2 alice "" "$ACC"$'\nscripts/issue-auto.sh' 2026-11-02T00:00:00Z
+ia run >/dev/null 2>&1
+assert_eq 0 "$(starts_of 2)" "a run with no approved brief and no diff falls back to its queued scope"
+assert_eq overlap:R "$(ia_rec 2 .wait_reason)" "the fallback names the run"
+pass "issue-auto checks just-started runs against their queued scope"
+
 # AC8 끔: HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=0이면 겹쳐도 지금처럼 시작한다.
 ov_reset 'HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=0'
 ov_run R 'Change scripts/issue-auto.sh'

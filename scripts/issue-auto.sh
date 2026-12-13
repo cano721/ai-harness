@@ -1402,15 +1402,20 @@ run_files() { # $1=runner_dir $2=clone → JSON 배열
     git -c core.quotepath=false -C "$clone" ls-files --others --exclude-standard 2>/dev/null; } | jq -Rsc 'split("\n") | map(select(. != "")) | unique'
 }
 # 호출당 한 번: 허용 저장소의 실행 중 런 → JSON lines {project, run, files}(files 빈 런은 뺀다).
+# Brief·diff로 파일을 못 뽑으면(클레임 직후라 runner_dir·run_id가 아직 없음, 또는 Brief 승인 전이고 diff도 없음) 기록에 남은
+# 큐 시절 scope로 대신한다 — 같은 회차의 다음 칸이 방금 띄운 런과 겹치는 이슈를 띄우지 않게. run은 run_id, 없으면 이슈 키.
 running_files() { # $1=허용 project JSON 배열
-  local run="" project="" dir="" clone="" files=""
-  while IFS=$'\037' read -r project run dir clone; do
-    [[ -n "$run" && -n "$dir" ]] || continue
-    files="$(run_files "$dir" "$clone")"
+  local run="" project="" dir="" clone="" scope="" files=""
+  while IFS=$'\037' read -r project run dir clone scope; do
+    [[ -n "$run" ]] || continue
+    files="[]"
+    [[ -z "$dir" ]] || files="$(run_files "$dir" "$clone")"
+    [[ "$files" != "[]" && -n "$files" ]] || files="${scope:-[]}"
     [[ "$files" == "[]" || -z "$files" ]] || jq -cn --arg p "$project" --arg r "$run" --argjson f "$files" '{project:$p, run:$r, files:$f}'
   done <<<"$(state_q -r --argjson ps "$1" '.issues // {} | to_entries[]
-    | select(.value.status == "working" and ((.value.project // "") | IN($ps[])) and (.value.run_id // "") != "" and (.value.runner_dir // "") != "")
-    | [.value.project, .value.run_id, .value.runner_dir, (.value.clone // "")] | join("\u001f")')"
+    | select(.value.status == "working" and ((.value.project // "") | IN($ps[])))
+    | [.value.project, (if (.value.run_id // "") != "" then .value.run_id else .key end), (.value.runner_dir // ""), (.value.clone // ""),
+       ((.value.scope // []) | tojson)] | join("\u001f")')"
 }
 # 시작 직전 재확인(#1144): 큐에 든 뒤 닫혔거나 대상 판정(DECIDE의 허용식: author_id∈HM_ISSUE_AUTO_AUTHORS 또는 <prefix>auto 라벨)이
 # 거짓이 된 이슈를 띄우지 않는다. 출력: open | issue_closed | label_removed | unreadable.
