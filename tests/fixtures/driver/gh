@@ -48,7 +48,7 @@ fi
 if [[ "${1:-} ${2:-}" == "run list" ]]; then
   printf 'gh run list %s\n' "${*:3}" >>"$FAKE_LOG"
   # 환경 실패 재실행(#1149): ci_env_* 시나리오에서 --commit으로 물으면 실패한 run 하나를 답한다.
-  if [[ "$scenario" == ci_env_* && " $* " == *" --commit "* ]]; then
+  if [[ "$scenario" == *ci_env_* && " $* " == *" --commit "* ]]; then
     echo '[{"databaseId":4242,"status":"completed","conclusion":"failure"}]'; exit 0
   fi
   # FAKE_NO_PR_RUNS=1: pull_request 이벤트 run이 없는 저장소(push 이벤트 CI만 있음).

@@ -231,7 +231,7 @@ assert_contains "$(grep '내보낸' <<<"$IS_COMMENT" | head -n 1)" "미충족" "
 pass "issue run ending at user_decision comments with every criterion unmet"
 
 # 환경 실패 코멘트(#1149): 환경 실패로 user_decision에 선 이슈 런은 결과 코멘트에 원격 CI 실패 원문 절을 넣어 사람이 원인을 바로 본다.
-issue_repo ci_env_always
+issue_repo is_ci_env_always
 as_host_repo github.com/acme/app
 issue_driver start --runtime codex --issue 42
 approve_and_resume

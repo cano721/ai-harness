@@ -76,7 +76,7 @@ assert_contains "$(run_state '[.history[].outcome] | join(",")')" "remote_ci_fai
 assert_contains "$(<"$FAKE_LOG.repair.prompt")" "Do not change CI configuration, workflows, or test infrastructure" "repair forbids working around CI by editing CI configuration"
 pass "a 403 failure that names a changed file goes to repair, not rerun"
 
-new_driver_repo ci_fail_once
+new_driver_repo ci_plain_fail_once
 with_policy pr-only auto
 as_host_repo github.com/acme/app
 driver start --runtime codex --request "add feature"
