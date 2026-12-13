@@ -90,6 +90,7 @@ HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login�
 HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
 HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
+HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
 HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
 HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=2 # 자동 병합 관문이 기준 브랜치 내용 충돌로 탈락시킨 PR을 러너 sync-base로 풀어 보는 PR당 최대 횟수. 넘거나 풀지 못하면 needs-review(conflict_unresolved). 0 = 시도 안 함
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
@@ -362,6 +363,7 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 | `exclude_labels` | `["in-progress","in-review","blocked","needs-human"]` | 문자열 배열, `[]`이면 끔 | 이 라벨이 붙은 이슈는 큐에 넣지 않는다 |
 | `priority_labels` | `["priority:high"]` | 문자열 배열, `[]`이면 우선순위 없음 | 앞일수록 먼저 꺼낸다. 같은 순위 안은 들어온 순서 |
 | `state_labels` | 없음(모두 `<접두어><상태>`) | `{<상태>: <라벨>}` | 상태 라벨 이름 매핑. 지정하지 않은 상태는 `<접두어><상태>` |
+| `area_labels` | 없음 | `{<라벨>: [<경로 접두어>, ...]}` | 이 라벨이 붙은 이슈의 예상 범위(겹침 미루기, `HM_ISSUE_AUTO_OVERLAP_MAX_TICKS`). 매핑이 없으면 라벨은 범위에 아무것도 더하지 않는다. 문자열이 아닌 값은 버린다 |
 
 - 형식: 배열 원소와 매핑 값은 비어 있지 않고 쉼표가 없는 문자열이어야 합니다(`gh --add-label`이 쉼표로 나눕니다). `state_labels`의 키는 8개 상태 중 하나여야 하고, 실효 매핑(지정하지 않은 상태의 `<접두어><상태>` 포함)끼리 겹치거나 제어 라벨(`<접두어>auto`·`skip`·`retry`)과 같으면 안 됩니다. manifest는 `harness-manifest.sh validate`가 `harness.json: issue_source.<키>: <이유>`로 알리고(exit 1), 실행 때는 어댑터가 이긴 설정(개인 로컬이든 manifest든)을 같은 규칙으로 검사해 틀리면 모든 동작을 사유 한 줄과 exit 4로 멈춥니다.
 

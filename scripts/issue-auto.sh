@@ -29,6 +29,9 @@
 # 라벨 설정(#777, manifest·개인 로컬 issue_source): exclude_labels(기본 in-progress·in-review·blocked·needs-human)가 붙은 이슈는
 # 큐에 넣지 않고, priority_labels(기본 priority:high, 앞일수록 먼저)로 큐 순서를 정하고, state_labels로 상태 라벨 이름을 바꾼다.
 # 선행 이슈(어댑터 depends_on)가 열려 있으면 queued에 두고 대기 사유(waiting_on)를 남긴 채 다음 후보를 띄운다.
+# 겹침 미루기(#1150): 실행 중 런의 변경 예정 파일(승인된 Brief의 경로, 없으면 런 clone의 diff)과 대상 이슈의 예상 범위(본문 경로·area_labels)가
+# 겹치면 queued에 두고 wait_reason overlap:<run>을 남긴 채 다음 후보를 띄운다. 모든 후보가 겹친 회차가 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS(기본 3,
+# 0이면 끔)번 이어지면 가장 오래된 후보를 그대로 띄운다(overlap_forced).
 # 대상 판정은 후보의 메타데이터(작성자·라벨)만 쓴다 — 대상이 아닌 이슈의 본문은 읽지 않고, 라벨·코멘트·러너도 부르지 않는다.
 # 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~5)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
 # autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
@@ -94,6 +97,8 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   # 연결 오류 재시도(#1120): 되돌리는 최대 횟수(0이면 끔)와 다음 시도까지 간격(분).
   NET_RETRY_MAX="$(int_env HM_ISSUE_AUTO_NET_RETRY_MAX 3)"
   NET_RETRY_MINUTES="$(int_env HM_ISSUE_AUTO_NET_RETRY_MINUTES 30)"
+  # 겹침 미루기(#1150): 모든 후보가 실행 중 런과 겹쳐 아무것도 못 띄운 회차가 이만큼 이어지면 가장 오래된 후보를 그대로 띄운다. 0이면 끔.
+  OVERLAP_MAX_TICKS="$(int_env HM_ISSUE_AUTO_OVERLAP_MAX_TICKS 3)"
   # 기준 브랜치 CI 게이트(#1149): 0일 때만 끈다. 그 밖의 값은 켬(기본).
   BASE_CI_GATE=1
   [[ "${HM_ISSUE_AUTO_BASE_CI_GATE:-1}" != 0 ]] || BASE_CI_GATE=0
@@ -253,7 +258,9 @@ source_info() {
   (( rc == 0 )) || SRC_ERR="$(src "$1" config 2>&1 >/dev/null | head -c 300)"
   if (( rc == 4 )); then return 2; fi
   (( rc == 0 )) || return 1
-  line="$(jq -r "$IL_JQ"' [(.source // "" | tostring), il_prefix, (.from // "" | tostring), (il_settings | tojson),
+  line="$(jq -r "$IL_JQ"' [(.source // "" | tostring), il_prefix, (.from // "" | tostring),
+    (il_settings + (if (.area_labels | type) == "object" then {area_labels: (.area_labels
+      | with_entries(.value |= [(if type == "array" then .[] else empty end) | strings | select(length > 0)]))} else {} end) | tojson),
     (.repo // "" | if type == "string" and test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$") then . else "" end)] | join("\u001f")' <<<"$cfg" 2>/dev/null)" || return 1
   IFS=$'\037' read -r SRC_KIND PREFIX SRC_FROM SRC_SETTINGS SRC_SLUG <<<"$line"
   [[ -n "$SRC_SETTINGS" ]] || SRC_SETTINGS='{}'
@@ -290,7 +297,17 @@ post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
 }
 
 # ── 대상 판정(메타데이터만) ─────────────────────────────────────────────────────
-# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on)
+# 경로 토큰(#1150): /를 하나 이상 가진 토큰. URL(://)은 먼저 지우고, 백틱·괄호·따옴표·:줄번호·끝 마침표는 토큰 밖이라 떨어진다.
+# 이슈 본문(예상 범위)과 실행 중 런의 승인된 Brief(변경 예정 파일)가 같은 규칙을 쓴다.
+IA_PATHS_JQ='def ia_paths: [tostring | gsub("[A-Za-z][A-Za-z0-9+.-]*://[^\\s]*"; " ")
+    | scan("[A-Za-z0-9._@+-]+/(?:[A-Za-z0-9._@+-]+/?)*") | sub("\\.+$"; "") | ltrimstr("./")
+    | select(contains("/") and (startswith("../") | not) and (test("^[0-9/]+$") | not) and length <= 300)] | unique;'
+# 겹침(#1150): 경로가 같거나 한쪽이 다른 쪽의 경로 구분자 경계 접두어(scripts/ ⊃ scripts/a, scripts/a와 scripts/ab는 겹치지 않음).
+IA_OVERLAP_JQ='def ia_overlap($a; $b): ($a | rtrimstr("/")) as $x | ($b | rtrimstr("/")) as $y
+    | $x == $y or ($y | startswith($x + "/")) or ($x | startswith($y + "/"));'
+# 입력: 어댑터 candidates 배열. 출력: [{key,id,updated,decision,reason,type,url,title,priority}] (+ queue·queued keep은 depends_on·scope)
+# scope(#1150): 본문의 경로 토큰 + area_labels({라벨: [경로 접두어]})에 맞는 라벨의 경로. 빈 배열이면 범위를 모른다. depends_on과 같은 분기라
+# 대상이 아닌 이슈의 본문은 읽지 않는다.
 #   seen(이 갱신 시각은 이미 봤다) · keep(진행 중·종료 상태라 상태를 그대로 둔다) · ignore(대상 아님) · needs-info · queue
 # 순서가 보안 경계다: 작성자·auto 라벨 → skip → 제외 라벨 → 진행 상태 → retry 예외 → 수용 기준. 대상이 아니면 본문(유래 값)을 쓰지 않는다.
 # retryable(#811·#1121): needs-decision 기록이 결정 질문을 기다리지 않으면 retry 라벨로 keep을 건너뛰어 큐로 간다. 기다린다고 보는 경우는
@@ -332,7 +349,9 @@ DECIDE='
       elif (($c.acceptance // []) | length) == 0 then {decision: "needs-info", reason: "no_acceptance"}
       else {decision: "queue", reason: (if $retry then "retry" else "new" end)} end
     | if .decision == "queue" or (.decision == "keep" and $rs == "queued")
-      then . + {depends_on: [($c.depends_on // [])[]? | tostring | select(test("^(#[0-9]+|[A-Za-z][A-Za-z0-9_]*-[0-9]+)$"))]} else . end)'
+      then . + {depends_on: [($c.depends_on // [])[]? | tostring | select(test("^(#[0-9]+|[A-Za-z][A-Za-z0-9_]*-[0-9]+)$"))],
+        scope: (((($c.body // "") | ia_paths) + [$l[] | . as $x | ($area[$x] // [])[]? | strings | select(length > 0)]) | unique | .[0:200])}
+      else . end)'
 STATES="queued working pr-open done needs-info needs-decision needs-review failed"
 # 진행 중 기록 상태: 다시 큐에 넣지 않고 상태를 덮지 않는다. merge-queued·verifying은 자동 병합 관문 뒤 단계(#717)다.
 ACTIVE_JSON='["working","queued","needs-review","needs-decision","merge-queued","verifying"]'
@@ -359,7 +378,8 @@ decide() { # $1=project $2=candidates json → decisions json (source_info가 �
     | [.key, .value.runner_dir, (if (.value.decision_cursor.ids? // null) == [] then "1" else "" end)] | join("\u001f")' <<<"$iss" 2>/dev/null)"
   jq -c --arg proj "$1" --arg p "$PREFIX" --arg states "$STATES" --argjson iss "$iss" --argjson active "$ACTIVE_JSON" \
     --argjson authors "$(list_json "${HM_ISSUE_AUTO_AUTHORS:-}")" --argjson set "$SRC_SETTINGS" --argjson open "$open" \
-    '($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap | '"$DECIDE" <<<"$2"
+    "$IA_PATHS_JQ"'($set.exclude_labels // []) as $excl | ($set.priority_labels // []) as $prio | ($set.state_labels // {}) as $smap
+      | ($set.area_labels // {}) as $area | '"$DECIDE" <<<"$2"
 }
 
 # 커서 이동: 오름차순 페이지의 최대 updated로. 같은 시각만으로 꽉 찼으면(그 초에 100건 이상) 움직이지 않고 stalled.
@@ -407,7 +427,7 @@ scan_repo() { # $1=repo row
             + (if $x.decision == "ignore" and ((($cur.status // "") | IN($active[]) | not) or $x.dequeue == true)
                then {status: "ignored"} else {} end)
             + (if $x.decision == "keep" and ($cur.status // "") == "queued"
-               then {priority_rank: ($x.priority.rank // null), priority_label: ($x.priority.label // null), depends_on: ($x.depends_on // [])}
+               then {priority_rank: ($x.priority.rank // null), priority_label: ($x.priority.label // null), depends_on: ($x.depends_on // []), scope: ($x.scope // [])}
                else {} end)))' \
     --arg p "$project" --argjson n "$next" --argjson d "$decisions" --argjson active "$ACTIVE_JSON" || return 0
   if [[ "$next" == *',"stalled":true}' ]]; then # jq -c 출력의 마지막 키(#1063)
@@ -449,7 +469,7 @@ scan_repo() { # $1=repo row
             runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
             net_retries:null, retry_after:null, net_cause:null, requeue_resume:null}
             + (if $title == "" then {} else {title:$title} end)
-            + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // [])})' \
+            + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // []), scope:(.scope // [])})' \
           --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
           --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
         log_event "$project" queued "$key" "$(jq -c --arg r "$reason" --arg pr "$prev_run" '{reason:$r} + (if $pr == "" then {} else {replaced_run:$pr} end) + .' <<<"$(issue_ref_json "$title" "$url")")"
@@ -1359,6 +1379,44 @@ resume_lost() { # $1=허용 저장소 rows
     | [.key, .value.project, (.value.worker_pid | tostring)] | join("\u001f")')"
 }
 
+# ── 실행 중 런과 겹치는 이슈 미루기(#1150) ───────────────────────────────────
+# 실행 중 런(같은 project, working)의 변경 예정 파일: 승인된 Brief(state.json approval.brief_hash == brief_hash —
+# 러너의 승인 판별과 같은 식)의 .brief·design.reuse·design.new에서 뽑은 경로가 1순위, 없거나 승인 전이면 런 clone의 지금까지 diff
+# (diff_base // start_head 기준 작업 트리 + 미추적 파일). 둘 다 비면 running_files가 그 기록의 큐 시절 scope로 대신한다. 승인 Brief가 있으면 git은 부르지 않는다.
+run_files() { # $1=runner_dir $2=clone → JSON 배열
+  local dir="$1" clone="$2" res="" base=""
+  [[ -f "$dir/state.json" ]] || { printf '[]\n'; return 0; }
+  if [[ -f "$dir/brief.json" ]]; then
+    res="$(jq -cn --slurpfile s "$dir/state.json" --slurpfile b "$dir/brief.json" "$IA_PATHS_JQ"'
+      ($s[0] // {}) as $st | ($b[0] // {}) as $br
+      | (if ($st.brief_hash // "" | tostring) != "" and (($st.approval.brief_hash // "" | tostring) == ($st.brief_hash | tostring))
+         then ([($br.brief // ""), ($br.design.reuse // [])[]?, ($br.design.new // [])[]?] | map(tostring) | join("\n") | ia_paths) else [] end) as $p
+      | if ($p | length) > 0 then $p else ($st.diff_base // $st.start_head // "" | tostring) end' 2>/dev/null)" || res=""
+  else
+    res="$(jq -c '.diff_base // .start_head // "" | tostring' "$dir/state.json" 2>/dev/null)" || res=""
+  fi
+  if [[ "$res" == \[* ]]; then printf '%s\n' "$res"; return 0; fi
+  base="${res#\"}"; base="${base%\"}"
+  if [[ ! "$base" =~ ^[0-9a-f]{7,64}$ || -z "$clone" || ! -d "$clone" ]]; then printf '[]\n'; return 0; fi
+  { git -c core.quotepath=false -C "$clone" diff --name-only "$base" -- 2>/dev/null
+    git -c core.quotepath=false -C "$clone" ls-files --others --exclude-standard 2>/dev/null; } | jq -Rsc 'split("\n") | map(select(. != "")) | unique'
+}
+# 호출당 한 번: 허용 저장소의 실행 중 런 → JSON lines {project, run, files}(files 빈 런은 뺀다).
+# Brief·diff로 파일을 못 뽑으면(클레임 직후라 runner_dir·run_id가 아직 없음, 또는 Brief 승인 전이고 diff도 없음) 기록에 남은
+# 큐 시절 scope로 대신한다 — 같은 회차의 다음 칸이 방금 띄운 런과 겹치는 이슈를 띄우지 않게. run은 run_id, 없으면 이슈 키.
+running_files() { # $1=허용 project JSON 배열
+  local run="" project="" dir="" clone="" scope="" files=""
+  while IFS=$'\037' read -r project run dir clone scope; do
+    [[ -n "$run" ]] || continue
+    files="[]"
+    [[ -z "$dir" ]] || files="$(run_files "$dir" "$clone")"
+    [[ "$files" != "[]" && -n "$files" ]] || files="${scope:-[]}"
+    [[ "$files" == "[]" || -z "$files" ]] || jq -cn --arg p "$project" --arg r "$run" --argjson f "$files" '{project:$p, run:$r, files:$f}'
+  done <<<"$(state_q -r --argjson ps "$1" '.issues // {} | to_entries[]
+    | select(.value.status == "working" and ((.value.project // "") | IN($ps[])))
+    | [.value.project, (if (.value.run_id // "") != "" then .value.run_id else .key end), (.value.runner_dir // ""), (.value.clone // ""),
+       ((.value.scope // []) | tojson)] | join("\u001f")')"
+}
 # 시작 직전 재확인(#1144): 큐에 든 뒤 닫혔거나 대상 판정(DECIDE의 허용식: author_id∈HM_ISSUE_AUTO_AUTHORS 또는 <prefix>auto 라벨)이
 # 거짓이 된 이슈를 띄우지 않는다. 출력: open | issue_closed | label_removed | unreadable.
 # status(열림)를 먼저 보고, command 출처(status exit 5)는 열림 확인을 건너뛴다. 그 밖의 실패·fetch 실패는 unreadable.
@@ -1385,14 +1443,21 @@ issue_gate() { # $1=repo $2=key $3=id
 
 # 큐 순서: [priority_rank(없으면 뒤), queued_at] — 같은 순위 안은 들어온 순서(FIFO). 선행이 열린 기록은 건너뛰고 다음 후보를 본다.
 # 연결 오류 재시도 간격(retry_after)이 아직 지나지 않은 기록도 이벤트 없이 건너뛴다(#1120).
+# 실행 중 런과 예상 범위(scope)가 겹치는 기록도 wait_reason overlap:<run>을 남기고 건너뛴다(#1150, 사유가 바뀔 때만 skipped). scope가 비면
+# 막지 않는다. 후보를 하나도 고르지 못했고 overlap으로 막힌 후보가 있으면 OVERLAP_BLOCKED_KEY·_PROJECT·_RUN에 queued_at이 가장 이른 것을
+# 남긴다(command_tick의 기아 방지가 쓴다). OVERLAP_FORCE에 든 기록은 겹침을 보지 않는다.
 # 한도 뒤·클레임 전에 이슈를 다시 읽는다(issue_gate): 닫혔거나 대상에서 빠졌으면 skipped를 남기고 큐(기록·queued 라벨)에서 뺀 뒤
 # 다음 후보를 본다. 읽지 못하면 skipped(issue_unreadable)만 남기고 기록은 queued로 두어 다음 회차에 다시 본다.
 # 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
+OVERLAP_BLOCKED_KEY="" OVERLAP_BLOCKED_PROJECT="" OVERLAP_BLOCKED_RUN="" OVERLAP_FORCE=""
 launch_next() { # $1=허용 저장소 rows [$2=quiet]
   local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0 id="" gate=""
+  local scope="" qat="" runs="" runs_done="" hit="" b_key="" b_proj="" b_run="" b_at="" ps=""
+  OVERLAP_BLOCKED_KEY="" OVERLAP_BLOCKED_PROJECT="" OVERLAP_BLOCKED_RUN=""
   # 인증 대기(#1131) 중에는 띄우지 않는다 — skipped는 command_tick 게이트가 회차당 한 번만 남긴다(chain_next도 여기서 멈춘다).
   ! auth_waiting || return 1
-  while IFS=$'\037' read -r cand project deps prev; do
+  ps="$(jq -sc 'map(.project)' <<<"$rows")"
+  while IFS=$'\037' read -r cand project deps prev scope qat; do
     [[ -n "$cand" ]] || continue
     repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
     # 기준 브랜치 CI가 깨진 동안 그 project의 새 런은 띄우지 않는다(#1149) — 기록은 queued 그대로, 다음 회차에 다시 본다.
@@ -1406,17 +1471,34 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
         continue
       fi
     fi
+    if (( OVERLAP_MAX_TICKS > 0 )) && [[ "$scope" != "[]" && -n "$scope" && "$cand" != "$OVERLAP_FORCE" ]]; then
+      [[ -n "$runs_done" ]] || { runs="$(running_files "$ps")"; runs_done=1; }
+      hit=""
+      [[ -z "$runs" ]] || hit="$(jq -rn --arg p "$project" --argjson sc "$scope" "$IA_OVERLAP_JQ"'
+        first(inputs | select(.project == $p) | . as $r | select(any($sc[]; . as $a | any($r.files[]; ia_overlap($a; .)))) | .run) // ""' <<<"$runs")"
+      if [[ -n "$hit" ]]; then
+        reason="overlap:$hit"
+        rec_set "$cand" '{waiting_on:null, wait_reason:$r}' --arg r "$reason" || true
+        [[ "$reason" == "$prev" ]] || log_event "$project" skipped "$cand" "$(jq -cn --arg r "$reason" --arg run "$hit" '{reason:$r, run:$run}')"
+        if [[ -z "$b_key" || "$qat" < "$b_at" ]]; then b_key="$cand" b_proj="$project" b_run="$hit" b_at="$qat"; fi
+        continue
+      fi
+    fi
     if [[ -n "$prev" ]]; then
       state_update '.issues[$k] |= del(.waiting_on, .wait_reason)' --arg k "$cand" || true
     fi
     key="$cand"
     break
-  done <<<"$(state_q -r --argjson ps "$(jq -sc 'map(.project)' <<<"$rows")" '[.issues // {} | to_entries[]
+  done <<<"$(state_q -r --argjson ps "$ps" '[.issues // {} | to_entries[]
     | select(.value.status == "queued" and ((.value.project // "") | IN($ps[])))
     | select(((.value.retry_after // "") | fromdateiso8601? // 0) <= now)]
     | sort_by([(.value.priority_rank // 1000000), (.value.queued_at // "")])[]
-    | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // "")] | join("\u001f")')"
-  [[ -n "$key" ]] || return 1
+    | [.key, (.value.project // ""), ((.value.depends_on // []) | tojson), (.value.wait_reason // ""), ((.value.scope // []) | tojson),
+       (.value.queued_at // "")] | join("\u001f")')"
+  if [[ -z "$key" ]]; then
+    OVERLAP_BLOCKED_KEY="$b_key" OVERLAP_BLOCKED_PROJECT="$b_proj" OVERLAP_BLOCKED_RUN="$b_run"
+    return 1
+  fi
   # 시작 전 한도는 상태를 바꾸지 않는다 — 이슈는 queued에 남고 다음 회차에 다시 고른다.
   if (( DAILY_MAX < DAILY_UNLIMITED && $(daily_used) >= DAILY_MAX )); then log_event "$project" skipped "$key" '{"reason":"daily_max"}'; return 1; fi
   if lock_busy; then [[ -n "$quiet" ]] || log_event "$project" skipped "$key" '{"reason":"busy"}'; return 1; fi
@@ -1573,7 +1655,7 @@ command_sync() {
 }
 
 command_tick() {
-  local rows="" row="" free=0 i=0
+  local rows="" row="" free=0 i=0 decided=0
   tick_begin || return 0
   reap_runs
   rows="$TICK_ROWS"
@@ -1598,13 +1680,40 @@ command_tick() {
   fi
   if collect_decisions "$rows"; then
     free=$(( free - 1 ))
-    (( free > 0 )) || return 0
+    (( free > 0 )) || { overlap_starvation "$rows" 1; return 0; }
+    decided=1
   elif (( free == 0 )); then
     launch_next "$rows" || true
     return 0
   fi
   for (( i = 0; i < free; i++ )); do launch_next "$rows" quiet || break; done
+  overlap_starvation "$rows" "$(( i + RESUMED_LOST + decided ))"
   return 0
+}
+
+# 기아 방지(#1150): state.json 최상위 overlap_wait {ticks, since}. 빈 칸이 있는데 후보가 모두 overlap(또는 선행 대기와 overlap)으로 막혀
+# 아무것도 띄우지 못한 회차면 ticks를 1 올린다. 이미 ticks >= HM_ISSUE_AUTO_OVERLAP_MAX_TICKS면 그 회차에 overlap으로 막힌 후보 가운데
+# queued_at이 가장 이른 것을 겹침을 무시하고 띄우고 overlap_forced를 남긴다. 무엇이든 띄웠거나 overlap으로 막힌 후보가 없으면 지운다.
+overlap_starvation() { # $1=허용 저장소 rows $2=이번 회차에 띄운 수
+  local ticks=0 key="$OVERLAP_BLOCKED_KEY" project="$OVERLAP_BLOCKED_PROJECT" run="$OVERLAP_BLOCKED_RUN"
+  if (( $2 > 0 )) || [[ -z "$key" ]]; then
+    ! state_q -e '.overlap_wait != null' >/dev/null 2>&1 || state_update 'del(.overlap_wait)' || true
+    return 0
+  fi
+  ticks="$(state_q -r '.overlap_wait.ticks // 0 | numbers' 2>/dev/null)"
+  [[ "$ticks" =~ ^[0-9]+$ ]] || ticks=0
+  if (( ticks >= OVERLAP_MAX_TICKS )); then
+    OVERLAP_FORCE="$key"
+    if launch_next "$1" quiet; then
+      OVERLAP_FORCE=""
+      log_event "$project" overlap_forced "$key" "$(jq -cn --arg r "$run" --argjson t "$ticks" '{run:$r, ticks:$t}')"
+      state_update 'del(.overlap_wait)' || true
+      return 0
+    fi
+    OVERLAP_FORCE=""
+    return 0
+  fi
+  state_update '.overlap_wait = {ticks: ((.overlap_wait.ticks // 0) + 1), since: (.overlap_wait.since // $now)}' || true
 }
 
 # ── 결정 답 수집(#716) ───────────────────────────────────────────────────────
@@ -2269,7 +2378,7 @@ chain_next() {
   local rows="" key=""
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
-    HM_ISSUE_AUTO_BASE_CI_GATE; do
+    HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
@@ -2443,7 +2552,7 @@ command_status() {
     def opt($k): if (.[$k] // null) == null or .[$k] == [] or .[$k] == "" then {} else {($k): .[$k]} end;
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
     | {config: $cfg, started_today: $today, runner_lock_busy: $lock, runner_slots_busy: $slots,
-       last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources, auth_wait: ($st.auth_wait // null),
+       last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources, auth_wait: ($st.auth_wait // null), overlap_wait: ($st.overlap_wait // null),
        queue: ($all | map(select(.status == "queued")) | sort_by([(.priority_rank // 1000000), (.queued_at // "")])
          | map({key, queued_at, reason} + ref + opt("priority_label") + opt("waiting_on") + opt("wait_reason"))),
        running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone} + ref)),
