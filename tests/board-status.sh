@@ -1231,4 +1231,33 @@ assert_eq "running|현재 노드: deliver" "$(lw_get lw-plain '"\(.state)|\(.det
 assert_eq "blocked|no_activity" "$(lw_get lw-quiet '"\(.state)|\(.stall)"')" "a waiting run with no progress line for over an hour is still no_activity"
 pass "board status shows a usage limit wait as running with the resume time"
 
+# 이슈 감시 로그인 만료 대기(#1131): issue-auto/state.json의 auth_wait가 있으면 로그인 만료 묶음 카드의 '멈춘 대상'에 이슈 감시가 보인다
+# (issue-auto만 대기해도 카드가 뜬다). 대기가 풀려 auth_wait가 없어지면 카드가 내려간다.
+ST_IA="$ST_T/ia-wait-data"
+mkdir -p "$ST_IA/issue-auto"
+st_ia_status() {
+  env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$ST_IA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+    BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh"
+}
+st_ia_mentions() { # 카드 detail이 이슈 감시(issue-auto 또는 이슈 감시)를 가리키는가
+  jq -r '[.[0].detail // "" | (contains("issue-auto") or contains("이슈 감시"))] | .[0]' <<<"$1"
+}
+jq -n --arg s "$(st_ago 5)" '{cursors:{}, issues:{}, auth_wait:{since:$s, home:"/tmp/none/.claude", notified_session:null, checked_tick:null}}' >"$ST_IA/issue-auto/state.json"
+ST_IA_CARD="$(st_ia_status | jq -c '[.items[] | select(.reason == "auth_expired")]')"
+assert_eq "1|needs_human" "$(jq -r 'length' <<<"$ST_IA_CARD")|$(jq -r '.[0].state // ""' <<<"$ST_IA_CARD")" "an issue-auto login wait alone is the expired-login card"
+assert_eq true "$(st_ia_mentions "$ST_IA_CARD")" "the card lists the issue watch among the stopped targets"
+jq -n '{cursors:{}, issues:{}}' >"$ST_IA/issue-auto/state.json"
+assert_eq 0 "$(st_ia_status | jq '[.items[] | select(.reason == "auth_expired")] | length')" "the card is gone once the login wait is cleared"
+pass "board status shows an issue-auto login wait as the expired-login card"
+
+# 같은 로그인 만료로 harvest 실행도 멈춰 있으면 카드는 한 장이고 멈춘 대상에 두 쪽이 모두 보인다.
+mkdir -p "$ST_IA/harvest-auto"
+st_fin 30 ia1 sync failed 1 "$ST_T/logs/auth-1.log" '{"reason": "auth_expired"}' >"$ST_IA/harvest-auto/runs.jsonl"
+jq -n --arg s "$(st_ago 5)" '{cursors:{}, issues:{}, auth_wait:{since:$s, home:"/tmp/none/.claude", notified_session:null, checked_tick:null}}' >"$ST_IA/issue-auto/state.json"
+ST_IA_CARD="$(st_ia_status | jq -c '[.items[] | select(.reason == "auth_expired")]')"
+assert_eq 1 "$(jq -r 'length' <<<"$ST_IA_CARD")" "a harvest expiry and an issue-auto wait are one card"
+assert_contains "$(jq -r '.[0].detail // ""' <<<"$ST_IA_CARD")" "ia1" "the card still lists the harvest target"
+assert_eq true "$(st_ia_mentions "$ST_IA_CARD")" "and the issue watch"
+pass "board status folds an issue-auto login wait into the single expired-login card"
+
 finish_tests
