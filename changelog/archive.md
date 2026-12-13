@@ -2,6 +2,68 @@
 
 `CHANGELOG.md`에서 옮긴 옛 버전 절입니다. 최신 버전부터 적습니다.
 
+## v0.116.0 (2026-12-06)
+### 새 기능
+
+- Orca 없이도 Claude 계정 자동 전환을 쓸 수 있습니다. `scripts/account-local.sh install`로 claude 실행 연결과 상태 표시줄 사용량 기록기를 설치하고, 하네스 설정 > 개인에서 계정을 등록하면 새로 띄운 claude가 선택된 계정으로 뜹니다. 설정·지침·확장은 공유하고 대화 기록·로그인은 계정마다 따로 둡니다. Orca가 있으면 Orca가 우선합니다. (#780)
+- 러너 노드(claude)가 사용량 한도로 끝나면 리셋 시각까지 기다렸다가 같은 노드부터 자동으로 이어 갑니다. 대기 중에는 status·ps·보드에 "사용량 한도 · HH:MM에 이어 감"이 보이고 stop으로 멈출 수 있습니다. 끄려면 `~/.ai-harness/config`에 `HM_RUNNER_LIMIT_RESUME=0`을 둡니다. `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`을 켜면 계정 자동 전환에 등록한 다른 계정 폴더로 그 노드만 먼저 다시 시도합니다. codex 노드는 대상이 아닙니다. (#781)
+- 러너: `workflow-driver.sh ps`로 모든 저장소의 진행 중 런(`--all`이면 끝난 런 포함)을 저장소·노드·경과·마지막 진행 줄·러너 생존과 함께 한 줄씩 본다. `status`는 노드 진입·마지막 활동 경과와 정체 경고(`HM_RUN_QUIET_MINUTES`, 기본 10분)를, `watch --once [--lines N]`은 끝나는 진행 조회를 준다. `merge`·`sync_base`는 기다리는 동안 무엇을 기다리는지 진행 줄에 남긴다. (#809)
+- 조율 세션 상태 표시줄에 진행 중·대기 중인 러너 요약(이슈·노드·경과·마지막 활동)을 붙일 수 있습니다. `scripts/runner-statusline.sh on`으로 켜고 `off`로 원래 상태 표시줄로 돌아갑니다. 기본은 꺼져 있고 handsfree 상태 표시줄과 함께 쓸 수 있으며, 켜면 `refreshInterval`(30초, 이미 있으면 그대로)로 대화가 조용할 때도 갱신됩니다. 요약은 `workflow-driver.sh ps --line`이 만듭니다. (#810)
+
+### 동작 변경
+
+- **호출어 없는 주변 말은 기록에 글자를 남기지 않습니다** — 호출어 오인식을 찾으려고 무시한 말마다 앞머리를 적어, 며칠 켜 두면 주변 대화의 첫마디가 수천 줄 쌓였습니다. 이제 길이만 적고, 호출어와 비슷하게 받아써진 말(부르려다 빗나간 호출)만 앞머리를 남깁니다. 그런 말에는 짧은 소리로 받지 않았음을 알립니다(상태 화면 설정 "빗나간 호출 알림"으로 끕니다). (#807)
+  요약: 기록에는 호출어와 비슷했던 말만 앞머리가 남습니다. 부르려다 빗나가면 낮은 소리가 나니 다시 부르세요.
+- **한 단어 호출어의 변형이 늘었습니다** — 호출어를 "하네스"로 바꾸면 자동으로 채워지는 변형이 3개뿐이었고, 합성 음성 9종 실측에서 놓친 호출의 3분의 2가 "하니스"였습니다. ㅔ가 ㅣ로 받아써지는 모양과 "harness"·"안네스"를 변형에 넣습니다. (#807)
+  요약: 이미 호출어를 바꿔 쓰고 있으면 상태 화면 설정에서 호출어를 다시 저장해 변형을 새로 채우세요.
+
+### 버그 수정
+
+- **핸즈프리가 켜져 있는데 말을 못 듣는 상태를 스스로 고칩니다** — 녹음 프로세스는 살아 있는데 소리가 들어오지 않으면 `handsfree status`는 "켜짐"인 채 아무 반응도 기록도 없었습니다. 프레임이 끊기거나 완전한 무음만 30초(`mic_stall_sec`) 이어지면 녹음을 다시 띄우고 한 번 소리로 알리며, `status`와 상태 화면이 마이크 상태와 마지막으로 소리를 들은 때를 보입니다. (#807)
+  요약: 말해도 반응이 없으면 `handsfree status`의 "마이크" 줄을 보세요. 소리가 오지 않으면 녹음을 저절로 다시 띄웁니다.
+- **플러그인을 업데이트하면 `handsfree start`가 듣기를 새 버전으로 다시 띄웁니다** — 떠 있던 듣기 프로세스가 옛 코드로 계속 돌아 고친 것이 닿지 않았고, `start`는 "이미 듣는 중"으로 끝났습니다. `status`도 이전 설치본으로 실행 중이면 알립니다. (#807)
+  요약: 업데이트 뒤 `handsfree start`를 한 번 실행하면 지금 버전으로 다시 시작합니다. 입력 대상 세션은 그대로입니다.
+- **`handsfree hooks`·`statusline`이 세션이 실제로 읽는 설정 파일을 고칩니다** — `CLAUDE_CONFIG_DIR`로 설정 폴더를 바꿔 쓰는 환경에서 `~/.claude/settings.json`만 고쳐 읽어 주기 훅과 상태 표시줄이 붙지 않았습니다. 이제 그 폴더의 `settings.json`을 고치고 고친 경로를 출력합니다. (#807)
+  요약: 설정 폴더를 여럿 쓰면 쓰는 폴더의 세션에서 `handsfree hooks`·`statusline`을 한 번씩 실행하세요. `~/.claude`에 넣어 둔 것을 걷어 내려면 `CLAUDE_CONFIG_DIR` 없이 `handsfree unhook`을 실행합니다.
+- 계정 자동 전환 뒤 끊긴 세션 재개: 다시 뜨는 중이라 화면에 입력 줄이 없는 세션에는 "이어서 진행해 주세요"와 Enter를 보내지 않고 다음 확인 때 다시 봅니다. 전환 직전 세션을 찾지 못하면 이력에 '세션을 찾지 못함'을 남깁니다. (#818)
+
+## v0.115.0 (2026-12-06)
+### 업데이트 후 해야 할 일
+
+- 기획 저장소는 `/ai-harness:harness-init --sync`로 `product-plan-graph.json`·`/product-plan`을 갱신합니다. (#798)
+
+### 새 기능
+
+- 기획 저장소 manifest `product.node_skills`로 `policy_apply`·`story` 단계가 쓸 스킬을 바꿀 수 있습니다. 그래프 러너가 실행할 때 반영하고, `harness-manifest.sh validate`가 형식을 검사합니다. (#798)
+- 저장소 `.claude-plugin/plugin.json`이 `.claude/commands`(또는 `.claude`)를 플러그인으로 내보내면 `/harness-init`이 하네스 진입점 위치를 묻습니다. manifest `entrypoints.claude: "none"`을 고르면 `.claude/commands` 진입점을 만들지 않고, sync가 그 파일을 drift로 잡지 않으며(이전 생성물은 `entrypoints_disabled`로 정리 제안), AGENTS.md에는 러너 직접 시작 명령이 실립니다 (#799)
+- 하네스 설정 > 개인에서 사용량에 따라 Claude 계정을 자동으로 바꾸고, 전환으로 끊긴 세션에 이어서 하라는 지시를 보낼 수 있습니다. 기본은 꺼져 있습니다. Orca가 주는 활성·비활성 계정 사용량(세션·주간 중 큰 값)으로 판단하고, 턴이 도는 세션은 `claude agents --json`으로 봅니다. (#738)
+
+### 동작 변경
+
+- 기획 그래프(`/product-plan`)의 정책 반영 단계(`policy_apply`)가 기본으로 `/policy-sync` 스킬을 씁니다(이전 `/policy-code-check`). (#798)
+- 하네스 설정 `개인` 탭이 늘 보입니다. Orca가 없으면 계정 자동 전환 섹션에 안내만 보이고 저장되지 않습니다. `/ai-harness:setup`은 Orca가 있으면 계정 자동 전환을 켤 수 있다는 한 줄 안내를 냅니다. (#738)
+
+### 버그 수정
+
+- 워크플로 계약 검사와 러너가 한글 등 ASCII 밖 이름의 경로를 git 이스케이프 없이 원래 경로로 비교한다. 페르소나 쓰기 범위에 비ASCII 폴더를 넣어도 `write_scope_unmatched` 오탐이 나지 않고, 되돌림 검사·화면 변경 감지가 그런 파일을 놓치지 않는다. (#797)
+- 보드: 작업 폴더(worktree)가 지워진 러너는 PR이 있어도 결정 대기·실패·저장소 변경 멈춤 상태로 '할 일'·'막힘'에 남지 않고 '작업 폴더가 지워져 이어 갈 수 없음' 끝난 일로 내려갑니다(PR 링크는 유지). (#801)
+- 무인 러너(issue-auto·자동 harvest·sync·autofix) 안에서 돌린 `tests/run.sh`가 러너의 `HM_HARVEST_RUNNING`·`HM_INTERNAL_SESSION`을 물려받아 automation·autofix·workflow-merge 등 영역이 늘 실패하던 문제를 고쳤다. 테스트 하네스가 시작할 때 이 변수를 비운다. (#805)
+
+## v0.114.0 (2026-12-05)
+### 새 기능
+
+- 이슈 감시 큐: 이슈 소스 설정(`issue_source`)에 `exclude_labels`(기본 in-progress·in-review·blocked·needs-human 제외)·`priority_labels`(기본 priority:high 먼저)·`state_labels`(상태 라벨 이름 매핑)를 추가하고, 본문 `Depends on #N`·`Blocked by #N`과 Jira "is blocked by" 선행 이슈가 닫힐 때까지 기다립니다. `issue-auto.sh status`·`candidates`와 보드 '이슈 감시'가 적용 중인 값과 대기 사유를 보여 줍니다. (#777)
+- **보드 자동 종료 시간을 하네스 설정에서 고를 수 있다** — 하네스 설정 > 하네스 동작에서 보드가 꺼지는 시간을 바꿀 수 있다. 환경변수 없이도 창 앱에 적용된다. (#783)
+- `/ai-harness:setup`에 macOS용 선택 옵션 추가: Gradle 테스트·JavaExec JVM을 headless로 돌리는 전역 init script(`~/.gradle/init.d/ai-harness-headless.gradle`, `GRADLE_USER_HOME` 존중)를 설치·제거한다. 여러 worktree에서 `./gradlew test`를 돌려도 Dock에 Java 아이콘이 쌓이거나 포커스를 뺏기지 않는다. `setup.sh gradle-headless status|install|remove`, 사용자가 고친 사본·직접 둔 파일은 건드리지 않는다. (#787)
+
+### 동작 변경
+
+- 설정이 없어도 `in-progress`·`in-review`·`blocked`·`needs-human` 라벨이 붙은 이슈는 이슈 감시 큐에 들어가지 않습니다. 끄려면 `issue_source.exclude_labels`를 `[]`로 둡니다. (#777)
+
+### 버그 수정
+
+- 무인 동기화가 PR 상태를 읽지 못해 멈출 때 실패 요약(종료 코드, HTTP 코드 또는 curl 오류)을 기록하고, 보드가 HTTP 401/403이면 로그인 확인을, 429·5xx·네트워크 오류면 일시 장애로 안내합니다. 이후 같은 저장소 실행이 다시 돌면 건너뜀 카드를 내립니다. (#776)
+
 ## v0.113.0 (2026-12-05)
 ### 새 기능
 
