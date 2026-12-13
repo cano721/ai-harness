@@ -23,10 +23,10 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
-# 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. 테스트마다 ia_reset이 지우고,
-# 60초 넘게 못 잡으면 실패로 끝난다.
-ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done; }
-ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
+# 남은 lock을 가져가지 않고, 잡은 프로세스(owner의 pid)만 푼다 — 앞 테스트에서 남은 프로세스가 끝나며 남의 lock을 지우면 두 쪽이 함께 쓴다.
+# ia_reset은 lock을 잡고 DB를 비운다(60초 넘게 못 잡으면 지운다). 60초 넘게 못 잡은 쓰기는 실패로 끝난다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done; printf '%s\n' "$$" >"$IA_STUB/issues.lock/owner"; }
+ia_db_unlock() { [[ "$(cat "$IA_STUB/issues.lock/owner" 2>/dev/null)" != "$$" ]] || rm -rf "$IA_STUB/issues.lock"; }
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
       | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);'
@@ -223,7 +223,6 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -rf "$IA_STUB/issues.lock"
   rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
   rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
@@ -231,7 +230,9 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -f "$IA_STUB"/{runner-config-dir.log,auth-check.log,auth-check-ok,homes.json} "$IA_DATA/account-switch.json"
   unset HM_ISSUE_AUTO_AUTH_CHECK_CMD HM_ISSUE_AUTO_HOMES_CMD CLAUDE_CONFIG_DIR
   touch "$IA_STUB/gh.log" "$IA_STUB/runner.log" "$IA_STUB/comments.log" "$IA_STUB/gh-labels"
+  ia_db_lock 2>/dev/null || { rm -rf "$IA_STUB/issues.lock"; ia_db_lock; }
   printf '[]\n' >"$IA_STUB/issues.json"
+  ia_db_unlock
   printf '{}\n' >"$IA_STUB/prs.json"
   mkdir -p "$IA_DATA/issue-auto"
   jq -n --arg c "$CUR0" '{cursors:{acme:$c}, issues:{}}' >"$IA_DATA/issue-auto/state.json"
@@ -241,10 +242,10 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   ia_conf
 }
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
-# 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. 테스트마다 ia_reset이 지우고,
-# 60초 넘게 못 잡으면 실패로 끝난다.
-ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done; }
-ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
+# 남은 lock을 가져가지 않고, 잡은 프로세스(owner의 pid)만 푼다 — 앞 테스트에서 남은 프로세스가 끝나며 남의 lock을 지우면 두 쪽이 함께 쓴다.
+# ia_reset은 lock을 잡고 DB를 비운다(60초 넘게 못 잡으면 지운다). 60초 넘게 못 잡은 쓰기는 실패로 끝난다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done; printf '%s\n' "$$" >"$IA_STUB/issues.lock/owner"; }
+ia_db_unlock() { [[ "$(cat "$IA_STUB/issues.lock/owner" 2>/dev/null)" != "$$" ]] || rm -rf "$IA_STUB/issues.lock"; }
 ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
   ia_db_lock || return 1
   jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
