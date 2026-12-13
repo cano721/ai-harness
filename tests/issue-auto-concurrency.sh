@@ -337,4 +337,14 @@ assert_eq 61 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when ia_iss
 assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept"
 pass "the fake issue DB serializes its writers"
 
+# 남의 lock은 풀지 않는다: 앞 테스트에서 남은 프로세스가 끝나며 부르는 unlock이 지금 쓰는 쪽의 lock을 지우면 두 쪽이 함께 쓴다.
+ia_db_lock
+printf '1\n' >"$IA_STUB/issues.lock/owner"
+ia_db_unlock
+[[ -d "$IA_STUB/issues.lock" ]] || fail "an unlock by a process that does not own the lock leaves it"
+printf '%s\n' "$IA_DB_TOKEN" >"$IA_STUB/issues.lock/owner"
+ia_db_unlock
+[[ ! -d "$IA_STUB/issues.lock" ]] || fail "the owner's unlock removes the lock"
+pass "only the owner releases the fake issue DB lock"
+
 finish_tests
