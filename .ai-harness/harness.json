@@ -182,6 +182,20 @@
     ".ai-harness/workflows/runner-control.md": {
       "content_sha256": "e72437c9ffc66c01b340eac40210b41ed8088393e0f5da68d1b426710247ba49",
       "template_version": "0.127.0"
+    },
+    ".agents/skills/general/SKILL.md": {
+      "content_sha256": "86bcce26861ec7095fd27cb90d74197d055b6252baffccb4570977d2b6dc41d5",
+      "template_version": "0.130.0",
+      "renderer": 1
+    },
+    ".claude/commands/general.md": {
+      "content_sha256": "6b3cc24cbe74e9e98a680ed72dad26e4c85970ae64b8bd60e4e80e4046761e1b",
+      "template_version": "0.130.0",
+      "renderer": 1
+    },
+    ".ai-harness/workflows/general-graph.json": {
+      "content_sha256": "dd94e540ee74ca862c778a92154a1e5bd639140b9a95d9736215acb928ca1cc7",
+      "template_version": "0.130.0"
     }
   },
   "release_policy": {

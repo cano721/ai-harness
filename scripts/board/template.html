@@ -4056,6 +4056,11 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const cursors = Object.entries(D.cursors || {}).filter(([p]) => filter === 'all' || p === filter);
     if (cursors.length) s.append(el('p', 'ds-caption b-line ds-num', `저장소별 확인 위치: ${cursors.map(([p, c]) => `${p} ${c.cursor ? stamp(c.cursor) : '처음'}`).join(' · ')}`));
     for (const [p] of cursors.filter(([, c]) => c.stalled)) s.append(notice('attention', `${p} 저장소의 확인 위치가 같은 시각에 바뀐 이슈 100건에 막혀 앞으로 가지 않습니다. 그 이슈들의 라벨을 정리하면 다음 확인부터 이어 갑니다.`));
+    const prNo = (u) => '#' + String(u).replace(/\/+$/, '').split('/').pop();
+    for (const d of (D.duplicates || []).filter((x) => mine(x.key))) {
+      const prs = [...(d.prs || [])].sort((a, b) => (parseInt(String(a).split('/').pop(), 10) || 0) - (parseInt(String(b).split('/').pop(), 10) || 0));
+      s.append(notice('attention', `${d.title ? `${d.key} ${d.title}` : d.key}에 이슈 감시가 연 열린 PR이 ${prs.length}개입니다: ${prs.map(prNo).join(', ')}. 하나만 남기고 닫으십시오.`));
+    }
     const qbox = el('div', 'ds-rows b-iaqueue'), qh = el('div', 'b-repohead');
     qh.append(el('span', 'ds-label', '대기 큐'), el('span', 'ds-caption ds-num', `${queue.length}건`)); qbox.append(qh);
     for (const q of queue) {

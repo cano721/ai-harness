@@ -88,7 +88,8 @@ assert_eq "$NEW_SUM" "$(cksum <"$(rp_state r-dup-new)")" "the most recent run of
 assert_eq "abandoned:issue_closed" "$(rp_get r-closed '"\(.status):\(.abandoned.reason)"')" "the closed issue run is abandoned once the lookup works"
 pass "an older run of the same issue is closed as superseded by the most recent one"
 
-# R4. 릴리스 런: origin에 태그가 있고 릴리스 PR이 MERGED면 release_published로 닫는다. 태그가 없거나 PR이 열려 있으면 그대로.
+# R4. 릴리스 런: origin에 태그가 있고 릴리스 PR이 MERGED이며 develop 동기화(.release.sync)까지 기록됐으면 release_published로 닫는다.
+# 태그가 없거나 PR이 열려 있거나, 태그 뒤 verify·record·sync 단계에서 멈췄으면(sync 기록 없음) 그대로 — resume으로 마저 끝낸다.
 ia_reset
 REL_ORIGIN="$TEST_TMP/rel-origin.git" REL_REPO="$TEST_TMP/rel-repo"
 git init -q --bare "$REL_ORIGIN"
@@ -96,23 +97,25 @@ make_repo "$REL_REPO" "$REL_ORIGIN"
 git -C "$REL_REPO" tag v1.2.0
 git -C "$REL_REPO" push -q origin HEAD:main v1.2.0 2>/dev/null
 jq -n '{"https://github.com/acme/svc/pull/90": "MERGED", "https://github.com/acme/svc/pull/91": "OPEN"}' >"$IA_STUB/prs.json"
-rel() { # $1=id $2=tag $3=pr — 러너가 start 때 남긴 .origin으로 태그를 본다(worktree가 지워진 실행도)
+rel() { # $1=id $2=tag $3=pr [$4=release 추가 jq] — 러너가 start 때 남긴 .origin으로 태그를 본다(worktree가 지워진 실행도)
   mk_run "$1" user_decision "" ".workflow = \"release\" | .repo = \"$TEST_TMP/gone-worktree\" | .origin = \"$REL_ORIGIN\"
-    | .release = {version: \"x\", tag: \"$2\"} | .publish = {pr_url: \"https://github.com/acme/svc/pull/$3\"}"
+    | .release = ({version: \"x\", tag: \"$2\", sync: {fast_forward: true}} ${4:-}) | .publish = {pr_url: \"https://github.com/acme/svc/pull/$3\"}"
 }
 rel r-rel-ok v1.2.0 90
 rel r-rel-notag v1.3.0 90
 rel r-rel-open v1.2.0 91
+rel r-rel-nosync v1.2.0 90 "| del(.sync)"
 # .origin이 없으면 실행 저장소의 origin으로 본다.
-mk_run r-rel-repo user_decision "" ".workflow = \"release\" | .repo = \"$REL_REPO\" | .release = {version: \"x\", tag: \"v1.2.0\"} | .publish = {pr_url: \"https://github.com/acme/svc/pull/90\"}"
-NOTAG_SUM="$(cksum <"$(rp_state r-rel-notag)")" OPENPR_SUM="$(cksum <"$(rp_state r-rel-open)")"
+mk_run r-rel-repo user_decision "" ".workflow = \"release\" | .repo = \"$REL_REPO\" | .release = {version: \"x\", tag: \"v1.2.0\", sync: {fast_forward: false}} | .publish = {pr_url: \"https://github.com/acme/svc/pull/90\"}"
+NOTAG_SUM="$(cksum <"$(rp_state r-rel-notag)")" OPENPR_SUM="$(cksum <"$(rp_state r-rel-open)")" NOSYNC_SUM="$(cksum <"$(rp_state r-rel-nosync)")"
 ia sync >/dev/null 2>&1 || true
 assert_eq "abandoned:release_published:user_decision" "$(rp_get r-rel-ok '"\(.status):\(.abandoned.reason):\(.abandoned.from_status)"')" "a published release run is abandoned"
 assert_eq "abandoned:release_published" "$(rp_get r-rel-repo '"\(.status):\(.abandoned.reason)"')" "without .origin the run repository's origin is read"
 assert_eq "$NOTAG_SUM" "$(cksum <"$(rp_state r-rel-notag)")" "a release run without its tag on origin is left alone"
 assert_eq "$OPENPR_SUM" "$(cksum <"$(rp_state r-rel-open)")" "a release run whose PR is open is left alone"
+assert_eq "$NOSYNC_SUM" "$(cksum <"$(rp_state r-rel-nosync)")" "a release run stopped before its develop sync is left alone"
 assert_eq 0 "$(rp_graphql)" "release runs need no issue lookup"
-pass "a release run is closed only when its tag is on origin and its PR is merged"
+pass "a release run is closed only when its tag is on origin, its PR is merged and its sync is recorded"
 
 # R5. 꺼져 있으면(HM_ISSUE_AUTO 없음) 정리하지 않는다. 켜진 run(tick) 회차도 정리한다.
 ia_reset

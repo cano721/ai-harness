@@ -361,5 +361,19 @@ if command -v node >/dev/null 2>&1; then
 fi
 pass "board settings show the issue-auto concurrency row"
 
+# DUP(#1132) 같은 이슈에 이슈 감시가 연 열린 PR이 둘 이상이면(duplicate_prs 이벤트) GET /api/issue-auto가 duplicates로 싣고, 이후 duplicate_prs_cleared가
+# 오면 걷는다. 화면은 cursor_stalled 옆에 attention 알림으로 그린다.
+BI_DUP7="https://github.com/acme/svc/pull/7"
+BI_DUP8="https://github.com/acme/svc/pull/8"
+jq -cn --arg d "$BI_TODAY" --arg a "$BI_DUP7" --arg b "$BI_DUP8" '{at:($d + "T01:10:00Z"), event:"duplicate_prs", project:"acme", issue:"acme#51", prs:[$a, $b]}' >>"$BI_DATA/issue-auto/runs.jsonl"
+BI_GET="$(bi_get)"
+assert_eq "1|acme#51|$BI_DUP7,$BI_DUP8" "$(jq -r '.duplicates | if type == "array" then "\(length)|\(.[0].key)|\(.[0].prs | join(","))" else "none" end' <<<"$BI_GET")" "the board lists the issue with duplicate open PRs ($BI_GET)"
+jq -cn --arg d "$BI_TODAY" '{at:($d + "T01:20:00Z"), event:"duplicate_prs_cleared", project:"acme", issue:"acme#51"}' >>"$BI_DATA/issue-auto/runs.jsonl"
+assert_eq "0" "$(bi_get | jq -r '.duplicates | if type == "array" then length else -1 end')" "a cleared event removes the duplicate notice"
+BI_TPL_DUP="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BI_TPL_DUP" "이슈 감시가 연 열린 PR이" "the screen words the duplicate PR notice"
+assert_contains "$BI_TPL_DUP" "하나만 남기고 닫으십시오" "the notice tells what to do"
+pass "board issue-auto view reports duplicate open PRs until they are cleared"
+
 assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
 finish_tests
