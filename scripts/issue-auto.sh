@@ -113,7 +113,7 @@ usage:
   issue-auto.sh runs [--limit N]     # 실행 기록(runs.jsonl)
   issue-auto.sh answer --run <run_id> --decide <ID>=<KEY|답|all=recommended>... [--decided-by <출처>]
                                      # 결정 대기 런에 답한다(보드). 검증 뒤 이슈 코멘트 답과 같은 경로로 resume, 틀리면 exit 2
-  issue-auto.sh notify               # SessionStart 요약: 마지막 알림 뒤의 결정 필요·실패({systemMessage}, 없으면 출력 없음)
+  issue-auto.sh notify               # SessionStart 요약: 마지막 알림 뒤의 결정 필요·실패와 새 인증 대기({systemMessage}, 없으면 출력 없음)
   issue-auto.sh worker <key>         # run이 띄우는 detached worker(직접 부르지 않는다)
 EOF
   exit 2
@@ -1003,12 +1003,99 @@ claim_lost() { # $1=key $2=본 죽은 worker pid
     --arg key "$1" --arg pid "$2" 2>/dev/null
 }
 
+# ── 로그인 만료 인증 대기(#1131) ─────────────────────────────────────────────
+# 런이 auth_expired로 끝나고 유효한 다른 계정이 없으면 state.json 최상위 auth_wait {since, home, notified_session, checked_tick}를 남긴다.
+# 대기 중에는 큐 전체가 LLM 런(resume_lost·결정 답 resume·launch_next·chain_next)을 띄우지 않는다. 회차마다 command_tick이 LLM 없는
+# 로그인 확인(claude auth status, 이음매 HM_ISSUE_AUTO_AUTH_CHECK_CMD)을 한 번 하고, 성공하거나 계정 자동 전환 목록에 유효한 다른 계정이
+# 생기면 대기를 지우고 그 회차부터 띄운다. 회차 안 차단(HM_LLM_TICK_STARTED_AT)만으로는 다음 회차가 같은 큐를 또 띄웠다.
+auth_waiting() { state_q -e '(.auth_wait | type) == "object"' >/dev/null 2>&1; }
+# 계정 home 비교용 실효 경로. 비어 있으면 claude 기본 폴더다.
+default_home() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; }
+# 계정 자동 전환 목록(account_switch.py homes와 같은 JSON 배열 [{name, home, needs_sign_in, usage}]). 묶음 고정 규칙이 있으면 원본 저장소로 거른다.
+account_homes() { # [$1=원본 저장소]
+  local -a cmd=() pin=()
+  if [[ -n "${HM_ISSUE_AUTO_HOMES_CMD:-}" ]]; then
+    read -r -a cmd <<<"$HM_ISSUE_AUTO_HOMES_CMD"; "${cmd[@]}" 2>/dev/null
+    return
+  fi
+  [[ -z "${1:-}" || ! -s "$HM_DATA_DIR/account-pin/groups.tsv" ]] || pin=(--pin-path "$1")
+  python3 "$DIR/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null
+}
+# 계정 자동 전환이 켜져 있을 때만 만료된 home($1)과 이미 만료로 끝난 home($2, 줄 단위) 밖의 재로그인 필요 없는 첫 계정을 낸다.
+# 호스트의 선택(select)은 바꾸지 않는다 — 러너 env CLAUDE_CONFIG_DIR로만 넘긴다(workflow-driver limit_next_account와 같은 출처).
+other_valid_home() { # $1=만료된 home $2=제외 home 목록 [$3=원본 저장소] → home
+  local homes="" pick=""
+  jq -e '.enabled == true' "$HM_DATA_DIR/account-switch.json" >/dev/null 2>&1 || return 1
+  homes="$(account_homes "${3:-}")" || return 1
+  pick="$(jq -rn --arg x "$1" --arg tried "$2" --argjson h "$homes" '($tried | split("\n") | map(select(. != ""))) as $t
+    | first(($h | arrays)[] | select((.home | type) == "string" and .home != "" and .needs_sign_in != true and .home != $x
+        and (.home as $y | $t | index($y) | not)) | .home) // ""' 2>/dev/null)" || return 1
+  [[ -n "$pick" ]] || return 1
+  printf '%s\n' "$pick"
+}
+# 가벼운 로그인 확인(LLM 없음): 대기 home을 CLAUDE_CONFIG_DIR로 주고 실행한다(기본 폴더면 env를 바꾸지 않는다).
+# 종료 코드 0이고 출력 JSON의 loggedIn이 false가 아니면 성공.
+auth_check() { # $1=home
+  local out="" rc=0
+  local -a cmd=(claude auth status) envs=()
+  [[ -z "${HM_ISSUE_AUTO_AUTH_CHECK_CMD:-}" ]] || read -r -a cmd <<<"$HM_ISSUE_AUTO_AUTH_CHECK_CMD"
+  [[ -z "${1:-}" || "$1" == "$HOME/.claude" ]] || envs=("CLAUDE_CONFIG_DIR=$1")
+  out="$(hm_run_with_timeout 30 env ${envs[@]+"${envs[@]}"} "${cmd[@]}" </dev/null 2>/dev/null)" || rc=$?
+  (( rc == 0 )) || return 1
+  ! jq -e 'type == "object" and .loggedIn == false' <<<"$out" >/dev/null 2>&1
+}
+# none → waiting 전환은 state lock 안 비교-교체로 한 번만 일어나고, 그때만 auth_wait_started를 남긴다(같은 대기의 두 번째 만료는 조용하다).
+auth_wait_enter() { # $1=home $2=project $3=key
+  state_update 'if (.auth_wait | type) == "object" then error("waiting")
+    else .auth_wait = {since:$now, home:$h, notified_session:null, checked_tick:null} end' --arg h "$1" 2>/dev/null || return 0
+  log_event "$2" auth_wait_started "$3" "$(jq -cn --arg h "$1" '{home:$h}')"
+}
+# 대기 중인 회차의 시작 게이트. 0이면 대기 유지(이 회차는 LLM 런을 띄우지 않는다, skipped auth_expired 1건), 1이면 대기 없음·방금 풀림.
+auth_wait_hold() { # $1=허용 저장소 rows
+  local rows="$1" home="" project="" row="" repo="" p="" pick="" via="" tried=""
+  auth_waiting || return 1
+  home="$(state_q -r '.auth_wait.home // ""')"
+  # 이번 만료 연쇄에서 이미 만료로 끝난 계정들(기록의 auth_tried). 자격 파일이 남아 needs_sign_in=false여도 서버가 거절한 계정이라 다시 고르지 않는다.
+  tried="$(state_q -r '[.issues[]? | objects | (.auth_tried // [])[]? | strings] | unique | join("\n")')"
+  project="$(jq -r '.project // empty' <<<"$rows" | head -n 1)"
+  if auth_check "$home"; then
+    via=auth_check
+  else
+    # 계정 자동 전환: 저장소마다(묶음 고정) 유효한 다른 계정이 있으면 그 저장소의 queued 기록이 그 계정으로 띄워지게 둔다.
+    while IFS= read -r row; do
+      [[ -n "$row" ]] || continue
+      IFS=$'\037' read -r repo p <<<"$(jq -r '[.repo, .project] | join("\u001f")' <<<"$row")"
+      pick="$(other_valid_home "$home" "$tried" "$repo")" || continue
+      via=account_switch
+      state_update '($t | split("\n") | map(select(. != ""))) as $ts
+        | .issues |= with_entries(if .value.status == "queued" and (.value.project // "") == $p
+          and ((.value.account_home // "") as $y | $y == "" or $y == $h or ($ts | index($y)))
+          then .value.account_home = $a | .value.auth_tried = (((.value.auth_tried // []) + $ts) | unique) else . end)' \
+        --arg p "$p" --arg h "$home" --arg a "$pick" --arg t "$tried" || true
+    done <<<"$rows"
+  fi
+  if [[ -n "$via" ]]; then
+    # 로그인 확인으로 풀렸으면 만료 이력도 지운다(다시 로그인한 계정을 다음 만료 때 후보에서 빼지 않게).
+    if [[ "$via" == auth_check ]]; then
+      state_update 'del(.auth_wait) | .issues |= map_values(if type == "object" then del(.auth_tried) else . end)' || true
+    else
+      state_update 'del(.auth_wait)' || true
+    fi
+    log_event "${project:-issue-auto}" auth_recovered "" "$(jq -cn --arg h "$home" --arg v "$via" '{home:$h, via:$v}')"
+    return 1
+  fi
+  state_update 'if (.auth_wait | type) == "object" then .auth_wait.checked_tick = $now else . end' || true
+  log_event "${project:-issue-auto}" skipped "" '{"reason":"auth_expired","auth_wait":true}'
+  return 0
+}
+
 # 끊긴 worker 이어 가기(#1049): 죽은 worker의 working 기록 중 lost_resumable인 것을 같은 clone에서 resume으로 잇는다(기록당 1회).
 # 시작 전 한도는 launch_next와 같다 — 걸리면 skipped(resume·lost)만 남기고 기록은 그대로 둔다(다음 회차가 다시 본다). 띄운 수는 RESUMED_LOST.
 RESUMED_LOST=0
 resume_lost() { # $1=허용 저장소 rows
   local rows="$1" key="" project="" pid="" why=""
   RESUMED_LOST=0
+  ! auth_waiting || return 0
   while IFS=$'\037' read -r key project pid; do
     [[ -n "$key" ]] || continue
     ! alive "$pid" || continue
@@ -1042,6 +1129,8 @@ resume_lost() { # $1=허용 저장소 rows
 # 띄웠으면 0, 후보가 없거나 한도에 걸려 띄우지 않았으면 1. $2=quiet면 빈 칸이 없어도 busy를 남기지 않는다(회차 안의 두 번째 칸부터).
 launch_next() { # $1=허용 저장소 rows [$2=quiet]
   local rows="$1" quiet="${2:-}" key="" project="" deps="" prev="" repo="" wait="" reason="" refs="" cand="" rc=0
+  # 인증 대기(#1131) 중에는 띄우지 않는다 — skipped는 command_tick 게이트가 회차당 한 번만 남긴다(chain_next도 여기서 멈춘다).
+  ! auth_waiting || return 1
   while IFS=$'\037' read -r cand project deps prev; do
     [[ -n "$cand" ]] || continue
     if [[ "$deps" != "[]" && -n "$deps" ]]; then
@@ -1120,6 +1209,11 @@ command_tick() {
   check_duplicates "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do [[ -z "$row" ]] || scan_repo "$row"; done <<<"$rows"
+  # 인증 대기(#1131): 회차마다 로그인 확인 한 번. 대기가 이어지면 결정 답 코멘트만 모으고(resume은 띄우지 않는다) LLM 런 없이 끝낸다.
+  if auth_wait_hold "$rows"; then
+    collect_decisions "$rows" || true
+    return 0
+  fi
   # 끊긴 worker의 런과 결정 답을 받아 이어 가는 런은 새 런보다 먼저 띄운다. 그다음 회차 시작 때의 빈 칸 수만큼 큐의 새 런을 띄우고,
   # 후보가 없거나 한도에 걸리면 멈춘다. 빈 칸이 없을 때만 skipped busy를 한 번 남긴다(기본 1칸의 기록이 예전과 같다).
   free="$(free_slots)"
@@ -1174,6 +1268,7 @@ collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으�
     [[ -n "$repo" ]] || continue
     # 앞 회차에 모은 답을 lock 때문에 넘기지 못했으면 코멘트를 다시 읽지 않고 그 답으로 띄운다.
     if [[ -n "$pending" && -f "$pending" ]]; then
+      ! auth_waiting || return 0
       lock_busy && { log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'; return 0; }
       launch_resume "$key"
       return 0
@@ -1201,6 +1296,8 @@ collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으�
     jq -r '(.decides[] | "--decide", .), "--decided-by", ("issue:" + (.authors | join(",")))' <<<"$res" >"$file"
     rec_set "$key" '{decision_cursor:$c, resume_args:$f}' --argjson c "$(jq -c .cursor <<<"$res")" --arg f "$file" || continue
     log_event "$project" decision_received "$key" "$(jq -c '{decides, authors}' <<<"$res")"
+    # 인증 대기 중이면 받은 답은 resume_args로 두고 대기가 풀린 회차가 띄운다.
+    ! auth_waiting || return 0
     if lock_busy; then log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'; return 0; fi
     launch_resume "$key"
     return 0
@@ -1213,6 +1310,7 @@ collect_decisions() { # $1=허용 저장소 rows → resume worker를 띄웠으�
 }
 # 결정 답 resume: 라벨은 바꾸지 않는다(러너가 모든 결정이 확정됐을 때만 working으로 바꾼다). 기록만 working으로 두어 다음 회차가 겹치지 않게 한다.
 launch_resume() { # $1=key
+  ! auth_waiting || return 0
   claim_record "$1" needs-decision resume || return 0
   if [[ "${HM_ISSUE_AUTO_FOREGROUND:-0}" == "1" ]]; then
     "$DIR/issue-auto.sh" worker "$1"
@@ -1357,16 +1455,20 @@ command_worker() {
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
-  local -a args=()
+  local account_home="" auth_tried="" expired_home="" switch_home=""
+  local -a args=() acct_env=()
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
   local rec_status=""
   # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
   # 사용량 한도·로그인 만료로 되돌린 런(requeue_resume, #1132): 남긴 clone에서 같은 런을 인자 없이 resume한다.
-  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev requeue <<<"$(jq -r '[(.status // ""),
+  # 계정 전환(#1131): account_home이 있으면 러너를 그 계정 폴더(CLAUDE_CONFIG_DIR)로 띄운다. auth_tried는 이번 만료 연쇄에서 이미 만료로 끝난 계정들.
+  IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev account_home auth_tried requeue <<<"$(jq -r '[(.status // ""),
     (.project | tostring), (.id | tostring), (.type // "feature"), (.resume_args // ""), (.run_id // ""), (.clone // ""),
-    (.runner_dir // ""), (if .lost_resume == true then "1" else "" end), (.net_retries // 0),
+    (.runner_dir // ""), (if .lost_resume == true then "1" else "" end), (.net_retries // 0), (.account_home // ""),
+    ((.auth_tried // []) | map(tostring) | join("\n") | @json),
     (if .requeue_resume == true then "1" else "" end)] | map(tostring) | join("\u001f")' <<<"$rec")"
+  auth_tried="$(jq -r '.' <<<"${auth_tried:-\"\"}" 2>/dev/null)"
   [[ "$net_prev" =~ ^[0-9]{1,9}$ ]] || net_prev=0
   [[ "$rec_status" == working ]] || return 0
   # 같은 기록에 worker가 둘 붙으면(칸이 여러 개일 때) 클레임을 먼저 가져간 쪽만 돈다. 진 쪽은 아무것도 남기지 않고 끝난다.
@@ -1498,8 +1600,9 @@ command_worker() {
     # 동시 실행 1이면 실행 env를 예전 그대로 둔다(#1041).
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
+    [[ -z "$account_home" ]] || acct_env=("CLAUDE_CONFIG_DIR=$account_home")
     (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
-      ${jobs_env[@]+"${jobs_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
+      ${jobs_env[@]+"${jobs_env[@]}"} ${acct_env[@]+"${acct_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
       if [[ -z "$RUNNER_ID" ]]; then
@@ -1554,6 +1657,12 @@ command_worker() {
     next=failed reason="$fail"
   elif [[ -n "$usage" ]]; then
     next=queued reason="$usage"
+    # 로그인 만료(#1131): 계정 자동 전환이 켜져 있고 유효한 다른 계정이 있으면 그 계정으로 다시 띄운다. 없으면 큐 전체를 인증 대기로 둔다.
+    if [[ "$usage" == auth_expired ]]; then
+      expired_home="${account_home:-$(default_home)}"
+      switch_home="$(other_valid_home "$expired_home" "$auth_tried" "$repo")" || switch_home=""
+      [[ -n "$switch_home" ]] || auth_wait_enter "$expired_home" "$project" "$key"
+    fi
   elif (( budget_hit )); then
     next=failed reason="budget_exceeded"
   elif (( timed_out )); then
@@ -1655,6 +1764,9 @@ command_worker() {
       clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
       + (if $rd == "" then {} else {runner_dir:$rd} end)
       + {requeue_resume:(if $s == "queued" and $c != "" then true else null end)}
+      + (if $sw != "" then {account_home:$sw, auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
+         elif $eh != "" then {auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
+         elif ($cur.auth_tried // null) != null then {auth_tried:null} else {} end)
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)
@@ -1662,14 +1774,16 @@ command_worker() {
          elif $s == "queued" then {net_retries:$nn, retry_after:$ra, net_cause:$nc, run_id:null, clone:null, resume_args:null}
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
-    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" || true
+    --arg g "$gate" --arg gr "$gate_reason" --arg b "$base" --arg rst "$rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
+    --arg sw "$switch_home" --arg eh "$expired_home" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
-    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
+    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" --arg sw "$switch_home" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
+      + (if $sw == "" then {} else {account_home:$sw} end)
       + (if $nc == "" then {} elif $ra != "" then {net_cause:$nc, net_retry:$nn, retry_after:$ra} else {net_cause:$nc, net_retries:$nn} end)
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)
@@ -1869,7 +1983,7 @@ command_status() {
     def opt($k): if (.[$k] // null) == null or .[$k] == [] or .[$k] == "" then {} else {($k): .[$k]} end;
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
     | {config: $cfg, started_today: $today, runner_lock_busy: $lock, runner_slots_busy: $slots,
-       last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources,
+       last_tick: ($st.last_tick // null), cost_today_usd: $cost, sources: $sources, auth_wait: ($st.auth_wait // null),
        queue: ($all | map(select(.status == "queued")) | sort_by([(.priority_rank // 1000000), (.queued_at // "")])
          | map({key, queued_at, reason} + ref + opt("priority_label") + opt("waiting_on") + opt("wait_reason"))),
        running: ($all | map(select(.status == "working")) | map({key, action, run_id, started_at, clone} + ref)),
@@ -1944,6 +2058,11 @@ command_answer() {
   { jq -r '.[] | "--decide", .' <<<"$norm"; printf '%s\n' --decided-by "$by"; } >"$file"
   rec_set "$key" '{resume_args:$f}' --arg f "$file" || { find "$file" -delete 2>/dev/null; exit 1; }
   log_event "$project" decision_received "$key" "$(jq -cn --argjson d "$norm" --arg b "$by" '{decides:$d, authors:[$b]}')"
+  # 인증 대기(#1131) 중이면 답만 받아 두고 대기가 풀린 회차가 띄운다.
+  if auth_waiting; then
+    jq -cn '{ok:true, queued:true, auth_wait:true}'
+    return 0
+  fi
   if lock_busy; then
     log_event "$project" skipped "$key" '{"reason":"busy","resume":true}'
     jq -cn '{ok:true, queued:true}'
@@ -1956,8 +2075,21 @@ command_answer() {
 # ── SessionStart 요약(notify) ────────────────────────────────────────────────
 # auto-merge notify처럼 이미 본 줄 수를 기억한다. 그 뒤 기록에 결정 필요·실패가 있을 때만 한 줄을 낸다(이슈 키·제목 최대 5개).
 # 처리 완료 건수와 아직 답을 기다리는 결정 수를 덧붙인다.
+# 인증 대기(#1131)는 같은 대기(since)에 한 번만 알린다 — 알린 표시(auth_wait.notified_session)를 state lock 안 비교-교체로 남긴 쪽만 낸다.
 command_notify() {
-  local marker="$IA_DIR/notified_lines" seen=0 total=0 msg="" st=""
+  local marker="$IA_DIR/notified_lines" seen=0 total=0 msg="" st="" wait_msg="" since=""
+  if state_q -e '(.auth_wait | type) == "object" and (.auth_wait.notified_session // null) == null' >/dev/null 2>&1 \
+    && state_update 'if (.auth_wait | type) == "object" and (.auth_wait.notified_session // null) == null then .auth_wait.notified_session = $now
+      else error("told") end' 2>/dev/null; then
+    since="$(state_q -r '.auth_wait.since // ""')"
+    wait_msg="ai-harness 이슈 감시: 로그인이 만료돼 큐 전체가 인증 대기 중입니다${since:+(${since}부터)}. 터미널에서 claude auth login으로 다시 로그인하면(무인 실행용은 claude setup-token + CLAUDE_CODE_OAUTH_TOKEN) 다음 회차가 확인하고 이어 갑니다"
+  fi
+  notify_runs
+  if [[ -n "$wait_msg" && -n "$msg" ]]; then msg="$wait_msg"$'\n'"$msg"; elif [[ -n "$wait_msg" ]]; then msg="$wait_msg"; fi
+  [[ -z "$msg" ]] || jq -cn --arg m "$msg" '{systemMessage:$m}'
+  return 0
+}
+notify_runs() { # command_notify의 실행 기록 요약 → msg (마지막 알림 뒤의 결정 필요·실패가 없으면 빈 값)
   [[ -f "$RUNS_FILE" ]] || return 0
   seen="$(cat "$marker" 2>/dev/null || echo 0)"; [[ "$seen" =~ ^[0-9]+$ ]] || seen=0
   total="$(wc -l <"$RUNS_FILE" | tr -d ' ')"
@@ -1979,10 +2111,8 @@ command_notify() {
           (if ($fail | length) > 0 then "실패 \($fail | length)건(\($fail | few))" else empty end),
           (if ($done | length) > 0 then "처리 완료 \($done | length)건" else empty end)] | join(", "))
         + (if $wait > 0 then ". 답을 기다리는 결정 \($wait)건 — 보드 작업 현황의 결정 버튼이나 이슈 코멘트(/harness <ID> <답>)로 답하세요" else "" end)
-      end' 2>/dev/null)" || return 0
+      end' 2>/dev/null)" || { msg=""; return 0; }
   mkdir -p "$IA_DIR" && printf '%s\n' "$total" >"$marker"
-  [[ -z "$msg" ]] || jq -cn --arg m "$msg" '{systemMessage:$m}'
-  return 0
 }
 
 TICK_STARTED=""

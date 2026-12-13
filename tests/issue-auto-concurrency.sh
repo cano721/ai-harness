@@ -287,4 +287,42 @@ assert_eq 1 "$(ev_count finished network_retry acme#41)" "finished records the n
 assert_eq 0 "$(find "$HM_AUTO_WORKTREE_DIR" -maxdepth 1 -type d -name 'issue-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "a requeued clone failure leaves no work dir"
 pass "issue-auto requeues a clone failure as a network retry"
 
+state_is() { jq -e "$1" "$IA_ST" >/dev/null 2>&1; } # state.json에 jq 식을 적용해 true인가
+
+# AW(#1131) 로그인 만료 대기 + 동시 2칸: 한 칸이 만료로 끝나 auth_wait가 생기면 다음 tick은 빈 칸이 있어도 skipped auth_expired 1건(칸 수와 무관)·
+# 로그인 확인 1회로 끝내고 큐를 띄우지 않는다. 다른 칸이 만료가 아닌 이유로 끝나 chain_next가 불려도 큐의 다음 이슈를 띄우지 않는다.
+ia_reset
+ia_auth_seam
+ia_conf 'HM_ISSUE_AUTO_CONCURRENCY=2'
+ia_mode '{"hang":true}'
+ia_issue 541 alice "" "$ACC" "2026-11-02T00:00:00Z"
+IA_FOREGROUND=0 ia run >/dev/null 2>&1
+wait_for "the first run holds running.lock" lock_alive running.lock
+wait_for "the first run records started" started_is 1
+wait_for "the claim mark is cleared after started" pending_cleared 541
+runner_up() { [[ -n "$(ls "$IA_STUB/runs" 2>/dev/null)" ]]; } # 러너가 모드를 읽고 실행 디렉토리를 만들었다
+wait_for "the first runner has read its mode" runner_up
+first_pid="$(jq -r '.issues["acme#541"].worker_pid' "$IA_ST")"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia_issue 542 alice "" "$ACC" "2026-11-02T00:00:05Z"
+ia_issue 543 alice "" "$ACC" "2026-11-02T00:00:09Z"
+ia_issue 544 alice "" "$ACC" "2026-11-02T00:00:10Z"
+IA_FOREGROUND=0 ia run >/dev/null 2>&1
+wait_for "the second run ends with an expired login and is requeued" state_is '.issues["acme#542"].reason == "auth_expired" and .issues["acme#542"].status == "queued"'
+checks0="$(ia_auth_calls)"
+IA_FOREGROUND=0 ia run >/dev/null 2>&1
+# 클레임(working 표시)은 tick 안에서 동기로 일어난다 — nohup worker의 started 이벤트를 기다리지 않고 기록으로 본다.
+assert_eq 'queued|queued|queued' "$(ia_rec 542 .status)|$(ia_rec 543 .status)|$(ia_rec 544 .status)" "the expired issue and the queue stay queued during the wait"
+assert_eq 2 "$(ev_count started)" "a free slot does not start the queue during the wait"
+assert_eq 1 "$(ev_count skipped auth_expired)" "one skipped auth_expired for a tick with two queued issues"
+assert_eq "$((checks0 + 1))" "$(ia_auth_calls)" "one login check for the tick"
+# 첫 칸을 멈추면(runner exit 30 → failed, 큐로 되돌리지 않음) chain_next가 불리지만 대기 중이라 다음 이슈를 띄우지 않는다.
+touch "$IA_STUB/stop-requested"
+for _ in $(seq 1 300); do kill -0 "$first_pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$first_pid" 2>/dev/null && fail "the stopped worker exits"
+wait_for "every run is done" idle
+assert_eq 2 "$(ev_count started)" "chain_next does not start the queue during the wait"
+assert_eq 'failed|queued|queued' "$(ia_rec 541 .status)|$(ia_rec 543 .status)|$(ia_rec 544 .status)" "the chain leaves the queue alone"
+pass "issue-auto holds the queue across slots while the login is expired"
+
 finish_tests

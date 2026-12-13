@@ -217,8 +217,13 @@ jq -Rcn --arg ok "$last_ok" --arg since "$since" '[inputs | fromjson? | objects
   fi
   jq -c '{kind: "autofix", project, at, log, reason_key: "auth_expired"}' <<<"$row"
 done | jq -s . > "$tmp/af-auth.json"
-jq --arg ok "$last_ok" --slurpfile af "$tmp/af-auth.json" '
-  ([.[] | select(.reason_key == "auth_expired" and .at > $ok)] + $af[0]) as $live
+# 이슈 감시는 로그인 만료 뒤 큐 전체가 인증 대기(issue-auto/state.json .auth_wait)에 든다(#1131). 대기가 있는 동안만 멈춘 대상에 넣는다 —
+# 대기는 issue-auto가 로그인을 확인하고 풀므로 다른 무인 실행의 성공(last_ok)과 상관없다.
+jq -c '[.auth_wait // empty | select(type == "object") | {kind: "issue-auto", project: "이슈 감시", at: (.since // ""), log: null}]' \
+  "$DATA/issue-auto/state.json" 2>/dev/null > "$tmp/ia-auth.json" || echo '[]' > "$tmp/ia-auth.json"
+[ -s "$tmp/ia-auth.json" ] || echo '[]' > "$tmp/ia-auth.json"
+jq --arg ok "$last_ok" --slurpfile af "$tmp/af-auth.json" --slurpfile ia "$tmp/ia-auth.json" '
+  ([.[] | select(.reason_key == "auth_expired" and .at > $ok)] + $af[0] + $ia[0]) as $live
   | [.[] | select(.reason_key != "auth_expired")]
     + (if ($live | length) == 0 then [] else [{
         kind: "schedule", project: "무인 실행", state: "needs_human", at: ($live | map(.at) | max),
