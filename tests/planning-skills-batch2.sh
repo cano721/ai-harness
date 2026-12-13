@@ -143,7 +143,7 @@ for s in sys.argv[2].split():
 pass "board guide lists the second-batch planning skills (#767)"
 
 # CHANGELOG(#767): 릴리스 전에는 조각, 릴리스 뒤에는 CHANGELOG.md에 항목이 있다.
-assert_contains "$(cat "$ROOT"/changelog.d/767-*.md "$ROOT/CHANGELOG.md" 2>/dev/null)" "(#767)" "changelog entry for #767"
+assert_contains "$(cat "$ROOT"/changelog.d/767-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#767)" "changelog entry for #767"
 pass "changelog entry for the second-batch planning skills (#767)"
 
 # prototype-kit 표면(#1033): 표면·메뉴 출처는 manifest surfaces를 팀 규칙보다 먼저 보고, 틀은 tokens_mode·package,

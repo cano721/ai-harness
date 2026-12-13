@@ -566,6 +566,28 @@ rc=0; is_run create "t" "$TEST_TMP/no-such-body.md" >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "create needs a readable body file"
 pass "create opens an issue labeled for the watch queue"
 
+# clear_state(#1144): 그 상태 라벨만 뗀다(닫힌 이슈에도). 뗄 라벨이 없으면 changed false, command 출처는 exit 5, 인자 없으면 usage와 exit 2.
+jq '.state="CLOSED" | .labels=[{name:"bug"},{name:"harness:queued"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-closed-queued.json"
+is_reset_logs
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-closed-queued.json" is_run clear_state 42 queued 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "clear_state on a closed issue exits 0"
+assert_contains "$(cat "$IS_STUB/gh.log")" "--remove-label harness:queued" "clear_state removes the queued label"
+assert_eq 0 "$(grep -c -- '--add-label' "$IS_STUB/gh.log" || true)" "clear_state adds no label"
+assert_eq true "$(jq -r .changed <<<"$out" 2>/dev/null)" "clear_state reports changed"
+jq '.labels=[{name:"bug"}]' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-no-queued.json"
+is_reset_logs
+rc=0; out="$(IS_GH_VIEW="$TEST_TMP/gh-no-queued.json" is_run clear_state 42 queued 2>/dev/null)" || rc=$?
+assert_eq 0 "$rc" "clear_state without the label exits 0"
+assert_eq false "$(jq -r .changed <<<"$out" 2>/dev/null)" "clear_state without the label reports changed false"
+assert_eq 0 "$(grep -c '^issue edit' "$IS_STUB/gh.log" || true)" "clear_state without the label makes no edit"
+is_local '{"source":"command","command":"tracker.sh"}'
+rc=0; is_run clear_state 7 queued >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "command source cannot clear_state"
+is_local_rm
+rc=0; err="$(is_run clear_state 2>&1 >/dev/null)" || rc=$?
+assert_eq 2 "$rc" "clear_state without arguments"
+assert_contains "$err" "issue-source.sh clear_state <ref> <state>" "usage lists clear_state"
+pass "issue-source clear_state"
 
 # states(#1124): 여러 GitHub 이슈의 열림·닫힘을 저장소별 alias로 묶은 gh api graphql 한 번으로 읽는다.
 # gh 실패·GraphQL 오류는 3, GitHub이 아닌 ref는 gh를 부르지 않고 5, 인자 없음은 2.

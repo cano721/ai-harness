@@ -463,3 +463,105 @@ chmod +x "$MS_DIR/bin/gh"
 assert_contains "$(cat "$MS_DIR/calls")" "-X PATCH repos/example/repo/milestones/101" "milestone on a later page is closed"
 assert_eq "0" "$(grep -c -- '-X POST' "$MS_DIR/calls")" "existing next milestone on a later page is not opened again"
 pass "release-milestone reads every page of milestones"
+
+# CHANGELOG 보관본(#1039): 실제 저장소의 본문은 80KB 이하이고 버전 절이 남아 있으며(harness-init 릴리스 방식 감지 근거),
+# 본문과 보관본 changelog/archive.md에 같은 버전이 두 번 나오지 않는다. 옛 절은 보관본에서 꺼낼 수 있다.
+assert_eq "true" "$([[ "$(wc -c <"$ROOT/CHANGELOG.md" | tr -d ' ')" -le 80000 ]] && echo true || echo false)" "the shipped CHANGELOG.md stays within 80000 bytes"
+grep -q '^## v[0-9]' "$ROOT/CHANGELOG.md" || fail "the shipped CHANGELOG.md keeps at least one version section"
+assert_file "$ROOT/changelog/archive.md"
+assert_eq "" "$(cat "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" | grep -o '^## v[0-9][0-9.]*' | sort | uniq -d)" "no version appears in both the body and the archive"
+assert_eq "1" "$(grep -c '^## 이전 버전$' "$ROOT/CHANGELOG.md")" "the body ends with the archive link heading"
+assert_contains "$(<"$ROOT/CHANGELOG.md")" "[changelog/archive.md](changelog/archive.md)" "the body links the archive"
+"$ROOT/scripts/changelog-section.sh" 0.17.0 >/dev/null || fail "an archived version section is found through changelog-section.sh"
+pass "the shipped changelog is split into a small body and changelog/archive.md (#1039)"
+
+# 보관본 fixture: 버전 절 세 개(최신 v1.2.3), 조각 하나. HM_CHANGELOG_MAX_BYTES를 작게 줘서 자동 이동을 본다.
+make_archive_fixture() {
+  local dir="$1"
+  make_fragment_fixture "$dir"
+  cat >"$dir/CHANGELOG.md" <<'DOC'
+# Changelog
+
+머리말.
+
+## Unreleased
+
+## v1.2.3 (2026-01-03)
+### 새 기능
+
+- 셋째 릴리스. (#3)
+
+## v1.2.2 (2026-01-02)
+### 버그 수정
+
+- 둘째 릴리스. (#2)
+
+## v1.2.1 (2026-01-01)
+### 새 기능
+
+- 첫째 릴리스. (#1)
+DOC
+  printf '### 새 기능\n\n- 새 기능 하나. (#9)\n' >"$dir/changelog.d/9-new.md"
+}
+archive_versions() { awk '/^## v/{f=1} /^## 이전 버전/{f=0} f' "$1/CHANGELOG.md"; [[ ! -f "$1/changelog/archive.md" ]] || awk '/^## v/{f=1} f' "$1/changelog/archive.md"; }
+
+# (b)(a) 보관본이 없을 때 상한을 넘으면 가장 오래된 절부터 옮기고, 보관본 머리와 본문 꼬리 링크를 만든다.
+# 옮긴 절은 바이트 그대로라 본문 버전 절 + 보관본 버전 절이 옮기기 전과 같다. 최신 절은 본문에 남는다.
+ARCH_EXPECT="$TEST_TMP/release-archive-expect"
+make_archive_fixture "$ARCH_EXPECT"
+HM_CHANGELOG_MAX_BYTES=100000000 "$ROOT/scripts/release-prep.sh" 1.3.0 --date 2026-02-02 --root "$ARCH_EXPECT" >/dev/null 2>&1 || fail "release-prep without a move"
+assert_not_file "$ARCH_EXPECT/changelog/archive.md"
+# 상한 = v1.2.2 앞까지 + 꼬리: v1.2.1만 옮겨서는 넘고, v1.2.2까지 옮기면 딱 맞는다.
+ARCH_LIMIT=$(( $(awk '/^## v1\.2\.2 /{exit} {print}' "$ARCH_EXPECT/CHANGELOG.md" | wc -c | tr -d ' ') + $(printf '## 이전 버전\n\n더 오래된 버전 절은 [changelog/archive.md](changelog/archive.md)에 있습니다.\n' | wc -c | tr -d ' ') ))
+ARCH="$TEST_TMP/release-archive"
+make_archive_fixture "$ARCH"
+HM_CHANGELOG_MAX_BYTES="$ARCH_LIMIT" "$ROOT/scripts/release-prep.sh" 1.3.0 --date 2026-02-02 --root "$ARCH" >/dev/null 2>&1 || fail "release-prep moves old sections to the archive"
+assert_file "$ARCH/changelog/archive.md"
+assert_eq "true" "$([[ "$(wc -c <"$ARCH/CHANGELOG.md" | tr -d ' ')" -le "$ARCH_LIMIT" ]] && echo true || echo false)" "the body is within the limit after the move"
+assert_eq "# Changelog archive" "$(head -1 "$ARCH/changelog/archive.md")" "the new archive starts with its heading"
+assert_eq "## v1.3.0 (2026-02-02)|## v1.2.3 (2026-01-03)" "$(grep '^## v' "$ARCH/CHANGELOG.md" | paste -sd '|' -)" "the new and newest sections stay in the body"
+assert_eq "## v1.2.2 (2026-01-02)|## v1.2.1 (2026-01-01)" "$(grep '^## v' "$ARCH/changelog/archive.md" | paste -sd '|' -)" "old sections move to the archive newest first"
+assert_eq "## 이전 버전||더 오래된 버전 절은 [changelog/archive.md](changelog/archive.md)에 있습니다." "$(awk '/^## 이전 버전/{f=1} f' "$ARCH/CHANGELOG.md" | paste -sd '|' -)" "the body ends with the archive link"
+assert_eq "$(awk '/^## v/{f=1} f' "$ARCH_EXPECT/CHANGELOG.md")" "$(archive_versions "$ARCH")" "body and archive sections join back into the unsplit sections byte for byte"
+assert_eq "- 셋째 릴리스. (#3)" "$("$ROOT/scripts/changelog-section.sh" 1.2.3 "$ARCH/CHANGELOG.md" | grep -v '^###' | grep -v '^$')" "the last body section leaves out the archive tail"
+pass "release-prep creates the archive and moves the oldest sections over the size limit (#1039)"
+
+# (a) 보관본이 있으면 새로 옮긴 절은 보관본 맨 위(머리 아래)로 들어가고 기존 절은 그 아래에 그대로 남는다.
+make_fragment_fixture_next() { printf '### 버그 수정\n\n- 다음 수정. (#10)\n' >"$1/changelog.d/10-next.md"; }
+make_fragment_fixture_next "$ARCH"
+ARCH_BEFORE="$(archive_versions "$ARCH")"
+ARCH_HEAD_BEFORE="$(sed -n '1,4p' "$ARCH/changelog/archive.md")"
+HM_CHANGELOG_MAX_BYTES=200 "$ROOT/scripts/release-prep.sh" 1.4.0 --date 2026-03-03 --root "$ARCH" >/dev/null 2>&1 || fail "a second release moves more sections"
+assert_eq "## v1.4.0 (2026-03-03)" "$(grep '^## v' "$ARCH/CHANGELOG.md" | paste -sd '|' -)" "only the newest section stays when the limit is tiny"
+assert_eq "## v1.3.0 (2026-02-02)|## v1.2.3 (2026-01-03)|## v1.2.2 (2026-01-02)|## v1.2.1 (2026-01-01)" "$(grep '^## v' "$ARCH/changelog/archive.md" | paste -sd '|' -)" "newly moved sections go on top of the existing archive"
+assert_eq "$ARCH_HEAD_BEFORE" "$(sed -n '1,4p' "$ARCH/changelog/archive.md")" "the archive heading stays"
+assert_eq "$ARCH_BEFORE" "$(archive_versions "$ARCH" | awk '/^## v1\.3\.0 /{f=1} f')" "earlier sections are unchanged"
+assert_eq "1" "$(grep -c '^## 이전 버전$' "$ARCH/CHANGELOG.md")" "the tail is not duplicated"
+assert_eq "- 둘째 릴리스. (#2)" "$("$ROOT/scripts/changelog-section.sh" 1.2.2 "$ARCH/CHANGELOG.md" | grep '^- ')" "changelog-section finds an archived version"
+assert_eq "- 다음 수정. (#10)" "$("$ROOT/scripts/changelog-section.sh" 1.4.0 "$ARCH/CHANGELOG.md" | grep '^- ')" "the body's only section leaves out the archive tail"
+"$ROOT/scripts/changelog-section.sh" 9.9.9 "$ARCH/CHANGELOG.md" >/dev/null 2>&1 && fail "a version in neither file should fail"
+pass "release-prep puts moved sections on top of an existing archive; changelog-section reads it (#1039)"
+
+# (c) 상한 이하면 보관본을 만들지도 바꾸지도 않는다. (d) 보관본에 이미 있는 버전은 거부한다. (e) 형식 오류면 둘 다 그대로.
+ARCH_SMALL="$TEST_TMP/release-archive-small"
+make_archive_fixture "$ARCH_SMALL"
+"$ROOT/scripts/release-prep.sh" 1.3.0 --date 2026-02-02 --root "$ARCH_SMALL" >/dev/null 2>&1 || fail "a small changelog releases without a move"
+assert_not_file "$ARCH_SMALL/changelog/archive.md"
+assert_eq "0" "$(grep -c '^## 이전 버전' "$ARCH_SMALL/CHANGELOG.md")" "no tail is added without a move"
+make_fragment_fixture_next "$ARCH"
+ARCH_SUMS="$(fragment_sums "$ARCH"; cksum "$ARCH/changelog/archive.md")"
+ARCH_ERR="$("$ROOT/scripts/release-prep.sh" 1.2.2 --root "$ARCH" 2>&1 >/dev/null)" && fail "an archived version should be refused"
+assert_eq "2" "$("$ROOT/scripts/release-prep.sh" 1.2.2 --root "$ARCH" >/dev/null 2>&1; echo $?)" "an archived version exits 2"
+assert_contains "$ARCH_ERR" "changelog already carries v1.2.2" "the refusal names the archived version"
+printf 'bad line\n' >>"$ARCH/changelog.d/10-next.md"
+ARCH_SUMS="$(fragment_sums "$ARCH"; cksum "$ARCH/changelog/archive.md")"
+HM_CHANGELOG_MAX_BYTES=10 "$ROOT/scripts/release-prep.sh" 1.5.0 --root "$ARCH" >/dev/null 2>&1 && fail "a malformed fragment should fail"
+assert_eq "$ARCH_SUMS" "$(fragment_sums "$ARCH"; cksum "$ARCH/changelog/archive.md")" "a malformed fragment changes neither the body nor the archive"
+rm -f "$ARCH/changelog.d/10-next.md"
+make_fragment_fixture_next "$ARCH"
+ARCH_SUMS="$(fragment_sums "$ARCH"; cksum "$ARCH/changelog/archive.md")"
+for bad in 0 -1 abc 1.5; do
+  assert_eq "2" "$(HM_CHANGELOG_MAX_BYTES="$bad" "$ROOT/scripts/release-prep.sh" 1.5.0 --root "$ARCH" >/dev/null 2>&1; echo $?)" "HM_CHANGELOG_MAX_BYTES=$bad exits 2"
+done
+assert_eq "$ARCH_SUMS" "$(fragment_sums "$ARCH"; cksum "$ARCH/changelog/archive.md")" "a bad limit changes nothing"
+pass "release-prep leaves the archive alone under the limit and refuses archived versions or bad input (#1039)"

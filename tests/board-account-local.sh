@@ -398,7 +398,7 @@ assert_contains "$AL_DOC" "Orca가 감지되면" "configuration documents Orca p
 assert_contains "$(<"$ROOT/docs/privacy.md")" "account-local/usage/" "privacy documents the usage records"
 assert_contains "$(<"$ROOT/skills/setup/SKILL.md")" "account-local.sh install" "setup mentions the local provider"
 # 릴리스 준비(release-prep.sh)가 조각을 CHANGELOG.md로 합치고 지우므로 둘 중 한 곳에 있으면 된다.
-assert_contains "$(cat "$ROOT"/changelog.d/780-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#780" "changelog records the local provider"
+assert_contains "$(cat "$ROOT"/changelog.d/780-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null || true)" "#780" "changelog records the local provider"
 pass "docs describe the local provider"
 
 AL_FRAG=""

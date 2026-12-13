@@ -146,4 +146,125 @@ PD_OUT="$(jq -cn --arg d "$PD/by-id" '{tool_input:{command:"gh pr create", cwd:$
 assert_eq "2" "$PD_RC" "tool_input.cwd names the repository too"
 pass "missing jq, broken input, no repository, and repositories without the runner path pass"
 
+# --- #1017: 릴리스 동기화 PR 예외와 따옴표·heredoc 인자 안 문자열 ---
+# release_policy가 있는 저장소(main/develop), 이름이 다른 저장소, 빈 객체(기본값 적용) 저장소. 정책 없는 저장소는 by-id.
+make_repo "$PD/rel"
+with_runner "$PD/rel"
+printf '{"project_id":"rel-app","release_policy":{"base":"main","source":"develop"}}\n' >"$PD/rel/.ai-harness/harness.json"
+make_repo "$PD/rel-names"
+with_runner "$PD/rel-names"
+printf '{"project_id":"rel-names","release_policy":{"base":"trunk","source":"dev"}}\n' >"$PD/rel-names/.ai-harness/harness.json"
+make_repo "$PD/rel-empty"
+with_runner "$PD/rel-empty"
+printf '{"project_id":"rel-empty","release_policy":{}}\n' >"$PD/rel-empty/.ai-harness/harness.json"
+
+pd_expect() { # 기대rc 명령 저장소 → 0이면 출력 없음까지 본다
+  run_pd_guard "$2" "$3"
+  if [[ "$1" == 0 ]]; then
+    assert_eq "0:" "$PD_RC:$PD_OUT" "passes: ${2:0:80}"
+  else
+    assert_eq "$1" "$PD_RC" "blocks: ${2:0:80}"
+  fi
+}
+# 큰 본문: 줄 하나가 20바이트(gh pr create --fill + 줄바꿈)
+PD_LINE50="gh pr create --fill"$'\n'
+PD_CHUNK=""
+for _ in $(seq 1 50); do PD_CHUNK+="$PD_LINE50"; done
+PD_BODY50=""
+for _ in $(seq 1 50); do PD_BODY50+="$PD_CHUNK"; done
+PD_BODY70=""
+for _ in $(seq 1 70); do PD_BODY70+="$PD_CHUNK"; done
+
+# A1: release_policy의 source ← base 쌍(--base develop --head main)은 merge·deploy에서도 통과한다.
+# shellcheck disable=SC2016
+PD_A1=(
+  'gh pr create --base develop --head main --title x --body y'
+  'gh pr create --base=develop --head=main'
+  'gh pr create -B develop -H main'
+  'gh pr create --head main --base develop'
+  'gh pr create --base "develop" --head '\''main'\'' --fill'
+  $'gh pr create \\\n  --base develop \\\n  --head main \\\n  --title x'
+  'gh pr create --base develop --head main && gh pr merge 1 --merge'
+  'gh -R acme/app pr create --base develop --head main'
+  'gh pr create --base main --base develop --head main'
+  'gh pr create --base develop --head develop --head main'
+)
+for level in merge deploy; do
+  PD_ENV=("HM_DELIVERY_LEVEL=$level")
+  for c in "${PD_A1[@]}"; do pd_expect 0 "$c" "$PD/rel"; done
+  pd_expect 0 'gh pr create --base dev --head trunk' "$PD/rel-names"
+  pd_expect 0 'gh pr create --base develop --head main' "$PD/rel-empty"
+done
+pass "the release sync pair from release_policy passes at merge and deploy"
+
+# A2·A3·A4: 뒤집힌 쌍, 작업 브랜치, 값 안의 쌍·변수·owner:branch, 정책 없음·이름이 다른 manifest는 계속 막는다.
+# shellcheck disable=SC2016
+PD_BLOCKED=(
+  'gh pr create --base main --head develop'
+  'gh pr create --base develop --head fix/x'
+  'gh pr create --base develop'
+  'gh pr create --head main'
+  'gh pr create --base develop --head main && gh pr create --fill'
+  'gh pr create --fill; gh pr create --base develop --head main'
+  'gh pr create --base develop --head main --head fix/x'
+  'gh pr create --base develop --base main --head main'
+  'gh pr create --title "x --base develop --head main" --fill'
+  'gh pr create --body '\''--base develop --head main'\'' --fill'
+  'gh pr create --base develop --head "$B"'
+  'gh pr create --base develop --head owner:main'
+)
+for level in merge deploy; do
+  PD_ENV=("HM_DELIVERY_LEVEL=$level")
+  for c in "${PD_BLOCKED[@]}"; do pd_expect 2 "$c" "$PD/rel"; done
+  pd_expect 2 'gh pr create --base develop --head main' "$PD/by-id"
+  pd_expect 2 'gh pr create --base develop --head main' "$PD/by-origin"
+  pd_expect 2 'gh pr create --base develop --head main' "$PD/rel-names"
+  pd_expect 2 'gh pr create --base dev --head main' "$PD/rel-names"
+done
+pass "reversed pairs, work branches, option values, and repositories without release_policy stay blocked"
+
+# A5: heredoc 본문·여러 줄 따옴표 인자·따옴표 안 ;·$(cat <<EOF) 안 문자열은 실제 호출이 아니라 통과한다.
+PD_ENV=(HM_DELIVERY_LEVEL=merge)
+# shellcheck disable=SC2016
+PD_A5=(
+  $'cat >b.md <<EOF\ngh pr create --fill\nEOF\ngh issue create --title x --body-file b.md'
+  $'cat >b.md <<\'EOF\'\ngh pr create --fill\nEOF\ngh issue create --title x --body-file b.md'
+  $'cat >b.md <<-EOF\n\tgh pr create --fill\n\tEOF\ngh issue create --title x --body-file b.md'
+  $'gh issue create --title x --body "intro\ngh pr create --fill\nend"'
+  'gh issue create --title x --body '\''push; gh pr create --fill'\'
+  'gh issue create --title x --body "push; gh pr create --fill"'
+  $'gh issue create --title x --body "$(cat <<\'EOF\'\nsay "hi" it\'s (ok)\ngh pr create --fill\nEOF\n)"'
+  "cat >b.md <<EOF"$'\n'"${PD_BODY50}EOF"$'\n'"gh issue create --title x --body-file b.md"
+  "gh issue create --title x --body \"${PD_BODY50}\""
+)
+for c in "${PD_A5[@]}"; do pd_expect 0 "$c" "$PD/by-id"; done
+pd_expect 0 $'cat >b.md <<EOF\ngh pr create --base develop --head main\nEOF\ngh issue create --body-file b.md' "$PD/rel"
+# 같은 크기 뒤의 실제 호출은 막고, 64KB(65536바이트)를 넘는 명령은 통과한다(fail-open).
+pd_expect 2 "cat >b.md <<EOF"$'\n'"${PD_BODY50}EOF"$'\n'"gh pr create --fill" "$PD/by-id"
+pd_expect 2 "gh issue create --title x --body \"${PD_BODY50}\""$'\n'"gh pr create --fill" "$PD/by-id"
+pd_expect 0 "cat >b.md <<EOF"$'\n'"${PD_BODY70}EOF"$'\n'"gh pr create --fill" "$PD/by-id"
+pass "text inside heredoc bodies and quoted arguments is not judged, and oversized commands pass"
+
+# A6: heredoc·주석·여러 줄 따옴표 인자·here-string·2>&1 뒤나 $(…) 안의 실제 호출은 계속 막는다.
+PD_ENV=(HM_DELIVERY_LEVEL=merge)
+# shellcheck disable=SC2016
+PD_A6=(
+  $'# don\'t do it\ngh pr create --fill'
+  $'cat >b.md <<EOF\nbody\nEOF\ngh pr create --fill'
+  $'cat >b.md <<-EOF\n\tbody\n\tEOF\ngh pr create --fill'
+  $'gh issue create --body "a\nb" && gh pr create --fill'
+  $'gh issue create --body "a\nb"\ngh pr create --fill'
+  $'grep x <<< "text"\ngh pr create --fill'
+  'git push 2>&1 && gh pr create --fill'
+  $'git push 2>&1\ngh pr create --fill'
+  'git push &>/dev/null && gh pr create --fill'
+  'gh pr create --fill 2>&1 | tail -1'
+  'echo $(git push && gh pr create --fill)'
+  'url=$(gh pr create --fill)'
+  'echo "$(gh pr create --fill)"'
+  $'echo "$(cat <<\'EOF\'\nbody\nEOF\ngh pr create --fill)"'
+)
+for c in "${PD_A6[@]}"; do pd_expect 2 "$c" "$PD/by-id"; done
+pass "real gh pr create calls after heredocs, comments, quotes, and inside substitutions stay blocked"
+
 finish_tests
