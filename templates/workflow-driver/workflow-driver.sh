@@ -1014,9 +1014,11 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
 # MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
 # MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
+# MAX_BEHAVIOR_EVIDENCE_RETRIES(limits.max_behavior_evidence_retries // 1): behavior_review가 없는 증거 경로를 적었을 때 같은 시도에서 다시 묻는 한도(#1153).
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
-      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2)],
+      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2),
+      (.limits.max_behavior_evidence_retries // 1)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
     (.nodes | to_entries[] | .value as $v | ["N", .key, $v.write, ($v.browser // false), ($v.network // $v.browser // false),
@@ -1025,9 +1027,10 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
-while IFS=$'\037' read -r kind a b c d e f g h; do
+while IFS=$'\037' read -r kind a b c d e f g h i; do
   case "$kind" in
-    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h" ;;
+    L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h"
+       MAX_BEHAVIOR_EVIDENCE_RETRIES="$i" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -7080,10 +7083,12 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         # 요청·응답·종료 코드·저장 값을 behavior-review-<시도>/<id>/에 남긴다. 저장소는 바꾸지 않는다(읽기 노드의 지문 비교가 막는다).
         # verified는 id마다 기록·종료 코드(또는 status)·부수효과 관찰·실제로 있는 증거 파일이 있을 때만 믿는다 — ui_review의 captures_present와 같은 규칙이다.
         local bh_label bh_iq bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
-        IFS=$'\037' read -r bh_label bh_ui bh_iq <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length), '"$IQ_STATE_JQ")"
+        local bh_retries bh_miss="" bh_files="" bh_near bh_f
+        IFS=$'\037' read -r bh_label bh_ui bh_iq bh_retries <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length), '"$IQ_STATE_JQ"', (.behavior_evidence_retries // 0)')"
         bh_ev="$RUN/$bh_label"
         # resume이 같은 시도를 다시 돌 때 이전 증거가 이번 근거로 섞이지 않게 한다.
-        rm -rf "${RUN:?}/$bh_label"
+        # 증거 경로 재질문(#1153) 중이면 고친 기록이 앞 세션의 증거를 가리킬 수 있으니 지우지 않는다.
+        [[ "$bh_retries" -gt 0 ]] || rm -rf "${RUN:?}/$bh_label"
         mkdir -p "$bh_ev"
         bh_helper="$(plugin_root)"
         bh_helper="${bh_helper:+$bh_helper/scripts/behavior-probe.sh}"
@@ -7092,7 +7097,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           bh_res="the behavior probe helper ${bh_helper:-scripts/behavior-probe.sh} of the ai-harness plugin was not found, so no entry point was driven; set HM_PLUGIN_ROOT to the plugin folder or install the ai-harness plugin"
           log "$bh_label: $bh_res"
           go behavior_review "$(edge_when behavior_review user_decision)" '.behavior_review = {status: "unverified", summary: $bh_s, evidence_dir: $bh_e}
-            | .findings = [$bh_s, "evidence: " + $bh_e] | .needs_user_decision = false' --arg bh_s "$bh_res" --arg bh_e "$bh_ev"
+            | .findings = [$bh_s, "evidence: " + $bh_e] | .needs_user_decision = false | del(.behavior_evidence_retries)' --arg bh_s "$bh_res" --arg bh_e "$bh_ev"
           continue
         fi
         # ui.md의 앱 실행·Doctor·시드 핸들 절(harness-init이 실측으로 두는 절)을 프롬프트에 그대로 싣는다. 없으면 노드가 문서를 직접 읽는다.
@@ -7114,7 +7119,8 @@ Send requests only to loopback addresses (localhost, 127.0.0.1, [::1]); the help
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 Report one checks entry per id below: observed (what you saw), exit_code (the CLI exit code or the HTTP status), side_effect_observed (what re-reading the stored value showed; leave it empty only when the side effect check says none:), and evidence (the files the helper wrote, relative to $bh_ev, for example <id>/response.body or <id>/exit_code).
-status: verified when you drove every entry point, each matched its expectation, and nothing is left in unverified; issues when an entry point does not behave as expected (one blocking_findings entry each, with its evidence path); unverified when you could not start the app, could not drive an entry point, or could not observe a side effect it names.
+Name in evidence only paths that behavior-probe.sh wrote, or files you saved yourself under $bh_ev with their final name: no temporary suffix (such as the random one mktemp adds); save to or rename to the final name before you report it. The runner rejects a path that does not exist.
+status: verified when you drove every entry point, each matched its expectation, and nothing is left in unverified; issues when an entry point does not behave as expected (one blocking_findings entry each, with its evidence path); unverified when you could not start the app, could not drive an entry point, or could not observe a side effect it names.$(review_evidence_feedback "$bh_label")
 Return only JSON matching the schema.
 $(if [[ -n "$bh_uimd" ]]; then printf '\nApp-run, Doctor, and seed sections of .ai-harness/docs/ui.md:\n%s\n' "$bh_uimd"; fi)
 Behavior checks:
@@ -7152,22 +7158,47 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
                 fi
                 [[ "$bh_p" == /* ]] || bh_p="$bh_ev/$bh_p"
                 case "$bh_p" in
-                  "$bh_ev"/?*) [[ -f "$bh_p" ]] || bh_gaps+="$bh_a: $bh_b: missing"$'\n' ;;
+                  "$bh_ev"/?*)
+                    [[ ! -f "$bh_p" ]] || continue
+                    # 오기(임시 접미사 등)를 짚도록 증거 폴더 기준 상대 경로가 같은 접두어로 시작하는 실제 파일을 붙인다(#1153).
+                    [[ -n "$bh_miss" ]] || bh_files="$(cd "$bh_ev" && find . -type f 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort)"
+                    bh_miss=1 bh_near=""
+                    while IFS= read -r bh_f; do
+                      [[ -z "$bh_f" || "$bh_f" != "${bh_p#"$bh_ev"/}"* ]] || bh_near+="${bh_near:+, }$bh_f"
+                    done <<<"$bh_files"
+                    bh_gaps+="$bh_a: $bh_b: missing (${bh_near:+nearest: }${bh_near:-no file with the same prefix})"$'\n' ;;
                   *) bh_gaps+="$bh_a: $bh_b: outside the evidence directory"$'\n' ;;
                 esac ;;
             esac
           done <<<"$bh_res"
         fi
+        # verified인데 적힌 증거 파일만 없으면(경로 오기) 사람에게 넘기기 전에 같은 시도에서 한도만큼 다시 묻는다(#1153).
+        # 빠진 경로와 증거 폴더의 실제 파일을 주고 기록을 고치거나 검사를 다시 돌리게 한다. 앞 출력은 .missing-evidence-<k>.out으로 남긴다.
+        if [[ -n "$bh_miss" && "$bh_nb" -eq 0 && "$bh_nu" -eq 0 && "$bh_retries" -lt "$MAX_BEHAVIOR_EVIDENCE_RETRIES" ]]; then
+          bh_retries=$((bh_retries + 1))
+          cp "$bh_out" "$RUN/$bh_label.missing-evidence-$bh_retries.out"
+          cp "$RUN/$bh_label.prompt" "$RUN/$bh_label.missing-evidence-$bh_retries.prompt"
+          printf '%s\n%s%s\n%s' "[runner] behavior_review rejected: it reported verified, but evidence names files that do not exist under $bh_ev:" \
+            "$(printf '%s' "$bh_gaps" | sed 's/^/- /')" "
+Files that exist under $bh_ev (relative to it; the earlier evidence is kept):" \
+            "$(printf '%s\n' "${bh_files:-(none)}" | head -n 200 | sed 's/^/- /')
+Fix the evidence record so every path names one of these files, or drive the check again and record the paths the helper writes." >"$RUN/$bh_label.evidence-feedback"
+          state_set '.behavior_evidence_retries = $n' --argjson n "$bh_retries"
+          log "$bh_label: evidence paths missing; asking behavior_review again ($bh_retries/$MAX_BEHAVIOR_EVIDENCE_RETRIES, see $RUN/$bh_label.missing-evidence-$bh_retries.out)"
+          continue
+        fi
+        [[ ! -f "$RUN/$bh_label.evidence-feedback" ]] || rm -f "$RUN/$bh_label.evidence-feedback"
         if [[ "$bh_status" == verified && -z "$bh_gaps" && "$bh_nb" -eq 0 && "$bh_nu" -eq 0 ]]; then
           bh_to=behavior_verified
           [[ "$bh_ui" -eq 0 ]] || bh_to=behavior_verified_ui_affected
           # 화면 검증이 없고 interrogate(#969)가 켜졌으면 publish 앞에서 한 번 더 거친다.
           [[ "$bh_ui" -ne 0 || "$bh_iq" != run ]] || ! has_edge behavior_review behavior_verified_interrogate || bh_to=behavior_verified_interrogate
-          go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t' \
+          go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t | del(.behavior_evidence_retries)' \
             --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)"
         elif [[ "$bh_status" == issues && "$bh_nb" -gt 0 ]]; then
           go behavior_review "$(edge_when behavior_review repair)" '.behavior_review = {status: "issues", summary: $r[0].summary, evidence_dir: $bh_e}
-            | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' \
+            | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false
+            | del(.behavior_evidence_retries)' \
             --slurpfile r "$bh_out" --arg bh_e "$bh_ev"
         else
           # 몰지 못했거나, 문제만 적고 발견이 없거나, verified인데 기록·증거가 빠졌으면 사람에게 넘긴다. 빠진 id와 경로를 finding에 남긴다.
@@ -7175,7 +7206,8 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
             | .behavior_review = {status: "unverified", evidence_dir: $bh_e,
                 summary: ((if $v then "reported verified without a record and evidence for every check: " else "" end) + ($r[0].summary | sub("\\s+\\z"; ""))
                   + (if ($gaps | length) > 0 then " — failed: " + ($gaps | join("; ")) else "" end))}
-            | .findings = ($r[0].blocking_findings + $r[0].unverified + $gaps + ["evidence: " + $bh_e]) | .needs_user_decision = false' \
+            | .findings = ($r[0].blocking_findings + $r[0].unverified + $gaps + ["evidence: " + $bh_e]) | .needs_user_decision = false
+            | del(.behavior_evidence_retries)' \
             --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_g "$bh_gaps"
         fi
         ;;
