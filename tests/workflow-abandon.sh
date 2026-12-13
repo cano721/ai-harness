@@ -115,14 +115,17 @@ assert_eq "abandoned:old" "$(state_of "$TWO_OLD" '"\(.status):\(.abandoned.reaso
 assert_eq "waiting_approval" "$(state_of "$TWO_NEW" .status)" "the latest run is left alone"
 pass "abandon --run ends the named run and leaves the latest run alone"
 
-# A7. --reason은 필수이고 stop·abandon에만 받는다. 실행이 없거나 이미 끝난 실행은 2로 거부하고 상태를 바꾸지 않는다.
-driver abandon
-assert_eq "2:waiting_approval" "$DRIVER_RC:$(state_of "$TWO_NEW" .status)" "abandon without --reason exits 2 and changes nothing"
+# A7. --reason은 선택이고(#1124, 빠지면 manual) stop·abandon·decline에만 받는다. 명시한 빈 사유·실행이 없거나 이미 끝난 실행은
+# 2로 거부하고 상태를 바꾸지 않는다.
 driver abandon --reason ""
 assert_eq "2:waiting_approval" "$DRIVER_RC:$(state_of "$TWO_NEW" .status)" "abandon with an empty reason exits 2 and changes nothing"
+driver abandon
+assert_eq "0" "$DRIVER_RC" "abandon without --reason exits 0 ($DRIVER_OUT)"
+assert_eq "abandoned:manual:waiting_approval" "$(state_of "$TWO_NEW" '"\(.status):\(.abandoned.reason):\(.abandoned.from_status)"')" "abandon without --reason records the reason manual"
+assert_eq "abandoned:manual" "$(state_of "$TWO_NEW" '.history[-1] | "\(.outcome):\(.reason)"')" "the history entry carries the default reason"
 driver status --reason x
-assert_eq "2" "$DRIVER_RC" "--reason belongs to stop, abandon and decline"
-assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon and decline" "the refusal names every command that takes it"
+assert_eq "2" "$DRIVER_RC" "--reason belongs to stop, abandon, decline and resume --accept-ui"
+assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon, decline and resume --accept-ui" "the refusal names every command that takes it"
 driver abandon --run "$TWO_OLD" --reason "second try"
 assert_eq "2" "$DRIVER_RC" "a second abandon exits 2"
 assert_contains "$DRIVER_OUT" "run $TWO_OLD is already abandoned" "the refusal says the run is already abandoned"
@@ -138,7 +141,7 @@ assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the ok scenario ends done 
 driver abandon --reason "too late"
 assert_eq "2:done" "$DRIVER_RC:$(run_state .status)" "abandon of a finished run exits 2 and keeps done"
 assert_contains "$DRIVER_OUT" "already finished (status done); nothing to abandon" "the refusal says the run already finished"
-pass "abandon needs a reason, and refuses a missing, finished, or already abandoned run without changing it"
+pass "abandon defaults the reason to manual, and refuses an empty reason or a missing, finished, or already abandoned run without changing it"
 
 # A8. 러너가 살아 있는 실행은 abandon이 거부하고 stop을 안내한다. stop으로 멈춘 뒤에는 받는다.
 start_hang ablive

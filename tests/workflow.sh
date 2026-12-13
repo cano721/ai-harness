@@ -214,7 +214,13 @@ jq 'del(.transitions[] | select(.from == "remote_ci" and .to == "repair"))' "$FE
 if "$ROOT/scripts/validate-feature-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1; then fail "a graph whose remote CI failure cannot be repaired is invalid"; fi
 for graph in "$FEATURE_GRAPH" "$ROOT/templates/fix-bug/references/bug-fix-graph.json"; do
   assert_eq "false:true:remote_ci" "$(jq -r '"\(.nodes.remote_ci.write):\(.nodes.remote_ci.network):\(first(.transitions[] | select(.from == "publish" and .when == "published_or_not_required") | .to))"' "$graph")" "$(basename "$graph") checks remote CI after publish without writing"
-  assert_eq "done repair user_decision merge sync_base" "$(jq -r '[.transitions[] | select(.from == "remote_ci") | .to] | join(" ")' "$graph")" "$(basename "$graph") routes remote CI pass, failure, unverified, and merge under git_policy merge"
+  assert_eq "done repair user_decision remote_ci user_decision merge sync_base" "$(jq -r '[.transitions[] | select(.from == "remote_ci") | .to] | join(" ")' "$graph")" "$(basename "$graph") routes remote CI pass, failure, unverified, environment rerun or failure, and merge under git_policy merge"
+done
+# 환경성 원격 CI 실패(#1149)는 repair 없이 remote_ci를 다시 보거나(재시도 한도 안), 한도를 넘으면 사람에게 간다.
+for graph in "$FEATURE_GRAPH" "$ROOT/templates/fix-bug/references/bug-fix-graph.json" "$ROOT/templates/review/references/review-graph.json" "$ROOT/templates/release/references/release-graph.json" "$ROOT/templates/design-polish/references/design-polish-graph.json"; do
+  assert_eq "remote_ci" "$(jq -r 'first(.transitions[] | select(.from == "remote_ci" and .when == "remote_ci_environment_rerun") | .to)' "$graph")" "$(basename "$graph") reruns remote CI on an environment failure"
+  assert_eq "user_decision" "$(jq -r 'first(.transitions[] | select(.from == "remote_ci" and .when == "environment_failure") | .to)' "$graph")" "$(basename "$graph") hands a persistent environment failure to a person"
+  assert_eq "true" "$(jq -r '(.limits.max_remote_ci_reruns | type == "number") and .limits.max_remote_ci_reruns >= 1' "$graph")" "$(basename "$graph") limits remote CI reruns with a number >= 1"
 done
 # ui_review는 선택 노드다. 옛 그래프(노드 없음)도 유효하고, 노드가 있으면 화면 검증을 건너뛰는 경로가 없어야 한다. (#150)
 UI_GRAPH="$ROOT/templates/ui-review/references/ui-review-graph.json"
@@ -388,7 +394,7 @@ pass "workflow adapters explain the personal runtime precedence"
 BUG_FIX_GRAPH="$ROOT/templates/fix-bug/references/bug-fix-graph.json"
 for graph in "$FEATURE_GRAPH" "$BUG_FIX_GRAPH"; do
   assert_eq "2" "$(jq -r '.limits.max_brief_rewrites' "$graph")" "$(basename "$graph") limits brief rewrites"
-  assert_contains "$(jq -r '.invariants[0]' "$graph")" "acceptance_map" "$(basename "$graph") states the coverage gate in its approval invariant"
+  assert_contains "$(jq -r 'first(.invariants[] | select(startswith("No write-capable node is reachable before the current brief is approved")))' "$graph")" "acceptance_map" "$(basename "$graph") states the coverage gate in its approval invariant"
 done
 assert_eq "user_decision" "$(jq -r 'first(.transitions[] | select(.from == "approval" and .when == "brief_coverage_incomplete") | .to)' "$BUG_FIX_GRAPH")" "bug-fix hands an uncovered brief to a person"
 COVERAGE_GRAPH="$TEST_TMP/coverage-graph.json"

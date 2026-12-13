@@ -45,6 +45,8 @@
     {"from": "remote_ci", "to": "done", "when": "remote_ci_passed_or_not_required"},
     {"from": "remote_ci", "to": "repair", "when": "remote_ci_failed"},
     {"from": "remote_ci", "to": "user_decision", "when": "remote_ci_unverified"},
+    {"from": "remote_ci", "to": "remote_ci", "when": "remote_ci_environment_rerun"},
+    {"from": "remote_ci", "to": "user_decision", "when": "environment_failure"},
     {"from": "remote_ci", "to": "merge", "when": "remote_ci_passed_and_merge_policy"},
     {"from": "remote_ci", "to": "sync_base", "when": "base_merged_outside"},
     {"from": "merge", "to": "post_merge_verify", "when": "merged"},
@@ -55,8 +57,9 @@
     {"from": "post_merge_verify", "to": "done", "when": "post_merge_verified"},
     {"from": "post_merge_verify", "to": "user_decision", "when": "post_merge_failed_or_unverified"}
   ],
-  "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_brief_rewrites": 2, "max_base_syncs": 3},
+  "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_brief_rewrites": 2, "max_base_syncs": 3, "max_remote_ci_reruns": 2},
   "invariants": [
+    "A remote CI failure whose text is only an infrastructure signal (HTTP 403 or 429, rate limit, DNS, refused or reset connection, failed download, runner assignment) and names none of the paths this run changed is not repaired with code: the driver reruns only the failed jobs (gh run rerun --failed) and observes remote_ci again, at most limits.max_remote_ci_reruns times per pushed head; past that limit, on a host it cannot rerun, or when the rerun fails, it goes to user_decision as environment_failure with the original failure text kept. Any other failure follows the usual remote_ci failure edge.",
     "No write-capable node is reachable before the current brief is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the brief has no open questions. Auto approval also needs every acceptance_map criterion covered or out of scope with a reason.",
     "The general workflow carries repository changes that are neither new behavior nor a defect fix (moving folders, tidying rule documents, removing settings). When any part of the request adds or changes behavior or fixes a defect, the brief routes the whole request to feature or bug-fix: the run ends at user_decision through routed_to_other_workflow before approval, whatever the approval mode, and nothing is changed.",
     "Every path or name the change moves, renames, or deletes is listed by discover; the driver, not the model, searches the repository for each old name and shows every file:line in the brief, and the brief keeps an old reference only by file path and with a reason.",

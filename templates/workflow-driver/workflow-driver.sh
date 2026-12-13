@@ -113,7 +113,7 @@
 #     러너가 그 상태로 끝날 때와 같은 코드로 끝난다. 상태 → 코드 표는 status_exit_code 하나이고 finish·승인 대기·stop 신호도 같이 쓴다.
 #   - 진행 조회(#809): ps는 저장소와 무관하게 runs 루트의 모든 런을 한 줄씩 읽기만 하고, status는 노드·마지막 활동 경과와 정체(quiet) 경고를,
 #     watch --once는 끝나는 진행 조회를 준다. merge·sync_base는 호스트·원격을 기다리는 동안 wait_note로 대기 줄을 남긴다.
-#   - 포기(abandon, #431): 더 이어 가지 않는 실행을 에이전트·네트워크 없이 abandoned로 끝내고 사유·시각을 .abandoned와 이력에 남긴다.
+#   - 포기(abandon, #431): 더 이어 가지 않는 실행을 에이전트·네트워크 없이 abandoned로 끝내고 사유(없으면 manual, #1124)·시각을 .abandoned와 이력에 남긴다.
 #     프로세스를 끄지 않고(살아 있는 러너는 stop 먼저) 저장소 작업 트리도 읽거나 쓰지 않는다. 실행 폴더와 이력은 그대로 남고,
 #     resume·approve·revise는 abandoned 실행을 2로 거부한다. --run <id>는 저장소(worktree)가 사라진 실행도 runs 루트에서 찾는다.
 # shellcheck disable=SC2016  # state_set·jq 인자의 $x는 셸이 아니라 jq 변수다
@@ -193,8 +193,8 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
-  abandon [--run <id>] --reason "<사유>"                더 이어 가지 않는 실행을 abandoned로 끝낸다. 에이전트를 부르지 않고 프로세스·저장소를 건드리지 않으며,
-                                                        사유와 시각을 상태(.abandoned)와 이력에 남긴다. 실행 폴더와 이력은 그대로 둔다. 그 뒤 resume·approve·revise는 2로 거부한다.
+  abandon [--run <id>] [--reason "<사유>"]              더 이어 가지 않는 실행을 abandoned로 끝낸다. 에이전트를 부르지 않고 프로세스·저장소를 건드리지 않으며,
+                                                        사유(없으면 manual)와 시각을 상태(.abandoned)와 이력에 남긴다. 실행 폴더와 이력은 그대로 둔다. 그 뒤 resume·approve·revise는 2로 거부한다.
                                                         실행 중인 러너는 먼저 stop으로 멈춘다. --run <id>가 이 저장소의 실행이 아니거나 저장소(worktree)가 사라졌으면
                                                         runs 루트(HM_FEATURE_RUNS_DIR) 전체에서 그 id를 찾는다(둘 이상이면 후보를 내고 2)
   wait    [--timeout <초>]                              분리해 띄운 러너가 끝날 때까지 상태에 기록된 러너 프로세스로 기다린다(HM_WAIT_POLL_SECONDS 간격, 기본 2).
@@ -206,11 +206,27 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
                                                         실패·미확인은 progress.log ALERT·상태 alerts. 실패는 이슈 소스에 고칠 이슈(감시 큐 auto·우선 라벨, 병합 커밋당 하나)를
                                                         열고, 열지 못했거나 미확인이면 데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
+  sync-base --run <id> [--run-dir <원래 실행 폴더>]       바깥 병합 게이트(이슈 감시 큐 auto-merge)가 이 런이 push한 PR의 기준 브랜치 충돌을 보고했을 때 끝난(done) 런을
+                                                        그래프 전이 done → sync_base(gate_base_conflict)로 다시 연다(#1151). 이후는 sync_base 그대로다: 최신 origin/<base>를
+                                                        일반 merge로 들이고 충돌은 에이전트가 풀고, 검사를 다시 통과해야 일반 push한 뒤 remote_ci를 다시 거친다(rebase·force push 없음,
+                                                        limits.max_base_syncs 적용). status·node가 done이고 publish.branch·publish.pr_url·승인된 brief가 있고 --repo의 HEAD가
+                                                        그 브랜치(state .head 또는 origin/<branch>)이며 작업 트리가 깨끗한 런만 받는다. 그 밖이면 아무것도 바꾸지 않고 사유 한 줄과 2.
+                                                        --run-dir: clone을 새로 만들어 실행 폴더 위치(저장소 경로 해시)가 바뀌었을 때 원래 실행 폴더의 파일을 새 clone의
+                                                        실행 폴더로 같은 run id로 복사(adopt)한 뒤 진행한다. 원래 폴더는 바꾸지 않는다
   revert-check --base <branch> [--since <commit>] [--issue <n>]...
                                                         HEAD가 origin/<branch>의 최근 변경을 옛 내용으로 되돌리거나 다루지 않는 이슈의 changelog.d 조각을
                                                         지웠는지 본다(#601, 수동 병합 전 검사). fetch하지 않는다 — 먼저 git fetch origin <branch>.
                                                         --since는 브랜치를 시작한 커밋(그 뒤에 base에 들어온 변경만 본다), --issue는 PR이 다루는 이슈.
                                                         exit 0 깨끗함 · 1 되돌림 있음(한 줄에 하나) · 2 사용법 오류·ref 없음
+  base-compare [--base <ref>] -- <command>             base 대비 새 오류만 센다(#950). head는 작업 트리에서, base는 merge-base를 임시 git worktree(같은 상대 경로 구조,
+                                                        node_modules·.venv·venv는 심볼릭 링크)에서 같은 명령으로 돌리고 끝나면 지운다. HEAD·작업 트리는 바꾸지 않는다.
+                                                        --base가 없으면 런 상태(HM_RUN_DIR)의 기준 브랜치 → origin/develop·origin/HEAD·origin/main·origin/master
+                                                        → develop·main·master → 런 시작 HEAD 순이다. 오류 줄(경로(줄,열): error CODE: 메시지 · 경로:줄:열 - error CODE: 메시지 ·
+                                                        경로 단독 줄)의 경로를 저장소 루트 기준으로 정규화하고(worktree·저장소·임시 루트 접두어, 앞쪽 ../·./, …/node_modules/ 앞부분 제거)
+                                                        (코드, 경로, 메시지)를 키로 head에서 base를 뺀다(줄·열은 키에서 뺀다). HM_RUN_DIR가 있으면 base 출력·키를
+                                                        <HM_RUN_DIR>/base-compare/<명령 해시>.base.txt·.base-keys.txt에 남긴다(repair 범위 가드의 근거).
+                                                        exit 0 새 오류 없음(head가 실패했어도) · 1 새 오류 있음(그 줄 출력) · 진단 줄이 없는데 head가 실패하면 head 종료 코드 ·
+                                                        2 사용법 오류·ref 없음·worktree를 만들지 못함
 
   워크플로: feature(기능 개발, 기본) · bug-fix(버그 수정) · general(폴더 이동·규칙 문서 정리·설정 제거처럼 기능도 버그도 아닌 저장소 변경) · review(변경 검토) · polish(기존 화면 품질 개선) · investigate(수정 전 원인 조사)
           · release(태그 방식 릴리스 — manifest release_policy가 있어야 시작한다) · plan(기획 흐름, 별칭 product-plan).
@@ -230,7 +246,7 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   최종 관문: feature·bug-fix·general·release 런이 push하고 저장소에 CI 설정이 있으면 원격 CI가 최종 관문이고 final_checks는 로컬에서 돌지 않는다.
 
 exit(wait): 그 실행의 상태 코드 — 0 done·fix_list · 10 승인·결정 대기 · 20 사람 판단·abandoned · 30 미완료·stopped·stale · 40 불변식 위반 · 2 실행 없음·사용법 · 124 시간 초과(아직 실행 중)
-exit(abandon): 0 abandoned로 끝냄 · 2 --reason 없음·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
+exit(abandon): 0 abandoned로 끝냄 · 2 빈 --reason·실행 없음·실행 중(stop 먼저)·이미 끝난 실행(done·fix_list·abandoned). abandoned 실행에 resume·approve·revise는 2로 거부한다
 exit(stop): 0 멈춤(이미 끊긴 런은 stopped로만 기록) · 2 런이 없거나 실행 중이 아님. 실행 중인 런에 resume·approve·revise는 2로 거부한다
 exit: 0 done(push했으면 원격 CI 통과까지, 단계 merge·deploy면 병합 후 검증까지. polish는 규칙 문서가 없어 고칠 목록까지만 낸 fix_list 포함) · 10 승인·결정 대기 · 20 사람 판단 필요(원격 CI·화면 미검증, 병합 막힘·병합 후 검증 실패 포함) · 30 미완료(원격 CI 진행 중·병합 조건 대기·배포 미관측이면 resume) · 40 불변식 위반 · 2 사용법
 EOF
@@ -254,11 +270,14 @@ ACCEPT_CHANGES=""
 ACCEPT_UI=""
 SELECT=""
 REASON=""
+REASON_SET=""
 WAIT_TIMEOUT=""
 VERSION_ARG=""
 REVERT_BASE=""
 REVERT_SINCE=""
 REVERT_ISSUES=""
+BC_COMMAND=""
+BC_GIVEN=""
 ISSUE_REF=""
 REQUEST_GIVEN=""
 DECIDES=()
@@ -267,6 +286,7 @@ WATCH_ONCE=""
 WATCH_LINES=""
 PS_ALL=""
 PS_LINE=""
+SB_RUN_DIR=""
 while (($#)); do
   case "$1" in
     --repo) [[ $# -ge 2 ]] || usage; REPO="$2"; shift 2 ;;
@@ -279,7 +299,7 @@ while (($#)); do
     --accept-changes) ACCEPT_CHANGES=1; shift ;;
     --accept-ui) ACCEPT_UI=1; shift ;;
     --select) [[ $# -ge 2 && -n "$2" ]] || usage; SELECT="$2"; shift 2 ;;
-    --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; shift 2 ;;
+    --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; REASON_SET=1; shift 2 ;;
     --timeout) [[ $# -ge 2 && -n "$2" ]] || usage; WAIT_TIMEOUT="$2"; shift 2 ;;
     --version) [[ $# -ge 2 ]] || usage; VERSION_ARG="$2"; shift 2 ;;
     --base) [[ $# -ge 2 && -n "$2" ]] || usage; REVERT_BASE="$2"; shift 2 ;;
@@ -304,6 +324,9 @@ while (($#)); do
     --lines) [[ $# -ge 2 ]] || usage; WATCH_LINES="$2"; shift 2 ;;
     --all) PS_ALL=1; shift ;;
     --line) PS_LINE=1; shift ;;
+    --run-dir) [[ $# -ge 2 && -n "$2" ]] || usage; SB_RUN_DIR="$2"; shift 2 ;;
+    # base-compare(#950): -- 뒤는 모두 검사 명령이다(여러 낱말이면 공백으로 잇는다).
+    --) [[ "$CMD" == base-compare ]] || usage; shift; BC_COMMAND="$*"; BC_GIVEN=1; break ;;
     -h|--help) usage ;;
     *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
   esac
@@ -341,8 +364,9 @@ fi
   || { printf -- '--accept-ui does not go with --accept-changes or --decide; run them separately\n' >&2; exit 2; }
 [[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && -n "$ACCEPT_UI" ) ]] \
   || { printf -- '--reason is an option of stop, abandon, decline and resume --accept-ui\n' >&2; exit 2; }
-# abandon(#431)은 사유가 이력·지표의 근거라 빈 사유를 받지 않는다. 상태를 읽기 전에 본다.
-[[ "$CMD" != abandon || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs --reason "<why this run is not continued>"\n' >&2; exit 2; }
+# abandon(#431)은 사유가 이력·지표의 근거라 명시한 빈 사유를 받지 않는다. 상태를 읽기 전에 본다. 빠지면 고정 토큰 manual을 남긴다(#1124).
+[[ "$CMD" != abandon || -z "$REASON_SET" || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs a non-empty --reason "<why this run is not continued>" (or no --reason for manual)\n' >&2; exit 2; }
+[[ "$CMD" != abandon || -n "$REASON_SET" ]] || REASON="manual"
 # 결정 답(#716)은 결정을 기다리는 런을 잇는 resume만 받는다. 형식은 답을 읽기 전에 본다 — 틀리면 아무것도 바꾸지 않는다.
 [[ ${#DECIDES[@]} -eq 0 || "$CMD" == resume ]] || { printf -- '--decide is an option of resume (answers to the decisions a run waits for)\n' >&2; exit 2; }
 [[ -z "$DECIDED_BY" || ${#DECIDES[@]} -gt 0 ]] || { printf -- '--decided-by goes with --decide\n' >&2; exit 2; }
@@ -361,6 +385,9 @@ unset decide_arg
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
+# sync-base(#1151)는 다시 열 런을 이름으로만 받는다. 최근 런으로 짐작하지 않는다.
+[[ -z "$SB_RUN_DIR" || "$CMD" == sync-base ]] || { printf -- '--run-dir is an option of sync-base\n' >&2; usage; }
+[[ "$CMD" != sync-base || -n "$RUN_ID" ]] || { printf 'sync-base needs --run <id> (the run whose pull request conflicts with its base)\n' >&2; usage; }
 
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
 
@@ -605,6 +632,127 @@ if [[ "$CMD" == revert-check ]]; then
   fi
   jq -r '.[].message' <<<"$rc_found"
   exit 1
+fi
+# base 대비 새 오류 비교(#950). base를 작업 트리 밖 임시 폴더에서 돌리면 오류 경로가 ../../<tmp>/…처럼 찍혀 같은 오류가 새 오류로 잡힌다.
+# base는 merge-base를 별도 git worktree(작업 트리와 같은 상대 경로 구조)에서 돌리고, 비교 전에 오류 줄의 경로도 저장소 루트 기준으로 정규화한다.
+bc_keys() { # output-file roots(줄마다 하나, 긴 것 먼저) → stdout: 코드\t정규화 경로\t메시지\t원래 줄
+  BC_ROOTS="$2" LC_ALL=C awk '
+    BEGIN { nr = split(ENVIRON["BC_ROOTS"], roots, "\n") }
+    function strip(s,   i, r, k, pre) {
+      for (i = 1; i <= nr; i++) {
+        if (roots[i] == "") continue
+        r = roots[i] "/"
+        while ((k = index(s, r)) > 0) {
+          # 루트 앞의 ../ 반복(cwd 기준 상대 경로로 찍힌 절대 루트)도 함께 지운다.
+          pre = substr(s, 1, k - 1)
+          if (match(pre, /([.][.]?\/)*[.][.]?$/) && (RSTART == 1 || substr(pre, RSTART - 1, 1) !~ /[A-Za-z0-9_.-]/)) pre = substr(pre, 1, RSTART - 1)
+          s = pre substr(s, k + length(r))
+        }
+      }
+      return s
+    }
+    function norm(p,   k) {
+      p = strip(p)
+      while (substr(p, 1, 3) == "../" || substr(p, 1, 2) == "./") p = substr(p, substr(p, 1, 3) == "../" ? 4 : 3)
+      k = index(p, "/node_modules/")
+      if (k > 0) p = substr(p, k + 1)
+      return p
+    }
+    {
+      line = $0; sub(/\r$/, "", line)
+      s = line; sub(/^[ \t]+/, "", s)
+      if (match(s, /^[^ \t():]+\([0-9]+,[0-9]+\)[ \t:-]+/)) { path = substr(s, 1, index(s, "(") - 1); rest = substr(s, RLENGTH + 1) }
+      else if (match(s, /^[^ \t():]+:[0-9]+(:[0-9]+)?[ \t:-]+/)) { path = substr(s, 1, index(s, ":") - 1); rest = substr(s, RLENGTH + 1) }
+      else {
+        # 경로 단독 줄(prettier --check 등)은 코드·메시지 없이 실패 위치로만 센다.
+        sub(/^\[(warn|error)\][ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+        if (s ~ /^[^ \t():]+\.[A-Za-z][A-Za-z0-9]*$/) print "\t" norm(s) "\t\t" line
+        next
+      }
+      if (!match(rest, /^(fatal[ \t]+)?[Ee]rror([ \t]+[A-Za-z]*[0-9]+)?[ \t]*:?[ \t]*/)) next
+      code = substr(rest, 1, RLENGTH); msg = substr(rest, RLENGTH + 1)
+      sub(/^(fatal[ \t]+)?[Ee]rror[ \t]*/, "", code); sub(/[ \t]*:?[ \t]*$/, "", code)
+      msg = strip(msg); sub(/[ \t]+$/, "", msg)
+      print code "\t" norm(path) "\t" msg "\t" line
+    }' "$1"
+}
+if [[ "$CMD" == base-compare ]]; then
+  [[ -n "$BC_GIVEN" && "$BC_COMMAND" =~ [^[:space:]] ]] || usage
+  bc_commit() { git -C "$REPO" rev-parse -q --verify "$1^{commit}" 2>/dev/null; }
+  bc_run_dir="${HM_RUN_DIR:-}"
+  [[ -n "$bc_run_dir" && -d "$bc_run_dir" ]] || bc_run_dir=""
+  bc_ref=""
+  if [[ -n "$REVERT_BASE" ]]; then
+    bc_ref="$(bc_commit "$REVERT_BASE" || bc_commit "origin/$REVERT_BASE")" \
+      || { printf 'base-compare: --base %s is not a commit\n' "$REVERT_BASE" >&2; exit 2; }
+  else
+    # 런 상태의 기준 브랜치 → 흔한 기준 브랜치 → 런 시작 HEAD 순이다.
+    bc_branch="" bc_start=""
+    if [[ -n "$bc_run_dir" && -f "$bc_run_dir/state.json" ]]; then
+      IFS=$'\037' read -r bc_branch bc_start <<<"$(jq -r '[((.policy.base | objects | .branch) // ""), (.start_head // "")] | map(tostring) | join("\u001f")' "$bc_run_dir/state.json" 2>/dev/null || true)"
+    fi
+    for bc_c in ${bc_branch:+"origin/$bc_branch" "$bc_branch"} origin/develop origin/HEAD origin/main origin/master develop main master ${bc_start:+"$bc_start"}; do
+      bc_ref="$(bc_commit "$bc_c")" && break
+      bc_ref=""
+    done
+    [[ -n "$bc_ref" ]] || { printf 'base-compare: no base found; pass --base <ref>\n' >&2; exit 2; }
+  fi
+  bc_mb="$(git -C "$REPO" merge-base HEAD "$bc_ref" 2>/dev/null)" \
+    || { printf 'base-compare: HEAD and %s have no merge base\n' "${REVERT_BASE:-$bc_ref}" >&2; exit 2; }
+  # 저장소 안 하위 폴더에서 불렀으면 base도 같은 하위 폴더에서 돈다.
+  bc_sub=""
+  [[ "$(git rev-parse --show-toplevel 2>/dev/null || true)" != "$REPO" ]] || bc_sub="$(git rev-parse --show-prefix 2>/dev/null || true)"
+  bc_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-base-compare.XXXXXX")" || exit 2
+  bc_tmp="$(cd "$bc_tmp" && pwd)"
+  bc_wt="$bc_tmp/base"
+  # 끝나면(실패·중단 포함) 임시 worktree를 지우고 등록을 정리한다.
+  trap '[[ ! -d "$bc_wt" ]] || git -C "$REPO" worktree remove --force "$bc_wt" >/dev/null 2>&1 || true; rm -rf "$bc_tmp"; git -C "$REPO" worktree prune >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  git -C "$REPO" -c core.hooksPath=/dev/null worktree add --detach -q "$bc_wt" "$bc_mb" >"$bc_tmp/worktree.log" 2>&1 \
+    || { printf 'base-compare: cannot create a worktree at %s: %s\n' "$bc_mb" "$(tail -n 3 "$bc_tmp/worktree.log")" >&2; exit 2; }
+  # 추적하지 않는 의존성 폴더는 같은 상대 위치에 심볼릭 링크로 둔다.
+  while IFS= read -r bc_dep; do
+    bc_dep="${bc_dep#"$REPO"/}"
+    [[ -n "$bc_dep" && "$bc_dep" != /* ]] || continue
+    [[ -e "$bc_wt/$bc_dep" || -L "$bc_wt/$bc_dep" || ! -d "$(dirname "$bc_wt/$bc_dep")" ]] || ln -s "$REPO/$bc_dep" "$bc_wt/$bc_dep"
+  done <<<"$(find "$REPO" -maxdepth 3 -name .git -prune -o \( -name node_modules -o -name .venv -o -name venv \) -type d -prune -print 2>/dev/null)"
+  bc_head_dir="$REPO/$bc_sub" bc_base_dir="$bc_wt/$bc_sub"
+  [[ -d "$bc_base_dir" ]] || bc_base_dir="$bc_wt"
+  bc_head_rc=0
+  (cd "$bc_head_dir" && bash -c "$BC_COMMAND") >"$bc_tmp/head.txt" 2>&1 </dev/null || bc_head_rc=$?
+  bc_base_rc=0
+  (cd "$bc_base_dir" && bash -c "$BC_COMMAND") >"$bc_tmp/base.txt" 2>&1 </dev/null || bc_base_rc=$?
+  bc_roots="$bc_wt"$'\n'"$(cd "$bc_wt" && pwd -P)"$'\n'"$REPO"$'\n'"$(cd "$REPO" && pwd -P)"$'\n'"$bc_tmp"$'\n'"$(cd "$bc_tmp" && pwd -P)"
+  bc_keys "$bc_tmp/head.txt" "$bc_roots" >"$bc_tmp/head.keys"
+  bc_keys "$bc_tmp/base.txt" "$bc_roots" | cut -f1-3 | LC_ALL=C sort -u >"$bc_tmp/base.keys"
+  bc_new="$(LC_ALL=C awk -F '\t' 'NR == FNR { seen[$0] = 1; next } { k = $1 FS $2 FS $3; if (!(k in seen)) print substr($0, length(k) + 2) }' "$bc_tmp/base.keys" "$bc_tmp/head.keys")"
+  bc_n_head="$(cut -f1-3 "$bc_tmp/head.keys" | LC_ALL=C sort -u | awk 'END { print NR }')"
+  bc_n_base="$(awk 'END { print NR }' "$bc_tmp/base.keys")"
+  bc_note=""
+  if [[ -n "$bc_run_dir" ]]; then
+    bc_hash="$(printf '%s' "$BC_COMMAND" | git hash-object --stdin | cut -c1-12)"
+    mkdir -p "$bc_run_dir/base-compare"
+    cp "$bc_tmp/base.txt" "$bc_run_dir/base-compare/$bc_hash.base.txt"
+    cp "$bc_tmp/base.keys" "$bc_run_dir/base-compare/$bc_hash.base-keys.txt"
+    cp "$bc_tmp/head.txt" "$bc_run_dir/base-compare/$bc_hash.head.txt"
+    bc_note="; head output: $bc_run_dir/base-compare/$bc_hash.head.txt"
+  fi
+  bc_short="$(git -C "$REPO" rev-parse --short "$bc_mb")"
+  if [[ -n "$bc_new" ]]; then
+    printf '%s\n' "$bc_new"
+    printf 'base-compare: %s new error line(s) against base %s (%s distinct on head, %s on base)%s\n' \
+      "$(printf '%s\n' "$bc_new" | awk 'END { print NR }')" "$bc_short" "$bc_n_head" "$bc_n_base" "$bc_note"
+    exit 1
+  fi
+  if [[ "$bc_head_rc" != 0 && "$bc_n_head" == 0 ]]; then
+    printf 'base-compare: the command failed on head (exit %s) with no diagnostic line to compare; last lines of its output:\n' "$bc_head_rc"
+    tail -n 40 "$bc_tmp/head.txt"
+    exit "$bc_head_rc"
+  fi
+  printf 'base-compare: 0 new errors against base %s (%s distinct on head, %s on base; head exit %s, base exit %s)%s\n' \
+    "$bc_short" "$bc_n_head" "$bc_n_base" "$bc_head_rc" "$bc_base_rc" "$bc_note"
+  exit 0
 fi
 [[ -z "$REVERT_SINCE$REVERT_ISSUES" ]] || { printf -- '--since and --issue are options of revert-check\n' >&2; exit 2; }
 [[ -z "$REVERT_BASE" || "$CMD" == start ]] || { printf -- '--base is an option of start and revert-check\n' >&2; exit 2; }
@@ -891,6 +1039,24 @@ elif [[ -z "$RUN_ID" ]]; then
 fi
 RUN="$RUNS_DIR/$RUN_ID"
 STATE="$RUN/state.json"
+# sync-base --run-dir(#1151): clone을 새로 만들면 실행 폴더 위치(저장소 경로 해시)가 바뀐다. 이 저장소의 실행 폴더에 그 런이 없으면
+# 원래 실행 폴더의 파일(state·brief·검사 기록)을 같은 run id로 복사해 받는다. 원래 폴더는 읽기만 한다. 아래 진입 검사에서 거부되면
+# 복사한 폴더를 지워 아무것도 남기지 않는다.
+SB_ADOPTED=""
+if [[ "$CMD" == sync-base && -n "$SB_RUN_DIR" && ! -f "$STATE" ]]; then
+  [[ "$RUN_ID" != */* && "$RUN_ID" != .* && -f "$SB_RUN_DIR/state.json" ]] \
+    || { printf 'run not found: %s (no state.json in --run-dir %s)\n' "$RUN_ID" "$SB_RUN_DIR" >&2; exit 2; }
+  [[ "$(jq -r '.run_id // ""' "$SB_RUN_DIR/state.json" 2>/dev/null)" == "$RUN_ID" ]] \
+    || { printf 'sync-base refused for run %s: %s/state.json belongs to another run; nothing was changed\n' "$RUN_ID" "$SB_RUN_DIR" >&2; exit 2; }
+  SB_RUN_DIR="$(cd "$SB_RUN_DIR" && pwd -P)"
+  mkdir -p "$RUN"
+  chmod 700 "$RUN" 2>/dev/null || true
+  for sb_file in "$SB_RUN_DIR"/*; do
+    [[ ! -f "$sb_file" ]] || cp -p "$sb_file" "$RUN/"
+  done
+  unset sb_file
+  SB_ADOPTED=1
+fi
 # deliver의 revise 요청 수령 마감 표식(#966). 러너만 만들고 지운다.
 REVISE_CLOSED="$RUN/revise-closed"
 
@@ -1026,10 +1192,11 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
 # MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
 # MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
+# MAX_REMOTE_CI_RERUNS(limits.max_remote_ci_reruns // 2): 원격 CI 환경 실패를 push한 head마다 다시 돌리는 한도(#1149).
 # MAX_BEHAVIOR_EVIDENCE_RETRIES(limits.max_behavior_evidence_retries // 1): behavior_review가 없는 증거 경로를 적었을 때 같은 시도에서 다시 묻는 한도(#1153).
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
-      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2),
+      (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2), (.limits.max_remote_ci_reruns // 2),
       (.limits.max_behavior_evidence_retries // 1)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
@@ -1039,10 +1206,10 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
-while IFS=$'\037' read -r kind a b c d e f g h i; do
+while IFS=$'\037' read -r kind a b c d e f g h i j; do
   case "$kind" in
     L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h"
-       MAX_BEHAVIOR_EVIDENCE_RETRIES="$i" ;;
+       MAX_REMOTE_CI_RERUNS="$i" MAX_BEHAVIOR_EVIDENCE_RETRIES="$j" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -1272,6 +1439,7 @@ decide_resume() {
 # 판정은 모델 없이 결정적으로 한다 — done이면 승인된 Brief acceptance_map에서 같은 기준(공백 정규화)의 covered_by가 있을 때만 충족,
 # done이 아니면 모두 미충족이다. scripts/issue-auto.sh issue_acceptance()와 같은 규칙이다. 기준마다 원문 행이 있는지는
 # brief 노드의 issue_acceptance_gap()이 승인 전에 강제한다(#828). 실패해도 log만 남기고 종료 코드는 바꾸지 않는다.
+# 원격 CI 환경 실패(.remote_ci.environment_failure, #1149)로 멈춘 런은 실패 원문을 코드 블록으로 붙인다.
 issue_comment() { # ref status message
   local file="$RUN/issue-comment.md" bf="$RUN/brief.json"
   [[ -f "$bf" ]] || bf=/dev/null
@@ -1291,7 +1459,13 @@ issue_comment() { # ref status message
       + (if ($rows | length) == 0 then "- 이슈에 수용 기준이 없어 대조하지 않았다"
          else $rows | map("- \(.c) — \(if .met then "충족" else "미충족" end): \(.why)") | join("\n") end)
       + "\n\n### 남은 항목\n\n"
-      + ([$rows[] | select(.met | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)' "$STATE" >"$file" 2>/dev/null \
+      + ([$rows[] | select(.met | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)
+      + (if .remote_ci.environment_failure then
+           "\n\n### 원격 CI 실패 원문\n\n환경 실패로 보고 코드를 고치지 않았다" + (if .environment_failure then " (" + .environment_failure + ")" else "" end) + ".\n\n```\n"
+           + ((if (.remote_ci.failures // [] | length) > 0 then .remote_ci.failures else [.remote_ci.summary // ""] end) | map(tostring) | join("\n")
+              | gsub("```"; "` ` `") | if length > 6000 then .[:6000] + "\n… (truncated)" else . end)
+           + "\n```"
+         else "" end)' "$STATE" >"$file" 2>/dev/null \
     || { log "issue: cannot write the result comment"; return 0; }
   if issue_write comment "$1" "$file"; then
     state_set '.issue.commented_at = $t' --arg t "$(now_utc)"
@@ -1314,22 +1488,22 @@ issue_close() { # ref
 }
 
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
-  local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed="" autoacc=""
+  local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed="" autoacc="" rscope=""
   local autoacc_jq='(.auto_accepted // []) | map("; auto-accepted: " + .rule + " (" + .node + ": " + ((.files // .scenarios // []) | join(", ")) + ")") | join("")'
   code="$(status_exit_code "$1")"
   # 시작 때 남긴 설정 안내(더 이상 쓰지 않는 저장소 병합 설정 등)는 실행 결과에도 붙인다.
   # 병합 커밋(아래 쓰기가 바꾸지 않는다)과 이슈 코멘트·닫기 여부도 같은 jq로 읽는다(#640, #714, #998).
-  # 재실행으로 통과한 흔들림 의심 검사(#981)도 결과·이슈 코멘트에 남겨 숨기지 않는다.
+  # 재실행으로 통과한 흔들림 의심 검사(#981)와 repair 범위 가드 보고(#950)도 결과·이슈 코멘트에 남겨 숨기지 않는다.
   # 자동 수용(#1010)은 종료 상태와 관계없이 붙인다. 다른 종료 코드는 기록이 있을 때만 jq로 읽는다.
   if [[ "$code" == 0 || "$code" == 20 ]]; then
     state_vars 'merged=(.merge.commit // "")' \
       'notes=((.policy.notices // []) | map("; notice: " + .) | join(""))' 'pnotes=((.publish.notes // []) | map("; publish: " + .) | join(""))' 'is_ref=(.issue.ref // "")' 'is_done=(.issue.commented_at // "")' \
       'flaky=((.flaky_suspects // []) | map("; flaky suspected: " + .command + " (rerun " + .rerun + " passed)") | unique | join(""))' \
-      'is_closed=(.issue.closed_at // "")' "autoacc=($autoacc_jq)"
+      'is_closed=(.issue.closed_at // "")' "autoacc=($autoacc_jq)" 'rscope=((.repair_scope_reports // []) | map("; " + .) | join(""))'
   elif grep -q '"auto_accepted"' "$STATE" 2>/dev/null; then
     autoacc="$(state "$autoacc_jq")"
   fi
-  message+="${flaky:-}${pnotes:-}${autoacc:-}${notes:-}"
+  message+="${flaky:-}${rscope:-}${pnotes:-}${autoacc:-}${notes:-}"
   state_set '.status = $s | .message = $m | .finished_at = $t' --arg s "$1" --arg m "$message" --arg t "$(now_utc)"
   # 결과가 정해진 종착(done·사람 판단)에서만 단다. 기준점이 바뀌어 멈춘 것(baseline_changed)은 resume으로 이어지므로 제외한다.
   # 병합 뒤 worktree 정리보다 먼저 단다 — 어댑터는 저장소 안에서 돈다.
@@ -1957,12 +2131,14 @@ check_baseline() {
 # 기준점 자동 수용 판정(#1010, manifest baseline.accept_repair_scope). check_baseline의 지역 변수 auto_files·auto_why를 채운다:
 # 수용하면 auto_files에 바뀐 경로(줄마다 하나), 범위 밖 파일이 있으면 그 파일로 바로 멈추고, 다른 조건이 안 맞으면 auto_why에 이유만 남긴다.
 # repair 범위 = 지금 findings가 온전한 토큰으로 인용한 경로(dir/는 그 아래 전부) ∪ 직전 실패 검사(repair_checks) 명령의 경로 토큰 ∪ 이 실행이 시작 HEAD부터 저장된 기준점까지 바꾼 파일.
+# repair 범위의 인용 경로 토큰(줄마다 하나). 기준점 자동 수용(#1010)과 repair 범위 가드(#950)가 같이 쓴다.
+REPAIR_SCOPE_TOKENS_JQ='[((.findings // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&=]+") | sub(":[0-9]+(:[0-9]+)?(-[0-9]+)?[.:]*$"; "")),
+      ((.repair_checks // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&]+"))]
+      | map(sub("[.:,]+$"; "") | sub("^\\./"; "")) | map(select(length > 0 and . != "/" and . != ".")) | unique | join("\n")'
 baseline_auto_scope() { # node head saved_head saved_tree tree
   local node="$1" head="$2" saved_head="$3" saved_tree="$4" tree="$5" status n_findings start_head tokens scope p op outside="" line
   state_vars 'status=.status' 'n_findings=(.findings // [] | length)' 'start_head=(.start_head // "none")' \
-    'tokens=([((.findings // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&=]+") | sub(":[0-9]+(:[0-9]+)?(-[0-9]+)?[.:]*$"; "")),
-      ((.repair_checks // [])[] | tostring | splits("[\\s()\\[\\]{},;\"'"'"'`<>|&]+"))]
-      | map(sub("[.:,]+$"; "") | sub("^\\./"; "")) | map(select(length > 0 and . != "/" and . != ".")) | unique | join("\n"))'
+    "tokens=($REPAIR_SCOPE_TOKENS_JQ)"
   if [[ "$CMD" != resume ]]; then auto_why="the command is $CMD, not resume"
   elif [[ "$node" != repair ]]; then auto_why="the run stopped at $node, not repair"
   elif [[ "$n_findings" == 0 ]]; then auto_why="the run has no findings to repair"
@@ -2002,6 +2178,57 @@ baseline_auto_scope() { # node head saved_head saved_tree tree
     baseline_stop "the repository changed after the runner stopped at $node; nothing ran. Not auto-accepted ($auto_rule): outside the repair scope: $outside. Undo the change and resume, or take it into this run with resume --accept-changes (see $RUN/baseline-changes.txt)"
   fi
   [[ -n "$auto_files" ]] || auto_why="auto-accept skipped: no changed file was found"
+}
+
+# repair 범위 가드(#950): repair가 Brief 범위 밖 파일을 바꿨으면, 이 런의 base-compare 기록(이미 얻은 base 출력)에 그 파일이 실패 위치로 있을 때만
+# repair 앞 내용으로 되돌린다. 기록이 없으면 base 검사를 다시 돌리지 않고 변경을 둔 채 보고만 한다. 보고는 막지 않는 finding(.repair_scope_reports)이다.
+# 범위 = repair 앞까지 이 런이 시작 HEAD부터 바꾼 파일 ∪ findings 인용 경로(dir/는 그 아래 전부) ∪ repair_checks 명령의 경로 토큰(baseline_auto_scope와 같은 토큰).
+repair_scope_guard() { # before-tree label
+  local before="$1" label="$2" after changed start_head tokens scope p t in_scope base_paths="" mode reports=() reverted=""
+  [[ -n "$before" ]] || return 0
+  after="$(worktree_tree 2>/dev/null || true)"
+  [[ -n "$after" && "$after" != "$before" ]] || return 0
+  changed="$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only "$before" "$after" 2>/dev/null || true)"
+  [[ -n "$changed" ]] || return 0
+  state_vars 'start_head=(.start_head // "none")' "tokens=($REPAIR_SCOPE_TOKENS_JQ)"
+  tokens="${tokens//"$REPO/"/}"
+  scope=$'\n'"$tokens"$'\n'
+  if [[ "$start_head" != none ]] && git -C "$REPO" cat-file -e "$start_head^{commit}" 2>/dev/null; then
+    scope+="$(git -c core.quotepath=false -C "$REPO" diff --no-renames --name-only "$start_head" "$before" 2>/dev/null || true)"$'\n'
+  fi
+  if [[ -d "$RUN/base-compare" ]]; then
+    base_paths=$'\n'"$(cat "$RUN"/base-compare/*.base-keys.txt 2>/dev/null | cut -f2 | LC_ALL=C sort -u)"$'\n'
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    in_scope=""
+    if [[ "$scope" == *$'\n'"$p"$'\n'* ]]; then in_scope=1
+    else
+      while IFS= read -r t; do
+        if [[ "$t" == */ && "$p" == "$t"* ]]; then in_scope=1; break; fi
+      done <<<"$tokens"
+    fi
+    [[ -z "$in_scope" ]] || continue
+    if [[ "$base_paths" == *$'\n'"$p"$'\n'* ]]; then
+      # repair 앞 트리에 있던 파일은 그 내용·실행 비트로, 없던 파일은 지워서 되돌린다.
+      if mode="$(git -C "$REPO" ls-tree "$before" -- "$p" 2>/dev/null | awk 'NR == 1 { print $1 }')" && [[ -n "$mode" ]]; then
+        mkdir -p "$(dirname "$REPO/$p")"
+        rm -f "$REPO/$p"
+        git -C "$REPO" cat-file blob "$before:$p" >"$REPO/$p"
+        [[ "$mode" != 100755 ]] || chmod +x "$REPO/$p"
+      else
+        rm -f "$REPO/$p"
+      fi
+      reverted=1
+      reports+=("repair scope: reverted $p ($label) — outside the brief scope and already failing on the base in this run's base-compare record ($RUN/base-compare); a repair does not fix a base failure to pass a check")
+    else
+      reports+=("repair scope: kept $p ($label) — outside the brief scope; no base-compare record of this run shows it failing on the base, so the change stays for review")
+    fi
+  done <<<"$changed"
+  [[ -z "$reverted" ]] || fp_invalidate
+  ((${#reports[@]})) || return 0
+  for p in "${reports[@]}"; do log "$p"; done
+  state_set '.repair_scope_reports = ((.repair_scope_reports // []) + $r)' --argjson r "$(jq -cn '$ARGS.positional' --args "${reports[@]}")"
 }
 
 # 실행 중인 런의 프로세스 기록(.process)과 proc_lstart·runner_alive·child_alive는 ps 분기 앞(파일 위쪽)에 있다.
@@ -2665,7 +2892,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     rc=0
     start="$SECONDS"
     check_log="$RUN/$label.check$i.log"
-    run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$cmd" >"$check_log" 2>&1 </dev/null || rc=$?
+    run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" HM_RUN_DIR="$RUN" bash -c "$cmd" >"$check_log" 2>&1 </dev/null || rc=$?
     seconds=$((SECONDS - start))
     results+=" + [{command:\$rs_c$i, exit:\$rs_x$i, tail:\$rs_t$i, seconds:\$rs_s$i}"
     result_args+=(--arg "rs_c$i" "$cmd" --argjson "rs_x$i" "$rc" --argjson "rs_s$i" "$seconds" --arg "rs_t$i" "$(tail -n 40 "$check_log")")
@@ -2683,7 +2910,7 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
       rerun="$(rerun_command "$cmd" "$check_log")"
     fi
     if [[ -n "$rerun" ]]; then
-      run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" bash -c "$rerun" >"$RUN/$label.check$i.rerun.log" 2>&1 </dev/null || rerun_rc=$?
+      run_in_group in_repo env GIT_TERMINAL_PROMPT=0 HM_TEST_JOBS="$CHECK_JOBS" HM_RUN_DIR="$RUN" bash -c "$rerun" >"$RUN/$label.check$i.rerun.log" 2>&1 </dev/null || rerun_rc=$?
       results+=" + {rerun:{command:\$rs_rc$i, exit:\$rs_rx$i, log:\$rs_rl$i}}"
       result_args+=(--arg "rs_rc$i" "$rerun" --argjson "rs_rx$i" "$rerun_rc" --arg "rs_rl$i" "$RUN/$label.check$i.rerun.log")
     fi
@@ -3661,24 +3888,45 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
 # 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
 # 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
 PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT="" PUB_NOTES="[]" PUB_TOOL="" PUB_BB_SLUG="" PUB_BRANCH=""
-pub_classify() { # stderr-file → authentication | git metadata write | other
+pub_classify() { # stderr-file → authentication | git metadata write | transient | other
   if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
     echo authentication
   elif grep -qiE 'cannot lock ref|Unable to create .*\.lock|\.lock.?: File exists|Read-only file system|\.git/worktrees|insufficient permission|unable to (write|create)' "$1"; then
     echo "git metadata write"
+  elif grep -qiE 'Something went wrong|HTTP 5[0-9][0-9]|(^|[^0-9])50[0234]([^0-9]|$)|Bad Gateway|Service Unavailable|Gateway Time-?out|rate limit|timed out|i/o timeout|Connection reset|Connection refused|Could not resolve host|TLS handshake|unexpected EOF' "$1"; then
+    echo transient
   else
     echo other
   fi
 }
+# GitHub 일시 오류(#926: GraphQL "Something went wrong"·5xx·rate limit·연결 끊김)는 HM_PUBLISH_RETRIES(기본 3)번까지
+# HM_PUBLISH_RETRY_SECONDS(기본 10초, 매번 두 배) 간격으로 다시 한다. 다시 하기 전에 PUB_RECHECK(함수 이름)가 0을 내면
+# 실패한 호출이 이미 일을 해 둔 것으로 보고 성공으로 끝낸다(오류 응답 뒤 PR이 생긴 경우의 중복 생성 방지). PUB_RECHECK는 한 번 쓰고 비운다.
+PUB_RECHECK=""
 pub_step() { # step command... → 성공이면 stdout을 PUB_OUT에, 실패면 PUB_FAIL에 사유를 남기고 1
-  local step="$1" err="$RUN/publish-step.err" rc=0
+  local step="$1" err="$RUN/publish-step.err" rc cause n=0 recheck="$PUB_RECHECK" max="${HM_PUBLISH_RETRIES:-3}" delay="${HM_PUBLISH_RETRY_SECONDS:-10}"
+  PUB_RECHECK=""
   shift
-  PUB_OUT="$("$@" 2>"$err" </dev/null)" || rc=$?
-  { printf '== %s: exit %s\n' "$step" "$rc"; cat "$err"; } >>"$RUN/publish-git.log"
-  ((rc != 0)) || return 0
-  PUB_FAIL="$step failed ($(pub_classify "$err")): $(grep -v '^[[:space:]]*$' "$err" | tail -n 3 | paste -sd ' ' - | cut -c1-300)"
-  [[ -s "$err" ]] || PUB_FAIL+="exit $rc"
-  return 1
+  [[ "$max" =~ ^[0-9]{1,2}$ ]] || max=3
+  [[ "$delay" =~ ^[0-9]{1,4}$ ]] || delay=10
+  while :; do
+    rc=0
+    PUB_OUT="$("$@" 2>"$err" </dev/null)" || rc=$?
+    { printf '== %s: exit %s\n' "$step" "$rc"; cat "$err"; } >>"$RUN/publish-git.log"
+    ((rc != 0)) || return 0
+    cause="$(pub_classify "$err")"
+    PUB_FAIL="$step failed ($cause): $(grep -v '^[[:space:]]*$' "$err" | tail -n 3 | paste -sd ' ' - | cut -c1-300)"
+    [[ -s "$err" ]] || PUB_FAIL+="exit $rc"
+    if [[ "$cause" != transient ]] || ((n >= max)); then return 1; fi
+    n=$((n + 1))
+    log "publish: $step hit a transient error; retrying in ${delay}s ($n/$max)"
+    ((delay == 0)) || sleep "$delay"
+    delay=$((delay * 2))
+    if [[ -n "$recheck" ]] && "$recheck"; then
+      log "publish: $step had already taken effect despite the transient error"
+      return 0
+    fi
+  done
 }
 pub_in_repo() { (cd "$REPO" && "$@"); }
 # publish가 막지 않고 우회한 사실(#997)은 progress.log와 .publish.notes에 남고, finish가 종료 메시지에 붙인다.
@@ -3692,7 +3940,8 @@ brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " �
 pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
   fp_invalidate
   read_head
-  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m] | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t, notes: $n}' \
+  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m]
+    | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t, notes: $n, transient: ($m | test(" failed \\(transient\\): "))}' \
     --argjson n "$PUB_NOTES" --arg h "$REPO_HEAD_OUT" --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" --arg m "$1" \
     --arg l "$RUN/publish-git.log" --arg t "$(now_utc)"
   log "publish failed: $1"
@@ -3823,6 +4072,17 @@ pub_find_pr() { # branch → PUB_PR_URL(없으면 빈 값)·PUB_PR_DEST(Bitbucke
     IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.[0] // {} | [(.url // ""), (.baseRefName // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
   fi
 }
+# 일시 오류로 실패한 PR 생성이 PR을 이미 열었는가(#926). 열었으면 그 URL을 PUB_OUT에 두고 0, 아니면 앞 실패 사유를 되돌리고 1.
+PUB_RECHECK_BRANCH=""
+pub_created_recheck() {
+  local fail="$PUB_FAIL"
+  if pub_find_pr "$PUB_RECHECK_BRANCH" && [[ -n "$PUB_PR_URL" ]]; then
+    PUB_OUT="$PUB_PR_URL"
+    return 0
+  fi
+  PUB_FAIL="$fail"
+  return 1
+}
 pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열린 PR이 있으면 그것을 쓰고, 없으면 pub_find_pr가 고른 도구로 만든다
   local branch="$1" base="$2" title="$3" milestone="$4" args=() body="$RUN/pr-body.md"
   pub_find_pr "$branch" || return 1
@@ -3833,6 +4093,7 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열�
   if [[ -n "$PUB_TOOL" ]]; then
     args=(--ready)
     [[ -z "$base" ]] || args+=(--base "$base")
+    PUB_RECHECK_BRANCH="$branch" PUB_RECHECK=pub_created_recheck
     pub_step "PR create" pub_in_repo "$PUB_TOOL" "${args[@]}" --title "$title" --body-file "$body" || return 1
   elif [[ -n "$PUB_BB_SLUG" ]]; then
     pub_step "PR create" bb_api POST "$PUB_BB_SLUG/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
@@ -3852,6 +4113,7 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열�
         pub_note "milestone '$milestone' not found; opened without it"
       fi
     fi
+    PUB_RECHECK_BRANCH="$branch" PUB_RECHECK=pub_created_recheck
     pub_step "PR create" pub_in_repo gh pr create "${args[@]}" || return 1
   fi
   PUB_PR_URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$PUB_OUT" | tail -n 1 || true)"
@@ -4212,9 +4474,64 @@ release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree}
   fi
 }
 
+# 원격 CI 환경 실패(#1149): 실패 원문이 인프라 신호(HTTP 403/429·rate limit·DNS·연결 거부·다운로드 실패·러너 할당 실패)이고
+# 이번 변경 경로(이름 또는 basename)가 원문에 하나도 나오지 않으면 코드 실패가 아니다. 판정은 모델 없이 결정적으로 한다.
+# 변경 경로는 origin/<publish.base>와의 merge-base부터, 그 ref가 없으면 실행 기준(.diff_base // .start_head)부터 센다.
+RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)'
+rci_environmental() { # remote-ci-output
+  local text base from paths p
+  text="$(jq -r '[.summary // ""] + (.failures // []) | map(tostring) | join("\n")' "$1" 2>/dev/null)" || return 1
+  grep -Eiq "$RCI_ENV_RE" <<<"$text" || return 1
+  base="$(state '.publish.base // .policy.merge.base // ""')"
+  from=""
+  [[ -z "$base" ]] || from="$(git -C "$REPO" merge-base "origin/$base" HEAD 2>/dev/null || true)"
+  [[ -n "$from" ]] || from="$(state '.diff_base // .start_head // ""')"
+  [[ -n "$from" ]] || return 1
+  paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$from" HEAD 2>/dev/null)" || return 1
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    [[ "$text" != *"$p"* && "$text" != *"${p##*/}"* ]] || return 1
+  done <<<"$paths"
+}
+# GitHub 저장소면 head의 실패한 Actions 실행마다 실패 job만 다시 돌린다(gh run rerun --failed). 하나도 못 돌리면 1.
+rci_rerun_failed() { # head pr-url
+  local origin ids id
+  origin="$(repo_slug "$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)")"
+  [[ "$(pr_provider "$2")" == github || "$origin" == github.com/* || ( -n "${GH_HOST:-}" && "$origin" == "$GH_HOST"/* ) ]] || return 1
+  command -v gh >/dev/null 2>&1 || return 1
+  ids="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,status,conclusion 2>/dev/null \
+    | jq -r '.[]? | select(.status == "completed" and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))) | .databaseId')" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    (cd "$REPO" && gh run rerun "$id" --failed) >>"$RUN/remote-ci-rerun.log" 2>&1 || return 1
+  done <<<"$ids"
+}
+# 환경 실패를 처리했으면 0(재실행 뒤 remote_ci를 다시 보거나 environment_failure로 사람에게 넘김), 코드 실패면 1.
+# 그래프에 environment_failure 전이가 없는(동기화 전) 프로젝트는 예전처럼 repair로 보낸다.
+rci_reruns() { # head → 그 head에서 이미 다시 돌린 횟수
+  jq -r --arg h "$1" 'if (.remote_ci_reruns.head // "") == $h then .remote_ci_reruns.count else 0 end' "$STATE"
+}
+rci_environment_failure() { # head pr-url remote-ci-output
+  local n
+  has_edge remote_ci environment_failure && rci_environmental "$3" || return 1
+  n="$(rci_reruns "$1")"
+  if ((n < MAX_REMOTE_CI_RERUNS)) && has_edge remote_ci remote_ci_environment_rerun && rci_rerun_failed "$1" "$2"; then
+    log "remote CI failed on an infrastructure signal outside this change; reran the failed jobs ($((n + 1))/$MAX_REMOTE_CI_RERUNS) without changing code"
+    go remote_ci remote_ci_environment_rerun '.remote_ci_reruns = {head: $h, count: ($n | tonumber + 1)} | .remote_ci.environment_rerun = true' \
+      --arg h "$1" --arg n "$n"
+    return 0
+  fi
+  go remote_ci environment_failure '.remote_ci.environment_failure = true | .needs_user_decision = true
+    | .findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI environment failure: " + .))
+    | .environment_failure = $why' \
+    --arg why "$(if ((n >= MAX_REMOTE_CI_RERUNS)); then printf 'the failed jobs were rerun %s time(s) (limits.max_remote_ci_reruns) and still fail' "$n"; else printf 'the failed jobs could not be rerun (not a GitHub Actions run, or gh run rerun failed)'; fi)"
+  return 0
+}
+
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
 remote_ci() {
-  local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended
+  local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended reruns
   IFS=$'\037' read -r skipped pr_url attempts <<<"$(state_fields '(.publish.skipped // ""), (.publish.pr_url // ""), .attempts')"
   if [[ "$skipped" != "" ]]; then
     go remote_ci remote_ci_passed_or_not_required '.remote_ci = {status: "not_required", summary: "nothing was pushed"}'
@@ -4223,6 +4540,9 @@ remote_ci() {
   hb="$(git -C "$REPO" rev-parse HEAD --abbrev-ref HEAD)"
   head="${hb%%$'\n'*}" branch="${hb#*$'\n'}"
   label="remote-ci-$attempts"
+  # 환경 실패 재실행(#1149) 뒤 다시 보는 관찰은 앞 결과를 덮지 않게 다른 이름으로 남긴다.
+  reruns="$(rci_reruns "$head")"
+  [[ "$reruns" == 0 ]] || label+="-rerun-$reruns"
   run_node remote_ci "$label" "$CONTEXT
 
 You are the remote_ci node. Do not edit any file, commit, or push. The publish node pushed commit $head on branch $branch${pr_url:+ (pull request $pr_url)}. Find out whether the remote CI for exactly that commit passed, without asking anyone anything:
@@ -4298,6 +4618,8 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
       go remote_ci remote_ci_passed_or_not_required
       ;;
     failed)
+      # 인프라 신호뿐이고 이번 변경과 무관한 실패는 코드를 고치지 않는다 — 실패 job만 다시 돌리거나 사람에게 넘긴다(#1149).
+      rci_environment_failure "$head" "$pr_url" "$out" && return
       state_set '.findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI failed: " + .))
         | .needs_user_decision = false'
       # review는 원격 CI 실패도 blocking finding과 같은 수리 동의를 거친다(HM_APPROVAL=auto면 바로 진행).
@@ -4664,6 +4986,23 @@ outside_base_merge() { # commit
   [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]]
 }
 
+# origin/<branch>가 HEAD 위에 바깥 게이트가 얹은 base 병합 커밋(#1096 update_branch)만 쌓아 앞섰는가: 첫 부모 사슬이 HEAD로 이어지고,
+# 사슬의 커밋마다 부모가 정확히 둘이며 둘째 부모가 origin/<base>의 조상이다. 그 밖의 바깥 커밋은 받지 않는다(일반 push가 거절돼 사람에게 간다).
+outside_base_merges_ahead() { # base branch
+  local head cur second n=0
+  head="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)" || return 1
+  cur="$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$2^{commit}" 2>/dev/null)" || return 1
+  [[ "$cur" != "$head" ]] || return 1
+  while [[ "$cur" != "$head" ]]; do
+    n=$((n + 1))
+    ((n <= 20)) || return 1
+    second="$(git -C "$REPO" rev-parse -q --verify "$cur^2" 2>/dev/null)" || return 1
+    if git -C "$REPO" rev-parse -q --verify "$cur^3" >/dev/null 2>&1; then return 1; fi
+    git -C "$REPO" merge-base --is-ancestor "$second" "refs/remotes/origin/$1" 2>/dev/null || return 1
+    cur="$(git -C "$REPO" rev-parse -q --verify "$cur^1" 2>/dev/null)" || return 1
+  done
+}
+
 base_sync_fail() { # reason [findings-json]
   state_set '.findings = ($f // [$r]) | .base_sync_failed = $r | del(.base_sync_outside)' --arg r "$1" --argjson f "${2:-null}"
   log "base sync failed: $1"
@@ -4675,7 +5014,8 @@ base_sync_fail() { # reason [findings-json]
 # rebase·force push·base push는 하지 않는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패는 사람에게 넘긴다.
 sync_base() {
   local base branch from n label log target files f markers="" unresolved status conflicts="[]" resolved_by=driver rc=0 to
-  base="$(state '.policy.merge.base // ""')"
+  # 병합 단계가 아닌 런(sync-base로 다시 연 PR 단계 런, #1151)은 merge_policy가 없다 — PR 대상(publish.base)을 기준으로 쓴다.
+  base="$(state '.policy.merge.base // .publish.base // ""')"
   branch="$(state '.publish.branch // ""')"
   n="$(state '(.base_syncs // []) | length')"
   label="sync-base-$((n + 1))"
@@ -4709,6 +5049,15 @@ sync_base() {
       return
     fi
   else
+    # 남은 clone은 게이트가 PR 브랜치에 push한 base 병합 커밋을 모른다. 그 위에서 merge해야 일반 push가 받아들여진다(#1151).
+    if outside_base_merges_ahead "$base" "$branch"; then
+      log "origin/$branch has base merges pushed from outside on top of ${from:0:12}; fast-forwarding to $(git -C "$REPO" rev-parse --short=12 "origin/$branch") first"
+      if ! git -C "$REPO" merge --ff-only "refs/remotes/origin/$branch" >>"$log" 2>&1; then
+        base_sync_fail "cannot fast-forward to the base merges pushed to origin/$branch from outside: $(tail -c 300 "$log")"
+        return
+      fi
+      state_set '.head = $h' --arg h "$(git -C "$REPO" rev-parse HEAD)"
+    fi
     if git -C "$REPO" merge-base --is-ancestor "origin/$base" HEAD 2>/dev/null; then
       base_sync_fail "the branch already contains origin/$base, but the host still reports a conflict with it"
       return
@@ -5179,8 +5528,14 @@ CHECK_127_HINT="검사 명령 형식 확인: command not found — check that th
 CHECK_FORMAT_RULE="Each checks and final_checks item is one shell command line that runs as is with bash -c: no backticks around or inside it (use \$(...) for command substitution), no description or dash separator after it, no list marker, no comment-only item. The driver rejects a brief or release plan with any other item before approval. (checks·final_checks 항목은 셸에서 그대로 실행할 명령 한 줄만, 백틱·설명·주석 금지) Write every path exactly as it is in the repository, in plain UTF-8 and never shortened or escaped, and write a command the project documents give in its documented form, with every required argument. (경로는 UTF-8 원문 그대로, 프로젝트 문서에 있는 명령은 필수 인자까지 문서의 형태 그대로)"
 # base 대비 '건드리지 않았다' 검사를 merge-base 기준으로 쓰게 한다(#543). base tip 비교는 런 도중 base에 들어온 커밋을 브랜치 변경으로 센다.
 HEAD_RULE="Do not run git operations that move HEAD (commit, merge, rebase, pull, reset, checkout, switch, stash pop); the driver's sync_base catches the work branch up with the base branch."
+# deliver·repair가 원격 CI의 환경 실패(403·rate limit 등)를 CI 설정·테스트 손질로 우회하지 못하게 한다(#1149). 환경 실패 재실행은 러너가 한다.
+CI_GUARD_RULE="Do not change CI configuration, workflows, or test infrastructure (.github/workflows/**, skipping or disabling tests, loosening checks) to get around a failure unless the approved scope is about them; an infrastructure failure outside your change is left to the driver."
 BEHIND_BASE_RULE="If you find the work branch behind the base branch, state it as a fact in the brief; do not plan git steps to catch it up."
 
+# base 대비 새 실패만 보는 검사(#950): 임시 폴더+comm 비교는 base 쪽 경로가 ../../<tmp>/…로 찍혀 같은 오류를 새 오류로 센다.
+BASE_COMPARE_RULE="A check that should fail only on errors new against the base (a type check or linter that already fails on the base branch) runs as bash .ai-harness/workflows/workflow-driver.sh base-compare -- '<command>': the driver runs the command on the work tree and on the merge base in a separate git worktree, normalizes the paths, and fails only on new (code, path, message) errors. Do not write that comparison yourself with a temporary checkout and comm."
+# repair가 base에서 이미 실패하던 범위 밖 파일을 고쳐 검사를 통과시키지 않게 한다(#950). 되돌림은 base-compare 기록이 근거일 때만이다.
+REPAIR_BASE_FAILURE_RULE="Do not edit a file outside the brief's scope that already fails the same check on the base branch just to make a check pass; report it in your output instead. The driver reverts such an edit when its base-compare record shows the file failing on the base."
 MERGE_BASE_RULE="A check that the branch did not change certain files (version files, generated files) compares against the merge base: git diff --quiet origin/<base>...HEAD -- <files> (three dots), never the base tip, so commits that land on the base during the run do not count as branch changes."
 
 # bug-fix Brief의 영향·데이터 출처·후속 항목(#729). 빈 값 거르기 같은 방어 수정만으로 끝내지 않고, 잘못된 값이 생기는 곳을 찾게 한다.
@@ -5298,6 +5653,7 @@ Put the exact shell commands that must pass before the fix is done in checks and
 $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
+$BASE_COMPARE_RULE
 $HEAD_RULE
 $BEHIND_BASE_RULE
 $ROOT_CAUSE_RULE"
@@ -5320,6 +5676,7 @@ Put the exact shell commands that must pass before the change is done in checks 
 $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
+$BASE_COMPARE_RULE
 $HEAD_RULE
 $BEHIND_BASE_RULE"
     inputs="Request:
@@ -5337,6 +5694,7 @@ Put the exact shell commands that must pass before the feature is done in checks
 $CHECK_FORMAT_RULE
 $TEST_JOBS_RULE
 $MERGE_BASE_RULE
+$BASE_COMPARE_RULE
 $HEAD_RULE
 $BEHIND_BASE_RULE
 $DESIGN_RULE
@@ -6179,8 +6537,8 @@ execute() {
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
            # UI 미검증 멈춤(#926)은 손으로 publish하라고 하지 않고 approval auto가 대신하지 않는 이유와 resume --accept-ui를 안내한다.
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" --arg why "$UI_STOP_WHY" --arg id "$RUN_ID" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
-             + (if .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not) then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published. " + $why + ": to publish with the UI unverified, resume --run " + $id + " --accept-ui [--reason \"<사유>\"]; or make verification possible, then start a new run)" else "" end)' "$STATE");$(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" --arg why "$UI_STOP_WHY" --arg id "$RUN_ID" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
+             + (if .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not) then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published. " + $why + ": to publish with the UI unverified, resume --run " + $id + " --accept-ui [--reason \"<사유>\"]; or make verification possible, then start a new run)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -6744,7 +7102,7 @@ $dl_choice"
 
 You are the deliver node. Implement the approved $BRIEF_TITLE below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
-Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $dl_checks
+Do not commit, push, create a PR, or change scope. $HEAD_RULE $CI_GUARD_RULE After you finish, the driver itself runs these checks: $dl_checks
 Beyond these checks, $FINAL_CHECKS_RULE$dl_design$GENERAL_WRITE_RULE
 Return JSON matching the schema: summary is a concise summary of changed areas and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
@@ -7184,7 +7542,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         # 요청·응답·종료 코드·저장 값을 behavior-review-<시도>/<id>/에 남긴다. 저장소는 바꾸지 않는다(읽기 노드의 지문 비교가 막는다).
         # verified는 id마다 기록·종료 코드(또는 status)·부수효과 관찰·실제로 있는 증거 파일이 있을 때만 믿는다 — ui_review의 captures_present와 같은 규칙이다.
         local bh_label bh_iq bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
-        local bh_retries bh_miss="" bh_files="" bh_near bh_f
+        local bh_retries bh_miss="" bh_files="" bh_near bh_f bh_soft="" bh_why bh_tmp
         IFS=$'\037' read -r bh_label bh_ui bh_iq bh_retries <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length), '"$IQ_STATE_JQ"', (.behavior_evidence_retries // 0)')"
         bh_ev="$RUN/$bh_label"
         # resume이 같은 시도를 다시 돌 때 이전 증거가 이번 근거로 섞이지 않게 한다.
@@ -7220,7 +7578,7 @@ Send requests only to loopback addresses (localhost, 127.0.0.1, [::1]); the help
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 Report one checks entry per id below: observed (what you saw), exit_code (the CLI exit code or the HTTP status), side_effect_observed (what re-reading the stored value showed; leave it empty only when the side effect check says none:), and evidence (the files the helper wrote, relative to $bh_ev, for example <id>/response.body or <id>/exit_code).
-Name in evidence only paths that behavior-probe.sh wrote, or files you saved yourself under $bh_ev with their final name: no temporary suffix (such as the random one mktemp adds); save to or rename to the final name before you report it. The runner rejects a path that does not exist.
+Name in evidence only paths that exist: files or a non-empty directory that behavior-probe.sh wrote, or files you saved yourself under $bh_ev with their final name: no temporary suffix (such as the random one mktemp adds); save to or rename to the final name before you report it. The runner rejects a path that does not exist.
 status: verified when you drove every entry point, each matched its expectation, and nothing is left in unverified; issues when an entry point does not behave as expected (one blocking_findings entry each, with its evidence path); unverified when you could not start the app, could not drive an entry point, or could not observe a side effect it names.$(review_evidence_feedback "$bh_label")
 Return only JSON matching the schema.
 $(if [[ -n "$bh_uimd" ]]; then printf '\nApp-run, Doctor, and seed sections of .ai-harness/docs/ui.md:\n%s\n' "$bh_uimd"; fi)
@@ -7261,13 +7619,39 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
                 case "$bh_p" in
                   "$bh_ev"/?*)
                     [[ ! -f "$bh_p" ]] || continue
+                    # 비어 있지 않은 폴더는 그 안의 파일이 증거다(#1156). 빈 폴더는 missing과 구분해 적는다.
+                    if [[ -d "$bh_p" ]]; then
+                      [[ -z "$(find "$bh_p" -type f 2>/dev/null | head -n 1)" ]] || continue
+                      bh_why="empty directory"
+                    else
+                      # mktemp 접미어(.XXXX)만 붙어 남은 파일이 하나면 적힌 이름으로 rename해 통과시킨다(#1156).
+                      bh_tmp=""
+                      for bh_f in "$bh_p".*; do
+                        [[ -f "$bh_f" && "${bh_f##*.}" =~ ^[A-Za-z0-9]{4,12}$ && "${bh_f%.*}" == "$bh_p" ]] || continue
+                        [[ -z "$bh_tmp" ]] && bh_tmp="$bh_f" || bh_tmp="-"
+                      done
+                      if [[ -n "$bh_tmp" && "$bh_tmp" != - ]] && mv -n "$bh_tmp" "$bh_p" 2>/dev/null && [[ -f "$bh_p" ]]; then
+                        log "$bh_label: evidence ${bh_tmp#"$bh_ev"/} carried a temporary suffix; renamed to ${bh_p#"$bh_ev"/}"
+                        bh_files=""
+                        continue
+                      fi
+                      bh_why=missing
+                    fi
+                    # 헬퍼가 그 검사의 기록(cli: command.txt·exit_code, http: status)을 다 남겼으면 경로 하나 때문에 사람에게 넘기지 않고 요약에만 남긴다(#1156).
+                    if [[ "$bh_a" != */* && "$bh_a" != *..* ]] && { [[ -f "$bh_ev/$bh_a/command.txt" && -s "$bh_ev/$bh_a/exit_code" ]] || [[ -s "$bh_ev/$bh_a/status" ]]; }; then
+                      bh_soft+="${bh_soft:+; }$bh_a: $bh_b ($bh_why)"
+                      continue
+                    fi
                     # 오기(임시 접미사 등)를 짚도록 증거 폴더 기준 상대 경로가 같은 접두어로 시작하는 실제 파일을 붙인다(#1153).
-                    [[ -n "$bh_miss" ]] || bh_files="$(cd "$bh_ev" && find . -type f 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort)"
+                    [[ -n "$bh_files" ]] || bh_files="$(cd "$bh_ev" && find . -type f 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort)"
                     bh_miss=1 bh_near=""
-                    while IFS= read -r bh_f; do
-                      [[ -z "$bh_f" || "$bh_f" != "${bh_p#"$bh_ev"/}"* ]] || bh_near+="${bh_near:+, }$bh_f"
-                    done <<<"$bh_files"
-                    bh_gaps+="$bh_a: $bh_b: missing (${bh_near:+nearest: }${bh_near:-no file with the same prefix})"$'\n' ;;
+                    if [[ "$bh_why" == missing ]]; then
+                      while IFS= read -r bh_f; do
+                        [[ -z "$bh_f" || "$bh_f" != "${bh_p#"$bh_ev"/}"* ]] || bh_near+="${bh_near:+, }$bh_f"
+                      done <<<"$bh_files"
+                      bh_why="missing (${bh_near:+nearest: }${bh_near:-no file with the same prefix})"
+                    fi
+                    bh_gaps+="$bh_a: $bh_b: $bh_why"$'\n' ;;
                   *) bh_gaps+="$bh_a: $bh_b: outside the evidence directory"$'\n' ;;
                 esac ;;
             esac
@@ -7294,8 +7678,11 @@ Fix the evidence record so every path names one of these files, or drive the che
           [[ "$bh_ui" -eq 0 ]] || bh_to=behavior_verified_ui_affected
           # 화면 검증이 없고 interrogate(#969)가 켜졌으면 publish 앞에서 한 번 더 거친다.
           [[ "$bh_ui" -ne 0 || "$bh_iq" != run ]] || ! has_edge behavior_review behavior_verified_interrogate || bh_to=behavior_verified_interrogate
-          go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t | del(.behavior_evidence_retries)' \
-            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)"
+          [[ -z "$bh_soft" ]] || log "$bh_label: evidence paths ignored because the helper record of the check is complete: $bh_soft"
+          go behavior_review "$bh_to" '.behavior_review = {status: "verified", evidence_dir: $bh_e,
+              summary: (($r[0].summary | sub("\\s+\\z"; "")) + (if $bh_n == "" then "" else " (evidence paths not found, helper record used: " + $bh_n + ")" end))}
+            | .reviewed_tree = $bh_t | del(.behavior_evidence_retries)' \
+            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)" --arg bh_n "$bh_soft"
         elif [[ "$bh_status" == issues && "$bh_nb" -gt 0 ]]; then
           go behavior_review "$(edge_when behavior_review repair)" '.behavior_review = {status: "issues", summary: $r[0].summary, evidence_dir: $bh_e}
             | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false
@@ -7313,7 +7700,7 @@ Fix the evidence record so every path names one of these files, or drive the che
         fi
         ;;
       repair)
-        local before_fix denied rp_command_error rp_rewrites rp_fixable
+        local before_fix denied rp_command_error rp_rewrites rp_fixable rp_tree=""
         # 명령 자체의 오류(#1020)는 attempts를 올리기 전에 Brief로 돌려보내 명령을 고친다. 작업 트리는 그대로 두고 수리 기록만 비운다.
         # 재작성 한도를 넘었거나, 전이가 없는 그래프거나, 모두 --check로 준 명령이면 사람에게 넘긴다.
         IFS=$'\037' read -r rp_command_error rp_fixable rp_rewrites <<<"$(state_fields '((.check_command_error // []) | length), ([(.check_command_error // [])[] | select(.from_cli | not)] | length), (.brief_rewrites // 0)')"
@@ -7346,6 +7733,8 @@ Fix the evidence record so every path names one of these files, or drive the che
         state_set '.attempts += 1 | .repaired_findings = .findings | if .workflow == "review" then .repaired_all = ((.repaired_all // []) + .findings) else . end'
         fp_now
         before_fix="$FP"
+        # 범위 가드(#950)가 repair 변경을 가려 되돌릴 기준 트리. review는 동의 범위(agreed_scope)가 따로 있다.
+        [[ "$WORKFLOW" == review ]] || rp_tree="$(worktree_tree 2>/dev/null || true)"
         # review의 동의 범위는 사람이 본 finding이다(#896). 검증 실패로 다시 수리할 때는 그 finding과 거기서 생긴 검사 실패만 고치게 한정한다.
         local agreed_scope=""
         if [[ "$WORKFLOW" == review && -f "$RUN/brief.json" ]]; then
@@ -7356,8 +7745,10 @@ Fix the evidence record so every path names one of these files, or drive the che
         run_node repair "repair-$(state .attempts)" "$CONTEXT
 
 You are the repair node. Fix only these blocking findings. Follow the project test policy. Do not commit, push, create a PR, or change unrelated files; the driver commits checkpoints itself when git_policy allows. $HEAD_RULE
+$CI_GUARD_RULE
 $NODE_TEST_RULE
 After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')$GENERAL_WRITE_RULE
+$REPAIR_BASE_FAILURE_RULE
 ${agreed_scope:+
 $agreed_scope}
 Blocking findings:
@@ -7371,6 +7762,8 @@ $(brief_context)"
             state_set '.attempts -= 1'
             finish incomplete "repair changed nothing because the session was denied: $denied. This environment failure does not count as a repair attempt; allow those paths (or move the repository out of a protected folder) and run resume"
           fi
+        elif [[ -n "$rp_tree" ]]; then
+          repair_scope_guard "$rp_tree" "repair-$(state .attempts)"
         fi
         checkpoint "repair-$(state .attempts)"
         # 그래프가 repair 뒤 verify 노드로 가면(bug-fix·review) 검증은 그 노드가 한다. 아니면(feature) 여기서 실행한다.
@@ -7597,7 +7990,35 @@ default_runtime() {
   return 1
 }
 
+# sync-base(#1151): 받는 런은 바깥 병합 게이트가 이 런이 push한 PR을 보고 base 충돌을 알린 끝난 런뿐이다. 거부는 상태를 바꾸지 않는다
+# (--run-dir로 방금 복사한 폴더는 지운다). 받으면 아래 실행 시작에서 done → sync_base(gate_base_conflict) 전이로 다시 연다.
+sync_base_refuse() { # reason
+  [[ -z "$SB_ADOPTED" ]] || rm -rf "${RUN:?}"
+  printf 'sync-base refused for run %s: %s; nothing was changed\n' "$RUN_ID" "$1" >&2
+  exit 2
+}
+sync_base_admit() {
+  local st node branch pr approved base hb head ob
+  IFS=$'\037' read -r st node branch pr approved base hb <<<"$(state_fields '(.status // ""), (.node // ""), (.publish.branch // ""), (.publish.pr_url // ""),
+    ((.approval.brief_hash // "") != "" and .approval.brief_hash == .brief_hash), (.policy.merge.base // .publish.base // ""), (.head // "")')"
+  [[ "$st" == "done" && "$node" == "done" ]] || sync_base_refuse "the run is not finished as done (status ${st:-unknown}, node ${node:-unknown})"
+  has_edge "done" gate_base_conflict || sync_base_refuse "the $WORKFLOW graph has no done -> sync_base (gate_base_conflict) transition; sync the harness (/harness-init --sync)"
+  [[ -n "$branch" && -n "$pr" ]] || sync_base_refuse "the run has no pushed branch and pull request (publish.branch, publish.pr_url)"
+  [[ "$approved" == true ]] || sync_base_refuse "the run has no approved brief"
+  [[ -n "$base" ]] || sync_base_refuse "the run has no base branch (merge_policy.base or publish.base)"
+  head="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null || true)"
+  ob="$(git -C "$REPO" rev-parse -q --verify "refs/remotes/origin/$branch^{commit}" 2>/dev/null || true)"
+  [[ -n "$head" ]] && [[ "$head" == "$hb" || "$head" == "$ob" ]] \
+    || sync_base_refuse "HEAD of $REPO (${head:0:12}) is not the run's branch $branch (run head ${hb:0:12}${ob:+, origin/$branch ${ob:0:12}})"
+  [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)" ]] || sync_base_refuse "the working tree of $REPO has uncommitted changes"
+  refuse_claude_protected "$RUN_RUNTIME"
+}
+
 case "$CMD" in
+  sync-base)
+    [[ -f "$STATE" ]] || { printf 'run not found: %s\n' "$RUN" >&2; exit 2; }
+    sync_base_admit
+    ;;
   start)
     PROJECT_KEY="$(project_key)"
     case "${RUNTIME:-}" in
@@ -8508,5 +8929,15 @@ else
   rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
   [[ "$CMD" != resume || -n "$run_awaiting" ]] || GO_NODE="$run_node"
+fi
+# sync-base(#1151): 끝난 런을 그래프 전이 done → sync_base(gate_base_conflict)로 다시 연다. 지난 결과(메시지·끝난 시각)는 지우고,
+# 기준 head는 지금 clone의 HEAD(바깥 base 갱신으로 origin/<branch>가 앞섰으면 그 커밋)로 둔다. 이후는 sync_base 그대로다.
+if [[ "$CMD" == sync-base ]]; then
+  sb_head="$(git -C "$REPO" rev-parse HEAD)"
+  [[ "$sb_head" == "$(state .head)" ]] || log "the clone is at origin/$(state .publish.branch) ${sb_head:0:12}, ahead of the run's head $(state '.head[:12]'); syncing from there"
+  go "done" gate_base_conflict '.findings = [] | del(.message, .finished_at, .baseline_warning, .base_sync_failed, .base_sync_outside)
+    | .repo = $sb_repo | .head = $sb_head | if $sb_from == "" then . else .adopted_from = {run_dir: $sb_from, at: $sb_at} end' \
+    --arg sb_repo "$REPO" --arg sb_head "$sb_head" --arg sb_from "${SB_ADOPTED:+$SB_RUN_DIR}" --arg sb_at "$(now_utc)"
+  unset sb_head
 fi
 execute

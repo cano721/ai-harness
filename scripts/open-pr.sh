@@ -13,10 +13,12 @@ usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <
        open-pr.sh --decline <PR URL> [--comment <text>]   # PR을 병합 없이 닫는다(GitHub close, Bitbucket decline)
        open-pr.sh --list-open [<저장소 URL>]   # 열린 PR을 {url, head(브랜치 이름)} 한 줄씩. URL이 없으면 현재 저장소 origin
        open-pr.sh --merge <PR URL> --head <sha> [--method squash|merge|default]   # draft를 풀고 head가 같을 때만 병합
-         --status는 head·base(대상 브랜치)·created(UTC, 초까지)·draft·ci(success|pending|failure|none)·mergeable(mergeable|conflicting|unknown)·behind(기준 브랜치에 뒤처져 병합이 막힘, GitHub만)도 낸다
+         --status는 head·head_ref(head 브랜치 이름)·base(대상 브랜치)·created(UTC, 초까지)·draft·ci(success|pending|failure|none)·mergeable(mergeable|conflicting|unknown)·behind(기준 브랜치에 뒤처져 병합이 막힘, GitHub만)도 낸다
          --merge 종료 코드: 6 head가 바뀜 · 7 병합됐지만 병합된 head가 다름 · 8 실패 뒤 draft로 되돌리지 못함 · 5 그 밖의 실패
        open-pr.sh --update-branch <PR URL>   # 기준 브랜치를 PR 브랜치로 병합해 갱신한다(GitHub만)
          종료 코드: 9 충돌 · 3 지원하지 않는 호스트 · 5 그 밖의 실패
+       open-pr.sh --ci-jobs <PR URL>   # head 커밋의 모든 CI 실행(run)의 job을 [{run, name, conclusion}] JSON으로(GitHub만, 그 밖은 3)
+       open-pr.sh --rerun-failed <PR URL> --run <run id>   # 그 실행의 실패 job만 다시 돌린다(GitHub만, 그 밖은 3)
 env:   Bitbucket은 ATLASSIAN_USER + BITBUCKET_API_TOKEN (Basic Auth)
        HM_OPEN_PR_DRY_RUN=1 이면 요청만 출력하고 보내지 않는다
 EOF
@@ -24,9 +26,13 @@ EOF
 }
 
 title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"; draft=true
-update_url=""
+update_url=""; ci_jobs_url=""; rerun_url=""; run_id=""
 while (( $# > 0 )); do
   case "$1" in
+    --ci-jobs|--rerun-failed|--run)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      case "$1" in --ci-jobs) ci_jobs_url="$2" ;; --rerun-failed) rerun_url="$2" ;; *) run_id="$2" ;; esac
+      shift 2 ;;
     --check) check=1; shift ;;
     --list-open) list=1; shift; [[ "${1:-}" != https://* ]] || { list_url="$1"; shift; } ;;
     --status) status_url="${2:-}"; shift 2 ;;
@@ -43,9 +49,57 @@ while (( $# > 0 )); do
     *) usage ;;
   esac
 done
-(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
-  || [[ -n "$title" && -f "$body_file" ]] || usage
+(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" || -n "$ci_jobs_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
+  || [[ -n "$rerun_url" && -n "$run_id" ]] || [[ -n "$title" && -f "$body_file" ]] || usage
 case "$method" in squash|merge|default) ;; *) usage ;; esac
+[[ -z "$rerun_url" || "$run_id" =~ ^[0-9]+$ ]] || usage
+[[ -z "$run_id" || -n "$rerun_url" ]] || usage
+
+# 자동 병합의 불안정 CI 재실행(#1096): head 커밋의 실행별 job 결론을 모으고, 지정한 실행의 실패 job만 다시 돌린다.
+# GitHub Actions(gh run)만 지원한다 — Bitbucket Pipelines는 같은 API가 없어 3이다.
+gh_slug_of() { # PR URL → owner/repo
+  local rest="${1#https://github.com/}" owner="" repo=""
+  IFS=/ read -r owner repo _ <<<"$rest"
+  printf '%s/%s\n' "$owner" "$repo"
+}
+if [[ -n "$ci_jobs_url" ]]; then
+  case "$ci_jobs_url" in
+    https://github.com/*/pull/[0-9]*)
+      if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
+        jq -cn --arg url "$ci_jobs_url" '{provider:"github",ci_jobs:$url}'
+        exit 0
+      fi
+      slug="$(gh_slug_of "$ci_jobs_url")"
+      sha="$(gh pr view "$ci_jobs_url" --json headRefOid -q .headRefOid)" || exit 5
+      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "head 커밋을 읽지 못했습니다" >&2; exit 5; }
+      ids="$(gh run list --repo "$slug" --commit "$sha" --limit 100 --json databaseId -q '.[].databaseId')" || exit 5
+      out='[]'
+      for id in $ids; do
+        [[ "$id" =~ ^[0-9]+$ ]] || continue
+        jobs="$(gh run view "$id" --repo "$slug" --json jobs)" || exit 5
+        out="$(jq -c --argjson acc "$out" --argjson id "$id" \
+          '$acc + [(.jobs // [])[] | {run:$id, name:(.name // "" | tostring), conclusion:(.conclusion // "" | tostring | ascii_downcase)}]' <<<"$jobs")" || exit 5
+      done
+      printf '%s\n' "$out"
+      ;;
+    *) echo "CI job 조회를 지원하지 않는 PR URL: $ci_jobs_url" >&2; exit 3 ;;
+  esac
+  exit 0
+fi
+if [[ -n "$rerun_url" ]]; then
+  case "$rerun_url" in
+    https://github.com/*/pull/[0-9]*)
+      if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
+        jq -cn --arg url "$rerun_url" --arg run "$run_id" '{provider:"github",rerun_failed:$url,run:$run}'
+        exit 0
+      fi
+      gh run rerun "$run_id" --failed --repo "$(gh_slug_of "$rerun_url")" >/dev/null || exit 5
+      ;;
+    *) echo "CI 재실행을 지원하지 않는 PR URL: $rerun_url" >&2; exit 3 ;;
+  esac
+  printf 'rerun %s run %s\n' "$rerun_url" "$run_id"
+  exit 0
+fi
 
 # Bitbucket 자격증명: 환경변수 → ~/.claude/settings.json의 env(monitor-fetch.sh와 같은 순서). launchd로 도는 무인 실행
 # (sync 차단 판정·옛 PR 정리·자동 병합)에는 셸 환경변수가 없어, settings.json env에만 둔 사용자는 PR 상태를 읽지 못해 멈췄다(#299).
@@ -194,10 +248,10 @@ fi
 if [[ -n "$status_url" ]]; then
   case "$status_url" in
     https://github.com/*/pull/[0-9]*)
-      gh pr view "$status_url" --json state,createdAt,mergedAt,mergeCommit,comments,reviews,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup \
+      gh pr view "$status_url" --json state,createdAt,mergedAt,mergeCommit,comments,reviews,headRefOid,headRefName,baseRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup \
         | jq -c '{state: (.state | ascii_downcase), merged_at: (.mergedAt // null), merge_commit: (.mergeCommit.oid? // null),
             activity: ([(.comments // [])[], (.reviews // [])[] | .author.login? // "" | select(test("\\[bot\\]$|^github-actions$") | not)] | length),
-            head: (.headRefOid // null), base: (.baseRefName // null), draft: (.isDraft // false), created: ((.createdAt // "")[0:19]),
+            head: (.headRefOid // null), head_ref: (.headRefName // null), base: (.baseRefName // null), draft: (.isDraft // false), created: ((.createdAt // "")[0:19]),
             mergeable: ((.mergeable // "UNKNOWN") | ascii_downcase),
             # 브랜치 보호가 최신 브랜치를 요구하는데 기준 브랜치에 뒤처졌다 — 자동 병합이 --update-branch로 갱신한다.
             behind: ((.mergeStateStatus // "") == "BEHIND"),
@@ -240,7 +294,7 @@ if [[ -n "$status_url" ]]; then
       jq -c --argjson ci "$ci_json" '{state: (if .state == "MERGED" then "merged" elif .state == "OPEN" then "open" else "closed" end),
         merged_at: (if .state == "MERGED" then .updated_on else null end), merge_commit: (.merge_commit.hash? // null),
         activity: ((.comment_count // 0) + ([.participants[]? | select(.approved == true or (.state // null) != null)] | length)),
-        head: (.source.commit.hash // null), base: (.destination.branch.name // null), draft: (.draft // false), mergeable: "unknown", behind: false,
+        head: (.source.commit.hash // null), head_ref: (.source.branch.name // null), base: (.destination.branch.name // null), draft: (.draft // false), mergeable: "unknown", behind: false,
         created: ((.created_on // "")[0:19]),
         ci: (($ci.values // []) as $c
           | if ($c | length) == 0 then "none"

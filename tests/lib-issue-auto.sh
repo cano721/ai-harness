@@ -8,6 +8,8 @@ IA_DATA="$TEST_TMP/ia-data"
 IA_HOME="$TEST_TMP/ia-home"
 IA_ORIGIN="$TEST_TMP/ia-origin.git"
 IA_REPO="$TEST_TMP/ia-repo"
+# 러너 runs 루트: 끝난 일의 런 정리(#1124)가 사용자 runs 루트를 읽거나 바꾸지 않게 ia가 늘 이 경로를 넘긴다.
+IA_RUNS="$TEST_TMP/ia-runs"
 mkdir -p "$IA_STUB/bin" "$IA_STUB/cpu" "$IA_DATA" "$IA_HOME"
 export IA_STUB
 
@@ -20,6 +22,10 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 # gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
 DB="$IA_STUB/issues.json"
+# 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
+# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
+ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
 EP='def ep: (capture("^(?<d>.{19})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")) as $m
   | (($m.d + "Z") | fromdateiso8601) - (if $m.z == "Z" then 0 else ($m.z | sub(":"; "")) as $z
       | (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60) * (if $z[0:1] == "-" then -1 else 1 end) end);'
@@ -49,13 +55,15 @@ case "$1 $2" in
       [[ "$prev" != --remove-label ]] || rm="$rm$a"$'\n'
       prev="$a"
     done
+    ia_db_lock
     jq --arg n "$3" --arg add "$add" --arg rm "$rm" '(now | todate) as $now
       | ($add | split("\n") | map(select(. != ""))) as $a | ($rm | split("\n") | map(select(. != ""))) as $r
       | map(if (.number | tostring) == $n then
           .labels = ([.labels[] | select(.name as $x | $r | index($x) | not)] + [$a[] | {name: .}] | unique_by(.name)) | .updatedAt = $now
-        else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+        else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB"; rc=$?; ia_db_unlock; exit "$rc" ;;
   "issue close")
-    jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB" ;;
+    ia_db_lock
+    jq --arg n "$3" 'map(if (.number | tostring) == $n then .state = "CLOSED" else . end)' "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB"; rc=$?; ia_db_unlock; exit "$rc" ;;
   "pr list")
     printf '%s\n' "$(arg --search "$@")" >>"$IA_STUB/pr-search.log"
     if [[ -f "$IA_STUB/prs-list.json" ]]; then printf '%s\n' "$(<"$IA_STUB/prs-list.json")"; else echo '[]'; fi ;;
@@ -78,7 +86,21 @@ case "$1 $2" in
         | {state: ($p.state // "OPEN")} + (if $h == "1" then {headRefName: ($p.head // "")} else {} end)' "$IA_STUB/prs.json" 2>/dev/null || echo '{"state":"OPEN"}'
     fi ;;
   "pr comment" | "pr close") ;; # 인자는 맨 위에서 gh.log에 남았다(#1132)
-  "run list") if [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+  "run list")
+    # --branch 조회(기준 브랜치 CI 게이트, #1149)는 base-ci-runs.json을, --commit 조회(병합 뒤 target_ci)는 ci-runs.json을 답한다.
+    # base-ci-error 파일이 있으면 --branch 조회만 exit 1로 실패한다.
+    if [[ -n "$(arg --branch "$@")" ]]; then
+      [[ ! -f "$IA_STUB/base-ci-error" ]] || { echo "gh: run list failed" >&2; exit 1; }
+      if [[ -f "$IA_STUB/base-ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/base-ci-runs.json")"; else echo '[]'; fi
+    elif [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+  "api graphql") # 이슈 상태 묶음 조회(#1124): 저장소 alias(rN) 아래 이슈 alias(iN)를 issues.json의 같은 번호 state로 답한다(저장소는 구분하지 않는다).
+    [[ ! -f "$IA_STUB/graphql-fail" ]] || { echo "graphql: could not connect" >&2; exit 1; }
+    q="$(arg -f "$@")"; q="${q#query=}"
+    jq -cn --arg q "$q" --slurpfile db "$DB" '($q | [match("(r[0-9]+): repository"; "g") | {a: .captures[0].string, o: .offset}]) as $rs
+      | {data: (reduce ($q | match("i([0-9]+): issue"; "g") | {n: .captures[0].string, o: .offset}) as $i ({};
+          ([$rs[] | select(.o < $i.o)] | last.a) as $r
+          | ([$db[0][] | select((.number | tostring) == $i.n)] | first) as $x
+          | .[$r]["i" + $i.n] = (if $x == null then null else {state: $x.state} end)))}' ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -141,6 +163,8 @@ jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment"
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
     + (if $acc == null then {} else {issue:{acceptance:$acc}} end)
     + (if $rv == "" then {} else {publish:((if $pr == "" then {} else {pr_url:$pr} end) + {revert_check:{base:"develop", error:$rv}})} end)' >"$run/state.json"
+# state: state.json에 덮어 합칠 객체(멈춘 사유 findings·publish.transient 등, #1156).
+[[ -z "$(mode state)" ]] || { jq --argjson x "$(mode state)" '. * $x' "$run/state.json" >"$run/state.json.x" && mv "$run/state.json.x" "$run/state.json"; }
 # resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
 if [[ -n "$(mode resolution)" ]]; then
   jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
@@ -178,10 +202,10 @@ CUR0="2026-11-01T00:00:00Z"
 ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
-    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES \
-    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
@@ -198,7 +222,9 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count,gh-hook}
+  rm -rf "$IA_STUB/issues.lock"
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
   # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.
   rm -f "$IA_STUB"/{runner-config-dir.log,auth-check.log,auth-check-ok,homes.json} "$IA_DATA/account-switch.json"
@@ -213,11 +239,17 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   # shellcheck disable=SC2119  # 기본 설정만 쓴다
   ia_conf
 }
+# 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
+# 끊긴 쓰기가 남긴 lock은 약 10초 뒤 가져간다.
+ia_db_lock() { local i=0; until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 1000 )) || { rm -rf "$IA_STUB/issues.lock"; i=0; }; sleep 0.01; done; }
+ia_db_unlock() { rmdir "$IA_STUB/issues.lock" 2>/dev/null || true; }
 ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
+  ia_db_lock
   jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
     '. + [{number:$n, url:"https://github.com/acme/svc/issues/\($n)", title:"issue \($n)", body:$b,
       labels:([$l | splits(",") | select(. != "")] | map({name:.})), author:{login:$a}, state:"OPEN", createdAt:$u, updatedAt:$u}]' \
     "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+  ia_db_unlock
 }
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
@@ -227,8 +259,10 @@ ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $
   jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
 }
 ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
+  ia_db_lock
   jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
     && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+  ia_db_unlock
 }
 ia_pr() { # $1=PR URL $2=상태(OPEN|MERGED|CLOSED) [$3=head 브랜치] — prs.json의 그 PR 항목을 정한다
   jq --arg u "$1" --arg s "$2" --arg h "${3:-}" '.[$u] = {state:$s, head:$h}' "$IA_STUB/prs.json" >"$IA_STUB/prs.tmp" && mv "$IA_STUB/prs.tmp" "$IA_STUB/prs.json"
