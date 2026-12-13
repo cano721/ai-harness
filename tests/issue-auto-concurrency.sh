@@ -333,6 +333,14 @@ ia_issue 900 alice "" "$ACC"
 db_edit_pid=$!
 for n in $(seq 901 960); do ia_issue "$n" alice "" "$ACC"; done
 wait "$db_edit_pid"
+if [[ "$(jq length "$IA_STUB/issues.json")" != 61 ]]; then
+  echo "DIAG missing: $(jq -r '[.[].number] as $h | [range(900; 961) | select(. as $n | $h | index($n) | not)] | map(tostring) | join(" ")' "$IA_STUB/issues.json")"
+  echo "DIAG dup: $(jq -r '[.[].number] | group_by(.) | map(select(length > 1) | .[0] | tostring) | join(" ")' "$IA_STUB/issues.json")"
+  echo "DIAG procs:"; ps -eo pid,ppid,etime,args | grep -F "$TEST_TMP" | grep -v grep | cut -c1-220 | sed 's/^/DIAG   /'
+  echo "DIAG gh.log tail:"; tail -n 40 "$IA_STUB/gh.log" | cut -c1-200 | sed 's/^/DIAG   /'
+  echo "DIAG gh.log non-900 edits: $(grep -c '^issue edit' "$IA_STUB/gh.log") total, $(grep '^issue' "$IA_STUB/gh.log" | grep -vc 'issue edit 900')"
+  ls -la "$IA_STUB" | sed 's/^/DIAG ls /'
+fi
 assert_eq 61 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when ia_issue and a background gh issue edit overlap"
 assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept"
 pass "the fake issue DB serializes its writers"
