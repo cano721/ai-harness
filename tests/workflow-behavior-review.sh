@@ -170,20 +170,26 @@ cmp -s "$FEATURE_GRAPH" "$ROOT/.ai-harness/workflows/feature-delivery-graph.json
 cmp -s "$BUG_FIX_GRAPH" "$ROOT/.ai-harness/workflows/bug-fix-graph.json" || fail "the generated bug-fix graph copy matches the template"
 pass "A9: the validators check behavior_review and both graphs pass"
 
-# #1153: verified인데 evidence 경로만 증거 폴더에 없으면(파일명 오기·임시 접미어) 같은 노드를 한 번 더 부르고, 틀리면 가까운 실제 파일을 붙여 user_decision으로 보낸다.
+# #1153: verified인데 evidence 경로만 증거 폴더에 없으면(파일명 오기) 같은 노드를 한 번 더 부르고, 틀리면 가까운 실제 파일을 붙여 user_decision으로 보낸다.
+# #1156: mktemp 임시 접미어가 붙어 남은 파일(runs-before.txt.sLDH)은 다시 묻지 않고 러너가 적힌 이름으로 rename해 통과시킨다.
 # 앞 블록이 같은 시나리오로 남긴 저장소·런·fake 마커($FAKE_LOG.*)를 지워 새 런으로 시작한다(남은 런이 있으면 start가 그 런을 이어 쓰려 한다).
 br_fresh() { rm -rf "$DRIVER_TMP/repo-$1" "$DRIVER_TMP/runs/repo-$1-"* "$DRIVER_TMP/$1.log."*; }
 start_and_approve behavior_misnamed_once
+assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a temporary-suffix evidence file needs no second behavior_review"
+assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "the renamed evidence ends verified"
+assert_file "$(br_run_dir)/behavior-review-0/runs-before.txt"
+assert_not_file "$(br_run_dir)/behavior-review-0/runs-before.txt.sLDH"
+assert_contains "$(<"$(br_run_dir)/progress.log")" "runs-before.txt.sLDH" "the rename is logged"
+BR_RETRY_PROMPT="$(<"$FAKE_LOG.behavior_review.prompt")"
+for item in "behavior-probe.sh" "final name" "temporary suffix" "a non-empty directory"; do
+  assert_contains "$BR_RETRY_PROMPT" "$item" "the behavior_review prompt covers: $item"
+done
+start_and_approve behavior_misnamed_hard_once
 assert_eq "2" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a missing evidence path calls behavior_review once more"
 assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "the corrected evidence record ends verified"
 assert_contains "$(br_path)" "behavior_review;publish" "the retried behavior_review goes on to publish"
-assert_file "$(br_run_dir)/behavior-review-0/export/exit_code"
-assert_file "$(br_run_dir)/behavior-review-0/runs-before.txt.sLDH"
 assert_not_file "$(br_run_dir)/behavior-review-0.evidence-feedback"
-BR_RETRY_PROMPT="$(<"$FAKE_LOG.behavior_review.prompt")"
-for item in "runs-before.txt" "runs-before.txt.sLDH" "behavior-probe.sh" "final name" "temporary suffix"; do
-  assert_contains "$BR_RETRY_PROMPT" "$item" "the behavior_review prompt covers: $item"
-done
+assert_contains "$(<"$FAKE_LOG.behavior_review.prompt")" "export-run.txt" "the retry prompt lists the files that exist"
 br_fresh behavior_fake_evidence
 start_and_approve behavior_fake_evidence
 assert_eq "2" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "evidence that stays missing is retried only once"
@@ -194,8 +200,8 @@ br_fresh behavior_ok
 start_and_approve behavior_ok
 assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "complete evidence needs no retry"
 assert_not_file "$(br_run_dir)/behavior-review-0.evidence-feedback"
-br_fresh behavior_misnamed_once
-new_driver_repo behavior_misnamed_once
+br_fresh behavior_misnamed_hard_once
+new_driver_repo behavior_misnamed_hard_once
 jq '.limits.max_behavior_evidence_retries = 0' "$FEATURE_GRAPH" >"$TEST_TMP/behavior-nolimit-graph.json"
 mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
 cp "$TEST_TMP/behavior-nolimit-graph.json" "$DRIVER_REPO/.ai-harness/workflows/feature-delivery-graph.json"
@@ -205,7 +211,27 @@ say_in_claude "승인"
 driver resume
 assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a graph retry limit of 0 never retries"
 assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "without a retry the missing evidence goes to a person"
-assert_contains "$(run_state '.findings | join(";")')" "runs-before.txt: missing (nearest: runs-before.txt.sLDH)" "the finding names the nearest real file"
-pass "#1153: missing evidence paths are retried within the graph limit, then handed over with the nearest file"
+assert_contains "$(run_state '.findings | join(";")')" "export-output.txt: missing (no file with the same prefix)" "the finding names the missing file"
+pass "#1153·#1156: temporary suffixes are renamed; other missing evidence paths are retried within the graph limit, then handed over"
+
+# #1156: 증거로 적은 경로가 증거 폴더 안의 비어 있지 않은 폴더면 통과다. 빈 폴더는 구분된 사유로 막는다.
+start_and_approve behavior_dir_evidence
+assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a directory of evidence needs no retry"
+assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "a non-empty evidence directory is evidence"
+start_and_approve behavior_empty_dir
+assert_eq "20:user_decision:unverified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "an empty directory is not evidence"
+assert_contains "$(run_state '.findings | join(";")')" "export: export: empty directory" "the finding says the directory is empty"
+pass "#1156: a non-empty evidence directory passes; an empty one is a distinct gap"
+
+# #1156: 헬퍼 기록(command·stdout·exit_code)이 다 있는 검사는 없는 경로 하나 때문에 사람에게 넘기지 않는다. 빠진 경로는 요약에 남긴다.
+# 증거 폴더 밖·.. 경로는 기록이 있어도 지금처럼 막는다.
+start_and_approve behavior_extra_missing
+assert_eq "1" "$(grep -c '^behavior_review ' "$FAKE_LOG")" "a complete helper record needs no retry for one extra missing path"
+assert_eq "0:done:verified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "a complete helper record is evidence"
+assert_contains "$(run_state .behavior_review.summary)" "notes.txt" "the summary names the ignored missing path"
+start_and_approve behavior_outside
+assert_eq "20:user_decision:unverified" "$DRIVER_RC:$(run_state .status):$(run_state .behavior_review.status)" "a path outside the evidence directory still blocks"
+assert_contains "$(run_state '.findings | join(";")')" "../state.json: not a path inside the evidence directory" "the finding names the outside path"
+pass "#1156: a complete helper record outweighs one missing path; outside paths still block"
 
 finish_tests

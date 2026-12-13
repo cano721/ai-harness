@@ -3569,24 +3569,45 @@ revert_scan() { # head base since issues → RV_BASE·RV_SKIPPED·RV_ERROR·RV_F
 # 커밋·체크포인트 squash·일반 push·PR 조회/생성을 한다. 단계가 실패하면 그 stderr를 $RUN/publish-git.log에 남기고
 # 단계와 원인(authentication·git metadata write·other)을 사유에 적어 publish_failed로 간다. 실패 경로는 reset·브랜치 삭제를 하지 않는다.
 PUBLISH_READ_ONLY="" PUB_PR_URL="" PUB_PR_DEST="" PUB_FAIL="" PUB_OUT="" PUB_NOTES="[]" PUB_TOOL="" PUB_BB_SLUG="" PUB_BRANCH=""
-pub_classify() { # stderr-file → authentication | git metadata write | other
+pub_classify() { # stderr-file → authentication | git metadata write | transient | other
   if grep -qiE '(^|[^0-9])401([^0-9]|$)|Requires authentication|Authentication failed|could not read (Username|Password)|Permission denied \(publickey|gh auth login|Bad credentials' "$1"; then
     echo authentication
   elif grep -qiE 'cannot lock ref|Unable to create .*\.lock|\.lock.?: File exists|Read-only file system|\.git/worktrees|insufficient permission|unable to (write|create)' "$1"; then
     echo "git metadata write"
+  elif grep -qiE 'Something went wrong|HTTP 5[0-9][0-9]|(^|[^0-9])50[0234]([^0-9]|$)|Bad Gateway|Service Unavailable|Gateway Time-?out|rate limit|timed out|i/o timeout|Connection reset|Connection refused|Could not resolve host|TLS handshake|unexpected EOF' "$1"; then
+    echo transient
   else
     echo other
   fi
 }
+# GitHub 일시 오류(#926: GraphQL "Something went wrong"·5xx·rate limit·연결 끊김)는 HM_PUBLISH_RETRIES(기본 3)번까지
+# HM_PUBLISH_RETRY_SECONDS(기본 10초, 매번 두 배) 간격으로 다시 한다. 다시 하기 전에 PUB_RECHECK(함수 이름)가 0을 내면
+# 실패한 호출이 이미 일을 해 둔 것으로 보고 성공으로 끝낸다(오류 응답 뒤 PR이 생긴 경우의 중복 생성 방지). PUB_RECHECK는 한 번 쓰고 비운다.
+PUB_RECHECK=""
 pub_step() { # step command... → 성공이면 stdout을 PUB_OUT에, 실패면 PUB_FAIL에 사유를 남기고 1
-  local step="$1" err="$RUN/publish-step.err" rc=0
+  local step="$1" err="$RUN/publish-step.err" rc cause n=0 recheck="$PUB_RECHECK" max="${HM_PUBLISH_RETRIES:-3}" delay="${HM_PUBLISH_RETRY_SECONDS:-10}"
+  PUB_RECHECK=""
   shift
-  PUB_OUT="$("$@" 2>"$err" </dev/null)" || rc=$?
-  { printf '== %s: exit %s\n' "$step" "$rc"; cat "$err"; } >>"$RUN/publish-git.log"
-  ((rc != 0)) || return 0
-  PUB_FAIL="$step failed ($(pub_classify "$err")): $(grep -v '^[[:space:]]*$' "$err" | tail -n 3 | paste -sd ' ' - | cut -c1-300)"
-  [[ -s "$err" ]] || PUB_FAIL+="exit $rc"
-  return 1
+  [[ "$max" =~ ^[0-9]{1,2}$ ]] || max=3
+  [[ "$delay" =~ ^[0-9]{1,4}$ ]] || delay=10
+  while :; do
+    rc=0
+    PUB_OUT="$("$@" 2>"$err" </dev/null)" || rc=$?
+    { printf '== %s: exit %s\n' "$step" "$rc"; cat "$err"; } >>"$RUN/publish-git.log"
+    ((rc != 0)) || return 0
+    cause="$(pub_classify "$err")"
+    PUB_FAIL="$step failed ($cause): $(grep -v '^[[:space:]]*$' "$err" | tail -n 3 | paste -sd ' ' - | cut -c1-300)"
+    [[ -s "$err" ]] || PUB_FAIL+="exit $rc"
+    if [[ "$cause" != transient ]] || ((n >= max)); then return 1; fi
+    n=$((n + 1))
+    log "publish: $step hit a transient error; retrying in ${delay}s ($n/$max)"
+    ((delay == 0)) || sleep "$delay"
+    delay=$((delay * 2))
+    if [[ -n "$recheck" ]] && "$recheck"; then
+      log "publish: $step had already taken effect despite the transient error"
+      return 0
+    fi
+  done
 }
 pub_in_repo() { (cd "$REPO" && "$@"); }
 # publish가 막지 않고 우회한 사실(#997)은 progress.log와 .publish.notes에 남고, finish가 종료 메시지에 붙인다.
@@ -3600,7 +3621,8 @@ brief_section() { # 제목 → brief.md의 "## 제목" 절 원문(다음 "## " �
 pub_fail() { # reason → 기준점·사유를 남기고 publish_failed
   fp_invalidate
   read_head
-  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m] | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t, notes: $n}' \
+  save_baseline --have-head '.head = $h | .branch = $b | .findings = [$m]
+    | .publish = {pr_url: "", branch: $b, problems: [$m], git_log: $l, pushed_at: $t, notes: $n, transient: ($m | test(" failed \\(transient\\): "))}' \
     --argjson n "$PUB_NOTES" --arg h "$REPO_HEAD_OUT" --arg b "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" --arg m "$1" \
     --arg l "$RUN/publish-git.log" --arg t "$(now_utc)"
   log "publish failed: $1"
@@ -3726,6 +3748,17 @@ pub_find_pr() { # branch → PUB_PR_URL(없으면 빈 값)·PUB_PR_DEST(Bitbucke
     IFS=$'\037' read -r PUB_PR_URL PUB_PR_DEST <<<"$(jq -r '.[0] // {} | [(.url // ""), (.baseRefName // "")] | join("\u001f")' <<<"$PUB_OUT" 2>/dev/null || true)"
   fi
 }
+# 일시 오류로 실패한 PR 생성이 PR을 이미 열었는가(#926). 열었으면 그 URL을 PUB_OUT에 두고 0, 아니면 앞 실패 사유를 되돌리고 1.
+PUB_RECHECK_BRANCH=""
+pub_created_recheck() {
+  local fail="$PUB_FAIL"
+  if pub_find_pr "$PUB_RECHECK_BRANCH" && [[ -n "$PUB_PR_URL" ]]; then
+    PUB_OUT="$PUB_PR_URL"
+    return 0
+  fi
+  PUB_FAIL="$fail"
+  return 1
+}
 pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열린 PR이 있으면 그것을 쓰고, 없으면 pub_find_pr가 고른 도구로 만든다
   local branch="$1" base="$2" title="$3" milestone="$4" args=() body="$RUN/pr-body.md"
   pub_find_pr "$branch" || return 1
@@ -3736,6 +3769,7 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열�
   if [[ -n "$PUB_TOOL" ]]; then
     args=(--ready)
     [[ -z "$base" ]] || args+=(--base "$base")
+    PUB_RECHECK_BRANCH="$branch" PUB_RECHECK=pub_created_recheck
     pub_step "PR create" pub_in_repo "$PUB_TOOL" "${args[@]}" --title "$title" --body-file "$body" || return 1
   elif [[ -n "$PUB_BB_SLUG" ]]; then
     pub_step "PR create" bb_api POST "$PUB_BB_SLUG/pullrequests" "$(jq -cn --arg t "$title" --rawfile d "$body" --arg s "$branch" --arg b "$base" \
@@ -3755,6 +3789,7 @@ pub_open_pr() { # branch base title milestone → PUB_PR_URL·PUB_PR_DEST. 열�
         pub_note "milestone '$milestone' not found; opened without it"
       fi
     fi
+    PUB_RECHECK_BRANCH="$branch" PUB_RECHECK=pub_created_recheck
     pub_step "PR create" pub_in_repo gh pr create "${args[@]}" || return 1
   fi
   PUB_PR_URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$PUB_OUT" | tail -n 1 || true)"
@@ -7083,7 +7118,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
         # 요청·응답·종료 코드·저장 값을 behavior-review-<시도>/<id>/에 남긴다. 저장소는 바꾸지 않는다(읽기 노드의 지문 비교가 막는다).
         # verified는 id마다 기록·종료 코드(또는 status)·부수효과 관찰·실제로 있는 증거 파일이 있을 때만 믿는다 — ui_review의 captures_present와 같은 규칙이다.
         local bh_label bh_iq bh_ev bh_evq bh_q bh_out bh_helper bh_ui bh_res bh_status bh_nb bh_nu bh_kind bh_a bh_b bh_p bh_to bh_gaps="" bh_uimd=""
-        local bh_retries bh_miss="" bh_files="" bh_near bh_f
+        local bh_retries bh_miss="" bh_files="" bh_near bh_f bh_soft="" bh_why bh_tmp
         IFS=$'\037' read -r bh_label bh_ui bh_iq bh_retries <<<"$(state_fields '"behavior-review-\(.attempts)", (.ui_scenarios // [] | length), '"$IQ_STATE_JQ"', (.behavior_evidence_retries // 0)')"
         bh_ev="$RUN/$bh_label"
         # resume이 같은 시도를 다시 돌 때 이전 증거가 이번 근거로 섞이지 않게 한다.
@@ -7119,7 +7154,7 @@ Send requests only to loopback addresses (localhost, 127.0.0.1, [::1]); the help
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 Report one checks entry per id below: observed (what you saw), exit_code (the CLI exit code or the HTTP status), side_effect_observed (what re-reading the stored value showed; leave it empty only when the side effect check says none:), and evidence (the files the helper wrote, relative to $bh_ev, for example <id>/response.body or <id>/exit_code).
-Name in evidence only paths that behavior-probe.sh wrote, or files you saved yourself under $bh_ev with their final name: no temporary suffix (such as the random one mktemp adds); save to or rename to the final name before you report it. The runner rejects a path that does not exist.
+Name in evidence only paths that exist: files or a non-empty directory that behavior-probe.sh wrote, or files you saved yourself under $bh_ev with their final name: no temporary suffix (such as the random one mktemp adds); save to or rename to the final name before you report it. The runner rejects a path that does not exist.
 status: verified when you drove every entry point, each matched its expectation, and nothing is left in unverified; issues when an entry point does not behave as expected (one blocking_findings entry each, with its evidence path); unverified when you could not start the app, could not drive an entry point, or could not observe a side effect it names.$(review_evidence_feedback "$bh_label")
 Return only JSON matching the schema.
 $(if [[ -n "$bh_uimd" ]]; then printf '\nApp-run, Doctor, and seed sections of .ai-harness/docs/ui.md:\n%s\n' "$bh_uimd"; fi)
@@ -7160,13 +7195,39 @@ $(brief_context)" "$BEHAVIOR_REVIEW_SCHEMA"
                 case "$bh_p" in
                   "$bh_ev"/?*)
                     [[ ! -f "$bh_p" ]] || continue
+                    # 비어 있지 않은 폴더는 그 안의 파일이 증거다(#1156). 빈 폴더는 missing과 구분해 적는다.
+                    if [[ -d "$bh_p" ]]; then
+                      [[ -z "$(find "$bh_p" -type f 2>/dev/null | head -n 1)" ]] || continue
+                      bh_why="empty directory"
+                    else
+                      # mktemp 접미어(.XXXX)만 붙어 남은 파일이 하나면 적힌 이름으로 rename해 통과시킨다(#1156).
+                      bh_tmp=""
+                      for bh_f in "$bh_p".*; do
+                        [[ -f "$bh_f" && "${bh_f##*.}" =~ ^[A-Za-z0-9]{4,12}$ && "${bh_f%.*}" == "$bh_p" ]] || continue
+                        [[ -z "$bh_tmp" ]] && bh_tmp="$bh_f" || bh_tmp="-"
+                      done
+                      if [[ -n "$bh_tmp" && "$bh_tmp" != - ]] && mv -n "$bh_tmp" "$bh_p" 2>/dev/null && [[ -f "$bh_p" ]]; then
+                        log "$bh_label: evidence ${bh_tmp#"$bh_ev"/} carried a temporary suffix; renamed to ${bh_p#"$bh_ev"/}"
+                        bh_files=""
+                        continue
+                      fi
+                      bh_why=missing
+                    fi
+                    # 헬퍼가 그 검사의 기록(cli: command.txt·exit_code, http: status)을 다 남겼으면 경로 하나 때문에 사람에게 넘기지 않고 요약에만 남긴다(#1156).
+                    if [[ "$bh_a" != */* && "$bh_a" != *..* ]] && { [[ -f "$bh_ev/$bh_a/command.txt" && -s "$bh_ev/$bh_a/exit_code" ]] || [[ -s "$bh_ev/$bh_a/status" ]]; }; then
+                      bh_soft+="${bh_soft:+; }$bh_a: $bh_b ($bh_why)"
+                      continue
+                    fi
                     # 오기(임시 접미사 등)를 짚도록 증거 폴더 기준 상대 경로가 같은 접두어로 시작하는 실제 파일을 붙인다(#1153).
-                    [[ -n "$bh_miss" ]] || bh_files="$(cd "$bh_ev" && find . -type f 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort)"
+                    [[ -n "$bh_files" ]] || bh_files="$(cd "$bh_ev" && find . -type f 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort)"
                     bh_miss=1 bh_near=""
-                    while IFS= read -r bh_f; do
-                      [[ -z "$bh_f" || "$bh_f" != "${bh_p#"$bh_ev"/}"* ]] || bh_near+="${bh_near:+, }$bh_f"
-                    done <<<"$bh_files"
-                    bh_gaps+="$bh_a: $bh_b: missing (${bh_near:+nearest: }${bh_near:-no file with the same prefix})"$'\n' ;;
+                    if [[ "$bh_why" == missing ]]; then
+                      while IFS= read -r bh_f; do
+                        [[ -z "$bh_f" || "$bh_f" != "${bh_p#"$bh_ev"/}"* ]] || bh_near+="${bh_near:+, }$bh_f"
+                      done <<<"$bh_files"
+                      bh_why="missing (${bh_near:+nearest: }${bh_near:-no file with the same prefix})"
+                    fi
+                    bh_gaps+="$bh_a: $bh_b: $bh_why"$'\n' ;;
                   *) bh_gaps+="$bh_a: $bh_b: outside the evidence directory"$'\n' ;;
                 esac ;;
             esac
@@ -7193,8 +7254,11 @@ Fix the evidence record so every path names one of these files, or drive the che
           [[ "$bh_ui" -eq 0 ]] || bh_to=behavior_verified_ui_affected
           # 화면 검증이 없고 interrogate(#969)가 켜졌으면 publish 앞에서 한 번 더 거친다.
           [[ "$bh_ui" -ne 0 || "$bh_iq" != run ]] || ! has_edge behavior_review behavior_verified_interrogate || bh_to=behavior_verified_interrogate
-          go behavior_review "$bh_to" '.behavior_review = {status: "verified", summary: ($r[0].summary | sub("\\s+\\z"; "")), evidence_dir: $bh_e} | .reviewed_tree = $bh_t | del(.behavior_evidence_retries)' \
-            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)"
+          [[ -z "$bh_soft" ]] || log "$bh_label: evidence paths ignored because the helper record of the check is complete: $bh_soft"
+          go behavior_review "$bh_to" '.behavior_review = {status: "verified", evidence_dir: $bh_e,
+              summary: (($r[0].summary | sub("\\s+\\z"; "")) + (if $bh_n == "" then "" else " (evidence paths not found, helper record used: " + $bh_n + ")" end))}
+            | .reviewed_tree = $bh_t | del(.behavior_evidence_retries)' \
+            --slurpfile r "$bh_out" --arg bh_e "$bh_ev" --arg bh_t "$(worktree_tree)" --arg bh_n "$bh_soft"
         elif [[ "$bh_status" == issues && "$bh_nb" -gt 0 ]]; then
           go behavior_review "$(edge_when behavior_review repair)" '.behavior_review = {status: "issues", summary: $r[0].summary, evidence_dir: $bh_e}
             | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false

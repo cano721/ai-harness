@@ -141,6 +141,8 @@ jq -n --arg id "$id" --arg s "${status:-done}" --arg pr "$pr" --arg c "$comment"
   '{run_id:$id, status:$s, publish:(if $pr == "" then null else {pr_url:$pr} end), investigation_report:{comment:$c, summary:"요약"}}
     + (if $acc == null then {} else {issue:{acceptance:$acc}} end)
     + (if $rv == "" then {} else {publish:((if $pr == "" then {} else {pr_url:$pr} end) + {revert_check:{base:"develop", error:$rv}})} end)' >"$run/state.json"
+# state: state.json에 덮어 합칠 객체(멈춘 사유 findings·publish.transient 등, #1156).
+[[ -z "$(mode state)" ]] || { jq --argjson x "$(mode state)" '. * $x' "$run/state.json" >"$run/state.json.x" && mv "$run/state.json.x" "$run/state.json"; }
 # resolution: 러너가 무변경으로 끝나며 남기는 state.json .resolution(#850). 비어 있지 않은 노드 출력(deliver.out)도 같이 남긴다.
 if [[ -n "$(mode resolution)" ]]; then
   jq --argjson r "$(mode resolution)" '.resolution = $r' "$run/state.json" >"$run/state.json.res" && mv "$run/state.json.res" "$run/state.json"
