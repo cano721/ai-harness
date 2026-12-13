@@ -78,7 +78,13 @@ case "$1 $2" in
         | {state: ($p.state // "OPEN")} + (if $h == "1" then {headRefName: ($p.head // "")} else {} end)' "$IA_STUB/prs.json" 2>/dev/null || echo '{"state":"OPEN"}'
     fi ;;
   "pr comment" | "pr close") ;; # 인자는 맨 위에서 gh.log에 남았다(#1132)
-  "run list") if [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
+  "run list")
+    # --branch 조회(기준 브랜치 CI 게이트, #1149)는 base-ci-runs.json을, --commit 조회(병합 뒤 target_ci)는 ci-runs.json을 답한다.
+    # base-ci-error 파일이 있으면 --branch 조회만 exit 1로 실패한다.
+    if [[ -n "$(arg --branch "$@")" ]]; then
+      [[ ! -f "$IA_STUB/base-ci-error" ]] || { echo "gh: run list failed" >&2; exit 1; }
+      if [[ -f "$IA_STUB/base-ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/base-ci-runs.json")"; else echo '[]'; fi
+    elif [[ -f "$IA_STUB/ci-runs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-runs.json")"; else echo '[]'; fi ;;
   *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
 EOF
@@ -178,7 +184,7 @@ CUR0="2026-11-01T00:00:00Z"
 ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
-    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
@@ -198,7 +204,7 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,pr-merge-commit,smoke.log,smoke-count,gh-hook}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook}
   rm -rf "$IA_DATA/auto-merge"
   # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.
   rm -f "$IA_STUB"/{runner-config-dir.log,auth-check.log,auth-check-ok,homes.json} "$IA_DATA/account-switch.json"

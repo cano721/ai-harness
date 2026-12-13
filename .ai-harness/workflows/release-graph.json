@@ -33,6 +33,8 @@
     {"from": "remote_ci", "to": "merge", "when": "remote_ci_passed_and_merge_policy"},
     {"from": "remote_ci", "to": "user_decision", "when": "remote_ci_failed"},
     {"from": "remote_ci", "to": "user_decision", "when": "remote_ci_unverified"},
+    {"from": "remote_ci", "to": "remote_ci", "when": "remote_ci_environment_rerun"},
+    {"from": "remote_ci", "to": "user_decision", "when": "environment_failure"},
     {"from": "merge", "to": "post_merge_verify", "when": "merged"},
     {"from": "merge", "to": "user_decision", "when": "merge_blocked"},
     {"from": "post_merge_verify", "to": "release", "when": "post_merge_verified"},
@@ -46,7 +48,9 @@
     {"from": "record", "to": "user_decision", "when": "record_failed"},
     {"from": "sync", "to": "done"}
   ],
+  "limits": {"max_remote_ci_reruns": 2},
   "invariants": [
+    "A remote CI failure whose text is only an infrastructure signal (HTTP 403 or 429, rate limit, DNS, refused or reset connection, failed download, runner assignment) and names none of the paths this run changed is not repaired with code: the driver reruns only the failed jobs (gh run rerun --failed) and observes remote_ci again, at most limits.max_remote_ci_reruns times per pushed head; past that limit, on a host it cannot rerun, or when the rerun fails, it goes to user_decision as environment_failure with the original failure text kept. Any other failure follows the usual remote_ci failure edge.",
     "No write-capable node is reachable before the current release plan is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the plan records its choices as decisions with nothing left in needs_human or open_questions.",
     "The release is merged only with a merge commit: the merge node never squashes or rebases, whatever the host allows, and a repository that does not allow merge commits ends at user_decision as merge_blocked.",
     "No tag or release is created without notes: an empty or failing notes command ends at user_decision before any tag is pushed, and an existing tag is never created again.",
