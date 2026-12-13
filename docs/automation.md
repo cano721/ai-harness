@@ -210,6 +210,14 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 2. **후보 판정**: 저장소마다 커서 이후에 갱신된 이슈를 `issue-source.sh candidates --since <커서> --by updated`로 읽어(오름차순 앞 100건) 판정하고, 대상이면 `queued`, 수용 기준이 없으면 `needs-info`와 기준 요청 코멘트(같은 갱신 시각에는 한 번)를 남깁니다. 판정 순서는 이미 본 갱신 → 허용 작성자·auto 라벨(`not_allowed`) → `skip` → **제외 라벨**(`excluded_label:<이름>`) → 진행 상태 유지 → 종료 상태 유지 → 수용 기준(`needs-info`) → `queued`입니다.
 3. **실행**: 큐에서 우선순위가 가장 높고(아래 `priority_labels`) 같은 순위 안에서 가장 오래된 하나를 detached worker로 띄웁니다. 선행 이슈가 열려 있는 이슈는 건너뜁니다(아래 선행 대기). worker는 작업 전용 clone(`HM_AUTO_WORKTREE_DIR/issue-*`)에서 러너를 `HM_INTERNAL_SESSION=1`로 실행하고 PID로 감시합니다. **이어 실행**: 실행 하나가 끝나면(PR 생성·결정 대기·실패 포함) 같은 worker가 실행 lock을 놓고 다음 정기 실행을 기다리지 않고 큐의 다음 후보를 바로 시작합니다 — 고르는 순서·선행 대기·시작 전 한도 검사는 정기 실행과 같습니다. 이번 실행이 사용량 한도·로그인 만료로 끝났거나, 하루 상한·사용량 한도 휴지에 걸렸거나, 큐가 비었거나, `HM_IDLE_MINUTES`를 뒀는데 사용자가 다시 작업 중이면 잇지 않고 다음 정기 실행이 이어받습니다. 받아 둔 결정 답(아래 결정 대기)을 아직 띄우지 못했으면 새 런보다 결정 답이 먼저라 잇지 않습니다. 이어 가는 worker와 정기 실행이 같은 이슈를 고르면 `queued`를 먼저 `working`으로 바꾼 쪽만 띄웁니다.
 
+**끝난 일의 런 정리(#1124)**: `sync`·`run` 회차는 동기화 전에 러너 runs 루트(`HM_FEATURE_RUNS_DIR`, 기본 `~/.ai-harness/runs`)의 멈춘 러너 실행 — `user_decision`·`stopped`·`incomplete`·`waiting_*`, 또는 러너와 노드 자식 프로세스 그룹이 모두 죽은 `running` — 을 훑어 이미 끝난 일을 `abandoned`로 닫습니다. 허용 저장소로 좁히지 않고, 수동으로 시작한 `start --issue` 실행과 릴리스 실행도 봅니다. 러너가 살아 있는 실행은 건드리지 않습니다.
+
+- **이슈가 닫힌 실행**: GitHub 이슈를 가리키는 실행의 이슈 상태를 `issue-source.sh states`(저장소별로 묶은 `gh api graphql` 한 번)로 회차당 한 번 읽고, 닫힌 이슈의 실행을 사유 `issue_closed`로 닫습니다. 조회가 실패하면(오프라인·gh 오류) 그 회차에는 아무 실행도 바꾸지 않고 `reap_skipped`만 남깁니다. Jira·command 출처 실행은 이슈 상태로는 닫지 않습니다.
+- **끝난 릴리스 실행**: 릴리스 실행은 그 실행의 origin(러너가 남긴 `state.json`의 `origin`, 없으면 실행 저장소의 `origin`)에 버전 태그가 있고(`git ls-remote --tags`) 릴리스 PR(`gh pr view --json state`)이 MERGED이며, 러너가 develop 동기화 단계까지 마쳐 `state.json`에 `release.sync`를 남겼을 때만 사유 `release_published`로 닫습니다. 태그 뒤 확인·기록·동기화 단계에서 멈춘 실행은 `resume`으로 마저 끝내도록 그대로 두고, 하나라도 확인하지 못해도 그대로 둡니다.
+- **같은 이슈의 오래된 실행**: 같은 이슈를 가리키는 끝나지 않은 실행이 여럿이면 마지막 활동(`history`의 마지막 시각, 없으면 `started_at`)이 가장 최근인 것만 남기고, 러너가 죽은 나머지를 사유 `superseded by <남긴 run id>`로 닫습니다. 이슈 조회가 성공했거나 조회할 GitHub 이슈가 없을 때만 돕니다.
+
+닫는 일은 플러그인 러너의 `workflow-driver.sh abandon --run <id> --reason <사유>`가 하므로 `.abandoned`·`history` 기록이 사람이 닫을 때와 같고, 그사이 러너가 살아나 abandon이 거부하면 그 실행은 건너뜁니다. 닫은 실행마다 `runs.jsonl`에 `run_reaped`(`run_id`·`reason`)를 남기고, 세션 시작 안내·`ps`·보드는 `abandoned`를 끝난 실행으로 다룹니다. `HM_ISSUE_AUTO`가 꺼져 있거나 허용 저장소가 없으면 돌지 않습니다.
+
 | 조치 단계(`HM_ISSUE_ACTION_REPOS`) | 실행 |
 |---|---|
 | `pr` (기본) | `workflow-driver.sh start --issue <id> --workflow feature\|bug-fix` — PR까지 |

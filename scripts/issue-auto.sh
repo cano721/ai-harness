@@ -468,13 +468,16 @@ pr_state() { # $1=PR URL → OPEN|MERGED|CLOSED
 alive() { [[ "${1:-}" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
 # 러너 런이 신호로 멈춰 이어 갈 수 있는가(#1049): status running인데 러너(.process.pid)도 노드 자식 그룹(.process.child_pgid)도
 # 죽었거나, status stopped. 러너는 신호를 받으면 state를 바꾸지 않고 끝난다(on_stop_signal). 애매하면 러너 resume의 거부가 마지막 안전망이다.
+runner_gone() { # $1=러너 pid $2=노드 자식 pgid → 둘 다 죽었으면 0
+  ! alive "$1" && ! { [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$2" 2>/dev/null; }
+}
 run_resumable() { # $1=러너 state.json
   local st="" rpid="" pg=""
   [[ -f "$1" ]] || return 1
   IFS=$'\037' read -r st rpid pg <<<"$(jq -r '[(.status // ""), (.process.pid // "" | tostring), (.process.child_pgid // "" | tostring)] | join("\u001f")' "$1" 2>/dev/null)"
   case "$st" in
     stopped) return 0 ;;
-    running) ! alive "$rpid" && ! { [[ "$pg" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pg" 2>/dev/null; } ;;
+    running) runner_gone "$rpid" "$pg" ;;
     *) return 1 ;;
   esac
 }
@@ -1318,6 +1321,94 @@ launch_next() { # $1=허용 저장소 rows [$2=quiet]
   return 0
 }
 
+# ── 끝난 일의 런 정리(#1124) ─────────────────────────────────────────────────
+# runs 루트의 멈춘 러너 런(user_decision·stopped·incomplete·waiting_*, 러너·노드 자식 그룹이 모두 죽은 running) 중 이슈가 닫혔으면
+# issue_closed, 릴리스 런이 끝났으면(origin에 태그 + 릴리스 PR MERGED + develop 동기화 .release.sync 기록) release_published로 닫고, 같은 이슈의 끝나지 않은 런이 여럿이면
+# 가장 최근 것(마지막 history at, 없으면 started_at)만 남기고 러너가 죽은 나머지를 "superseded by <id>"로 닫는다.
+# 이슈 상태는 회차당 issue-source.sh states 한 번(GitHub 출처만)이고, 실패하면 이번 회차에 아무 런도 바꾸지 않는다.
+# 상태 쓰기·생존 재확인·history 기록은 플러그인 러너의 abandon이 맡는다 — 그사이 러너가 살아나 거부(2)되면 그 런은 건너뛴다.
+REAP_RUNS_ROOT="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}"
+REAP_DRIVER="$ROOT/templates/workflow-driver/workflow-driver.sh"
+# 한 런 → id·workflow·status·pid·pgid·이슈 키(같은 이슈 판정)·GitHub 이슈 URL·최근 시각·origin·repo·release tag(sync 기록이 있을 때만)·PR URL
+REAP_JQ='select(type == "object") | [(.run_id // ""), (.workflow // "feature"), (.status // ""),
+  (.process.pid // ""), (.process.child_pgid // ""),
+  (if (.issue.url // "") != "" then .issue.url elif (.issue.ref // "") != "" then (.repo // "") + " " + .issue.ref else "" end),
+  (if (.issue.source // "") == "github" then (.issue.url // "") else "" end),
+  ((.history // [])[-1].at // .started_at // ""), (.origin // ""), (.repo // ""),
+  (if .release.sync != null then (.release.tag // "") else "" end), (.publish.pr_url // "")]
+  | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")'
+reap_one() { # $1=run id $2=사유 → 닫았으면 0. 저장소 밖 cwd에서 불러 러너가 runs 루트에서 id로 찾게 한다.
+  (cd / && bash "$REAP_DRIVER" abandon --run "$1" --reason "$2") >/dev/null 2>&1 </dev/null || return 1
+  log_event "" run_reaped "" "$(jq -cn --arg r "$1" --arg why "$2" '{run_id:$r, reason:$why}')"
+}
+# origin은 러너가 start 때 남긴 원격 주소(.origin)를 먼저 쓰고 — worktree가 지워져도 확인된다 — 없으면 실행 저장소의 origin을 쓴다.
+release_published() { # $1=origin $2=repo $3=tag $4=PR URL → 태그가 origin에 있고 PR이 병합됐으면 0. 확인하지 못하면 1
+  local out=""
+  [[ -n "$3" && -n "$4" ]] || return 1
+  if [[ -n "$1" && "$1" != -* ]]; then
+    out="$(cd / && GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$1" "refs/tags/$3" 2>/dev/null </dev/null)" || return 1
+  elif [[ -d "$2" ]]; then
+    out="$(GIT_TERMINAL_PROMPT=0 git -C "$2" ls-remote --tags --refs origin "refs/tags/$3" 2>/dev/null </dev/null)" || return 1
+  else
+    return 1
+  fi
+  [[ -n "$out" ]] && [[ "$(pr_state "$4")" == MERGED ]]
+}
+reap_runs() {
+  local files=() f="" rows="" open="" urls="" closed="" out="" err="" rc=0 reason="" sup=""
+  local id="" wf="" st="" pid="" pg="" key="" url="" last="" orig="" repo="" tag="" pr="" dead=""
+  for f in "$REAP_RUNS_ROOT"/*/*/state.json; do [[ ! -f "$f" ]] || files+=("$f"); done
+  (( ${#files[@]} > 0 )) || return 0
+  # 한 번에 읽고, 깨진 파일이 있어 실패하면 파일마다 읽어 그 파일만 건너뛴다.
+  rows="$(jq -r "$REAP_JQ" "${files[@]}" 2>/dev/null)" \
+    || rows="$(for f in "${files[@]}"; do jq -r "$REAP_JQ" "$f" 2>/dev/null; done)"
+  while IFS=$'\037' read -r id wf st pid pg key url last orig repo tag pr; do
+    [[ -n "$id" ]] || continue
+    case "$st" in
+      user_decision|stopped|incomplete|waiting_*) dead=1 ;;
+      running) if runner_gone "$pid" "$pg"; then dead=1; else dead=0; fi ;;
+      *) continue ;;
+    esac
+    open+="$dead"$'\037'"$id"$'\037'"$wf"$'\037'"$key"$'\037'"$url"$'\037'"$last"$'\037'"$orig"$'\037'"$repo"$'\037'"$tag"$'\037'"$pr"$'\n'
+    [[ "$dead" != 1 || -z "$url" ]] || urls+="$url"$'\n'
+  done <<<"$rows"
+  [[ -n "$open" ]] || return 0
+  if [[ -n "$urls" ]]; then
+    local refs=()
+    while IFS= read -r f; do [[ -z "$f" ]] || refs+=("$f"); done <<<"$(printf '%s' "$urls" | sort -u)"
+    err="$(mktemp "${TMPDIR:-/tmp}/issue-auto.XXXXXX")"
+    out="$(cd / && bash "$DIR/issue-source.sh" states "${refs[@]}" 2>"$err")" || rc=$?
+    if (( rc != 0 )); then
+      log_event "" reap_skipped "" "$(jq -cn --argjson rc "$rc" --arg e "$(head -c 300 "$err")" '{reason:"issue_states_failed", exit:$rc, error:$e}')"
+      rm -f "$err"
+      return 0
+    fi
+    rm -f "$err"
+    closed="$(jq -r 'to_entries[] | select(.value == "CLOSED") | .key' <<<"$out" 2>/dev/null)" || return 0
+  fi
+  local kept=""
+  while IFS=$'\037' read -r dead id wf key url last orig repo tag pr; do
+    [[ "$dead" == 1 ]] || continue
+    reason=""
+    if [[ -n "$url" && $'\n'"$closed"$'\n' == *$'\n'"$url"$'\n'* ]]; then reason=issue_closed
+    elif [[ "$wf" == release ]] && release_published "$orig" "$repo" "$tag" "$pr"; then reason=release_published
+    fi
+    [[ -n "$reason" ]] || continue
+    reap_one "$id" "$reason" || continue
+    kept+="$id"$'\n'
+  done <<<"$open"
+  # 같은 이슈 키의 끝나지 않은 런(방금 닫은 런 제외) 중 가장 최근 것만 남긴다. 닫을 대상은 러너가 죽은 런뿐이다.
+  sup="$(jq -rRn --arg reaped "$kept" '($reaped | split("\n")) as $gone
+    | [inputs | split("\u001f") | select(length >= 6) | {dead: .[0], id: .[1], key: .[3], last: .[5]}
+        | select(.key != "" and (.id as $i | $gone | index([$i]) | not))]
+    | group_by(.key)[] | select(length > 1) | sort_by(.last, .id) | reverse | .[0].id as $keep
+    | .[1:][] | select(.dead == "1") | .id + "\u001f" + $keep' <<<"$open" 2>/dev/null)" || return 0
+  while IFS=$'\037' read -r id key; do
+    [[ -z "$id" ]] || reap_one "$id" "superseded by $key" || true
+  done <<<"$sup"
+  return 0
+}
+
 TICK_ROWS=""
 tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_tick. 돌지 않을 회차면 1
   [[ "${HM_ISSUE_AUTO:-0}" == "1" ]] || return 1
@@ -1336,6 +1427,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
 # 동기화만(LLM 없음): backfill-due가 한도 휴지와 상관없이 매 회차 부른다. 새 이슈 스캔·결정 수집·러너 실행(끊긴 런 이어 가기 포함)은 run만 한다.
 command_sync() {
   tick_begin || return 0
+  reap_runs
   sync_records "$TICK_ROWS"
   check_duplicates "$TICK_ROWS"
   sync_labeled "$TICK_ROWS"
@@ -1344,6 +1436,7 @@ command_sync() {
 command_tick() {
   local rows="" row="" free=0 i=0
   tick_begin || return 0
+  reap_runs
   rows="$TICK_ROWS"
   sync_records "$rows"
   check_duplicates "$rows"
