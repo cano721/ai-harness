@@ -160,7 +160,7 @@
       "lines": [
         "큐에 넣으려면 이슈에 `harness:auto`를 붙입니다. 허용 작성자의 이슈는 라벨 없이도 들어갑니다.",
         "빼려면 `harness:skip`이나 제외 라벨(기본 `in-progress`·`in-review`·`blocked`·`needs-human`)을 붙입니다.",
-        "다시 돌리려면 `harness:retry`를 붙입니다. 한 번 재판정되면 이 라벨은 떨어집니다.",
+        "다시 돌리려면 `harness:retry`를 붙입니다. 한 번 재판정되면 이 라벨은 떨어집니다. 연결 오류로 끝난 실행은 30분 뒤 자동으로 다시 시도합니다(최대 3회).",
         "상태 라벨은 `harness:queued`→`working`→`pr-open`→`needs-review`→`done`, 막히면 `needs-decision`·`needs-info`·`failed`입니다. Jira는 접두어가 `harness-`입니다.",
         "`needs-decision`이면 허용 작성자가 코멘트 `/harness D1 A`로 답합니다. `needs-info`면 본문에 `## 수용 기준`을 적고 `harness:retry`를 붙입니다."
       ],

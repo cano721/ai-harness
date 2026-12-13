@@ -22,6 +22,7 @@ board-launcher
 automation-chain-auth
 design-landing-measure-good
 workflow-merge-cleanup
+workflow-feature-check-command-error
 workflow-runs-bugfix-verify
 automation-sync-supersede
 board
@@ -55,6 +56,7 @@ workflow
 design-landing-capture-refs
 workflow-publish
 workflow-publish-approval
+workflow-release-same-tree
 workflow-release
 workflow-runs-review-limits
 workflow-feature-checks
@@ -67,6 +69,7 @@ workflow-feature-revise
 workflow-publish-ui-unverified
 workflow-behavior-review
 workflow-general
+workflow-release-gate
 workflow-release-develop-conflict
 workflow-polish
 workflow-merge-tci

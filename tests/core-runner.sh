@@ -220,6 +220,8 @@ assert_contains "$macos_job" 'ln -sf /usr/bin/jq' "the macos job pins jq to the 
 # CI에 shellcheck가 없으면 tests/handsfree.sh가 npx로 GitHub에서 바이너리를 받다가 다운로드 한도(403)에 걸린다 — 미리 설치한다.
 assert_contains "$macos_job" 'brew install shellcheck' "the macos job installs shellcheck before the tests"
 assert_contains "$macos_job" 'BASH_VERSINFO' "the macos job fails unless bash is 3.x"
+# 없으면 handsfree 영역이 npx로 shellcheck를 받다가 GitHub API 한도(403)에 걸린다. (#1020)
+assert_contains "$macos_job" "brew install shellcheck" "the macos job installs shellcheck"
 assert_contains "$macos_job" "timeout-minutes" "the macos job has a timeout"
 macos_line="$(grep -E -- '/bin/bash tests/run\.sh --shard \$\{\{ *matrix\.part *\}\}/[0-9]+' <<<"$macos_job" || true)"
 [[ -n "$macos_line" ]] || fail "the macos job runs /bin/bash tests/run.sh --shard \${{ matrix.part }}/N"
