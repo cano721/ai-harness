@@ -2,6 +2,7 @@
 # tests/run.sh --fast가 빼고, -j·--shard가 이 순서로 먼저 놓는다. 이 파일만 바뀌면 --changed는 추가·삭제된 줄의 영역만 고른다.
 issue-auto
 issue-auto-concurrency
+issue-auto-overlap
 automation-chain-global
 init
 automation-merge
