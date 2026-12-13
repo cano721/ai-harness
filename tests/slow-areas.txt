@@ -116,12 +116,15 @@ workflow-merge-conditions
 workflow-merge-tci-watch
 design-landing-refs
 workflow-publish-ui
+workflow-ui-accept
 workflow-polish-layout
 workflow-polish-review
 board-guide
 board-setup-resident
 workflow-runs
 workflow-publish-ui-backstop
+workflow-ui-accept-bug-fix
+workflow-ui-accept-review
 workflow-polish-measure
 workflow-polish-protected
 board-agenda-filter

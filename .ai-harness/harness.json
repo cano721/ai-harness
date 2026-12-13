@@ -40,32 +40,32 @@
       "template_version": "0.132.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "93c7f66ee354a9639e93a34eebc676f4701d570711e38e2c1daa96612da27e0c",
+      "content_sha256": "905fad00521061d437afda874201550bacca3d41ecd0f9d23a7b51ed90fc2302",
       "template_version": "0.132.0",
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "a3a92a09bc5a5424336363b07a09c5a67302fef59f66d5b248b4ceaca6ce0dd4",
+      "content_sha256": "3c550370bfc857e058c9ae0b1cbc5747bc1e8173912a88b66c8bb29d298bcee9",
       "template_version": "0.132.0",
       "renderer": 1
     },
     ".agents/skills/review/SKILL.md": {
-      "content_sha256": "efcc2fd814d92c462ebf58a031191d431c072e0e77f320a2fcaef42ab3a7d799",
+      "content_sha256": "496ab4ae58fac2c610ebf04721cea2976caef65feab23dac4f8bb0ec64a67a78",
       "template_version": "0.132.0",
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "846fdf699a34fa3aa570a599e0f6d17ae7f0e05e9e458e6069d5b4eabec2004a",
+      "content_sha256": "2a60fd48ab53cb97e12b2d2b93c2bab24c5a3d44d77566613f220ef66cad8b84",
       "template_version": "0.132.0",
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "4ecdcb2a4c77f8e39df8e97191c9ccdc2c8eb0d7e2ccced089dfebe872b38a3e",
+      "content_sha256": "646d14542a1d3f9604ac63076860e1e9ac8717e9d8d2d09fb20c6d220cb0b155",
       "template_version": "0.132.0",
       "renderer": 1
     },
     ".claude/commands/review.md": {
-      "content_sha256": "92f9a445bd6f949b36045f3bfe9368816981776b81be95143ae1fc75842e76bc",
+      "content_sha256": "148e0f1641b91bbf5092c63d7a6a536a6de075861d9c987b10244cd4f047576c",
       "template_version": "0.132.0",
       "renderer": 1
     },
