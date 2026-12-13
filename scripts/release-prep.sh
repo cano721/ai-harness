@@ -4,6 +4,10 @@
 #   release-prep.sh <version> [--date YYYY-MM-DD] [--root <dir>]
 #   release-prep.sh --check [--root <dir>]   : 쓰지 않고 네 곳의 정합성과 조각 형식만 검사
 #
+# 새 버전 절을 확정한 뒤 CHANGELOG.md가 HM_CHANGELOG_MAX_BYTES(기본 80000)바이트를 넘으면 가장 오래된 버전 절부터
+# 하나씩 보관본 changelog/archive.md 맨 위(머리 아래)로 형식 그대로 옮긴다(#1039). 상한 이하가 되거나 버전 절이 하나 남으면
+# 멈춘다. 본문 끝에는 버전 번호 없는 "## 이전 버전" 꼬리와 보관본 링크를 둬, 경계가 움직여도 꼬리를 고칠 필요가 없다.
+#
 # 기능 PR은 이 스크립트를 쓰지 않는다. 버전 파일·CHANGELOG 버전 절을 건드리는 건 릴리스 커밋 하나뿐이고,
 # 기능 PR은 PR마다 조각 파일 하나에만 쓰므로 동시에 열린 PR들이 같은 줄에서 충돌하지 않는다.
 # 조각 형식(CONTRIBUTING.md "CHANGELOG"): `### <소제목>`(새 기능·버그 수정·동작 변경·업데이트 후 해야 할 일) 아래
@@ -45,6 +49,7 @@ claude_manifest="$root/.claude-plugin/plugin.json"
 codex_manifest="$root/.codex-plugin/plugin.json"
 release_manifest="$root/release.json"
 changelog="$root/CHANGELOG.md"
+archive="$root/changelog/archive.md"
 for f in "$claude_manifest" "$codex_manifest" "$release_manifest" "$changelog"; do
   [[ -f "$f" ]] || { printf 'missing file: %s\n' "$f" >&2; exit 2; }
 done
@@ -204,10 +209,18 @@ fi
   printf 'version must be MAJOR.MINOR.PATCH: %s\n' "$version" >&2
   exit 2
 }
-grep -q "^## v$version " "$changelog" && {
-  printf 'changelog already carries v%s\n' "$version" >&2
+max_bytes="${HM_CHANGELOG_MAX_BYTES:-80000}"
+[[ "$max_bytes" =~ ^[0-9]+$ && ! "$max_bytes" =~ ^0+$ ]] || {
+  printf 'HM_CHANGELOG_MAX_BYTES must be a positive integer: %s\n' "$max_bytes" >&2
   exit 2
 }
+for f in "$changelog" "$archive"; do
+  [[ -f "$f" ]] || continue
+  grep -q "^## v$version " "$f" && {
+    printf 'changelog already carries v%s\n' "$version" >&2
+    exit 2
+  }
+done
 grep -q '^## Unreleased' "$changelog" || {
   printf 'changelog has no Unreleased section — nothing to release\n' >&2
   exit 2
@@ -252,6 +265,48 @@ awk -v header="## v$version ($release_date)" -v section="$work/section.md" '
   skipping { next }
   { print }
 ' "$changelog" >"$work/CHANGELOG.md"
+
+# 상한을 넘으면 가장 오래된 버전 절을 보관본 머리 아래로 옮긴다. 옮긴 절은 바이트 그대로라 본문 버전 절 + 보관본 버전 절을
+# 이어 붙이면 옮기기 전 본문의 버전 절과 같다.
+archive_tail_heading='## 이전 버전'
+archive_link='더 오래된 버전 절은 [changelog/archive.md](changelog/archive.md)에 있습니다.'
+if [[ -f "$archive" ]]; then
+  cp "$archive" "$work/archive.md"
+else
+  printf '# Changelog archive\n\n%s에서 옮긴 옛 버전 절입니다. 최신 버전부터 적습니다.\n\n' "\`CHANGELOG.md\`" >"$work/archive.md"
+fi
+archived=false
+while [[ "$(wc -c <"$work/CHANGELOG.md" | tr -d ' ')" -gt "$max_bytes" ]] &&
+  [[ "$(grep -c '^## v' "$work/CHANGELOG.md")" -gt 1 ]]; do
+  oldest="$(awk '/^## v/ { n = NR } END { print n }' "$work/CHANGELOG.md")"
+  # 본문을 오래된 절 앞(head)·오래된 절(moved)·그 뒤 "## " 꼬리(tail)로 나눈다.
+  awk -v start="$oldest" -v dir="$work" '
+    NR < start { print > (dir "/head.md"); next }
+    NR > start && /^## / { rest = 1 }
+    rest { print > (dir "/tail.md"); next }
+    { print > (dir "/moved.md") }
+  ' "$work/CHANGELOG.md"
+  [[ -f "$work/head.md" ]] || : >"$work/head.md"
+  if [[ ! -f "$work/tail.md" ]]; then
+    printf '%s\n\n%s\n' "$archive_tail_heading" "$archive_link" >"$work/tail.md"
+  fi
+  cat "$work/head.md" "$work/tail.md" >"$work/CHANGELOG.md"
+  # 보관본: 첫 버전 머리 앞(머리말)·옮긴 절·기존 버전 절 순.
+  first="$(awk '/^## v/ { print NR; exit }' "$work/archive.md")"
+  if [[ -n "$first" ]]; then
+    { head -n "$((first - 1))" "$work/archive.md"; cat "$work/moved.md"; tail -n "+$first" "$work/archive.md"; } >"$work/archive.next"
+  else
+    cat "$work/archive.md" "$work/moved.md" >"$work/archive.next"
+  fi
+  mv "$work/archive.next" "$work/archive.md"
+  rm -f "$work/head.md" "$work/tail.md" "$work/moved.md"
+  archived=true
+done
+
+if [[ "$archived" == true ]]; then
+  mkdir -p "${archive%/*}"
+  mv "$work/archive.md" "$archive"
+fi
 mv "$work/CHANGELOG.md" "$changelog"
 
 for manifest in "$claude_manifest" "$codex_manifest"; do
