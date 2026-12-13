@@ -2,6 +2,7 @@
 # tests/run.sh --fast가 빼고, -j·--shard가 이 순서로 먼저 놓는다. 이 파일만 바뀌면 --changed는 추가·삭제된 줄의 영역만 고른다.
 issue-auto
 issue-auto-concurrency
+issue-auto-overlap
 issue-auto-merge-conflict
 automation-chain-global
 init
@@ -115,12 +116,15 @@ workflow-merge-conditions
 workflow-merge-tci-watch
 design-landing-refs
 workflow-publish-ui
+workflow-ui-accept
 workflow-polish-layout
 workflow-polish-review
 board-guide
 board-setup-resident
 workflow-runs
 workflow-publish-ui-backstop
+workflow-ui-accept-bug-fix
+workflow-ui-accept-review
 workflow-polish-measure
 workflow-polish-protected
 board-agenda-filter

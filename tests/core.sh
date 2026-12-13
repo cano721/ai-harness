@@ -628,6 +628,12 @@ EOF
 B32_OUT="$(python3 -I "$ROOT/tests/bash32-check.py" "$B32_DIR/bad.sh" 2>&1 || true)"
 assert_eq "2 3 4" "$(sed -n 's/.*bad\.sh:\([0-9]*\):.*/\1/p' <<<"$B32_OUT" | tr '\n' ' ' | sed 's/ $//')" "bash 3.2 brace check flags braces inside a quoted command substitution argument"
 python3 -I "$ROOT/tests/bash32-check.py" "$B32_DIR/good.sh" >/dev/null || fail "bash 3.2 brace check leaves assignments, [[ ]], single quotes, heredocs and comments alone"
+# 붙은 멀티바이트(#1167): "$VAR한글"은 걸고, ${VAR}·주석은 넘긴다. 이 파일이 저장소 검사에 걸리지 않게 printf로 만든다.
+printf 'echo "$%s에 저장"\n' LW_HM >"$B32_DIR/glued.sh"
+# shellcheck disable=SC2016  # 확장하지 않는 셸 줄을 그대로 쓴다
+printf 'echo "${%s}에 저장"\n# "$%s에" 주석\nx=1 # $%s으로\n' LW_HM LW_HM HOME >"$B32_DIR/glued-ok.sh"
+assert_contains "$(python3 -I "$ROOT/tests/bash32-check.py" "$B32_DIR/glued.sh" 2>&1 || true)" "glued.sh:1:" "bash 3.2 check flags a multibyte character glued to \$VAR"
+python3 -I "$ROOT/tests/bash32-check.py" "$B32_DIR/glued-ok.sh" >/dev/null || fail "bash 3.2 glued check leaves \${VAR} and comments alone"
 if [[ -x /bin/bash ]] && [[ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" == 3 ]]; then
   assert_eq "a b" "$(/bin/bash -c 'echo "$(echo "{a, b}")"' | tr -s ' \n' ' ' | sed 's/ $//')" "bash 3.2 really expands braces the check looks for"
 fi

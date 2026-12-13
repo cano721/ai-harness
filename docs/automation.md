@@ -234,13 +234,25 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **풀리면**: 같은 PR을 새 head로 관문에 다시 넣습니다 — head가 바뀌어 관문 독립 리뷰가 새 diff로 다시 돌고, 통과하면 `merge-queued` → sweep → 병합 → 병합 뒤 검증입니다. 다시 충돌하면 상한 안에서 또 시도합니다.
 - **못 풀면**: 러너 `sync-base`가 실패(exit 20 — 풀지 못한 충돌·검사 실패·한도 등, 또는 진입 거부 exit 2)했거나(`sync_failed`), 러너 실행 폴더가 없거나(`no_run`), 새 clone을 받지 못했거나(`clone_failed`), 상한에 닿았으면(`limit_reached`) `needs-review`로 넘깁니다. 코멘트는 관문 미충족 형식에 사유 `conflict_unresolved`(원인 분류 `base_conflict`)와 세부 사유, 러너 실패 요약(로컬 경로·토큰은 가림)을 남기고, 기록 `merge_gate_reason: "conflict_unresolved"`·`conflict_detail`, 이벤트 `merge_gate_skipped`(`reason:"conflict_unresolved"`, `detail`, `merge_gate_class:"base_conflict"`)를 남깁니다.
 
+<a id="issue-auto-ci-rerun"></a>
+
+**원격 CI 실패 job 재실행(#1170)** — 불안정 테스트 하나로 원격 CI가 실패해도 사람에게 바로 넘기지 않도록, 관문 앞에서 실패한 job만 한 번 다시 돌립니다.
+
+- **대상**: 조치 단계 `merge` + `HM_ISSUE_AUTO_MERGE=1`이고, 런이 PR을 연 뒤 러너 원격 CI 단계가 실패해 exit 20으로 끝났을 때(러너 state `.remote_ci.status == "failed"`)만입니다. `remote_ci`가 실패가 아닌 exit 20(사람 판단·결정 필요)은 지금처럼 관문에 `--result runner_exit_20`으로 넘어가 `needs-review`가 되고, PR 없는 exit 20은 `needs-decision`, 관문이 꺼진 `pr` 단계는 `needs-review`입니다. 관문 충돌 자동 해결 worker도 재실행하지 않습니다.
+- **상한**: 이슈당 누적 횟수(기록 `.ci_reruns`)가 `HM_ISSUE_AUTO_CI_RERUN_MAX`(기본 1, 0이면 시도하지 않음)보다 작을 때만 횟수를 1 올리고 이벤트 `ci_rerun_started`(`pr`·`attempt`·`runner_run`)를 남깁니다. 같은 이슈의 다음 런도 이 횟수를 이어 셉니다.
+- **재실행**: 작업 clone의 PR head로 `gh run list --commit <head>`를 읽어 완료된 실행 중 `failure`·`timed_out`·`startup_failure`마다 `gh run rerun <id> --failed`를 부릅니다(러너 원격 CI 노드와 같은 규칙).
+- **대기**: 한 간격(`HM_ISSUE_AUTO_CI_RERUN_POLL_SEC`, 기본 30초)씩 쉬며 같은 head의 실행 목록을 병합 뒤 검증(`target_ci`)과 같은 규칙으로 판정합니다. 대기 상한은 `HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES`(기본 30분)입니다. 그동안 worker가 그 칸을 잡고 있습니다.
+- **통과하면**: 러너는 원격 CI 앞 노드를 모두 통과했으므로 관문에 `--result improved`를 넘기고, 수용 기준 대조의 러너 status는 `done`으로 봅니다(독립 리뷰·내용 조건은 그대로 적용). 그 뒤는 일반 관문 경로입니다 — 통과면 `merge-queued`·`pr-open`과 즉시 sweep, 내용 충돌이면 관문 충돌 자동 해결로 갑니다.
+- **못 하면**: 관문을 부르지 않고 `needs-review`로 넘깁니다. 사유는 `ci_failed:rerun_<limit|failed|timeout|unavailable>`입니다 — `limit` 상한 도달, `failed` 다시 돌려도 실패, `timeout` 대기 상한 초과, `unavailable` 다시 돌릴 실패 실행이 없거나 실행 목록을 읽지 못했거나(GitHub Actions가 아님 등) `gh run rerun`이 실패. 코멘트는 관문 미충족 형식(원인 분류 `ci_failed`)에 `원격 CI 실패 job 다시 실행 N회(상한 M, HM_ISSUE_AUTO_CI_RERUN_MAX).`를 더하고, 기록에 `merge_gate_reason`·`merge_gate_class: "ci_failed"`·`ci_reruns`가 남습니다.
+
 **라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
 
 | 결과 | 이슈 상태 |
 |---|---|
 | 대상 확정 | `queued` |
 | 러너 시작 · publish | `working` · `pr-open`(러너가 표시) |
-| 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 |
+| 러너 종료, PR 있음(exit 0·20·30) | `needs-review` — 사람 리뷰·병합 대기 (관문이 켜져 있으면 아래 관문 행. 원격 CI 실패 exit 20은 먼저 실패 job 재실행) |
+| 관문 켜짐, PR 있는 exit 20이고 러너 원격 CI 실패(`remote_ci.status` failed) | 실패 job `gh run rerun --failed`(이슈당 `HM_ISSUE_AUTO_CI_RERUN_MAX`, 기본 1회) 뒤 통과면 관문 → `pr-open`(`merge-queued`) / 상한·다시 실패·대기 초과·재실행 불가면 `needs-review`+`ci_failed:rerun_<사유>`·다시 실행 횟수 코멘트 |
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`, 그 자리에서 바로 sweep — 병합되면 병합 뒤 검증으로. 리뷰 재시도·불안정 CI 재실행·충돌 갱신·범위 밖 변경 제거 중에도 그대로) / `needs-review`+사유·원인 분류 코멘트(기록 `merge_gate_class`) |
 | 관문 내용 충돌(`head_not_on_base:conflict`·`conflict`) 자동 해결 성공 / 실패·런 없음·clone 실패·상한 | 러너 `sync-base` 뒤 다시 관문 → `pr-open`(`merge-queued`) / `needs-review`+`conflict_unresolved`(세부 사유) 코멘트 |
@@ -260,12 +272,13 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 상태 라벨 이름은 이슈 소스 설정의 `state_labels`(`{<상태>: <라벨>}`)로 바꿀 수 있습니다. 지정하지 않은 상태는 `harness:<상태>`이고, 어댑터는 상태를 바꿀 때 8개 상태 각각의 매핑 이름과 `harness:<상태>` 이름을 모두 뗍니다(매핑을 바꾼 뒤에도 옛 라벨이 남지 않게). 큐는 두 이름을 모두 상태로 읽습니다.
 
-`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈와 결정 질문 없이 멈춘 `needs-decision` 이슈(러너 exit 20·승인 대기)가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
+`harness:retry`를 붙이면 `failed`·`needs-info`·`done` 이슈와 결정 질문 없이 멈춘 `needs-decision` 이슈(러너 exit 20·승인 대기)가 다시 대상이 되고, `queued`·`needs-info`로 바꿀 때 retry 라벨을 뗍니다(retry는 한 번 재판정되면 소비됩니다). `needs-review`는 `harness:retry` 대상이 아닙니다 — `needs-review`(PR이 열려 사람 리뷰·병합을 기다림, 관문 미충족·`already_resolved` 포함)에 붙인 retry는 무시되고 새 런도 관문 재시도도 하지 않습니다(사람이 PR을 리뷰·병합하거나 닫습니다. 닫히면 `failed`가 되고 그때부터 retry 대상입니다). `harness:skip`은 늘 제외합니다. Jira는 접두어가 `harness-`입니다.
 
 - **결정 답(`/harness`, #716)**: 회차마다 러너 런·작업 clone이 남은 `needs-decision` 기록의 새 코멘트를 어댑터 `comments --since <커서>`로 읽습니다. 허용 작성자(`HM_ISSUE_AUTO_AUTHORS`, 코멘트의 `author_id`로 비교)의 `/harness D1 A`(→ `--decide D1=A`)·`/harness D2 <자유 서술>`(→ `D2=<글>`)·`/harness all recommended`(→ `all=recommended`) 줄을 모아(한 코멘트에 여러 줄 가능) 같은 lock으로 `workflow-driver.sh resume --run <id> --repo <clone> --decide … --decided-by issue:<author_id>`를 띄웁니다. 인자는 기록 디렉토리의 파일로 넘기고, 기록은 `working`으로 두되 라벨은 러너가 바꿉니다(모든 결정이 확정됐을 때만 `working`). 허용되지 않은 작성자의 `/harness` 코멘트는 쓰지 않고 `decision_comment_ignored`(author_id·코멘트 id)로 남깁니다. 기록의 `decision_cursor`(마지막 코멘트 시각과 그 시각의 코멘트 id들)로 같은 코멘트를 다시 처리하지 않고, lock 때문에 못 띄운 답은 다음 회차에 같은 인자로 띄웁니다. 새 코멘트가 없으면 resume을 부르지 않습니다 — 시간이 지났다고 이어 가거나 기본값을 확정하지 않습니다. 이어 가기는 하루 시작 수에 세지 않습니다(`resumed` 기록).
 - **제외 라벨(`exclude_labels`)**: [이슈 소스 설정](configuration.md#issue-source)의 `exclude_labels`(키가 없으면 `in-progress`·`in-review`·`blocked`·`needs-human`, `[]`이면 끔)가 붙은 이슈는 허용 작성자·`harness:auto`여도 큐에 넣지 않고 처리 기록에 `ignored`(`excluded_label:<첫 일치 라벨>`)를 남깁니다. 처리 기록이 진행 상태인 이슈는 큐 자신이 붙인 상태 라벨(매핑 이름·`harness:<상태>`)을 근거로 보지 않습니다 — `state_labels`로 `working`을 `in-progress`로 바꿔도 처리 중인 이슈가 제외되지 않습니다. 시작 전(`queued`) 기록에 다른 제외 라벨이 붙으면 큐에서 빼고(라벨은 건드리지 않음), 이미 시작한 런은 끊지 않습니다. 큐에서 빠진 이슈에 남은 `harness:queued`(또는 매핑 이름)는 상태로 읽지 않으므로, 제외 라벨을 떼면 queued 라벨을 손으로 떼지 않아도 다음 tick에 다시 판정해 큐에 넣습니다.
 - **우선순위(`priority_labels`)**: 키가 없으면 `["priority:high"]`, 앞일수록 먼저입니다. 판정 때 가장 앞선 일치 라벨의 순번을 `queued` 기록에 `priority_rank`·`priority_label`로 남기고(라벨을 바꾸면 갱신), 실행할 이슈를 `[순번, 들어온 시각]` 순으로 고릅니다. 같은 순위 안은 들어온 순서(FIFO)입니다. `[]`이면 우선순위 없이 들어온 순서입니다.
 - **선행 대기**: 어댑터가 이슈 객체에 `depends_on`을 싣습니다 — GitHub는 본문의 `Depends on #N`·`Blocked by #N`(대소문자 무관, 여러 개, 같은 저장소 번호), Jira는 이슈 링크 중 "is blocked by"인 이슈 키, command 출처는 없음. 큐는 대상 이슈(`queued`)의 `depends_on`만 기록하고, 실행할 이슈를 고를 때마다 어댑터 `status <참조>`로 선행을 확인합니다. 열린 선행이 있으면 `queued`에 둔 채 `waiting_on`·`wait_reason:"waiting_on:<참조>"`를 남기고 다음 후보를 띄웁니다. 선행을 읽지 못하면(권한·삭제·없는 번호) 진행하지 않고 `wait_reason:"dependency_unreadable:<참조>"`를 남깁니다. 대기 사유가 바뀔 때만 `waiting` 이벤트를 남기고, 선행이 모두 닫히면 다음 tick에 대기 필드를 지우고 한도 검사를 거쳐 시작합니다.
+- **겹침 미루기(#1150)**: 동시 실행일 때 같은 저장소 PR끼리 충돌하지 않게, 실행 중인 런(같은 저장소의 `working`)이 바꿀 파일과 후보 이슈의 예상 범위가 겹치면 시작을 미룹니다. 이슈의 예상 범위(`queued` 기록의 `scope`)는 본문에 적힌 경로(`/`가 든 토큰, URL 제외, 앞뒤 백틱·괄호·`:줄번호`를 뗀다)와 이슈 소스 설정 `area_labels`에 맞는 라벨의 경로 접두어입니다 — 대상 이슈(`queued`)만 읽습니다. 런의 변경 예정 파일은 승인된 Brief(`state.json`의 `approval.brief_hash`가 `brief_hash`와 같을 때)의 본문·`design.reuse`·`design.new`에서 같은 규칙으로 뽑고, 경로가 없거나 승인 전이면 런 clone의 지금까지 diff(기준 커밋 대비 작업 트리 + 미추적 파일)를 씁니다. 둘 다 비면(클레임 직후라 런 폴더가 아직 없거나, 승인 전이고 diff도 없음) 그 `working` 기록에 남은 큐 시절 `scope`로 대신하고, 런 ID가 아직 없으면 사유에 이슈 키를 씁니다(`overlap:<project>#<id>`) — 같은 회차의 다음 칸이 방금 띄운 런과 겹치는 이슈를 띄우지 않습니다. 경로가 같거나 한쪽이 경로 구분자 경계의 접두어(`scripts/` ⊃ `scripts/a.sh`, `scripts/a`와 `scripts/ab`는 겹치지 않음)면 겹친 것으로 보고, `queued`에 둔 채 `wait_reason:"overlap:<run_id>"`를 남기고 다음 후보를 띄웁니다. 사유가 바뀔 때만 `skipped`(`reason:"overlap:<run_id>"`, `run`) 이벤트를 남기고, 겹치던 런이 `working`에서 벗어나면 다음 tick에 다시 후보가 됩니다. 예상 범위가 비면(경로도 영역 라벨도 없음) 막지 않습니다. 빈 칸이 있는데 모든 후보가 겹침(또는 선행 대기와 겹침)으로 막힌 tick이 `HM_ISSUE_AUTO_OVERLAP_MAX_TICKS`(기본 3)번 이어지면 그다음 tick에 겹침으로 막힌 후보 중 가장 오래 기다린 것(`queued_at`)을 그대로 시작하고 `overlap_forced`를 남깁니다. 카운터는 `state.json` 최상위 `overlap_wait {ticks, since}`이고 무엇이든 띄우면 지웁니다. `0`이면 겹침 미루기를 끕니다.
 - **설정 형식 오류**: 라벨 설정이 틀리면 어댑터가 모든 동작을 exit 4로 멈추고, 큐는 그 저장소를 판정·시작하지 않고 `source_error`(`reason:"invalid_config"`, `error`: 어댑터 메시지)를 남깁니다.
 - **커서·중복 방지**: 출처별 커서(`state.json`의 `cursors`, UTC `YYYY-MM-DDTHH:MM:SSZ`)를 페이지의 최대 `updated`로 옮기고, 경계의 같은 시각 이슈는 처리 기록(`issues[<project>#<id>]`의 상태·마지막으로 본 갱신 시각·런 ID·PR)으로 거릅니다. 같은 초의 이슈만으로 100건이 꽉 차면 커서를 옮기지 않고 `cursor_stalled`를 남깁니다. 첫 실행은 커서를 지금으로 잡습니다 — 켜기 전의 이슈는 `harness:auto`·`harness:retry`가 붙어 갱신될 때 잡힙니다. 진행 상태(`queued`·`working`·`pr-open`·`needs-review`·`needs-decision`; 결정 질문 없는 `needs-decision`은 `harness:retry`로 예외)이거나 기록상 진행 중 런·열린 PR이 있는 이슈는 시작하지 않습니다.
 - **동시 실행**: `HM_ISSUE_AUTO_CONCURRENCY`(기본 1, 1~5, `issue-auto.sh configure --concurrency N`·보드 '이슈 감시' 설정의 '동시 실행')만큼 이슈를 동시에 처리합니다. 칸마다 이슈 감시 전용 lock을 따로 둡니다 — 칸 1은 `issue-auto/running.lock`, 칸 n은 `issue-auto/running.<n>.lock`이고 자동 harvest·sync·autofix와 따로 돕니다. 정기 회차는 결정 답 resume을 먼저 띄운 뒤 회차 시작 때 빈 칸 수만큼 큐에서 띄우고, 빈 칸이 없을 때만 `skipped busy`를 남깁니다. 이어 실행은 자기 칸이 빈 만큼 하나를 띄웁니다. 같은 이슈는 큐 기록을 `queued`→`working`으로 먼저 바꾼(클레임) 쪽만 띄우고, 같은 기록에 worker가 둘 붙어도 하나만 러너를 시작합니다. 칸이 여러 개면 `started`·`resumed` 기록과 처리 기록에 칸 번호(`slot`)가 붙고, `status`는 `config.concurrency`·`runner_slots_busy`(사용 중인 칸 수)·`runner_lock_busy`(칸이 하나라도 사용 중)를 냅니다. 설정을 낮추면 돌던 실행은 끝까지 돌고 그동안 그 칸도 사용 중으로 셉니다. 틀린 값은 1로 돕니다. 2 이상으로 올릴 때의 트레이드오프: 이 컴퓨터의 CPU·메모리 부하와 작업 clone 디스크 사용이 칸 수만큼 늘고, 무인 실행이 같은 사용량 한도를 나눠 쓰므로 사용량 한도에 더 빨리 닿으며, 같은 저장소의 이슈가 동시에 돌면 PR끼리 충돌하거나 기준 브랜치 맞추기(base sync)가 잦아질 수 있습니다(칸끼리 저장소를 나누지 않습니다).
@@ -274,12 +287,29 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **예산**: 러너에는 예산 옵션이 없어, worker가 폴링 때마다 러너 실행 폴더의 노드 로그(stream-json `result` 이벤트의 `total_cost_usd`) 합계를 보고 `HM_ISSUE_AUTO_BUDGET_USD`($10)를 넘으면 `stop --run`으로 멈춘 뒤 `failed`+예산 사유 코멘트를 남깁니다. **codex 런타임은 비용 정보를 내지 않아 시간 상한만 적용됩니다.** `unlimited`면 감시하지 않습니다.
 - **보안 경계**: 대상 판정은 후보의 메타데이터(작성자·라벨)만 씁니다. 대상이 아닌 이슈는 본문을 쓰지 않고 fetch·라벨·코멘트·러너 호출 없이 처리 기록에 `ignored`(사유)만 남깁니다. 본문은 러너가 데이터 블록으로 읽고 그 안의 지시를 따르지 않습니다. `harness:auto`는 그 라벨을 붙일 수 있는 저장소 권한(GitHub triage 이상)을 허용으로 보고, 누가 붙였는지 타임라인은 확인하지 않습니다 — Jira는 라벨 편집 권한이 넓으니 그 경우 허용 작성자 목록을 쓰세요. 허용 작성자는 바뀌지 않는 식별자로 비교합니다: GitHub는 login, Jira는 보고자 `accountId`(표시 이름은 사용자가 바꿀 수 있고 고유하지 않아 쓰지 않습니다), command 출처는 이슈 객체의 `author_id`(없으면 허용 작성자로 판정하지 않음). 무인 러너는 병합하지 않습니다. 감시는 폴링이며 웹훅은 쓰지 않습니다.
 - **로그인 만료 인증 대기(#1131)**: 런이 로그인 만료(`auth_expired`)로 끝나고 유효한 다른 계정이 없으면 `state.json` 최상위에 `auth_wait`(`since`·`home`·`notified_session`·`checked_tick`)를 남기고 큐 전체가 인증 대기에 듭니다(`auth_wait_started` 기록, 칸이 여럿이어도 한 번). 대기 중인 회차는 LLM 없는 동기화·후보 판정·결정 답 코멘트 수집만 하고 LLM 런(새 실행·끊긴 런 이어 가기·결정 답 resume·이어 실행·보드 결정 답)은 띄우지 않으며 `skipped`(`reason:"auth_expired"`)를 회차당 한 번 남깁니다. 회차마다 대기 계정 폴더를 `CLAUDE_CONFIG_DIR`로 주고 `claude auth status`를 한 번 실행해(종료 코드 0이고 `loggedIn`이 false가 아니면 성공) 성공하면 대기를 지우고 `auth_recovered`를 남긴 뒤 그 회차부터 띄웁니다. 계정 자동 전환이 켜져 있으면(`account-switch.json`의 `enabled`) 만료 때 `account_switch.py homes`(묶음 고정 규칙이 있으면 `--pin-path <원본 저장소>`)에서 재로그인이 필요 없는 다른 계정을 골라 대기 없이 기록에 `account_home`을 남기고 다음 실행을 `CLAUDE_CONFIG_DIR=<그 계정>`으로 띄웁니다(호스트의 계정 선택은 바꾸지 않음). 대기 중 확인도 같은 목록에서 유효한 계정이 생기면 풉니다. 대기에 들어가면 보드의 로그인 만료 카드 "멈춘 대상"에 이슈 감시가 보이고(대기가 풀리면 내려감), 세션 시작 안내(`issue-auto.sh notify`)가 같은 대기에 한 번만 알립니다. `status`는 `auth_wait`를 냅니다
-- **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`을, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
+- **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`(겹침 미루기면 `overlap:<run_id>`), 겹침 기아 카운터 `overlap_wait`를, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
 
 
 <a id="approval-auto-gates"></a>
 
 ## approval auto 게이트 (opt-in 자동 수용)
+
+### approval auto가 대신하는 게이트 / 대신하지 않는 게이트
+
+`HM_APPROVAL=auto`(또는 `HM_APPROVAL_REPOS`)는 Brief 승인만 대신합니다. 아래 "대신하지 않음" 멈춤은 승인 모드와 상관없이 사람이 정하고, 러너는 멈춤 메시지와 `status`에 `approval auto는 Brief 승인만 대신한다. 이 멈춤은 <기준점 변경 수용 / UI 미검증 수용>이라 사람이 정한다`와 이어 갈 명령을 함께 보입니다(#926).
+
+| 게이트 | approval auto | 이어 가는 명령 |
+|---|---|---|
+| Brief 승인(`approval`) | 대신함 — 결정 사항·대응표가 다 찼을 때 정책이 승인 | — |
+| review 수리 동의(`await_repair`) | 대신함 — 정책이 수리 범위에 동의 | — |
+| `baseline_changed` — 러너가 멈춘 뒤 저장소가 바뀜 | 대신하지 않음 | 바뀐 것을 이 실행에 넣으려면 `resume --run <id> --accept-changes`, 아니면 되돌린 뒤 `resume`. review를 지난 노드(publish 이후)는 되돌린 뒤 `resume`하거나 새 실행 |
+| `ui_unverified` — 실제 앱에서 화면을 검증하지 못해 `user_decision` | 대신하지 않음 | 증거를 그대로 받아 publish하려면 `resume --run <id> --accept-ui [--reason "<사유>"]`, 아니면 검증할 수 있게 고친 뒤 새 실행 |
+| 결정 질문(Brief `ask`, `waiting_decision`) | 대신하지 않음 | `resume --run <id> --decide <ID>=<답>`(추천안 일괄은 `--decide all=recommended`) |
+| `needs_human` — Brief가 사람에게 남긴 판단 | 대신하지 않음 — 승인 게이트에서 기다림 | 대화에 "승인" 뒤 `resume`(터미널이면 `approve`), 바꿀 점은 `revise --feedback` |
+
+**`resume --accept-ui`**: `ui_review`가 화면을 검증하지 못해(`ui_unverified`) `user_decision`에 멈춘 실행만 받습니다(노드 `user_decision`·`.ui_review.status == "unverified"`·마지막 이력이 `ui_review → user_decision`). 수용 근거는 `approve`·수리 동의와 같은 규칙입니다 — 터미널 `[y/N]` 확인, 승인 전 Bash 노드(bug-fix `reproduce`, review `inspect`)가 돌지 않은 실행이면 멈춘 뒤 대화에 친 "승인"도 받습니다. `HM_APPROVAL=auto`는 대신하지 않고, 근거가 없으면 상태를 그대로 두고 `20`으로 끝납니다. 수용하면 state `.ui_review.accepted_by_user`(`at`·`source`·`reason`·`items`)와 이력 `ui_accepted_by_user`, progress.log `accepted unverified UI by <출처> (resume --accept-ui): <항목>; reason: <사유>`를 남기고, `ui_review` 통과와 같은 엣지(`ui_verified`·`ui_verified_interrogate`·review 전달이면 `ui_verified_and_delivery`)로 publish → 원격 CI → (개인 단계가 merge·deploy면) 병합까지 그래프대로 잇습니다. PR 본문에는 `UI 미검증 항목을 사람이 수용함: <항목>·<사유>`가 들어가고, `.ui_review.status`는 `unverified`로 남아 실제 검증과 사람 수용을 구분합니다. 다른 멈춤, UI blocking finding으로 멈춘 실행(`.ui_review.status == "issues"`), `--accept-changes`·`--decide`와 함께 쓰면 상태를 바꾸지 않고 `2`입니다. 멈춘 뒤 작업 트리가 바뀌었으면 기준점 대조가 먼저 멈춥니다. 사유를 주지 않으면 `accepted with resume --accept-ui`를 남깁니다.
+
+### opt-in 자동 수용
 
 개인 승인 모드가 `HM_APPROVAL=auto`여도 그래프 러너는 아래 두 지점에서 사람을 기다립니다. 저장소가 `.ai-harness/harness.json`에 opt-in 키를 두면, 기계로 확인할 수 있는 근거가 다 맞을 때만 러너가 스스로 받아들입니다. 키는 `start` 때 한 번 읽어 실행 상태의 `.policy`에 고정하므로, 실행 도중 manifest를 바꿔도 그 실행에는 반영되지 않습니다. 타입이 틀린 값은 꺼짐으로 봅니다(#1010).
 

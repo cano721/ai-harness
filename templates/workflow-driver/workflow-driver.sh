@@ -163,6 +163,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
   resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다
+          [--accept-ui [--reason "<사유>"]]              ui_review가 화면을 검증하지 못해 user_decision(ui_unverified)에 멈춘 실행을 사람이 수용하고 publish부터
+                                                        그래프대로 잇는다. 터미널 [y/N] 확인(승인 전 Bash 노드가 돌지 않은 실행이면 멈춘 뒤 대화에 친 "승인"도)만 받고
+                                                        HM_APPROVAL=auto는 대신하지 않는다. 근거가 없으면 상태를 그대로 두고 20. 수용은 state .ui_review.accepted_by_user·
+                                                        progress.log·PR 본문에 남는다(사유 기본 "accepted with resume --accept-ui"). 다른 멈춤·UI blocking finding
+                                                        (ui_review.status issues)·--accept-changes·--decide와 함께는 상태를 바꾸지 않고 2
           [--decide <ID>=<KEY|답>]... [--decided-by <출처>]  결정 대기(waiting_decision)에 답한다. KEY가 옵션 key와 같으면(대소문자 무시) 그 옵션,
                                                         아니면 자유 서술 답이다. all=recommended는 지금 열린 결정 중 추천안이 있는 것 전부(명시한 ID가 우선).
                                                         --decided-by는 답한 곳(기본 terminal, 이슈 감시는 issue:<author_id>). 알 수 없는 id·아직 묻지 않은 결정·
@@ -262,6 +267,7 @@ MONITOR_ERROR=""
 GUARD_FILE=""
 INVESTIGATION_FILE=""
 ACCEPT_CHANGES=""
+ACCEPT_UI=""
 SELECT=""
 REASON=""
 REASON_SET=""
@@ -291,6 +297,7 @@ while (($#)); do
     --request-file) [[ $# -ge 2 && -f "$2" ]] || usage; REQUEST="$(<"$2")"; REQUEST_GIVEN=1; shift 2 ;;
     --feedback) [[ $# -ge 2 ]] || usage; FEEDBACK="$2"; shift 2 ;;
     --accept-changes) ACCEPT_CHANGES=1; shift ;;
+    --accept-ui) ACCEPT_UI=1; shift ;;
     --select) [[ $# -ge 2 && -n "$2" ]] || usage; SELECT="$2"; shift 2 ;;
     --reason) [[ $# -ge 2 ]] || usage; REASON="$2"; REASON_SET=1; shift 2 ;;
     --timeout) [[ $# -ge 2 && -n "$2" ]] || usage; WAIT_TIMEOUT="$2"; shift 2 ;;
@@ -351,7 +358,12 @@ fi
 
 [[ -z "$ACCEPT_CHANGES" || "$CMD" == resume || "$CMD" == approve ]] \
   || { printf -- '--accept-changes is an option of resume and approve\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline ]] || { printf -- '--reason is an option of stop, abandon and decline\n' >&2; exit 2; }
+# UI 미검증 수용(#926)은 resume에서만, 기준점 수용·결정 답과 따로 받는다 — UI 증거는 검토한 트리에 묶이므로 바뀐 트리를 함께 받으면 review를 건너뛴다.
+[[ -z "$ACCEPT_UI" || "$CMD" == resume ]] || { printf -- '--accept-ui is an option of resume\n' >&2; exit 2; }
+[[ -z "$ACCEPT_UI" || ( -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ) ]] \
+  || { printf -- '--accept-ui does not go with --accept-changes or --decide; run them separately\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && -n "$ACCEPT_UI" ) ]] \
+  || { printf -- '--reason is an option of stop, abandon, decline and resume --accept-ui\n' >&2; exit 2; }
 # abandon(#431)은 사유가 이력·지표의 근거라 명시한 빈 사유를 받지 않는다. 상태를 읽기 전에 본다. 빠지면 고정 토큰 manual을 남긴다(#1124).
 [[ "$CMD" != abandon || -z "$REASON_SET" || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs a non-empty --reason "<why this run is not continued>" (or no --reason for manual)\n' >&2; exit 2; }
 [[ "$CMD" != abandon || -n "$REASON_SET" ]] || REASON="manual"
@@ -2029,9 +2041,16 @@ save_baseline() { # [--unless-violation | --have-head] [jq-filter [jq args...]]
 # 기준점이 없는 이전 버전의 실행은 HEAD만 대조한다. --accept-changes는 진행 중인 실행의 기준점만 옮긴다 — 끝난 실행의 성공은 바뀐 코드를 검사한 것이 아니다.
 # 끝난 실행과 approve가 막힌 승인 대기는 기록된 상태(status·message·finished_at)를 덮어쓰지 않고 .baseline_warning만 남긴다(#416):
 # 끝난 일은 끝난 일로 남고, 승인 대기는 되돌린 뒤 다시 approve할 수 있다. 경고는 기준점이 다시 맞거나 변경을 받아들이면 지운다.
+# approval auto가 대신하지 않는 멈춤(#926)의 설명. 승인 모드와 상관없이 멈춤 메시지·status에 같은 문장을 내고, 이어 갈 명령을 붙인다.
+BASELINE_STOP_WHY="approval auto는 Brief 승인만 대신한다. 이 멈춤은 기준점 변경 수용이라 사람이 정한다"
+UI_STOP_WHY="approval auto는 Brief 승인만 대신한다. 이 멈춤은 UI 미검증 수용이라 사람이 정한다"
+baseline_stop() { # message → baseline_changed로 끝낸다(설명 문장을 붙인다)
+  finish baseline_changed "$1; $BASELINE_STOP_WHY"
+}
 baseline_warn() { # node head message — 상태는 그대로 두고 경고만 남긴 뒤 baseline_changed의 종료 코드(20)로 끝난다
-  state_set '.baseline_warning = {at: $t, node: $n, head: $h, message: $m}' --arg t "$(now_utc)" --arg n "$1" --arg h "$2" --arg m "$3"
-  log "$3"
+  local message="$3; $BASELINE_STOP_WHY"
+  state_set '.baseline_warning = {at: $t, node: $n, head: $h, message: $m}' --arg t "$(now_utc)" --arg n "$1" --arg h "$2" --arg m "$message"
+  log "$message"
   log "run: $RUN_ID ($RUN)"
   exit "$(status_exit_code baseline_changed)"
 }
@@ -2080,7 +2099,7 @@ check_baseline() {
   # 리뷰를 지난 변경만 push·병합된다. 그 뒤에 받아들인 변경은 검증·리뷰를 다시 거치지 않으므로 새 실행으로 보낸다.
   case "$node" in
     publish|remote_ci|merge|sync_base|post_merge_verify)
-      finish baseline_changed "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
+      baseline_stop "the repository changed after the runner stopped at $node, past review; the change would skip verify and review. Undo it and resume, or start a new run for it (see $report)" ;;
   esac
   if [[ -z "$ACCEPT_CHANGES" ]]; then
     # approve는 승인 대기에서만 여기 온다. 상태를 바꾸면 다음 approve가 nothing to approve로 막히므로 승인 대기를 그대로 둔다.
@@ -2091,10 +2110,10 @@ check_baseline() {
     [[ "$auto_on" != true ]] || baseline_auto_scope "$node" "$head" "$saved_head" "$saved_tree" "$tree"
     # 상태가 running이면 러너가 기준점을 남기지 못하고 끊긴 것이다(강제 종료). 바뀐 것은 러너 자신의 하다 만 작업일 수 있다.
     if [[ -z "$auto_files" && "$(state .status)" == running ]]; then
-      finish baseline_changed "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)${auto_why:+; $auto_why}"
+      baseline_stop "the runner was cut off at $node without recording where it stopped, so these changes may be its own unfinished work; nothing ran. If they are, take them in with resume --accept-changes; otherwise undo them and resume (see $report)${auto_why:+; $auto_why}"
     fi
     [[ -n "$auto_files" ]] \
-      || finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)${auto_why:+; $auto_why}"
+      || baseline_stop "the repository changed after the runner stopped at $node; nothing ran. Undo the change and resume, or take it into this run with resume --accept-changes (see $report)${auto_why:+; $auto_why}"
   fi
   if [[ -n "$auto_files" ]]; then
     state_set 'del(.baseline_warning) | .head = $h | .baseline_accepted += [{from: (.repo_baseline.head // .head), to: $h, at: $t, rule: $r}]
@@ -2156,7 +2175,7 @@ baseline_auto_scope() { # node head saved_head saved_tree tree
     auto_files=""
     printf 'outside the repair scope: %s\n' "$outside" >>"$RUN/baseline-changes.txt"
     log "outside the repair scope: $outside"
-    finish baseline_changed "the repository changed after the runner stopped at $node; nothing ran. Not auto-accepted ($auto_rule): outside the repair scope: $outside. Undo the change and resume, or take it into this run with resume --accept-changes (see $RUN/baseline-changes.txt)"
+    baseline_stop "the repository changed after the runner stopped at $node; nothing ran. Not auto-accepted ($auto_rule): outside the repair scope: $outside. Undo the change and resume, or take it into this run with resume --accept-changes (see $RUN/baseline-changes.txt)"
   fi
   [[ -n "$auto_files" ]] || auto_why="auto-accept skipped: no changed file was found"
 }
@@ -3413,6 +3432,79 @@ await_repair() { # node edge
   fi
 }
 
+# ---- resume --accept-ui(#926) ----
+# ui_review가 화면을 검증하지 못해(ui_unverified) user_decision에 멈춘 실행만 받는다. blocking finding으로 멈춘 실행(.ui_review.status issues)·
+# 다른 노드·다른 멈춤은 상태를 바꾸지 않고 2. 기준점 대조(check_baseline)보다 먼저 본다.
+accept_ui_target() {
+  local node status ui last accepted
+  state_vars 'node=.node' 'status=(.status // "")' 'ui=(.ui_review.status // "")' \
+    'last=((.history // [])[-1] // {} | "\(.from // "")>\(.to // "")")' 'accepted=(.ui_review.accepted_by_user != null)'
+  if [[ "$node" == user_decision && "$status" == user_decision && "$ui" == unverified && "$last" == "ui_review>user_decision" && "$accepted" != true ]]; then
+    return 0
+  fi
+  if [[ "$node" == user_decision && "$ui" == issues ]]; then
+    printf 'resume --accept-ui refused: run %s stopped with blocking UI findings (ui_review status issues), not an unverified UI; fix them in a new run — --accept-ui accepts only a UI that could not be verified (ui_unverified)\n' "$RUN_ID" >&2
+  else
+    printf 'resume --accept-ui refused: it continues only a run stopped at user_decision because ui_review could not verify the UI (ui_unverified); run %s is at %s (status %s, ui_review %s, last step %s). Nothing was changed\n' \
+      "$RUN_ID" "$node" "${status:-unknown}" "${ui:-none}" "${last:-none}" >&2
+  fi
+  exit 2
+}
+# 수용 근거는 approve·await_repair와 같은 규칙이다: 터미널 [y/N], 승인 전 Bash 노드가 돌지 않은 실행이면 멈춘 뒤 대화에 친 "승인".
+# HM_APPROVAL=auto는 대신하지 않는다. 근거가 없으면 상태를 그대로 두고 user_decision의 코드(20)로 끝난다.
+# 수용하면 기록을 남기고 ui_review 통과와 같은 엣지(ui_verified_and_delivery·ui_verified_interrogate·ui_verified)를 탄다 → GO_NODE.
+accept_ui_resume() {
+  local items reason="${REASON:-accepted with resume --accept-ui}" since evidence="" answer="" source ui_deliver ui_iq edge
+  reason="${reason//$'\n'/ }"
+  IFS=$'\037' read -r items since ui_deliver ui_iq <<<"$(state_fields '([(.findings // [])[] | tostring | select((startswith("evidence: ") or startswith("basis: ")) | not)] | tojson),
+    ((.history // [])[-1].at // ""), (.review_delivery.eligible // false), '"$IQ_STATE_JQ")"
+  if (exec 3<>/dev/tty) 2>/dev/null; then
+    exec 3<>/dev/tty
+    {
+      printf '== UI 미검증 수용 · run %s ==\n\n%s\n\n' "$RUN_ID" "$UI_STOP_WHY"
+      jq -r '"ui_review: " + (.ui_review.summary // "") + "\nevidence: " + (.ui_review.evidence_dir // "")' "$STATE"
+      printf '\n어긋난 항목:\n'
+      jq -r 'if length == 0 then "- (none recorded)" else .[] | "- " + (split("\n") | first) end' <<<"$items"
+      printf '\n사유: %s\n\nAccept the unverified UI above and publish this run? [y/N] ' "$reason"
+    } >&3
+    IFS= read -r answer <&3 || true
+    exec 3>&-
+    if [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]; then
+      evidence="$(jq -cn --arg t "$(now_utc)" '{source:"terminal", at:$t}')"
+    else
+      log "not accepted; the run stays at user_decision"
+      exit "$(status_exit_code user_decision)"
+    fi
+  elif [[ -z "$PAB_NODE" ]]; then
+    evidence="$(transcript_approval "$(printf '%s\n' "$since" | cut -c1-19)" | head -n 1)"
+  fi
+  if [[ -z "$evidence" ]]; then
+    if [[ -n "$PAB_NODE" ]]; then
+      printf 'resume --accept-ui needs a terminal: a node that runs Bash before approval (%s) ran in this run and could have changed the conversation logs, so only a terminal answer accepts the unverified UI. %s; nothing was accepted\n' "$PAB_NODE" "$UI_STOP_WHY" >&2
+    else
+      printf 'resume --accept-ui needs a terminal answer, or type "승인" in the conversation after the run stopped and run resume --run %s --accept-ui again. %s; nothing was accepted\n' "$RUN_ID" "$UI_STOP_WHY" >&2
+    fi
+    exit "$(status_exit_code user_decision)"
+  fi
+  if [[ "$evidence" =~ \"source\":[[:space:]]*\"([a-z-]+)\" ]]; then source="${BASH_REMATCH[1]}"; else source="$(jq -r .source <<<"$evidence")"; fi
+  if [[ "$ui_deliver" == true ]] && has_edge ui_review ui_verified_and_delivery; then edge=ui_verified_and_delivery
+  elif [[ "$ui_iq" == run ]] && has_edge ui_review ui_verified_interrogate; then edge=ui_verified_interrogate
+  else edge=ui_verified; fi
+  # 수용 기록·node를 ui_review로 되돌린 이력과 통과 엣지를 한 번에 쓴다. .ui_review.status는 unverified로 남겨 원래 판정을 보존한다.
+  local accept_jq='.ui_review.accepted_by_user = ({at: $au_t, source: $au_s, reason: $au_r, items: $au_i} + ($au_e | del(.source, .at) | if has("text") then {text} else {} end))
+    | .reviewed_tree = $au_tree | .findings = [] | .node = "ui_review"
+    | .history += [{from: "user_decision", outcome: "ui_accepted_by_user", to: "ui_review", at: $au_t, reason: $au_r}]'
+  local accept_args=(--arg au_t "$(now_utc)" --arg au_s "$source" --arg au_r "$reason" --argjson au_i "$items" --argjson au_e "$evidence" --arg au_tree "$(worktree_tree)")
+  GO_NODE=""
+  if [[ "$edge" == ui_verified_and_delivery ]]; then
+    review_delivery_go ui_review "$edge" "$accept_jq" "${accept_args[@]}"
+  else
+    go ui_review "$edge" "$accept_jq" "${accept_args[@]}"
+  fi
+  [[ -n "$GO_NODE" ]] || { printf 'resume --accept-ui could not record the acceptance in %s; the run stays at user_decision\n' "$STATE" >&2; exit 2; }
+  log "accepted unverified UI by $source (resume --accept-ui): $(jq -r 'if length == 0 then "(none recorded)" else map(split("\n") | first) | join("; ") end' <<<"$items"); reason: $reason"
+}
+
 # Brief가 화면 시나리오를 놓쳤는데 화면 파일이 바뀌었으면 파일마다 시나리오를 넣는다.
 # 강제 실행 표시(.ui_scenarios_forced, #952)를 같이 남긴다 — ui_review 판정은 이 목록이 아니라 ui_review가 기록한 시나리오를 기준으로 삼는다.
 ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review가 방금 읽은 값) → 시나리오를 넣었으면 0
@@ -3884,6 +3976,11 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
     if [[ "$1" != *"실제 앱 미검증 범위"* ]] && grep -q '"substitute_accepted"' "$STATE" 2>/dev/null; then
       sec="$(state '(.ui_review.substitute_accepted // []) | if length == 0 then "" else "실제 앱 미검증 범위: " + (map("\(.scenario) (\(.kind), 차이 0)") | join("; ")) end')"
       [[ -z "$sec" ]] || printf '\n%s\n' "$sec"
+    fi
+    # 사람이 resume --accept-ui로 수용한 UI 미검증 항목(#926). 기록이 없으면 jq를 띄우지 않는다.
+    if grep -q '"accepted_by_user"' "$STATE" 2>/dev/null; then
+      sec="$(state '.ui_review.accepted_by_user // empty | "UI 미검증 항목을 사람이 수용함: " + ((.items // []) | join("; ")) + "·" + (.reason // "")')"
+      [[ -z "$sec" || "$1" == *"$sec"* ]] || printf '\n%s\n' "$sec"
     fi
     # interrogate(#969)가 재현하지 못한 finding은 막지 않는 우려로 싣는다. 파일만 보고 jq는 쓰지 않는다.
     if [[ -s "$RUN/interrogate/unproven.md" ]]; then
@@ -6423,7 +6520,7 @@ execute() {
           fi
           # review 전달 런(.publish 있음)은 아래 공용 요약(PR·원격 CI·병합·병합 뒤 검증)을 낸다.
           if [[ "$WORKFLOW" == review && "$(state '.publish // null')" == null ]]; then
-            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')$(review_checks_note '; ')"
+            finish "done" "no blocking findings remain$(state 'if .attempts > 0 then "; \(.attempts) repair round(s) passed the required checks (run by the driver) and re-review; the repairs are left uncommitted — commit and push them as git_policy allows" else "" end')$(state 'if .ui_review.accepted_by_user then "; UI: unverified, accepted by a person (resume --accept-ui: " + .ui_review.accepted_by_user.reason + ") — " + .ui_review.summary elif .ui_review then "; UI: verified — " + .ui_review.summary else "" end')$(state '.review_delivery // {} | if (.level | IN("merge", "deploy")) and (.eligible | not) then "; delivery level \(.level): not delivered — \(.reason)" else "" end')$(review_checks_note '; ')"
           fi
           finish "done" "$(if [[ "$WORKFLOW" == polish ]]; then printf '%s; required checks passed (run by the driver) and the independent review found no remaining selected item, regression, or lower audit axis' "$(polish_summary)"; else printf 'required checks passed (run by the driver) and no blocking findings remain'; fi)$(state '[(if (.publish.pr_url // "") != "" then "; PR: " + .publish.pr_url + (if (.publish.destination // "") != "" then " → " + .publish.destination elif (.publish.base // "") != "" then " → " + .publish.base + " (destination not verified)" else "" end) elif .publish.skipped then "; " + .publish.skipped else "" end),
           (if .remote_ci then (if .remote_ci.status != "not_required" then "; remote CI: " + .remote_ci.status + " — " + .remote_ci.summary else "" end)
@@ -6434,12 +6531,14 @@ execute() {
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
           (if .behavior_review.status == "verified" then "; behavior: verified — " + .behavior_review.summary
           elif (.behavior_checks // [] | length) > 0 then "; behavior: unverified — " + (.behavior_review.summary // "the project graph has no behavior_review node; sync the harness (/harness-init --sync)") else "" end),
-          (if .ui_review then "; UI: verified — " + .ui_review.summary
+          (if .ui_review.accepted_by_user then "; UI: unverified, accepted by a person (resume --accept-ui: " + .ui_review.accepted_by_user.reason + ") — " + .ui_review.summary
+          elif .ui_review then "; UI: verified — " + .ui_review.summary
           elif (.ui_scenarios // [] | length) > 0 then "; UI: unverified — the project graph has no ui_review node; sync the harness (/harness-init --sync)" else "" end)]
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
-             + (if .ui_review.status == "unverified" then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published — make verification possible, then start a new run or verify and publish by hand)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
+           # UI 미검증 멈춤(#926)은 손으로 publish하라고 하지 않고 approval auto가 대신하지 않는 이유와 resume --accept-ui를 안내한다.
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" --arg why "$UI_STOP_WHY" --arg id "$RUN_ID" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
+             + (if .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not) then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published. " + $why + ": to publish with the UI unverified, resume --run " + $id + " --accept-ui [--reason \"<사유>\"]; or make verification possible, then start a new run)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -7407,8 +7506,10 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
           else
             go ui_review ui_verified
           fi
-        elif [[ "$(state .ui_review.status)" == issues && "$(jq '.blocking_findings | length' "$ui_out")" -gt 0 ]]; then
-          state_set '.findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' --slurpfile r "$ui_out"
+        elif [[ "$(jq '.blocking_findings | length' "$ui_out")" -gt 0 ]]; then
+          # blocking finding은 보고된 status(unverified·verified)와 관계없이 issues로 다룬다 — 미검증으로 바꾸면 resume --accept-ui가 받아 버린다(#926).
+          state_set '.ui_review.status = "issues"
+            | .findings = ($r[0].blocking_findings + ($r[0].unverified | map("not yet verified: " + .))) | .needs_user_decision = false' --slurpfile r "$ui_out"
           if [[ "$WORKFLOW" != review ]]; then
             go ui_review "$(edge_when ui_review repair)"
           elif [[ "$(state .attempts)" -ge "$MAX_REPAIR" ]]; then
@@ -8262,6 +8363,7 @@ case "$CMD" in
       printf 'run %s: the runner is gone but its node process group %s is still running; stop it first: stop --run %s\n' "$RUN_ID" "$(state .process.child_pgid)" "$RUN_ID" >&2
       exit 2
     fi
+    [[ -z "$ACCEPT_UI" ]] || accept_ui_target
     ;;
   *) usage ;;
 esac
@@ -8632,7 +8734,9 @@ case "$CMD" in
     fi
     quiet_min="${HM_RUN_QUIET_MINUTES:-10}"
     [[ "$quiet_min" =~ ^[0-9]+$ ]] || quiet_min=10
-    jq -r --argjson now "$(epoch_now)" --arg ae "$act_epoch" --arg al "$act_line" --argjson qm "$((10#$quiet_min))" --arg alive "$status_alive" "$JQ_DUR"'
+    # approval auto가 대신하지 않는 멈춤(#926)은 이유와 이어 갈 명령을 함께 낸다. .baseline_warning은 메시지에 이미 문장이 들어 있다.
+    jq -r --argjson now "$(epoch_now)" --arg ae "$act_epoch" --arg al "$act_line" --argjson qm "$((10#$quiet_min))" --arg alive "$status_alive" \
+      --arg bwhy "$BASELINE_STOP_WHY" --arg uwhy "$UI_STOP_WHY" --arg id "$RUN_ID" "$JQ_DUR"'
       ((.history // [])[-1].at // .started_at // "") as $since | ($since | epoch_of) as $se
       | "run \(.run_id) · workflow \(.workflow // "feature") · node \(.node) · status \(.status) · repair \(.attempts) · approval \(.policy.approval // "human") (\(.policy.approval_source // "legacy")) · git_policy \(if .policy.git == "merge" then "pr-only" else (.policy.git // "") end)\((.policy.delivery.level // (if .policy.git == "merge" then "merge" else null end)) | if . then " · delivery \(.)" else "" end)"
       + "\nnode \(.node)" + (if $se then " since \($since) (\($now - $se | dur))" else "" end)
@@ -8641,7 +8745,15 @@ case "$CMD" in
           + (if .status == "running" and $alive == "1" and ($now - $a) >= $qm * 60 then "\nquiet: \(($now - $a) / 60 | floor) min without a progress line" else "" end) end)
       + (if .status == "running" and (.limit_wait | type) == "object" then "\n\(.message // "usage limit")" else "" end)
       + ((.history // []) | map("\n  \(.from) --\(if .outcome == "" then "next" else .outcome end)--> \(.to)\(if .at then " (\(.at))" else "" end)") | join(""))
-      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)' "$STATE"
+      + (if .baseline_warning then "\nbaseline warning (\(.baseline_warning.at)): \(.baseline_warning.message)" else "" end)
+      + (if .status == "baseline_changed" then "\n\($bwhy)\nnext: "
+          + (if (.node | IN("publish", "remote_ci", "merge", "sync_base", "post_merge_verify")) then "undo the change and resume --run \($id) (past review the change cannot join this run), or start a new run for it"
+             else "resume --run \($id) --accept-changes to take the change into this run, or undo the change and resume --run \($id)" end)
+        else "" end)
+      + (if .node == "user_decision" and .status == "user_decision" and .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not)
+            and ((.history // [])[-1] // {} | .from == "ui_review" and .to == "user_decision")
+          then "\n\($uwhy)\nnext: resume --run \($id) --accept-ui [--reason \"<사유>\"] to publish with the UI unverified (terminal y/N), or make verification possible and start a new run"
+        else "" end)' "$STATE"
     [[ "$(state '.release // null')" == null ]] || state '.policy.release.source as $src | (.final_gate // {}) as $fg | .release | "release \(.tag // "(version pending)") · stage \(.stage)" + (if .published then " · released \(.published.status)" else "" end)
       + (if .blocked then " · blocked: " + .blocked elif .stopped_because then " · stopped: " + .stopped_because else "" end)
       + (if $fg.mode == "remote_ci" then "\nfinal checks left to remote CI: " + ($fg.deferred | join(" ; ")) else "" end)
@@ -8753,6 +8865,11 @@ case "$CMD" in
   resume)
     # 결정 답(#716)은 결정 대기 런만 받는다. 답 없는 resume도 결정 대기를 바꾸지 않고 다시 10으로 끝난다.
     if [[ ${#DECIDES[@]} -gt 0 || "$run_status" == waiting_decision ]]; then decide_resume; fi
+    # UI 미검증 수용(#926): 대상 판별·기준점 대조는 위에서 끝났다. 수용하면 통과 엣지 다음 노드(GO_NODE)부터 잇는다.
+    if [[ -n "$ACCEPT_UI" ]]; then
+      accept_ui_resume
+      run_node="$GO_NODE"
+    fi
     ;;
   decline)
     # review 수리 동의 대기(#896)만 받는다. 거부는 쓰기를 허락하지 않으므로 터미널을 요구하지 않는다(#894 표시 실행도 같다).

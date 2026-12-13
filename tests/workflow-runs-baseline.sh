@@ -158,4 +158,31 @@ assert_contains "$DRIVER_OUT" "nothing to approve" "the refusal is named"
 assert_contains "$DRIVER_OUT" "resume --accept-changes" "the refusal says how to continue"
 pass "a baseline mismatch keeps a finished run's result and an approval wait (#416)"
 
+
+# #926: baseline_changed 멈춤과 끝난 실행의 기준점 경고는 approval auto가 대신하지 않는 이유와 이어 갈 명령을 메시지·status에 보인다.
+BL_WHY="approval auto는 Brief 승인만 대신한다. 이 멈춤은 기준점 변경 수용이라 사람이 정한다"
+new_driver_repo baseline_explained
+driver start --runtime codex --request "add feature"
+BL_ID="$(run_state .run_id)"
+echo hand >"$DRIVER_REPO/hand.txt"
+driver resume
+assert_eq "20:baseline_changed" "$DRIVER_RC:$(run_state .status)" "a changed tree stops the run"
+assert_contains "$DRIVER_OUT" "$BL_WHY" "the stop message says approval auto does not stand in for this stop"
+assert_contains "$DRIVER_OUT" "resume --accept-changes" "the stop message names the command"
+assert_contains "$(run_state .message)" "$BL_WHY" "the recorded message keeps the explanation"
+driver status
+assert_contains "$DRIVER_OUT" "$BL_WHY" "status explains the stop"
+assert_contains "$DRIVER_OUT" "next: resume --run $BL_ID --accept-changes" "status names the command"
+say_in_claude "승인"
+driver resume --accept-changes
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the accepted change continues the run"
+echo later >"$DRIVER_REPO/later.txt"
+driver resume
+assert_eq "20:done" "$DRIVER_RC:$(run_state .status)" "a finished run keeps its result"
+assert_contains "$DRIVER_OUT" "$BL_WHY" "the baseline warning explains the stop"
+driver status
+assert_contains "$DRIVER_OUT" "baseline warning" "status shows the warning"
+assert_contains "$DRIVER_OUT" "$BL_WHY" "the warning in status carries the explanation"
+pass "baseline_changed stops and warnings explain that a person decides and how to continue (#926)"
+
 finish_tests

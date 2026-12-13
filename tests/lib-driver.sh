@@ -17,18 +17,21 @@ driver() { # args... → DRIVER_RC, DRIVER_OUT
     bash "$DRIVER" "$@" --repo "$DRIVER_REPO" 2>&1 </dev/null)" || DRIVER_RC=$?
 }
 # 터미널 approve(#894): pty 안에서 driver approve를 돌리고 확인 질문에 y를 넣는다 → DRIVER_RC, DRIVER_OUT(CR 제거).
+# 인자를 주면 approve 대신 그 명령·인자를 돌린다(예: resume --accept-ui --reason "…", #926). 답은 DRIVER_TTY_ANSWER(기본 y).
 # 러너에는 테스트용 tty 우회 경로가 없다 — script(BSD/macOS: script -q /dev/null cmd…, util-linux: script -qec "…" /dev/null)로 진짜 pty를 연다.
 # BSD script는 stdin이 끝나면 pty에 EOF를 먼저 흘려 read가 빈 답을 받으므로, approve가 끝날 때까지 stdin을 열어 둔다.
-driver_tty_approve() {
-  local done_mark="$DRIVER_TMP/tty-approve.done" cmd
+# shellcheck disable=SC2120  # 인자 없이 부르면 approve를 돈다
+driver_tty_approve() { # [command args...]
+  local done_mark="$DRIVER_TMP/tty-approve.done" cmd args=("$@") answer="${DRIVER_TTY_ANSWER:-y}"
+  [[ $# -gt 0 ]] || args=(approve)
   DRIVER_RC=0
   DRIVER_DATA="${DRIVER_DATA_OVERRIDE:-$DRIVER_TMP/data}"
   mkdir -p "$DRIVER_DATA"
   rm -f "$done_mark"
   cmd=(env HM_APPROVAL= HM_APPROVAL_REPOS= HM_RUNTIME= HM_RUNTIME_REPOS= HM_TARGET_CI= HM_TARGET_CI_REPOS= HARNESS_METRICS_DIR="$DRIVER_DATA" HM_FEATURE_RUNS_DIR="$DRIVER_TMP/runs"
     CLAUDE_CONFIG_DIR="$DRIVER_TMP/claude" CODEX_HOME="$DRIVER_TMP/codex" FAKE_LOG="$FAKE_LOG" FAKE_SCENARIO="$FAKE_SCENARIO" FAKE_DRIVER="$DRIVER" FAKE_CHECK="${FAKE_CHECK:-true}"
-    PATH="$ROOT/tests/fixtures/driver:$PATH" bash "$DRIVER" approve --repo "$DRIVER_REPO")
-  DRIVER_OUT="$({ printf 'y\n'; while [[ ! -e "$done_mark" ]]; do sleep 0.1; done; } | {
+    PATH="$ROOT/tests/fixtures/driver:$PATH" bash "$DRIVER" "${args[@]}" --repo "$DRIVER_REPO")
+  DRIVER_OUT="$({ printf '%s\n' "$answer"; while [[ ! -e "$done_mark" ]]; do sleep 0.1; done; } | {
     rc=0
     if [[ "$(script --version 2>&1 || true)" == *util-linux* ]]; then
       script -qec "$(printf '%q ' "${cmd[@]}")" /dev/null || rc=$?
