@@ -48,8 +48,12 @@ fi
 if [[ "${1:-} ${2:-}" == "run list" ]]; then
   printf 'gh run list %s\n' "${*:3}" >>"$FAKE_LOG"
   # 환경 실패 재실행(#1149): ci_env_* 시나리오에서 --commit으로 물으면 실패한 run 하나를 답한다.
-  if [[ "$scenario" == *ci_env_* && " $* " == *" --commit "* ]]; then
-    echo '[{"databaseId":4242,"status":"completed","conclusion":"failure"}]'; exit 0
+  # 원격 CI 반복 실패(#1198): ci_loop_*도 같은 답이다. attempt는 `gh run rerun` 호출 수만큼 오른다(재실행하면 같은 run의 다음 attempt).
+  #   ci_loop_varying은 run을 읽을 수 없는 경우라 빈 목록을 답한다(러너는 head와 failures만 비교한다).
+  if [[ "$scenario" == ci_loop_varying && " $* " == *" --commit "* ]]; then echo '[]'; exit 0; fi
+  if [[ ( "$scenario" == *ci_env_* || "$scenario" == *ci_loop_* ) && " $* " == *" --commit "* ]]; then
+    reruns="$(grep -c '^gh run rerun ' "$FAKE_LOG" 2>/dev/null || true)"
+    jq -cn --argjson a "$((${reruns:-0} + 1))" '[{databaseId:4242, attempt:$a, status:"completed", conclusion:"failure"}]'; exit 0
   fi
   # FAKE_NO_PR_RUNS=1: pull_request 이벤트 run이 없는 저장소(push 이벤트 CI만 있음).
   if [[ -n "${FAKE_NO_PR_RUNS:-}" && " $* " == *" --event pull_request "* ]]; then echo '[]'; exit 0; fi

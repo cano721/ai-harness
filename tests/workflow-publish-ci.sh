@@ -85,4 +85,58 @@ assert_contains "$(run_state '[.history[].outcome] | join(",")')" "remote_ci_fai
 assert_contains "$(<"$FAKE_LOG.repair.prompt")" "Do not change CI configuration, workflows, or test infrastructure" "repair prompt carries the CI configuration guard for ordinary failures too"
 pass "a non-environment failure still goes to repair without a rerun"
 
+# 환경 신호 확장(#1198): apt 형식 403 `403  Forbidden`·`Failed to fetch`·`exit code 100`은 http/status 접두어가 없어 환경 실패로 분류되지 않았다.
+# 변경 파일(feature.txt)이 원문에 없으니 repair 없이 실패한 run만 한 번 다시 돌리고, 통과하면 끝난다.
+new_driver_repo ci_loop_apt
+with_policy pr-only auto
+as_host_repo github.com/acme/app
+driver start --runtime codex --request "add feature"
+assert_eq "1" "$(grep -c '^gh run rerun ' "$FAKE_LOG")" "an apt 403 Forbidden failure reruns the failed run once (outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+assert_contains "$(grep '^gh run rerun ' "$FAKE_LOG")" "4242 --failed" "the apt failure reruns only the failed jobs"
+assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "the rerun passes without any repair attempt (outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+assert_eq "no" "$([[ -f "$FAKE_LOG.repair.prompt" ]] && echo yes || echo no)" "repair is never started for an apt 403 failure"
+assert_eq "1" "$(run_state '.remote_ci_reruns.count')" "the state counts the rerun"
+pass "apt 403 Forbidden failure reruns the failed run instead of repairing"
+
+# 같은 head·같은 run(id·attempt)의 반복 실패(#1198): 환경 신호가 없어도 repair가 커밋 없이 끝났는데 같은 실패 run이 다시 보이면
+# 코드를 또 고칠 것이 없으니 repair로 보내지 않고 재실행한다. 재실행 뒤 통과하면 done.
+new_driver_repo ci_loop_flaky_pass
+with_policy pr-only auto
+as_host_repo github.com/acme/app
+driver start --runtime codex --request "add feature"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a repeated identical failure is rerun and then passes (outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+[[ "$(grep -c '^gh run rerun ' "$FAKE_LOG")" -ge 1 ]] || fail "a repeated failure on the same head and run is rerun at least once"
+[[ "$(run_state '.attempts')" -le 2 ]] || fail "repair is not repeated for the same head (attempts=$(run_state '.attempts'))"
+assert_eq "4242" "$(run_state '.remote_ci_seen.runs[0].id')" "the runner remembers the failed run id ($(run_state '.remote_ci_seen'))"
+pass "a repeated failure on the same head and run is rerun instead of repaired again, and passes after the rerun"
+
+# 재실행해도 계속 실패하면(#1198) 재실행 상한(기본 2)에서 repair가 아닌 사람에게 가고, 사유에 실패 job과 재실행 횟수를 남긴다.
+new_driver_repo ci_loop_flaky_always
+with_policy pr-only auto
+as_host_repo github.com/acme/app
+driver start --runtime codex --request "add feature"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a failure that survives reruns asks the user (outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+assert_eq "2" "$(grep -c '^gh run rerun ' "$FAKE_LOG")" "reruns stop at the default limit of 2"
+assert_eq "environment_failure" "$(run_state '.history[-1].outcome')" "the last transition is environment_failure"
+assert_contains "$(run_state '.environment_failure | tostring')" "flaky step exited 1" "the reason names the failing job"
+assert_contains "$(run_state '.environment_failure | tostring')" "2" "the reason carries the rerun count"
+assert_eq "2" "$(run_state '.remote_ci_reruns.count')" "the state counts both reruns"
+pass "a failure that persists after reruns stops at user_decision with the failing job and rerun count"
+
+# 같은 head에서 remote_ci→repair 바퀴 상한(#1198): 실패 원문이 매번 달라 같은 실패로 볼 수 없어도 repair가 커밋을 못 만드는 바퀴는
+# limits.max_remote_ci_repairs에서 멈춘다. max_repair_attempts(10)까지 돌지 않는다.
+new_driver_repo ci_loop_varying
+with_policy pr-only auto
+as_host_repo github.com/acme/app
+mkdir -p "$DRIVER_REPO/.ai-harness/workflows"
+jq '.limits.max_remote_ci_repairs = 2' "$FEATURE_GRAPH" >"$DRIVER_REPO/.ai-harness/workflows/feature-delivery-graph.json"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m graph
+driver start --runtime codex --request "add feature"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "repair rounds on one head stop at the limit (outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+[[ "$(run_state '.attempts')" -lt 10 ]] || fail "the loop stops before max_repair_attempts (attempts=$(run_state '.attempts'))"
+assert_eq "2" "$(run_state '.remote_ci_repairs.count')" "the state counts the repair rounds on the head"
+assert_contains "$DRIVER_OUT" "failure number" "the stop reason names the failing job"
+assert_contains "$DRIVER_OUT" "$(run_state '.remote_ci_repairs.head' | cut -c1-7)" "the stop reason names the head"
+pass "repair rounds on the same head are capped by limits.max_remote_ci_repairs"
+
 finish_tests

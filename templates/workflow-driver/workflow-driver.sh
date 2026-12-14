@@ -1208,10 +1208,11 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
 # MAX_REMOTE_CI_RERUNS(limits.max_remote_ci_reruns // 2): 원격 CI 환경 실패를 push한 head마다 다시 돌리는 한도(#1149).
 # MAX_BEHAVIOR_EVIDENCE_RETRIES(limits.max_behavior_evidence_retries // 1): behavior_review가 없는 증거 경로를 적었을 때 같은 시도에서 다시 묻는 한도(#1153).
+# MAX_REMOTE_CI_REPAIRS(limits.max_remote_ci_repairs // 2): 같은 head에서 원격 CI 실패를 repair로 보내는 한도(#1198).
 graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     ["L", (.limits.max_repair_attempts // 10), (.limits.max_identical_repair_failures // 2), (.limits.max_brief_rewrites // 2), (.limits.max_base_syncs // 3), .entry,
       (.limits.audit_pass_score // 90), (.limits.max_evidence_rewrites // 2), (.limits.max_interrogations // 2), (.limits.max_remote_ci_reruns // 2),
-      (.limits.max_behavior_evidence_retries // 1)],
+      (.limits.max_behavior_evidence_retries // 1), (.limits.max_remote_ci_repairs // 2)],
     (.transitions[] | ["E", .from, (.when // ""), (.to // "")]),
     (.terminals[] | ["T", .]),
     (.nodes | to_entries[] | .value as $v | ["N", .key, $v.write, ($v.browser // false), ($v.network // $v.browser // false),
@@ -1220,10 +1221,10 @@ graph_table="$(jq -r 'if .entry and .nodes and .transitions and .terminals then
     | map(tostring) | join("\u001f")
   else error("invalid") end' "$GRAPH" 2>/dev/null)" || { printf 'invalid graph: %s\n' "$GRAPH" >&2; exit 2; }
 GRAPH_EDGES=$'\n' GRAPH_EDGE_WHEN=$'\n' GRAPH_NODES=$'\n' GRAPH_TERMINALS=$'\n' GRAPH_COMMANDS_TRUE=$'\n' GRAPH_ROLES=$'\n' GRAPH_AUDIT_PASS=90
-while IFS=$'\037' read -r kind a b c d e f g h i j; do
+while IFS=$'\037' read -r kind a b c d e f g h i j k; do
   case "$kind" in
     L) MAX_REPAIR="$a" MAX_IDENTICAL_FAILURES="$b" MAX_BRIEF_REWRITES="$c" MAX_BASE_SYNCS="$d" GRAPH_ENTRY="$e" GRAPH_AUDIT_PASS="$f" MAX_EVIDENCE_REWRITES="$g" MAX_INTERROGATIONS="$h"
-       MAX_REMOTE_CI_RERUNS="$i" MAX_BEHAVIOR_EVIDENCE_RETRIES="$j" ;;
+       MAX_REMOTE_CI_RERUNS="$i" MAX_BEHAVIOR_EVIDENCE_RETRIES="$j" MAX_REMOTE_CI_REPAIRS="$k" ;;
     E) GRAPH_EDGES+="$a"$'\t'"$b"$'\t'"$c"$'\n' GRAPH_EDGE_WHEN+="$a"$'\t'"$c"$'\t'"$b"$'\n' ;;
     T) GRAPH_TERMINALS+="$a"$'\n' ;;
     R) GRAPH_ROLES+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
@@ -4488,10 +4489,11 @@ release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree}
   fi
 }
 
-# 원격 CI 환경 실패(#1149): 실패 원문이 인프라 신호(HTTP 403/429·rate limit·DNS·연결 거부·다운로드 실패·러너 할당 실패)이고
+# 원격 CI 환경 실패(#1149): 실패 원문이 인프라 신호(HTTP 403/429·rate limit·DNS·연결 거부·다운로드 실패·러너 할당 실패,
+# 패키지 저장소 형식 `403  Forbidden`·`Failed to fetch`·연결·이름 해석 실패(#1198))이고
 # 이번 변경 경로(이름 또는 basename)가 원문에 하나도 나오지 않으면 코드 실패가 아니다. 판정은 모델 없이 결정적으로 한다.
 # 변경 경로는 origin/<publish.base>와의 merge-base부터, 그 ref가 없으면 실행 기준(.diff_base // .start_head)부터 센다.
-RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)'
+RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|(403|429)[[:space:]]+(forbidden|too many requests)|failed to fetch|could not connect to|temporary failure resolving|unable to connect|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)'
 rci_environmental() { # remote-ci-output
   local text base from paths p
   text="$(jq -r '[.summary // ""] + (.failures // []) | map(tostring) | join("\n")' "$1" 2>/dev/null)" || return 1
@@ -4507,12 +4509,26 @@ rci_environmental() { # remote-ci-output
     [[ "$text" != *"$p"* && "$text" != *"${p##*/}"* ]] || return 1
   done <<<"$paths"
 }
+rci_github() { # pr-url → GitHub 저장소이고 gh가 있으면 0
+  local origin
+  origin="$(repo_slug "$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)")"
+  [[ "$(pr_provider "$1")" == github || "$origin" == github.com/* || ( -n "${GH_HOST:-}" && "$origin" == "$GH_HOST"/* ) ]] || return 1
+  command -v gh >/dev/null 2>&1
+}
+# head의 실패한 Actions 실행을 [{id, attempt}](id 순)로 낸다. 읽을 수 없으면 [](#1198).
+rci_failed_runs() { # head pr-url
+  local runs=""
+  if rci_github "$2"; then
+    runs="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,attempt,status,conclusion 2>/dev/null \
+      | jq -c '[.[]? | select(.status == "completed" and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure")))
+          | {id: .databaseId, attempt: (.attempt // 1)}] | sort_by(.id)' 2>/dev/null)" || runs=""
+  fi
+  printf '%s\n' "${runs:-[]}"
+}
 # GitHub 저장소면 head의 실패한 Actions 실행마다 실패 job만 다시 돌린다(gh run rerun --failed). 하나도 못 돌리면 1.
 rci_rerun_failed() { # head pr-url
-  local origin ids id
-  origin="$(repo_slug "$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)")"
-  [[ "$(pr_provider "$2")" == github || "$origin" == github.com/* || ( -n "${GH_HOST:-}" && "$origin" == "$GH_HOST"/* ) ]] || return 1
-  command -v gh >/dev/null 2>&1 || return 1
+  local ids id
+  rci_github "$2" || return 1
   ids="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,status,conclusion 2>/dev/null \
     | jq -r '.[]? | select(.status == "completed" and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))) | .databaseId')" || return 1
   [[ -n "$ids" ]] || return 1
@@ -4527,20 +4543,49 @@ rci_reruns() { # head → 그 head에서 이미 다시 돌린 횟수
   jq -r --arg h "$1" 'if (.remote_ci_reruns.head // "") == $h then .remote_ci_reruns.count else 0 end' "$STATE"
 }
 rci_environment_failure() { # head pr-url remote-ci-output
-  local n
   has_edge remote_ci environment_failure && rci_environmental "$3" || return 1
+  rci_rerun_or_stop "$1" "$2" "remote CI failed on an infrastructure signal outside this change"
+}
+# 실패 job만 다시 돌리고 remote_ci를 다시 보거나, 상한을 넘었거나 다시 돌릴 수 없으면 environment_failure로 사람에게 넘긴다.
+# 사유에는 실패 job(각 실패의 첫 줄)과 재실행 횟수를 적는다(#1198).
+rci_rerun_or_stop() { # head pr-url why-log
+  local n jobs
   n="$(rci_reruns "$1")"
   if ((n < MAX_REMOTE_CI_RERUNS)) && has_edge remote_ci remote_ci_environment_rerun && rci_rerun_failed "$1" "$2"; then
-    log "remote CI failed on an infrastructure signal outside this change; reran the failed jobs ($((n + 1))/$MAX_REMOTE_CI_RERUNS) without changing code"
+    log "$3; reran the failed jobs ($((n + 1))/$MAX_REMOTE_CI_RERUNS) without changing code"
     go remote_ci remote_ci_environment_rerun '.remote_ci_reruns = {head: $h, count: ($n | tonumber + 1)} | .remote_ci.environment_rerun = true' \
       --arg h "$1" --arg n "$n"
     return 0
   fi
+  jobs="$(state '.remote_ci | (if (.failures | length) > 0 then .failures else [.summary] end) | map(tostring | split("\n")[0] | .[:200]) | join("; ")')"
   go remote_ci environment_failure '.remote_ci.environment_failure = true | .needs_user_decision = true
     | .findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI environment failure: " + .))
     | .environment_failure = $why' \
-    --arg why "$(if ((n >= MAX_REMOTE_CI_RERUNS)); then printf 'the failed jobs were rerun %s time(s) (limits.max_remote_ci_reruns) and still fail' "$n"; else printf 'the failed jobs could not be rerun (not a GitHub Actions run, or gh run rerun failed)'; fi)"
+    --arg why "$(if ((n >= MAX_REMOTE_CI_RERUNS)); then printf 'the failed jobs were rerun %s time(s) (limits.max_remote_ci_reruns) and still fail' "$n"; else printf 'the failed jobs could not be rerun after %s rerun(s) (not a GitHub Actions run, or gh run rerun failed)' "$n"; fi; printf '; failing: %s' "$jobs")"
   return 0
+}
+# 같은 head·같은 실패의 반복(#1198): repair가 커밋을 만들지 않으면 publish는 push하지 않고 remote_ci는 같은 실패 run을 다시 읽는다.
+# 직전 관찰과 head가 같고, 실패 run(id·attempt)이 같거나 이미 그 head에서 재실행했으면(새 attempt는 재실행 결과다) 고칠 코드가 없다고 보고
+# repair 대신 재실행하거나 사람에게 넘긴다. run을 읽을 수 없으면 head와 failures만 비교한다. 처리했으면 0.
+rci_same_failure() { # head pr-url
+  local runs same
+  runs="$(rci_failed_runs "$1" "$2")"
+  same="$(jq -r --arg h "$1" --argjson runs "$runs" --argjson n "$(rci_reruns "$1")" '(.remote_ci_seen // {}) as $s
+    | ($s.head // "") == $h and (($n > 0) or (if ($runs | length) > 0 then ($s.runs // []) == $runs else ($s.failures // null) == .remote_ci.failures end))' "$STATE")"
+  state_set '.remote_ci_seen = {head: $h, runs: $runs, failures: .remote_ci.failures}' --arg h "$1" --argjson runs "$runs"
+  [[ "$same" == true ]] && has_edge remote_ci environment_failure || return 1
+  rci_rerun_or_stop "$1" "$2" "remote CI failed again on the same head ${1:0:12} and the same run with no new commit"
+}
+# 같은 head에서 remote_ci→repair 바퀴 상한(limits.max_remote_ci_repairs, #1198). 넘으면 사람에게 넘긴다.
+rci_repair_limit() { # head pr-url
+  local n jobs
+  n="$(jq -r --arg h "$1" 'if (.remote_ci_repairs.head // "") == $h then .remote_ci_repairs.count else 0 end' "$STATE")"
+  if ((n >= MAX_REMOTE_CI_REPAIRS)); then
+    jobs="$(state '.remote_ci | (if (.failures | length) > 0 then .failures else [.summary] end) | map(tostring | split("\n")[0] | .[:200]) | join("; ")')"
+    state_set '.needs_user_decision = true'
+    finish user_decision "remote CI still fails on head ${1:0:12} after $n repair round(s) on that head (limits.max_remote_ci_repairs) with no new commit fixing it; failing: $jobs${2:+; PR: $2}"
+  fi
+  state_set '.remote_ci_repairs = {head: $h, count: ($n | tonumber + 1)}' --arg h "$1" --arg n "$n"
 }
 
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
@@ -4634,6 +4679,8 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
     failed)
       # 인프라 신호뿐이고 이번 변경과 무관한 실패는 코드를 고치지 않는다 — 실패 job만 다시 돌리거나 사람에게 넘긴다(#1149).
       rci_environment_failure "$head" "$pr_url" "$out" && return
+      rci_same_failure "$head" "$pr_url" && return
+      rci_repair_limit "$head" "$pr_url"
       state_set '.findings = (.remote_ci | if (.failures | length) > 0 then .failures else [.summary] end | map("remote CI failed: " + .))
         | .needs_user_decision = false'
       # review는 원격 CI 실패도 blocking finding과 같은 수리 동의를 거친다(HM_APPROVAL=auto면 바로 진행).
