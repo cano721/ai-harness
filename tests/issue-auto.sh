@@ -1742,4 +1742,43 @@ ia worker "acme#552" >/dev/null 2>&1
 assert_eq "" "$(ia notify 2>/dev/null)" "a second expiry in the same wait is not told again"
 pass "issue-auto notify tells an expired-login wait once"
 
+# C4(#924): 사용량 한도 기록이 있어도 계정 자동 전환이 켜져 있고 쓸 계정이 있으면 띄운다. 없으면 지금처럼 usage_backoff로 건너뛴다.
+for IA_CASE in usable none; do
+  ia_reset
+  mkdir -p "$IA_DATA/harvest-auto"
+  jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >"$IA_DATA/harvest-auto/runs.jsonl"
+  printf '{"enabled":true}\n' >"$IA_DATA/account-switch.json"
+  if [[ "$IA_CASE" == usable ]]; then
+    printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":false,"usage":20}]\n' >"$IA_STUB/homes.json"
+  else
+    printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","usage":100}]\n' >"$IA_STUB/homes.json"
+  fi
+  ia_issue 561 alice "" "$ACC"
+  HM_USAGE_BACKOFF_HOMES_CMD="bash $IA_STUB/homes.sh" ia run >/dev/null 2>&1
+  if [[ "$IA_CASE" == usable ]]; then
+    assert_eq "1|0" "$(ia_starts)|$(ia_ev_count skipped usage_backoff)" "C4 a usable account launches despite a usage limit record"
+  else
+    assert_eq "0|queued" "$(ia_starts)|$(ia_rec 561 .status)" "C4 no usable account does not launch"
+    assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"usage_backoff"' "C4 no usable account records usage_backoff"
+  fi
+done
+pass "#924 issue-auto usage backoff follows usable accounts"
+
+# C6(#924): 러너가 한도 리셋을 기다리다 워커 제한 시간으로 kill된 실행(exit 143)은 state.json .limit_wait.resets_at(epoch)을
+# finished 이벤트와 처리 기록에 ISO UTC resets_at으로 남긴다. .limit_wait가 없으면 남기지 않는다.
+IA_RESET_EPOCH=$(( $(date -u +%s) + 7200 ))
+IA_RESET_ISO="$(jq -rn --argjson e "$IA_RESET_EPOCH" '$e | todate')"
+ia_reset
+ia_issue 562 alice "" "$ACC"
+ia_mode "$(jq -cn --argjson e "$IA_RESET_EPOCH" '{exit:143, status:"running", usage:true, state:{limit_wait:{node:"deliver", reason:"usage_limit", resets_at:$e}}}')"
+ia run >/dev/null 2>&1
+assert_eq "queued|usage_limit|$IA_RESET_ISO" "$(ia_rec 562 '| "\(.status)|\(.reason)|\(.resets_at)"')" "C6 the record keeps the runner's reset time"
+assert_eq "$IA_RESET_ISO" "$(jq -sr '[.[] | select(.event == "finished")] | last | .resets_at' "$IA_DATA/issue-auto/runs.jsonl")" "C6 the finished event keeps the reset time"
+ia_reset
+ia_issue 563 alice "" "$ACC"
+ia_mode '{"exit":143,"status":"running","usage":true}'
+ia run >/dev/null 2>&1
+assert_eq "usage_limit|false" "$(jq -sr '[.[] | select(.event == "finished")] | last | "\(.reason)|\(has("resets_at"))"' "$IA_DATA/issue-auto/runs.jsonl")" "C6 no limit_wait leaves no resets_at"
+pass "#924 issue-auto records the reset time of a usage limit run"
+
 finish_tests

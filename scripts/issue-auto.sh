@@ -2076,7 +2076,7 @@ decision_text() { # $1=exit $2=run id [$3=state file]
 
 command_worker() {
   local key="$1" rec="" project="" id="" type="" action="" row="" repo="" base="" work_dir="" log_file="" start_epoch=0
-  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" rec_rstatus="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
+  local req="" fetched="" head_before="" jobs_env=() pid=0 rc=0 cost=0 st_file="" rstatus="" rec_rstatus="" limit_reset="" pr="" resolution="" fail="" outcome="" reason="" next="" keep=""
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" gate_class="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
@@ -2278,12 +2278,14 @@ command_worker() {
     if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && (( COST_OVER )); then budget_hit=1; fi
     [[ -z "$req" ]] || find "$req" -delete 2>/dev/null || true
     st_file="${RUNNER_DIR:+$RUNNER_DIR/state.json}"
-    # 상태·PR·stale revert 확인 오류·원격 CI 결과(#1170)·resolution을 jq 한 번으로(#1063).
-    IFS=$'\037' read -r rstatus pr revert_err pub_transient remote_ci resolution <<<"$(jq -r '[(.status // "" | tostring),
+    # 상태·PR·stale revert 확인 오류·원격 CI 결과(#1170)·한도 리셋 시각(#924)·resolution을 jq 한 번으로(#1063).
+    IFS=$'\037' read -r rstatus pr revert_err pub_transient remote_ci limit_reset resolution <<<"$(jq -r '[(.status // "" | tostring),
       (.publish.pr_url // "" | if type == "string" and startswith("https://") then . else "" end),
       (.publish.revert_check.error? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
       (.publish.transient? == true | tostring),
       (.remote_ci.status? // "" | tostring | gsub("[\r\n\u001f]+"; " ")),
+      (.limit_wait.resets_at? // "" | (if type == "string" then tonumber? // "" else . end)
+        | if type == "number" and . > 0 then (floor | todate) else "" end),
       (.resolution // empty | tojson)] | join("\u001f")' "$st_file" 2>/dev/null)"
   fi
 
@@ -2453,8 +2455,10 @@ command_worker() {
   # 열린 결정 없이 exit 10으로 끝난 런은 기록에 waiting_decision을 남기지 않는다(#1121). 코멘트에는 실제 러너 상태를 보인다.
   rec_rstatus="$rstatus"
   [[ "$reason" != runner_exit_10_no_open_decision ]] || rec_rstatus=""
+  # 러너가 한도 리셋을 기다리다 끝났으면(워커 제한 시간 kill 포함) 그 리셋 시각을 남겨 hm_in_usage_backoff가 쓴다(#924).
+  [[ "$reason" == usage_limit ]] || limit_reset=""
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
-      clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null}
+      clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null, resets_at:(if $lr == "" then null else $lr end)}
       + (if $rd == "" then {} else {runner_dir:$rd} end)
       + {requeue_resume:(if $s == "queued" and $c != "" then true else null end)}
       + (if $sw != "" then {account_home:$sw, auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
@@ -2471,15 +2475,15 @@ command_worker() {
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
-    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" || true
+    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" --arg lr "$limit_reset" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
-    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" --arg sw "$switch_home" --arg cs "$csmode" \
+    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" --arg sw "$switch_home" --arg cs "$csmode" --arg lr "$limit_reset" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
-      + (if $sw == "" then {} else {account_home:$sw} end)
+      + (if $sw == "" then {} else {account_home:$sw} end) + (if $lr == "" then {} else {resets_at:$lr} end)
       + (if $nc == "" then {} elif $ra != "" then {net_cause:$nc, net_retry:$nn, retry_after:$ra} else {net_cause:$nc, net_retries:$nn} end)
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
       + (if $m then {merge_gate_pending:true} else {} end) + (if $rq then {requeued:true} else {} end)

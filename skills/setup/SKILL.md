@@ -403,7 +403,7 @@ bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status
 python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|false, "host": ..., "capabilities": [...]}
 ```
 
-`supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지원 호스트는 Orca와 자체 계정 제공자(계정을 하나 이상 등록했을 때)다.
+`supported`가 `true`일 때만 마무리 요약에 "Claude 계정 자동 전환을 보드 하네스 설정에서 켤 수 있다(하네스 설정 → 개인). 켜면 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`도 같이 권장한다(한도에 걸린 노드를 리셋까지 기다리지 않고 다른 계정으로 바로 다시 돎)" 한 줄을 넣는다. `false`이거나 명령이 실패하면 이 항목은 아무 말도 하지 않는다. 지원 호스트는 Orca와 자체 계정 제공자(계정을 하나 이상 등록했을 때)다.
 
 **'다른 계정 세션' 확인 창 끄기** — `supported`가 `true`일 때만 동작과 위험을 알리고 **켤지 묻는다.** 묻지 않고 켜지 않는다.
 
