@@ -42,6 +42,7 @@ ai-harness 보드의 '내 일정' 화면이 무엇을 읽고 어디에 두는지
 | `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다. 위임 세션을 옮기면 세션 이름·런 id·멈춘 노드·새 세션 id도 남깁니다 |
 | `~/.ai-harness/account-switch/owner-watch.json` | 확인 창 감시의 처리 기록(전환 id·터미널 핸들별 결과·시도 횟수). 처리에 실패한 터미널은 첫 실패와 마지막 시도 때 화면 끝부분(마지막 20줄, 최대 2000자)을 남깁니다 — 대화 내용이 섞일 수 있어 보드에는 보이지 않습니다(권한 600) |
 | `~/.claude/settings.json`, 계정 폴더마다 `settings.json` | '다른 계정 세션' 확인 창 끄기를 켰을 때만 `env`에 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1"` 하나를 넣습니다. 다른 키와 형식은 그대로 두고, 끄면 이 키만 지웁니다 |
+| `~/.claude.json`, 계정 폴더마다 `.claude.json` | 자동 전환이 켜져 있거나 자체 계정을 등록하면 'auto mode를 기본으로?' 권유 창을 본 것으로 표시하는 `hasSeenAutoDefaultNotice`·`autoDefaultNoticeOnAccount`·`hasSeenAutoDefaultNudge`를 `true`로 넣습니다(기본 권한 모드는 바꾸지 않음). 다른 키와 형식은 그대로 둡니다. `HM_ACCOUNT_SWITCH_AUTO_NOTICE=0`으로 끄고 `account_switch.py notice off`로 앞의 두 키를 지웁니다 |
 
 Orca를 쓰면 계정 목록과 사용량은 실행할 때마다 Orca(`orca account list`)에서 읽고 저장하지 않습니다. 작업 중인 세션은 `claude agents --json`으로 이 PC에서 확인하며, 그 결과도 저장하지 않습니다.
 

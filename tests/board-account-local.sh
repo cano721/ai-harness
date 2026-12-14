@@ -44,7 +44,7 @@ chmod +x "$AL_BIN/claude" "$AL_SH"
 AL_BASE_PATH="$AL_BIN:$PATH"
 al_env() { # 격리 환경에서 명령 실행
   env -u CLAUDE_CONFIG_DIR -u ORCA_TERMINAL_HANDLE -u HM_DATA_DIR HOME="$AL_HOME" PATH="$AL_BASE_PATH" \
-    HARNESS_METRICS_DIR="$AL_DATA" HARNESS_CLAUDE_SETTINGS="$AL_SETTINGS" HM_ACCOUNT_LOCAL_RC="$AL_RC" HM_ACCOUNT_LOCAL_SHELL="$AL_SH" \
+    HARNESS_METRICS_DIR="$AL_DATA" HARNESS_CLAUDE_SETTINGS="$AL_SETTINGS" HARNESS_CLAUDE_JSON="$AL_T/claude.json" HM_ACCOUNT_LOCAL_RC="$AL_RC" HM_ACCOUNT_LOCAL_SHELL="$AL_SH" \
     ORCA_CLI_COMMAND="${AL_ORCA:-/nonexistent/orca}" HM_SCHEDULE_NO_LAUNCHCTL=1 HM_LAUNCH_AGENTS_DIR="$AL_T/agents" \
     HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$AL_T/bg-move-spawn.log" "$@"
 }
@@ -105,6 +105,29 @@ assert_contains "$AL_OUT" "$(al_home acme-hist)" "unregister names the folder it
 assert_eq "acme-main,acme-sub" "$(al list --json | jq -r '[.accounts[].id] | join(",")')" "unregister removes the account from the list only"
 assert_eq "600" "$(filemode "$AL_DIR/accounts.json")" "the account list is private"
 pass "L2 register links shared settings, keeps history and credentials apart, and never overwrites"
+
+# L2b(#1103): 등록은 계정 폴더 .claude.json에 'auto mode를 기본으로?' 권유 창 키 세 개를 넣는다. 없으면 600으로 만들고,
+# 이미 있으면 다른 키를 지킨다. HM_ACCOUNT_SWITCH_AUTO_NOTICE=0이면 넣지 않고, 넣지 못해도 등록은 유지하며 stderr에 경고한다.
+AL_NKEYS='[.hasSeenAutoDefaultNotice, .autoDefaultNoticeOnAccount, .hasSeenAutoDefaultNudge]'
+assert_eq "[true,true,true]|600" "$(jq -c "$AL_NKEYS" "$(al_home acme-main)/.claude.json")|$(filemode "$(al_home acme-main)/.claude.json")" \
+  "register creates a private .claude.json with the notice keys"
+assert_eq '["hasSeenAutoDefaultNotice","autoDefaultNoticeOnAccount","hasSeenAutoDefaultNudge"]' "$(jq -c 'keys_unsorted' "$(al_home acme-main)/.claude.json")" \
+  "the new .claude.json holds only the notice keys"
+mkdir -p "$(al_home acme-keep)"
+printf '{\n  "projects": {},\n  "userID": "x"\n}\n' >"$(al_home acme-keep)/.claude.json"; chmod 644 "$(al_home acme-keep)/.claude.json"
+al register acme-keep >/dev/null || fail "register acme-keep exits 0"
+assert_eq '["projects","userID","hasSeenAutoDefaultNotice","autoDefaultNoticeOnAccount","hasSeenAutoDefaultNudge"]|644' \
+  "$(jq -c 'keys_unsorted' "$(al_home acme-keep)/.claude.json")|$(filemode "$(al_home acme-keep)/.claude.json")" "register keeps the other keys and the mode of an existing .claude.json"
+al_env HM_ACCOUNT_SWITCH_AUTO_NOTICE=0 python3 "$AL_PY" register acme-off >/dev/null || fail "register with the notice off exits 0"
+assert_not_file "$(al_home acme-off)/.claude.json"
+mkdir -p "$(al_home acme-bad)"; printf '{' >"$(al_home acme-bad)/.claude.json"
+AL_ERR="$(al register acme-bad 2>&1 >/dev/null)" || fail "register with a broken .claude.json still exits 0"
+assert_contains "$AL_ERR" "$(al_home acme-bad)/.claude.json" "the warning names the broken file"
+assert_eq "{" "$(<"$(al_home acme-bad)/.claude.json")" "a broken .claude.json is not overwritten"
+assert_contains "$(al list --json | jq -r '[.accounts[].id] | join(",")')" "acme-bad" "the registration is kept"
+for AL_N in acme-keep acme-off acme-bad; do al unregister "$AL_N" >/dev/null || fail "unregister $AL_N"; done
+assert_eq "acme-main,acme-sub" "$(al list --json | jq -r '[.accounts[].id] | join(",")')" "the list is back to the L2 accounts"
+pass "L2b register fills the auto mode notice keys"
 
 # L3: 로그인 여부는 계정 폴더의 자격 증명·oauthAccount로 본다. 로그인은 안내만 한다.
 assert_eq "true|true" "$(al list --json | jq -r '[.accounts[].needs_sign_in] | map(tostring) | join("|")')" "fresh accounts need sign-in"
