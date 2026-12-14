@@ -14,8 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # 러너 이미지에 미리 등록된 서드파티 apt 저장소(packages.microsoft.com 등)가 403을 내면 apt 목록 갱신이
+      # exit 100으로 죽는다(#1190). jq·shellcheck는 Ubuntu 공식 저장소에서만 받으므로 ubuntu.com을 참조하지 않는 목록을 지운다.
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+        run: |
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -e "$src" ] || continue
+            if ! grep -q 'ubuntu\.com' "$src"; then
+              echo "removing third-party apt source: $src"
+              sudo rm -f "$src"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y jq shellcheck
+          jq --version
+          shellcheck --version
       - name: Bash syntax
         run: bash -n scripts/*.sh scripts/board/*.sh tests/*.sh
       - name: ShellCheck
@@ -32,8 +45,21 @@ jobs:
         shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
+      # 러너 이미지에 미리 등록된 서드파티 apt 저장소(packages.microsoft.com 등)가 403을 내면 apt 목록 갱신이
+      # exit 100으로 죽는다(#1190). jq·shellcheck는 Ubuntu 공식 저장소에서만 받으므로 ubuntu.com을 참조하지 않는 목록을 지운다.
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+        run: |
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -e "$src" ] || continue
+            if ! grep -q 'ubuntu\.com' "$src"; then
+              echo "removing third-party apt source: $src"
+              sudo rm -f "$src"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y jq shellcheck
+          jq --version
+          shellcheck --version
       - name: Regression tests
         timeout-minutes: 15
         run: bash tests/run.sh --shard ${{ matrix.shard }}/5
