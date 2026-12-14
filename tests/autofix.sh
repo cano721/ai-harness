@@ -205,4 +205,44 @@ assert_contains "$(<"$ROOT/scripts/backfill-due.sh")" 'autofix-auto.sh" sweep' "
 assert_contains "$(<"$ROOT/scripts/autofix-auto.sh")" 'RUN_LOCK="$AF_DIR/running.lock"' "autofix has its own run lock"
 pass "autofix tracks manual PRs and runs with a restricted agent"
 
+
+# PR 상태 조회가 실패하면 이유를 비밀값을 가려 남기고, 같은 이유의 연속 실패는 실행 기록에 다시 쌓지 않는다(#1194).
+af_vcount() { jq -s '[.[] | select(.event == "verify_error" and .reason == "pr_status")] | length' "$AF_DATA/autofix/runs.jsonl"; }
+AF_VBEFORE="$(af_vcount)"
+printf 'HTTP 403 Forbidden token=FAKE_SECRET_TOKEN_ABCDEFGHIJKLMNOP\n' >"$AF_STUB/pr-fail"
+af_auto verify
+assert_eq "$(( AF_VBEFORE + 1 ))" "$(af_vcount)" "a failed PR status check is recorded"
+AF_VDETAIL="$(jq -sr '[.[] | select(.event == "verify_error")] | last | .detail' "$AF_DATA/autofix/runs.jsonl")"
+assert_contains "$AF_VDETAIL" "exit 1" "verify_error keeps the exit code"
+assert_contains "$AF_VDETAIL" "HTTP 403" "verify_error keeps the HTTP status"
+if grep -q FAKE_SECRET_TOKEN "$AF_DATA/autofix/runs.jsonl" "$AF_DATA/autofix/p-af-svc/state.json"; then fail "PR status stderr must not leak secrets"; fi
+AF_VSINCE="$(af_sig '.verify_failed_since')"
+[[ -n "$AF_VSINCE" && "$AF_VSINCE" != null ]] || fail "verify_failed_since is set on failure"
+sleep 1
+af_auto verify
+af_auto verify
+assert_eq "$(( AF_VBEFORE + 1 ))|3|$AF_VSINCE" "$(af_vcount)|$(af_sig '.verify_fail_count')|$(af_sig '.verify_failed_since')" "repeated failures with the same reason add no run lines"
+printf 'HTTP 500 Internal Server Error\n' >"$AF_STUB/pr-fail"
+af_auto verify
+assert_eq "$(( AF_VBEFORE + 2 ))|exit 1 · HTTP 500" "$(af_vcount)|$(af_sig '.verify_fail_reason')" "a changed failure reason is recorded again"
+AF_VSTATUS="$(HARNESS_METRICS_DIR="$AF_DATA" "$ROOT/scripts/autofix-auto.sh" status --project af-svc)"
+assert_contains "$AF_VSTATUS" '"verify_fail_count":4' "status shows the consecutive failure count"
+assert_contains "$AF_VSTATUS" "\"verify_failed_since\":\"$AF_VSINCE\"" "status shows when failures began"
+assert_contains "$AF_VSTATUS" '"verify_fail_reason":"exit 1 · HTTP 500"' "status shows the last failure reason"
+rm -f "$AF_STUB/pr-fail"
+jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
+af_auto verify
+assert_eq "pr_open|null|null|null" "$(af_sig '"\(.status)|\(.verify_fail_count)|\(.verify_failed_since)|\(.verify_fail_reason)"')" "a successful check clears the failure marks"
+printf 'HTTP 403 Forbidden\n' >"$AF_STUB/pr-fail"
+af_auto verify
+rm -f "$AF_STUB/pr-fail"
+jq -n '{state:"merged",merged_at:"2026-12-01T00:00:00Z",merge_commit:null}' >"$AF_STUB/pr-state.json"
+af_auto verify
+assert_eq "verifying|null|null|merged" "$(af_sig '"\(.status)|\(.verify_fail_count)|\(.verify_fail_reason)"')|$(jq -sr '[.[] | select(.signature == "sentry:101")] | last | .event' "$AF_DATA/autofix/runs.jsonl")" "a merged PR after failures is verified as before"
+af_state '.signatures["sentry:101"] += {status:"pr_open",verify_fail_count:2,verify_failed_since:"2026-12-01T00:00:00Z",verify_fail_reason:"exit 1 · HTTP 403"}'
+jq -n '{state:"closed",merged_at:null,merge_commit:null}' >"$AF_STUB/pr-state.json"
+af_auto verify
+assert_eq "declined|null|declined" "$(af_sig '"\(.status)|\(.verify_fail_count)"')|$(jq -sr '[.[] | select(.signature == "sentry:101")] | last | .event' "$AF_DATA/autofix/runs.jsonl")" "a closed PR after failures is declined as before"
+pass "autofix records PR status failures once per reason (#1194)"
+
 finish_tests
