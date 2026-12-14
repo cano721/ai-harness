@@ -107,6 +107,8 @@ case "$1 $2" in
   "run rerun") # 원격 CI 실패 job 재실행(#1170): 인자는 맨 위에서 gh.log에 남았다. ci-rerun-fail이 있으면 실패한다.
     [[ ! -f "$IA_STUB/ci-rerun-fail" ]] || { echo "gh: rerun failed" >&2; exit 1; }
     touch "$IA_STUB/ci-rerun-done" ;;
+  "run view") # 병합 커밋 CI 실패 job 이름(#1184): ci-jobs.json이 있으면 그것을, 없으면 빈 jobs를 답한다.
+    if [[ -f "$IA_STUB/ci-jobs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-jobs.json")"; else echo '{"jobs":[]}'; fi ;;
   "api graphql") # 이슈 상태 묶음 조회(#1124): 저장소 alias(rN) 아래 이슈 alias(iN)를 issues.json의 같은 번호 state로 답한다(저장소는 구분하지 않는다).
     [[ ! -f "$IA_STUB/graphql-fail" ]] || { echo "graphql: could not connect" >&2; exit 1; }
     q="$(arg -f "$@")"; q="${q#query=}"
@@ -219,7 +221,7 @@ ia() {
     -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES -u HM_ISSUE_AUTO_OVERLAP_MAX_TICKS \
-    -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES \
+    -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES -u HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
@@ -237,7 +239,7 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
   rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
   # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.
