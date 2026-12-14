@@ -181,7 +181,8 @@ if [ -f "$runs" ]; then
     | ({"daily_max": "하루 실행 상한 도달", "no_harness_repo": "하네스 저장소를 찾지 못함", "sessions_only": "세션 기록만 있고 저장소 없음",
       "sync_pr_status_unknown": "지난 동기화 PR 상태를 확인할 수 없어 멈춤", "sync_pr_no_credentials": "PR 호스트 자격증명이 없어 동기화를 멈춤","sync_pr_in_review": "지난 동기화 PR을 사람이 검토 중이라 기다림",
       "busy": "다른 무인 실행이 돌고 있어 미룸", "needs_claude": "claude CLI를 찾지 못함", "marker_unwritable": "진행 표시 파일을 쓸 수 없음",
-      "gave_up": "같은 근거로 여러 번 실패해 멈춤", "runs_unreadable": "실행 기록을 읽지 못해 멈춤"}) as $why
+      "gave_up": "같은 근거로 여러 번 실패해 멈춤", "runs_unreadable": "실행 기록을 읽지 못해 멈춤",
+      "temp_clone_repo": "임시·테스트 clone이라 건너뜀"}) as $why
     | [ .[] | select(.event == "skipped" and .reason != "sessions_only" and ($now - (.at | epoch)) < 172800)
         | select(.reason != "no_harness_repo" or (.cwd as $c | any($gone[]; . == $c) | not)) ]
     | group_by([.project, .reason])
@@ -427,7 +428,7 @@ fi
 
 # 5) harvest 대기: analysis batch가 쌓였지만 아직 돌지 않은 프로젝트. '지금 돌리기'는 이 항목에만 붙는다.
 # 무인 실행(harvest-auto.sh)은 batch 옆에 시도 표시(auto-attempted-batch)를 남긴다. 같은 batch가 이미 하네스 없음·
-# 세션 수만·포기·실행됨으로 끝났으면 다음 실행에서 돌지 않으므로 카드 대신 이유별 수(queue_hidden)로만 센다.
+# 세션 수만·포기·실행됨·임시 clone·사람에게 넘김으로 끝났으면 다음 실행에서 돌지 않으므로 카드 대신 이유별 수(queue_hidden)로만 센다.
 # 하네스 없음(no_harness)은 매 실행 다시 확인되지만, 그 폴더에 하네스가 생기기 전에는 돌지 않는다.
 # 표시가 없거나 다른(이전) batch를 가리키거나 일시 실패(failed)면 다음 실행 대상이다. batch 파일은 건드리지 않는다.
 : > "$tmp/queue.jsonl"
@@ -439,7 +440,7 @@ for b in "$DATA"/harvest-queue/*/analysis-batch.json; do
   [ ! -f "$m" ] || mark=$(jq -c 'if type == "object" then . else {} end' "$m" 2>/dev/null || echo '{}')
   jq -c --argjson m "$mark" 'select(.has_analysis_batch != false and .project != null) |
     if ($m.batch_id != null and $m.batch_id == (.batch_id // .created_at)
-        and ($m.result | IN("no_harness", "sessions_only", "gave_up", "launched"))) then
+        and ($m.result | IN("no_harness", "sessions_only", "gave_up", "launched", "temp_clone", "left_for_user"))) then
       {hidden: $m.result, project}
     else
       {kind: "harvest", project, state: "queued", at: (.created_at // null),

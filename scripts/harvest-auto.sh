@@ -130,6 +130,42 @@ release_given_up() { # $1=project $2=batch_id $3=marker
     --reason "$(last_fail_reason "$1" "$2")" >/dev/null 2>&1 || true
 }
 
+# 임시·테스트 clone은 project harvest 저장소로 쓰지 않는다(#1191): origin이 원격 주소가 아니거나(로컬 경로·file://)
+# 경로가 .claude/jobs/ 아래다. origin이 없는 저장소는 쓴다. 주소는 insteadOf를 풀지 않은 설정값이다(make_work_dir가 clone에 옮기는 값).
+unusable_repo_root() { # $1=repo_root → 쓰지 않을 저장소면 0
+  local url=""
+  case "$1/" in */.claude/jobs/*) return 0 ;; esac
+  url="$(git -C "$1" config --get remote.origin.url 2>/dev/null)" || return 1
+  case "$url" in git@*:*|ssh://*|http://*|https://*) return 1 ;; esac
+  return 0
+}
+
+# 업데이트 전 버전은 project 범위가 left_for_user로 끝난 batch의 표시를 launched로 남겼다. 실행 기록에서 그 batch의 마지막
+# finished가 left_for_user면 그 시각을 낸다. finished가 없는 launched(실행 중·비정상 종료)는 해당하지 않는다.
+legacy_left_for_user() { # $1=project $2=batch_id → finished 시각
+  local at=""
+  [[ -f "$RUNS_FILE" ]] || return 1
+  at="$(jq -Rrn --arg p "$1" --arg b "$(batch_key "$2")" '[inputs | fromjson? | objects
+    | select(.event == "finished" and .project == $p and .batch == $b)] | last
+    | select(.result == "left_for_user" and (.scope // "project") == "project") | .at // empty' "$RUNS_FILE" 2>/dev/null)"
+  [[ -n "$at" ]] || return 1
+  printf '%s\n' "$at"
+}
+
+# 사람에게 넘긴(left_for_user) project batch는 다시 돌리지 않고, HM_HARVEST_AUTO_LEFT_RELEASE_HOURS(기본 24)시간 뒤
+# 큐에서 푼다(#1191). 세션은 seen으로, history에는 outcome left_for_user가 남는다. 시각을 읽지 못하면 바로 푼다.
+release_left_for_user() { # $1=project $2=batch_id $3=marker
+  local hours="${HM_HARVEST_AUTO_LEFT_RELEASE_HOURS:-24}" at_epoch="" fails=0
+  [[ "$hours" =~ ^[0-9]+$ ]] || hours=24
+  at_epoch="$(iso_to_epoch "$(jq -r '.at // empty' "$3" 2>/dev/null)")"
+  if [[ "$at_epoch" =~ ^[0-9]+$ ]] && (( $(date +%s) - at_epoch < hours * 3600 )); then
+    return 0
+  fi
+  fails="$(jq -r '.fails // 0' "$3" 2>/dev/null || echo 0)"
+  [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+  "$DIR/harvest-queue.sh" give-up --project "$1" --batch-id "$2" --fails "$fails" --outcome left_for_user >/dev/null 2>&1 || true
+}
+
 command_trigger() {
   local status="$1" cwd="$2" agent="${3:-}" project="" batch_id="" repo_root="" marker=""
   [[ "${HM_HARVEST_AUTO:-0}" == "1" ]] || return 0
@@ -159,7 +195,7 @@ command_trigger() {
     # 하네스 저장소를 못 찾아 넘긴 batch만 다시 본다(이전 버전의 구분 없는 "skipped"는 한 번 재판단).
     # 실행했거나 정책상 건너뛴 batch는 끝.
     case "$prev_result" in
-      no_harness|skipped) ;;
+      no_harness|skipped|temp_clone) ;;
       # 일시 실패는 다시 시도하되, 같은 batch가 연속 MAX_FAILS번 실패하면 포기한다 —
       # 결정적으로 실패하는 batch가 매번 하루 상한을 먹어 다른 프로젝트를 굶기지 않게.
       failed)
@@ -172,6 +208,15 @@ command_trigger() {
         ;;
       # 업데이트 전에 포기해 batch가 큐에 남은 상태도 다음 판정에서 푼다.
       gave_up) release_given_up "$project" "$batch_id" "$marker"; return 0 ;;
+      left_for_user) release_left_for_user "$project" "$batch_id" "$marker"; return 0 ;;
+      launched)
+        local left_at=""
+        left_at="$(legacy_left_for_user "$project" "$batch_id")" || return 0
+        jq -c --arg at "$left_at" '.result = "left_for_user" | .at = $at' "$marker" >"$marker.tmp" 2>/dev/null \
+          && mv "$marker.tmp" "$marker"
+        release_left_for_user "$project" "$batch_id" "$marker"
+        return 0
+        ;;
       *) return 0 ;;
     esac
   fi
@@ -201,6 +246,13 @@ command_trigger() {
     [[ "$prev_result" == "no_harness" ]] && return 0
     mark_attempted no_harness
     log_skip "$project" "$batch_id" no_harness_repo "$cwd"
+    return 0
+  fi
+  # 임시 clone이면 batch를 소모하지 않고 건너뛴다. 정상 저장소 기록이 생기거나 그 저장소를 고치면 다시 판정한다.
+  if [[ "$scope" == "project" ]] && unusable_repo_root "$repo_root"; then
+    [[ "$prev_result" == "temp_clone" ]] && return 0
+    mark_attempted temp_clone
+    log_skip "$project" "$batch_id" temp_clone_repo "$cwd"
     return 0
   fi
   # 상한·동시 실행 제한은 batch를 소모하지 않고 다음 sweep에서 다시 시도한다.
@@ -234,7 +286,7 @@ command_trigger() {
   fi
 }
 
-# batch의 세션 기록에서 하네스가 있는 저장소 cwd와 도구(src)를 고른다. 없으면 첫 cwd.
+# batch의 세션 기록에서 하네스가 있는 저장소 cwd와 도구(src)를 고른다. 임시 clone(unusable_repo_root)은 건너뛴다. 없으면 첫 cwd.
 # 반복 안의 한 줄 읽기는 `read < <(...)` 대신 here-string으로 한다. macOS /bin/bash 3.2는 단일 명령의 프로세스 치환 fd를
 # 닫지 않아, 이벤트 파일이 많으면 fd 한도(256)에 닿은 뒤 하위 셸이 CPU 100%로 멈춘다(실측: 연쇄 sweep이 며칠씩 돎).
 batch_origin() { # $1=batch_file → "cwd<TAB>src"
@@ -247,7 +299,7 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
     [[ -n "$cwd" ]] || continue
     [[ -n "$first" ]] || first="$cwd"$'\t'"$src"
     root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
-    if [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]]; then
+    if [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]] && ! unusable_repo_root "$root"; then
       printf '%s\t%s\n' "$cwd" "$src"
       return
     fi
@@ -263,6 +315,7 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
       [[ -n "$cwd" && -d "$cwd" ]] || continue
       root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
       [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]] || continue
+      ! unusable_repo_root "$root" || continue
       [[ "$(project_id_for_cwd "$root")" == "$project" ]] || continue
       printf '%s\t%s\n' "$root" "$src"
       return
@@ -319,13 +372,15 @@ origin_index_close() {
 }
 
 # 같은 batch에 이미 끝난 판정(실행·정책상 건너뜀·orphaned)이 있으면 command_trigger도 아무것도 하지 않는다.
-# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·failed·gave_up)만 넘긴다.
-batch_settled() { # $1=marker $2=batch_id
+# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·temp_clone·failed·gave_up·left_for_user)만 넘긴다.
+# 업데이트 전에 left_for_user로 끝나 launched로 남은 batch도 넘겨 trigger가 풀게 한다.
+batch_settled() { # $1=marker $2=batch_id [$3=project]
   local result=""
   [[ -f "$1" && -n "$2" ]] || return 1
   result="$(jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null)"
   case "$result" in
-    ""|no_harness|skipped|failed|gave_up) return 1 ;;
+    ""|no_harness|skipped|temp_clone|failed|gave_up|left_for_user) return 1 ;;
+    launched) [[ -z "${3:-}" ]] || ! legacy_left_for_user "$3" "$2" >/dev/null || return 1 ;;
   esac
   return 0
 }
@@ -399,7 +454,7 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
     project="$(jq -r '.project // empty' <<<"$status")"
     [[ -n "$project" ]] || continue
     batch_id="$(jq -r '.batch_id // .created_at // empty' <<<"$status")"
-    batch_settled "$(attempt_marker "$project")" "$batch_id" && continue
+    batch_settled "$(attempt_marker "$project")" "$batch_id" "$project" && continue
     origin="$(batch_origin "$batch")"
     [[ -n "$origin" ]] || continue
     IFS=$'\t' read -r cwd src <<<"$origin"
@@ -711,8 +766,8 @@ last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 rev
   local history_file
   history_file="$HM_DATA_DIR/harvest-queue/$(hm_project_key "$1")/review-history.jsonl"
   [[ -f "$history_file" ]] || { printf 'null\n'; return; }
-  # 포기 기록(gave_up)은 실행 결과가 아니다 — 같은 초에 남은 포기 기록을 이번 실행의 검토로 읽지 않는다.
-  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since and (.review.outcome // "") != "gave_up")] | last // null' "$history_file" 2>/dev/null \
+  # 포기·사람에게 넘김 해제 기록(gave_up·left_for_user)은 실행 결과가 아니다 — 같은 초에 남은 해제 기록을 이번 실행의 검토로 읽지 않는다.
+  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since and ((.review.outcome // "") | IN("gave_up", "left_for_user") | not))] | last // null' "$history_file" 2>/dev/null \
     || printf 'null\n'
 }
 
@@ -857,6 +912,15 @@ command_run() {
     result="left_for_user"
   else
     result="$(printf '%s' "$review" | jq -r '.review.outcome // "reviewed"')"
+  fi
+  if [[ "$scope" == "project" && "$result" == "left_for_user" ]]; then
+    # 다시 돌리지 않고 시간이 지나면 trigger가 큐에서 푼다(#1191). 실패 횟수는 잇는다.
+    marker_file="$(attempt_marker "$project")"
+    fails="$(jq -r '.fails // 0' "$marker_file" 2>/dev/null || echo 0)"
+    [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+    mkdir -p "${marker_file%/*}"
+    jq -cn --arg batch_id "$batch_id" --arg at "$(now_iso)" --argjson fails "$fails" \
+      '{batch_id:$batch_id,at:$at,result:"left_for_user",fails:$fails,auth_checked:true}' >"$marker_file" 2>/dev/null || true
   fi
   if [[ "$scope" == "sync" ]]; then
     mkdir -p "$SYNC_DIR"

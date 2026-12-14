@@ -1143,6 +1143,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   const CODE_KO = {
     sync_pr_status_unknown: '지난 동기화 PR 상태를 확인할 수 없어 멈춤', sync_pr_no_credentials: 'PR 호스트 자격증명이 없어 동기화를 멈춤', sync_pr_in_review: '지난 동기화 PR을 사람이 검토 중이라 기다림',
     daily_max: '하루 실행 상한 도달', no_harness_repo: '하네스 저장소를 찾지 못함', busy: '다른 무인 실행이 돌고 있어 미룸',
+    temp_clone_repo: '임시·테스트 clone이라 건너뜀',
   };
 
   // ---- 작은 도구 ----
@@ -1732,7 +1733,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     return el('p', 'ds-caption b-line', `최근 하루 ${parts.join(' · ')}`);
   }
   // 다음 무인 실행에서 돌지 않을 harvest 대기열: 카드 대신 이유별 수 한 줄(서버의 queue_hidden). batch는 지우지 않는다.
-  const QUEUE_HIDDEN = { no_harness: '아직 하네스 없음', sessions_only: '세션 수만 넘음', gave_up: '반복 실패로 포기', launched: '이미 실행됨' };
+  const QUEUE_HIDDEN = { no_harness: '아직 하네스 없음', sessions_only: '세션 수만 넘음', gave_up: '반복 실패로 포기', launched: '이미 실행됨',
+    temp_clone: '임시 clone이라 대기', left_for_user: '사람에게 넘김(시간 뒤 풀림)' };
   function queueHiddenLine() {
     if (!['all', 'harness'].includes(tab) || filter !== 'all') return null;
     const q = (data && data.queue_hidden || []).filter((x) => x.count > 0);
