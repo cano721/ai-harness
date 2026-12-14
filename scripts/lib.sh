@@ -219,18 +219,37 @@ hm_unattended_runs_files() {
   printf '%s\n' "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl" "$HM_DATA_DIR/issue-auto/runs.jsonl"
 }
 
-# 사용량 한도에 막힌 직후($1시간)에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
-# 어느 종류의 무인 실행이 한도로 끝났든 모든 종류가 쉰다(한도는 계정 하나다).
+# 사용량 한도에 막힌 뒤에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
+# 세 종류 기록 중 가장 최근 usage_limit 하나로 판정한다(#924). 쉼 끝은 기록의 resets_at(at+192h 이하일 때), 없으면 at+$1시간.
+# 계정 자동 전환이 켜져 있고 쓸 수 있는 계정(재로그인 불필요·사용량 100% 미만)이 남아 있으면 쉬지 않는다 —
+# 러너 limit_next_account와 같은 목록(account_switch.py homes, 이음매 HM_USAGE_BACKOFF_HOMES_CMD)과 규칙이다.
 hm_in_usage_backoff() { # $1=hours
-  local hours="${1:-5}" since="" f=""
+  local hours="${1:-5}" f="" homes="" d="${BASH_SOURCE[0]}"
+  local -a homes_cmd=()
   [[ "$hours" =~ ^[0-9]+$ ]] || hours=5
   (( hours > 0 )) || return 1
-  since="$(date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$hours hours ago" +%Y-%m-%dT%H:%M:%SZ)"
   while IFS= read -r f; do
-    [[ -f "$f" ]] || continue
-    jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event=="finished" and .reason=="usage_limit" and (.at // "") >= $since)] | length > 0' "$f" >/dev/null 2>&1 && return 0
-  done < <(hm_unattended_runs_files)
-  return 1
+    [[ ! -f "$f" ]] || cat "$f"
+  done < <(hm_unattended_runs_files) | jq -Rn -e --argjson h "$hours" '
+    def epoch: if type == "string" then (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) else null end;
+    [inputs | fromjson? | objects | select(.event == "finished" and .reason == "usage_limit" and (.at | type) == "string")]
+    | max_by(.at) // null | if . == null then false else
+        (.at | epoch) as $at | (.resets_at | epoch) as $r
+        | if $at == null then false
+          else (if $r != null and $r <= $at + 192 * 3600 then $r else $at + $h * 3600 end) > now end
+      end' >/dev/null 2>&1 || return 1
+  jq -e '.enabled == true' "$HM_DATA_DIR/account-switch.json" >/dev/null 2>&1 || return 0
+  if [[ -n "${HM_USAGE_BACKOFF_HOMES_CMD:-}" ]]; then
+    read -r -a homes_cmd <<<"$HM_USAGE_BACKOFF_HOMES_CMD"
+  else
+    [[ "$d" == */* ]] || d="./$d"
+    homes_cmd=(python3 "${d%/*}/board/account_switch.py" homes)
+  fi
+  homes="$("${homes_cmd[@]}" 2>/dev/null)" || return 0
+  jq -e 'type == "array" and length >= 2
+    and any(.[]; type == "object" and .needs_sign_in != true and (.usage | type) == "number" and .usage < 100)' \
+    <<<"$homes" >/dev/null 2>&1 && return 1
+  return 0
 }
 
 # 무인 실행 로그의 실패 이유(usage_limit·auth_expired·api_error·agent_error, 실패가 아니면 빈 값). 분류는 fail-reason.jq 하나다.

@@ -19,7 +19,7 @@
 
 - **사용자 활동과 무관**: 수집과 LLM 단계(정리·자동 harvest·자동 수정·이슈 감시)는 사용자가 작업 중이어도 주기대로 돕니다. 무인 실행도 사용자와 같은 사용량 한도를 쓰므로, 쉬는 동안만 돌리려면 `HM_IDLE_MINUTES=<분>`을 두세요 — 그러면 최근 그 시간 동안 Claude·Codex 기록에 시각이 찍힌 줄(대화·도구 호출)이 남지 않을 때까지 최대 `HM_IDLE_WAIT_HOURS`(4)시간 기다렸다가 돕니다(열린 세션이 덧붙이는 시각 없는 줄 `last-prompt`·`cost-state`는 활동으로 보지 않음). 회차마다 돌았는지·넘긴 이유는 `~/.ai-harness/logs/schedule.jsonl`에 남습니다
 - **종류별 실행 칸**: 무인 실행 lock은 자동 harvest·sync(`harvest-auto/running.lock`), 자동 수정(`autofix/running.lock`), 이슈 감시(`issue-auto/running.lock`, 동시 실행 수를 늘리면 칸 2~5는 `issue-auto/running.<n>.lock`)로 나뉩니다. harvest·sync와 자동 수정은 한 번에 하나씩, 이슈 감시는 `HM_ISSUE_AUTO_CONCURRENCY`(기본 1, 최대 5)개까지 돌고, 한 종류가 돌고 있어도 다른 종류는 기다리지 않습니다 — 기본값이면 최대 세 실행이 동시에 사용량 한도를 나눠 씁니다
-- **사용량 한도 휴지**: 무인 실행(자동 harvest·sync·자동 수정·이슈 감시 중 어느 것이든)이 사용량 한도로 실패한 뒤 `HM_LLM_BACKOFF_HOURS`(5)시간은 LLM 단계를 쉽니다
+- **사용량 한도 휴지**: 무인 실행(자동 harvest·sync·자동 수정·이슈 감시 중 어느 것이든)이 사용량 한도로 실패하면 세 종류 기록 중 가장 최근 한도 기록으로 판정해 LLM 단계를 쉽니다. [계정 자동 전환](configuration.md#account-switch)이 켜져 있고 쓸 수 있는 계정(계정이 둘 이상이고 그중 다시 로그인할 필요가 없고 사용량이 100% 미만인 계정)이 남아 있으면 쉬지 않습니다. 아니면 그 기록의 리셋 시각(`resets_at`)까지, 리셋 시각을 모르면 `HM_LLM_BACKOFF_HOURS`(5)시간 쉽니다. 이슈 감시는 러너가 한도 리셋을 기다리다 끝난 실행(워커 제한 시간으로 끝난 경우 포함)의 리셋 시각을 `finished` 기록과 처리 기록에 `resets_at`(ISO UTC)으로 남깁니다. harvest·자동 수정 기록에는 리셋 시각이 없어 `HM_LLM_BACKOFF_HOURS`를 씁니다
 - **로그인 만료**: 무인 실행이 로그인 만료(`auth_expired`)로 실패하면 실패 횟수에 넣지 않고 같은 회차의 남은 LLM 실행을 멈춥니다. 보드 카드 한 장과 세션 시작 안내로 `claude auth login`(또는 무인 실행용 `claude setup-token` + `CLAUDE_CODE_OAUTH_TOKEN`)을 알리고, 다음 실행이 정상으로 돌면 사라집니다
 
 `scripts/collect.sh`는 세션 1개를 즉시 수집하는 수동 진입점으로 남아 있습니다. 세션을 거의 열지 않는데도 정해진 시각에 돌리고 싶다면 OS 스케줄러(예: 10분마다)에 `HM_BACKFILL_FOREGROUND=1 <플러그인>/scripts/backfill-due.sh`를 등록할 수 있고, macOS는 `scripts/schedule.sh install`(선택 사항)이 이를 대신합니다.
