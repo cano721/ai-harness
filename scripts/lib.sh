@@ -225,7 +225,7 @@ hm_unattended_runs_files() {
 # 러너 limit_next_account와 같은 목록(account_switch.py homes, 이음매 HM_USAGE_BACKOFF_HOMES_CMD)과 규칙이다.
 hm_in_usage_backoff() { # $1=hours
   local hours="${1:-5}" f="" homes="" d="${BASH_SOURCE[0]}"
-  local -a cmd=()
+  local -a homes_cmd=()
   [[ "$hours" =~ ^[0-9]+$ ]] || hours=5
   (( hours > 0 )) || return 1
   while IFS= read -r f; do
@@ -240,12 +240,12 @@ hm_in_usage_backoff() { # $1=hours
       end' >/dev/null 2>&1 || return 1
   jq -e '.enabled == true' "$HM_DATA_DIR/account-switch.json" >/dev/null 2>&1 || return 0
   if [[ -n "${HM_USAGE_BACKOFF_HOMES_CMD:-}" ]]; then
-    read -r -a cmd <<<"$HM_USAGE_BACKOFF_HOMES_CMD"
+    read -r -a homes_cmd <<<"$HM_USAGE_BACKOFF_HOMES_CMD"
   else
     [[ "$d" == */* ]] || d="./$d"
-    cmd=(python3 "${d%/*}/board/account_switch.py" homes)
+    homes_cmd=(python3 "${d%/*}/board/account_switch.py" homes)
   fi
-  homes="$("${cmd[@]}" 2>/dev/null)" || return 0
+  homes="$("${homes_cmd[@]}" 2>/dev/null)" || return 0
   jq -e 'type == "array" and length >= 2
     and any(.[]; type == "object" and .needs_sign_in != true and (.usage | type) == "number" and .usage < 100)' \
     <<<"$homes" >/dev/null 2>&1 && return 1
