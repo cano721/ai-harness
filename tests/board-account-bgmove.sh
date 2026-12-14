@@ -283,7 +283,7 @@ bm_switch_reset() {
 }
 bm_runner() {
   env PATH="$BM_BIN:$PATH" ORCA_CLI_COMMAND="$BM_BIN/orca" HARNESS_METRICS_DIR="$BM_DATA" HM_ACCOUNT_SWITCH_SESSIONS_FILE="$BM_T/sessions.json" \
-    HARNESS_CLAUDE_SETTINGS="$BM_T/claude-settings.json" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$BM_T/owner-spawn.log" \
+    HARNESS_CLAUDE_SETTINGS="$BM_T/claude-settings.json" HARNESS_CLAUDE_JSON="$BM_T/claude.json" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$BM_T/owner-spawn.log" \
     HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$BM_SPAWN" "$@" python3 "$ROOT/scripts/board/account_switch.py"
 }
 bm_spawns() { if [ -f "$BM_SPAWN" ]; then grep -c . "$BM_SPAWN" || true; else echo 0; fi; }
