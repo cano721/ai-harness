@@ -137,6 +137,25 @@ pr_status() { # $1=url
   fi
 }
 
+# PR 상태 조회 실패의 요약(harvest-auto.sh pr_status_failure #776과 같은 규칙). 종료 코드에 HTTP 코드나 curl 오류 한 줄만
+# 붙인다 — stderr 원문은 토큰을 담을 수 있어 남기지 않는다.
+pr_status_failure() { # $1=종료 코드 $2=stderr 파일
+  local out="exit $1" line=""
+  line="$(grep -Eo 'HTTP[ /]?[0-9]{3}' "$2" 2>/dev/null | head -n 1 | grep -Eo '[0-9]{3}$' || true)"
+  if [[ -n "$line" ]]; then
+    out="$out · HTTP $line"
+  else
+    line="$(grep -E '^curl: \([0-9]+\)' "$2" 2>/dev/null | head -n 1 \
+      | sed -E 's#://[^/@[:space:]]*@#://#g; s#[A-Za-z0-9_./+=-]{20,}#***#g' | cut -c1-160 || true)"
+    if [[ -n "$line" ]]; then
+      out="$out · $line"
+    elif [[ "$1" == "0" ]]; then
+      out="$out · 상태 응답 형식 오류"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
 # 실행 기록에 PR까지 남았는데 상태가 attempting에 머문 시그니처를 PR 상태로 되돌린다(상태 기록 실패 복구).
 # 실행 기록의 finished 한 줄을 시그니처 상태로 옮기는 규칙(command_run의 결과 분기와 같다). 입력: finished 이벤트.
 # 러너 경로(#710)의 결과 merged(러너가 병합)·awaiting_approval(러너 승인 대기)도 되살린다. 러너 동기화 기록(runner_synced)도 같은 규칙이다.
@@ -278,8 +297,24 @@ verify_repo() { # $1=repo json
     status="$(jq -r '.status' <<<"$rec")"
     case "$status" in
       pr_open)
-        local st="" state="" merged_at="" commit=""
-        st="$(pr_status "$(jq -r '.pr' <<<"$rec")" 2>/dev/null)" || { log_event "$project" verify_error "$sig" '{"reason":"pr_status"}'; continue; }
+        local st="" state="" merged_at="" commit="" pr_rc=0 pr_err="" why="" clear_fail=""
+        pr_err="$(mktemp "${TMPDIR:-/tmp}/hm-af-pr-status.XXXXXX")" || pr_err=/dev/null
+        st="$(pr_status "$(jq -r '.pr' <<<"$rec")" 2>"$pr_err")" || pr_rc=$?
+        if (( pr_rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
+          # 같은 이유로 이어지는 실패는 실행 기록에 다시 쌓지 않고 횟수·시작 시각만 시그니처 상태에 둔다(#1194).
+          why="$(pr_status_failure "$pr_rc" "$pr_err")"
+          [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+          set_sig "$project" "$sig" '{verify_fail_count:(($cur.verify_fail_count // 0) + 1),
+            verify_failed_since:($cur.verify_failed_since // $now), verify_fail_reason:$w}' --arg w "$why"
+          [[ "$(jq -r '.verify_fail_reason // empty' <<<"$rec")" == "$why" ]] \
+            || log_event "$project" verify_error "$sig" "$(jq -cn --arg d "$why" '{reason:"pr_status",detail:$d}')"
+          continue
+        fi
+        [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+        # 조회가 다시 성공하면 실패 표시를 지운다. 실패 이력이 없으면 상태를 쓰지 않는다.
+        clear_fail='{}'
+        jq -e 'has("verify_fail_count") or has("verify_failed_since") or has("verify_fail_reason")' <<<"$rec" >/dev/null 2>&1 \
+          && clear_fail='{verify_fail_count:null,verify_failed_since:null,verify_fail_reason:null}'
         state="$(jq -r '.state // empty' <<<"$st")"
         case "$state" in
           merged)
@@ -287,12 +322,15 @@ verify_repo() { # $1=repo json
             commit="$(jq -r '.merge_commit // empty' <<<"$st")"
             # 배포 브랜치를 정하지 않았으면 병합 시각을 배포 시각으로 본다.
             set_sig "$project" "$sig" '{status:"verifying",merged_at:$m,merge_commit:(if $c == "" then null else $c end),
-              deployed_at:(if $d == "" or $c == "" then $m else null end)}' --arg m "$merged_at" --arg c "$commit" --arg d "$deploy_branch"
+              deployed_at:(if $d == "" or $c == "" then $m else null end)} + '"$clear_fail" --arg m "$merged_at" --arg c "$commit" --arg d "$deploy_branch"
             log_event "$project" merged "$sig"
             ;;
           closed)
-            set_sig "$project" "$sig" '{status:"declined"}'
+            set_sig "$project" "$sig" '{status:"declined"} + '"$clear_fail"
             log_event "$project" declined "$sig"
+            ;;
+          *)
+            [[ "$clear_fail" == '{}' ]] || set_sig "$project" "$sig" "$clear_fail"
             ;;
         esac
         ;;
@@ -960,7 +998,7 @@ command_run() {
 SIG_VIEW='{status, title, attempts, fails, pr, merged_at, deployed_at, verify_until, resolved_at, outcome,
   regressions:((.regressions // []) | length), updated_at,
   count:(.baseline.count // null), link, provider, meta, first_detected_at, launched_at, skipped_at, last_check_at, manual,
-  summary, last_log, last_reason, recovered, runner_run_id:(.runner.run_id // null), followups,
+  summary, last_log, last_reason, recovered, verify_fail_count, verify_failed_since, verify_fail_reason, runner_run_id:(.runner.run_id // null), followups,
   key_rule:(.meta.rule // (if .provider == "datadog" then 1 else null end)),
   legacy_signature:(if (.meta.legacy_hash // "") == "" then null else "datadog:\(.meta.legacy_hash)" end)}'
 

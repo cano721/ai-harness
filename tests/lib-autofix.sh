@@ -58,8 +58,10 @@ cp "$1" "$AF_STUB/error-$n.json"
 if [[ -n "${AF_STUB_FOLLOWUPS:-}" ]]; then mkdir -p .ai-harness-stage/autofix; printf '%s\n' "$AF_STUB_FOLLOWUPS" >.ai-harness-stage/autofix/followups.json; fi
 printf '%s\n' "${AF_STUB_RESULT:-AI_HARNESS_AUTOFIX_RESULT outcome=pr_opened artifact=https://github.com/acme/svc/pull/$n}"
 EOF
+# $AF_STUB/pr-fail이 있으면 그 내용을 stderr로 내고 실패한다(PR 상태 조회 실패, #1194).
 cat >"$AF_STUB/pr" <<'EOF'
 #!/usr/bin/env bash
+if [[ -f "$AF_STUB/pr-fail" ]]; then cat "$AF_STUB/pr-fail" >&2; exit 1; fi
 cat "$AF_STUB/pr-state.json"
 EOF
 chmod +x "$AF_STUB/agent" "$AF_STUB/pr"
