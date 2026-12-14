@@ -1,5 +1,5 @@
 # Claude Code transcript(.jsonl) → 압축 이벤트 스트림
-# 사용: jq -c -R -n --argjson event_version .. --arg sid .. --arg project .. -f extract-claude.jq transcript
+# 사용: jq -c -R -n --argjson event_version .. --arg sid .. --arg project .. --arg project_source .. -f extract-claude.jq transcript
 include "redact";
 include "doc-read";
 def utext:
@@ -90,6 +90,7 @@ def runner_prompt:
       "error_sample", "agent_usage", "context", "ctx_tool", "doc_ctx"
     ]
   }
+  + (if $project_source != "" then {project_source: $project_source} else {} end)
   + ([($userMsgs | first | utext? // "") | runner_prompt] | if length > 0 then {runner: .[0]} else {} end)),
 
 # ── workflow: /커맨드 + Skill 호출 ──

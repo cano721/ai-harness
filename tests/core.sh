@@ -16,6 +16,14 @@ NFD_NAME="$(printf '\xe1\x84\x92\xe1\x85\xa1\xe1\x86\xa8\xe1\x84\x80\xe1\x85\xad
 NFC_NAME="$(printf '\xed\x95\x99\xea\xb5\x90')"
 assert_eq "$NFC_NAME" "$(project_id_for_cwd "/gone/$NFD_NAME")" "NFD path name normalizes to NFC"
 assert_eq "$NFC_NAME" "$(project_id_for_cwd "/gone/$NFC_NAME")" "NFC path name is unchanged"
+# 지워진 Orca 이슈 worktree(<repo>/<숫자>-<슬러그>)는 부모 폴더(저장소명)로 귀속한다(#1192).
+assert_eq "ai-harness" "$(project_id_for_cwd "/gone/workspaces/ai-harness/1040-ai-harness")" "deleted Orca worktree <repo>/<n>-<repo> uses the repo dir"
+assert_eq "acme" "$(project_id_for_cwd "/gone/x/acme/1040-fix-thing")" "deleted Orca worktree <repo>/<n>-<slug> uses the repo dir"
+assert_eq "1040-x" "$(project_id_for_cwd "/gone/worktrees/1040-x")" "a container parent keeps the numbered leaf"
+assert_eq "123" "$(project_id_for_cwd "/gone/acme/123")" "a bare number leaf is not an Orca worktree"
+mkdir -p "$TEST_TMP/projects/2024-notes"
+assert_eq "2024-notes" "$(project_id_for_cwd "$TEST_TMP/projects/2024-notes")" "a live non-git numbered folder keeps its own name"
+assert_eq "acme" "$(project_id_for_cwd "/gone/cache/ai-harness/worktrees/issue-p-acme-1797258841-1")" "auto clone decoding still wins over the Orca rule"
 pass "stable project IDs"
 
 # workspace 모드: 여러 독립 git 저장소가 한 폴더에 있으면 라우팅 층만 만든다.

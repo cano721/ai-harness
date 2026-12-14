@@ -41,7 +41,7 @@ usage:
   harvest-auto.sh agent                                              # 자동 실행에 쓸 에이전트(claude|codex)
   harvest-auto.sh runs [--limit N]                                   # 최근 자동 실행 기록
   harvest-auto.sh notify                                             # 세션 시작 안내: 무인 실행이 로그인 만료로 멈췄는지
-  harvest-auto.sh prune-orphans [--apply]                            # 고아 batch 목록(--apply: 원본으로 합치거나 harvest-orphans/로 이동)
+  harvest-auto.sh prune-orphans [--apply]                            # 고아 batch 목록(--apply: 무인 clone·Orca worktree는 원본으로 합치고 나머지는 harvest-orphans/로 이동)
 EOF
   exit 2
 }
@@ -335,19 +335,49 @@ batch_marker_result() { # $1=marker $2=batch_id
   jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null || true
 }
 
-# 지워진 무인 작업 clone 세션의 batch를 원본 프로젝트 큐로 합친다. 세션 기록의 project를 고쳐 다시 기록하면
+# 지워진 cwd에서 나온 세션을 합칠 원본 프로젝트(NFC). 무인 작업 clone은 항상 본다.
+# $3=orca면 지워진 Orca 이슈 worktree(<repo>/<숫자>-<슬러그>)도 보되, project가 옛 휴리스틱 결과(leaf 이름 그대로)일 때만
+# 합친다 — git·harness로 얻은 이름은 덮지 않는다(#1192).
+orphan_merge_target() { # $1=cwd $2=현재 project $3=orca(선택)
+  local cwd="$1" project="$2" target="" leaf=""
+  [[ -n "$cwd" && ! -d "$cwd" ]] || return 1
+  if target="$(hm_auto_clone_project "$cwd")"; then
+    :
+  elif [[ "${3:-}" == "orca" ]] && target="$(hm_orca_worktree_project "$cwd")"; then
+    leaf="${cwd%/}"
+    leaf="${leaf##*/}"
+    [[ "$(hm_nfc "$project")" == "$(hm_nfc "$leaf")" ]] || return 1
+  else
+    return 1
+  fi
+  target="$(hm_nfc "$target")"
+  [[ -n "$target" && "$target" != "$project" ]] || return 1
+  printf '%s\n' "$target"
+}
+
+# batch 첫 세션 기록의 cwd(없으면 빈 출력).
+batch_first_cwd() { # $1=batch_file
+  local ev="" cwd=""
+  while IFS= read -r ev; do
+    [[ -n "$ev" ]] || continue
+    [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
+    [[ -f "$ev" ]] || continue
+    cwd="$(jq -r 'select(.kind=="session" and (.cwd // "") != "") | .cwd' "$ev" 2>/dev/null | head -n 1)"
+    [[ -z "$cwd" ]] || { printf '%s\n' "$cwd"; return 0; }
+  done <<<"$(jq -r '.event_files[]?' "$1" 2>/dev/null)"
+}
+
+# 지워진 작업 경로 세션의 batch를 원본 프로젝트 큐로 합친다. 세션 기록의 project를 고쳐 다시 기록하면
 # harvest-queue의 adopt_moved_session이 대기 세션을 옮기고 빈 batch를 해산한다(backfill relabel과 같은 경로).
-merge_orphan_batch() { # $1=batch_file → 원본으로 옮긴 세션이 있으면 0
-  local batch="$1" ev="" cwd="" old="" origin="" tmp="" moved=1
+# 기본은 무인 작업 clone만 합친다. $2=orca면 Orca 이슈 worktree도 합친다 — prune-orphans --apply만 쓴다.
+merge_orphan_batch() { # $1=batch_file $2=orca(선택) → 원본으로 옮긴 세션이 있으면 0
+  local batch="$1" mode="${2:-}" ev="" cwd="" old="" origin="" tmp="" moved=1
   while IFS= read -r ev; do
     [[ -n "$ev" ]] || continue
     [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
     [[ -f "$ev" ]] || continue
     IFS=$'\t' read -r old cwd <<<"$(jq -r 'select(.kind=="session" and (.project // "") != "" and (.cwd // "") != "") | [.project, .cwd] | @tsv' "$ev" 2>/dev/null | head -n 1)"
-    [[ -n "$cwd" && ! -d "$cwd" ]] || continue
-    origin="$(hm_auto_clone_project "$cwd")" || continue
-    origin="$(hm_nfc "$origin")"
-    [[ -n "$origin" && "$origin" != "$old" ]] || continue
+    origin="$(orphan_merge_target "$cwd" "$old" "$mode")" || continue
     tmp="$(mktemp "${ev%/*}/.relabel.XXXXXX")" || continue
     if jq -c --arg p "$origin" 'if has("project") then .project = $p else . end' "$ev" >"$tmp" 2>/dev/null; then
       touch -r "$ev" "$tmp"
@@ -912,6 +942,7 @@ command_run() {
 }
 
 # 쌓인 고아 batch(orphaned 표시, 또는 작업 경로가 없고 하네스 저장소도 못 찾는 batch)를 정리한다(#1053).
+# 원본으로 되돌릴 수 있는 batch는 무인 작업 clone과 지워진 Orca 이슈 worktree(project가 leaf 이름 그대로, #1192)다.
 # 기본은 목록만 출력하고 파일을 바꾸지 않는다. --apply면 원본으로 되돌릴 수 있는 batch는 합치고, 나머지는
 # batch와 대기 세션을 $HM_DATA_DIR/harvest-orphans/<큐 키>-<시각>/로 옮긴다(지우지 않는다). 큐 seen/에 orphaned
 # 기록을 남겨 backfill이 같은 세션을 다시 기록해도 batch가 되살아나지 않게 한다.
@@ -939,13 +970,10 @@ command_prune_orphans() {
       [[ -n "$origin" ]] || continue
       IFS=$'\t' read -r cwd src <<<"$origin"
       [[ ! -d "$cwd" ]] || continue
-      if target="$(hm_auto_clone_project "$cwd")"; then
-        target="$(hm_nfc "$target")"
-        [[ "$target" != "$project" ]] || target=""
-      else
-        target=""
-      fi
+    else
+      cwd="$(batch_first_cwd "$batch")"
     fi
+    target="$(orphan_merge_target "$cwd" "$project" orca)" || target=""
     found=$((found + 1))
     if [[ -n "$target" ]]; then
       printf '%s\t%s\tmerge:%s\t%s\n' "$qkey" "$project" "$target" "$cwd"
@@ -954,7 +982,7 @@ command_prune_orphans() {
     fi
     (( apply == 1 )) || continue
     if [[ -n "$target" ]]; then
-      merge_orphan_batch "$batch" || true
+      merge_orphan_batch "$batch" orca || true
       [[ -f "$batch" ]] || continue
     fi
     move_orphan_queue "$qdir" "$project" "$batch_id"
