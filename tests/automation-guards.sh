@@ -494,4 +494,57 @@ assert_eq "harness-delegations" "$(jq -r '.plugins[] | select(.source == "./mods
   "the marketplace lists the mod as its own optional plugin"
 pass "delegation mod and wait script share their screen patterns"
 
+# #924: 사용량 한도 휴지는 계정 단위다. 계정 자동 전환이 켜져 있고 쓸 계정이 남아 있으면 쉬지 않고,
+# 아니면 가장 최근 usage_limit 기록의 resets_at(없으면 at+hours)까지 쉰다.
+UB_DATA="$TEST_TMP/usage-backoff"
+mkdir -p "$UB_DATA"
+ub_check() { # [$1=hours] → rest|go
+  HARNESS_METRICS_DIR="$UB_DATA" HM_USAGE_BACKOFF_HOMES_CMD="cat $UB_DATA/homes.json" \
+    bash -c 'source "$1"; hm_in_usage_backoff "$2" && echo rest || echo go' _ "$ROOT/scripts/lib.sh" "${1:-5}"
+}
+ub_iso() { date -u -v"$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$2" +%Y-%m-%dT%H:%M:%SZ; } # $1=BSD 오프셋 $2=GNU 표현
+ub_rec() { # $1=kind $2=at [$3=resets_at] — 그 종류의 runs.jsonl에 usage_limit 기록 하나를 덧붙인다
+  mkdir -p "$UB_DATA/$1"
+  jq -cn --arg at "$2" --arg r "${3:-}" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"usage_limit"} + (if $r == "" then {} else {resets_at:$r} end)' >>"$UB_DATA/$1/runs.jsonl"
+}
+ub_clear() { rm -rf "$UB_DATA/harvest-auto" "$UB_DATA/autofix" "$UB_DATA/issue-auto"; }
+UB_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+UB_USABLE='[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":false,"usage":20}]'
+# C1: 켜짐 + 쓸 계정 → 기록 종류와 상관없이 go
+printf '{"enabled":true}\n' >"$UB_DATA/account-switch.json"
+printf '%s\n' "$UB_USABLE" >"$UB_DATA/homes.json"
+for kind in harvest-auto autofix issue-auto; do
+  ub_clear; ub_rec "$kind" "$UB_NOW"
+  assert_eq "go" "$(ub_check)" "C1 a usage limit in $kind does not rest while another account is usable"
+done
+# C2: 꺼짐·파일 없음·계정 하나·쓸 계정 없음·usage가 숫자가 아님 → rest
+ub_clear; ub_rec issue-auto "$UB_NOW"
+printf '{"enabled":false}\n' >"$UB_DATA/account-switch.json"
+assert_eq "rest" "$(ub_check)" "C2 switching off rests"
+rm -f "$UB_DATA/account-switch.json"
+assert_eq "rest" "$(ub_check)" "C2 no switch settings rests"
+printf '{"enabled":true}\n' >"$UB_DATA/account-switch.json"
+for homes in '[{"home":"/tmp/b","usage":20}]' \
+  '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","usage":150}]' \
+  '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":true,"usage":20}]' \
+  '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","usage":"20"}]' 'not json'; do
+  printf '%s\n' "$homes" >"$UB_DATA/homes.json"
+  assert_eq "rest" "$(ub_check)" "C2 no usable account rests: $homes"
+done
+# C3: 쓸 계정이 없을 때 리셋 시각
+ub_clear; ub_rec harvest-auto "$UB_NOW" "$(ub_iso -1M '1 minute ago')"
+assert_eq "go" "$(ub_check)" "C3 a past resets_at ends the rest"
+ub_clear; ub_rec autofix "$(ub_iso -6H '6 hours ago')" "$(ub_iso +1H '1 hour')"
+assert_eq "rest" "$(ub_check)" "C3 a future resets_at rests past the fixed hours"
+ub_clear; ub_rec issue-auto "$(ub_iso -2H '2 hours ago')"; ub_rec autofix "$(ub_iso -1H '1 hour ago')" "$(ub_iso -1M '1 minute ago')"
+assert_eq "go" "$(ub_check)" "C3 the latest record's past resets_at wins over an older record"
+ub_clear; ub_rec issue-auto "$(ub_iso -1H '1 hour ago')" "garbage"
+assert_eq "rest" "$(ub_check)" "C3 an unreadable resets_at falls back to at+hours"
+ub_clear; ub_rec issue-auto "$(ub_iso -6H '6 hours ago')"
+assert_eq "go" "$(ub_check)" "C3 without resets_at the record older than hours does not rest"
+ub_clear; ub_rec issue-auto "$(ub_iso -1H '1 hour ago')" "$(ub_iso +300H '300 hours')"
+assert_eq "go" "$(ub_check 0)" "C3 hours=0 turns the backoff off"
+assert_eq "rest" "$(ub_check)" "C3 a resets_at past the 192h cap falls back to at+hours"
+pass "#924 usage backoff is per account and follows the recorded reset time"
+
 finish_tests

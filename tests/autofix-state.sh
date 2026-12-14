@@ -434,4 +434,29 @@ assert_eq "false" "$(jq '.signatures["fu:4"] | has("followups")' "$AF_DATA/autof
 af_state 'del(.signatures["fu:1"], .signatures["fu:2"], .signatures["fu:3"], .signatures["fu:4"])'
 pass "#729 AC4: the headless result's followups file is stored in the signature state and shown by status"
 
+# C5(#924): 사용량 한도 기록이 있어도 계정 자동 전환이 켜져 있고 쓸 계정이 있으면 autofix sweep이 쉬지 않는다. 없으면 usage_backoff로 건너뛴다.
+AF_SAVED_STATE="$(<"$AF_DATA/autofix/p-af-svc/state.json")"
+cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved"
+mkdir -p "$AF_DATA/harvest-auto"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",outcome:"failed",reason:"usage_limit"}' >"$AF_DATA/harvest-auto/runs.jsonl"
+printf '{"enabled":true}\n' >"$AF_DATA/account-switch.json"
+printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":false,"usage":20}]\n' >"$AF_STUB/homes.json"
+af_state 'del(.signatures["sentry:101"])'
+AF_BEFORE="$(<"$AF_STUB/agent-count")"
+HM_USAGE_BACKOFF_HOMES_CMD="cat $AF_STUB/homes.json" af_auto sweep
+assert_eq "$((AF_BEFORE + 1))|0" "$(<"$AF_STUB/agent-count")|$(jq -s '[.[] | select(.reason == "usage_backoff")] | length' "$AF_DATA/autofix/runs.jsonl")" \
+  "C5 a usable account keeps the autofix sweep going"
+printf '%s\n' "$AF_SAVED_STATE" >"$AF_DATA/autofix/p-af-svc/state.json"
+cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
+af_state 'del(.signatures["sentry:101"])'
+printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":true,"usage":20}]\n' >"$AF_STUB/homes.json"
+AF_BEFORE="$(<"$AF_STUB/agent-count")"
+HM_USAGE_BACKOFF_HOMES_CMD="cat $AF_STUB/homes.json" af_auto sweep
+assert_eq "$AF_BEFORE|usage_backoff" "$(<"$AF_STUB/agent-count")|$(jq -sr 'last | .reason' "$AF_DATA/autofix/runs.jsonl")" \
+  "C5 no usable account still skips with usage_backoff"
+printf '%s\n' "$AF_SAVED_STATE" >"$AF_DATA/autofix/p-af-svc/state.json"
+cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
+rm -f "$AF_DATA/harvest-auto/runs.jsonl" "$AF_DATA/account-switch.json" "$AF_STUB/homes.json"
+pass "#924 autofix usage backoff follows usable accounts"
+
 finish_tests
