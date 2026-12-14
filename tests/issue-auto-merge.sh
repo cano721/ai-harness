@@ -412,4 +412,30 @@ for IA_REPLY in 'auto_merge_review_pending independent_review_error:usage_limit'
 done
 pass "IA-M3 only auto_merge_queued triggers the immediate sweep"
 
+# IA-W(#1183) 독립 리뷰가 사용량 한도로 대기 중이면 status의 merging 항목에 review_wait {reason, since, resets_at}를 내보인다.
+# 값은 그 PR의 auto-merge 대기열 파일에서 읽고 resets_at은 모르면 null이다. 한도 대기가 아니면 필드를 내지 않고, 빈·깨진 대기열 파일이 있어도 status는 실패하지 않는다.
+ia_queued 190 'HM_ISSUE_AUTO_MERGE=1'
+ia_wait_entry() { # jq 객체 식 — 대기열 파일을 새로 쓴다
+  mkdir -p "$IA_DATA/auto-merge"/pending
+  jq -cn --arg pr "$IA_PR" "{project:\"acme\",scope:\"issue\",pr:\$pr,head:\"abc\",at:\"2026-12-01T00:00:00Z\"} + ($1)" >"$(ia_am_pfile)"
+}
+ia_wait_field() { ia status | jq -c --arg k "acme#190" '.merging[] | select(.key == $k) | if has("review_wait") then .review_wait else "none" end'; }
+ia_wait_entry '{review_pending:true,review_retries:0,review_error:"usage_limit",review_at:"2026-12-01T00:00:00Z",review_limit_since:"2026-12-01T00:00:00Z",review_reset_at:"2026-12-02T03:00:00Z"}'
+assert_eq '{"reason":"usage_limit","resets_at":"2026-12-02T03:00:00Z","since":"2026-12-01T00:00:00Z"}' "$(ia_wait_field | jq -cS .)" "a usage-limit wait shows its reason, first limit time and reset time in status"
+assert_eq "merge-queued" "$(ia_rec 190 .status)" "reading the wait keeps the record merge-queued"
+ia_wait_entry '{review_pending:true,review_retries:0,review_error:"usage_limit",review_at:"2026-12-01T00:00:00Z",review_limit_since:"2026-12-01T00:00:00Z"}'
+assert_eq '{"reason":"usage_limit","resets_at":null,"since":"2026-12-01T00:00:00Z"}' "$(ia_wait_field | jq -cS .)" "an unknown reset time is null"
+ia_wait_entry '{review_pending:true,review_retries:1,review_error:"error",review_at:"2026-12-01T00:00:00Z"}'
+assert_eq '"none"' "$(ia_wait_field)" "a wait for another error cause shows no review_wait"
+ia_wait_entry '{diff_key:"k"}'
+assert_eq '"none"' "$(ia_wait_field)" "a plainly queued PR shows no review_wait"
+: >"$(ia_am_pfile)"
+rc=0; st="$(ia status 2>/dev/null)" || rc=$?
+assert_eq "0|none" "$rc|$(jq -c --arg k "acme#190" '.merging[] | select(.key == $k) | if has("review_wait") then .review_wait else "none" end' <<<"$st" | tr -d '"')" "an empty queue file does not fail status"
+printf '{broken' >"$(ia_am_pfile)"
+rc=0; st="$(ia status 2>/dev/null)" || rc=$?
+assert_eq "0|none" "$rc|$(jq -c --arg k "acme#190" '.merging[] | select(.key == $k) | if has("review_wait") then .review_wait else "none" end' <<<"$st" | tr -d '"')" "a broken queue file does not fail status"
+assert_eq "merge-queued" "$(ia_rec 190 .status)" "the record stays merge-queued with an unreadable queue file"
+pass "IA-W status shows the usage-limit wait of a merge-queued PR"
+
 finish_tests

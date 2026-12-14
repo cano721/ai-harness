@@ -775,6 +775,7 @@ gate_reason_class() { # $1=reason
 gate_reason_hint() { # $1=reason → 사람이 볼 것 한 줄
   case "$1" in
     ci_failed:rerun_*) echo "원격 CI 실패 job을 자동으로 다시 실행했지만 통과를 확인하지 못했습니다(${1#ci_failed:rerun_}: limit 상한 도달·failed 다시 실패·timeout 대기 초과·unavailable 다시 실행 불가). CI 로그를 확인하세요."; return 0 ;;
+    independent_review_error:usage_limit) echo "독립 리뷰가 사용량 한도에 막혀 판정을 내지 못했습니다(사용량 한도 대기 상한 초과). PR diff를 직접 리뷰하세요."; return 0 ;;
   esac
   case "$(gate_reason_class "$1")" in
     protected_path) echo "보호 경로(${1#protected_path:}) 변경은 자동으로 병합하지 않습니다. 그 변경이 의도된 것인지 확인하세요." ;;
@@ -2611,6 +2612,16 @@ sources_json() {
   printf '%s' "$out" | jq -sc '.'
 }
 
+# 독립 리뷰가 사용량 한도로 대기 중인 PR(#1183): {<PR URL>: {reason, since, resets_at}}. 빈 파일·깨진 파일은 건너뛴다.
+review_waits_json() {
+  local f=""
+  for f in "$AM_PENDING_DIR"/*.json; do
+    [[ -s "$f" ]] || continue
+    jq -c 'objects | select(.review_pending == true and .review_error == "usage_limit")
+      | {(.pr | tostring): {reason: "usage_limit", since: (.review_limit_since // .review_at // .at), resets_at: .review_reset_at}}' "$f" 2>/dev/null
+  done | jq -sc 'add // {}'
+}
+
 command_status() {
   local st="" busy=false slots=0
   st="$(state_get)"
@@ -2618,7 +2629,7 @@ command_status() {
   slots="$(slot_pids | grep -c . || true)"
   (( ${slots:-0} == 0 )) || busy=true
   jq -cn --argjson cfg "$(config_show)" --argjson st "$st" --argjson today "$(started_today)" --argjson lock "$busy" --argjson slots "${slots:-0}" --argjson cost "$(cost_today)" \
-    --argjson sources "$(sources_json)" '
+    --argjson sources "$(sources_json)" --argjson waits "$(review_waits_json)" '
     def ref: {title, url} | with_entries(select((.value // "") != ""));
     def opt($k): if (.[$k] // null) == null or .[$k] == [] or .[$k] == "" then {} else {($k): .[$k]} end;
     ($st.issues // {} | to_entries | map({key} + .value)) as $all
@@ -2630,7 +2641,8 @@ command_status() {
        waiting: ($all | map(select(.status | IN("needs-review", "needs-decision", "needs-info")))
          | map({key, status, pr, run_id, clone} + ref + (if (.runner_dir // "") == "" then {} else {runner_dir} end)
            + (if (.resume_args // "") == "" then {} else {answer_pending: true} end))),
-       merging: ($all | map(select(.status | IN("merge-queued", "verifying"))) | map({key, status, pr, merge_commit})),
+       merging: ($all | map(select(.status | IN("merge-queued", "verifying")))
+         | map({key, status, pr, merge_commit} + ($waits[.pr // ""] | if . then {review_wait: .} else {} end))),
        duplicates: ($all | map(select((.dup_prs // []) | length >= 2)) | map({key, prs: .dup_prs} + ref)),
        counts: ($all | group_by(.status // "") | map({(.[0].status // "unknown"): length}) | add // {}),
        cursors: ($st.cursors // {})}'
