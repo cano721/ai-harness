@@ -1097,7 +1097,15 @@ state_set() { # jq-filter [jq args...]
     STATE_PENDING_ARGS=()
   fi
   # 분리 감시(watch-target-ci)도 같은 상태를 쓴다. 임시 파일을 프로세스마다 따로 둬 서로의 반쯤 쓴 파일을 옮기지 않게 한다.
-  jq "$@" "$filter" "$STATE" >"$STATE.tmp.$$" && mv "$STATE.tmp.$$" "$STATE"
+  # 필터가 empty·여러 값을 내거나 입력이 비어도 jq는 0으로 끝난다(#1178). 정확히 객체 하나일 때만 옮기고, 아니면 원본을 두고 멈춘다.
+  if jq "$@" "[($filter)] | if length == 1 and (.[0] | type) == \"object\" then .[0] else error(\"state_set: the filter did not produce exactly one JSON object\") end" \
+    "$STATE" >"$STATE.tmp.$$" && [[ -s "$STATE.tmp.$$" ]]; then
+    mv "$STATE.tmp.$$" "$STATE"
+  else
+    rm -f "$STATE.tmp.$$"
+    printf 'state_set: refused to replace %s with anything but one JSON object; the state was left unchanged\n' "$STATE" >&2
+    return 1
+  fi
 }
 # UTC 시각(#569): 쓸 때마다 date를 띄우지 않고, 처음 한 번 읽은 epoch에 셸의 SECONDS(같은 time() 시계의 정수 초)를 더해 계산한다.
 # 기준을 잡는 동안 초가 바뀌었으면 기준을 두지 않고 date를 그대로 부른다. SECONDS는 서브셸에서도 같은 기준으로 센다.
@@ -1126,9 +1134,15 @@ PAB_NODE=""
 PRODUCT_JSON=null
 if [[ "$CMD" != start && -f "$STATE" ]]; then
   # 권한 경계는 start가 남긴 state 값만 쓴다 — 이어 가는 명령에는 바꾸거나 끄는 길이 없다(#710).
-  run_fields="$(state_fields '(.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
+  # 비었거나 객체가 아닌 state.json(#1178)은 jq가 아무것도 내지 않거나 실패한다. feature로 읽지 않고 아무것도 바꾸지 않은 채 거부한다.
+  run_fields="$(state_fields '(if type != "object" then error("state is not a JSON object") else . end) | (.workflow // "feature"), .runtime, (.process.pid // ""), (.process.lstart // ""),
     (.process.child_pgid // ""), (.process.child_lstart // ""), (.policy.approval // "human"), .node, (.awaiting.node // ""), (.status // ""), (.issue.ref // ""),
-    (.policy.guard // null | tojson), (.pre_approval_bash.node // ""), (.policy.product // null | tojson)')"
+    (.policy.guard // null | tojson), (.pre_approval_bash.node // ""), (.policy.product // null | tojson)' 2>/dev/null)" || run_fields=""
+  if [[ -z "$run_fields" ]]; then
+    if [[ -s "$STATE" ]]; then run_bad="not a JSON object"; else run_bad="empty"; fi
+    printf 'run %s has an empty or invalid state.json (%s: %s); nothing was changed\n' "$RUN_ID" "$run_bad" "$STATE" >&2
+    exit 2
+  fi
   IFS=$'\037' read -r run_workflow RUN_RUNTIME run_pid run_lstart run_child_pgid run_child_lstart run_approval run_node run_awaiting run_status run_issue_ref GUARD_JSON PAB_NODE PRODUCT_JSON <<<"$run_fields"
   unset run_fields
   [[ -z "$WORKFLOW" || "$WORKFLOW" == "$run_workflow" ]] \
@@ -8312,7 +8326,10 @@ case "$CMD" in
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
         | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}
         | if $rissue == null then . else .request_issue = $rissue end
-        | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE"
+        | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE.tmp.$$"
+    # 시작 상태도 임시 파일에 쓰고 비어 있지 않을 때만 옮긴다(#1178). 위 jq는 객체 리터럴 하나만 낸다.
+    [[ -s "$STATE.tmp.$$" ]] || { rm -f "$STATE.tmp.$$"; printf 'start could not write the initial state for run %s; nothing was started\n' "$RUN_ID" >&2; exit 1; }
+    mv "$STATE.tmp.$$" "$STATE"
     [[ -z "$ISSUE_WARNING" ]] || log "$ISSUE_WARNING"
     [[ -z "$ISSUE_REF" ]] || issue_write set_state "$ISSUE_REF" working || true
     ;;

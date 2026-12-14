@@ -158,4 +158,43 @@ assert_eq "$other_before" "$(git -C "$DRIVER_TMP/other-wt" rev-parse HEAD)" "the
 assert_eq "" "$(git -C "$DRIVER_TMP/other-wt" status --porcelain)" "the other worktree is left clean"
 pass "release prepare does not move a release branch checked out in another worktree"
 
+# 6. 이어 가기는 그 런의 워크플로를 따른다(#1178 characterization): --workflow 없이 --run으로 이으면 state의 release를 쓰고,
+# 다른 워크플로를 지정하면 2로 거부하며 state.json 바이트를 바꾸지 않는다. 빈 state를 feature로 이어 가는 버그 수정이 이 동작을 깨지 않게 고정한다.
+rel_repo rel_resume_infer
+driver start --runtime codex --workflow release --version 1.2.0
+assert_eq "20:release" "$DRIVER_RC:$(run_state .workflow)" "the release run for the resume check waits for a person"
+REL_INFER_ID="$(basename "$(rel_run_dir)")"
+driver resume --run "$REL_INFER_ID"
+assert_contains "$DRIVER_OUT" "[release]" "resume --run without --workflow follows the saved workflow"
+[[ "$DRIVER_OUT" != *"[implement-feature]"* ]] || fail "resume --run without --workflow must not fall back to feature"
+assert_eq "release" "$(run_state .workflow)" "the run stays a release run after resume"
+cp "$(rel_run_dir)/state.json" "$DRIVER_TMP/state-before.json"
+driver resume --run "$REL_INFER_ID" --workflow feature
+assert_eq "2" "$DRIVER_RC" "resume --workflow feature on a release run is refused"
+assert_contains "$DRIVER_OUT" "release" "the refusal names the saved workflow"
+assert_contains "$DRIVER_OUT" "feature" "the refusal names the requested workflow"
+cmp -s "$DRIVER_TMP/state-before.json" "$(rel_run_dir)/state.json" || fail "a refused workflow mismatch leaves state.json byte-identical"
+pass "resume --run follows the saved workflow and refuses a different one without touching state"
+
+# 7. 비었거나 객체가 아닌 state.json(#1178): 이어 가기·상태·중단·포기·대기 모두 feature 기본값으로 읽지 않고 2로 거부하며 파일을 바꾸지 않는다.
+rel_repo rel_state_empty
+driver start --runtime codex --workflow release --version 1.2.0
+assert_eq "20:release" "$DRIVER_RC:$(run_state .workflow)" "the release run for the damaged-state check waits for a person"
+REL_BAD_DIR="$(rel_run_dir)"
+REL_BAD_ID="$(basename "$REL_BAD_DIR")"
+for rel_bad in empty array; do
+  for rel_cmd in resume status stop abandon wait; do
+    if [[ "$rel_bad" == empty ]]; then : >"$REL_BAD_DIR/state.json"; else printf '[]' >"$REL_BAD_DIR/state.json"; fi
+    if [[ "$rel_cmd" == wait ]]; then driver wait --run "$REL_BAD_ID" --timeout 1; else driver "$rel_cmd" --run "$REL_BAD_ID"; fi
+    assert_eq "2" "$DRIVER_RC" "$rel_cmd on a $rel_bad state.json is refused with exit 2"
+    [[ "$DRIVER_OUT" != *"[implement-feature]"* ]] || fail "$rel_cmd on a $rel_bad state.json must not run as feature (got: $DRIVER_OUT)"
+    if [[ "$rel_bad" == empty ]]; then
+      assert_eq "0" "$(wc -c <"$REL_BAD_DIR/state.json" | tr -d ' ')" "$rel_cmd leaves an empty state.json empty"
+    else
+      assert_eq "[]" "$(<"$REL_BAD_DIR/state.json")" "$rel_cmd leaves an array state.json as it was"
+    fi
+  done
+done
+pass "resume, status, stop, abandon, and wait refuse an empty or non-object state.json without changing it"
+
 finish_tests
