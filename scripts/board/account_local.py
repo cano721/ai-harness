@@ -10,6 +10,9 @@
 - usage/<id>.json: 상태 표시줄 기록기(scripts/account-local.sh record)가 남긴 rate_limits 사용량.
 - bin/claude: PATH shim(scripts/account-local.sh install). 있어야 계정 선택이 실제 실행에 반영된다.
 
+등록 때 계정 폴더 .claude.json에 'auto mode를 기본으로?' 권유 창 키를 넣는다(account_notice, #1103). 기존 파일의 다른 키는 지키고
+없으면 600으로 만든다. HM_ACCOUNT_SWITCH_AUTO_NOTICE=0이면 넣지 않고, 실패해도 등록은 유지한 채 결과의 notice_error로 알린다.
+
 로그인은 대행하지 않는다. 계정 폴더에 .credentials.json이 있거나 .claude.json에 oauthAccount가 있으면 로그인된 것으로 보고,
 아니면 `CLAUDE_CONFIG_DIR=<폴더> claude` 실행 뒤 /login 하라고 안내만 한다. 해제(unregister)는 목록에서만 빼고 폴더는 지우지 않는다.
 
@@ -166,7 +169,7 @@ def _check_name(name):
 
 
 def register(name, source=None, share_history=False, d=None):
-    """계정 폴더를 만들고 공유 항목을 링크한 뒤 목록에 넣는다. {account, home, linked, skipped}."""
+    """계정 폴더를 만들고 공유 항목을 링크한 뒤 목록에 넣는다. {account, home, linked, skipped, notice_error}."""
     name = _check_name(name)
     acct_id = slug(name)
     items = accounts(d)
@@ -191,7 +194,18 @@ def register(name, source=None, share_history=False, d=None):
     _save_accounts([*({k: a[k] for k in ("id", "label", "share_history", "created_at")} for a in items), entry], d)
     if current_id(d) not in {a["id"] for a in items}:
         select(acct_id, d)  # 현재 계정이 없으면 shim·기록기·자동 전환이 모두 멈추므로 첫 등록 계정을 현재로 둔다
-    return {"account": entry, "home": home, "linked": linked, "skipped": skipped}
+    return {"account": entry, "home": home, "linked": linked, "skipped": skipped, "notice_error": _fill_notice(home, d)}
+
+
+def _fill_notice(home, d=None):
+    """권유 창 키를 넣는다. 실패 사유(없으면 None) — 등록은 되돌리지 않는다."""
+    try:
+        import account_notice
+        if account_notice.auto_enabled(d):
+            account_notice.fill_paths([os.path.join(home, ".claude.json")])
+    except Exception as e:
+        return str(e) or e.__class__.__name__
+    return None
 
 
 def unregister(name, d=None):
@@ -259,6 +273,8 @@ def main(argv):
             print("등록함: %s (%s)" % (res["account"]["label"], res["home"]))
             for p in res["skipped"]:
                 print("건너뜀(이미 있음): %s" % p)
+            if res["notice_error"]:
+                print("경고: 'auto mode를 기본으로?' 권유 창 키를 넣지 못했습니다: %s" % res["notice_error"], file=sys.stderr)
             if not sign_in(res["home"])[0]:
                 _print_login(res["home"])
             return 0

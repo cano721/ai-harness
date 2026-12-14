@@ -33,10 +33,15 @@ def claude_settings_path():
 
 def targets(host=_UNSET, listing=_UNSET):
     """[(보일 경로, 실제 경로)] — 실제 경로가 같으면 처음 것만. 호스트는 있는데 계정 목록을 못 읽으면 None."""
+    return home_targets(claude_settings_path(), "settings.json", host, listing)
+
+
+def home_targets(first, name, host=_UNSET, listing=_UNSET):
+    """first와 계정 폴더마다 <home>/<name>의 [(보일 경로, 실제 경로)]. 폴더가 없는 계정은 뺀다. 목록을 못 읽으면 None."""
     if host is _UNSET:
         import account_host
         host = account_host.detect()
-    paths = [claude_settings_path()]
+    paths = [first]
     if host and getattr(host, "provider", None):
         if listing is _UNSET:
             listing = host.provider.list()
@@ -45,7 +50,11 @@ def targets(host=_UNSET, listing=_UNSET):
         for a in listing.get("accounts") or []:
             home = a.get("home")
             if isinstance(home, str) and home and os.path.isdir(home):
-                paths.append(os.path.join(home, "settings.json"))
+                paths.append(os.path.join(home, name))
+    return dedupe(paths)
+
+
+def dedupe(paths):
     out, seen = [], set()
     for p in paths:
         real = os.path.realpath(p)
@@ -69,18 +78,19 @@ def _style(text):
     return {"indent": indent, "separators": (",", ": "), "ensure_ascii": ensure_ascii}
 
 
-def _read(shown, real):
-    """{path, real, exists, data, text, error}. error는 사람이 읽을 사유."""
-    f = {"path": shown, "real": real, "exists": False, "data": None, "text": None, "error": None}
+def read_object(shown, real):
+    """{path, real, exists, data, text, sig, error}. 최상위가 객체가 아니면 error. sig는 읽은 시점의 (mtime_ns, size)."""
+    f = {"path": shown, "real": real, "exists": False, "data": None, "text": None, "sig": None, "error": None}
     try:
         with open(real, "rb") as fh:
+            st = os.fstat(fh.fileno())
             raw = fh.read()
     except FileNotFoundError:
         return f
     except OSError as e:
         f["error"] = f"{shown}을(를) 읽지 못했습니다: {e.strerror or e}"
         return f
-    f["exists"] = True
+    f["exists"], f["sig"] = True, (st.st_mtime_ns, st.st_size)
     try:
         f["text"] = raw.decode("utf-8")
         data = json.loads(f["text"])
@@ -89,10 +99,16 @@ def _read(shown, real):
         return f
     if not isinstance(data, dict):
         f["error"] = f"{shown}의 최상위가 객체가 아닙니다."
-    elif "env" in data and not isinstance(data["env"], dict):
-        f["error"] = f"{shown}의 env가 객체가 아닙니다."
     else:
         f["data"] = data
+    return f
+
+
+def _read(shown, real):
+    """read_object에 env가 객체인지 검사를 더한다."""
+    f = read_object(shown, real)
+    if f["data"] is not None and "env" in f["data"] and not isinstance(f["data"]["env"], dict):
+        f["data"], f["error"] = None, f"{shown}의 env가 객체가 아닙니다."
     return f
 
 
@@ -101,7 +117,8 @@ def _is_on(f):
     return isinstance(env, dict) and env.get(KEY) == ON
 
 
-def _write(f, data):
+def _write(f, data, before_replace=None):
+    """형식을 지켜 임시 파일 → os.replace로 쓴다. before_replace()가 False면 바꾸지 않고 False를 돌려준다."""
     real = f["real"]
     if f["exists"]:
         style = _style(f["text"])
@@ -117,6 +134,9 @@ def _write(f, data):
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        if before_replace is not None and not before_replace():
+            os.unlink(tmp)
+            return False
         os.replace(tmp, real)
     except BaseException:
         try:
@@ -124,6 +144,7 @@ def _write(f, data):
         except OSError:
             pass
         raise
+    return True
 
 
 def collect(host=_UNSET, listing=_UNSET):

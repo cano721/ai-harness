@@ -416,6 +416,7 @@ python3 $ROOT/scripts/board/account_switch.py detect    # {"supported": true|fal
   ```
 - "아니오"면 켜지 않고, 자동 전환 뒤 뜨는 창은 확인 창 감시가 계속 처리한다고(같은 조직일 때만 복사 후 계속을 고름) 안내한다.
 - 되돌리기: `python3 $ROOT/scripts/board/account_switch.py dialog off`(값이 `1`인 이 키만 지움) 또는 보드 하네스 설정 → 개인의 '다른 계정 세션 확인 창 끄기'를 끈다. 상태는 `dialog status`로 본다.
+- 'auto mode를 기본으로?' 권유 창 키(#1103)는 묻지 않는다 — 자동 전환이 켜지면 실행기가 `.claude.json`마다 넣는다(기본 권한 모드는 그대로). 끄기는 `HM_ACCOUNT_SWITCH_AUTO_NOTICE=0`, 되돌리기는 `account_switch.py notice off`.
 
 Orca가 없는 사용자가 계정 여러 개를 쓰고 싶다고 먼저 말한 경우에만 자체 계정 제공자를 안내한다: `bash $ROOT/scripts/account-local.sh install`(셸 rc에 PATH 블록을 더하고 `statusLine`을 사용량 기록기로 감싸므로 **사용자가 직접 실행하게 하고 대신 실행하지 않는다**), 그다음 보드 하네스 설정 → 개인에서 계정 등록, 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더> claude` 뒤 `/login`. 제거는 `account-local.sh uninstall`. 상세는 `docs/configuration.md#account-local`.
 

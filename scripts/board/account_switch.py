@@ -8,6 +8,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
 `homes --pin-path <저장소>`는 그 경로가 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 낸다.
 `python3 account_switch.py dialog on|off|status`는 '다른 계정 세션' 확인 창 끄기 키를 넣고 빼거나 상태 JSON을 낸다(account_dialog.py, #1046).
+`python3 account_switch.py notice on|off|status`는 'auto mode를 기본으로?' 권유 창을 본 것으로 표시하는 .claude.json 키를 넣고 빼거나
+상태 JSON을 낸다(account_notice.py, #1103).
 
 - 호스트 CLI는 부르지 않는다. 계정·세션은 account_host의 인터페이스(AccountProvider·SessionController)로만 다룬다 — 지금 구현은
   Orca(account_host_orca.py)와 자체 계정 제공자(account_host_local.py, #780). 지원 호스트가 없으면 조용히 exit 0. 사용량을 모르는 계정은 전환
@@ -40,6 +42,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
 - 전환 뒤 위임 세션 옮기기(#1055): 자동·직접 전환이면 account_bg_move.py를 분리해 띄워 다른 계정에 남은 `--bg` 위임 세션의 러너를
   stop → 현재 계정 세션으로 resume하게 한다. 재개 토글과 무관하고, HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다.
+- 권유 창 막기(#1103): 계정 목록을 읽은 직후, 전환 판단보다 먼저 ~/.claude.json과 계정 폴더마다 .claude.json에 권유 창 키를 채운다
+  (account_notice.apply). 새로 생긴 계정 폴더도 다음 실행에 채워진다. HM_ACCOUNT_SWITCH_AUTO_NOTICE=0이면 하지 않고, 실패해도 전환은 이어 간다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
 """
 import json, os, re, subprocess, sys, tempfile, time, uuid
@@ -51,6 +55,7 @@ import platform_compat as hplatform  # noqa: E402
 import asks  # noqa: E402
 import account_host  # noqa: E402
 import account_dialog  # noqa: E402
+import account_notice  # noqa: E402
 import session_state  # noqa: E402
 
 DEFER_LIMIT = 30 * 60      # 처음 미룬 뒤 이만큼 지나면 busy 세션이 있어도 전환한다(고정 상한)
@@ -688,6 +693,7 @@ def _run_locked(cfg, host, d, now):
     if listing is None:
         return 0
     accounts, active = listing["accounts"], listing["active"]
+    fill_notice(host, listing, d)
     pin_rows = []
     try:
         import account_pin
@@ -769,6 +775,18 @@ def _run_locked(cfg, host, d, now):
         sid = st["switch_id"] if switched or watch else uuid.uuid4().hex[:12]
         spawn_bg_move(sid, to.get("home") if to else None, _bg_homes(cfg, accounts, host), d)
     return 0
+
+
+def fill_notice(host, listing, d=None):
+    """권유 창 키 채우기(#1103). 실패는 stderr(LaunchAgent 로그)에만 남기고 전환은 이어 간다."""
+    if not account_notice.auto_enabled(d):
+        return
+    try:
+        account_notice.apply(True, host, listing)
+    except account_notice.NoticeError as e:
+        print(f"권유 창 키를 넣지 못했습니다: {e}", file=sys.stderr)
+    except Exception as e:  # 플래그 실패가 전환을 막지 않게 한다
+        print(f"권유 창 키를 넣지 못했습니다({account_notice.claude_json_path()} 등): {e}", file=sys.stderr)
 
 
 def _move_bg_on(d=None):
@@ -963,12 +981,35 @@ def dialog_main(args):
     return 0
 
 
+def notice_main(args):
+    """`notice on|off|status` — 사용법 오류 2, 대상을 읽지 못하거나 깨진 파일·쓰기 실패가 있으면 1."""
+    if len(args) != 1 or args[0] not in ("on", "off", "status"):
+        return None
+    if args[0] == "status":
+        v = account_notice.collect()
+        print(json.dumps(v, ensure_ascii=False))
+        return 1 if v["error"] else 0
+    try:
+        changed = account_notice.apply(args[0] == "on")
+    except account_notice.NoticeError as e:
+        print(str(e), file=sys.stderr)
+        if e.changed:
+            print(json.dumps({"changed": e.changed}, ensure_ascii=False))
+        return 1
+    except OSError as e:
+        print(f".claude.json을 쓰지 못했습니다: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"changed": changed}, ensure_ascii=False))
+    return 0
+
+
 def main(argv):
-    if argv[:1] == ["dialog"]:
-        rc = dialog_main(argv[1:])
-        if rc is not None:
-            return rc
-        argv = ["?"]
+    for name, fn in (("dialog", dialog_main), ("notice", notice_main)):
+        if argv[:1] == [name]:
+            rc = fn(argv[1:])
+            if rc is not None:
+                return rc
+            argv = ["?"]
     if argv[:1] == ["detect"]:
         print(json.dumps(account_host.describe(), ensure_ascii=False))
         return 0
@@ -976,7 +1017,7 @@ def main(argv):
         print(json.dumps(homes(pin_paths=argv[2::2]), ensure_ascii=False))
         return 0
     if argv:
-        print("사용법: account_switch.py [detect|homes|dialog on|off|status] · homes [--pin-path <경로>]...", file=sys.stderr)
+        print("사용법: account_switch.py [detect|homes|dialog on|off|status|notice on|off|status] · homes [--pin-path <경로>]...", file=sys.stderr)
         return 2
     return run()
 
