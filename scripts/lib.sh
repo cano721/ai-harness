@@ -383,6 +383,45 @@ hm_auto_clone_project() { # $1=cwd
   printf '%s\n' "$project"
 }
 
+# 지워진 Orca 이슈 worktree(<x>/<repo>/<숫자>-<슬러그>)의 저장소 이름. 아니면 1(#1192).
+# 살아 있는 경로는 보지 않는다 — git 아닌 폴더(~/projects/2024-notes)가 부모 이름으로 바뀌지 않게.
+# 부모가 컨테이너(worktrees·workspaces·tmp)면 저장소 이름을 알 수 없어 판정하지 않는다.
+hm_orca_worktree_project() { # $1=cwd
+  local cwd="${1%/}" leaf="" parent=""
+  [[ "$cwd" == */* && ! -d "$cwd" ]] || return 1
+  leaf="${cwd##*/}"
+  parent="${cwd%/*}"
+  parent="${parent##*/}"
+  [[ "$leaf" =~ ^[0-9]+-.+$ && -n "$parent" ]] || return 1
+  [[ "$parent" =~ ^(worktrees|workspaces|tmp)$ ]] && return 1
+  printf '%s\n' "$parent"
+}
+
+# project_id_for_cwd가 cwd 자체(workspace.json·git 저장소)로 정하는 경우 0 — 경로 휴리스틱이면 1.
+hm_project_from_cwd() { # $1=cwd
+  local cwd="${1:-}" id=""
+  [[ -n "$cwd" ]] || return 1
+  if [[ -f "$cwd/.ai-harness/workspace.json" ]]; then
+    id="$(jq -r '.workspace_id // empty' "$cwd/.ai-harness/workspace.json" 2>/dev/null || true)"
+    [[ -n "$id" ]] && return 0
+  fi
+  [[ -d "$cwd" ]] && [[ -n "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)" ]]
+}
+
+# 다시 추출할 때 cwd가 사라졌으면, 살아 있을 때 cwd로 정해 둔(project_source=="cwd") project를 이어 쓴다(#1192).
+# 출처 표시가 없는 옛 이벤트는 보존하지 않는다 — 옛 휴리스틱 결과가 굳지 않게.
+hm_preserved_project() { # $1=이벤트 파일 이름 $2=cwd
+  local name="$1" cwd="$2" ev="" project=""
+  [[ -n "$name" && -n "$cwd" && ! -d "$cwd" ]] || return 1
+  ev="$HM_DATA_DIR/events/$name"
+  [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/$name"
+  [[ -f "$ev" ]] || return 1
+  project="$(jq -r --arg cwd "$cwd" 'select(.kind=="session" and .cwd==$cwd and .project_source=="cwd") | .project // empty' \
+    "$ev" 2>/dev/null | head -n 1 || true)"
+  [[ -n "$project" ]] || return 1
+  printf '%s\n' "$project"
+}
+
 # 개인 설정(~/.ai-harness/config)의 키만 바꾼다: 그 키의 기존 줄을 지우고 끝에 KEY="VALUE"를 단다(빈 값은 지우기만).
 # 다른 줄·주석·권한은 그대로 두고 임시 파일로 바꿔 쓴다 — 보드 settings.py write_user_config와 같은 규칙.
 # 값은 hm_load_config가 그대로 읽을 수 있어야 하므로 큰따옴표·줄바꿈을 받지 않는다.
@@ -645,6 +684,9 @@ project_id_for_cwd_raw() {
   elif [[ "$leaf" =~ ^${key_re}(-.+)?$ && -n "$parent" ]]; then
     # <repo>/NJ-290, <repo>/NJ-1866-embedding
     leaf="$parent"
+  elif project_id="$(hm_orca_worktree_project "$cwd")"; then
+    # 지워진 Orca 이슈 worktree: <repo>/1040-fix-thing (#1192)
+    leaf="$project_id"
   fi
   printf '%s\n' "$leaf"
 }

@@ -183,4 +183,36 @@ assert_eq "yes" "$(grep -rq orphaned "$ORPH_D4/harvest-queue/p-gone-a/seen" 2>/d
 assert_file "$ORPH_D4/harvest-queue/p-live-svc/analysis-batch.json"
 pass "prune-orphans lists by default and moves (never deletes) with --apply"
 
+# 지워진 Orca 이슈 worktree에서 옛 규칙으로 leaf 이름(p-1040-acme 큐)에 귀속된 batch는 prune-orphans로 확인한 뒤
+# --apply 때만 저장소 큐(p-acme)로 합친다. sweep은 자동으로 합치지 않고, git에서 얻은 이름은 덮지 않는다(#1192).
+ORPH_D5="$TEST_TMP/orph-d5"
+orph_batch "$ORPH_D5" "1040-acme" "oa" "$TEST_TMP/gone/acme/1040-acme" "2026-01-01T00:00:00Z"
+: >"$ORPH_OUT"
+orph_sweep "$ORPH_D5"
+assert_eq "orphaned" "$(jq -r '.result // empty' "$ORPH_D5/harvest-queue/p-1040-acme/auto-attempted-batch" 2>/dev/null)" "sweep marks an Orca-shaped batch orphaned instead of merging it"
+assert_file "$ORPH_D5/harvest-queue/p-1040-acme/analysis-batch.json"
+assert_eq "1040-acme" "$(jq -r '.project' "$ORPH_D5/events/claude-oa.jsonl")" "sweep does not rewrite the Orca-shaped session project"
+assert_not_file "$ORPH_D5/harvest-queue/p-acme/sessions/claude-oa.json"
+# 표시되지 않은 batch(다른 큐)와 git 이름 batch도 함께 둔다.
+orph_batch "$ORPH_D5" "2050-acme" "ob" "$TEST_TMP/gone/acme/2050-acme" "2026-01-02T00:00:00Z"
+orph_batch "$ORPH_D5" "acme-core" "oc" "$TEST_TMP/gone/shop/1040-x" "2026-01-03T00:00:00Z"
+ORPH_PRUNE5="$(env HARNESS_METRICS_DIR="$ORPH_D5" "$ROOT/scripts/harvest-auto.sh" prune-orphans 2>/dev/null)"
+assert_contains "$ORPH_PRUNE5" "$(printf 'p-1040-acme\t1040-acme\tmerge:acme\t%s' "$TEST_TMP/gone/acme/1040-acme")" "prune-orphans lists an orphaned Orca batch as merge:acme"
+assert_contains "$ORPH_PRUNE5" "$(printf 'p-2050-acme\t2050-acme\tmerge:acme\t')" "prune-orphans lists an unmarked Orca batch as merge:acme"
+assert_contains "$ORPH_PRUNE5" "$(printf 'p-acme-core\tacme-core\torphaned\t')" "a git-derived project name is not merged"
+ORPH_BEFORE5="$(tree_snapshot "$ORPH_D5")"
+env HARNESS_METRICS_DIR="$ORPH_D5" "$ROOT/scripts/harvest-auto.sh" prune-orphans >/dev/null 2>&1
+assert_eq "$ORPH_BEFORE5" "$(tree_snapshot "$ORPH_D5")" "prune-orphans without --apply leaves Orca batches untouched"
+env HARNESS_METRICS_DIR="$ORPH_D5" "$ROOT/scripts/harvest-auto.sh" prune-orphans --apply >/dev/null 2>&1
+for ORPH_SID in oa ob; do
+  assert_eq "acme" "$(jq -r '.project' "$ORPH_D5/events/claude-$ORPH_SID.jsonl")" "--apply rewrites the Orca session project to the repo ($ORPH_SID)"
+  assert_eq "yes" "$([[ -f "$ORPH_D5/harvest-queue/p-acme/sessions/claude-$ORPH_SID.json" || -f "$ORPH_D5/harvest-queue/p-acme/seen/claude-$ORPH_SID.json" ]] && echo yes || echo no)" "--apply moves the Orca session into the repo queue ($ORPH_SID)"
+done
+assert_not_file "$ORPH_D5/harvest-queue/p-1040-acme/analysis-batch.json"
+assert_not_file "$ORPH_D5/harvest-queue/p-2050-acme/analysis-batch.json"
+assert_eq "0" "$(find "$ORPH_D5/harvest-orphans" -path '*p-1040-acme-*' -o -path '*p-2050-acme-*' 2>/dev/null | wc -l | tr -d ' ')" "merged Orca batches are not moved to harvest-orphans/"
+assert_eq "acme-core" "$(jq -r '.project' "$ORPH_D5/events/claude-oc.jsonl")" "--apply keeps a git-derived project name"
+assert_eq "0" "$(wc -l <"$ORPH_OUT" | tr -d ' ')" "Orca batch handling never launches the agent"
+pass "prune-orphans merges deleted Orca worktree batches only with --apply"
+
 finish_tests

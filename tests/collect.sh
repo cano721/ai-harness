@@ -780,6 +780,42 @@ jq -cR 'fromjson? | if .type=="session_meta" then .payload.cwd="/gone/workspaces
 HARNESS_METRICS_DIR="$REPO_URL_DATA" "$ROOT/scripts/extract-codex.sh" "$REPO_URL_ROLLOUT"
 assert_eq "acme-agent" "$(jq -r 'select(.kind=="session") | .project' "$REPO_URL_DATA"/events/codex-*dddddddd*.jsonl)" "Codex extractor uses recorded repo URL"
 
+# 살아 있는 worktree에서 harness.json으로 정한 project는 worktree가 지워진 뒤 다시 추출해도 남는다(#1192).
+SRC_WT="$TEST_TMP/ws/shop/1040-fix-thing"
+mkdir -p "${SRC_WT%/*}"
+make_repo "$SRC_WT"
+mkdir -p "$SRC_WT/.ai-harness"
+jq -n '{project_id:"acme-core"}' >"$SRC_WT/.ai-harness/harness.json"
+SRC_DATA="$TEST_TMP/src-data"
+SRC_CLAUDE="$TEST_TMP/src-claude/eeeeeeee-1192-4000-8000-000000000001.jsonl"
+SRC_ROLLOUT="$TEST_TMP/src-codex/rollout-2026-07-29T12-00-00-eeeeeeee-1192-4000-8000-000000000002.jsonl"
+mkdir -p "${SRC_CLAUDE%/*}" "${SRC_ROLLOUT%/*}"
+jq -cn --arg cwd "$SRC_WT" '{type:"user",uuid:"u1",cwd:$cwd,timestamp:"2026-07-29T00:00:00Z",message:{content:"hello"}}' >"$SRC_CLAUDE"
+jq -cR --arg cwd "$SRC_WT" 'fromjson? | if .type=="session_meta" then .payload.cwd=$cwd | del(.payload.git) else . end' \
+  "$CODEX_FIXTURE" >"$SRC_ROLLOUT"
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-claude.sh" "$SRC_CLAUDE"
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-codex.sh" "$SRC_ROLLOUT"
+SRC_CLAUDE_EV="$SRC_DATA/events/claude-eeeeeeee-1192-4000-8000-000000000001.jsonl"
+SRC_CODEX_EV="$SRC_DATA/events/codex-2026-07-29T12-00-00-eeeeeeee-1192-4000-8000-000000000002.jsonl"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CLAUDE_EV")" "Claude session records a cwd-derived project source"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CODEX_EV")" "Codex session records a cwd-derived project source"
+find "$SRC_WT" -depth -delete
+touch "$SRC_CLAUDE" "$SRC_ROLLOUT"
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-claude.sh" "$SRC_CLAUDE"
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-codex.sh" "$SRC_ROLLOUT"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CLAUDE_EV")" "Claude re-extract keeps the cwd-derived project after the worktree is gone"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CODEX_EV")" "Codex re-extract keeps the cwd-derived project after the worktree is gone"
+# 출처 표시가 없는 옛 이벤트는 보존하지 않고 새 규칙으로 다시 판정한다.
+for SRC_EV in "$SRC_CLAUDE_EV" "$SRC_CODEX_EV"; do
+  jq -c 'if .kind=="session" then .project="1040-fix-thing" | del(.project_source) else . end' "$SRC_EV" >"$SRC_EV.tmp"
+  mv "$SRC_EV.tmp" "$SRC_EV"
+done
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-claude.sh" "$SRC_CLAUDE"
+HARNESS_METRICS_DIR="$SRC_DATA" "$ROOT/scripts/extract-codex.sh" "$SRC_ROLLOUT"
+assert_eq "shop null" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CLAUDE_EV")" "Claude re-extract of an old event uses the new path rule"
+assert_eq "shop null" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CODEX_EV")" "Codex re-extract of an old event uses the new path rule"
+pass "cwd-derived project survives a deleted worktree"
+
 # 프로젝트 ID가 바뀐 재추출 세션은 이전 큐의 검토 상태를 이어받는다.
 MOVE_DATA="$TEST_TMP/move-data"
 HARNESS_METRICS_DIR="$MOVE_DATA" "$ROOT/scripts/extract-claude.sh" "$CLAUDE_FIXTURE" "user_exit"
