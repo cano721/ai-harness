@@ -26,9 +26,12 @@ DB="$IA_STUB/issues.json"
 # 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. ia_reset은 lock을 잡고 DB를 비운다(60초 넘게
 # 못 잡으면 지운다) — 앞 테스트의 늦은 쓰기가 비운 DB를 옛 내용으로 덮지 않게. 60초 넘게 못 잡은 쓰기는 실패로 끝난다.
 ia_db_lock() {
-  local i=0
-  until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done
-  IA_DB_TOKEN="$$.$RANDOM$RANDOM"; printf '%s\n' "$IA_DB_TOKEN" >"$IA_STUB/issues.lock/owner"
+  local i=0 tok="$$.$RANDOM$RANDOM"
+  # uutils mkdir(Ubuntu 26.04 기본)는 확인 후 생성이라 경합에서 진 호출도 성공한다(#1179). mkdir 성공만으로 소유로 보지 않고 owner 파일 배타 생성(noclobber)을 이긴 쪽만 소유자로 본다.
+  until mkdir "$IA_STUB/issues.lock" 2>/dev/null && (set -C; printf '%s\n' "$tok" >"$IA_STUB/issues.lock/owner") 2>/dev/null; do
+    i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01
+  done
+  IA_DB_TOKEN="$tok"
 }
 ia_db_unlock() { # 자기가 잡은 lock만 푼다 — ia_reset이 지운 뒤 다른 쪽이 다시 잡은 lock을 앞 테스트의 늦은 gh가 풀면 쓰기가 겹친다
   local o=""; IFS= read -r o <"$IA_STUB/issues.lock/owner" 2>/dev/null || true
@@ -261,9 +264,12 @@ ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
 # 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. ia_reset은 lock을 잡고 DB를 비운다(60초 넘게
 # 못 잡으면 지운다) — 앞 테스트의 늦은 쓰기가 비운 DB를 옛 내용으로 덮지 않게. 60초 넘게 못 잡은 쓰기는 실패로 끝난다.
 ia_db_lock() {
-  local i=0
-  until mkdir "$IA_STUB/issues.lock" 2>/dev/null; do i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01; done
-  IA_DB_TOKEN="$$.$RANDOM$RANDOM"; printf '%s\n' "$IA_DB_TOKEN" >"$IA_STUB/issues.lock/owner"
+  local i=0 tok="$$.$RANDOM$RANDOM"
+  # uutils mkdir(Ubuntu 26.04 기본)는 확인 후 생성이라 경합에서 진 호출도 성공한다(#1179). mkdir 성공만으로 소유로 보지 않고 owner 파일 배타 생성(noclobber)을 이긴 쪽만 소유자로 본다.
+  until mkdir "$IA_STUB/issues.lock" 2>/dev/null && (set -C; printf '%s\n' "$tok" >"$IA_STUB/issues.lock/owner") 2>/dev/null; do
+    i=$((i + 1)); (( i < 6000 )) || { echo "fake issue DB lock held over 60s" >&2; return 1; }; sleep 0.01
+  done
+  IA_DB_TOKEN="$tok"
 }
 ia_db_unlock() { # 자기가 잡은 lock만 푼다 — ia_reset이 지운 뒤 다른 쪽이 다시 잡은 lock을 앞 테스트의 늦은 gh가 풀면 쓰기가 겹친다
   local o=""; IFS= read -r o <"$IA_STUB/issues.lock/owner" 2>/dev/null || true
@@ -271,12 +277,21 @@ ia_db_unlock() { # 자기가 잡은 lock만 푼다 — ia_reset이 지운 뒤 �
   rm -f "$IA_STUB/issues.lock/owner"; rmdir "$IA_STUB/issues.lock" 2>/dev/null || true
 }
 ia_issue() { # $1=번호 $2=작성자 $3=라벨(쉼표) $4=본문 [$5=updatedAt]
+  local rc=0
   ia_db_lock || return 1
   jq --argjson n "$1" --arg a "$2" --arg l "$3" --arg b "$4" --arg u "${5:-2026-11-02T00:00:00Z}" \
     '. + [{number:$n, url:"https://github.com/acme/svc/issues/\($n)", title:"issue \($n)", body:$b,
       labels:([$l | splits(",") | select(. != "")] | map({name:.})), author:{login:$a}, state:"OPEN", createdAt:$u, updatedAt:$u}]' \
-    "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+    "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json" || rc=$?
+  ia_db_unlock # jq·mv 실패를 unlock의 0이 가리지 않게 한다(#1179)
+  return "$rc"
+}
+ia_db_write() { # $@=jq 인자 — issues.json을 lock 안에서 jq 결과로 바꾼다(ia_issue·ia_edit_issue로 못 쓰는 DB 통째 쓰기·이슈 여러 곳 쓰기용)
+  local rc=0
+  ia_db_lock || return 1
+  jq "$@" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json" || rc=$?
   ia_db_unlock
+  return "$rc"
 }
 ia_labels() { jq -c --arg n "$1" '[.[] | select((.number | tostring) == $n) | .labels[].name | select(startswith("harness:"))]' "$IA_STUB/issues.json"; }
 ia_rec() { jq -r --arg k "acme#$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
@@ -286,10 +301,12 @@ ia_source() { # 개인 로컬 이슈 소스 설정 = 기본(github acme/svc) + $
   jq -cn --argjson x "$1" '{source:"github", repo:"acme/svc"} + $x' >"$IA_DATA/issues/acme.json"
 }
 ia_edit_issue() { # $1=번호 $2=jq 식(이슈 객체에 적용) — 라벨·상태·updatedAt 바꾸기
+  local rc=0
   ia_db_lock || return 1
   jq --arg n "$1" "map(if (.number | tostring) == \$n then ($2) else . end)" "$IA_STUB/issues.json" >"$IA_STUB/issues.tmp" \
-    && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json"
+    && mv "$IA_STUB/issues.tmp" "$IA_STUB/issues.json" || rc=$?
   ia_db_unlock
+  return "$rc"
 }
 ia_pr() { # $1=PR URL $2=상태(OPEN|MERGED|CLOSED) [$3=head 브랜치] — prs.json의 그 PR 항목을 정한다
   jq --arg u "$1" --arg s "$2" --arg h "${3:-}" '.[$u] = {state:$s, head:$h}' "$IA_STUB/prs.json" >"$IA_STUB/prs.tmp" && mv "$IA_STUB/prs.tmp" "$IA_STUB/prs.json"
