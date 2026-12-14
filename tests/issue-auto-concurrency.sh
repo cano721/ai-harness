@@ -325,16 +325,38 @@ assert_eq 2 "$(ev_count started)" "chain_next does not start the queue during th
 assert_eq 'failed|queued|queued' "$(ia_rec 541 .status)|$(ia_rec 543 .status)|$(ia_rec 544 .status)" "the chain leaves the queue alone"
 pass "issue-auto holds the queue across slots while the login is expired"
 
+# 가짜 이슈 DB 유실 진단(#1179): 있어야 할 번호($@)가 issues.json에 없을 때만 사라진 번호·$TEST_TMP 프로세스·gh.log 꼬리를 stderr로 낸다.
+# 일치하는 프로세스·gh.log가 없거나 DB가 깨져 있어도 set -e·pipefail로 죽지 않는다.
+ia_db_diag() {
+  local have="" n="" missing=""
+  have="$(jq -r '.[].number' "$IA_STUB/issues.json" 2>/dev/null)" || have=""
+  for n in "$@"; do
+    [[ $'\n'"$have"$'\n' == *$'\n'"$n"$'\n'* ]] || missing="$missing $n"
+  done
+  [[ -n "$missing" ]] || return 0
+  {
+    printf '# lost issue numbers:%s\n' "$missing"
+    printf '# --- processes under %s\n' "$TEST_TMP"
+    # shellcheck disable=SC2009  # pgrep -f는 BSD·GNU 출력 형식이 달라 ps를 쓴다
+    { ps -axo pid,ppid,command 2>/dev/null | grep -F "$TEST_TMP" | grep -vF 'grep -F' | sed 's/^/# /'; } || true
+    printf '# --- gh.log tail\n'
+    { tail -n 20 "$IA_STUB/gh.log" 2>/dev/null | sed 's/^/# /'; } || true
+  } >&2
+  return 0
+}
+
 # 가짜 이슈 DB(#1166): 테스트의 ia_issue(추가)와 백그라운드 worker가 부르는 가짜 gh issue edit(라벨)가 겹쳐도 이슈가 사라지지 않는다.
 ia_reset
 printf 'harness:working\n' >>"$IA_STUB/gh-labels"
 ia_issue 900 alice "" "$ACC"
-( for _ in $(seq 1 60); do "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working >/dev/null 2>&1; done ) &
+( rc=0; for _ in $(seq 1 60); do "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working >/dev/null 2>&1 || rc=1; done; exit "$rc" ) &
 db_edit_pid=$!
 for n in $(seq 901 960); do ia_issue "$n" alice "" "$ACC"; done
-wait "$db_edit_pid"
+db_edit_rc=0; wait "$db_edit_pid" || db_edit_rc=$? # 여기서 set -e로 멈추면 진단이 나오지 않는다
+ia_db_diag 900 $(seq 901 960)
 assert_eq 61 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when ia_issue and a background gh issue edit overlap"
 assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept"
+assert_eq 0 "$db_edit_rc" "every background gh issue edit succeeds"
 pass "the fake issue DB serializes its writers"
 
 # 남의 lock은 풀지 않는다: 앞 테스트에서 남은 프로세스가 끝나며 부르는 unlock이 지금 쓰는 쪽의 lock을 지우면 두 쪽이 함께 쓴다.
@@ -346,5 +368,121 @@ printf '%s\n' "$IA_DB_TOKEN" >"$IA_STUB/issues.lock/owner"
 ia_db_unlock
 [[ ! -d "$IA_STUB/issues.lock" ]] || fail "the owner's unlock removes the lock"
 pass "only the owner releases the fake issue DB lock"
+
+# 비원자적 mkdir(uutils처럼 확인과 생성을 나눠, 경합에서 진 호출도 성공으로 끝난다, #1179): mkdir 성공만으로 lock을 잡았다고 보면 둘이 같은 DB를 읽고
+# 늦은 mv가 앞선 추가를 지운다. 테스트 셸의 ia_issue와 가짜 gh issue edit가 겹쳐도 이슈·라벨이 남고 lock이 남지 않는다.
+ia_reset
+printf 'harness:working\n' >>"$IA_STUB/gh-labels"
+ia_issue 900 alice "" "$ACC"
+NA_BIN="$TEST_TMP/ia-nonatomic-mkdir-bin"
+mkdir -p "$NA_BIN"
+cat >"$NA_BIN/mkdir" <<'FAKE'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  [[ "$arg" == "-p" ]] && exec "$REAL_MKDIR" "$@"
+done
+for target in "$@"; do
+  if [[ -e "$target" ]]; then
+    echo "mkdir: cannot create directory '$target': File exists" >&2
+    exit 1
+  fi
+  sleep 0.01
+  "$REAL_MKDIR" -p "$target"
+done
+FAKE
+chmod +x "$NA_BIN/mkdir"
+NA_OLD_PATH="$PATH"
+REAL_MKDIR="$(command -v mkdir)"
+export REAL_MKDIR
+PATH="$NA_BIN:$PATH"
+( rc=0; for _ in $(seq 1 40); do "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working >/dev/null 2>&1 || rc=1; done; exit "$rc" ) &
+na_edit_pid=$!
+for n in $(seq 901 940); do ia_issue "$n" alice "" "$ACC"; done
+na_edit_rc=0; wait "$na_edit_pid" || na_edit_rc=$?
+PATH="$NA_OLD_PATH"
+ia_db_diag 900 $(seq 901 940)
+assert_eq 41 "$(jq length "$IA_STUB/issues.json")" "no issue is lost when mkdir is not atomic"
+assert_eq '["harness:working"]' "$(ia_labels 900)" "the background edit is kept when mkdir is not atomic"
+assert_eq 0 "$na_edit_rc" "every background gh issue edit succeeds when mkdir is not atomic"
+[[ ! -e "$IA_STUB/issues.lock" ]] || fail "no issues.lock is left after non-atomic mkdir writers finish"
+pass "the fake issue DB lock has one owner even when mkdir is not atomic"
+
+# 위 블록은 확률적이라 lock 사본(테스트 셸·가짜 gh) 하나만 되돌아가도 드물게 통과한다. 경합에서 진 순간을 고정해 사본마다 본다: 첫 mkdir은 남이 이미 잡은
+# lock에서 성공으로 끝나고, 두 번째 mkdir 때 남이 lock을 푼다. 진 쪽은 첫 성공을 소유로 보지 않고 다시 시도해야 한다.
+RACE_BIN="$TEST_TMP/ia-race-mkdir-bin"
+mkdir -p "$RACE_BIN"
+cat >"$RACE_BIN/mkdir" <<'FAKE'
+#!/usr/bin/env bash
+[[ "$1" == "$IA_STUB/issues.lock" ]] || exec "$REAL_MKDIR" "$@"
+echo x >>"$IA_STUB/race.log"
+if [[ "$(wc -l <"$IA_STUB/race.log" | tr -d ' ')" == 1 ]]; then
+  "$REAL_MKDIR" "$1"; echo rival >"$1/owner"; exit 0
+fi
+if [[ "$(cat "$1/owner" 2>/dev/null)" == rival ]]; then rm -f "$1/owner"; rmdir "$1"; fi
+exec "$REAL_MKDIR" "$@"
+FAKE
+chmod +x "$RACE_BIN/mkdir"
+ia_reset
+printf 'harness:working\n' >>"$IA_STUB/gh-labels"
+for who in shell gh; do
+  rm -f "$IA_STUB/race.log"
+  PATH="$RACE_BIN:$PATH"
+  if [[ "$who" == shell ]]; then ia_issue 900 alice "" "$ACC"; else "$IA_STUB/bin/gh" issue edit 900 --repo acme/svc --add-label harness:working; fi
+  PATH="$NA_OLD_PATH"
+  assert_eq 2 "$(wc -l <"$IA_STUB/race.log" | tr -d ' ')" "a lost mkdir race is retried, not taken as ownership ($who)"
+  [[ ! -e "$IA_STUB/issues.lock" ]] || fail "the retried writer releases its own lock ($who)"
+done
+assert_eq '["harness:working"]' "$(ia_labels 900)" "both retried writes are kept"
+pass "each fake issue DB lock copy retries after losing a mkdir race"
+
+ia_db_break() { ia_db_lock; printf 'not json\n' >"$IA_STUB/issues.json"; ia_db_unlock; } # DB를 깨뜨린다(다음 ia_reset이 되돌린다)
+
+# 진단(#1179): 사라진 번호가 있을 때만 번호·프로세스 구획·gh.log 꼬리를 stderr로 낸다. 프로세스가 없거나 gh.log가 없거나 DB가 깨져도 죽지 않는다.
+ia_reset
+ia_issue 900 alice "" "$ACC"
+ia_issue 902 alice "" "$ACC"
+printf 'issue edit 900 marker-line\n' >"$IA_STUB/gh.log"
+diag_out="$(ia_db_diag 900 901 902 2>&1 >/dev/null)"
+assert_contains "$diag_out" "lost issue numbers: 901" "the diagnostic names the lost issue"
+assert_contains "$diag_out" "processes under $TEST_TMP" "the diagnostic has a process section"
+assert_contains "$diag_out" "marker-line" "the diagnostic tails gh.log"
+assert_eq "" "$(ia_db_diag 900 902 2>&1)" "the diagnostic is silent when nothing is lost"
+rm -f "$IA_STUB/gh.log" "$TEST_TMP/ia-reached"
+ia_db_break
+# $(...) 안에서는 errexit가 꺼지므로 맨 서브셸에서 돌린다. TEST_TMP를 없는 경로로 바꿔 일치하는 프로세스가 없는 경우를 만든다.
+set +e
+( set -eo pipefail; TEST_TMP="$TEST_TMP/no-such-process" ia_db_diag 900; : >"$TEST_TMP/ia-reached" ) 2>"$TEST_TMP/diag.err"
+set -e
+assert_contains "$(cat "$TEST_TMP/diag.err")" "lost issue numbers: 900" "the diagnostic reports a loss for a broken DB"
+assert_contains "$(cat "$TEST_TMP/diag.err")" "gh.log tail" "the diagnostic reaches its last section without a matching process"
+assert_file "$TEST_TMP/ia-reached"
+pass "the fake issue DB diagnostic reports a loss and survives missing inputs"
+
+# 쓰기 실패(#1179): 깨진 DB에서 ia_issue·ia_edit_issue는 unlock의 0으로 실패를 가리지 않고 0이 아닌 값으로 끝나며 lock을 남기지 않는다(맨 호출·|| 문맥 모두).
+ia_reset
+ia_db_break
+rc=0; ia_issue 1 alice "" "$ACC" 2>/dev/null || rc=$?
+assert_eq 1 "$([[ "$rc" != 0 ]] && echo 1 || echo 0)" "ia_issue returns non-zero for a broken DB"
+[[ ! -e "$IA_STUB/issues.lock" ]] || fail "ia_issue leaves no lock after a failed write"
+rc=0; ia_edit_issue 1 '.state = "CLOSED"' 2>/dev/null || rc=$?
+assert_eq 1 "$([[ "$rc" != 0 ]] && echo 1 || echo 0)" "ia_edit_issue returns non-zero for a broken DB"
+[[ ! -e "$IA_STUB/issues.lock" ]] || fail "ia_edit_issue leaves no lock after a failed write"
+# 맨 호출: 영역 파일은 set -e로 돈다. || 문맥 밖의 서브셸에서 돌려 실패가 거기서 멈추는지(뒤 줄에 닿지 않는지) 본다.
+rm -f "$TEST_TMP/ia-reached"
+set +e
+( set -e; ia_issue 1 alice "" "$ACC" 2>/dev/null; : >"$TEST_TMP/ia-reached" )
+bare_rc=$?
+set -e
+assert_eq 1 "$([[ "$bare_rc" != 0 ]] && echo 1 || echo 0)" "a bare failing ia_issue stops a set -e area"
+assert_not_file "$TEST_TMP/ia-reached" "nothing runs after a bare failing ia_issue"
+[[ ! -e "$IA_STUB/issues.lock" ]] || fail "a bare failing ia_issue leaves no lock"
+set +e
+( set -e; ia_edit_issue 1 '.state = "CLOSED"' 2>/dev/null; : >"$TEST_TMP/ia-reached" )
+bare_rc=$?
+set -e
+assert_eq 1 "$([[ "$bare_rc" != 0 ]] && echo 1 || echo 0)" "a bare failing ia_edit_issue stops a set -e area"
+assert_not_file "$TEST_TMP/ia-reached" "nothing runs after a bare failing ia_edit_issue"
+[[ ! -e "$IA_STUB/issues.lock" ]] || fail "a bare failing ia_edit_issue leaves no lock"
+pass "ia_issue and ia_edit_issue surface write failures and release the lock"
 
 finish_tests
