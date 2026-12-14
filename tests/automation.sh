@@ -328,6 +328,9 @@ jq -n '{project_id:"base-svc"}' >"$BASE_REPO/.ai-harness/harness.json"
 git -C "$BASE_REPO" add .ai-harness && git -C "$BASE_REPO" commit -q -m harness
 git -C "$BASE_REPO" push -q origin develop
 git -C "$BASE_REPO" remote set-head origin master
+# 로컬 경로 origin은 임시 clone으로 보고 건너뛴다(#1191). 설정 주소는 원격 형태로 두고 fetch만 로컬 bare로 보낸다.
+git -C "$BASE_REPO" config "url.$BASE_ORIGIN.insteadOf" "https://example.com/acme/base-svc.git"
+git -C "$BASE_REPO" remote set-url origin "https://example.com/acme/base-svc.git"
 BASE_STUB="$TEST_TMP/base-stub.sh"
 printf '#!/bin/bash\n[[ -f .ai-harness/harness.json ]] && echo has-harness >>"%s" || echo no-harness >>"%s"\n' \
   "$TEST_TMP/base-stub.out" "$TEST_TMP/base-stub.out" >"$BASE_STUB"
@@ -1007,5 +1010,102 @@ assert_eq "$GA_B2|gave_up" "$(jq -sr 'last | "\(.batch_id)|\(.review.outcome)"' 
 ga_queue record "$(ga_event ga-s3)" >/dev/null
 assert_eq "true" "$(ga_queue status --project ga-svc | jq -r '.has_analysis_batch')" "the released queue forms a new batch"
 pass "a given-up harvest batch no longer blocks the project queue"
+
+# 임시·테스트 clone(origin이 로컬 경로, .claude/jobs/ 아래)은 project harvest 저장소로 쓰지 않는다(#1191).
+# batch를 소모하지 않고 temp_clone_repo 사유를 한 번만 남기며, 같은 프로젝트의 정상 저장소가 있으면 그쪽에서 돈다.
+TC_DATA="$TEST_TMP/temp-clone-data"
+TC_LOCAL="$TEST_TMP/tc-local"
+TC_JOBS="$TEST_TMP/.claude/jobs/x/tmp/realrun"
+make_repo "$TC_LOCAL" "$TEST_TMP/tc-origin.git"
+make_repo "$TC_JOBS" "https://example.com/acme/auto-svc.git"
+for d in "$TC_LOCAL" "$TC_JOBS"; do
+  mkdir -p "$d/.ai-harness"
+  jq -n '{project_id:"auto-svc"}' >"$d/.ai-harness/harness.json"
+done
+tc_trigger() { # $1=project $2=batch $3=cwd
+  HARNESS_METRICS_DIR="$TC_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_DAILY_MAX=99 \
+    HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tc-stub.out" \
+    "$ROOT/scripts/harvest-auto.sh" trigger "$(auto_status "$1" "$2")" "$3" claude
+}
+tc_runs() { jq -sr "$1" "$TC_DATA/harvest-auto/runs.jsonl"; }
+for c in "tc-local-svc|$TC_LOCAL" "tc-jobs-svc|$TC_JOBS"; do
+  p="${c%%|*}"; d="${c#*|}"
+  mkdir -p "$TC_DATA/harvest-queue/p-$p"
+  jq -cn --arg p "$p" '{project:$p,batch_id:"b-tc"}' >"$TC_DATA/harvest-queue/p-$p/analysis-batch.json"
+  tc_trigger "$p" b-tc "$d"
+  tc_trigger "$p" b-tc "$d"
+  assert_eq "0" "$(tc_runs '[.[] | select(.event == "started")] | length')" "$p: a temp clone does not start a harvest"
+  assert_eq "1" "$(jq -sr --arg p "$p" '[.[] | select(.project == $p and .event == "skipped" and .reason == "temp_clone_repo")] | length' "$TC_DATA/harvest-auto/runs.jsonl")" "$p: the temp clone skip is logged once"
+  assert_eq "$d" "$(jq -sr --arg p "$p" '[.[] | select(.project == $p)] | last | .cwd' "$TC_DATA/harvest-auto/runs.jsonl")" "$p: the skip records the cwd"
+  assert_eq "temp_clone" "$(jq -r '.result' "$TC_DATA/harvest-queue/p-$p/auto-attempted-batch")" "$p: the marker keeps the batch for another look"
+  assert_file "$TC_DATA/harvest-queue/p-$p/analysis-batch.json"
+done
+assert_not_file "$TEST_TMP/tc-stub.out"
+# 대체 저장소: batch 세션은 임시 clone에 있고, 같은 project_id의 정상 저장소 세션 기록이 있으면 그 저장소에서 돈다.
+TC3_DATA="$TEST_TMP/temp-clone-sweep"
+mkdir -p "$TC3_DATA/events" "$TC3_DATA/harvest-queue/p-auto-svc"
+jq -cn --arg cwd "$TC_LOCAL" '{kind:"session",src:"claude",sid:"tc-tmp",project:"auto-svc",cwd:$cwd}' >"$TC3_DATA/events/claude-tc-tmp.jsonl"
+jq -cn --arg cwd "$AUTO_REPO" '{kind:"session",src:"claude",sid:"tc-real",project:"auto-svc",cwd:$cwd}' >"$TC3_DATA/events/claude-tc-real.jsonl"
+jq -cn --arg ev "$TC3_DATA/events/claude-tc-tmp.jsonl" \
+  '{project:"auto-svc",batch_id:"b-tc3",created_at:"2026-01-01T00:00:00Z",reasons:["errors"],event_files:[$ev]}' \
+  >"$TC3_DATA/harvest-queue/p-auto-svc/analysis-batch.json"
+HARNESS_METRICS_DIR="$TC3_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_DAILY_MAX=9 HM_HARVEST_GLOBAL_DAYS=0 \
+  HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/tc3-stub.out" "$ROOT/scripts/harvest-auto.sh" sweep
+assert_eq "$(git -C "$AUTO_REPO" rev-parse --show-toplevel)" "$(jq -sr '[.[] | select(.event == "started")] | last | .repo' "$TC3_DATA/harvest-auto/runs.jsonl")" "sweep runs in the project's real repo instead of the temp clone"
+pass "auto harvest skips temp clones and prefers the project's real repo"
+
+# 사람에게 넘긴(left_for_user) project batch는 다시 돌리지 않고, 정해진 시간이 지나면 큐에서 푼다(#1191).
+# 업데이트 전에 launched로 남은 같은 상태의 batch도 실행 기록의 finished로 알아보고 푼다.
+LF_DATA="$TEST_TMP/left-data"
+LF_Q="$LF_DATA/harvest-queue/p-lf-svc"
+lf_event() { # $1=sid
+  mkdir -p "$LF_DATA/events"
+  jq -cn --arg sid "$1" --arg cwd "$AUTO_REPO" '{kind:"session",v:1,project:"lf-svc",src:"claude",sid:$sid,cwd:$cwd,started:"2026-12-01T00:00:00Z",ended:"2026-12-01T01:00:00Z"}' \
+    >"$LF_DATA/events/claude-$1.jsonl"
+  jq -cn '{kind:"error",n:1}' >>"$LF_DATA/events/claude-$1.jsonl"
+  printf '%s\n' "$LF_DATA/events/claude-$1.jsonl"
+}
+lf_env() {
+  HARNESS_METRICS_DIR="$LF_DATA" HM_HARVEST_SESSION_THRESHOLD=0 HM_HARVEST_ERROR_THRESHOLD=1 HM_HARVEST_ERROR_SESSION_THRESHOLD=1 \
+    HM_HARVEST_CORRECTION_THRESHOLD=0 HM_HARVEST_GUARD_THRESHOLD=0 HM_HARVEST_PERMISSION_THRESHOLD=0 HM_HARVEST_INSIGHT_THRESHOLD=0 \
+    HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_DAILY_MAX=99 HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_GLOBAL_DAYS=0 \
+    HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/left-stub.out" "$@"
+}
+lf_queue() { lf_env "$ROOT/scripts/harvest-queue.sh" "$@"; }
+lf_trigger() { lf_env "$ROOT/scripts/harvest-auto.sh" trigger "$1" "$AUTO_REPO" claude; }
+lf_started() { jq -sr --arg b "$(ga_key "$1")" '[.[] | select(.event=="started" and .batch==$b)] | length' "$LF_DATA/harvest-auto/runs.jsonl"; }
+LF_S1="$(lf_queue record "$(lf_event lf-s1)")"
+LF_B1="$(jq -r '.batch_id' <<<"$LF_S1")"
+LF_M1="$(jq -r '.markers[0]' "$LF_Q/analysis-batch.json")"
+lf_trigger "$LF_S1"
+assert_eq "1" "$(lf_started "$LF_B1")" "the batch runs once"
+assert_eq "left_for_user|$LF_B1" "$(jq -r '"\(.result)|\(.batch_id)"' "$LF_Q/auto-attempted-batch")" "a project run left for the user is marked left_for_user"
+lf_trigger "$LF_S1"
+assert_eq "1" "$(lf_started "$LF_B1")" "a left_for_user batch is not run again before the release time"
+assert_file "$LF_Q/analysis-batch.json"
+HM_HARVEST_AUTO_LEFT_RELEASE_HOURS=0 lf_trigger "$LF_S1"
+assert_eq "1" "$(lf_started "$LF_B1")" "releasing does not run the batch again"
+assert_not_file "$LF_Q/analysis-batch.json"
+assert_file "$LF_Q/seen/$LF_M1"
+assert_eq "$LF_B1|left_for_user" "$(jq -sr 'last | "\(.batch_id)|\(.review.outcome)"' "$LF_Q/review-history.jsonl")" "history keeps that the batch was left for the user"
+# 업데이트 전에 멈춘 큐: finished 기록이 없는 launched는 그대로 두고, finished가 left_for_user면 그 시각 기준으로 푼다.
+LF_S2="$(lf_queue record "$(lf_event lf-s2)")"
+LF_B2="$(jq -r '.batch_id' <<<"$LF_S2")"
+[[ "$LF_B2" != "$LF_B1" ]] || fail "a new session forms a new batch after the release"
+jq -cn --arg b "$LF_B2" '{batch_id:$b,at:"2026-01-01T00:00:00Z",result:"launched",fails:0,auth_checked:true}' >"$LF_Q/auto-attempted-batch"
+lf_env "$ROOT/scripts/harvest-auto.sh" sweep
+assert_file "$LF_Q/analysis-batch.json"
+assert_eq "launched" "$(jq -r '.result' "$LF_Q/auto-attempted-batch")" "a launched batch without a finished record is left alone"
+jq -cn --arg b "$(ga_key "$LF_B2")" '{at:"2026-01-01T00:00:00Z",event:"finished",project:"lf-svc",batch:$b,scope:"project",result:"left_for_user",exit_code:0}' \
+  >>"$LF_DATA/harvest-auto/runs.jsonl"
+lf_env "$ROOT/scripts/harvest-auto.sh" sweep
+assert_not_file "$LF_Q/analysis-batch.json"
+assert_eq "0" "$(lf_started "$LF_B2")" "the stuck batch is released without running"
+assert_eq "$LF_B2|left_for_user" "$(jq -sr 'last | "\(.batch_id)|\(.review.outcome)"' "$LF_Q/review-history.jsonl")" "the stuck batch is released into history"
+# give-up은 gave_up·left_for_user만 받는다.
+GU_RC=0
+HARNESS_METRICS_DIR="$LF_DATA" "$ROOT/scripts/harvest-queue.sh" give-up --project lf-svc --batch-id b --fails 0 --outcome bogus >/dev/null 2>&1 || GU_RC=$?
+assert_eq "2" "$GU_RC" "give-up rejects an unknown outcome"
+pass "a left_for_user harvest batch is released after a while without running again"
 
 finish_tests
