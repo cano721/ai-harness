@@ -180,6 +180,24 @@ assert_contains "$lint_job" "bash -n" "the lint job checks bash syntax"
 assert_contains "$lint_job" "shellcheck -x" "the lint job runs shellcheck"
 pass "CI shards the regression tests with a separate lint job"
 
+# lint·shard job의 의존성 설치는 서드파티 apt 소스(403)가 apt-get update를 죽이지 않게 update 전에 비-ubuntu 소스를
+# 지우고, 설치 실패를 삼키지 않으며, 설치 뒤 jq·shellcheck 버전을 확인해야 한다. (#1190)
+for ci_job_name in lint shard; do
+  ci_job="$lint_job"
+  [[ "$ci_job_name" == "shard" ]] && ci_job="$shard_job"
+  src_line="$(grep -n '/etc/apt/sources.list.d' <<<"$ci_job" | head -n 1 | cut -d: -f1 || true)"
+  upd_line="$(grep -n 'apt-get update' <<<"$ci_job" | head -n 1 | cut -d: -f1 || true)"
+  [[ -n "$upd_line" ]] || fail "the $ci_job_name job runs apt-get update"
+  [[ -n "$src_line" ]] || fail "the $ci_job_name job prunes /etc/apt/sources.list.d before apt-get update (missing: /etc/apt/sources.list.d)"
+  [[ "$src_line" -lt "$upd_line" ]] || fail "the $ci_job_name job prunes /etc/apt/sources.list.d before apt-get update (expected=$src_line<$upd_line actual=$src_line>=$upd_line)"
+  assert_contains "$ci_job" "apt-get install -y jq shellcheck" "the $ci_job_name job still installs jq and shellcheck"
+  assert_contains "$ci_job" "jq --version" "the $ci_job_name job verifies the jq install"
+  assert_contains "$ci_job" "shellcheck --version" "the $ci_job_name job verifies the shellcheck install"
+  assert_eq "" "$(grep -F '|| true' <<<"$ci_job" || true)" "the $ci_job_name job does not swallow failures with || true"
+  assert_eq "" "$(grep -F 'continue-on-error' <<<"$ci_job" || true)" "the $ci_job_name job has no continue-on-error"
+done
+pass "CI lint and shard jobs prune third-party apt sources before update and verify jq and shellcheck"
+
 # lint job의 ShellCheck step은 파일별로 병렬로 돌아도 대상(scripts/*.sh scripts/board/*.sh tests/*.sh)과
 # 수준(-x, 심각도·제외 옵션 없음)이 그대로여야 하고, 파일 하나라도 실패하면 step이 실패해야 한다. (#1028)
 sc_run="$(sed -n '/^  lint:/,/^  [a-z]/p' "$CI_YML" | sed -n '/name: ShellCheck/,/name:/p' | sed -nE 's/^[[:space:]]*run:[[:space:]]*(.*)$/\1/p')"
