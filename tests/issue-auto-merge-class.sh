@@ -69,4 +69,26 @@ for IA_CASE in 'independent_review_error:no_verdict|reviewer_error' 'ci_failed|c
 done
 pass "IAC-2 a sweep hand-over after the retry limit comments the same cause class"
 
+# IAC-3(#1183) 독립 리뷰가 사용량 한도로 멈춰 대기 상한을 넘긴 경우(independent_review_error:usage_limit)는 안내가 사용량 한도 대기 상한 초과라고 적는다.
+# 분류는 그대로 reviewer_error이고, 다른 원인의 독립 리뷰 오류 안내는 기존 문구다.
+for IA_CASE in 'independent_review_error:usage_limit|사용량 한도 대기 상한 초과' 'independent_review_error:timeout|판정을 내지 못했습니다(재시도 상한 초과)'; do
+  IFS='|' read -r IA_R IA_HINT <<<"$IA_CASE"
+  IA_N=$((IA_N + 1))
+  ia_reset; ia_gate_conf
+  ia_issue "$IA_N" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  [[ "$(ia_rec "$IA_N" .status)" == merge-queued ]] || fail "issue $IA_N should be merge-queued (got $(ia_rec "$IA_N" .status))"
+  ia_am_skipped "$IA_R"
+  ia run >/dev/null 2>&1
+  full="$(cat "$IA_STUB/comments-full.log")"
+  assert_eq "needs-review|reviewer_error" "$(ia_rec "$IA_N" '| "\(.status)|\(.merge_gate_class)"')" "a sweep hand-over for $IA_R keeps the reviewer_error class"
+  assert_contains "$full" "원인 분류: reviewer_error — 사람이 볼 것: " "the hand-over comment classifies $IA_R as reviewer_error"
+  assert_contains "$full" "$IA_HINT" "the hint for $IA_R says '$IA_HINT'"
+  case "$IA_R" in
+    *usage_limit) ;;
+    *) [[ "$full" != *"사용량 한도"* ]] || fail "a non-limit review error does not mention the usage limit" ;;
+  esac
+done
+pass "IAC-3 a usage-limit wait that ran out says so; other review errors keep their hint"
+
 finish_tests

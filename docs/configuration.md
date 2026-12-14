@@ -45,6 +45,7 @@ HM_AUTO_MERGE_METHOD=            # squash|merge|default. 비면 저장소 auto_m
 HM_AUTO_MERGE_SYNC_PARTIAL=      # 1이면 일부 적용 sync PR도 병합(저장소 sync_partial:false면 끔)
 HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장소 require_ci:true면 요구). 실패한 CI는 항상 막음
 HM_AUTO_MERGE_WAIT_HOURS=        # CI·상태 확인 대기(기본 72, 최대 336)
+HM_AUTO_MERGE_LIMIT_WAIT_DAYS=   # 독립 리뷰가 사용량 한도로 막혔을 때 기다리는 최대 일수(기본 7, 1 이상의 정수)
 HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
