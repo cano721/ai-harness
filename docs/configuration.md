@@ -99,6 +99,7 @@ HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다�
 HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조회하는 간격(초)
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
+HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365

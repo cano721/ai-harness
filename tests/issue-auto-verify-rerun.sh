@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# 이슈 감시 큐의 병합 뒤 target_ci 실패 job 재실행(scripts/issue-auto.sh, #1184): 자동 병합 뒤 병합 커밋 CI(target_ci)가 실패하면
+# 그 tick에 실패 실행만 gh run rerun --failed로 다시 돌리고(병합 커밋당 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX, 기본 1) 결과는 다음 tick이 본다.
+# 통과하면 deploy·smoke로 이어 가고, 상한 0·재실행 뒤 실패·재실행 불가면 target_ci_failed(+다시 실행 횟수·실패 job 이름 코멘트)다.
+# 가짜 gh(run list·run rerun·run view)와 가짜 auto-merge·smoke를 쓴다. 공용 준비는 tests/lib-issue-auto.sh. 실제 GitHub·러너·LLM은 부르지 않는다.
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-issue-auto.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-issue-auto.sh"
+
+IA_PR="https://github.com/acme/svc/pull/7"
+# 가짜 auto-merge: enqueue는 auto_merge_queued, sweep은 아무것도 하지 않는다(병합 기록은 테스트가 직접 남긴다).
+cat >"$IA_STUB/auto-merge" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IA_STUB/am.log"
+[[ "$1" != sweep ]] || exit 0
+echo auto_merge_queued
+EOF
+# 가짜 smoke: 실행 횟수만 센다.
+cat >"$IA_STUB/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+n="$(cat "$IA_STUB/smoke-count" 2>/dev/null || echo 0)"; printf '%s\n' "$((n + 1))" >"$IA_STUB/smoke-count"
+EOF
+chmod +x "$IA_STUB/auto-merge" "$IA_STUB/smoke.sh"
+ia_gate_conf() { ia_conf 'HM_ISSUE_ACTION_REPOS=acme=merge' "HM_AUTO_MERGE_CMD=\"$IA_STUB/auto-merge\"" 'HM_ISSUE_AUTO_MERGE=1' "$@"; }
+ia_merged() { # $1=번호 [추가 설정...] — 관문 통과(merge-queued) 뒤 auto_merged 기록(병합 커밋 IA_MC)
+  ia_reset; ia_gate_conf "${@:2}"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  [[ "$(ia_rec "$1" .status)" == merge-queued ]] || fail "issue $1 should be merge-queued (got $(ia_rec "$1" .status))"
+  mkdir -p "$IA_DATA/harvest-auto"
+  jq -cn --arg mc "$IA_MC" --arg pr "$IA_PR" \
+    '{at:"2026-12-01T00:00:00Z", event:"auto_merged", project:"acme", scope:"issue", artifact:$pr, merge_commit:$mc}' >>"$IA_DATA/harvest-auto/runs.jsonl"
+}
+ia_reruns() { grep -c '^run rerun' "$IA_STUB/gh.log" || true; }
+ia_full_comment() { cat "$IA_STUB/comments-full.log" 2>/dev/null; }
+# 기록의 reason은 다음 회차의 이슈 판정(state:failed)이 덮을 수 있어 사유는 post_merge_failed 이벤트에서 읽는다.
+ia_fail_reason() { jq -r --arg k "acme#$1" 'select(.event == "post_merge_failed" and .issue == $k) | .reason' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1; }
+
+# 병합 커밋: 첫 부모 manifest에 smoke_cmd를 둔다(deploy 단계 검증용).
+IA_VER="$TEST_TMP/ia-ver"
+git clone -q "$IA_ORIGIN" "$IA_VER" 2>/dev/null
+git -C "$IA_VER" checkout -q develop
+git -C "$IA_VER" config user.email t@example.com; git -C "$IA_VER" config user.name t
+# shellcheck disable=SC2016  # smoke_cmd는 저장소 manifest의 셸 문자열 그대로다
+jq -n '{project_id:"acme", merge_policy:{base:"develop", smoke_cmd:"\"$IA_STUB/smoke.sh\""}}' >"$IA_VER/.ai-harness/harness.json"
+git -C "$IA_VER" commit -qam "policy"
+echo feature >"$IA_VER/feature.txt"; git -C "$IA_VER" add -A; git -C "$IA_VER" commit -qm "merge"
+IA_MC="$(git -C "$IA_VER" rev-parse HEAD)"
+git -C "$IA_VER" push -q origin HEAD:refs/heads/develop 2>/dev/null
+git -C "$IA_REPO" fetch -q origin
+
+IA_RUNS_FAILED='[{"databaseId":11,"status":"completed","conclusion":"failure"},{"databaseId":12,"status":"completed","conclusion":"success"}]'
+IA_RUNS_PASSED='[{"databaseId":11,"status":"completed","conclusion":"success"},{"databaseId":12,"status":"completed","conclusion":"success"}]'
+IA_RUNS_PENDING='[{"databaseId":11,"status":"in_progress","conclusion":""},{"databaseId":12,"status":"completed","conclusion":"success"}]'
+IA_JOBS='{"jobs":[{"name":"test (1)","conclusion":"failure"},{"name":"lint","conclusion":"success"}]}'
+
+# V1. 실패 → 재실행(그 tick은 rerunning) → 다음 tick 통과 → deploy 단계 smoke → done.
+ia_merged 401 'HM_DELIVERY_LEVEL=deploy' 'HM_SMOKE_RETRY_SECONDS=0'
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_RUNS_PASSED" >"$IA_STUB/ci-runs-after.json"
+ia run >/dev/null 2>&1
+[[ -f "$IA_STUB/ci-rerun-done" ]] || fail "V1 gh run rerun is called"
+assert_contains "$(cat "$IA_STUB/gh.log")" "run rerun 11 --failed" "V1 failed run 11 is rerun with --failed"
+assert_eq 1 "$(ia_reruns)" "V1 only the failed run is rerun"
+assert_eq "verifying|rerunning|1|$IA_MC" "$(ia_rec 401 '| "\(.status)|\(.post_merge.target_ci.status)|\(.post_merge.target_ci.reruns)|\(.post_merge.target_ci.merge_commit)"')" "V1 record is rerunning with reruns 1"
+assert_eq 1 "$(ia_ev_count target_ci_rerun_started)" "V1 target_ci_rerun_started event"
+assert_eq "$IA_PR|$IA_MC|1" "$(jq -r 'select(.event == "target_ci_rerun_started") | "\(.pr)|\(.merge_commit)|\(.attempt)"' "$IA_DATA/issue-auto/runs.jsonl")" "V1 event carries pr, merge commit and attempt"
+assert_eq '["harness:pr-open"]' "$(ia_labels 401)" "V1 label is not failed while rerunning"
+[[ ! -s "$IA_STUB/smoke-count" ]] || fail "V1 smoke waits for target_ci"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]|done|passed' "$(ia_labels 401)|$(ia_rec 401 .status)|$(ia_rec 401 .post_merge.target_ci.status)" "V1 rerun passed → done"
+assert_eq 1 "$(cat "$IA_STUB/smoke-count" 2>/dev/null)" "V1 smoke runs once after the rerun passed"
+assert_eq 1 "$(ia_ev_count post_merge_verified)" "V1 post_merge_verified"
+assert_eq 1 "$(ia_reruns)" "V1 no more reruns after passing"
+pass "issue-auto reruns failed merge-commit CI jobs and continues to deploy checks (#1184)"
+
+# V2. 실패 → 재실행 → 다시 실패 → target_ci_failed(다시 실행 1회·실패 job 이름). 다음 tick에도 다시 하지 않는다.
+ia_merged 402
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs-after.json"
+printf '%s\n' "$IA_JOBS" >"$IA_STUB/ci-jobs.json"
+ia run >/dev/null 2>&1
+assert_eq "verifying|rerunning|[\"test (1)\"]" "$(ia_rec 402 '| "\(.status)|\(.post_merge.target_ci.status)|\(.post_merge.target_ci.failed_jobs | tojson)"')" "V2 first tick reruns and records failed jobs"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 402)" "V2 rerun failed → failed"
+assert_eq "failed|target_ci_failed|1|target_ci" "$(ia_rec 402 .status)|$(ia_fail_reason 402)|$(ia_rec 402 '| "\(.target_ci_reruns)|\(.verify_failed_step)"')" "V2 record target_ci_failed with target_ci_reruns 1"
+full="$(ia_full_comment)"
+for want in "실패 단계: target_ci" "target_ci_failed" "다시 실행 1회(상한 1, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX)" "실패 job: test (1)"; do
+  assert_contains "$full" "$want" "V2 comment has $want"
+done
+assert_eq 1 "$(ia_ev_count post_merge_failed)" "V2 post_merge_failed"
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_reruns)" "V2 the third tick does not rerun again"
+pass "issue-auto ends target_ci_failed when the merge-commit CI rerun fails again (#1184)"
+
+# V3. 상한 0 → 다시 실행하지 않고 그 tick에 target_ci_failed(다시 실행 0회·실패 job 이름).
+ia_merged 403 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0'
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_JOBS" >"$IA_STUB/ci-jobs.json"
+ia run >/dev/null 2>&1
+[[ ! -f "$IA_STUB/ci-rerun-done" ]] || fail "V3 gh run rerun is not called with the limit 0"
+assert_eq 0 "$(ia_reruns)" "V3 no rerun"
+assert_eq '["harness:failed"]|target_ci_failed|0' "$(ia_labels 403)|$(ia_fail_reason 403)|$(ia_rec 403 .target_ci_reruns)" "V3 limit 0 → target_ci_failed"
+full="$(ia_full_comment)"
+for want in "다시 실행 0회(상한 0, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX)" "실패 job: test (1)"; do assert_contains "$full" "$want" "V3 comment has $want"; done
+assert_eq 0 "$(ia_ev_count target_ci_rerun_started)" "V3 no target_ci_rerun_started"
+pass "issue-auto fails target_ci right away when HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX is 0 (#1184)"
+
+# V4. 재실행 뒤 결과 대기는 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 — 넘기면 target_ci_timeout.
+ia_merged 404
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_RUNS_PENDING" >"$IA_STUB/ci-runs-after.json"
+ia run >/dev/null 2>&1
+assert_eq "verifying|rerunning" "$(ia_rec 404 '| "\(.status)|\(.post_merge.target_ci.status)"')" "V4 first tick reruns"
+ia run >/dev/null 2>&1
+assert_eq "verifying|[\"harness:pr-open\"]" "$(ia_rec 404 .status)|$(ia_labels 404)" "V4 pending rerun keeps verifying within the wait"
+ia_gate_conf 'HM_ISSUE_VERIFY_WAIT_MINUTES=0'
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]|target_ci_timeout' "$(ia_labels 404)|$(ia_fail_reason 404)" "V4 pending rerun past the wait is target_ci_timeout"
+assert_eq 1 "$(ia_reruns)" "V4 one rerun only"
+pass "issue-auto waits for the merge-commit CI rerun within HM_ISSUE_VERIFY_WAIT_MINUTES (#1184)"
+
+# V5. 재실행 불가(gh run rerun 실패, 다시 돌릴 실패 실행 없음) → 그 tick에 target_ci_failed, 코멘트에 다시 실행 횟수.
+ia_merged 405
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+touch "$IA_STUB/ci-rerun-fail"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]|target_ci_failed|0' "$(ia_labels 405)|$(ia_fail_reason 405)|$(ia_rec 405 .target_ci_reruns)" "V5 rerun failure → target_ci_failed"
+assert_contains "$(ia_full_comment)" "다시 실행 0회(상한 1, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX)" "V5 comment has the rerun count"
+ia_merged 406
+echo '[{"databaseId":11,"status":"completed","conclusion":"cancelled"}]' >"$IA_STUB/ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]|target_ci_failed|0' "$(ia_labels 406)|$(ia_fail_reason 406)|$(ia_reruns)" "V5 no failed run to rerun → target_ci_failed"
+pass "issue-auto fails target_ci when the merge-commit CI cannot be rerun (#1184)"
+
+# V6. 문서
+assert_contains "$(cat "$ROOT/docs/automation.md")" "HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX" "V6 automation.md documents the limit"
+assert_contains "$(cat "$ROOT/docs/automation.md")" 'issue-auto-target-ci-rerun' "V6 automation.md has the rerun section anchor"
+assert_contains "$(sed -n '/issue-auto-target-ci-rerun/,$p' "$ROOT/docs/automation.md")" 'gh run rerun --failed' "V6 rerun section mentions gh run rerun --failed"
+assert_contains "$(cat "$ROOT/docs/configuration.md")" "HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX" "V6 configuration.md lists the key"
+pass "docs describe the post-merge target_ci rerun (#1184)"
+
+finish_tests

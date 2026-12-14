@@ -19,6 +19,8 @@
 #   대기 HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES 기본 30분). 통과하면 관문으로, 아니면 needs-review(ci_failed:rerun_<사유>)다. 병합되면 verifying으로 바꾸고 tick마다
 #   병합 뒤 검증(target_ci: gh run list, 개인 단계 deploy면 병합 커밋 첫 부모 manifest의 deploy_check_cmd·smoke_cmd)을 돌려
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
+#   target_ci가 실패하면 병합 커밋의 실패 job만 다시 실행(gh run rerun --failed, 병합 커밋당 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX 기본 1회, #1184)하고
+#   결과는 다음 tick이 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 target_ci_failed(+다시 실행 횟수·실패 job 이름)다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
 # 큐 기록 없이 pr-open·needs-review 라벨만 남은 GitHub 이슈(수동 러너)도 병합된 PR 본문의 Closes #N으로 찾아 done + 닫기 한다.
 # PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 한도 휴지와 상관없이 매 회차 부른다.
@@ -716,6 +718,7 @@ AM_RUNS_FILE="$HM_DATA_DIR/harvest-auto/runs.jsonl"
 AM_PENDING_DIR="$HM_DATA_DIR/auto-merge/pending"
 VERIFY_CI_GRACE_MIN="$(int_env HM_ISSUE_VERIFY_CI_GRACE_MINUTES 10)"
 VERIFY_WAIT_MIN="$(int_env HM_ISSUE_VERIFY_WAIT_MINUTES 60)"
+TARGET_CI_RERUN_MAX="$(int_env HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX 1)"
 SMOKE_TIMEOUT_MIN=15
 
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
@@ -1122,6 +1125,59 @@ run_verify_cmd() { # $1=dir $2=secs $3=cmd $4=mc $5=base $6=pr $7=log → 종료
   (cd "$1" && hm_run_with_timeout "$2" env HM_MERGE_COMMIT="$4" HM_BASE_BRANCH="$5" HM_PR_URL="$6" bash -c "$3") >"$7" 2>&1 </dev/null || rc=$?
   return "$rc"
 }
+# ── 병합 커밋 CI 실패 job 재실행(#1184) ─────────────────────────────────────
+# target_ci가 failed이면 병합 커밋의 완료된 실행 중 failure·timed_out·startup_failure를 gh run rerun --failed로 다시 돌리고(ci_rerun_attempt와
+# 같은 규칙) 기록 post_merge.target_ci를 rerunning으로 둔다. 결과는 다음 tick의 target_ci_status가 VERIFY_WAIT_MIN 안에서 본다(tick을 막지 않는다).
+# 횟수는 같은 merge_commit일 때만 누적한다(retry로 새 병합 커밋이 생기면 0부터). 0 = 다시 실행을 걸었다.
+# 1 = 못 함(상한·실패 실행 없음·rerun 실패) — 기록에 target_ci_reruns를 남기고 TCR_TAIL에 verify_fail 코멘트 꼬리를 둔다.
+TCR_TAIL=""
+target_ci_failed_runs() { # $1=repo $2=merge commit → 다시 돌릴 run id(줄)
+  local runs=""
+  runs="$(cd "$1" && gh run list --commit "$2" --json databaseId,status,conclusion 2>/dev/null)" || return 0
+  jq -r 'if type == "array" then .[] | select((.status // "") == "completed"
+      and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))) | .databaseId // empty else empty end' <<<"$runs" 2>/dev/null || true
+}
+target_ci_failed_jobs() { # $1=repo $2=run ids(줄) → 실패 job 이름(줄, 중복 없음)
+  local id="" jobs=""
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    jobs+="$( (cd "$1" && gh run view "$id" --json jobs 2>/dev/null) | jq -r '(.jobs // [])[]?
+      | select((.conclusion // "") | IN("failure", "timed_out", "startup_failure", "cancelled")) | .name // empty' 2>/dev/null || true)"$'\n'
+  done <<<"$2"
+  printf '%s' "$jobs" | awk 'NF && !seen[$0]++'
+}
+target_ci_rerun() { # $1=key $2=project $3=repo $4=pr $5=merge commit $6=기록 JSON
+  local n=0 ids="" jobs="" id="" started=0 note="" names=""
+  TCR_TAIL=""
+  n="$(jq -r --arg mc "$5" '(.post_merge.target_ci // {}) | if (.merge_commit // "") == $mc then (.reruns // 0) else 0 end' <<<"$6" 2>/dev/null)"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  ids="$(target_ci_failed_runs "$3" "$5")"
+  jobs="$(target_ci_failed_jobs "$3" "$ids")"
+  if (( n < TARGET_CI_RERUN_MAX )); then
+    if [[ -z "$ids" ]]; then
+      note="다시 실행할 실패 실행(failure·timed_out·startup_failure)이 없습니다."
+    else
+      while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        if (cd "$3" && gh run rerun "$id" --failed) >/dev/null 2>&1; then started=1; else note="gh run rerun $id --failed 실패."; break; fi
+      done <<<"$ids"
+      (( started == 0 )) || n=$((n + 1))
+      if [[ -z "$note" ]]; then
+        rec_set "$1" '{post_merge:(($cur.post_merge // {}) + {target_ci:{status:"rerunning", merge_commit:$mc, reruns:$n, failed_jobs:$j, at:$now}})}' \
+          --arg mc "$5" --argjson n "$n" --argjson j "$(jq -Rn '[inputs | select(length > 0)]' <<<"$jobs")" || true
+        log_event "$2" target_ci_rerun_started "$1" "$(jq -cn --arg u "$4" --arg mc "$5" --argjson a "$n" --arg r "$(printf '%s' "$ids" | awk 'NF' | paste -sd ' ' -)" \
+          '{pr:$u, merge_commit:$mc, attempt:$a, runs:($r | split(" "))}')"
+        return 0
+      fi
+    fi
+  fi
+  [[ -n "$jobs" ]] || jobs="$(jq -r --arg mc "$5" '(.post_merge.target_ci // {}) | select((.merge_commit // "") == $mc) | (.failed_jobs // [])[]?' <<<"$6" 2>/dev/null || true)"
+  names="$(printf '%s' "$jobs" | awk 'NF { printf "%s%s", (c++ ? ", " : ""), $0 }')"
+  rec_set "$1" '{target_ci_reruns:$n}' --argjson n "$n" || true
+  TCR_TAIL="$(printf '%s\n' "병합 커밋 CI 실패 job 다시 실행 ${n}회(상한 ${TARGET_CI_RERUN_MAX}, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX)." "실패 job: ${names:-(알 수 없음)}")"
+  [[ -z "$note" ]] || TCR_TAIL+=$'\n'"$note"
+  return 1
+}
 # verifying: target_ci → (개인 단계 deploy면) deploy → smoke. 끝난 단계는 다음 tick에 다시 하지 않는다.
 verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
   local key="$1" project="$2" id="$3" repo="$4" pr="$5" rec="" mc="" merged_epoch=0 elapsed=0 ci="" ci_done="" base="" branch=""
@@ -1140,7 +1196,10 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
     ci="$(target_ci_status "$repo" "$mc")"
     case "$ci" in
       passed) ;;
-      failed) verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed ""; return 0 ;;
+      failed)
+        ! target_ci_rerun "$key" "$project" "$repo" "$pr" "$mc" "$rec" || return 0
+        verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed "$TCR_TAIL"
+        return 0 ;;
       none) (( elapsed >= VERIFY_CI_GRACE_MIN )) || return 0 ;;
       *)
         (( elapsed >= VERIFY_WAIT_MIN )) || return 0
@@ -2450,7 +2509,7 @@ chain_next() {
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
     HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS HM_ISSUE_AUTO_CI_RERUN_MAX HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES \
-    HM_ISSUE_AUTO_CI_RERUN_POLL_SEC; do
+    HM_ISSUE_AUTO_CI_RERUN_POLL_SEC HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"

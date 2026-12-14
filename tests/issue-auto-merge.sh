@@ -185,7 +185,7 @@ assert_eq '["harness:failed"]|2' "$(ia_labels 127)|$(cat "$IA_STUB/smoke-count")
 full="$(cat "$IA_STUB/comments-full.log")"
 for want in "실패 단계: smoke" "smoke_failed" "smoke broke on run 2" "git revert $IA_MC"; do assert_contains "$full" "$want" "smoke failure comment has $want"; done
 assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"post_merge_failed"' "post_merge_failed logged"
-ia_deploy 128 '[{"status":"completed","conclusion":"failure"}]' 0
+ia_deploy 128 '[{"status":"completed","conclusion":"failure"}]' 0 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0'
 assert_eq '["harness:failed"]' "$(ia_labels 128)" "target_ci failure is failed"
 assert_contains "$(cat "$IA_STUB/comments-full.log")" "실패 단계: target_ci" "target_ci failure comment"
 if [[ -s "$IA_STUB/smoke.log" ]]; then fail "smoke does not run after target_ci failed"; fi

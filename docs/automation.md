@@ -256,6 +256,16 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **통과하면**: 러너는 원격 CI 앞 노드를 모두 통과했으므로 관문에 `--result improved`를 넘기고, 수용 기준 대조의 러너 status는 `done`으로 봅니다(독립 리뷰·내용 조건은 그대로 적용). 그 뒤는 일반 관문 경로입니다 — 통과면 `merge-queued`·`pr-open`과 즉시 sweep, 내용 충돌이면 관문 충돌 자동 해결로 갑니다.
 - **못 하면**: 관문을 부르지 않고 `needs-review`로 넘깁니다. 사유는 `ci_failed:rerun_<limit|failed|timeout|unavailable>`입니다 — `limit` 상한 도달, `failed` 다시 돌려도 실패, `timeout` 대기 상한 초과, `unavailable` 다시 돌릴 실패 실행이 없거나 실행 목록을 읽지 못했거나(GitHub Actions가 아님 등) `gh run rerun`이 실패. 코멘트는 관문 미충족 형식(원인 분류 `ci_failed`)에 `원격 CI 실패 job 다시 실행 N회(상한 M, HM_ISSUE_AUTO_CI_RERUN_MAX).`를 더하고, 기록에 `merge_gate_reason`·`merge_gate_class: "ci_failed"`·`ci_reruns`가 남습니다.
 
+<a id="issue-auto-target-ci-rerun"></a>
+
+**병합 뒤 target_ci 실패 job 재실행(#1184)** — 불안정 테스트 한 번의 실패로 이미 병합돼 정상인 이슈가 `harness:failed`로 남지 않도록, 병합 뒤 검증의 `target_ci`가 실패하면 병합 커밋 CI의 실패 job만 다시 돌립니다.
+
+- **재실행**: 병합 커밋으로 `gh run list --commit <병합 커밋>`을 읽어 완료된 실행 중 `failure`·`timed_out`·`startup_failure`마다 `gh run rerun <id> --failed`를 부릅니다(PR CI 재실행과 같은 규칙). 실패 job 이름은 실행마다 `gh run view <id> --json jobs`로 읽습니다.
+- **상한**: 병합 커밋당 누적 횟수(기록 `post_merge.target_ci.reruns`, 같은 `merge_commit`일 때만 셉니다)가 `HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX`(기본 1, 0이면 시도하지 않음)보다 작을 때만 다시 돌립니다. `harness:retry`로 새 병합 커밋이 생기면 0부터 셉니다.
+- **기다림**: 다시 돌린 회차는 기록 `post_merge.target_ci`를 `rerunning`(`reruns`·`failed_jobs`)으로 두고 이벤트 `target_ci_rerun_started`(`pr`·`merge_commit`·`attempt`·`runs`)를 남긴 뒤 바로 끝냅니다 — 회차 안에서 기다리지 않습니다. 결과는 다음 회차부터 `target_ci`가 보며, 끝나지 않은 채 `HM_ISSUE_VERIFY_WAIT_MINUTES`(병합 시각 기준)를 넘기면 `target_ci_timeout`입니다.
+- **통과하면**: 지금처럼 `target_ci` 통과를 기록하고 deploy·smoke로 이어 갑니다. 끝난 단계는 다음 회차에 다시 하지 않습니다.
+- **못 하면**: 상한 0·다시 돌려도 실패·다시 돌릴 실패 실행이 없음·`gh run rerun` 실패면 그 회차에 `target_ci_failed`로 끝납니다(`harness:failed`). 사유 코멘트에 `병합 커밋 CI 실패 job 다시 실행 N회(상한 M, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX).`와 `실패 job: <이름, …>`(마지막 실패 시점, 읽지 못하면 앞서 기록한 `failed_jobs`)를 남기고, 기록에 `target_ci_reruns`가 남습니다.
+
 **라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
 
 | 결과 | 이슈 상태 |
@@ -267,7 +277,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 | 다음 회차에 PR MERGED / 병합 없이 CLOSED | `done` / `failed`+사유 |
 | 조치 단계 `merge`·관문 통과 / 관문 미충족 | `pr-open`(기록 `merge-queued`, 그 자리에서 바로 sweep — 병합되면 병합 뒤 검증으로. 리뷰 재시도·불안정 CI 재실행·충돌 갱신·범위 밖 변경 제거 중에도 그대로) / `needs-review`+사유·원인 분류 코멘트(기록 `merge_gate_class`) |
 | 관문 내용 충돌(`head_not_on_base:conflict`·`conflict`) 자동 해결 성공 / 실패·런 없음·clone 실패·상한 | 러너 `sync-base` 뒤 다시 관문 → `pr-open`(`merge-queued`) / `needs-review`+`conflict_unresolved`(세부 사유) 코멘트 |
-| 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 |
+| 자동 병합 뒤 검증 통과 / 실패 | `done`+단계별 결과 코멘트 / `failed`+실패 단계·되돌리기 안내 코멘트 (`target_ci` 실패는 먼저 병합 커밋 CI 실패 job `gh run rerun --failed`(병합 커밋당 `HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX`, 기본 1회) — 다음 회차에 통과면 deploy·smoke로, 상한·다시 실패·재실행 불가면 `target_ci_failed`+다시 실행 횟수·실패 job 이름 코멘트) |
 | 러너 merge 노드 병합 뒤 검증 통과(사람이 띄운 `--issue` 런) | `done`+이슈 닫음(러너가 결과 코멘트 뒤 처리, 닫기 미지원 출처는 `done` 라벨만, 이미 닫혔으면 그대로) |
 | exit 10(승인 대기), PR 없는 exit 20(사람 판단) | `needs-decision`+런 ID·`resume`·`harness:retry` 안내 코멘트(clone은 이어 가기용으로 남김). exit 20 코멘트에는 러너 state의 첫 finding을 `멈춘 이유`(홈 폴더 경로는 `~`, 300자까지)로, 그것이 `결정 필요`(러너가 기계적으로 다시 확인할 수 없는 판단)인지 `자동 확인 실패`(publish 실패 `.publish.problems`, 또는 증거 기록 빈틈으로 unverified가 된 behavior_review — 러너가 재시도·재질문한 뒤에도 남은 것)인지를 `구분`으로 적습니다(#1156) |
 | exit 10이고 러너 상태 `waiting_decision`(결정 대기) | `needs-decision`만 — 러너가 질문 코멘트를 이미 달았으므로 감시 큐는 코멘트를 더하지 않음(clone은 남김). 런 폴더 `decisions.json`에 열린 결정(`status: open`)이 0건이면 결정 대기로 보지 않고 `failed`(사유 `runner_exit_10_no_open_decision`)+러너 상태·`harness:retry` 안내 코멘트 |
