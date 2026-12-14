@@ -46,9 +46,10 @@ pass "issue-auto dedupes by record and stores UTC Z cursors"
 
 # A4. 오름차순 100건이 꽉 찬 페이지 → 커서는 페이지 최대 updated, 다음 회차가 101번째를 본다. 같은 시각 100건이면 커서 유지 + cursor_stalled.
 ia_reset
-jq -n '[range(1; 102) | . as $i | {number:$i, url:"https://github.com/acme/svc/issues/\($i)", title:"t", body:"",
+# shellcheck disable=SC2016  # jq 식이다
+ia_db_write -n '[range(1; 102) | . as $i | {number:$i, url:"https://github.com/acme/svc/issues/\($i)", title:"t", body:"",
     labels:[], author:{login:"mallory"}, state:"OPEN", createdAt:"2026-11-02T00:00:00Z",
-    updatedAt:(("2026-11-02T00:00:00Z" | fromdate) + (if $i == 101 then 500 else $i end) | todate)}]' >"$IA_STUB/issues.json"
+    updatedAt:(("2026-11-02T00:00:00Z" | fromdate) + (if $i == 101 then 500 else $i end) | todate)}]'
 ia run >/dev/null 2>&1
 assert_contains "$(head -n 1 "$IA_STUB/gh-search.log")" "sort:updated-asc" "candidates sorted by updated ascending"
 assert_eq "2026-11-02T00:01:40Z" "$(jq -r .cursors.acme "$IA_DATA/issue-auto/state.json")" "cursor moves to the page max"
@@ -57,8 +58,8 @@ ia run >/dev/null 2>&1
 assert_contains "$(sed -n '2p' "$IA_STUB/gh-search.log")" "updated:>=2026-11-02T00:01:40Z" "next round searches from the cursor"
 assert_eq ignored "$(ia_rec 101 .status)" "101st handled in the next round"
 ia_reset
-jq -n '[range(1; 102) | {number:., url:"u", title:"t", body:"", labels:[], author:{login:"mallory"}, state:"OPEN",
-    createdAt:"2026-11-01T00:00:00Z", updatedAt:"2026-11-01T00:00:00Z"}]' >"$IA_STUB/issues.json"
+ia_db_write -n '[range(1; 102) | {number:., url:"u", title:"t", body:"", labels:[], author:{login:"mallory"}, state:"OPEN",
+    createdAt:"2026-11-01T00:00:00Z", updatedAt:"2026-11-01T00:00:00Z"}]'
 ia run >/dev/null 2>&1
 assert_eq "$CUR0" "$(jq -r .cursors.acme "$IA_DATA/issue-auto/state.json")" "same-second full page keeps the cursor"
 assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"cursor_stalled"' "stalled cursor is recorded"
@@ -125,9 +126,9 @@ assert_eq 1 "$(grep -c '^21	' "$IA_STUB/comments.log")" "no repeated comment"
 # retry가 붙었는데 여전히 기준이 없으면: 코멘트 한 번 더, retry는 소비된다. 그 코멘트가 updatedAt을 바꿔도(실제 GitHub)
 # 다음 회차에 다시 코멘트하지 않는다. 시각은 커서보다 뒤로 고정해 같은 초에 걸려 seen으로 빠지지 않게 한다.
 ia_bump() { # $1=번호 $2=updatedAt $3=추가 라벨(선택)
-  jq --argjson n "$1" --arg u "$2" --arg l "${3:-}" \
-    '(.[] | select(.number == $n)) |= (.updatedAt = $u | if $l != "" then .labels += [{name:$l}] else . end)' \
-    "$IA_STUB/issues.json" >"$TEST_TMP/iss" && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+  # shellcheck disable=SC2016  # jq 식이다
+  ia_db_write --argjson n "$1" --arg u "$2" --arg l "${3:-}" \
+    '(.[] | select(.number == $n)) |= (.updatedAt = $u | if $l != "" then .labels += [{name:$l}] else . end)'
 }
 ia_bump 21 2099-01-01T00:00:01Z harness:retry
 ia run >/dev/null 2>&1
@@ -156,7 +157,7 @@ ia_issue 32 alice "" "$ACC"
 ia run >/dev/null 2>&1
 assert_eq '["harness:needs-review"]' "$(ia_labels 32)" "needs-review before merge (closed case)"
 printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
-jq 'map(if .number == 32 then .state = "CLOSED" else . end)' "$IA_STUB/issues.json" >"$IA_STUB/issues.json.tmp" && mv "$IA_STUB/issues.json.tmp" "$IA_STUB/issues.json"
+ia_db_write 'map(if .number == 32 then .state = "CLOSED" else . end)'
 ia run >/dev/null 2>&1
 assert_eq '["harness:done"]' "$(ia_labels 32)" "closed issue relabeled done after merge"
 assert_eq "done" "$(ia_rec 32 .status)" "record done (closed issue)"
@@ -229,8 +230,7 @@ done
 starts="$(ia_starts)"
 ia run >/dev/null 2>&1
 assert_eq "$starts" "$(ia_starts)" "failed issues are not retried automatically"
-jq '(.[] | select(.number == 61)) |= (.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z")' "$IA_STUB/issues.json" >"$TEST_TMP/iss" \
-  && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+ia_db_write '(.[] | select(.number == 61)) |= (.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z")'
 ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
 ia run >/dev/null 2>&1
 assert_eq "$((starts + 1))" "$(ia_starts)" "retry label requeues and runs again"
@@ -368,9 +368,9 @@ pass "backfill-due runs the issue queue only when opted in"
 # 러너가 이미 질문 코멘트를 달았다. 허용 작성자의 /harness 코멘트는 resume --decide로 이어 가고, 허용되지 않은 작성자의 것은 무시·기록한다.
 # 같은 코멘트는 다음 회차에 다시 처리하지 않고(커서), 새 코멘트가 없으면 resume을 부르지 않는다(시간 경과로 확정하지 않음).
 ia_comment() { # $1=번호 $2=코멘트 id $3=작성자 login $4=본문 $5=createdAt
-  jq --argjson n "$1" --arg i "$2" --arg a "$3" --arg b "$4" --arg c "$5" \
-    '(.[] | select(.number == $n)) |= (.comments = ((.comments // []) + [{id:$i, author:{login:$a}, body:$b, createdAt:$c}]))' \
-    "$IA_STUB/issues.json" >"$TEST_TMP/iss" && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+  # shellcheck disable=SC2016  # jq 식이다
+  ia_db_write --argjson n "$1" --arg i "$2" --arg a "$3" --arg b "$4" --arg c "$5" \
+    '(.[] | select(.number == $n)) |= (.comments = ((.comments // []) + [{id:$i, author:{login:$a}, body:$b, createdAt:$c}]))'
 }
 ia_resumes() { grep -c '^resume ' "$IA_STUB/runner.log" || true; }
 ia_reset
