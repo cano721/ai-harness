@@ -1667,7 +1667,7 @@ for AS_DOC in "$ROOT/docs/configuration.md" "$ROOT/docs/privacy.md"; do
     assert_contains "$AS_TXT" "$AS_W" "#1103 N10 ${AS_DOC##*/} mentions $AS_W"
   done
 done
-assert_file "$ROOT/changelog.d/1103-auto-mode-notice.md"
+assert_contains "$(cat "$ROOT"/changelog.d/1103-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#1103" "#1103 N10 changelog records the notice"
 pass "#1103 N10 docs explain the notice keys"
 
 # #1103 N11: 실행기를 부르는 래퍼가 HARNESS_CLAUDE_JSON으로 격리되고, 실제 홈 .claude.json은 바뀌지 않았다.
