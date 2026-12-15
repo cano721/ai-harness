@@ -85,7 +85,8 @@ def _last_line(*texts):
 
 STAGE_KO = {"fixing": "수정 중", "pr": "PR 검토 대기", "deploy_wait": "병합됨 · 배포 대기", "observing": "배포됨 · 재발 관찰 중",
             "resolved": "해결", "regressed": "재발 · 다음 sweep이 다시 고침", "gave_up": "포기 · 사람에게 넘김",
-            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패", "approval": "승인 대기 · 사람 판단"}
+            "skipped": "건너뜀", "declined": "PR 닫힘", "failed": "실행 실패", "approval": "승인 대기 · 사람 판단",
+            "duplicate": "같은 원인 · 다른 PR에 연결"}
 OUTCOME_KO = {"left_for_user": "사람 판단 필요", "not_code_bug": "코드 버그 아님", "not_reproducible": "재현 불가",
               "no_result": "결과 없음", "deploy_unobserved": "배포 확인 못 함"}
 
@@ -131,7 +132,7 @@ def board_state(sig):
     st = sig.get("status")
     if st in ("gave_up", "failed", "pr_open", "awaiting_approval") or (st == "skipped" and sig.get("outcome") == "left_for_user"):
         return "needs_human"
-    if st in ("attempting", "verifying"):
+    if st in ("attempting", "verifying", "duplicate"):  # duplicate: 연결된 대상 PR이 끝나기를 기다린다(#1206)
         return "running"
     if st == "regressed":
         return "queued"
@@ -150,6 +151,19 @@ def stage(sig):
     if st == "verifying":
         return "observing" if sig.get("deployed_at") else "deploy_wait"
     return st or "unknown"
+
+
+def links_of(sig):
+    """근본 원인이 같아 연결된 시그니처(#1206). duplicate_of는 {signature, pr(https만), at}, duplicates는 이 시그니처를 가리키는
+    시그니처 이름 목록(문자열만 최대 20개)이다. 상태 파일 값을 믿지 않고 모양을 다시 만든다."""
+    d = sig.get("duplicate_of")
+    dup = None
+    if isinstance(d, dict) and isinstance(d.get("signature"), str) and d["signature"]:
+        pr = d.get("pr") if isinstance(d.get("pr"), str) and d["pr"].startswith("https://") else None
+        dup = {"signature": d["signature"][:200], "pr": pr, "at": str(d.get("at") or "")[:40] or None}
+    rows = sig.get("duplicates")
+    dups = [str(x)[:200] for x in rows if isinstance(x, str) and x][:20] if isinstance(rows, list) else []
+    return {"duplicate_of": dup, "duplicates": dups}
 
 
 def followups_of(sig):
@@ -261,7 +275,8 @@ class Store:
         queue = self.queue()
         for s in sigs:
             q, migrate = queue_of(s, queue)
-            s = {**s, "stage": stage(s), "last_run": last_run.get((s.get("project"), s.get("signature"))), "queue": q, "needs_migrate": migrate}
+            s = {**s, "stage": stage(s), "last_run": last_run.get((s.get("project"), s.get("signature"))), "queue": q, "needs_migrate": migrate,
+                 **links_of(s)}
             by_project.setdefault(s.get("project"), []).append(s)
         for lst in by_project.values():
             lst.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
@@ -329,7 +344,7 @@ class Store:
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
                     "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
-                    "followups": followups_of(s), "queue": q, "needs_migrate": migrate,
+                    "followups": followups_of(s), "queue": q, "needs_migrate": migrate, **links_of(s),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}

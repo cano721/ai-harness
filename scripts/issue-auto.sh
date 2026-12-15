@@ -44,6 +44,8 @@
 #   실행은 bug-fix 러너 start --guard(autofix-guard.sh의 권한 경계) --monitor-error로만 한다 — guard를 만들지 못하거나 러너가 --guard를
 #   받지 못하면 띄우지 않고 failed(guard_unavailable·runner_no_guard)다. 러너가 triage·reproduce에서 사람 판단으로 멈추면 기록은
 #   ignored(not_code_bug·not_reproducible), 시그니처는 skipped(유예 뒤 autofix가 다시 후보로 낸다)다. 러너가 없는 저장소는 큐에 넣지 않는다(needs_runner).
+#   러너가 진행 중인 다른 시그니처와 근본 원인이 같다고(Brief duplicate_of) 멈추면(#1206) 대상이 진행 중일 때만 기록은 ignored(duplicate_of),
+#   시그니처는 duplicate로 대상에 연결된다. 연결하지 못하면 기존 결정 대기(needs-decision)다.
 #   이슈 감시가 꺼져 있어도(HM_ISSUE_AUTO≠1) HM_AUTOFIX_AUTO=1이면 모니터링 소스만 돈다.
 # 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~5)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
 # autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
@@ -2200,7 +2202,8 @@ command_worker() {
   local merge_gate=false gate_on=false gate="" gate_res="" gate_reason="" gate_class="" start_utc="" body="" resume_file="" resume_run="" resume_clone="" resume_dir="" a=""
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
-  local account_home="" auth_tried="" expired_home="" switch_home="" mon="" classified="" sname=""
+  local account_home="" auth_tried="" expired_home="" switch_home="" mon="" classified="" sname="" dup_sig="" dup_pr="" dup_json=""
+  local -a dup_args=()
   local -a unset_env=()
   local remote_ci="" gate_rc="" gate_st="" ci_reruns=""
   local -a args=() acct_env=()
@@ -2500,6 +2503,18 @@ command_worker() {
     classified="$(monitor_classified "$st_file")"
     [[ -z "$classified" ]] || next=ignored reason="$classified"
   fi
+  # 근본 원인이 같은 다른 시그니처(#1206): 러너가 Brief의 duplicate_of로 멈췄으면(state .duplicate_of) 대상이 같은 프로젝트에서 진행 중일 때만
+  # 시그니처를 그 대상에 연결하고(autofix queue mark duplicate가 lock 안에서 확인) 기록을 큐에서 뺀다. 연결하지 못하면 기존 결정 대기 경로를 탄다.
+  if [[ -n "$mon" && "$next" == needs-decision && "$reason" == runner_exit_20 && -n "$st_file" && -f "$st_file" ]]; then
+    IFS=$'\037' read -r dup_sig dup_pr <<<"$(jq -r '[(.duplicate_of.signature? // "" | tostring), (.duplicate_of.pr? // "" | tostring)] | join("\u001f")' "$st_file" 2>/dev/null)"
+    [[ "$dup_pr" =~ ^https?://[^[:space:]]+$ ]] || dup_pr=""
+    [[ -z "$dup_pr" ]] || dup_args=(--pr "$dup_pr")
+    if [[ -n "$dup_sig" ]] && "$DIR/autofix-auto.sh" queue mark --project "$project" --signature "${id#monitor:}" --state duplicate --duplicate-of "$dup_sig" \
+      ${dup_args[@]+"${dup_args[@]}"} >>"$log_file" 2>&1; then
+      next=ignored reason=duplicate_of
+      dup_json="$(jq -cn --arg s "$dup_sig" --arg p "$dup_pr" '{signature:$s, pr:(if $p == "" then null else $p end)}')"
+    fi
+  fi
 
   case "$next" in
     queued)
@@ -2507,7 +2522,8 @@ command_worker() {
       outcome=requeued
       ;;
     ignored)
-      "$DIR/autofix-auto.sh" queue mark --project "$project" --signature "${id#monitor:}" --state skipped --outcome "$reason" >/dev/null 2>&1 \
+      # 중복 연결(duplicate_of)은 위에서 시그니처를 이미 duplicate로 옮겼다.
+      [[ "$reason" == duplicate_of ]] || "$DIR/autofix-auto.sh" queue mark --project "$project" --signature "${id#monitor:}" --state skipped --outcome "$reason" >/dev/null 2>&1 \
         || log_event "$project" label_error "$key" "$(jq -cn --arg r "$reason" '{state:"skipped", error:("autofix skip failed: " + $r)}')"
       outcome=ignored
       ;;
@@ -2608,7 +2624,8 @@ command_worker() {
   # 러너가 한도 리셋을 기다리다 끝났으면(워커 제한 시간 kill 포함) 그 리셋 시각을 남겨 hm_in_usage_backoff가 쓴다(#924).
   [[ "$reason" == usage_limit ]] || limit_reset=""
   rec_set "$key" '{status:$s, result:$o, reason:$r, pr:(if $pr == "" then null else $pr end), run_id:(if $id == "" then null else $id end), runner_status:(if $rst == "" then null else $rst end),
-      clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null, resets_at:(if $lr == "" then null else $lr end)}
+      clone:(if $c == "" then null else $c end), cost_usd:$cost, finished_at:$now, worker_pid:null, resets_at:(if $lr == "" then null else $lr end),
+      duplicate_of:(if $dup == "" then null else ($dup | fromjson) end)}
       + (if $rd == "" then {} else {runner_dir:$rd} end)
       + {requeue_resume:(if $s == "queued" and $c != "" then true else null end)}
       + (if $sw != "" then {account_home:$sw, auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
@@ -2625,14 +2642,15 @@ command_worker() {
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
-    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" --arg lr "$limit_reset" || true
+    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" --arg lr "$limit_reset" --arg dup "$dup_json" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
     --argjson m "$merge_gate" --argjson rq "$([[ "$next" == queued ]] && echo true || echo false)" --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" \
     --argjson ref "$(jq -c '{title, url} | with_entries(select((.value // "") != ""))' <<<"$rec")" \
-    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" --arg sw "$switch_home" --arg cs "$csmode" --arg lr "$limit_reset" \
+    --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" --arg sw "$switch_home" --arg cs "$csmode" --arg lr "$limit_reset" --arg dup "$dup_json" \
     '{outcome:$o, reason:$r, action:$a, exit_code:$e, duration_s:$d, cost_usd:$cost, log:$log} + $ref
+      + (if $dup == "" then {} else {duplicate_of:($dup | fromjson)} end)
       + (if $sw == "" then {} else {account_home:$sw} end) + (if $lr == "" then {} else {resets_at:$lr} end)
       + (if $nc == "" then {} elif $ra != "" then {net_cause:$nc, net_retry:$nn, retry_after:$ra} else {net_cause:$nc, net_retries:$nn} end)
       + (if $pr == "" then {} else {pr:$pr} end) + (if $id == "" then {} else {runner_run:$id} end)
@@ -2872,6 +2890,7 @@ command_status() {
        merging: ($all | map(select(.status | IN("merge-queued", "verifying")))
          | map({key, status, pr, merge_commit} + ($waits[.pr // ""] | if . then {review_wait: .} else {} end))),
        duplicates: ($all | map(select((.dup_prs // []) | length >= 2)) | map({key, prs: .dup_prs} + ref)),
+       linked: ($all | map(select((.duplicate_of // null) | type == "object")) | map({key, status, reason, duplicate_of} + ref)),
        counts: ($all | group_by(.status // "") | map({(.[0].status // "unknown"): length}) | add // {}),
        cursors: ($st.cursors // {})}'
 }

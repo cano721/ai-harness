@@ -45,7 +45,7 @@
       "renderer": 1
     },
     ".agents/skills/fix-bug/SKILL.md": {
-      "content_sha256": "3c550370bfc857e058c9ae0b1cbc5747bc1e8173912a88b66c8bb29d298bcee9",
+      "content_sha256": "ff8a08661e64bcf80cdb2cd910815aef44eb10454b165789c8bb4b4481d14d74",
       "template_version": "0.133.0",
       "renderer": 1
     },
@@ -60,7 +60,7 @@
       "renderer": 1
     },
     ".claude/commands/fix-bug.md": {
-      "content_sha256": "646d14542a1d3f9604ac63076860e1e9ac8717e9d8d2d09fb20c6d220cb0b155",
+      "content_sha256": "3e431a8ec760cd55500cf5f25f0fde4c28a37ef3a0413717ad7d91708cb66df9",
       "template_version": "0.133.0",
       "renderer": 1
     },

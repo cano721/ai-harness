@@ -82,7 +82,8 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 - **후보 → 기록**: tick이 후보를 모으기 전에 `autofix-auto.sh verify --project <id>`를 먼저 돌려 `resolved`·`regressed`를 반영한다. 후보는 `issue-source.sh candidates --source monitor`(= `autofix-auto.sh queue candidates`)가 내고 기록 키는 `<project>#monitor:<provider>:<hash>`다. 후보 사유는 `new`·`regressed`·`reappeared`·`retry`·유예가 끝난 `skipped`이고 `linked`는 큐에 넣지 않는다. 대상 판정은 허용 목록(`HM_AUTOFIX_REPOS`)으로 끝나므로 작성자·`auto` 라벨은 보지 않는다.
 - **러너만**: clone에 `.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`이 없으면 큐에 넣지 않고 `needs_runner`만 기록한다. `workflow-driver.sh start --workflow bug-fix --guard <권한 경계 파일> --monitor-error <에러 파일>`로 띄우고 두 파일은 clone 밖(`~/.ai-harness/issue-auto/pending/`)에 둔다. guard 정의는 `scripts/autofix-guard.sh`다(예전과 같다): Bash는 빌드·테스트 도구, `HM_AUTOFIX_BASH_ALLOW`, 좁은 git(push는 `fix/*`만), CI 조회용 `gh pr view|checks`·`gh run view|list`, origin에 고정된 PR 도구(`open-pr.sh`: `--ready`·`--list-open`·`--status`·`--check`)만 허용하고 모니터링 자격증명은 노드 세션·러너 프로세스 환경에서 지운다. 러너는 값을 실행 state에 두어 `resume`·`approve`·`revise`도 같은 제한을 쓰고 끄는 옵션은 없다.
 - **띄우지 못하는 경우**: guard를 만들지 못하면 `guard_unavailable`, 러너가 `--guard`·`--monitor-error`를 모르면(옛 생성물) `runner_no_guard`로 `failed`다. 어느 쪽도 guard 없이 띄우지 않는다.
-- **이슈와 같은 것**: 중복 감지(같은 기록 키의 PR 중복만. 다른 시그니처 간 근본 원인 중복은 #1206), 결정 대기·이어 가기, 동시 실행 슬롯, PR 호스트 연결 실패 처리. 결과 대응은 이슈 기록과 같고(`pr_opened`→`pr_open`, 결정 대기→`awaiting_approval`, 병합 완료→`verifying`) 아래 표처럼 시그니처 상태로 옮긴다.
+- **이슈와 같은 것**: 중복 감지(같은 기록 키의 PR 중복), 결정 대기·이어 가기, 동시 실행 슬롯, PR 호스트 연결 실패 처리. 결과 대응은 이슈 기록과 같고(`pr_opened`→`pr_open`, 결정 대기→`awaiting_approval`, 병합 완료→`verifying`) 아래 표처럼 시그니처 상태로 옮긴다.
+- **근본 원인이 같은 다른 시그니처(#1206)**: 러너 입력 `in_progress`와 본문 `## 진행 중인 다른 자동 수정` 절에 같은 프로젝트의 진행 중(`pr_open`·`verifying`·`awaiting_approval`) 시그니처를 최대 20개 싣는다. 진행 중 PR과 근본 원인이 같으면 새 PR을 열지 않고 duplicate로 보고한다 — Brief `duplicate_of`로 러너가 승인 전에 멈추고(exit 20), 대상이 아직 진행 중이면 시그니처는 `duplicate`(`duplicate_of:{signature, pr, at}`), 기록은 `ignored`(`duplicate_of`)가 된다. 대상이 진행 중이거나 `resolved`인 동안 후보로 다시 나오지 않고, 대상이 `resolved`가 되면 `verify`가 대상의 PR·배포 시각을 받아 `verifying`으로 옮겨 자기 재발을 본다. 대상이 해결 없이 끝나면 `unlinked`로 다시 후보가 된다. `status`는 `duplicate_of`와 역방향 `duplicates`를 낸다.
 - **분류 결과**: 러너가 triage에서 사람 판단으로 멈추면 `not_code_bug`, reproduce에서 멈추면 `not_reproducible` — 기록은 `ignored`, 시그니처는 `skipped`(유예 뒤 다시 후보). 그 밖의 PR 없는 사람 판단은 결정 대기로 남는다.
 - **재발**: `regressed`는 같은 키의 끝난 기록을 다시 `queued`로 돌리고 본문에 지난 PR과 재발 근거를 싣는다. 시도 상한(`HM_AUTOFIX_MAX_ATTEMPTS`)을 넘으면 `gave_up`.
 - **러너 승인 대기·결과**: 러너 post_merge monitor가 `track`을 부르면(실행 ID를 넘긴다) 같은 시도를 다시 세지 않는다. 후속 항목은 러너 Brief의 `followups`가 시그니처 상태에 남고 보드가 보여 준다.
@@ -98,5 +99,6 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 | `failed` | `failed` (실패 횟수 +1, PR이 열려 있으면 그대로) |
 | `needs-info` | `failed` (실패 횟수는 올리지 않음, PR이 열려 있으면 그대로) |
 | `ignored`(`not_code_bug`·`not_reproducible`) | `skipped` |
+| `ignored`(`duplicate_of`) | `duplicate` (시도 횟수는 되돌림) |
 
 예전 실행 기반(headless claude, `running.lock`, 하루 상한·실행당 예산·전용 주기)은 없다. 진행 중이던 시그니처는 `autofix-auto.sh migrate`로 미리 보고 `autofix-auto.sh migrate --apply`로 옮긴다(`pr_open`→`needs-review`, `awaiting_approval`→`needs-decision`, `verifying`→`done`, 백업 `state.json.bak-<UTC>`).
