@@ -297,9 +297,9 @@ verify_repo() { # $1=repo json
           continue
         fi
         [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
-        # 조회가 다시 성공하면 실패 표시를 지운다. 실패 이력이 없으면 상태를 쓰지 않는다.
+        # 조회가 다시 성공하면 실패 표시를 지운다. 값이 남아 있을 때만 쓴다 — 복구 때 null로 남긴 키로는 다시 쓰지 않는다.
         clear_fail='{}'
-        jq -e 'has("verify_fail_count") or has("verify_failed_since") or has("verify_fail_reason")' <<<"$rec" >/dev/null 2>&1 \
+        jq -e '(.verify_fail_count // .verify_failed_since // .verify_fail_reason) != null' <<<"$rec" >/dev/null 2>&1 \
           && clear_fail='{verify_fail_count:null,verify_failed_since:null,verify_fail_reason:null}'
         state="$(jq -r '.state // empty' <<<"$st")"
         case "$state" in
