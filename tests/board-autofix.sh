@@ -816,4 +816,40 @@ assert_contains "$BAF729_DRAWER" "b.append(el('p', 'ds-caption', f.reason))" "ea
 case "$BAF729_DRAWER" in *"innerHTML"*) fail "followups are not inserted as HTML" ;; esac
 pass "#729 AC6: the autofix card and drawer show followups"
 
+# #1206 AC5: 근본 원인이 같아 다른 시그니처에 연결된 에러(duplicate)는 대상 시그니처·PR을, 대상은 연결된 시그니처 목록을 싣는다.
+# 상태 값을 믿지 않는다: 시그니처는 문자열, PR은 https만, 목록은 문자열만 최대 20개. 연결이 없으면 duplicate_of null·duplicates 빈 배열이다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+sigs = [{"project": "shop", "signature": "sentry:1", "status": "pr_open", "title": "TypeError in cart", "pr": "https://github.com/acme/shop/pull/11",
+         "updated_at": "2026-12-03T00:00:00Z", "duplicates": ["sentry:2", 5]},
+        {"project": "shop", "signature": "sentry:2", "status": "duplicate", "title": "KeyError in cart", "updated_at": "2026-12-03T00:00:00Z",
+         "duplicate_of": {"signature": "sentry:1", "pr": "https://github.com/acme/shop/pull/11", "at": "2026-12-02T00:00:00Z"}, "duplicates": []},
+        {"project": "shop", "signature": "sentry:3", "status": "duplicate", "title": "bad", "updated_at": "2026-12-03T00:00:00Z",
+         "duplicate_of": {"signature": "sentry:1", "pr": "javascript:alert(1)"}},
+        {"project": "shop", "signature": "sentry:4", "status": "pr_open", "title": "plain", "updated_at": "2026-12-03T00:00:00Z"}]
+st = af.Store(sys.argv[2])
+st._cached = lambda args: "".join(json.dumps(s) + "\n" for s in sigs)
+st._load = lambda name: {}
+items = {i["signature"]: i for i in st.items(lambda: [], lambda r: r, ttl=0)}
+assert items["sentry:2"]["duplicate_of"] == {"signature": "sentry:1", "pr": "https://github.com/acme/shop/pull/11", "at": "2026-12-02T00:00:00Z"}, items["sentry:2"]
+assert items["sentry:2"]["stage"] == "duplicate" and items["sentry:2"]["state"] == "running", items["sentry:2"]
+assert items["sentry:3"]["duplicate_of"]["pr"] is None, items["sentry:3"]
+assert items["sentry:1"]["duplicates"] == ["sentry:2"] and items["sentry:1"]["duplicate_of"] is None, items["sentry:1"]
+assert items["sentry:4"]["duplicates"] == [] and items["sentry:4"]["duplicate_of"] is None, items["sentry:4"]
+st.config = lambda: {"repos": ["shop"]}
+st.readiness = lambda repo: {}
+view = st.view([], lambda r: r)
+vs = {s["signature"]: s for r in view["repos"] for s in r["signatures"]}
+assert vs["sentry:2"]["duplicate_of"]["signature"] == "sentry:1" and vs["sentry:1"]["duplicates"] == ["sentry:2"], vs
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1206" || fail "autofix items and view carry cleaned duplicate links"
+assert_contains "$(sed -n '/function afStatus(i) {/,/^  }$/p' "$ROOT/scripts/board/template.html")" "if (st === 'duplicate') return" "afStatus has a badge for a linked duplicate"
+BAF1206_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+assert_contains "$BAF1206_DRAWER" "같은 원인으로 추적 중인 시그니처" "the drawer shows the target signature of a duplicate"
+assert_contains "$BAF1206_DRAWER" "it.duplicate_of.pr" "the drawer links the target PR"
+assert_contains "$BAF1206_DRAWER" "같은 원인으로 연결된 시그니처" "the drawer shows the linked signatures of a target"
+assert_contains "$BAF1206_DRAWER" "(it.duplicates || []).length" "the linked line appears only when there are linked signatures"
+case "$BAF1206_DRAWER" in *"innerHTML"*) fail "duplicate links are not inserted as HTML" ;; esac
+pass "#1206 AC5: the autofix board shows duplicate links both ways"
+
 finish_tests
