@@ -72,16 +72,15 @@ HM_ACCOUNT_SWITCH_MOVE_BG=1      # 계정 자동 전환이 자동·직접 전환
 HM_ACCOUNT_SWITCH_AUTO_NOTICE=1  # 계정 자동 전환 실행기·자체 계정 등록이 .claude.json에 'auto mode를 기본으로?' 권유 창을 본 것으로 표시하는 키를 넣음(#1103). 0이면 끔
 HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이음매
 HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
-HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 자동 수정(draft PR)·해결 검증
+HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 이슈 감시 큐로 넘겨 고치고(PR) 해결 검증. 이슈 감시(HM_ISSUE_AUTO)가 꺼져 있어도 이 저장소의 monitor 행만 돎
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
-HM_AUTOFIX_INTERVAL_MINUTES=     # 자동 수정 sweep 전용 주기(분). 비면 정기 backfill 주기에 같이 돎. 바꾸면 schedule.sh install
 HM_AUTOFIX_BASH_ALLOW=           # 무인 에이전트에 더 허용할 검증 명령 패턴(세미콜론 구분, 예: "./scripts/ci.sh*")
 HM_AUTOFIX_DEPLOY_WAIT_DAYS=14   # 병합 커밋이 deploy_branch에 보이기를 기다리는 상한. 넘으면 gave_up
-HM_AUTOFIX_DAILY_MAX=3           # 하루 자동 수정 실행 상한. 0 = 하루 0회, 1000 이상 = 제한 없음
 HM_AUTOFIX_MAX_ATTEMPTS=2        # 시그니처당 PR 상한. 넘어서 재발하면 gave_up
 HM_AUTOFIX_SKIP_COOLDOWN_DAYS=7  # 코드 버그 아님·재현 불가로 넘긴 에러를 다시 볼 때까지
-HM_AUTOFIX_BUDGET_USD=10         # 자동 수정 1회 비용 상한. unlimited = 상한 없음(--max-budget-usd 생략)
-HM_AUTOFIX_TIMEOUT_MIN=60
+HM_AUTOFIX_TIMEOUT_MIN=60        # 시작 기록만 남고 멈춘 시도를 다시 후보로 보는 기준(분의 2배). 실행 시간 제한은 이슈 감시 설정을 따름
+# 예전 HM_AUTOFIX_DAILY_MAX·HM_AUTOFIX_BUDGET_USD는 더 읽지 않습니다 — 실행 주기·상한·예산은 이슈 감시 설정(HM_ISSUE_AUTO_*)을 따릅니다.
+# 예전 HM_AUTOFIX_INTERVAL_MINUTES는 이미 둔 sweep 전용 주기(schedule.sh install-autofix)에만 쓰이고, 그 sweep은 이제 판정(verify)만 합니다
 HM_ISSUE_AUTO=0                  # 1이면 이슈 감시 큐: tick마다 허용 저장소의 새 이슈 중 허용 작성자·harness:auto 이슈를 무인 처리
 HM_ISSUE_AUTO_REPOS=             # 이슈 감시 큐 대상 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
 HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 HM_ISSUE_AUTO_MERGE=1일 때만 자동 병합 관문에 넣고, 꺼져 있으면 pr과 같음

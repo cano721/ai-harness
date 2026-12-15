@@ -67,14 +67,10 @@
    |---|---|---|
    | 무인 실행을 켤까요? | `--auto 1` / `--auto 0` | 켜기 |
    | 이 저장소를 무인 실행 대상에 넣을까요? (기존 목록은 유지, 중복 없이 추가) | `--add-repo <project_id>` | 넣기 |
-   | sweep 주기(분, 1~999999 정수 — 5·90·180 등 아무 값. macOS가 아니면 60·24를 나누지 않는 주기는 cron 한 줄로 못 써 systemd 타이머를 안내한다)? 비워 두면 정기 실행 주기(`HM_AUTO_INTERVAL_MINUTES`, 기본 10분)에 같이 돈다 | `--interval-minutes N` / `off` | 비움(정기 실행 주기) |
-   | 하루 실행 상한? (0이면 하루 0회, `unlimited`면 제한 없음) | `--daily-max N` / `unlimited` | 3 |
    | 시그니처당 PR 상한? | `--max-attempts N` | 2 |
-   | 실행당 예산(USD)? (`unlimited`면 수정 실행에 비용 상한을 넘기지 않음) | `--budget-usd X` / `unlimited` | 10 |
 
-   사용자가 하루 상한이나 실행당 예산에 `unlimited`를 고르면 비용이 커질 수 있다고 한 줄로 알리고, 둘 다 `unlimited`면 "비용 상한이 없어진다"고 분명히 말한 뒤 그대로 쓸지 한 번 더 확인한다. `--daily-max unlimited`는 보드의 자동 harvest·sync '제한 없음'과 같은 관례로 `1000`을 쓴다(1000 이상 = 제한 없음 — 1000 이상의 수를 직접 넣어도 제한 없음으로 동작한다).
-
-   고른 값을 한 번에 쓴다: `$ROOT/scripts/autofix-auto.sh configure --auto 1 --add-repo <project_id> --daily-max 3 --max-attempts 2 --budget-usd 10 [--interval-minutes N]`. 이 명령은 해당 키만 바꾸고 다른 줄·주석·권한은 그대로 두며, 값이 하나라도 틀리면(정수·소수 아님 등) 아무것도 쓰지 않고 exit 2로 끝난다 — 메시지를 보여 주고 다시 묻는다. 출력 JSON(현재 값)을 사용자에게 보여 준다.
-   - 주기를 정했거나(`--interval-minutes N`) 끄면(`off`) 이어서 `$ROOT/scripts/schedule.sh install`을 돌려 sweep 전용 LaunchAgent를 등록(또는 내림)하고, `$ROOT/scripts/schedule.sh status`의 `autofix`(설치 여부·`interval_minutes`)로 확인해 보여 준다. macOS가 아니면 install이 cron 줄을 안내하므로 그대로 전한다.
+   고른 값을 한 번에 쓴다: `$ROOT/scripts/autofix-auto.sh configure --auto 1 --add-repo <project_id> --max-attempts 2`. 이 명령은 해당 키만 바꾸고 다른 줄·주석·권한은 그대로 두며, 값이 하나라도 틀리면 아무것도 쓰지 않고 exit 2로 끝난다 — 메시지를 보여 주고 다시 묻는다. 출력 JSON(현재 값)을 사용자에게 보여 준다.
+   - 실행 주기·하루 실행 상한·실행당 예산은 묻지 않는다. 무인 실행은 이슈 감시 큐(`issue-auto.sh`)가 하므로 그 설정(`issue-auto.sh configure`, 보드 '이슈 감시')을 따른다. `--interval-minutes`·`--daily-max`·`--budget-usd`는 안내만 하고 쓰지 않는다.
+   - 이 저장소에 프로젝트 러너(`.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`)가 없으면 무인 실행 대상이 되지 못한다(`needs_runner`). 러너가 없다고 알리고 `/ai-harness:harness-init`을 안내한다.
    - 검증 명령이 기본 빌드 도구 목록(gradle·maven·npm/pnpm/yarn·go·pytest·make·cargo)에 없으면 `HM_AUTOFIX_BASH_ALLOW="./scripts/ci.sh*"`처럼 패턴을 더하게 한다(이 값은 `configure`가 쓰지 않는다 — config에 직접 쓴다).
-   - 주기마다 검증 → 새 에러 1건 수정을 돈다. 전용 주기(`HM_AUTOFIX_INTERVAL_MINUTES`)는 유휴 대기 없이 돌지만 사용량 한도 직후 휴지(`HM_LLM_BACKOFF_HOURS`)와 하루 상한은 지킨다. 정기 실행 경로와 겹치면 늦게 온 sweep은 건너뛴다.
+   - 예전 실행 기반에서 진행 중이던 시그니처가 있으면 `$ROOT/scripts/autofix-auto.sh migrate`로 미리 보고 `migrate --apply`로 옮기게 한다.

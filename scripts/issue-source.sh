@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# 이슈 소스 어댑터: GitHub(gh CLI)·Jira(REST v3)·사용자 명령(command) 이슈를 한 계약으로 다룬다.
+# 이슈 소스 어댑터: GitHub(gh CLI)·Jira(REST v3)·사용자 명령(command) 이슈와 모니터링 에러(monitor, #1197)를 한 계약으로 다룬다.
 # 이슈 기반 실행(#712)의 러너·감시 큐가 트래커마다 다른 조회·상태 전환을 몰라도 되게 한다.
+# monitor는 트래커에 이슈를 만들지 않는 로컬 가상 소스다: ref monitor:<provider>:<hash>(= autofix 시그니처)는 설정과 상관없이 이 소스로 가고,
+#   candidates --source monitor는 autofix 후보(linked 제외)를, fetch는 에러 요약·본문·합성 수용 기준(세 줄)을 낸다.
+#   set_state·comment·link_pr은 autofix 상태(~/.ai-harness/autofix/<project>/state.json의 시그니처)만 바꾸고(autofix-auto.sh queue),
+#   comments는 그렇게 쌓인 로컬 코멘트를 돌려준다. clear_state·status·states·close·create는 exit 5다.
 #   detect <ref>                   ref(번호·키·URL)의 출처 판별 {"source","id"}
 #   config                         해석된 설정(개인 로컬 > 기준 브랜치 manifest > origin GitHub 기본값)과 출처(from)
 #   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author,author_id,created,updated,depends_on}(시각은 UTC Z)
 #                                  depends_on: 선행 이슈 참조 — GitHub 본문 `Depends on #N`·`Blocked by #N`(대소문자 무관) → "#N", Jira "is blocked by" 링크 키, command []
 #                                  author는 표시용, author_id는 바뀌지 않는 식별자(GitHub login·Jira accountId·command author_id) — 허용 판정은 author_id로
-#   candidates --since <ISO8601> [--by created|updated]
+#   candidates [--source monitor] --since <ISO8601> [--by created|updated]
 #                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
+#                                  --source monitor는 저장소의 monitor 설정으로 autofix 후보를 읽는다(범위는 autofix 규칙이 정해 --since로 거르지 않는다)
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
 #   clear_state <ref> <state>      그 상태의 라벨(매핑 이름과 <prefix><상태>)만 뗀다. 붙이는 라벨은 없고 닫힌 이슈에도 적용한다(#1144)
@@ -39,7 +44,7 @@ usage:
   issue-source.sh detect <ref>
   issue-source.sh config
   issue-source.sh fetch <ref>
-  issue-source.sh candidates --since <ISO8601> [--by created|updated]
+  issue-source.sh candidates [--source monitor] --since <ISO8601> [--by created|updated]
   issue-source.sh set_state <ref> <queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed>
   issue-source.sh clear_state <ref> <state>
   issue-source.sh status <ref>
@@ -49,7 +54,8 @@ usage:
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
   issue-source.sh create <title> <body-file>
-ref: 123 · #123 (GitHub), ABC-123 (Jira, HM_ISSUE_RE), 이슈 URL. command 설정이면 URL이 아닌 ref는 모두 command로 간다.
+ref: 123 · #123 (GitHub), ABC-123 (Jira, HM_ISSUE_RE), 이슈 URL, monitor:<provider>:<hash>(모니터링 에러, 설정과 무관).
+     command 설정이면 URL·monitor:가 아닌 ref는 모두 command로 간다.
 env:
   HM_ISSUE_HTTP   테스트용 HTTP 실행기: "<cmd> <METHOD> <URL> [<body>]" → 응답 본문
 EOF
@@ -288,6 +294,12 @@ detect_ref() { # $1=ref → REF_SOURCE·REF_ID(·REF_REPO). 판별 못 하면 rc
   local ref="$1" path="" host="" key="" key_re="^(${HM_ISSUE_RE})$"
   REF_SOURCE=""; REF_ID=""; REF_REPO=""
   [[ -n "$ref" && "$ref" != -* && "$ref" != *[[:space:]]* ]] || return 1
+  # 모니터링 에러(#1197)는 트래커 설정과 상관없다 — 깨진 이슈 소스 설정이 모니터링 실행을 막지 않게 load_config보다 먼저 가른다.
+  if [[ "$ref" == monitor:* ]]; then
+    [[ "$ref" =~ ^monitor:([A-Za-z0-9_-]+:[A-Za-z0-9._:-]+)$ ]] || return 1
+    REF_SOURCE="monitor"; REF_ID="${BASH_REMATCH[1]}"
+    return 0
+  fi
   load_config
   if [[ "$ref" =~ ^https?:// ]]; then
     split_url "$ref" || return 1
@@ -756,6 +768,29 @@ cmd_comments() {
       | {id: ((.id // "") | tostring), author: (.author | text_of), author_id: (.author_id | text_of), body: ((.body // "") | tostring), created: ((.created // "") | tostring)}]' <<<"$out"
 }
 
+# ── monitor (로컬 가상 소스, #1197) ─────────────────────────────────────────────
+# 상태·판정 규칙은 autofix-auto.sh가 갖는다. 여기서는 그 queue 명령으로 잇기만 한다 — 트래커·gh·HTTP를 부르지 않는다(fetch의 에러 본문 조회만 monitor-fetch).
+MON_PROJECT=""
+mon_setup() {
+  MON_PROJECT="$(project_id_for_cwd "$ROOT_DIR")"
+  [[ -n "$MON_PROJECT" ]] || die "monitor 소스: 이 저장소의 project_id를 정할 수 없습니다" 5
+}
+mon_queue() { "$DIR/autofix-auto.sh" queue "$1" --project "$MON_PROJECT" "${@:2}" || die "monitor 소스: autofix-auto.sh queue $1 실패" 3; }
+mon_fetch() { mon_queue fetch --root "$ROOT_DIR" --signature "$REF_ID"; }
+mon_candidates() {
+  local out=""
+  out="$(mon_queue candidates --root "$ROOT_DIR")"
+  # shellcheck disable=SC2016  # jq 변수
+  jq -c --arg key "$BY" 'sort_by(.[$key] // "")' <<<"$out" || die "monitor 후보를 읽지 못했습니다" 3
+}
+mon_set_state() { mon_queue mark --signature "$REF_ID" --state "$STATE" >/dev/null && result_json true applied; }
+mon_comment() { mon_queue comment --signature "$REF_ID" --file "$FILE"; }
+mon_comments() {
+  if [[ -n "$SINCE" ]]; then mon_queue comments --signature "$REF_ID" --since "$(jq -rn --argjson e "$SINCE_EPOCH" '$e | todate')"
+  else mon_queue comments --signature "$REF_ID"; fi
+}
+mon_link_pr() { mon_queue link --signature "$REF_ID" --pr "$PR_URL"; }
+
 # ── 진입 ───────────────────────────────────────────────────────────────────────
 SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"; TITLE=""
 
@@ -771,6 +806,7 @@ dispatch() { # $1=동작 → REF_SOURCE별 함수
     github) gh_setup; "gh_$1" ;;
     jira) jira_setup; "jira_$1" ;;
     command) cmd_setup; "cmd_$1" ;;
+    monitor) mon_setup; "mon_$1" ;;
     *) die "알 수 없는 출처: $REF_SOURCE" 2 ;;
   esac
 }
@@ -803,9 +839,20 @@ case "$action" in
     dispatch fetch
     ;;
   candidates)
+    cand_source=""
+    if [[ $# -ge 2 && "$1" == --source ]]; then
+      [[ "$2" == monitor ]] || die "candidates --source는 monitor만 받습니다(트래커 출처는 설정으로 정한다): $2" 2
+      cand_source="$2"
+      shift 2
+    fi
     [[ $# -ge 2 && "$1" == --since ]] || usage
     parse_since "$2"
     if [[ $# -eq 4 && "$3" == --by && ( "$4" == created || "$4" == updated ) ]]; then BY="$4"; elif [[ $# -ne 2 ]]; then usage; fi
+    if [[ -n "$cand_source" ]]; then
+      REF_SOURCE="$cand_source"
+      dispatch candidates
+      exit 0
+    fi
     load_config
     [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: candidates를 쓸 출처가 없습니다" 5
     REF_SOURCE="$(cfg_source)"
@@ -823,13 +870,13 @@ case "$action" in
     is_state "$2" || die "알 수 없는 상태: $2 (가능: $STATES)" 2
     STATE="$2"
     need_ref "$1"
-    [[ "$REF_SOURCE" != command ]] || die "command 출처는 clear_state를 지원하지 않습니다" 5
+    [[ "$REF_SOURCE" != command && "$REF_SOURCE" != monitor ]] || die "$REF_SOURCE 출처는 clear_state를 지원하지 않습니다" 5
     dispatch clear_state
     ;;
   status)
     [[ $# -eq 1 ]] || usage
     need_ref "$1"
-    [[ "$REF_SOURCE" != command ]] || die "command 출처는 status(선행 확인)를 지원하지 않습니다" 5
+    [[ "$REF_SOURCE" != command && "$REF_SOURCE" != monitor ]] || die "$REF_SOURCE 출처는 status(선행 확인)를 지원하지 않습니다" 5
     dispatch status
     ;;
   states)
@@ -862,6 +909,7 @@ case "$action" in
     dispatch link_pr
     ;;
   create)
+    [[ $# -ge 1 && "$1" != monitor:* ]] || die "monitor 출처는 create를 지원하지 않습니다(트래커에 이슈를 만들지 않는다)" 5
     [[ $# -eq 2 && -n "$1" ]] || usage
     [[ -f "$2" && -r "$2" ]] || die "본문 파일을 읽을 수 없습니다: $2" 2
     TITLE="$1" FILE="$2"

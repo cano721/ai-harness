@@ -190,7 +190,10 @@ SP_LINK="$(HM_DATA_DIR="$SP_DATA" hm_auto_plugin_link "$TEST_TMP/pr-0.81.0")"
 assert_eq "$TEST_TMP/pr-0.81.0" "$(readlink "$SP_LINK")" "stable link follows a plugin update between runs"
 # shellcheck disable=SC2016
 assert_contains "$(<"$ROOT/scripts/harvest-auto.sh")" 'scripts_dir="$(hm_auto_plugin_link "$plugin_root")/scripts"' "harvest worker allows scripts through the stable link"
-for SP_SKILL in harvest harness-init autofix; do
+# autofix는 headless 실행이 없어(#1197) --scripts를 받지 않는다. 러너 guard는 같은 고정 링크로 PR 도구를 허용한다.
+# shellcheck disable=SC2016
+assert_contains "$(<"$ROOT/scripts/autofix-guard.sh")" 'scripts_dir="$(hm_auto_plugin_link "$plugin_root")/scripts"' "the autofix guard allows scripts through the stable link"
+for SP_SKILL in harvest harness-init; do
   # shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
   assert_contains "$(<"$ROOT/skills/$SP_SKILL/SKILL.md")" '`--scripts <dir>`' "$SP_SKILL skill uses the scripts path the unattended worker passes"
 done

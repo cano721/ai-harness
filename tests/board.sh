@@ -218,7 +218,8 @@ assert_eq "{}" "$(board_hold "$(jq -cn --arg p "$BOARD_T/headless.jsonl" '{tool_
 printf '%s\n' '{"type":"user","entrypoint":"sdk-cli"}' '{"type":"assistant","entrypoint":"cli"}' >"$BOARD_T/attended.jsonl"
 assert_eq "held" "$(board_hold "$(jq -cn --arg p "$BOARD_T/attended.jsonl" '{tool_name: "Bash", session_id: "s-attended", transcript_path: $p}')")" "board still holds a request from an interactive session"
 # claude -p 를 띄우는 곳은 모두 신호를 넘긴다(SDK 세션 안에서 띄우면 entrypoint 가 부모 값이라 훅이 구분하지 못한다).
-for f in scripts/autofix-auto.sh scripts/harvest-auto.sh scripts/auto-merge.sh scripts/digest.sh scripts/ab.sh templates/workflow-driver/workflow-driver.sh; do
+# autofix-auto.sh는 claude -p를 띄우지 않는다(#1197) — 실행은 이슈 감시가 러너로 한다.
+for f in scripts/harvest-auto.sh scripts/auto-merge.sh scripts/digest.sh scripts/ab.sh templates/workflow-driver/workflow-driver.sh; do
   assert_contains "$(cat "$ROOT/$f")" "AI_HARNESS_HEADLESS=1" "$f marks its unattended claude session as headless"
 done
 assert_eq "true" "$(board_sh stop | jq -r '.stopped')" "board stop stops the server"

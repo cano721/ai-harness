@@ -19,7 +19,7 @@ GET  /autofix/log?t&name         autofix 실행 로그(~/.ai-harness/autofix/log
 POST /autofix/check {t, repo}    monitor-fetch.sh check(외부 API) — 버튼으로만, 결과 캐시
 POST /autofix/candidates {t, repo}  autofix-auto.sh candidates(외부 API) — 버튼으로만, 결과 캐시
 POST /autofix/detail {t, repo, signature}  monitor-fetch.sh detail(외부 API, 비밀값 가림) — 줄을 펼친 뒤 버튼으로만, 결과 캐시
-POST /autofix/configure {t, ...} autofix-auto.sh configure로만 개인 설정을 씀. 주기를 바꾸면 schedule.sh install-autofix·status
+POST /autofix/configure {t, auto?, add_repo?, remove_repo?, max_attempts?} autofix-auto.sh configure로만 개인 설정을 씀(주기·상한·예산은 이슈 감시 설정)
 POST /autofix/setup {t, repo}    그 저장소에서 /ai-harness:autofix setup 세션을 띄움
 POST /autofix/discover {t, provider, site?, org?, hours}  monitor-fetch.sh discover(외부 API) — 버튼으로만, 결과 캐시
 POST /autofix/monitor {t, repo, provider, site?, org?, picks, options?}  캐시한 discover 줄로 만든 monitor를 monitor-fetch.sh save로 씀

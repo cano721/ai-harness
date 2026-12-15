@@ -24,7 +24,7 @@ printf '{"project_id":"blog"}\n' >"$BAF_T/repos/blog/.ai-harness/harness.json"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$BAF_T/repos/tool/tools/errors.sh"; chmod +x "$BAF_T/repos/tool/tools/errors.sh"
 printf '{"provider":"command","command":"tools/errors.sh"}\n' >"$BAF_DATA/autofix/monitors/tool.json"
 jq -cn --arg r "$BAF_T/repos/shop" '{event:"finished", project:"shop", scope:"repo", at:"2026-11-01T00:00:00Z", repo:$r, result:"none"}' >"$BAF_DATA/harvest-auto/runs.jsonl"
-printf '# mine\nHM_AUTOFIX_AUTO="1"\nHM_AUTOFIX_REPOS="shop,tool"\nHM_AUTOFIX_DAILY_MAX="3"\nHM_DELIVERY_LEVEL="merge"\nHM_AUTOFIX_BUDGET_USD="7"\n' >"$BAF_DATA/config"
+printf '# mine\nHM_AUTOFIX_AUTO="1"\nHM_AUTOFIX_REPOS="shop,tool"\nHM_AUTOFIX_DAILY_MAX="3"\nHM_DELIVERY_LEVEL="merge"\nHM_AUTOFIX_MAX_ATTEMPTS="4"\n' >"$BAF_DATA/config"
 chmod 600 "$BAF_DATA/config"
 BAF_TODAY="$(date -u +%Y-%m-%d)"
 mkdir -p "$BAF_DATA/autofix/$(hm_short_key shop)"
@@ -50,6 +50,10 @@ jq -cn '{type:"result", result:"원인: 어댑터가 빈 응답을 null로 넘�
   jq -cn --arg d "$BAF_TODAY" '{at:($d+"T00:30:00Z"), event:"started", project:"shop", signature:"sentry:6", reason:"retry", log:"/nonexistent/c.log"}'
   jq -cn --arg d "$BAF_TODAY" '{at:($d+"T00:40:00Z"), event:"finished", project:"shop", signature:"sentry:6", outcome:"failed", reason:"agent_error", duration_s:120, cost_usd:1.25, exit_code:1, log:"/nonexistent/c.log"}'
 } >"$BAF_DATA/autofix/runs.jsonl"
+# 이슈 감시 큐 기록(#1197): sentry:1만 큐에 있고(working), 진행 중인 sentry:2·3은 큐 기록이 없다(이전 전).
+mkdir -p "$BAF_DATA/issue-auto"
+jq -n '{issues:{"shop#monitor:sentry:1":{project:"shop", id:"monitor:sentry:1", status:"working", reason:"", title:"NullPointerException in cart"},
+  "shop#monitor:sentry:5":{project:"shop", id:"monitor:sentry:5", status:"needs-decision", title:"Disk full"}}}' >"$BAF_DATA/issue-auto/state.json"
 # 가짜 실행기: 외부 API를 부르는 동작(check·candidates)과 LaunchAgent 설치만 가로채고, 나머지는 진짜 스크립트로 넘긴다.
 cat >"$BAF_T/monitor-fetch.sh" <<EOF
 #!/usr/bin/env bash
@@ -133,7 +137,11 @@ assert_eq "sentry:1:pr:42 sentry:2:deploy_wait:9 sentry:3:observing:5 sentry:4:r
 assert_eq "left_for_user|agent_error|2026-11-03T00:00:00Z" \
   "$(jq -r '[.repos[] | select(.project == "shop") | .signatures[]] | [(.[] | select(.signature == "sentry:5") | .outcome), (.[] | select(.signature == "sentry:6") | .last_run.reason), (.[] | select(.signature == "sentry:3") | .last_check_at)] | join("|")' <<<"$BAF")" \
   "autofix progress carries why an error was left or failed, and the last observation"
-assert_eq "2|3|3.75|8" "$(jq -r '"\(.today.started)|\(.today.daily_max)|\(.cost_usd)|\(.runs | length)"' <<<"$BAF")" "autofix runs: today against the daily cap, total cost, recent runs"
+assert_eq "3.75|8|null" "$(jq -r '"\(.cost_usd)|\(.runs | length)|\(.today)"' <<<"$BAF")" "autofix runs: total cost and recent runs, no daily cap or lock (the issue queue decides)"
+# 이슈 감시 큐 상태(#1197): 기록 키 <project>#monitor:<signature>의 status를 시그니처마다 붙이고, 진행 중인데 기록이 없으면 이전 전으로 표시한다.
+assert_eq "sentry:1:shop#monitor:sentry:1:working:false sentry:2:null:null:true sentry:3:null:null:true sentry:4:null:null:false sentry:5:shop#monitor:sentry:5:needs-decision:false sentry:6:null:null:false" \
+  "$(jq -r '[.repos[] | select(.project == "shop") | .signatures[] | "\(.signature):\(.queue.key):\(.queue.status):\(.needs_migrate)"] | sort | join(" ")' <<<"$BAF")" \
+  "each signature carries its issue-auto queue status, and in-flight ones without a record are flagged for migrate"
 assert_eq "finished:failed:120:1.25" "$(jq -r '.runs[0] | "\(.event):\(.outcome):\(.duration_s):\(.cost_usd)"' <<<"$BAF")" "recent runs are newest first"
 # 통합 목록(#278 2차): 에러 시그니처가 작업·하네스 동작과 같은 상태 열로 status.json에 들어간다.
 BAF_STATUS="$(curl -s "$BAF_BASE/status.json?t=$BAF_TOKEN")"
@@ -164,7 +172,9 @@ prstate.apply(items)
 got = [(i["state"], i.get("stage"), i["actions"]) for i in items]
 assert got == [("running", "deploy_wait", []), ("done", "declined", []), ("needs_human", "gave_up", ["open_agent"]), ("done", None, [])], got
 ' "$ROOT/scripts/board" || fail "a merged autofix PR moves to running, a closed one to done, other cards keep their state"
-assert_eq "true|shop,tool|3" "$(jq -r '"\(.config.auto)|\(.config.repos | join(","))|\(.config.daily_max)"' <<<"$BAF")" "autofix view shows the unattended settings"
+assert_eq "true|shop,tool|true" "$(jq -r '"\(.config.auto)|\(.config.repos | join(","))|\(.config.follows_issue_auto)"' <<<"$BAF")" "autofix view shows the unattended settings and that execution follows the issue watch"
+assert_eq "working|shop#monitor:sentry:1" "$(jq -r '.[] | select(.signature == "sentry:1") | "\(.queue.status)|\(.queue.key)"' <<<"$BAF_ITEMS")" "a board card carries its queue status"
+assert_eq "true" "$(jq -r '[.[] | select(.signature == "sentry:2")][0].needs_migrate' <<<"$BAF_ITEMS")" "a board card without a queue record is flagged for migrate"
 assert_eq "null|null" "$(jq -r '[.repos[] | select(.project == "shop") | .check, .candidates] | map(tostring) | join("|")' <<<"$BAF")" \
   "the board does not call the monitoring tool on its own"
 [[ ! -e "$BAF_T/check.log" && ! -e "$BAF_T/candidates.log" ]] || fail "opening the autofix view makes no external call"
@@ -241,31 +251,27 @@ find "$BAF_DATA/autofix/monitors/blog.json" -delete
 assert_eq "1" "$(wc -l <"$BAF_T/detail.log" | tr -d ' ')" "only the button press calls the monitoring tool for a stack"
 # 설정 쓰기: configure만 거친다. 틀린 값은 아무것도 바꾸지 않는다.
 BAF_CFG_BEFORE="$(<"$BAF_DATA/config")"
-assert_eq "false" "$(baf_post configure '{"daily_max":"x","auto":false}' | jq -r '.ok')" "configure rejects a bad value"
-assert_eq "false" "$(baf_post configure '{"budget_usd":0}' | jq -r '.ok')" "configure rejects a zero budget"
+assert_eq "false" "$(baf_post configure '{"max_attempts":"x","auto":false}' | jq -r '.ok')" "configure rejects a bad value"
+assert_eq "false" "$(baf_post configure '{"max_attempts":0}' | jq -r '.ok')" "configure rejects a zero max attempts"
 assert_eq "false" "$(baf_post configure '{"remove_repo":"a b"}' | jq -r '.ok')" "configure rejects a bad repo id"
 assert_eq "false" "$(baf_post configure '{"add_repo":"--auto"}' | jq -r '.ok')" "configure rejects a repo id that looks like a flag"
 assert_eq "$BAF_CFG_BEFORE" "$(<"$BAF_DATA/config")" "a rejected configure changes nothing"
-assert_eq "true" "$(baf_post configure '{"remove_repo":"tool","daily_max":5,"max_attempts":3,"budget_usd":2.5}' | jq -r '.ok')" "configure writes valid values"
+assert_eq "true" "$(baf_post configure '{"remove_repo":"tool","max_attempts":3}' | jq -r '.ok')" "configure writes valid values"
 BAF_CFG="$(<"$BAF_DATA/config")"
 assert_contains "$BAF_CFG" 'HM_AUTOFIX_REPOS="shop"' "removing a target repo goes through configure"
-assert_contains "$BAF_CFG" 'HM_AUTOFIX_DAILY_MAX="5"' "daily max goes through configure"
+assert_contains "$BAF_CFG" 'HM_AUTOFIX_MAX_ATTEMPTS="3"' "max attempts goes through configure"
 assert_contains "$BAF_CFG" "# mine" "configure keeps other lines"
-# 제한 없음·직접 입력: configure 규칙 그대로, 틀린 값은 아무것도 바꾸지 않는다.
+# 주기·하루 상한·예산은 이슈 감시 설정을 따른다(#1197): 보드는 이 키를 넘기지 않으므로 바꿀 값이 없는 요청이고, 일정 등록도 부르지 않는다.
 BAF_CFG_BEFORE="$(<"$BAF_DATA/config")"
-assert_eq "false" "$(baf_post configure '{"daily_max":"unlimited","budget_usd":"lots"}' | jq -r '.ok')" "a bad budget rejects the whole change"
-assert_eq "false" "$(baf_post configure '{"interval_minutes":"1.5"}' | jq -r '.ok')" "a bad custom interval is rejected"
-assert_eq "$BAF_CFG_BEFORE" "$(<"$BAF_DATA/config")" "rejected unlimited or custom values change nothing"
-assert_eq "true|1000|true|unlimited" "$(baf_post configure '{"daily_max":"unlimited","budget_usd":"unlimited"}' | jq -r '"\(.ok)|\(.config.daily_max)|\(.config.daily_unlimited)|\(.config.budget_usd)"')" \
-  "the board sets unlimited daily max and budget through configure"
-assert_eq "true|7.5" "$(baf_post configure '{"daily_max":5,"budget_usd":"7.5"}' | jq -r '"\(.ok)|\(.config.budget_usd)"')" "a typed budget amount goes through configure"
-[[ ! -e "$BAF_T/schedule.log" ]] || fail "no schedule change without an interval change"
-BAF_S="$(baf_post configure '{"interval_minutes":15}')"
-assert_eq "install-autofix status" "$(paste -sd' ' "$BAF_T/schedule.log")" "an interval change installs only the autofix schedule and reads its status"
-assert_eq "true|15" "$(jq -r '"\(.ok)|\(.schedule.status.autofix.interval_minutes)"' <<<"$BAF_S")" "the configure answer shows the schedule status"
-assert_contains "$(jq -r '.schedule.install' <<<"$BAF_S")" "15분마다" "the configure answer shows the install output"
+for BAF_K in '{"daily_max":5}' '{"budget_usd":2.5}' '{"interval_minutes":15}' '{"daily_max":"unlimited","budget_usd":"unlimited","interval_minutes":15}'; do
+  assert_eq "false|바꿀 값이 없음" "$(baf_post configure "$BAF_K" | jq -r '"\(.ok)|\(.message)"')" "configure ignores the retired key $BAF_K"
+done
+assert_eq "$BAF_CFG_BEFORE" "$(<"$BAF_DATA/config")" "retired keys change nothing"
+[[ ! -e "$BAF_T/schedule.log" ]] || fail "the board no longer installs an autofix schedule"
+assert_eq "true|false|null" "$(baf_post configure '{"auto":false,"interval_minutes":15}' | jq -r '"\(.ok)|\(.config.auto)|\(.schedule)"')" "a retired key sent with a real one only writes the real one"
 assert_eq "true|false" "$(baf_post configure '{"add_repo":"blog","auto":false}' | jq -r '"\(.ok)|\(.config.auto)"')" "turning unattended runs off goes through configure"
 assert_contains "$(<"$BAF_DATA/config")" 'HM_AUTOFIX_REPOS="shop,blog"' "adding a target repo goes through configure"
+[[ ! -e "$BAF_T/schedule.log" ]] || fail "no schedule call after configure"
 # 보드는 config 값을 띄운 시점의 환경으로 들고 있지 않는다: config에서 지운 키는 다음 조회부터 사라진다.
 assert_eq "false|shop,blog" "$(baf_get | jq -r '"\(.config.auto)|\(.config.repos | join(","))"')" "turning unattended runs off shows on the next read"
 assert_eq '"merge"' "$(curl -s "$BAF_BASE/settings?t=$BAF_TOKEN" | jq -c '.personal.HM_DELIVERY_LEVEL')" "settings read the personal level from config"
@@ -281,9 +287,9 @@ assert_eq '"codex"' "$(curl -s "$BAF_BASE/settings?t=$BAF_TOKEN" | jq -c '.perso
 assert_contains "$(<"$BAF_DATA/config")" 'HM_RUNTIME="codex"' "the runtime is written to the personal config"
 assert_eq "false" "$(curl -s -X POST -H "Origin: $BAF_BASE" -d "$(jq -cn --arg t "$BAF_TOKEN" '{t: $t, scope: "default", runtime: "gemini"}')" "$BAF_BASE/settings/runtime" | jq -r '.ok')" "the board rejects an unknown runtime"
 assert_contains "$(<"$BAF_DATA/config")" 'HM_RUNTIME="codex"' "a rejected runtime keeps the saved one"
-# 보드를 띄울 때 config에 있던 autofix 키(예산 7)를 지우면 기본값(10)으로 보인다 — 띄운 시점의 환경 값이 남지 않는다.
-grep -v '^HM_AUTOFIX_BUDGET_USD=' "$BAF_DATA/config" >"$BAF_T/config.tmp" && mv "$BAF_T/config.tmp" "$BAF_DATA/config"
-assert_eq "10" "$(baf_get | jq -r '.config.budget_usd')" "an autofix key removed from config falls back to its default, not the board's startup value"
+# 보드를 띄울 때 config에 있던 autofix 키(최대 시도 4)를 지우면 기본값(2)으로 보인다 — 띄운 시점의 환경 값이 남지 않는다.
+grep -v '^HM_AUTOFIX_MAX_ATTEMPTS=' "$BAF_DATA/config" >"$BAF_T/config.tmp" && mv "$BAF_T/config.tmp" "$BAF_DATA/config"
+assert_eq "2" "$(baf_get | jq -r '.config.max_attempts')" "an autofix key removed from config falls back to its default, not the board's startup value"
 # 세션으로 열기 프롬프트: 외부 데이터(제목·시그니처·요약)는 잘라서 인용 블록 안에만 둔다.
 HARNESS_METRICS_DIR="$BAF_DATA" python3 -I -B -c '
 import importlib.util, sys
@@ -314,8 +320,13 @@ BAF_LOG="$(<"$BAF_DATA/board/actions.jsonl")"
 assert_contains "$BAF_LOG" '"action": "autofix_configure"' "autofix writes are logged"
 case "$BAF_LOG$(baf_get)" in *"$BAF_SECRET"*) fail "no credential value in board responses or logs" ;; esac
 assert_eq "true" "$(baf_sh stop | jq -r '.stopped')" "autofix board stops"
-assert_contains "$(<"$ROOT/scripts/board/template.html")" "에러마다 LLM 세션" "autofix view states the token boundary next to the settings"
-assert_contains "$(<"$ROOT/scripts/board/template.html")" "비용 상한이 없습니다" "choosing unlimited daily max and budget shows a strong cost warning"
+BAF_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BAF_TPL" "실행 주기·하루 상한·예산은 이슈 감시 설정을 따릅니다" "the autofix settings point interval, daily cap and budget to the issue watch settings"
+assert_contains "$BAF_TPL" "goLink('이슈 감시 설정 열기', 'settings', 'harness')" "the settings note links to the harness settings issue watch group"
+assert_contains "$BAF_TPL" "goLink('이슈 감시 보기', 'list', null, 'harness')" "the autofix screen links to the issue watch section"
+assert_contains "$BAF_TPL" "실행·결정은 이슈 감시에서 진행합니다" "the autofix screen says execution and decisions happen in the issue watch"
+assert_contains "$BAF_TPL" "autofix-auto.sh migrate" "the autofix screen tells how to migrate in-flight signatures"
+case "$BAF_TPL" in *set-af-interval*|*set-af-daily*|*set-af-budget*|*adata.today*) fail "the retired interval, daily cap and budget controls and the daily counter are gone" ;; esac
 # 한 사건은 한 카드(#291): 보드가 띄운 '세션으로 열기' 세션은 그 에러 카드와 이어진다.
 HARNESS_METRICS_DIR="$BAF_DATA" python3 -I -B -c '
 import importlib.util, sys

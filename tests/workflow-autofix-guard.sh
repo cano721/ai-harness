@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — 권한 경계(start --guard, #710): 무인 autofix가 넘긴 허용 목록이 쓰기·명령 노드 세션에
+# 회귀 테스트 — 그래프 러너 — 권한 경계(start --guard, #710): 이슈 감시 큐의 모니터링 기록(#1197)이 넘긴 허용 목록이 쓰기·명령 노드 세션에
 # 그대로 들어가고, resume 뒤에도 유지되며, guard 실행은 무인 실행이 아니라 개인 자동화 단계대로 병합한다.
 # 실행: bash tests/run.sh workflow-autofix-guard
 # shellcheck source=tests/lib.sh
@@ -9,7 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 # shellcheck source=tests/lib-merge.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-merge.sh"
 
-# autofix-auto.sh guard_json과 같은 모양의 권한 경계. ./scripts/ci.sh*·true는 HM_AUTOFIX_BASH_ALLOW로 더한 프로젝트 명령이다
+# scripts/autofix-guard.sh guard_json과 같은 모양의 권한 경계. ./scripts/ci.sh*·true는 HM_AUTOFIX_BASH_ALLOW로 더한 프로젝트 명령이다
 # (true는 가짜 Brief의 기본 검사 명령 FAKE_CHECK).
 GUARD_FILE="$DRIVER_TMP/guard.json"
 # pr_tool은 가짜 open-pr(tests/fixtures/driver/open-pr.sh)다 — 러너 publish(#309)가 그것으로 PR을 조회·생성한다.
