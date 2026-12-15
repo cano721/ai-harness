@@ -135,7 +135,7 @@ as_settings() {
 as_run() {
   env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
     HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$AS_T/owner-watch-spawn.log" HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$AS_T/bg-move-spawn.log" \
-    HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" python3 "$ROOT/scripts/board/account_switch.py" "$@"
+    HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" HARNESS_CLAUDE_JSON="$AS_T/claude.json" python3 "$ROOT/scripts/board/account_switch.py" "$@"
 }
 # $1=claude agents 출력 [$2=종료 코드]
 as_agents() { printf '%s\n' "$1" >"$AS_AGENTS_OUT"; echo "${2:-0}" >"$AS_AGENTS_RC"; }
@@ -858,7 +858,7 @@ AS_PORT="$(free_port)"
 as_board() {
   env -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN JIRA_BASE_URL= BOARD_JIRA_URL= \
     PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="${AS_ORCA:-$AS_BIN/orca}" HARNESS_METRICS_DIR="$AS_DATA" \
-    HARNESS_CLAUDE_PROJECTS_DIR="$AS_T/projects" HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" BOARD_CLAUDE_PROFILE_GLOBS= \
+    HARNESS_CLAUDE_PROJECTS_DIR="$AS_T/projects" HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" HARNESS_CLAUDE_JSON="$AS_T/claude.json" BOARD_CLAUDE_PROFILE_GLOBS= \
     HM_LAUNCH_AGENTS_DIR="$AS_T/agents" HM_SCHEDULE_NO_LAUNCHCTL=1 \
     BOARD_PORT="${AS_BOARD_PORT:-$AS_PORT}" BOARD_NO_BROWSER=1 BOARD_IDLE_EXIT=0 bash "$ROOT/scripts/board/board.sh" "$@"
 }
@@ -1393,7 +1393,7 @@ for AS_ARGS in "dialog" "dialog nope" "dialog on extra"; do
   as_run $AS_ARGS >/dev/null 2>&1 || AS_RC=$?
   assert_eq "2" "$AS_RC" "#1046 A5 '$AS_ARGS' is a usage error"
 done
-assert_contains "$(as_run nope 2>&1 || true)" "[detect|homes|dialog on|off|status]" "#1046 A5 usage lists dialog"
+assert_contains "$(as_run nope 2>&1 || true)" "[detect|homes|dialog on|off|status|notice on|off|status]" "#1046 A5 usage lists dialog"
 pass "#1046 A5 missing files and usage errors"
 
 # #1046 A6: 보드 GET과 실행기는 대상 파일을 쓰지 않는다. POST …/dialog는 confirmed 없는 켜기를 400으로 거부하고,
@@ -1480,12 +1480,210 @@ assert_contains "$AS_CONF" "조직 관리자" "#1046 A10 docs name the risk"
 assert_contains "$AS_CONF" "dialog off" "#1046 A10 docs tell how to undo"
 pass "#1046 A10 configuration docs explain the account dialog setting"
 
+# ---- #1103 'auto mode를 기본으로?' 권유 창 막기(account_switch.py notice on|off|status, 실행기 자동 채우기) ----
+# 대상은 HARNESS_CLAUDE_JSON과 계정 목록 폴더(a·b·c·x)의 .claude.json이다. 세 키를 true로 넣고 다른 키·형식·권한을 지킨다.
+AS_NJ="$AS_T/claude.json"
+AS_NKEYS='[.hasSeenAutoDefaultNotice, .autoDefaultNoticeOnAccount, .hasSeenAutoDefaultNudge]'
+as_nfiles() { printf '%s\n' "$AS_NJ" "$AS_PRI_HOME/.claude.json" "$AS_B_HOME/.claude.json" "$AS_C_HOME/.claude.json" "$AS_OTHER_HOME/.claude.json"; }
+as_nclear() { local f; while IFS= read -r f; do rm -f "$f"; done <<<"$(as_nfiles)"; }
+as_nsnap() {
+  local f
+  while IFS= read -r f; do
+    if [ -e "$f" ] || [ -L "$f" ]; then printf '%s %s %s\n' "$f" "$(cksum <"$f")" "$(as_mode "$f")"; else printf '%s missing\n' "$f"; fi
+  done <<<"$(as_nfiles)"
+}
+as_nkeys() { jq -c "$AS_NKEYS" "$1"; }
+as_nstate() { as_run notice status | jq -r '.state'; }
+as_ino() { stat -c '%i' "$1" 2>/dev/null || stat -f '%i' "$1"; }
+as_mtime() { stat -c '%Y.%i' "$1" 2>/dev/null || stat -f '%m.%i' "$1"; }
+# N11: 실제 홈의 .claude.json — 블록 끝에서 바뀌지 않았는지 본다.
+AS_REAL_CJ="$HOME/.claude.json"
+as_realsnap() { if [ -e "$AS_REAL_CJ" ]; then cksum <"$AS_REAL_CJ"; else echo missing; fi; }
+AS_REAL_SNAP="$(as_realsnap)"
+as_reset
+as_accounts a 10 10 10
+
+# #1103 N1: notice on은 모든 대상에 세 키를 넣고 기존 키 값·순서·들여쓰기(2칸·탭·한 줄)·비ASCII·마지막 줄바꿈·권한을 지킨다. 없던 파일은 600.
+as_nclear
+printf '{\n  "oauthAccount": {\n    "emailAddress": "a@example.com"\n  },\n  "projects": {},\n  "한글": "값"\n}\n' >"$AS_NJ"; chmod 644 "$AS_NJ"
+printf '{\n\t"projects": {},\n\t"oauthAccount": {\n\t\t"emailAddress": "b@example.com"\n\t}\n}' >"$AS_PRI_HOME/.claude.json"; chmod 640 "$AS_PRI_HOME/.claude.json"
+printf '{"oauthAccount": {"emailAddress": "c@example.com"}, "projects": {}}\n' >"$AS_B_HOME/.claude.json"; chmod 644 "$AS_B_HOME/.claude.json"
+AS_NOUT="$(as_run notice on)" || fail "#1103 N1 notice on exits 0"
+assert_eq "5" "$(jq '.changed | length' <<<"$AS_NOUT")" "#1103 N1 every target is changed"
+while IFS= read -r AS_F; do
+  assert_eq "[true,true,true]" "$(as_nkeys "$AS_F")" "#1103 N1 $AS_F gets the three keys"
+done <<<"$(as_nfiles)"
+assert_eq '["oauthAccount","projects","한글","hasSeenAutoDefaultNotice","autoDefaultNoticeOnAccount","hasSeenAutoDefaultNudge"]|a@example.com' \
+  "$(jq -c 'keys_unsorted' "$AS_NJ")|$(jq -r '.oauthAccount.emailAddress' "$AS_NJ")" "#1103 N1 other keys keep their values and order"
+assert_eq "1|1" "$(grep -c '"한글": "값"' "$AS_NJ")|$(grep -c '^    "emailAddress"' "$AS_NJ")" "#1103 N1 non-ASCII text and two-space indentation stay"
+assert_eq "$(printf '\t"projects": {},')" "$(sed -n 2p "$AS_PRI_HOME/.claude.json")" "#1103 N1 tab indentation is kept"
+assert_eq "}" "$(tail -c 1 "$AS_PRI_HOME/.claude.json")" "#1103 N1 a file without a trailing newline stays without one"
+assert_eq "1" "$(grep -c . "$AS_B_HOME/.claude.json")" "#1103 N1 a one-line file stays one line"
+assert_eq '["oauthAccount","projects","hasSeenAutoDefaultNotice","autoDefaultNoticeOnAccount","hasSeenAutoDefaultNudge"]' \
+  "$(jq -c 'keys_unsorted' "$AS_B_HOME/.claude.json")" "#1103 N1 the one-line file keeps its key order"
+assert_eq "644|640|644|600|600" "$(as_mode "$AS_NJ")|$(as_mode "$AS_PRI_HOME/.claude.json")|$(as_mode "$AS_B_HOME/.claude.json")|$(as_mode "$AS_C_HOME/.claude.json")|$(as_mode "$AS_OTHER_HOME/.claude.json")" \
+  "#1103 N1 file modes are kept and new files are private"
+assert_eq "" "$(find "$AS_T" "$AS_PRI_HOME" "$AS_B_HOME" -maxdepth 1 -name '.tmp-*')" "#1103 N1 no temporary file is left"
+[ -e "$AS_PRI_HOME/settings.json" ] && fail "#1103 N1 settings.json (permission mode) is not touched"
+pass "#1103 N1 notice on fills every target and keeps the file format"
+
+# #1103 N2: 대상 하나가 깨진 JSON이거나 최상위가 배열이면 on은 아무 파일도 쓰지 않고 경로를 stderr에 알린다.
+for AS_BROKEN in '{' '[]'; do
+  as_nclear
+  printf '{"projects": {}}\n' >"$AS_NJ"
+  printf '%s' "$AS_BROKEN" >"$AS_B_HOME/.claude.json"
+  AS_SNAP="$(as_nsnap)"
+  AS_RC=0; as_run notice on 2>"$AS_T/nerr" >/dev/null || AS_RC=$?
+  assert_eq "1" "$AS_RC" "#1103 N2 on exits 1 for $AS_BROKEN"
+  assert_contains "$(<"$AS_T/nerr")" "$AS_B_HOME/.claude.json" "#1103 N2 stderr names the broken file"
+  assert_eq "$AS_SNAP" "$(as_nsnap)" "#1103 N2 no file is written for $AS_BROKEN"
+done
+pass "#1103 N2 a broken target blocks every write"
+
+# #1103 N3: 이미 셋 다 true면 on은 아무것도 바꾸지 않는다(mtime·inode 그대로).
+as_nclear
+as_run notice on >/dev/null || fail "#1103 N3 first on"
+AS_NM="$(as_mtime "$AS_NJ")"; sleep 1  # mtime이 초 단위라 1초 뒤에 다시 써야 차이가 보인다
+assert_eq '{"changed":[]}' "$(as_run notice on | jq -c .)" "#1103 N3 on with every key set changes nothing"
+assert_eq "$AS_NM" "$(as_mtime "$AS_NJ")" "#1103 N3 the file is not rewritten"
+pass "#1103 N3 notice on skips files already set"
+
+# #1103 N4: 같은 실제 파일을 가리키는 심볼릭 링크는 한 번만 다루고 링크로 남는다.
+as_nclear
+printf '{"projects": {}}\n' >"$AS_NJ"
+ln -s "$AS_NJ" "$AS_C_HOME/.claude.json"
+AS_NOUT="$(as_run notice on)" || fail "#1103 N4 on exits 0"
+[ -L "$AS_C_HOME/.claude.json" ] || fail "#1103 N4 the symlink is kept"
+assert_eq "4|[true,true,true]" "$(jq '.changed | length' <<<"$AS_NOUT")|$(as_nkeys "$AS_NJ")" "#1103 N4 the linked file is one target"
+assert_eq "4" "$(as_run notice status | jq '.files | length')" "#1103 N4 status lists the linked file once"
+pass "#1103 N4 symlinked .claude.json is written once through the link"
+
+# #1103 N5: off는 두 notice 키(값 true)만 지우고 hasSeenAutoDefaultNudge와 다른 키는 남긴다. status는 on/partial/off, 깨진 파일이면 exit 1.
+as_nclear
+printf '{"projects": {}, "hasSeenAutoDefaultNotice": false}\n' >"$AS_NJ"
+assert_eq "off" "$(as_nstate)" "#1103 N5 nothing set is off"
+as_run notice on >/dev/null || fail "#1103 N5 on"
+assert_eq "on" "$(as_nstate)" "#1103 N5 every target set is on"
+as_run notice off >/dev/null || fail "#1103 N5 off exits 0"
+assert_eq '{"projects":{},"hasSeenAutoDefaultNudge":true}' "$(jq -c . "$AS_NJ")" "#1103 N5 off keeps the nudge key and other keys"
+assert_eq "off" "$(as_nstate)" "#1103 N5 after off the state is off"
+printf '{"hasSeenAutoDefaultNotice": "yes"}\n' >"$AS_NJ"; cp "$AS_NJ" "$AS_T/nj.orig"
+as_run notice off >/dev/null || fail "#1103 N5 off with a non-true value"
+cmp -s "$AS_NJ" "$AS_T/nj.orig" || fail "#1103 N5 off leaves a value other than true"
+as_run notice on >/dev/null; rm -f "$AS_OTHER_HOME/.claude.json"
+assert_eq "partial" "$(as_nstate)" "#1103 N5 a missing folder file is partial"
+echo '{' >"$AS_B_HOME/.claude.json"
+AS_RC=0; as_run notice status >"$AS_T/nstatus" || AS_RC=$?
+assert_eq "1" "$AS_RC" "#1103 N5 status exits 1 with a broken file"
+assert_eq "true" "$(jq --arg f "$AS_B_HOME/.claude.json" '[.files[] | select(.path == $f) | .error | type == "string"] == [true]' "$AS_T/nstatus")" "#1103 N5 status names the error"
+pass "#1103 N5 notice off and status"
+
+# #1103 N6: 자동 전환이 켜진 실행기는 전환 여부와 상관없이 목록의 모든 계정 폴더와 HARNESS_CLAUDE_JSON을 채우고, 새 계정 폴더도 다음 실행에 채운다.
+# HM_ACCOUNT_SWITCH_AUTO_NOTICE=0(환경변수 또는 config)이면 쓰지 않는다. 깨진 대상이 있으면 아무것도 쓰지 않고 전환은 평소대로 한다.
+as_nclear; as_reset; as_accounts a 10 10 10; as_settings true 0
+as_run || fail "#1103 N6 runner exits 0 without a switch"
+assert_eq "0" "$(as_selects)" "#1103 N6 no switch happens at 10%"
+while IFS= read -r AS_F; do
+  assert_eq "[true,true,true]" "$(as_nkeys "$AS_F")" "#1103 N6 runner fills $AS_F"
+done <<<"$(as_nfiles)"
+AS_NEW_HOME="$AS_T/profiles/claude-profiles/p7/home"; mkdir -p "$AS_NEW_HOME"
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $h는 jq가 펼친다
+as_model --arg h "$AS_NEW_HOME" '.accounts += [{id: "00000007-0000-4000-8000-000000000001", email: "n@example.com", home: $h, rate: {status: "error"}}]'
+as_run || fail "#1103 N6 runner exits 0 with a new account"
+assert_eq "[true,true,true]|600" "$(as_nkeys "$AS_NEW_HOME/.claude.json")|$(as_mode "$AS_NEW_HOME/.claude.json")" "#1103 N6 a new account folder is filled on the next run"
+as_nclear; rm -f "$AS_NEW_HOME/.claude.json"; as_reset; as_accounts a 95 10 10; as_settings true 0
+as_run || fail "#1103 N6 runner exits 0 with a switch"
+assert_eq "1" "$(as_selects)" "#1103 N6 the switch happens"
+assert_eq "[true,true,true]|[true,true,true]" "$(as_nkeys "$AS_B_HOME/.claude.json")|$(as_nkeys "$AS_NJ")" "#1103 N6 the switch target and the default file are filled"
+as_nclear; as_reset; as_accounts a 10 10 10; as_settings true 0
+HM_ACCOUNT_SWITCH_AUTO_NOTICE=0 as_run || fail "#1103 N6 runner exits 0 with the env off"
+assert_eq "$(as_nfiles | sed 's/$/ missing/')" "$(as_nsnap)" "#1103 N6 HM_ACCOUNT_SWITCH_AUTO_NOTICE=0 in env writes nothing"
+echo 'HM_ACCOUNT_SWITCH_AUTO_NOTICE=0' >"$AS_DATA/config"
+as_run || fail "#1103 N6 runner exits 0 with the config off"
+assert_eq "$(as_nfiles | sed 's/$/ missing/')" "$(as_nsnap)" "#1103 N6 HM_ACCOUNT_SWITCH_AUTO_NOTICE=0 in config writes nothing"
+rm -f "$AS_DATA/config"
+as_reset; as_accounts a 95 10 10; as_settings true 0
+echo '{' >"$AS_C_HOME/.claude.json"
+AS_SNAP="$(as_nsnap)"
+as_run 2>"$AS_T/nrunerr" || fail "#1103 N6 runner exits 0 with a broken target"
+assert_eq "$AS_SNAP" "$(as_nsnap)" "#1103 N6 a broken target blocks every write from the runner"
+assert_contains "$(<"$AS_T/nrunerr")" "$AS_C_HOME/.claude.json" "#1103 N6 the runner names the broken file on stderr"
+assert_eq "1" "$(as_selects)" "#1103 N6 the switch still happens"
+as_nclear; as_reset
+pass "#1103 N6 the runner fills every account folder before choosing an account"
+
+# #1103 N7: 쓰기는 임시 파일 + rename이다(inode가 바뀌고 .tmp-*가 남지 않음). replace 직전에 파일이 바뀌면 다시 읽어 그 사이 키를 지킨다.
+printf '{"projects": {}}\n' >"$AS_NJ"
+AS_INO="$(as_ino "$AS_NJ")"
+HARNESS_CLAUDE_JSON="$AS_NJ" HARNESS_METRICS_DIR="$AS_DATA" ORCA_CLI_COMMAND=/nonexistent python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+import account_notice as N, account_dialog as D
+orig, calls = D._write, []
+def racy(f, data, before_replace=None):
+    if not calls:
+        calls.append(1)
+        with open(f["real"], "w") as fh:
+            fh.write("{\"projects\": {}, \"late\": 1}\n")
+    return orig(f, data, before_replace)
+D._write = racy
+print(N.apply(True))' "$ROOT/scripts/board" >/dev/null || fail "#1103 N7 a racing write is retried"
+assert_eq '[1,true,true,true]' "$(jq -c "[.late] + $AS_NKEYS" "$AS_NJ")" "#1103 N7 a key written before replace is kept"
+[ "$AS_INO" != "$(as_ino "$AS_NJ")" ] || fail "#1103 N7 the file is replaced by rename"
+assert_eq "" "$(find "$AS_T" -maxdepth 1 -name '.tmp-*')" "#1103 N7 no temporary file is left"
+printf '{"projects": {}}\n' >"$AS_NJ"
+AS_RC=0; HARNESS_CLAUDE_JSON="$AS_NJ" HARNESS_METRICS_DIR="$AS_DATA" ORCA_CLI_COMMAND=/nonexistent python3 -I -c 'import sys, os; sys.path.insert(0, sys.argv[1])
+import account_notice as N, account_dialog as D
+orig, n = D._write, [0]
+def racy(f, data, before_replace=None):
+    n[0] += 1
+    with open(f["real"], "w") as fh:
+        fh.write("{\"projects\": {}, \"n\": %d}\n" % n[0] + " " * n[0])
+    return orig(f, data, before_replace)
+D._write = racy
+try:
+    N.apply(True)
+except N.NoticeError as e:
+    print(e); sys.exit(3)' "$ROOT/scripts/board" >"$AS_T/nrace" 2>&1 || AS_RC=$?
+assert_eq "3" "$AS_RC" "#1103 N7 a file that keeps changing is reported"
+assert_contains "$(<"$AS_T/nrace")" "$AS_NJ" "#1103 N7 the error names the file"
+assert_eq "null" "$(jq -c '.hasSeenAutoDefaultNotice' "$AS_NJ")" "#1103 N7 the changing file is not written"
+assert_eq "" "$(find "$AS_T" -maxdepth 1 -name '.tmp-*')" "#1103 N7 no temporary file is left after giving up"
+rm -f "$AS_NJ"
+pass "#1103 N7 writes are atomic and merge a concurrent change"
+
+# #1103 N9: 잘못된 하위 명령은 exit 2이고 usage에 notice가 나온다.
+for AS_ARGS in "notice" "notice foo" "notice on extra"; do
+  AS_RC=0
+  # shellcheck disable=SC2086  # 인자 목록을 단어로 나눠 넘긴다
+  as_run $AS_ARGS >/dev/null 2>&1 || AS_RC=$?
+  assert_eq "2" "$AS_RC" "#1103 N9 '$AS_ARGS' is a usage error"
+done
+assert_contains "$(as_run notice foo 2>&1 || true)" "notice on|off|status" "#1103 N9 usage lists notice"
+pass "#1103 N9 notice usage errors"
+
+# #1103 N10: 문서에 세 키·끄는 키·되돌리는 법, changelog 조각.
+for AS_DOC in "$ROOT/docs/configuration.md" "$ROOT/docs/privacy.md"; do
+  AS_TXT="$(<"$AS_DOC")"
+  for AS_W in hasSeenAutoDefaultNotice autoDefaultNoticeOnAccount hasSeenAutoDefaultNudge HM_ACCOUNT_SWITCH_AUTO_NOTICE "notice off"; do
+    assert_contains "$AS_TXT" "$AS_W" "#1103 N10 ${AS_DOC##*/} mentions $AS_W"
+  done
+done
+assert_contains "$(cat "$ROOT"/changelog.d/1103-*.md "$ROOT/CHANGELOG.md" 2>/dev/null || true)" "#1103" "#1103 N10 changelog records the notice"
+pass "#1103 N10 docs explain the notice keys"
+
+# #1103 N11: 실행기를 부르는 래퍼가 HARNESS_CLAUDE_JSON으로 격리되고, 실제 홈 .claude.json은 바뀌지 않았다.
+for AS_W in board-account.sh board-account-bgmove.sh board-account-owner.sh board-account-pin.sh board-account-local.sh; do
+  assert_contains "$(<"$ROOT/tests/$AS_W")" 'HARNESS_CLAUDE_JSON="$' "#1103 N11 $AS_W isolates .claude.json"
+done
+assert_eq "$AS_REAL_SNAP" "$(as_realsnap)" "#1103 N11 the real ~/.claude.json is untouched"
+pass "#1103 N11 tests never touch the real .claude.json"
+
 # A12: 새로 만들거나 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/board/session_state.py" \
   "$ROOT/scripts/board/account_host.py" "$ROOT/scripts/board/account_host_orca.py" "$ROOT/docs/configuration.md" \
   "$ROOT/skills/setup/SKILL.md" "$ROOT/CHANGELOG.md" "$ROOT/changelog.d/819-account-switch-rules.md" "$ROOT/docs/privacy.md" \
   "$ROOT/tests/board-account.sh" "$ROOT/scripts/schedule.sh" "$ROOT/scripts/runner-statusline.sh" "$ROOT/tests/runner-statusline.sh" \
-  "$ROOT/scripts/board/account_dialog.py" "$ROOT/changelog.d/1046-account-dialog.md" >/dev/null || fail "identifier scan passes"
+  "$ROOT/scripts/board/account_dialog.py" "$ROOT/changelog.d/1046-account-dialog.md" \
+  "$ROOT/scripts/board/account_notice.py" "$ROOT/changelog.d/1103-auto-mode-notice.md" "$ROOT/scripts/board/account_local.py" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
 finish_tests

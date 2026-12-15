@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — autofix 하루 상한·예산·로그인 만료·상태 기록 실패와 복구·로컬 monitor 설정·describe·discover·save·configure
+# 회귀 테스트 — autofix 로그인 만료 용서·상태 기록 복구·로컬 monitor 설정·describe·discover·save·configure
 # 실행: bash tests/run.sh autofix-state
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -8,46 +8,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-autofix.sh"
 
 af_prime
 
-# 하루 상한 '제한 없음'(1000 이상)은 오늘 실행 수와 상관없이 sweep을 막지 않는다. 그 아래 값은 그대로 막는다.
+# 로그인 만료(#315): 과거 버전이 agent_error로 센 인증 실패(로그로 판정)는 검증이 횟수에서 빼, fails:3으로 포기된 에러가 다시 후보가 된다.
+# 실행·만료 분류는 이제 이슈 감시가 한다(#1197) — 여기서는 지난 실행 기록의 용서만 본다.
 AF_SAVED_STATE="$(<"$AF_DATA/autofix/p-af-svc/state.json")"
-cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved"
-af_state 'del(.signatures["sentry:101"])'
-AF_DAY="$(date -u +%Y-%m-%d)"
-seq 1000 | jq -c --arg d "$AF_DAY" '{at:($d+"T00:00:00Z"), event:"started", project:"af-svc", signature:("old:"+tostring)}' >>"$AF_DATA/autofix/runs.jsonl"
-AF_BEFORE="$(<"$AF_STUB/agent-count")"
-HM_AUTOFIX_DAILY_MAX=999 af_auto sweep
-assert_eq "$AF_BEFORE|daily_max" "$(<"$AF_STUB/agent-count")|$(jq -sr 'last | .reason' "$AF_DATA/autofix/runs.jsonl")" "a finite daily cap still stops new fixes"
-HM_AUTOFIX_DAILY_MAX=1000 af_auto sweep
-assert_eq "$((AF_BEFORE + 1))" "$(<"$AF_STUB/agent-count")" "an unlimited daily cap does not stop the sweep"
-printf '%s\n' "$AF_SAVED_STATE" >"$AF_DATA/autofix/p-af-svc/state.json"
-cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
-# 실행당 예산: 숫자면 --max-budget-usd로 넘기고, unlimited면 넘기지 않는다(claude 경로).
-mkdir -p "$AF_STUB/claude-bin"
-cat >"$AF_STUB/claude-bin/claude" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >>"$AF_STUB/claude-args"
-echo '{"type":"result","result":"AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug","total_cost_usd":0}'
-EOF
-chmod +x "$AF_STUB/claude-bin/claude"
-af_budget_run() { # $1=HM_AUTOFIX_BUDGET_USD → claude에 넘긴 인자 줄
-  printf '{"signature":"budget:1","title":"budget","count":10,"meta":{},"reason":"new"}\n' >"$AF_STUB/budget-cand.json"
-  : >"$AF_STUB/claude-args"
-  env -u HM_AUTOFIX_CMD PATH="$AF_STUB/claude-bin:$PATH" HARNESS_METRICS_DIR="$AF_DATA" HM_MONITOR_HTTP="$AF_STUB/http" HM_AUTOFIX_BUDGET_USD="$1" \
-    "$ROOT/scripts/autofix-auto.sh" run af-svc "$AF_REPO" "$AF_STUB/budget-cand.json" >/dev/null 2>&1
-  cat "$AF_STUB/claude-args"
-}
-assert_contains "$(af_budget_run 2.5)" "--max-budget-usd 2.5" "a numeric budget caps the fix run"
-case "$(af_budget_run unlimited)" in *--max-budget-usd*) fail "an unlimited budget passes no --max-budget-usd" ;; "") fail "the claude fix run started" ;; esac
-assert_contains "$(af_budget_run bogus)" "--max-budget-usd 10" "an invalid budget falls back to the default"
-af_state 'del(.signatures["budget:1"])'
-cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
-pass "autofix unlimited daily cap and budget"
-
-# 로그인 만료(#315): 자동 수정도 인증 실패를 auth_expired로 분류해 실패 횟수에 넣지 않는다. 과거 버전이 agent_error로 센
-# 인증 실패(로그로 판정)는 횟수에서 빼 fails:3으로 포기된 에러가 다시 후보가 된다. 같은 회차에 이미 인증 실패가 났으면
-# 그 회차의 자동 수정 실행은 띄우지 않는다.
-AF_SAVED_STATE="$(<"$AF_DATA/autofix/p-af-svc/state.json")"
-cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved"
+cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved" 2>/dev/null || : >"$AF_STUB/runs.saved"
 AF_AUTH_LINE='{"type":"result","is_error":true,"terminal_reason":"api_error","result":"Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login"}'
 printf '%s\n' "$AF_AUTH_LINE" >"$AF_STUB/legacy-auth.log"
 af_state '.signatures["sentry:101"] = {status:"failed",fails:3,attempts:1,title:"t"}'
@@ -56,32 +20,18 @@ for _ in 1 2 3; do
 done
 # 마지막 PR·해결 앞의 인증 실패는 지금 실패 횟수에 들어 있지 않으므로 빼지 않는다.
 jq -cn --arg l "$AF_STUB/legacy-auth.log" '{at:"2000-01-01T00:00:00Z",event:"finished",project:"af-svc",signature:"sentry:101",outcome:"failed",exit_code:0,reason:"agent_error",log:$l}' >>"$AF_DATA/autofix/runs.jsonl"
+jq -cn '{at:"2001-01-01T00:00:00Z",event:"finished",project:"af-svc",signature:"sentry:101",outcome:"pr_opened",artifact:"https://github.com/acme/svc/pull/1"}' >>"$AF_DATA/autofix/runs.jsonl"
 af_state '.signatures["sentry:101"].fails = 4'
 jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
-AF_BEFORE="$(<"$AF_STUB/agent-count")"
-AF_STUB_RESULT="$AF_AUTH_LINE" af_auto sweep
-assert_eq "$((AF_BEFORE + 1))" "$(<"$AF_STUB/agent-count")" "an error given up only for expired logins is tried again"
-assert_eq "failed|1|auth_expired" "$(af_sig '"\(.status)|\(.fails)|\(.last_reason)"')" "an expired login is classified and not counted, and only failures after the last PR are forgiven"
-assert_eq "auth_expired" "$(jq -sr '[.[] | select(.event=="finished")] | last | .reason' "$AF_DATA/autofix/runs.jsonl")" "the run log names the expired login"
-AF_STUB_RESULT="$AF_AUTH_LINE" HM_LLM_TICK_STARTED_AT="2000-01-01T00:00:00Z" af_auto sweep
-assert_eq "$((AF_BEFORE + 1))|auth_expired" "$(<"$AF_STUB/agent-count")|$(jq -sr 'last | .reason' "$AF_DATA/autofix/runs.jsonl")" "no more fixes start in a round that already hit an expired login"
+af_auto verify --project af-svc
+assert_eq "failed|1" "$(af_sig '"\(.status)|\(.fails)"')" "only failures after the last PR are forgiven"
+assert_eq "monitor:sentry:101" "$(af_auto queue candidates --project af-svc --root "$AF_REPO" | jq -r '.[0].id')" "an error given up only for expired logins is queued again"
 printf '%s\n' "$AF_SAVED_STATE" >"$AF_DATA/autofix/p-af-svc/state.json"
 cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
-assert_contains "$(<"$ROOT/scripts/board/template.html")" "auth_expired: '로그인 만료" "the autofix tab says the login expired"
-pass "autofix classifies expired logins without counting them"
+pass "autofix forgives expired-login failures from past runs"
 
-# 상태 기록 실패·유실(#278 2차): 시작 상태를 못 남기면 실행하지 않고, 상태 파일을 잃은 프로젝트는 실행 기록으로 되살린다.
-AF_BEFORE="$(<"$AF_STUB/agent-count")"
-cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved"
-printf 'not a dir\n' >"$AF_DATA/autofix/$(hm_short_key af-broken)"
-printf '{"signature":"broken:1","title":"broken","count":10,"meta":{},"reason":"new"}\n' >"$AF_STUB/broken-cand.json"
-AF_RC=0
-HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_CMD="$AF_STUB/agent" HM_MONITOR_HTTP="$AF_STUB/http" \
-  "$ROOT/scripts/autofix-auto.sh" run af-broken "$AF_REPO" "$AF_STUB/broken-cand.json" >/dev/null 2>&1 || AF_RC=$?
-assert_eq "1|$AF_BEFORE|state_error:start" "$AF_RC|$(<"$AF_STUB/agent-count")|$(jq -sr 'last | "\(.event):\(.stage)"' "$AF_DATA/autofix/runs.jsonl")" \
-  "a run that cannot record its start does not launch the agent"
-find "$AF_DATA/autofix/$(hm_short_key af-broken)" -delete
-cp "$AF_STUB/runs.saved" "$AF_DATA/autofix/runs.jsonl"
+# 상태 기록 유실(#278 2차): 상태 파일을 잃은 프로젝트는 실행 기록으로 되살린다.
+cp "$AF_DATA/autofix/runs.jsonl" "$AF_STUB/runs.saved" 2>/dev/null || : >"$AF_STUB/runs.saved"
 # 상태 파일 유실: 사람에게 넘긴 실행(left_for_user)이 실행 기록에만 남아도 status에 보이고, 다음 검증이 상태로 되살린다.
 AF_STATE_FILE="$AF_DATA/autofix/p-af-svc/state.json"
 cp "$AF_STATE_FILE" "$AF_STUB/state.saved"
@@ -336,38 +286,43 @@ assert_contains "$AF_SETUP" "monitor-fetch.sh discover" "setup shows discover re
 assert_contains "$AF_SETUP" "autofix-auto.sh configure" "setup still writes the unattended settings"
 pass "autofix routes missing settings to a separate setup procedure"
 
-# 짧은 주기 sweep과 backfill 경로 sweep이 겹치면 늦게 온 쪽은 아무것도 하지 않는다.
+# 짧은 주기 sweep과 backfill 경로 sweep이 겹치면 늦게 온 쪽은 아무것도 하지 않는다. sweep은 판정(verify)만 하고 실행은 띄우지 않는다(#1197).
 mkdir -p "$AF_DATA/autofix/.sweep.lock"
 printf '%s\n' "$$" >"$AF_DATA/autofix/.sweep.lock/pid"
-af_state 'del(.signatures["sentry:101"])'
-AF_BEFORE="$(<"$AF_STUB/agent-count")"
+af_state '.signatures["sentry:101"] = {status:"pr_open",pr:"https://github.com/acme/svc/pull/5",attempts:1,title:"t"}'
+jq -n '{state:"closed",merged_at:null,merge_commit:null}' >"$AF_STUB/pr-state.json"
 af_auto sweep
-assert_eq "$AF_BEFORE" "$(<"$AF_STUB/agent-count")" "a sweep already running blocks a second one"
+assert_eq "pr_open" "$(af_sig '.status')" "a sweep already running blocks a second one"
 find "$AF_DATA/autofix/.sweep.lock" -depth -delete
 af_auto sweep
-assert_eq "$((AF_BEFORE + 1))" "$(<"$AF_STUB/agent-count")" "the next sweep runs once the lock is free"
-pass "autofix sweeps do not overlap"
+assert_eq "declined" "$(af_sig '.status')" "the next sweep verifies once the lock is free"
+assert_not_file "$AF_DATA/autofix/running.lock"
+assert_not_file "$AF_DATA/autofix/pending"
+af_state 'del(.signatures["sentry:101"])'
+pass "autofix sweeps do not overlap and only verify"
 
 # /autofix setup의 무인 실행 설정: 개인 config의 해당 키만 바꾸고 다른 줄·주석·권한은 남기며, 틀린 값은 아무것도 쓰지 않는다.
+# 주기·하루 상한·예산은 이슈 감시 설정을 따른다(#1197) — 받기만 하고 쓰지 않는다.
 AFC_DATA="$TEST_TMP/autofix-config-data"
 mkdir -p "$AFC_DATA"
-printf '# 내 설정\nHM_HARVEST_AUTO=1\nHM_AUTOFIX_DAILY_MAX=7\nexport HM_AUTOFIX_REPOS="svc-a svc-b"\n' >"$AFC_DATA/config"
+printf '# 내 설정\nHM_HARVEST_AUTO=1\nHM_AUTOFIX_MAX_ATTEMPTS=7\nexport HM_AUTOFIX_REPOS="svc-a svc-b"\n' >"$AFC_DATA/config"
 chmod 640 "$AFC_DATA/config"
-afc() { env -u HM_AUTOFIX_REPOS -u HM_AUTOFIX_AUTO -u HM_AUTOFIX_DAILY_MAX HARNESS_METRICS_DIR="$AFC_DATA" "$ROOT/scripts/autofix-auto.sh" configure "$@"; }
-assert_eq "false|svc-a,svc-b|null|7|2|10" "$(afc | jq -r '[.auto, (.repos | join(",")), .interval_minutes, .daily_max, .max_attempts, .budget_usd] | map(tostring) | join("|")')" "configure without flags shows the current values and defaults"
-afc --auto 1 --add-repo svc-c --interval-minutes 10 --daily-max 4 --max-attempts 3 --budget-usd 2.5 >/dev/null
+afc() { env -u HM_AUTOFIX_REPOS -u HM_AUTOFIX_AUTO -u HM_AUTOFIX_MAX_ATTEMPTS HARNESS_METRICS_DIR="$AFC_DATA" "$ROOT/scripts/autofix-auto.sh" configure "$@"; }
+assert_eq "false|svc-a,svc-b|7|true" "$(afc | jq -r '[.auto, (.repos | join(",")), .max_attempts, .follows_issue_auto] | map(tostring) | join("|")')" "configure without flags shows the current values"
+afc --auto 1 --add-repo svc-c --max-attempts 3 >/dev/null
 AFC_CFG="$(<"$AFC_DATA/config")"
 assert_contains "$AFC_CFG" "# 내 설정" "comments are kept"
 assert_contains "$AFC_CFG" "HM_HARVEST_AUTO=1" "other keys are kept"
 assert_contains "$AFC_CFG" 'HM_AUTOFIX_REPOS="svc-a,svc-b,svc-c"' "the repo is added to the existing list"
-assert_contains "$AFC_CFG" 'HM_AUTOFIX_INTERVAL_MINUTES="10"' "the sweep interval is written"
-assert_contains "$AFC_CFG" 'HM_AUTOFIX_BUDGET_USD="2.5"' "a decimal budget is accepted"
-assert_eq "1" "$(grep -c 'HM_AUTOFIX_DAILY_MAX' "$AFC_DATA/config")" "an existing key is replaced, not duplicated"
+assert_eq "1" "$(grep -c 'HM_AUTOFIX_MAX_ATTEMPTS' "$AFC_DATA/config")" "an existing key is replaced, not duplicated"
 assert_eq "640" "$(filemode "$AFC_DATA/config")" "the config file keeps its permissions"
-afc --add-repo svc-a --interval-minutes off >/dev/null
-assert_eq "svc-a,svc-b,svc-c|0" "$(sed -n 's/^HM_AUTOFIX_REPOS="\(.*\)"$/\1/p' "$AFC_DATA/config")|$(grep -c 'HM_AUTOFIX_INTERVAL_MINUTES' "$AFC_DATA/config")" "an already listed repo is not added twice; off removes the interval"
 AFC_BEFORE="$(<"$AFC_DATA/config")"
-for afc_bad in "--daily-max x" "--max-attempts 0" "--budget-usd 0" "--budget-usd 1e3" "--interval-minutes 1.5" "--auto yes" "--add-repo a,b"; do
+AFC_ERR="$(afc --interval-minutes 10 --daily-max 4 --budget-usd 2.5 2>&1 >/dev/null)"
+assert_eq "$AFC_BEFORE" "$(<"$AFC_DATA/config")" "interval, daily max and budget are not written"
+assert_contains "$AFC_ERR" "이슈 감시 설정을 따릅니다" "configure says the issue-auto settings apply"
+afc --add-repo svc-a >/dev/null
+assert_eq "svc-a,svc-b,svc-c" "$(sed -n 's/^HM_AUTOFIX_REPOS="\(.*\)"$/\1/p' "$AFC_DATA/config")" "an already listed repo is not added twice"
+for afc_bad in "--max-attempts 0" "--max-attempts 99999999999999999999" "--auto yes" "--add-repo a,b"; do
   AFC_RC=0
   # shellcheck disable=SC2086  # 플래그와 값을 나눠 넘긴다
   afc --auto 0 $afc_bad >/dev/null 2>&1 || AFC_RC=$?
@@ -388,50 +343,51 @@ assert_eq "0" "$(grep -c 'HM_AUTOFIX_REPOS' "$AFC_DATA/config")" "removing the l
 assert_eq "[]" "$(afc | jq -c '.repos')" "configure shows an empty target list"
 pass "autofix configure removes target repos"
 
-# 제한 없음: 하루 상한은 보드 harvest·sync와 같은 관례(1000 = 제한 없음), 실행당 예산은 명시값 unlimited. 0은 그대로 '하루 0회'.
-afc --daily-max unlimited --budget-usd unlimited --interval-minutes 90 >/dev/null
-AFC_CFG="$(<"$AFC_DATA/config")"
-assert_contains "$AFC_CFG" 'HM_AUTOFIX_DAILY_MAX="1000"' "daily max unlimited is written as the board's unlimited value"
-assert_contains "$AFC_CFG" 'HM_AUTOFIX_BUDGET_USD="unlimited"' "budget unlimited is written explicitly"
-assert_contains "$AFC_CFG" 'HM_AUTOFIX_INTERVAL_MINUTES="90"' "a custom interval in minutes is written"
-assert_eq "1000|true|unlimited|90" "$(afc | jq -r '"\(.daily_max)|\(.daily_unlimited)|\(.budget_usd)|\(.interval_minutes)"')" "configure shows unlimited values"
-afc --daily-max 0 --budget-usd 3 >/dev/null
-assert_eq "0|false|3" "$(afc | jq -r '"\(.daily_max)|\(.daily_unlimited)|\(.budget_usd)"')" "0 keeps meaning zero runs a day and a number replaces unlimited"
-AFC_BEFORE="$(<"$AFC_DATA/config")"
-for afc_bad in "--daily-max unlimit" "--daily-max -1" "--daily-max 08" "--daily-max 01000" "--daily-max 99999999999999999999" "--interval-minutes 99999999999999999999" "--max-attempts 99999999999999999999" "--budget-usd Unlimited" "--budget-usd none" "--interval-minutes 0x5" "--interval-minutes -5"; do
-  AFC_RC=0
-  # shellcheck disable=SC2086  # 플래그와 값을 나눠 넘긴다
-  afc --auto 1 $afc_bad >/dev/null 2>&1 || AFC_RC=$?
-  assert_eq "2" "$AFC_RC" "configure rejects $afc_bad"
-done
-assert_eq "$AFC_BEFORE" "$(<"$AFC_DATA/config")" "a rejected unlimited-like value changes nothing"
-pass "autofix configure accepts unlimited daily max and budget and custom intervals"
-
-# #729 AC4·AC7: headless 결과 표식의 followups=<고정 경로>가 가리키는 파일을 작업 디렉토리를 지우기 전에 읽어 상태 followups에 남긴다.
-# 최대 10개, 필드 300자, 비밀값은 가린다. 정해진 경로가 아니면 무시하고 로그에 남긴다. 표식에 followups가 없으면 상태에 키가 없다.
-af_fu_run() { # $1=signature $2=결과 표식 $3=후속 항목 파일 내용
-  printf '{"signature":"%s","title":"followups","count":10,"meta":{},"reason":"new"}\n' "$1" >"$AF_STUB/fu-cand.json"
-  AF_STUB_RESULT="$2" AF_STUB_FOLLOWUPS="$3" HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_CMD="$AF_STUB/agent" HM_MONITOR_HTTP="$AF_STUB/http" \
-    HM_AUTOFIX_PR_STATUS_CMD="$AF_STUB/pr" "$ROOT/scripts/autofix-auto.sh" run af-svc "$AF_REPO" "$AF_STUB/fu-cand.json" >/dev/null 2>&1 || true
-}
-AF_FU_REL=".ai-harness-stage/autofix/followups.json"
-AF_FU_LONG="$(printf '%0400d' 0 | tr 0 x)"
-AF_FU_ITEMS="$(jq -cn --arg l "$AF_FU_LONG" '[{title:"채널 생성 경로 고치기", location:"notify/companies.py:12", reason:"외부 등록 경로가 채널을 만들지 않는다 token=abcd1234secretvalue"},
-  {title:$l, location:"notify/channels.py", reason:"r"}] + [range(0; 12) | {title:"t\(.)", location:"l", reason:"r"}]')"
-af_fu_run "fu:1" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=$AF_FU_REL" "$AF_FU_ITEMS"
-assert_eq "10" "$(af_sig '.followups | length' fu:1)" "at most ten followups are kept"
-assert_eq "채널 생성 경로 고치기|notify/companies.py:12" "$(af_sig '.followups[0] | "\(.title)|\(.location)"' fu:1)" "the followup title and location are in the status"
-assert_eq "300" "$(af_sig '.followups[1].title | length' fu:1)" "each field is cut at 300 characters"
-case "$(af_sig '.followups[0].reason' fu:1)" in *abcd1234secretvalue*) fail "a secret in a followup is redacted" ;; esac
-assert_eq "true" "$(jq '.signatures["fu:1"].followups | type == "array"' "$AF_DATA/autofix/p-af-svc/state.json")" "the followups are stored in the signature state"
-af_fu_run "fu:2" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=../../etc/followups.json" "$AF_FU_ITEMS"
-assert_eq "false" "$(jq '.signatures["fu:2"] | has("followups")' "$AF_DATA/autofix/p-af-svc/state.json")" "a followups path other than the fixed one is ignored"
-assert_contains "$(<"$(af_sig '.last_log' fu:2)")" "ignored followups=../../etc/followups.json" "the ignored path is logged"
-af_fu_run "fu:3" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug" "$AF_FU_ITEMS"
-assert_eq "false|skipped" "$(jq -r '.signatures["fu:3"] | "\(has("followups"))|\(.status)"' "$AF_DATA/autofix/p-af-svc/state.json")" "a result without followups is handled as before and writes no followups"
-af_fu_run "fu:4" "AI_HARNESS_AUTOFIX_RESULT outcome=not_code_bug followups=$AF_FU_REL" '{"title":"not a list"}'
-assert_eq "false" "$(jq '.signatures["fu:4"] | has("followups")' "$AF_DATA/autofix/p-af-svc/state.json")" "a followups file that is not a JSON array is ignored"
-af_state 'del(.signatures["fu:1"], .signatures["fu:2"], .signatures["fu:3"], .signatures["fu:4"])'
-pass "#729 AC4: the headless result's followups file is stored in the signature state and shown by status"
+# AC-migrate(#1197): 예전 실행 기반에서 진행 중이던 시그니처(pr_open·awaiting_approval·verifying)를 이슈 감시 기록으로 옮긴다.
+# 기본은 미리보기(아무것도 쓰지 않음), --apply는 상태 파일을 백업한 뒤 옮기고, 다시 돌려도 같다.
+AFM_DATA="$TEST_TMP/autofix-migrate-data"
+afm() { env -u HM_AUTOFIX_AUTO -u HM_AUTOFIX_REPOS HARNESS_METRICS_DIR="$AFM_DATA" "$ROOT/scripts/autofix-auto.sh" migrate "$@"; }
+mkdir -p "$AFM_DATA"
+AFM_OUT="$(afm)"; AFM_RC=$?
+assert_eq "0|1|옮길 autofix 상태가 없습니다" "$AFM_RC|$(printf '%s\n' "$AFM_OUT" | grep -c .)|$AFM_OUT" "migrate with no autofix state prints one line"
+assert_not_file "$AFM_DATA/issue-auto/state.json"
+AFM_DIR="$AFM_DATA/autofix/$(hm_short_key af-svc)"
+AFM_RUN="$TEST_TMP/afm-run"
+mkdir -p "$AFM_DIR" "$AFM_RUN" "$AFM_DATA/autofix/pending" "$AFM_DATA/autofix/running.lock"
+printf '{"run_id":"r-old","status":"awaiting_decision"}\n' >"$AFM_RUN/state.json"
+printf '999999\n' >"$AFM_DATA/autofix/running.lock/pid"
+printf '{}\n' >"$AFM_DATA/autofix/pending/cand-1.json"
+jq -n --arg st "$AFM_RUN/state.json" '{project:"af-svc", signatures:{
+  "sentry:1": {status:"pr_open", pr:"https://github.com/acme/svc/pull/11", attempts:1, title:"one", link:"https://acme.sentry.io/issues/1/"},
+  "sentry:2": {status:"awaiting_approval", attempts:1, title:"two", runner:{run_id:"r-old", state:$st, repo:"/tmp/af-clone"}},
+  "sentry:3": {status:"verifying", pr:"https://github.com/acme/svc/pull/13", attempts:1, title:"three"},
+  "sentry:4": {status:"resolved", pr:"https://github.com/acme/svc/pull/14", attempts:1, title:"four"}}}' >"$AFM_DIR/state.json"
+AFM_SAVED="$(<"$AFM_DIR/state.json")"
+AFM_OUT="$(afm)"
+assert_contains "$AFM_OUT" "af-svc sentry:1: pr_open → 이슈 감시 af-svc#monitor:sentry:1 (needs-review)" "preview lists the pr_open move"
+assert_contains "$AFM_OUT" "sentry:2: awaiting_approval → 이슈 감시 af-svc#monitor:sentry:2 (needs-decision)" "preview lists the decision move"
+assert_contains "$AFM_OUT" "sentry:3: verifying → 이슈 감시 af-svc#monitor:sentry:3 (done)" "preview lists the verifying move"
+assert_contains "$AFM_OUT" "미리보기입니다" "preview says nothing changed"
+case "$AFM_OUT" in *sentry:4*) fail "a resolved signature is not migrated" ;; esac
+assert_not_file "$AFM_DATA/issue-auto/state.json"
+assert_eq "$AFM_SAVED|0" "$(<"$AFM_DIR/state.json")|$(find "$AFM_DIR" -name 'state.json.bak-*' | wc -l | tr -d ' ')" "preview writes no state and no backup"
+AFM_OUT="$(afm --apply)"
+assert_contains "$AFM_OUT" "옮김: 3건" "apply reports the moved count"
+assert_eq "1" "$(find "$AFM_DIR" -name 'state.json.bak-*' | wc -l | tr -d ' ')" "apply backs up the autofix state first"
+assert_eq "$AFM_SAVED" "$(cat "$AFM_DIR"/state.json.bak-*)" "the backup holds the state before the move"
+AFM_IA="$AFM_DATA/issue-auto/state.json"
+assert_eq "needs-review|https://github.com/acme/svc/pull/11|autofix" "$(jq -r '.issues["af-svc#monitor:sentry:1"] | "\(.status)|\(.pr)|\(.migrated_from)"' "$AFM_IA")" "pr_open becomes needs-review with its PR"
+assert_eq "needs-decision|r-old|$AFM_RUN|/tmp/af-clone|awaiting_decision" "$(jq -r '.issues["af-svc#monitor:sentry:2"] | "\(.status)|\(.run_id)|\(.runner_dir)|\(.clone)|\(.runner_status)"' "$AFM_IA")" "awaiting_approval becomes needs-decision with its runner"
+assert_eq "done|monitor:sentry:3" "$(jq -r '.issues["af-svc#monitor:sentry:3"] | "\(.status)|\(.id)"' "$AFM_IA")" "verifying becomes done"
+assert_eq "null" "$(jq -c '.issues["af-svc#monitor:sentry:4"]' "$AFM_IA")" "resolved is left alone"
+assert_eq "3" "$(jq '[.signatures[] | select(.migrated_at != null)] | length' "$AFM_DIR/state.json")" "migrated signatures are marked"
+assert_eq "verifying" "$(jq -r '.signatures["sentry:3"].status' "$AFM_DIR/state.json")" "the signature keeps its verification status"
+assert_not_file "$AFM_DATA/autofix/running.lock"
+assert_eq "0" "$(find "$AFM_DATA/autofix/pending" -type f | wc -l | tr -d ' ')" "dead run lock and pending files are removed"
+AFM_IA_SAVED="$(<"$AFM_IA")"
+assert_eq "옮길 autofix 상태가 없습니다" "$(afm --apply)" "a second apply finds nothing to move"
+assert_eq "$AFM_IA_SAVED" "$(<"$AFM_IA")" "a second apply changes nothing"
+assert_eq "옮길 autofix 상태가 없습니다" "$(afm --project af-svc)" "--project limits the scan to one project"
+pass "AC-migrate: autofix migrate previews, backs up and moves in-flight signatures once"
 
 finish_tests

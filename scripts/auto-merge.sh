@@ -15,6 +15,8 @@
 #   브랜치를 갱신(GitHub)하고 새 head로 다시 판정한다. sweep은 이때 PR 변경분이 리뷰한 것과 다를 때만 리뷰를 다시 돌린다(#916).
 # - 독립 리뷰가 판정을 못 내면(사용량 한도·로그인 만료·시간 제한·실행 실패, #1096부터 판정 줄 없음·예산 초과도) 사람에게 넘기지 않고
 #   review_pending으로 대기열에 남긴다(#1058). sweep이 휴지를 지킨 뒤 최대 REVIEW_RETRY_MAX회 다시 리뷰하고, 통과하기 전에는 병합하지 않는다.
+#   사용량 한도(usage_limit)만은 재시도 횟수를 쓰지 않고 CLI가 알려 준 리셋 시각까지(모르면 backoff 규칙) 기다리며, 한도 대기 상한
+#   (HM_AUTO_MERGE_LIMIT_WAIT_DAYS)을 넘을 때만 사람에게 넘긴다(#1183). 계정 자동 전환이 켜져 있으면 먼저 다른 계정으로 다시 리뷰한다.
 # - 기계적으로 풀 수 있는 실패는 상한까지 스스로 재시도한다(#1096): 같은 커밋의 다른 실행에서 통과한 불안정 CI job은 실패 job만
 #   재실행(CI_RERUN_MAX), 병합 시점 기준 브랜치 충돌은 merge 방식 갱신 뒤 새 head로 다시 판정하고 독립 리뷰를 반드시 다시 돌리며(UPDATE_MAX),
 #   issue 리뷰가 out_of_scope로 지목한 파일은 검증 뒤 그 파일을 분기점 버전으로 되돌리는 커밋을 PR 브랜치에 일반 push하고 다시 판정·리뷰한다
@@ -543,21 +545,122 @@ review_timeout() { # diff_lines
   blocks=$(( ($1 + 99) / 100 ))
   printf '%s\n' "$(( 600 + blocks * 30 ))"
 }
+# 한도 문구의 리셋 시각(#1183). 형식: "resets Dec 16 at 11pm (Asia/Seoul)", "resets Dec 9, 3pm", "resets 3:30pm", 옛 형식 "|<epoch>".
+# 시간대가 없으면 로컬이다. 시각만 있고 지났으면 다음 날, 날짜가 지났으면 내년(연말 넘김)으로 본다.
+zone_date() { if [[ -n "$1" ]]; then TZ="$1" LC_ALL=C date "${@:2}"; else LC_ALL=C date "${@:2}"; fi; } # zone(비면 로컬) date 인자...
+zone_known() { # BSD·GNU date는 모르는 TZ를 조용히 UTC로 읽는다 — 이름 문자와 시간대 파일(TZif)을 먼저 확인한다
+  local re='^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$' file="${TZDIR:-/usr/share/zoneinfo}/$1" magic=""
+  [[ "$1" =~ $re ]] || return 1
+  [[ "$1" != UTC && "$1" != GMT ]] || return 0
+  [[ -f "$file" ]] && IFS= LC_ALL=C read -r -n 4 magic <"$file" 2>/dev/null
+  [[ "$magic" == TZif ]]
+}
+wall_epoch() { # zone YYYY-MM-DD HH:MM → epoch. BSD date는 없는 날짜(2월 31일)를 넘겨 읽으므로 날짜를 되돌려 맞춰 본다
+  local e="" back=""
+  e="$(zone_date "$1" -j -f '%Y-%m-%d %H:%M:%S' "$2 $3:00" +%s 2>/dev/null || zone_date "$1" -d "$2 $3:00" +%s 2>/dev/null)" || return 1
+  back="$(zone_date "$1" -r "$e" +%Y-%m-%d 2>/dev/null || zone_date "$1" -d "@$e" +%Y-%m-%d 2>/dev/null)"
+  [[ "$back" == "$2" ]] || return 1
+  printf '%s\n' "$e"
+}
+limit_reset_epoch() { # 문구 → epoch. 못 읽거나, 지금 이전이거나, 31일보다 멀면 1(지난 시각을 받으면 sweep마다 바로 다시 리뷰한다)
+  local clock='([0-9]{1,2})(:([0-9]{2}))?[[:space:]]?([AaPp])[Mm]([[:space:]]+\(([^)]*)\))?'
+  local re_date="[Rr]esets[[:space:]]+([A-Z][a-z]{2})[[:space:]]+([0-9]{1,2})(,|[[:space:]]+at)[[:space:]]+$clock"
+  local re_time="[Rr]esets[[:space:]]+$clock" re_epoch='\|[[:space:]]*([0-9]{10})([^0-9]|$)'
+  local now=0 mon="" day="" h="" m="" ap="" zone="" hm="" year="" noon="" e="" names=JanFebMarAprMayJunJulAugSepOctNovDec
+  now="$(date -u +%s)"
+  if [[ "$1" =~ $re_date ]]; then
+    mon="${BASH_REMATCH[1]}" day="${BASH_REMATCH[2]}" h="${BASH_REMATCH[4]}" m="${BASH_REMATCH[6]:-0}" ap="${BASH_REMATCH[7]}" zone="${BASH_REMATCH[9]}"
+  elif [[ "$1" =~ $re_time ]]; then
+    h="${BASH_REMATCH[1]}" m="${BASH_REMATCH[3]:-0}" ap="${BASH_REMATCH[4]}" zone="${BASH_REMATCH[6]}"
+  elif [[ "$1" =~ $re_epoch ]]; then
+    e="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+  if [[ -z "$e" ]]; then
+    [[ -z "$zone" ]] || zone_known "$zone" || return 1
+    h=$((10#$h)) m=$((10#$m))
+    (( h >= 1 && h <= 12 && m < 60 )) || return 1
+    h=$((h % 12)); [[ "$ap" == [Aa] ]] || h=$((h + 12))
+    hm="$(printf '%02d:%02d' "$h" "$m")"
+    if [[ -n "$mon" ]]; then
+      [[ "$names" == *"$mon"* ]] || return 1
+      mon="${names%%"$mon"*}"; (( ${#mon} % 3 == 0 )) || return 1
+      day="$(printf '%02d-%02d' "$(( ${#mon} / 3 + 1 ))" "$((10#$day))")"
+      year="$(zone_date "$zone" +%Y)"
+      e="$(wall_epoch "$zone" "$year-$day" "$hm")" || e=0
+      (( e > now )) || e="$(wall_epoch "$zone" "$((year + 1))-$day" "$hm")" || return 1
+    else
+      day="$(zone_date "$zone" +%Y-%m-%d)"
+      e="$(wall_epoch "$zone" "$day" "$hm")" || e=0
+      if (( e <= now )); then
+        # 다음 날짜는 정오에서 24시간 뒤로 구한다 — 서머타임으로 하루가 23·25시간이어도 날짜가 어긋나지 않는다.
+        noon="$(wall_epoch "$zone" "$day" 12:00)" || return 1
+        day="$(zone_date "$zone" -r "$((noon + 86400))" +%Y-%m-%d 2>/dev/null || zone_date "$zone" -d "@$((noon + 86400))" +%Y-%m-%d)"
+        e="$(wall_epoch "$zone" "$day" "$hm")" || return 1
+      fi
+    fi
+  fi
+  (( e > now && e - now <= 31 * 86400 )) || return 1
+  printf '%s\n' "$e"
+}
+
+# 다른 계정으로 다시 리뷰(#1183): 계정 자동 전환(account-switch.json enabled)이 켜져 있고 리뷰가 사용량 한도로 끝났을 때만 한다.
+# 고른 폴더는 그 리뷰의 CLAUDE_CONFIG_DIR로만 넘기고 호스트의 계정 선택은 바꾸지 않는다. 후보 규칙은 workflow-driver의 limit_next_account와 같다.
+# REVIEW_REPO는 원본 저장소다. 리뷰하는 저장소는 임시 bare·clone일 수 있어 폴더별 계정 고정은 원본 경로로 판정해야 한다.
+REVIEW_REPO="" REVIEW_HOME=""
+review_homes() { # → 계정 목록 JSON 배열
+  local -a cmd=(python3 "$DIR/board/account_switch.py" homes)
+  jq -e '.enabled == true' "$HM_DATA_DIR/account-switch.json" >/dev/null 2>&1 || return 1
+  [[ -z "${HM_AUTO_MERGE_HOMES_CMD:-}" ]] || read -r -a cmd <<<"$HM_AUTO_MERGE_HOMES_CMD"
+  [[ -z "$REVIEW_REPO" ]] || cmd+=(--pin-path "$REVIEW_REPO")
+  hm_run_with_timeout 60 "${cmd[@]}" 2>/dev/null </dev/null
+}
+next_review_home() { # 계정목록 시도한폴더(줄 단위) → 다음 계정 폴더
+  local pick=""
+  pick="$(jq -rn --arg tried "$2" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$1" '
+    ($h | arrays | select(length >= 2)) as $h
+    | (($tried | split("\n") | map(select(. != ""))) + [$inh] + [$h[] | select(.chosen == true) | .home]) as $tried
+    | first($h[] | select((.home | type) == "string" and .home != "" and .needs_sign_in != true
+        and (.usage | type) == "number" and .usage < 100 and (.home as $x | $tried | index($x) | not)) | .home) // ""' 2>/dev/null)" || return 1
+  [[ -n "$pick" ]] || return 1
+  printf '%s\n' "$pick"
+}
+
 # 결과: 0 pass, 1 fail 판정, 2 판정 못 함(REVIEW_ERR: timeout|budget|error|no_verdict|unavailable|usage_limit|auth_expired).
 # REVIEW_OUT은 리뷰가 낸 본문(결론·지적), REVIEW_SECS는 이번 시간 제한이다. 호출한 쪽이 PR별 파일로 남긴다.
-REVIEW_OUT="" REVIEW_ERR="" REVIEW_SECS=""
+# REVIEW_RESET은 usage_limit일 때 읽은 리셋 시각(UTC ISO)이고 못 읽으면 빈 값이다. 여러 계정이 한도면 가장 이른 것이다.
+REVIEW_OUT="" REVIEW_ERR="" REVIEW_SECS="" REVIEW_RESET=""
 independent_review() { # repo base head [docs|issue] [acceptance]
-  local rdir="" rc=0
-  REVIEW_OUT="" REVIEW_ERR="" REVIEW_SECS=""
-  rdir="$(mktemp -d "$(am_tmp)/review.XXXXXX")" || { REVIEW_ERR=error; return 2; }
-  run_review "$rdir" "$@" || rc=$?
-  rm -rf "$rdir"
-  return "$rc"
+  local rdir="" rc=0 homes="" tried="" reset="" earliest="" limit_out=""
+  REVIEW_HOME="" REVIEW_RESET=""
+  while :; do
+    rc=0 REVIEW_OUT="" REVIEW_ERR="" REVIEW_SECS=""
+    rdir="$(mktemp -d "$(am_tmp)/review.XXXXXX")" || { REVIEW_ERR=error; return 2; }
+    run_review "$rdir" "$@" || rc=$?
+    rm -rf "$rdir"
+    (( rc == 2 )) || return "$rc"
+    if [[ "$REVIEW_ERR" == usage_limit ]]; then
+      limit_out="$REVIEW_OUT"
+      reset="$(limit_reset_epoch "$REVIEW_OUT")" || reset=""
+      [[ -z "$reset" ]] || { [[ -n "$earliest" ]] && (( earliest <= reset )); } || earliest="$reset"
+    elif [[ -z "$REVIEW_HOME" || "$REVIEW_ERR" != auth_expired ]]; then
+      return 2
+    fi
+    [[ -n "$homes" ]] || homes="$(review_homes)" || homes=""
+    [[ -n "$homes" ]] || break
+    REVIEW_HOME="$(next_review_home "$homes" "$tried")" || break
+    tried+="$REVIEW_HOME"$'\n'
+  done
+  REVIEW_ERR=usage_limit REVIEW_OUT="$limit_out"
+  [[ -z "$earliest" ]] || REVIEW_RESET="$(epoch_iso "$earliest")"
+  return 2
 }
 run_review() { # dir repo base head [docs|issue] [acceptance]
   local dir="$1" repo="$2" base="$3" head="$4" kind="${5:-docs}" acceptance="${6:-null}" token="" prompt="" raw="" verdict="" rc=0 subtype="" cause=""
   local diff_file="$1/pr.diff" lines=0 secs="" markers=0
-  local -a budget=()
+  local -a budget=() account=()
+  [[ -z "$REVIEW_HOME" ]] || account=("CLAUDE_CONFIG_DIR=$REVIEW_HOME")
   # 토큰 16자와 체크포인트 nonce 몫(12자 × 12)을 한 번에 받는다(#1063). 모자라면 build_review_diff가 더 받는다.
   REVIEW_RAND="$(rand_id 160)"
   token="${REVIEW_RAND:0:16}"; REVIEW_RAND="${REVIEW_RAND:16}"
@@ -586,7 +689,7 @@ run_review() { # dir repo base head [docs|issue] [acceptance]
     [[ ! "${HM_AUTO_MERGE_REVIEW_BUDGET_USD:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || budget=(--max-budget-usd "$HM_AUTO_MERGE_REVIEW_BUDGET_USD")
     # 프롬프트는 stdin으로 넘긴다 — 인자로 넘기면 Linux 인자 길이 한도(MAX_ARG_STRLEN 128KB)에 걸려 E2BIG로 실패한다.
     # diff 파일은 저장소 밖 임시 디렉터리에 있어 --add-dir로 읽기를 허용한다.
-    raw="$(cd "$repo" && hm_account_pin_env "$repo" && printf '%s' "$prompt" | hm_run_with_timeout "$secs" env HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    raw="$(cd "$repo" && hm_account_pin_env "${REVIEW_REPO:-$repo}" && printf '%s' "$prompt" | hm_run_with_timeout "$secs" env ${account[@]+"${account[@]}"} HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       claude -p --no-session-persistence --permission-mode dontAsk --add-dir "$dir" \
         --allowedTools "Read" "Grep" "Glob" --disallowedTools "Edit" "Write" "MultiEdit" "NotebookEdit" "Bash" "WebFetch" "WebSearch" \
         ${budget[@]+"${budget[@]}"} --output-format json 2>/dev/null)" || rc=$?
@@ -644,6 +747,7 @@ parse_oos() { # rest
 }
 # 독립 리뷰를 돌려 판정 본문을 PR별 파일(REVIEW_FILE)로 남긴다. 통과가 아니면 skip을 기록하고 1을 돌려준다.
 # hold=1이면 판정을 못 낸 리뷰(review_err_transient)는 skip을 기록하지 않고 3을 돌려준다 — 호출한 쪽이 review_pending으로 대기열에 남긴다.
+# usage_limit은 재시도 횟수를 쓰지 않으므로(#1183) 마지막 재시도(hold=0)에서도 3이다.
 # scopefix=1이면 형식이 맞는 out_of_scope 판정은 skip을 기록하지 않고 4를 돌려준다(지목 경로는 OOS_PATHS) — 호출한 쪽이 범위 밖 변경을 뺀다.
 # 형식이 틀린 out_of_scope 판정이나 scopefix가 아닌 호출은 independent_review_failed:out_of_scope로 skip한다.
 REVIEW_FILE="" REVIEW_OOS="" REVIEW_OOS_SET=0
@@ -663,7 +767,7 @@ review_gate() { # project scope pr head repo base [docs|issue] [acceptance] [hol
     "$pr" "$head" "$result" "$(now_iso)" "${REVIEW_SECS:-?}" "$REVIEW_OUT" >"$file"
   REVIEW_FILE="$file"
   (( rc != 0 )) || return 0
-  if (( rc == 2 )) && [[ "${9:-0}" == 1 ]] && review_err_transient "$REVIEW_ERR"; then return 3; fi
+  if (( rc == 2 )) && { [[ "$REVIEW_ERR" == usage_limit ]] || { [[ "${9:-0}" == 1 ]] && review_err_transient "$REVIEW_ERR"; }; }; then return 3; fi
   if (( rc == 1 && REVIEW_OOS_SET == 1 )); then
     reason=independent_review_failed:out_of_scope
     if [[ "${10:-0}" == 1 ]] && parse_oos "$REVIEW_OOS"; then return 4; fi
@@ -972,8 +1076,17 @@ command_enqueue() {
   [[ -z "$JUDGE_TMP" ]] || rm -rf "$JUDGE_TMP"
   return "$rc"
 }
+# 대기열 항목의 한도 대기 필드(#1183). review_limit_since는 이어진 한도 대기의 첫 시각, review_reset_at은 읽은 리셋 시각(모르면 없음)이고
+# review_error가 usage_limit인 동안만 둔다. review_error·review_at을 바꾸기 전에 부른다(앞 상태로 이어진 대기인지 본다).
+# shellcheck disable=SC2016  # jq 변수를 문자 그대로 쓴다
+LIMIT_FIELDS='def limit_fields($err; $reset; $at):
+  (if .review_error == "usage_limit" then (.review_limit_since // .review_at // .at) else null end) as $since
+  | del(.review_limit_since, .review_reset_at)
+  | if $err == "usage_limit" then .review_limit_since = ($since // $at) | (if $reset == "" then . else .review_reset_at = $reset end) else . end;
+'
 enqueue_judged() { # project scope pr repo src base head result review acceptance url since
   local project="$1" scope="$2" pr="$3" repo="$4" base="$6" since="${12}" head="" src="" key="" method="" grc=0 rerr=""
+  REVIEW_REPO="$repo"
   am_tmp_init
   if ! judge "$@" 0; then
     # 갱신 한도에 걸린 PR은 다시 불러도 한도가 이어지게 횟수를 남기고, 그 밖의 탈락은 지운다.
@@ -1006,10 +1119,10 @@ enqueue_judged() { # project scope pr repo src base head result review acceptanc
   jq -cn --arg project "$project" --arg scope "$scope" --arg pr "$pr" --arg head "$head" --arg method "$method" \
     --arg repo "$repo" --arg base "$base" --arg since "${since:0:19}" \
     --arg result "$8" --arg review "$9" --arg acceptance "${10}" --arg url "${11}" --arg key "$key" --arg rerr "$rerr" \
-    --argjson sf "$(scope_fixes_of "$pr")" \
-    '(now | todate) as $at | {project:$project,scope:$scope,pr:$pr,head:$head,method:$method,repo:$repo,base:$base,since:$since,at:$at,
+    --arg reset "$REVIEW_RESET" --argjson sf "$(scope_fixes_of "$pr")" \
+    "$LIMIT_FIELDS"'(now | todate) as $at | {project:$project,scope:$scope,pr:$pr,head:$head,method:$method,repo:$repo,base:$base,since:$since,at:$at,
       result:$result,review:$review,acceptance:$acceptance,url:$url,diff_key:$key}
-     + (if $rerr == "" then {} else {review_pending:true,review_retries:0,review_error:$rerr,review_at:$at} end)
+     + (if $rerr == "" then {} else ({} | limit_fields($rerr; $reset; $at)) + {review_pending:true,review_retries:0,review_error:$rerr,review_at:$at} end)
      + (if $sf > 0 then {scope_fixes:$sf} else {} end)' \
     >"$PENDING_DIR/$(pr_key "$pr").json"
   if [[ -n "$rerr" ]]; then
@@ -1022,7 +1135,8 @@ enqueue_judged() { # project scope pr repo src base head result review acceptanc
 }
 record_review_pending() { # project scope pr error retries
   record auto_merge_review_pending "$1" "$2" "$3" "independent_review_error:$4" "" \
-    "$(jq -cn --arg f "$REVIEW_FILE" --argjson n "$5" '{review_retries:$n} + (if $f == "" then {} else {review_file:$f} end)')"
+    "$(jq -cn --arg f "$REVIEW_FILE" --argjson n "$5" --arg reset "$REVIEW_RESET" '{review_retries:$n} + (if $f == "" then {} else {review_file:$f} end)
+      + (if $reset == "" then {} else {review_reset_at:$reset} end)')"
 }
 
 # 대기 중인 PR이 기준 브랜치에 뒤처졌을 때(호스트가 BEHIND라 하거나 병합이 거절된 뒤) 브랜치를 갱신하고 새 head로 다시 판정한다.
@@ -1030,11 +1144,12 @@ record_review_pending() { # project scope pr error retries
 # 기다린다(아무것도 출력하지 않음). 탈락하면 사유를 출력하고, 리뷰가 탈락시켜 이미 기록했으면 "recorded"를 출력한다.
 # force(#1096, 병합 시점 충돌로 갱신한 경우)면 변경분 지문이 같아도 독립 리뷰를 다시 돌린다.
 sweep_revalidate() { # file [force]
-  local item="" project="" scope="" pr="" head="" repo="" base="" url="" key="" new_key="" rc=0 acc="" since="" result=""
+  local item="" project="" scope="" pr="" head="" repo="" base="" url="" key="" new_key="" rc=0 acc="" since="" result="" retries=0
   item="$(<"$1")"
   project="$(jq -r '.project' <<<"$item")"; scope="$(jq -r '.scope' <<<"$item")"; pr="$(jq -r '.pr' <<<"$item")"
   head="$(jq -r '.head' <<<"$item")"; repo="$(jq -r '.repo' <<<"$item")"; base="$(jq -r '.base' <<<"$item")"
   url="$(jq -r '.url // empty' <<<"$item")"; [[ -n "$url" ]] || url="$(origin_url "$repo")"
+  REVIEW_REPO="$repo"
   key="$(jq -r '.diff_key // empty' <<<"$item")"
   acc="$(jq -r '.acceptance // ""' <<<"$item")"; since="$(jq -r '.since // empty' <<<"$item")"; result="$(jq -r '.result // "improved"' <<<"$item")"
   if ! judge "$project" "$scope" "$pr" "$repo" "$repo" "$base" "$head" "$result" \
@@ -1064,21 +1179,28 @@ sweep_revalidate() { # file [force]
   (( rc != 1 )) || { echo recorded; return; }
   if (( rc == 3 )); then
     # 다시 리뷰하다 일시 오류가 나면 새 head로 review_pending이 된다(#1058). 다음 sweep이 휴지를 지킨 뒤 다시 리뷰한다.
-    jq -c --arg h "$JUDGE_HEAD" --arg e "$REVIEW_ERR" \
-      '(now | todate) as $at | .head = $h | .diff_key = "" | .at = $at | .review_pending = true | .review_retries = 0 | .review_error = $e | .review_at = $at' \
+    # 사용량 한도면 그때까지 쓴 재시도 횟수와 한도 대기의 첫 시각을 지킨다(#1183).
+    [[ "$REVIEW_ERR" != usage_limit ]] || retries="$(jq -r '.review_retries // 0' <<<"$item")"
+    [[ "$retries" =~ ^[0-9]+$ ]] || retries=0
+    jq -c --arg h "$JUDGE_HEAD" --arg e "$REVIEW_ERR" --arg reset "$REVIEW_RESET" --argjson n "$retries" \
+      "$LIMIT_FIELDS"'(now | todate) as $at | limit_fields($e; $reset; $at) | .head = $h | .diff_key = "" | .at = $at
+        | .review_pending = true | .review_retries = $n | .review_error = $e | .review_at = $at' \
       <<<"$item" >"$1.tmp" && mv "$1.tmp" "$1"
-    record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" 0
+    record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" "$retries"
     return
   fi
   jq -c --arg h "$JUDGE_HEAD" --arg k "$new_key" --argjson sf "$(scope_fixes_of "$pr")" \
-    '(now | todate) as $at | .head = $h | .diff_key = $k | .at = $at | if $sf > 0 then .scope_fixes = $sf else . end' <<<"$item" >"$1.tmp" \
+    '(now | todate) as $at | .head = $h | .diff_key = $k | .at = $at
+      | del(.review_pending, .review_retries, .review_error, .review_at, .review_limit_since, .review_reset_at)
+      | if $sf > 0 then .scope_fixes = $sf else . end' <<<"$item" >"$1.tmp" \
     && mv "$1.tmp" "$1"
 }
 
 # review_pending(#1058): 독립 리뷰가 일시 오류로 판정을 못 낸 PR을 다시 리뷰한다. sweep_one이 호스트 상태(열림·대상 브랜치·이 실행·
 # 사람 활동·충돌)를 확인한 뒤 부른다. 사용량 한도 휴지 중이거나, 마지막 시도 뒤 로그인 만료로 끝난 무인 실행이 아직 회복되지 않았거나(auth_wait),
-# 자기 마지막 오류가 한도·로그인 만료이고 그 뒤로 HM_LLM_BACKOFF_HOURS가 지나지 않았으면 기다린다(재시도 횟수를 쓰지 않는다).
+# 자기 마지막 오류가 로그인 만료이고 그 뒤로 HM_LLM_BACKOFF_HOURS가 지나지 않았으면 기다린다(재시도 횟수를 쓰지 않는다).
 # 기다린 시간이 병합 대기 시간(wait_seconds)을 넘으면 independent_review_error:<마지막 원인>으로 사람에게 넘긴다.
+# 마지막 오류가 사용량 한도인 항목의 대기는 sweep_one이 limit_gate로 먼저 본다 — 여기 오면 다시 리뷰할 차례이고, 또 한도면 횟수를 쓰지 않는다(#1183).
 # 호스트 head가 바뀌었거나 뒤처졌으면 새 head로 처음부터 다시 판정한다(내용 판정·독립 리뷰 모두, 뒤처짐은 update_branch 규칙).
 # 재시도는 REVIEW_RETRY_MAX회까지이고 마지막 재시도도 일시 오류면 independent_review_error:<원인>으로 사람에게 넘긴다.
 # 결과: 0이면 리뷰 통과 — 대기열 항목을 갱신했고 RETRY_HEAD(호스트가 지금 가리키는 head)로 같은 sweep의 CI·병합 단계를 이어 간다.
@@ -1096,6 +1218,31 @@ auth_wait() { # since hours
       '[inputs | fromjson? | objects | select(.event == "finished" and (.at // "") >= $since)] | sort_by(.at) | last | .reason // empty' 2>/dev/null)"
   [[ "$last" == auth_expired ]]
 }
+backoff_hours() { local h="${HM_LLM_BACKOFF_HOURS:-5}"; [[ "$h" =~ ^[0-9]{1,6}$ ]] || h=5; printf '%s\n' "$((10#$h))"; }
+limit_wait_seconds() { # 한도 대기 상한(초). HM_AUTO_MERGE_LIMIT_WAIT_DAYS는 1 이상의 정수, 그 밖의 값은 7일
+  local d="${HM_AUTO_MERGE_LIMIT_WAIT_DAYS:-}"
+  [[ "$d" =~ ^0*[1-9][0-9]{0,5}$ ]] || d=7
+  printf '%s\n' "$((10#$d * 86400))"
+}
+# 한도 대기 판정(#1183). 0이면 지금 다시 리뷰해도 된다. 1이면 이번 sweep은 여기서 끝이고, 상한을 넘었으면 사람에게 넘길 사유를 출력한다.
+# 리셋 시각을 알면 그 시각까지만 기다리고 다른 무인 실행의 공용 한도 휴지는 보지 않는다. 모르면 backoff 규칙을 쓰되 0이면 기본 5시간이다.
+# 리셋 시각이 지났으면 상한을 넘었어도 한 번 다시 리뷰한다. 로그인 만료 대기는 어느 경우에도 지킨다.
+limit_gate() { # 리셋까지_남은_초(모르면 빈 값) 마지막_시도_뒤_초 마지막_시도_시각 한도_대기_초
+  local hours=0 waiting=0
+  hours="$(backoff_hours)"
+  if auth_wait "$3" "$hours"; then
+    waiting=1
+  elif [[ -n "$1" ]]; then
+    (( $1 <= 0 )) || waiting=1
+  else
+    (( hours > 0 )) || hours=5
+    if (( $2 < hours * 3600 )) || hm_in_usage_backoff "$hours"; then waiting=1; fi
+  fi
+  if (( waiting == 1 )) || [[ -z "$1" ]]; then
+    (( $4 <= $(limit_wait_seconds) )) || { echo "independent_review_error:usage_limit"; return 1; }
+  fi
+  (( waiting == 0 ))
+}
 sweep_retry_review() { # file host_status_json wait_seconds
   local item="" project="" scope="" pr="" head="" repo="" base="" url="" acc="" now_head="" behind="" src="" fresh="" key=""
   local retries=0 err="" tried_at="" hours="" grc=0 hold=1 rejudge=0 update=0
@@ -1103,15 +1250,15 @@ sweep_retry_review() { # file host_status_json wait_seconds
   item="$(<"$1")"
   project="$(jq -r '.project' <<<"$item")"; scope="$(jq -r '.scope' <<<"$item")"; pr="$(jq -r '.pr' <<<"$item")"
   head="$(jq -r '.head' <<<"$item")"; repo="$(jq -r '.repo' <<<"$item")"; base="$(jq -r '.base' <<<"$item")"
+  REVIEW_REPO="$repo"
   url="$(jq -r '.url // empty' <<<"$item")"; [[ -n "$url" ]] || url="$(origin_url "$repo")"
   acc="$(jq -r '.acceptance // ""' <<<"$item")"
   retries="$(jq -r '.review_retries // 0' <<<"$item")"; [[ "$retries" =~ ^[0-9]+$ ]] || retries=0
   err="$(jq -r '.review_error // empty' <<<"$item")"; tried_at="$(jq -r '.review_at // .at // empty' <<<"$item")"
-  hours="${HM_LLM_BACKOFF_HOURS:-5}"; [[ "$hours" =~ ^[0-9]{1,6}$ ]] || hours=5
-  hours=$((10#$hours))
-  if hm_in_usage_backoff "$hours" || auth_wait "$tried_at" "$hours" \
-    || { [[ "$err" == usage_limit || "$err" == auth_expired ]] && (( hours > 0 )) \
-      && (( $(date -u +%s) - $(iso_epoch "$tried_at" || echo 0) < hours * 3600 )); }; then
+  hours="$(backoff_hours)"
+  if [[ "$err" != usage_limit ]] && { hm_in_usage_backoff "$hours" || auth_wait "$tried_at" "$hours" \
+    || { [[ "$err" == auth_expired ]] && (( hours > 0 )) \
+      && (( $(date -u +%s) - $(iso_epoch "$tried_at" || echo 0) < hours * 3600 )); }; }; then
     # 휴지가 다른 무인 실행 때문에 계속 이어져도 병합 대기 시간(wait_hours)을 넘기면 마지막 원인으로 사람에게 넘긴다.
     (( $(date -u +%s) - $(iso_epoch "$tried_at" || date -u +%s) <= ${3:-0} )) || echo "independent_review_error:${err:-error}"
     return 1
@@ -1156,15 +1303,16 @@ sweep_retry_review() { # file host_status_json wait_seconds
   case "$grc" in
     0) ;;
     3)
-      jq -c --arg h "$head" --arg e "$REVIEW_ERR" --argjson n "$((retries + 1))" \
-        '(now | todate) as $at | .head = $h | .review_retries = $n | .review_error = $e | .review_at = $at' <<<"$item" >"$1.tmp" && mv "$1.tmp" "$1"
-      record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" "$((retries + 1))"
+      [[ "$REVIEW_ERR" == usage_limit ]] || retries=$((retries + 1))
+      jq -c --arg h "$head" --arg e "$REVIEW_ERR" --arg reset "$REVIEW_RESET" --argjson n "$retries" \
+        "$LIMIT_FIELDS"'(now | todate) as $at | limit_fields($e; $reset; $at) | .head = $h | .review_retries = $n | .review_error = $e | .review_at = $at' <<<"$item" >"$1.tmp" && mv "$1.tmp" "$1"
+      record_review_pending "$project" "$scope" "$pr" "$REVIEW_ERR" "$retries"
       return 1 ;;
     *) echo recorded; return 1 ;;
   esac
   # 통과: 리뷰한 head·변경분 지문을 남기고 review_pending을 푼다. 병합 대기 시간(wait_hours)은 지금부터 센다.
   jq -c --arg h "$head" --arg k "$key" --argjson sf "$(scope_fixes_of "$pr")" \
-    '(now | todate) as $at | .head = $h | .diff_key = $k | .at = $at | del(.review_pending, .review_retries, .review_error, .review_at)
+    '(now | todate) as $at | .head = $h | .diff_key = $k | .at = $at | del(.review_pending, .review_retries, .review_error, .review_at, .review_limit_since, .review_reset_at)
       | if $sf > 0 then .scope_fixes = $sf else . end' <<<"$item" >"$1.tmp" \
     && mv "$1.tmp" "$1"
   # 호스트에서 브랜치를 갱신했으면 호스트 상태가 새 head의 것이 아니다 — 새 head의 CI는 다음 sweep이 본다.
@@ -1203,14 +1351,19 @@ same_head() { [[ ${#2} -ge 12 && "$1" == "$2"* ]]; }
 
 sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출력, 기다리면 아무것도 출력하지 않는다
   local item="" project="" scope="" pr="" head="" method="" repo="" base="" since="" at="" st="" rc=0 age=0 now_head="" created=""
-  local wait_s=0 require_ci=true ci="" review_pending=false
+  local wait_s=0 require_ci=true ci="" review_pending=false limited=false reset_left="" tried_s=0 tried_at="" limit_s=0
   item="$(<"$1")"
   # 항목 필드를 jq 한 번으로 읽는다(#1063). 구분자는 비공백 \037이라 빈 필드도 자리를 지킨다.
   # 경과 초(age)도 같은 jq에서 센다 — date 두 번을 줄인다. at을 못 읽으면 0이다(예전 iso_epoch 실패와 같다).
-  IFS=$'\037' read -r project scope pr head method repo base at since review_pending age <<<"$(jq -r '[(.project | tostring), (.scope | tostring),
+  # limited는 독립 리뷰가 사용량 한도로 멈춘 항목이고, 뒤의 네 값은 limit_gate 인자다(#1183).
+  IFS=$'\037' read -r project scope pr head method repo base at since review_pending age limited reset_left tried_s tried_at limit_s <<<"$(jq -r 'def ep: strings | try fromdateiso8601 catch empty;
+    (now | floor) as $now | [(.project | tostring), (.scope | tostring),
     (.pr | tostring), (.head | tostring), (.method // "default" | tostring), (.repo // "" | tostring), (.base // "" | tostring),
     (.at | tostring), (.since // "" | tostring), (.review_pending // false | tostring),
-    ((now | floor) - ((.at | tostring | try fromdateiso8601 catch null) // (now | floor)) | tostring)] | join("\u001f")' <<<"$item")"
+    ((now | floor) - ((.at | tostring | try fromdateiso8601 catch null) // (now | floor)) | tostring),
+    (.review_pending == true and .review_error == "usage_limit" | tostring), (first(.review_reset_at | ep | floor - $now | tostring) // ""),
+    ($now - (first((.review_at // .at) | ep) // 0) | floor | tostring), (.review_at // .at // "" | tostring),
+    ($now - (first((.review_limit_since, .review_at, .at) | ep) // $now) | floor | tostring)] | join("\u001f")' <<<"$item")"
   [[ "$age" =~ ^-?[0-9]+$ ]] || age=0
   # 끈 설정은 대기 중인 PR에도 바로 적용한다.
   opt_in_env "$scope" || { echo "opted_out"; return; }
@@ -1222,6 +1375,8 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   st="$(pr_cmd --status "$pr" 2>/dev/null)" || rc=$?
   if (( rc == 2 || rc == 3 )); then echo "unsupported_host"; return; fi
   if (( rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
+    # 한도 대기 중인 항목은 CI 대기 시간이 아니라 한도 대기 상한으로 본다(#1183).
+    if [[ "$limited" == true ]]; then age="$limit_s" wait_s="$(limit_wait_seconds)"; fi
     (( age > wait_s )) && echo "status_unknown"
     return
   fi
@@ -1242,6 +1397,8 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   # PR URL은 에이전트가 보고한 값이다. 이 실행이 시작된 뒤에 열린 PR만 받는다(같은 커밋을 가리키는 예전 PR을 끌어오지 않게).
   [[ -n "$since" && ${#created} -eq 19 && ! "$created" < "$since" ]] || { echo "pr_not_from_this_run"; return; }
   (( s_activity == 0 )) || { echo "human_activity"; return; }
+  # 한도 대기(#1183)는 충돌 처리보다 먼저다 — 충돌 갱신은 독립 리뷰를 반드시 다시 돌려 한도 중에는 실패한다.
+  [[ "$limited" != true ]] || limit_gate "$reset_left" "$tried_s" "$tried_at" "$limit_s" || return
   # 병합 시점 충돌(#1096): 기준 브랜치를 merge 방식으로 들여 새 head로 다시 판정하고 독립 리뷰도 반드시 다시 돌린다(새 head의 CI는
   # 다음 sweep이 본다). 자동으로 풀 수 없는 충돌(갱신 exit 9)만 head_not_on_base:conflict로 사람에게 넘긴다.
   if [[ "$s_mergeable" == conflicting ]]; then sweep_revalidate "$1" force; return; fi

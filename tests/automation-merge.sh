@@ -1076,26 +1076,48 @@ cat >"$AMR_BIN/claude" <<'STUB'
 #!/usr/bin/env bash
 IFS= read -r -d '' in || true # cat 없이 표준 입력 전체(#1063)
 printf 'call\n' >>"$AMR_CALLS"
+printf '%s|%s\n' "${CLAUDE_CONFIG_DIR:-}" "${HM_ACCOUNT_PIN_PATH:-}" >>"$AMR_ENVLOG"
 df="$(sed -n 's/^diff 파일: //p' <<<"$in" | head -n 1)"
 if [[ -n "$df" && -f "$df" ]]; then cp "$df" "$AMR_DIFF"; else : >"$AMR_DIFF"; fi
 re='AUTO_MERGE_REVIEW ([a-z0-9]{16}) pass'; token=""; [[ ! "$in" =~ $re ]] || token="${BASH_REMATCH[1]}"
 nonces="$("$AM_NONCES" <<<"$in")"
 mode=pass; [[ ! -f "$AMR_MODE" ]] || mode="$(<"$AMR_MODE")"
+if [[ "$mode" == byhome ]]; then # 계정 폴더 이름별 응답: <이름>.msg면 한도, <이름>.auth면 로그인 만료, 없으면 통과(#1183)
+  h="${CLAUDE_CONFIG_DIR##*/}"
+  if [[ -f "$AMR_HOMEDIR/$h.msg" ]]; then mode=limitmsg AMR_MSG="$AMR_HOMEDIR/$h.msg"
+  elif [[ -f "$AMR_HOMEDIR/$h.auth" ]]; then mode=auth
+  else mode=pass; fi
+fi
 case "$mode" in
   pass) jq -cn --arg r "$(printf '문제 없음\nAUTO_MERGE_REVIEW %s pass %s' "$token" "$nonces")" '{type:"result",subtype:"success",result:$r}' ;;
   fail) jq -cn --arg r "$(printf '결론: 테스트가 약해졌다\nAUTO_MERGE_REVIEW %s fail 테스트 약화' "$token")" '{type:"result",subtype:"success",result:$r}' ;;
   limit) printf '%s\n' "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 3pm\"}"; exit 1 ;;
+  limitmsg) jq -cn --arg r "$(<"$AMR_MSG")" '{type:"result",is_error:true,result:$r}'; exit 1 ;;
+  limitapi) jq -cn --arg r "$(<"$AMR_MSG")" '{type:"result",is_error:true,api_error:"usage_limit_reached",result:$r}'; exit 1 ;;
+  auth) jq -cn '{type:"result",is_error:true,terminal_reason:"api_error",result:"Failed to authenticate. Run `claude auth login` to sign in again."}'; exit 1 ;;
   crash) echo boom >&2; exit 3 ;;
   sleep) exec sleep 5 ;;
 esac
 STUB
 chmod +x "$AMR_BIN/claude"
 export AMR_MODE="$TEST_TMP/amr-mode" AMR_CALLS="$TEST_TMP/amr-calls" AMR_DIFF="$TEST_TMP/amr-diff"
+# #1183: 가짜 claude가 받은 계정 폴더·고정 경로 기록, 한도 문구, 계정 폴더별 응답. 실제 ~/.claude·~/.ai-harness는 읽지도 쓰지도 않는다.
+export AMR_ENVLOG="$TEST_TMP/amr-envlog" AMR_MSG="$TEST_TMP/amr-msg" AMR_HOMEDIR="$TEST_TMP/amr-homedir"
+AMR_HOME0="$TEST_TMP/am-homes/h0"
+mkdir -p "$AMR_HOME0" "$AMR_HOMEDIR"
 amr_mode() { printf '%s\n' "$1" >"$AMR_MODE"; }
-amr() { # auto-merge.sh 인자... — 휴지 시간은 AMR_BACKOFF(기본 0), 리뷰 시간 제한은 AMR_TIMEOUT
-  TMPDIR="$AMU/tmp" PATH="$AMR_BIN:$PATH" HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_REVIEW_CMD="" HM_LLM_BACKOFF_HOURS="${AMR_BACKOFF:-0}" \
-    HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC="${AMR_TIMEOUT:-}" HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
-    "$ROOT/scripts/auto-merge.sh" "$@"
+amr_limit() { # 한도 문구 → 한도 오류 모드. 예: amr_limit "resets 3pm (Asia/Seoul)". 빈 인자면 리셋 시각이 없는 문구
+  if [[ -n "$1" ]]; then printf "You've hit your session limit · %s\n" "$1"; else printf "You've hit your session limit\n"; fi >"$AMR_MSG"
+  amr_mode limitmsg
+}
+amr() { # auto-merge.sh 인자... — 휴지 시간은 AMR_BACKOFF(기본 0), 리뷰 시간 제한은 AMR_TIMEOUT, 시간대는 AMR_TZ, 한도 대기 상한(일)은 AMR_LIMIT_DAYS, 계정 목록 이음매는 AMR_HOMES_CMD
+  (
+    [[ -z "${AMR_TZ:-}" ]] || export TZ="$AMR_TZ"
+    TMPDIR="$AMU/tmp" PATH="$AMR_BIN:$PATH" HM_ISSUE_AUTO_MERGE=1 HM_AUTO_MERGE_REVIEW_CMD="" HM_LLM_BACKOFF_HOURS="${AMR_BACKOFF:-0}" \
+      HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC="${AMR_TIMEOUT:-}" HM_AUTO_MERGE_UPDATE_WAIT_SEC=2 HARNESS_METRICS_DIR="$AM_DATA" HM_OPEN_PR_CMD="$AMU/pr" \
+      CLAUDE_CONFIG_DIR="$AMR_HOME0" HM_AUTO_MERGE_LIMIT_WAIT_DAYS="${AMR_LIMIT_DAYS:-}" HM_AUTO_MERGE_HOMES_CMD="${AMR_HOMES_CMD:-}" \
+      "$ROOT/scripts/auto-merge.sh" "$@"
+  )
 }
 amr_pr() { printf 'https://github.com/acme/am/pull/%s' "$1"; }
 amr_enqueue() { # id head → stdout 마지막 줄
@@ -1111,6 +1133,15 @@ amr_calls() { wc -l <"$AMR_CALLS" | tr -d ' '; }
 amr_count() { am_runs "[.[] | select(.event == \"$1\")] | length"; }
 amr_rfile() { printf '%s/auto-merge/reviews/%s-%s.md' "$AM_DATA" "$(printf '%s' "$(amr_pr "$1")" | shasum | cut -c1-16)" "${2:0:12}"; }
 AM_MERGED="$AMU/state/merged.log"
+amr_iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+amr_ago() { amr_iso $(( $(date -u +%s) - $1 )); } # 초 전의 UTC ISO 시각
+amr_edit() { # id jq-식 — 대기열 항목을 고쳐 시간 경과를 흉내 낸다
+  local f=""; f="$(am_pfile "$(amr_pr "$1")")"
+  jq "$2" "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+amr_rewind() { # id — 읽은 리셋 시각이 있으면 1분 전으로 돌린다(한도가 풀린 뒤를 흉내 낸다)
+  amr_edit "$1" "if has(\"review_reset_at\") then .review_reset_at = \"$(amr_ago 60)\" else . end"
+}
 
 # (a) 한도 오류 → 대기열 유지(skip 기록 없음) → 다음 sweep에서 리뷰 통과·CI success면 병합
 amr_start a
@@ -1123,6 +1154,7 @@ assert_eq "$AMR_HA" "$(amr_p 601 .head)" "the entry keeps the judged head"
 assert_eq "0" "$(amr_count auto_merge_skipped)" "no skip is recorded for a transient review error"
 assert_eq "auto_merge_review_pending" "$(am_runs 'last | .event')" "the pending review is recorded"
 amr_mode pass
+amr_rewind 601 # #1183: 읽은 리셋 시각이 지난 뒤에야 다시 리뷰한다
 assert_eq "" "$(amr sweep)" "the sweep prints nothing for the retried PR"
 assert_eq "$(amr_pr 601)|$AMR_HA|default" "$(<"$AM_MERGED")" "a passing re-review merges the pinned head in the same sweep"
 assert_eq "0" "$(am_pending)" "the merged PR leaves the queue"
@@ -1163,6 +1195,7 @@ AMR_HC2="$(amu_pr 604)"
 amr_mode limit
 assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_enqueue 604 "$AMR_HC2")" "PR 604 waits on a limit error"
 amr_mode fail
+amr_rewind 604
 assert_eq "" "$(amr sweep)" "a failing retry prints nothing"
 assert_eq "auto_merge_skipped|independent_review_failed" "$(am_runs 'last | "\(.event)|\(.reason)"')" "a failing retry is handed over as a failed review"
 assert_eq "0" "$(am_pending)" "the failed PR leaves the queue"
@@ -1183,6 +1216,7 @@ AMR_HD2="$(git -C "$AMU/obj" rev-parse HEAD)"
 [[ "$AMR_HD2" != "$AMR_HD" ]] || fail "the host head must change for this test"
 jq --arg h "$AMR_HD2" '.head = $h | .ci = "pending"' "$AMU/state/605.json" >"$AMU/p.json" && mv "$AMU/p.json" "$AMU/state/605.json"
 amr_mode pass
+amr_rewind 605
 assert_eq "" "$(amr sweep)" "the retry after a head change prints nothing"
 assert_eq "$AMR_HD2" "$(amr_p 605 .head)" "the entry pins the new head"
 assert_eq "false|null" "$(amr_p 605 '"\(.review_pending // false)|\(.review_error // null)"')" "a passing re-review releases review_pending"
@@ -1210,7 +1244,7 @@ assert_eq "0|true|1" "$(amr_p 606 '"\(.review_retries)|\(.review_pending)"')|$(a
 assert_eq "" "$(<"$AM_MERGED")" "nothing is merged while waiting"
 amr_start e2
 AMR_HE2="$(amu_pr 607)"
-amr_mode limit
+amr_limit "" # 리셋 시각이 없는 문구: backoff 규칙(리뷰 시각 + 시간)으로 기다린다(#1183)
 assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(AMR_BACKOFF=5 amr_enqueue 607 "$AMR_HE2")" "PR 607 waits on a limit error"
 amr_mode pass
 assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep within the hours of its own limit error prints nothing"
@@ -1232,7 +1266,6 @@ amr_mode crash
 assert_eq "auto_merge_review_pending independent_review_error:error" "$(AMR_BACKOFF=5 amr_enqueue 608 "$AMR_HE3")" "PR 608 waits on an error"
 mkdir -p "$AM_DATA/issue-auto"
 AMR_NOW="$(date -u +%s)"
-amr_iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 jq -cn --arg at "$(amr_iso $((AMR_NOW + 60)))" '{at:$at,event:"finished",reason:"auth_expired"}' >>"$AM_DATA/issue-auto/runs.jsonl"
 amr_mode pass
 assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "a sweep after a login expiry prints nothing"
@@ -1270,8 +1303,407 @@ assert_eq "1" "$(amr_calls)" "no review runs during the backoff"
 assert_eq "0" "$(am_pending)" "the entry is dropped once the wait exceeds wait_hours"
 assert_eq "auto_merge_skipped|independent_review_error:error" "$(am_runs '[.[] | select(.event == "auto_merge_skipped")] | last | "\(.event)|\(.reason)"')" "the give-up names the last cause"
 assert_eq "" "$(<"$AM_MERGED")" "a PR whose review never passed is never merged"
-unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 pass "a review retry gives up once the wait exceeds wait_hours"
+
+# AM-RR R1~R7(#1183): 독립 리뷰가 사용량 한도(usage_limit)로 판정을 못 내면 한도가 풀리기 전에 사람에게 넘어가던 문제.
+# 대기열 항목은 review_error가 usage_limit인 동안 review_limit_since(첫 한도 시각)와 읽은 리셋 시각 review_reset_at(UTC ISO)을 둔다.
+# 시간 경과는 항목의 시각 필드를 고쳐 흉내 낸다. 날짜가 든 한도 문구는 실행 시점에서 만든다: 기대 UTC 값은 제품 코드가 아니라
+# DST 없는 고정 오프셋 시간대(Asia/Seoul +9, Asia/Kolkata +5:30) 벽시계 산술로 구한다(연말·월말·자정·어느 머신 시간대에서도 같다).
+AMR_SEOUL=32400
+AMR_KOLKATA=19800
+amr_ts() { LC_ALL=C date -u -r "$1" "+$2" 2>/dev/null || LC_ALL=C date -u -d "@$1" "+$2"; }
+amr_clock() { # 시(0-23) [분] → "11pm"·"3:30pm"
+  local h12=$(( $1 % 12 )) ap=am min="${2:-0}"
+  (( h12 != 0 )) || h12=12
+  (( $1 < 12 )) || ap=pm
+  if (( min == 0 )); then printf '%s%s\n' "$h12" "$ap"; else printf '%d:%02d%s\n' "$h12" "$min" "$ap"; fi
+}
+amr_wall() { # 오프셋(초) 일수 시 [분] → AMR_EXP(그 벽시계의 UTC epoch), AMR_MD("Dec 16"), AMR_CLK("11pm")
+  local off="$1" s=0 min="${4:-0}"
+  s=$(( $(date -u +%s) + off + $2 * 86400 ))
+  AMR_EXP=$(( s - s % 86400 + $3 * 3600 + min * 60 - off ))
+  AMR_MD="$(amr_ts $((AMR_EXP + off)) %b) $((10#$(amr_ts $((AMR_EXP + off)) %d)))"
+  AMR_CLK="$(amr_clock "$3" "$min")"
+}
+amr_next() { # 오프셋(초) 시 [분] → 지금 뒤 처음 오는 그 벽시계 시각의 UTC epoch
+  local off="$1" now=0 s=0 c=0
+  now="$(date -u +%s)"; s=$((now + off))
+  c=$(( s - s % 86400 + $2 * 3600 + ${3:-0} * 60 - off ))
+  (( c > now )) || c=$((c + 86400))
+  printf '%s\n' "$c"
+}
+amr_hour() { local s=$(( $(date -u +%s) + $1 )); printf '%s\n' $(( s % 86400 / 3600 )); } # 오프셋(초) → 그 시간대의 지금 시(0-23)
+amr_reset() { amr_p "$1" '.review_reset_at // "none"'; }
+amr_assert_reset() { # id epoch1 epoch2 설명 — 정각 경계에서 기대가 바뀔 수 있어 앞뒤 두 기대 중 하나면 통과
+  local got=""; got="$(amr_reset "$1")"
+  [[ "$got" == "$(amr_iso "$2")" || "$got" == "$(amr_iso "$3")" ]] || fail "$4 (expected=$(amr_iso "$2") actual=$got)"
+}
+AMR_RID=720
+AMR_RH="$(amu_pr "$AMR_RID")"
+amr_host() { amu_status "$AMR_RID" "$AMR_RH" false; } # 호스트 상태를 처음(열림·통과·충돌 없음)으로
+amr_host_edit() { local f="$AMU/state/$AMR_RID.json"; jq "$1" "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
+amr_wait_enqueue() { # 문구 → 같은 PR을 한도 오류로 대기열에 올린다(AMR_BACKOFF 같은 환경은 호출 앞에 붙인다)
+  amr_host; amr_limit "$1"
+  amr_enqueue "$AMR_RID" "$AMR_RH"
+}
+amr_since_has() { [[ "$(amr_p "$1" '.review_limit_since // ""')" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]]; }
+
+# R1 backoff 0(HM_LLM_BACKOFF_HOURS=0)이어도 한도 오류는 기다린다. 예전에는 hours > 0 조건 때문에 대기 없이 sweep 3회 만에 재시도 3회를 다 써서 사람에게 넘어갔다.
+amr_start r1
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_wait_enqueue "")" "R1 a limit error with no reset time keeps the PR queued"
+for _ in 1 2 3; do assert_eq "" "$(amr sweep)" "R1 a sweep during the limit wait prints nothing"; done
+assert_eq "1" "$(am_pending)" "R1 the PR is still queued after three sweeps with backoff 0"
+assert_eq "0|true|usage_limit" "$(amr_p "$AMR_RID" '"\(.review_retries)|\(.review_pending)|\(.review_error)"')" "R1 waiting does not spend a retry"
+assert_eq "1" "$(amr_calls)" "R1 the review ran only at enqueue"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "R1 no skip is recorded while the limit holds"
+amr_since_has "$AMR_RID" || fail "R1 the entry records when the limit wait began (review_limit_since)"
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R1 a phrase without a reset time leaves review_reset_at unset"
+pass "R1 a usage limit waits even with backoff 0 and spends no retry"
+
+# R2 리셋 시각 문구(날짜·시각·시간대, 쉼표 형식, 옛 |epoch 형식)를 UTC로 읽어 항목과 기록에 남긴다. 리셋 전에는 기다리고 지난 뒤에 다시 리뷰해 병합한다.
+amr_start r2
+amr_wall $AMR_SEOUL 2 23
+AMR_E2="$AMR_EXP"
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)")" "R2 a dated phrase keeps the PR queued"
+assert_eq "$(amr_iso "$AMR_E2")" "$(amr_reset "$AMR_RID")" "R2 'resets <date> at <time> (<zone>)' is stored as the UTC reset time"
+assert_eq "$(amr_iso "$AMR_E2")" "$(am_runs '[.[] | select(.event == "auto_merge_review_pending")] | last | .review_reset_at // "none"')" "R2 the review pending record carries the reset time"
+amr_since_has "$AMR_RID" || fail "R2 the entry records review_limit_since"
+amr_mode pass
+assert_eq "" "$(amr sweep)" "R2 a sweep before the reset prints nothing"
+assert_eq "1|1|0" "$(amr_calls)|$(am_pending)|$(amr_p "$AMR_RID" .review_retries)" "R2 no re-review before the reset time, even with backoff 0"
+amr_edit "$AMR_RID" ".review_reset_at = \"$(amr_ago 60)\""
+assert_eq "" "$(amr sweep)" "R2 a sweep after the reset prints nothing"
+assert_eq "2|0" "$(amr_calls)|$(am_pending)" "R2 the review runs again once the reset time has passed"
+assert_eq "$(amr_pr "$AMR_RID")|$AMR_RH|default" "$(<"$AM_MERGED")" "R2 and a passing re-review merges in the same sweep"
+# 쉼표 형식(시간대 없음 → 로컬 시간대), 옛 형식, 31일 안·밖, 지난 시각
+amr_start r2b
+amr_wall $AMR_KOLKATA 3 15
+amr_host; amr_limit "resets $AMR_MD, $AMR_CLK"
+AMR_TZ=Asia/Kolkata amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "$(amr_iso "$AMR_EXP")" "$(amr_reset "$AMR_RID")" "R2 'resets <date>, <time>' without a zone reads the local zone"
+AMR_EPOCH=$(( $(date -u +%s) + 10800 ))
+printf 'Claude AI usage limit reached|%s\n' "$AMR_EPOCH" >"$AMR_MSG"; amr_mode limitapi
+amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "$(amr_iso "$AMR_EPOCH")" "$(amr_reset "$AMR_RID")" "R2 the old '|<epoch>' form is read"
+amr_wall $AMR_SEOUL 29 15
+amr_limit "resets $AMR_MD at 3pm (Asia/Seoul)"; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "$(amr_iso "$AMR_EXP")" "$(amr_reset "$AMR_RID")" "R2 a reset 29 days away is still read"
+amr_wall $AMR_SEOUL 33 15
+amr_limit "resets $AMR_MD at 3pm (Asia/Seoul)"; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R2 a reset more than 31 days away is not read"
+amr_wall $AMR_SEOUL -2 15
+amr_limit "resets $AMR_MD at 3pm (Asia/Seoul)"; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R2 a date that already passed (next year, too far) is not read"
+printf 'Claude AI usage limit reached|%s\n' "$(( $(date -u +%s) - 3600 ))" >"$AMR_MSG"; amr_mode limitapi
+amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R2 an epoch in the past is not read"
+printf 'Claude AI usage limit reached|%s\n' "$(( $(date -u +%s) + 40 * 86400 ))" >"$AMR_MSG"; amr_mode limitapi
+amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R2 an epoch more than 31 days away is not read"
+# 리셋 시각을 아는 항목은 다른 무인 실행이 남긴 공용 한도 휴지(runs.jsonl finished/usage_limit)와 상관없이 리셋 뒤 다시 리뷰한다.
+amr_start r2c
+amr_wall $AMR_SEOUL 2 23
+AMR_BACKOFF=5 amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+mkdir -p "$AM_DATA/harvest-auto"
+jq -cn --arg at "$(amr_ago 0)" '{at:$at,event:"finished",reason:"usage_limit"}' >>"$AM_DATA/harvest-auto/runs.jsonl"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "R2 a sweep before the reset prints nothing under a shared limit pause"
+assert_eq "1" "$(amr_calls)" "R2 no re-review before the reset time under a shared limit pause"
+amr_edit "$AMR_RID" ".review_reset_at = \"$(amr_ago 60)\""
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "R2 a sweep after the reset prints nothing under a shared limit pause"
+assert_eq "2" "$(amr_calls)" "R2 a known reset time ignores another unattended run's shared limit pause"
+assert_eq "$(amr_pr "$AMR_RID")|$AMR_RH|default" "$(<"$AM_MERGED")" "R2 and the passing re-review merges"
+pass "R2 reset time phrases are read as UTC and the review waits for them"
+
+# R3 날짜 없는 문구·시간대 없는 문구는 읽고, 모르는 시간대·리셋 시각 없는 문구는 못 읽은 것이다(필드 없음). 못 읽으면 backoff 0에서도 기본 5시간 규칙으로 기다린다.
+amr_start r3
+E1="$(amr_next $AMR_SEOUL 15 30)"
+amr_host; amr_limit "resets 3:30pm (Asia/Seoul)"; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+E2="$(amr_next $AMR_SEOUL 15 30)"
+amr_assert_reset "$AMR_RID" "$E1" "$E2" "R3 a phrase with a zone and no date reads the next occurrence of the time"
+for AMR_SPEC in ahead past 0 12; do # 앞으로 3시간·이미 지난 시각(내일)·12am·12pm — 시간대 없음은 로컬 시간대(Asia/Kolkata)
+  case "$AMR_SPEC" in
+    ahead) AMR_HH=$(( ($(amr_hour $AMR_KOLKATA) + 3) % 24 )) ;;
+    past) AMR_HH=$(( ($(amr_hour $AMR_KOLKATA) + 21) % 24 )) ;;
+    *) AMR_HH="$AMR_SPEC" ;;
+  esac
+  E1="$(amr_next $AMR_KOLKATA "$AMR_HH" 0)"
+  amr_host; amr_limit "resets $(amr_clock "$AMR_HH")"; AMR_TZ=Asia/Kolkata amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+  E2="$(amr_next $AMR_KOLKATA "$AMR_HH" 0)"
+  amr_assert_reset "$AMR_RID" "$E1" "$E2" "R3 a phrase without date and zone reads the local zone ($AMR_SPEC: $(amr_clock "$AMR_HH"))"
+done
+amr_wall $AMR_SEOUL 2 15
+for AMR_BAD in "Mars/Olympus" "Not/AZone" "../../etc/passwd" "Asia/Seoul; touch $TEST_TMP/am-tz-pwned"; do
+  amr_host; amr_limit "resets $AMR_MD at 3pm ($AMR_BAD)"; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+  assert_eq "none" "$(amr_reset "$AMR_RID")" "R3 an unknown or malformed zone ($AMR_BAD) is not read as UTC"
+  amr_since_has "$AMR_RID" || fail "R3 the entry still records review_limit_since for ($AMR_BAD)"
+  AMR_C3="$(amr_calls)"
+  amr_mode pass
+  assert_eq "" "$(amr sweep)" "R3 a sweep prints nothing"
+  assert_eq "$AMR_C3|1" "$(amr_calls)|$(am_pending)" "R3 an unreadable reset falls back to the 5 hour rule even with backoff 0 ($AMR_BAD)"
+done
+assert_not_file "$TEST_TMP/am-tz-pwned"
+amr_host; amr_limit ""; amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+assert_eq "none" "$(amr_reset "$AMR_RID")" "R3 a phrase with no reset time leaves review_reset_at unset"
+AMR_C3="$(amr_calls)"
+amr_mode pass
+amr_edit "$AMR_RID" ".review_at = \"$(amr_ago 14400)\""
+assert_eq "" "$(amr sweep)" "R3 a sweep 4 hours after the limit prints nothing"
+assert_eq "$AMR_C3|1" "$(amr_calls)|$(am_pending)" "R3 backoff 0 still waits the default 5 hours when the reset is unknown"
+amr_edit "$AMR_RID" ".review_at = \"$(amr_ago 21600)\""
+assert_eq "" "$(amr sweep)" "R3 a sweep 6 hours after the limit prints nothing"
+assert_eq "$((AMR_C3 + 1))|0" "$(amr_calls)|$(am_pending)" "R3 the review runs again after the 5 hours"
+assert_eq "$(amr_pr "$AMR_RID")|$AMR_RH|default" "$(<"$AM_MERGED")" "R3 and the passing re-review merges"
+pass "R3 unreadable or missing reset times wait by the 5 hour rule"
+
+# R4 리셋 뒤 재리뷰가 또 한도면 재시도 수는 그대로(2였던 항목 포함), review_limit_since는 유지, review_reset_at은 새 값. 통과하거나 다른 오류로 바뀌면 두 필드를 지운다.
+amr_start r4
+amr_wall $AMR_SEOUL 2 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+AMR_SINCE4="$(amr_ago 172800)"
+amr_edit "$AMR_RID" ".review_limit_since = \"$AMR_SINCE4\" | .review_reset_at = \"$(amr_ago 60)\""
+amr_wall $AMR_SEOUL 1 23
+amr_limit "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "" "$(amr sweep)" "R4 a re-review that hits the limit again prints nothing"
+assert_eq "2|1" "$(amr_calls)|$(am_pending)" "R4 the review ran again after the reset and the PR stays queued"
+assert_eq "true|usage_limit|0" "$(amr_p "$AMR_RID" '"\(.review_pending)|\(.review_error)|\(.review_retries)"')" "R4 a repeated limit does not spend a retry"
+assert_eq "$AMR_SINCE4" "$(amr_p "$AMR_RID" '.review_limit_since // "none"')" "R4 review_limit_since is kept"
+assert_eq "$(amr_iso "$AMR_EXP")" "$(amr_reset "$AMR_RID")" "R4 review_reset_at is updated to the new reset"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "R4 no skip is recorded"
+assert_eq "$(amr_iso "$AMR_EXP")" "$(am_runs '[.[] | select(.event == "auto_merge_review_pending")] | last | .review_reset_at // "none"')" "R4 the pending record carries the new reset"
+# 재시도 수가 2였던 항목(마지막 재시도, hold=0)도 한도면 대기열에 남긴다.
+amr_wall $AMR_SEOUL 3 23
+amr_edit "$AMR_RID" ".review_retries = 2 | .review_reset_at = \"$(amr_ago 60)\""
+amr_limit "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "" "$(amr sweep)" "R4 the last retry that hits the limit prints nothing"
+assert_eq "3|1" "$(amr_calls)|$(am_pending)" "R4 the review ran and an entry with 2 retries stays queued on a limit"
+assert_eq "2|$AMR_SINCE4|$(amr_iso "$AMR_EXP")" "$(amr_p "$AMR_RID" '"\(.review_retries)|\(.review_limit_since)|\(.review_reset_at)"')" "R4 retries stay 2 and the new reset is stored"
+assert_eq "0" "$(amr_count auto_merge_skipped)" "R4 the last retry on a limit is not handed to a person"
+# 다른 원인의 오류로 바뀌면 두 필드를 지운다(다른 오류는 재시도를 센다).
+amr_start r4b
+amr_wall $AMR_SEOUL 2 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago 3600)\" | .review_reset_at = \"$(amr_ago 60)\""
+amr_mode crash
+assert_eq "" "$(amr sweep)" "R4 a retry that fails with another error prints nothing"
+assert_eq "true|error|1" "$(amr_p "$AMR_RID" '"\(.review_pending)|\(.review_error)|\(.review_retries)"')" "R4 another error replaces the limit and counts a retry"
+assert_eq "false|false" "$(amr_p "$AMR_RID" '"\(has("review_limit_since"))|\(has("review_reset_at"))"')" "R4 another error clears review_limit_since and review_reset_at"
+# 리뷰를 통과하면 지운다(CI가 아직이라 대기열에 남는다).
+amr_start r4c
+amr_wall $AMR_SEOUL 2 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago 3600)\" | .review_reset_at = \"$(amr_ago 60)\""
+amr_host_edit '.ci = "pending"'
+amr_mode pass
+assert_eq "" "$(amr sweep)" "R4 a passing re-review with CI pending prints nothing"
+assert_eq "1|2" "$(am_pending)|$(amr_calls)" "R4 the re-review passed and the PR waits for CI"
+assert_eq "false|false|false|false" "$(amr_p "$AMR_RID" '[has("review_pending"), has("review_error"), has("review_limit_since"), has("review_reset_at")] | map(tostring) | join("|")')" "R4 a passing review clears the limit wait fields"
+pass "R4 a repeated limit keeps retries and the first limit time; a pass or another error clears the fields"
+
+# R5 한도 대기 상한: wait_hours가 아니라 review_limit_since 기준의 새 상한(HM_AUTO_MERGE_LIMIT_WAIT_DAYS, 기본 7, 1 이상 정수 아니면 7).
+# 넘으면 리뷰하지 않고 independent_review_error:usage_limit로 넘긴다. 리셋 시각이 이미 지났으면 상한과 관계없이 한 번 다시 리뷰한다.
+amr_start r5a
+amr_wall $AMR_SEOUL 3 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago $((4 * 86400)))\""
+amr_mode pass
+AMR_C5="$(amr_calls)"
+for AMR_D in "" 0 abc 1.5 -3; do
+  assert_eq "" "$(AMR_LIMIT_DAYS="$AMR_D" amr sweep)" "R5 a sweep with limit days '$AMR_D' prints nothing"
+  assert_eq "$AMR_C5|1|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R5 a 4 day old limit wait keeps waiting with limit days '$AMR_D' (default 7)"
+done
+assert_eq "" "$(AMR_LIMIT_DAYS=2 amr sweep)" "R5 a sweep with a 2 day cap prints nothing"
+assert_eq "$AMR_C5|0" "$(amr_calls)|$(am_pending)" "R5 a limit wait over the configured cap is handed over without a review"
+assert_eq "auto_merge_skipped|independent_review_error:usage_limit" "$(am_runs 'last | "\(.event)|\(.reason)"')" "R5 the hand-over names the usage limit"
+amr_start r5b
+amr_wall $AMR_SEOUL 3 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago $((8 * 86400)))\""
+amr_mode pass
+AMR_C5="$(amr_calls)"
+assert_eq "" "$(AMR_LIMIT_DAYS=10 amr sweep)" "R5 a sweep with a 10 day cap prints nothing"
+assert_eq "$AMR_C5|1|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R5 an 8 day old wait stays within a 10 day cap"
+assert_eq "" "$(AMR_LIMIT_DAYS=abc amr sweep)" "R5 a sweep with an invalid cap prints nothing"
+assert_eq "$AMR_C5|0" "$(amr_calls)|$(am_pending)" "R5 an invalid cap falls back to 7 days and hands an 8 day wait over without a review"
+assert_eq "auto_merge_skipped|independent_review_error:usage_limit" "$(am_runs 'last | "\(.event)|\(.reason)"')" "R5 the 8 day hand-over names the usage limit"
+assert_eq "1" "$(amr_count auto_merge_skipped)" "R5 the hand-over is recorded once"
+# review_limit_since가 없는 예전 항목은 review_at, 그것도 없으면 at을 쓴다.
+AMR_OLD8="$(amr_ago $((8 * 86400)))"
+AMR_N5=0
+for AMR_OLD in 'del(.review_limit_since) | .review_at = "@O@"' 'del(.review_limit_since, .review_at) | .at = "@O@"'; do
+  AMR_N5=$((AMR_N5 + 1))
+  amr_start "r5c-$AMR_N5"
+  amr_wall $AMR_SEOUL 3 23
+  amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+  amr_edit "$AMR_RID" "${AMR_OLD//@O@/$AMR_OLD8}"
+  AMR_C5="$(amr_calls)"
+  assert_eq "" "$(amr sweep)" "R5 a legacy entry sweep prints nothing"
+  assert_eq "$AMR_C5|0|independent_review_error:usage_limit" "$(amr_calls)|$(am_pending)|$(am_runs 'last | .reason')" "R5 a legacy entry falls back to its older time field ($AMR_OLD)"
+done
+# 리셋 시각이 이미 지났으면 상한을 넘어도(공용 한도 휴지가 있어도) 한 번 다시 리뷰한다.
+amr_start r5d
+amr_wall $AMR_SEOUL 3 23
+AMR_BACKOFF=5 amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$AMR_OLD8\" | .review_reset_at = \"$(amr_ago 60)\""
+mkdir -p "$AM_DATA/harvest-auto"
+jq -cn --arg at "$(amr_ago 0)" '{at:$at,event:"finished",reason:"usage_limit"}' >>"$AM_DATA/harvest-auto/runs.jsonl"
+amr_mode pass
+assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "R5 a sweep after the reset prints nothing"
+assert_eq "2|0|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R5 a passed reset time reviews once even beyond the cap"
+assert_eq "$(amr_pr "$AMR_RID")|$AMR_RH|default" "$(<"$AM_MERGED")" "R5 and the passing re-review merges"
+pass "R5 the limit wait cap counts from review_limit_since and a passed reset reviews once"
+
+# R6 한도 대기 중에는 호스트가 충돌이라 해도(sweep_one → sweep_revalidate force) 리뷰하지 않고 대기를 유지한다. 닫힘·사람 활동 확인은 그 앞이다.
+# 호스트 조회 실패는 한도 대기 중이면 wait_hours(72시간)가 아니라 새 상한으로 status_unknown을 판단한다.
+for AMR_VARIANT in reset noreset; do
+  amr_start "r6a-$AMR_VARIANT"
+  amr_wall $AMR_SEOUL 3 23
+  if [[ "$AMR_VARIANT" == reset ]]; then
+    amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+  else
+    AMR_BACKOFF=5 amr_wait_enqueue "" >/dev/null
+  fi
+  AMR_SINCE6="$(amr_p "$AMR_RID" .review_limit_since)"
+  amr_host_edit '.mergeable = "conflicting"'
+  amr_mode pass
+  assert_eq "" "$(AMR_BACKOFF=5 amr sweep)" "R6 a sweep with a conflicting host prints nothing ($AMR_VARIANT)"
+  assert_eq "1|1|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R6 a conflict during the limit wait does not run the review ($AMR_VARIANT)"
+  assert_eq "true|0|$AMR_SINCE6" "$(amr_p "$AMR_RID" '"\(.review_pending)|\(.review_retries)|\(.review_limit_since)"')" "R6 the wait is kept as it was ($AMR_VARIANT)"
+  assert_eq "" "$(<"$AM_MERGED")" "R6 nothing is merged ($AMR_VARIANT)"
+done
+# 호스트 조회 실패: 한도 대기 중이면 at이 72시간을 넘었어도 새 상한 안이면 기다린다.
+amr_start r6b
+amr_wall $AMR_SEOUL 3 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago $((4 * 86400)))\" | .at = \"$(amr_ago $((5 * 86400)))\""
+mv "$AMU/state/$AMR_RID.json" "$AMU/state/$AMR_RID.json.off"
+assert_eq "" "$(amr sweep)" "R6 a sweep with a failing host lookup prints nothing"
+assert_eq "1|1|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R6 a failed host lookup within the limit cap keeps waiting although at is older than wait_hours"
+amr_edit "$AMR_RID" ".review_limit_since = \"$(amr_ago $((8 * 86400)))\" | .at = \"$(amr_ago $((9 * 86400)))\""
+assert_eq "" "$(amr sweep)" "R6 a sweep over the cap prints nothing"
+assert_eq "0|1" "$(am_pending)|$(amr_count auto_merge_skipped)" "R6 a failed host lookup beyond the limit cap is handed over"
+assert_eq "auto_merge_skipped|status_unknown" "$(am_runs 'last | "\(.event)|\(.reason)"')" "R6 the hand-over says status_unknown"
+mv "$AMU/state/$AMR_RID.json.off" "$AMU/state/$AMR_RID.json"
+# 닫힘·사람 활동은 한도 대기 판정보다 먼저다(상한을 넘은 항목이라도 그 사유로 넘긴다).
+for AMR_HOST_CASE in 'closed|.state = "closed"' 'human_activity|.activity = 1'; do
+  amr_start "r6c-${AMR_HOST_CASE%%|*}"
+  amr_wall $AMR_SEOUL 3 23
+  amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+  amr_edit "$AMR_RID" ".review_limit_since = \"$AMR_OLD8\""
+  amr_host_edit "${AMR_HOST_CASE#*|}"
+  assert_eq "" "$(amr sweep)" "R6 a sweep prints nothing (${AMR_HOST_CASE%%|*})"
+  assert_eq "0|auto_merge_skipped|${AMR_HOST_CASE%%|*}|1" "$(am_pending)|$(am_runs 'last | "\(.event)|\(.reason)"')|$(amr_calls)" "R6 the host check wins over the limit wait (${AMR_HOST_CASE%%|*})"
+done
+# 한도가 풀려 다시 리뷰하는 우회 경로(sweep_revalidate)가 또 한도로 끝나면 기존 review_limit_since와 review_retries를 지킨다.
+# 우회 경로는 호스트에서 브랜치를 갱신하므로(스텁이 기준 브랜치를 병합해 새 head를 만든다) 기준 브랜치를 먼저 움직인다 — 이 PR(721)만 쓴다.
+AMR_RID=721
+AMR_RH="$(amu_pr "$AMR_RID")"
+amr_start r6d
+amr_wall $AMR_SEOUL 3 23
+amr_wait_enqueue "resets $AMR_MD at $AMR_CLK (Asia/Seoul)" >/dev/null
+AMR_SINCE6="$(amr_ago $((2 * 86400)))"
+amr_edit "$AMR_RID" ".review_limit_since = \"$AMR_SINCE6\" | .review_retries = 1 | .review_reset_at = \"$(amr_ago 60)\""
+amu_advance r6d
+amr_host_edit '.mergeable = "conflicting"'
+amr_wall $AMR_SEOUL 1 23
+amr_limit "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "" "$(amr sweep)" "R6 a revalidation that hits the limit prints nothing"
+assert_eq "2|1|0" "$(amr_calls)|$(am_pending)|$(amr_count auto_merge_skipped)" "R6 the forced revalidation reviewed once and the PR stays queued"
+assert_eq "true|usage_limit|1|$AMR_SINCE6|$(amr_iso "$AMR_EXP")" "$(amr_p "$AMR_RID" '"\(.review_pending)|\(.review_error)|\(.review_retries)|\(.review_limit_since)|\(.review_reset_at)"')" "R6 a limit during revalidation keeps retries and review_limit_since and stores the new reset"
+pass "R6 a conflicting or unreachable host does not bypass the limit wait"
+
+# R7 계정 자동 전환(account-switch.json enabled)이 켜져 있고 리뷰가 usage_limit일 때만 다른 계정 폴더(CLAUDE_CONFIG_DIR)로 같은 리뷰를 바로 다시 돌린다.
+# 후보: 재로그인 불필요·usage가 숫자이고 100 미만·이번 리뷰에서 시도하지 않음(물려받은 폴더와 chosen은 시도한 것). 호스트 계정 선택은 바꾸지 않는다.
+# 계정 목록 이음매 HM_AUTO_MERGE_HOMES_CMD는 HM_ISSUE_AUTO_HOMES_CMD와 같은 형식(JSON 배열)으로 받은 인자를 기록한다 — 원본 저장소 경로는 --pin-path로 넘어와야 한다.
+cat >"$TEST_TMP/am-homes.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$AMR_HOMES_LOG"
+cat "$AMR_HOMES_JSON"
+STUB
+chmod +x "$TEST_TMP/am-homes.sh"
+export AMR_HOMES_LOG="$TEST_TMP/amr-homes-log" AMR_HOMES_JSON="$TEST_TMP/amr-homes-json"
+AMR_HCMD="bash $TEST_TMP/am-homes.sh"
+AMR_HD="$TEST_TMP/am-homes" # AMR_HOME0(h0)가 물려받은 CLAUDE_CONFIG_DIR이다
+mkdir -p "$AMR_HD"
+# h1 로그인 필요, h2 사용량 100, h3·h4 사용량이 숫자 아님, h5 chosen, h6·h7 후보
+amr_homes_json() { # [any면 후보 없음]
+  jq -cn --arg d "$AMR_HD" --arg only "${1:-}" '[
+    {name:"main", home:"\($d)/h0", needs_sign_in:false, usage:100},
+    {name:"signin", home:"\($d)/h1", needs_sign_in:true, usage:10},
+    {name:"full", home:"\($d)/h2", needs_sign_in:false, usage:100},
+    {name:"unknown", home:"\($d)/h3", needs_sign_in:false, usage:"n/a"},
+    {name:"nousage", home:"\($d)/h4", needs_sign_in:false, usage:null},
+    {name:"pinned", home:"\($d)/h5", needs_sign_in:false, usage:5, chosen:true}]
+    + (if $only == "" then [{name:"ok1", home:"\($d)/h6", needs_sign_in:false, usage:40}, {name:"ok2", home:"\($d)/h7", needs_sign_in:false, usage:20}] else [] end)' >"$AMR_HOMES_JSON"
+}
+amr_acct() { # true|false [any] — 계정 자동 전환 설정·계정 목록·호출 기록·계정 폴더별 응답을 처음으로
+  mkdir -p "$AM_DATA"
+  printf '{"enabled":%s}\n' "$1" >"$AM_DATA/account-switch.json"
+  : >"$AMR_ENVLOG"; : >"$AMR_HOMES_LOG"
+  rm -f "$AMR_HOMEDIR"/*
+  amr_homes_json "${2:-}"
+}
+amr_homemsg() { printf "You've hit your session limit · %s\n" "$2" >"$AMR_HOMEDIR/$1.msg"; } # 폴더 이름 문구 — 그 계정 폴더로 부르면 한도 오류
+amr_envs() { cut -d'|' -f1 "$AMR_ENVLOG" | sed -e "s#$AMR_HD/##" | tr '\n' ' '; } # 가짜 claude가 받은 CLAUDE_CONFIG_DIR(폴더 이름)
+amr_pins() { cut -d'|' -f2 "$AMR_ENVLOG" | sed -e "s#$AMU/remote#REPO#" | tr '\n' ' '; } # 가짜 claude가 받은 HM_ACCOUNT_PIN_PATH
+AMR_RID=722
+AMR_RH="$(amu_pr "$AMR_RID")"
+amr_start r7a
+amr_acct true
+AMR_SWITCH_SUM="$(cksum <"$AM_DATA/account-switch.json")"
+amr_wall $AMR_SEOUL 2 23
+amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+amr_mode byhome; amr_host
+assert_eq "auto_merge_queued" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 a limit on the inherited account is retried on another account and passes"
+assert_eq "h0 h6 " "$(amr_envs)" "R7 the retry uses the first eligible account folder (not signed-in, full, unknown usage, chosen or inherited)"
+assert_eq "$AMR_SWITCH_SUM" "$(cksum <"$AM_DATA/account-switch.json")" "R7 the host account selection (account-switch.json) is not changed"
+assert_eq "0" "$(amr_count auto_merge_review_pending)" "R7 a passing retry leaves no review pending record"
+# 다른 계정도 한도·로그인 만료면 다음 후보, 후보가 다 떨어지면 usage_limit로 끝내고 읽은 리셋 시각 중 가장 이른 것을 쓴다.
+amr_acct true
+amr_wall $AMR_SEOUL 3 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+amr_wall $AMR_SEOUL 1 23; amr_homemsg h6 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+AMR_EARLY="$AMR_EXP"
+: >"$AMR_HOMEDIR/h7.auth"
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 with no account left the review ends as a usage limit"
+assert_eq "h0 h6 h7 " "$(amr_envs)" "R7 an account at its limit or signed out is skipped for the next candidate"
+assert_eq "$(amr_iso "$AMR_EARLY")" "$(amr_reset "$AMR_RID")" "R7 the earliest reset time read is stored"
+amr_acct true
+amr_wall $AMR_SEOUL 2 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+: >"$AMR_HOMEDIR/h6.auth"
+assert_eq "auto_merge_queued" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 a signed-out account is skipped and the next candidate passes"
+assert_eq "h0 h6 h7 " "$(amr_envs)" "R7 the third account was used after the second signed out"
+# 꺼짐·후보 없음·한도가 아닌 오류는 다른 계정을 쓰지 않는다.
+amr_acct false
+amr_wall $AMR_SEOUL 2 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 with account switching off the limit waits"
+assert_eq "h0 |0" "$(amr_envs)|$(wc -l <"$AMR_HOMES_LOG" | tr -d ' ')" "R7 switching off tries one account and never looks up the others"
+assert_eq "$(amr_iso "$AMR_EXP")" "$(amr_reset "$AMR_RID")" "R7 the read reset time is stored"
+amr_acct true any
+amr_wall $AMR_SEOUL 2 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 with no candidate the limit waits"
+assert_eq "h0 " "$(amr_envs)" "R7 no candidate means one review only"
+assert_eq "$(amr_iso "$AMR_EXP")" "$(amr_reset "$AMR_RID")" "R7 the inherited account's reset time is stored"
+amr_acct true
+amr_mode crash
+assert_eq "auto_merge_review_pending independent_review_error:error" "$(AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH")" "R7 a non-limit error is not retried on another account"
+assert_eq "1|0" "$(wc -l <"$AMR_ENVLOG" | tr -d ' ')|$(wc -l <"$AMR_HOMES_LOG" | tr -d ' ')" "R7 only a usage limit looks up other accounts"
+# sweep 경로: 리셋 뒤 재리뷰가 또 한도면 다른 계정으로 다시 돌려 병합한다. 리뷰 저장소는 임시 bare지만 고정 경로는 원본 저장소다.
+amr_start r7b
+amr_acct false
+amr_wall $AMR_SEOUL 2 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+amr_mode byhome; amr_host
+AMR_HOMES_CMD="$AMR_HCMD" amr_enqueue "$AMR_RID" "$AMR_RH" >/dev/null
+amr_edit "$AMR_RID" ".review_reset_at = \"$(amr_ago 60)\""
+amr_acct true
+amr_wall $AMR_SEOUL 1 23; amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+assert_eq "" "$(AMR_HOMES_CMD="$AMR_HCMD" amr sweep)" "R7 a sweep that switches account prints nothing"
+assert_eq "h0 h6 " "$(amr_envs)" "R7 the sweep retried on another account"
+assert_eq "REPO REPO " "$(amr_pins)" "R7 every review pins the original repository, not the temporary review clone"
+assert_contains "$(<"$AMR_HOMES_LOG")" "--pin-path $AMU/remote" "R7 the account lookup gets the original repository path"
+assert_eq "$(amr_pr "$AMR_RID")|$AMR_RH|default" "$(<"$AM_MERGED")" "R7 the passing retry on another account merges in the same sweep"
+assert_eq "0" "$(am_pending)" "R7 the merged PR leaves the queue"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+pass "R7 a usage limit retries on another eligible account folder only when switching is on"
 
 # AM-P(#1061) sweep --pr <url>: 그 PR 하나만 같은 lock·sweep_one·기록 흐름으로 처리한다. 이슈 감시 큐 worker가 관문 통과 직후 부른다.
 AM_DATA="$TEST_TMP/am-sweep-pr"

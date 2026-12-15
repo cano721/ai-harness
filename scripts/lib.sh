@@ -219,18 +219,37 @@ hm_unattended_runs_files() {
   printf '%s\n' "$HM_DATA_DIR/harvest-auto/runs.jsonl" "$HM_DATA_DIR/autofix/runs.jsonl" "$HM_DATA_DIR/issue-auto/runs.jsonl"
 }
 
-# 사용량 한도에 막힌 직후($1시간)에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
-# 어느 종류의 무인 실행이 한도로 끝났든 모든 종류가 쉰다(한도는 계정 하나다).
+# 사용량 한도에 막힌 뒤에는 LLM 단계를 쉰다 — 사용자의 작업 한도를 같이 쓰기 때문이다.
+# 세 종류 기록 중 가장 최근 usage_limit 하나로 판정한다(#924). 쉼 끝은 기록의 resets_at(at+192h 이하일 때), 없으면 at+$1시간.
+# 계정 자동 전환이 켜져 있고 쓸 수 있는 계정(재로그인 불필요·사용량 100% 미만)이 남아 있으면 쉬지 않는다 —
+# 러너 limit_next_account와 같은 목록(account_switch.py homes, 이음매 HM_USAGE_BACKOFF_HOMES_CMD)과 규칙이다.
 hm_in_usage_backoff() { # $1=hours
-  local hours="${1:-5}" since="" f=""
+  local hours="${1:-5}" f="" homes="" d="${BASH_SOURCE[0]}"
+  local -a homes_cmd=()
   [[ "$hours" =~ ^[0-9]+$ ]] || hours=5
   (( hours > 0 )) || return 1
-  since="$(date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "$hours hours ago" +%Y-%m-%dT%H:%M:%SZ)"
   while IFS= read -r f; do
-    [[ -f "$f" ]] || continue
-    jq -Rn -e --arg since "$since" '[inputs | fromjson? | objects | select(.event=="finished" and .reason=="usage_limit" and (.at // "") >= $since)] | length > 0' "$f" >/dev/null 2>&1 && return 0
-  done < <(hm_unattended_runs_files)
-  return 1
+    [[ ! -f "$f" ]] || cat "$f"
+  done < <(hm_unattended_runs_files) | jq -Rn -e --argjson h "$hours" '
+    def epoch: if type == "string" then (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) else null end;
+    [inputs | fromjson? | objects | select(.event == "finished" and .reason == "usage_limit" and (.at | type) == "string")]
+    | max_by(.at) // null | if . == null then false else
+        (.at | epoch) as $at | (.resets_at | epoch) as $r
+        | if $at == null then false
+          else (if $r != null and $r <= $at + 192 * 3600 then $r else $at + $h * 3600 end) > now end
+      end' >/dev/null 2>&1 || return 1
+  jq -e '.enabled == true' "$HM_DATA_DIR/account-switch.json" >/dev/null 2>&1 || return 0
+  if [[ -n "${HM_USAGE_BACKOFF_HOMES_CMD:-}" ]]; then
+    read -r -a homes_cmd <<<"$HM_USAGE_BACKOFF_HOMES_CMD"
+  else
+    [[ "$d" == */* ]] || d="./$d"
+    homes_cmd=(python3 "${d%/*}/board/account_switch.py" homes)
+  fi
+  homes="$("${homes_cmd[@]}" 2>/dev/null)" || return 0
+  jq -e 'type == "array" and length >= 2
+    and any(.[]; type == "object" and .needs_sign_in != true and (.usage | type) == "number" and .usage < 100)' \
+    <<<"$homes" >/dev/null 2>&1 && return 1
+  return 0
 }
 
 # 무인 실행 로그의 실패 이유(usage_limit·auth_expired·api_error·agent_error, 실패가 아니면 빈 값). 분류는 fail-reason.jq 하나다.
@@ -361,6 +380,45 @@ hm_auto_clone_project() { # $1=cwd
   [[ -n "$enc" && "$enc" =~ ^[A-Za-z0-9._~%-]+$ ]] || return 2
   project="$(printf '%b' "${enc//%/\\x}")"
   [[ -n "$project" && "$(hm_project_key "$project")" == "$key" ]] || return 2
+  printf '%s\n' "$project"
+}
+
+# 지워진 Orca 이슈 worktree(<x>/<repo>/<숫자>-<슬러그>)의 저장소 이름. 아니면 1(#1192).
+# 살아 있는 경로는 보지 않는다 — git 아닌 폴더(~/projects/2024-notes)가 부모 이름으로 바뀌지 않게.
+# 부모가 컨테이너(worktrees·workspaces·tmp)면 저장소 이름을 알 수 없어 판정하지 않는다.
+hm_orca_worktree_project() { # $1=cwd
+  local cwd="${1%/}" leaf="" parent=""
+  [[ "$cwd" == */* && ! -d "$cwd" ]] || return 1
+  leaf="${cwd##*/}"
+  parent="${cwd%/*}"
+  parent="${parent##*/}"
+  [[ "$leaf" =~ ^[0-9]+-.+$ && -n "$parent" ]] || return 1
+  [[ "$parent" =~ ^(worktrees|workspaces|tmp)$ ]] && return 1
+  printf '%s\n' "$parent"
+}
+
+# project_id_for_cwd가 cwd 자체(workspace.json·git 저장소)로 정하는 경우 0 — 경로 휴리스틱이면 1.
+hm_project_from_cwd() { # $1=cwd
+  local cwd="${1:-}" id=""
+  [[ -n "$cwd" ]] || return 1
+  if [[ -f "$cwd/.ai-harness/workspace.json" ]]; then
+    id="$(jq -r '.workspace_id // empty' "$cwd/.ai-harness/workspace.json" 2>/dev/null || true)"
+    [[ -n "$id" ]] && return 0
+  fi
+  [[ -d "$cwd" ]] && [[ -n "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)" ]]
+}
+
+# 다시 추출할 때 cwd가 사라졌으면, 살아 있을 때 cwd로 정해 둔(project_source=="cwd") project를 이어 쓴다(#1192).
+# 출처 표시가 없는 옛 이벤트는 보존하지 않는다 — 옛 휴리스틱 결과가 굳지 않게.
+hm_preserved_project() { # $1=이벤트 파일 이름 $2=cwd
+  local name="$1" cwd="$2" ev="" project=""
+  [[ -n "$name" && -n "$cwd" && ! -d "$cwd" ]] || return 1
+  ev="$HM_DATA_DIR/events/$name"
+  [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/$name"
+  [[ -f "$ev" ]] || return 1
+  project="$(jq -r --arg cwd "$cwd" 'select(.kind=="session" and .cwd==$cwd and .project_source=="cwd") | .project // empty' \
+    "$ev" 2>/dev/null | head -n 1 || true)"
+  [[ -n "$project" ]] || return 1
   printf '%s\n' "$project"
 }
 
@@ -626,6 +684,9 @@ project_id_for_cwd_raw() {
   elif [[ "$leaf" =~ ^${key_re}(-.+)?$ && -n "$parent" ]]; then
     # <repo>/NJ-290, <repo>/NJ-1866-embedding
     leaf="$parent"
+  elif project_id="$(hm_orca_worktree_project "$cwd")"; then
+    # 지워진 Orca 이슈 worktree: <repo>/1040-fix-thing (#1192)
+    leaf="$project_id"
   fi
   printf '%s\n' "$leaf"
 }

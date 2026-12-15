@@ -45,6 +45,7 @@ HM_AUTO_MERGE_METHOD=            # squash|merge|default. 비면 저장소 auto_m
 HM_AUTO_MERGE_SYNC_PARTIAL=      # 1이면 일부 적용 sync PR도 병합(저장소 sync_partial:false면 끔)
 HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장소 require_ci:true면 요구). 실패한 CI는 항상 막음
 HM_AUTO_MERGE_WAIT_HOURS=        # CI·상태 확인 대기(기본 72, 최대 336)
+HM_AUTO_MERGE_LIMIT_WAIT_DAYS=   # 독립 리뷰가 사용량 한도로 막혔을 때 기다리는 최대 일수(기본 7, 1 이상의 정수)
 HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_HARVEST_MAX_LINES= # harvest PR 줄 상한(추가+삭제, 기본 없음, 저장소 값이 있으면 작은 쪽)
 HM_AUTO_MERGE_ISSUE_MAX_FILES=   # issue PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
@@ -68,18 +69,18 @@ HM_RUNNER_LIMIT_MAX_WAIT_HOURS=192   # 리셋이 이보다 멀면(기본 8일) �
 HM_RUNNER_LIMIT_MAX_RETRIES=3    # 한 노드 세션이 한도로 다시 기다리는 횟수 상한. 넘으면 incomplete
 HM_RUNNER_LIMIT_ACCOUNT_RETRY=0  # 1이면 한도에 걸린 노드만 계정 자동 전환(account-switch.json)의 다른 계정 폴더로 곧바로 다시 돎. 계정 선택은 바꾸지 않음
 HM_ACCOUNT_SWITCH_MOVE_BG=1      # 계정 자동 전환이 자동·직접 전환을 감지하면 다른 계정에 남은 --bg 위임 세션의 러너를 stop → 현재 계정 세션으로 resume. 0이면 끔
+HM_ACCOUNT_SWITCH_AUTO_NOTICE=1  # 계정 자동 전환 실행기·자체 계정 등록이 .claude.json에 'auto mode를 기본으로?' 권유 창을 본 것으로 표시하는 키를 넣음(#1103). 0이면 끔
 HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이음매
 HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
-HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 자동 수정(draft PR)·해결 검증
+HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 이슈 감시 큐로 넘겨 고치고(PR) 해결 검증. 이슈 감시(HM_ISSUE_AUTO)가 꺼져 있어도 이 저장소의 monitor 행만 돎
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
-HM_AUTOFIX_INTERVAL_MINUTES=     # 자동 수정 sweep 전용 주기(분). 비면 정기 backfill 주기에 같이 돎. 바꾸면 schedule.sh install
 HM_AUTOFIX_BASH_ALLOW=           # 무인 에이전트에 더 허용할 검증 명령 패턴(세미콜론 구분, 예: "./scripts/ci.sh*")
 HM_AUTOFIX_DEPLOY_WAIT_DAYS=14   # 병합 커밋이 deploy_branch에 보이기를 기다리는 상한. 넘으면 gave_up
-HM_AUTOFIX_DAILY_MAX=3           # 하루 자동 수정 실행 상한. 0 = 하루 0회, 1000 이상 = 제한 없음
 HM_AUTOFIX_MAX_ATTEMPTS=2        # 시그니처당 PR 상한. 넘어서 재발하면 gave_up
 HM_AUTOFIX_SKIP_COOLDOWN_DAYS=7  # 코드 버그 아님·재현 불가로 넘긴 에러를 다시 볼 때까지
-HM_AUTOFIX_BUDGET_USD=10         # 자동 수정 1회 비용 상한. unlimited = 상한 없음(--max-budget-usd 생략)
-HM_AUTOFIX_TIMEOUT_MIN=60
+HM_AUTOFIX_TIMEOUT_MIN=60        # 시작 기록만 남고 멈춘 시도를 다시 후보로 보는 기준(분의 2배). 실행 시간 제한은 이슈 감시 설정을 따름
+# 예전 HM_AUTOFIX_DAILY_MAX·HM_AUTOFIX_BUDGET_USD는 더 읽지 않습니다 — 실행 주기·상한·예산은 이슈 감시 설정(HM_ISSUE_AUTO_*)을 따릅니다.
+# 예전 HM_AUTOFIX_INTERVAL_MINUTES는 이미 둔 sweep 전용 주기(schedule.sh install-autofix)에만 쓰이고, 그 sweep은 이제 판정(verify)만 합니다
 HM_ISSUE_AUTO=0                  # 1이면 이슈 감시 큐: tick마다 허용 저장소의 새 이슈 중 허용 작성자·harness:auto 이슈를 무인 처리
 HM_ISSUE_AUTO_REPOS=             # 이슈 감시 큐 대상 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
 HM_ISSUE_ACTION_REPOS=           # 저장소별 조치 단계(<project_id>=triage|pr|merge, 쉼표 구분). 없으면 pr. merge는 HM_ISSUE_AUTO_MERGE=1일 때만 자동 병합 관문에 넣고, 꺼져 있으면 pr과 같음
@@ -98,6 +99,7 @@ HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다�
 HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조회하는 간격(초)
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
+HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365
@@ -105,7 +107,7 @@ HM_AUTO_INTERVAL_MINUTES=10      # 정기 실행(수집·정리·자동 harvest�
 HM_COLLECT_INTERVAL_MINUTES=60   # 세션 수집(backfill, transcript 전체 스캔) 주기(분). 정기 실행 주기보다 짧으면 그 주기로
 HM_IDLE_MINUTES=0                # 0이면 사용자 활동과 상관없이 LLM 단계 실행. 값을 두면 그 시간 동안 기록에 시각 찍힌 줄이 없을 때만 실행
 HM_IDLE_WAIT_HOURS=4             # HM_IDLE_MINUTES를 뒀을 때 쉬는 시간을 기다리는 최대 시간
-HM_LLM_BACKOFF_HOURS=5           # 사용량 한도 실패 뒤 LLM 단계 휴지
+HM_LLM_BACKOFF_HOURS=5           # 사용량 한도 실패 뒤 LLM 단계 휴지(기록에 리셋 시각이 있으면 그 시각까지. 계정 자동 전환이 켜져 있고 쓸 계정이 있으면 쉬지 않음)
 HM_UPDATE_CHECK_HOURS=24         # 0이면 매 SessionStart마다 확인
 HM_UPDATE_RETRY_MINUTES=15       # 조회 실패 후 첫 재시도 간격. 0이면 백오프 없음
 HM_UPDATE_RETRY_MAX_MINUTES=360  # 연속 실패 시 백오프 상한
@@ -181,13 +183,20 @@ Claude 계정을 여럿 쓰는 경우, 사용량에 따라 Claude 계정을 자�
   - 명령: `python3 scripts/board/account_switch.py dialog on|off|status`. 대상은 Claude 설정(`~/.claude/settings.json`, `HARNESS_CLAUDE_SETTINGS`로 바꿀 수 있음)과 감지된 호스트의 계정 폴더마다 `settings.json`이고, 같은 실제 파일(심볼릭 링크)은 한 번만 원본에 씁니다. `on`은 이 키 하나만 넣고, `off`는 값이 `1`인 이 키만 지웁니다(그 뒤 `env`가 비면 `env`도 지움). 다른 키·키 순서·들여쓰기·마지막 줄바꿈·권한은 그대로 두고, 없는 파일은 `on`만 권한 600으로 만듭니다. 하나라도 JSON이 깨졌거나 계정 목록을 읽지 못하면 아무 파일도 쓰지 않고 그 경로를 알리며 exit 1입니다. `status`는 `{"state":"on|partial|off","files":[{"path","on","error"?}]}`를 냅니다.
   - 모든 대상이 켜져 있으면(`on`) 전환 뒤 확인 창 감시를 띄우지 않고, 도는 감시도 다음 주기에 끝납니다. 일부만 켜져 있으면(`partial`) 감시는 그대로 돕니다.
   - 되돌리기: `python3 scripts/board/account_switch.py dialog off` 또는 보드에서 끕니다(끌 때는 확인 대화가 없습니다).
+- **'auto mode를 기본으로?' 권유 창 막기(#1103)**: 계정 자동 전환으로 아직 창에 답하지 않은 계정 폴더로 넘어가면 Claude Code가 `Make auto mode your default permission mode?` 창을 띄워 무인 세션이 멈춥니다. 창을 띄울지는 `.claude.json`의 `hasSeenAutoDefaultNotice`·`autoDefaultNoticeOnAccount`·`hasSeenAutoDefaultNudge`로 갈리는 것으로 보여, 하네스가 이 세 키를 `true`로 넣습니다. 창에서 "기존 권한 모드 유지"를 고른 것과 같고, 기본 권한 모드(`permissions.defaultMode`)는 바꾸지 않습니다. 공식 문서에 없는 내부 키라 Claude Code 업데이트로 바뀔 수 있고, 실제 Claude Code에서 창이 사라지는지는 아직 확인하지 못했습니다.
+  - 넣는 때: 자동 전환이 켜져 있으면 실행기가 매 실행마다 계정 목록을 읽은 직후, 전환을 판단하기 전에 `~/.claude.json`(`HARNESS_CLAUDE_JSON`으로 바꿀 수 있음)과 계정 폴더마다 `.claude.json`을 채웁니다. 그래서 Orca에서 새로 등록한 계정 폴더도 다음 실행에 채워집니다. 자체 계정 제공자는 등록(`account_local.py register`, 보드 등록)할 때 바로 넣습니다. 이미 세 키가 모두 `true`인 파일은 다시 쓰지 않고, 없는 파일은 권한 600으로 만듭니다.
+  - 끄기: `~/.ai-harness/config`에 `HM_ACCOUNT_SWITCH_AUTO_NOTICE=0`(config에 없으면 같은 이름의 환경변수, 기본 1).
+  - 명령: `python3 scripts/board/account_switch.py notice on|off|status`. 다른 키·키 순서·들여쓰기·마지막 줄바꿈·권한은 그대로 두고, 같은 실제 파일(심볼릭 링크)은 한 번만 씁니다. 하나라도 JSON이 깨졌거나 최상위가 객체가 아니면, 또는 계정 목록을 읽지 못하면 아무 파일도 쓰지 않고 그 경로를 알리며 exit 1입니다(실행기는 전환을 이어 가고 LaunchAgent 로그에 경로를 남기며, 등록은 유지하고 경고만 합니다).
+  - 되돌리기: `python3 scripts/board/account_switch.py notice off`(값이 `true`인 `hasSeenAutoDefaultNotice`·`autoDefaultNoticeOnAccount`만 지움) 또는 두 키를 직접 지웁니다. `hasSeenAutoDefaultNudge`는 Claude Code가 스스로 넣는 값이라 남깁니다. 자동으로 다시 넣지 않게 하려면 먼저 `HM_ACCOUNT_SWITCH_AUTO_NOTICE=0`을 둡니다.
+  - 한계: Claude Code가 실행 중에 같은 파일을 쓸 수 있어 임시 파일 → rename으로 쓰고, 읽은 뒤 파일이 바뀌었으면 다시 읽어 병합합니다(최대 3회, 그래도 바뀌면 그 파일은 쓰지 않고 알림). 그래도 rename 직전의 아주 짧은 틈에 Claude Code가 쓴 값은 덮일 수 있습니다. Orca 앱에서 사람이 직접 새 계정으로 바꾸고 실행기가 돌기 전에 Claude Code를 띄우면 창이 뜰 수 있습니다.
 - **사용량**: `orca account list --json`에서 읽습니다. 지금 계정의 사용량은 `rateLimits.claude`(그 값을 읽은 계정 `usageMetadata.readingAccount.accountId`, 비어 있으면 현재 계정의 것)에서, 나머지 계정은 `rateLimits.inactiveClaudeAccounts[]`에서 읽습니다. 상태(`status`)가 `ok`일 때만 값을 믿고, 사용량은 사용률(`usedPercent`)이 있는 창 — 세션(5시간)·주간과 모델별 주간 한도(`fableWeekly` 등) — 중 큰 값입니다. 창이 없거나 `ok`가 아니면(한도 초과·조회 실패 등), 또는 갱신 시각(`updatedAt`)이 사용량 유효 시간보다 오래됐으면 "알 수 없음"으로 보고, 그 계정 때문에는 전환하지 않습니다. 옮길 곳으로는 사용량을 알고 여유 있는 계정이 없을 때만, 다시 로그인할 필요가 없는 사용량 모름 보조 계정을 고릅니다. `updatedAt`이 없는 응답은 값을 그대로 믿습니다. 예외는 기본 계정입니다: 보조 계정을 쓰는 동안 기본 계정 사용량을 모르면 리셋 시각(사용량을 정한 창의 `resetsAt`, 응답에 없으면 기본 계정 사용량을 마지막으로 알았을 때의 리셋 시각)이 지났을 때 기본 계정으로 돌아갑니다. 리셋 시각을 하나도 모르면 돌아가지 않습니다. 시각은 ISO 8601 문자열과 epoch 숫자를 모두 받습니다. 다시 로그인해야 하는 계정은 Orca가 주는 표시(`needsSignIn`)로 경고하고 전환 대상에서 뺍니다.
 - **창별 판정(#1047)**: 위 사용량(창 전체 중 큰 값)은 화면 표시와 러너 한도 재시도에 씁니다. 어느 창이든 한도에 닿으면 막히기 때문입니다. 전환 판정은 사용률(`usedPercent`)이 있는 창을 둘로 나눠 봅니다: 5시간 사용량은 세션 창(`session`)의 값이고, 주간 사용량은 그 밖의 창 — 주간(`weekly`)과 모델별 주간 한도(`fableWeekly` 등) — 중 큰 값입니다. 세 임계값은 5시간 사용량으로, 주간 사용량은 주간 사용량 안전선으로만 판정합니다. 세션 창이 없는 응답과 창을 나눠 주지 않는 자체 계정 제공자는 창 전체 중 큰 값으로 임계값을 판정하고, 주간 사용량을 모르면 안전선으로 거르지 않습니다. 기본 계정 사용량을 모를 때 복귀에 쓰는 리셋 시각은 5시간 창의 `resetsAt`을 먼저 쓰고, 없으면 사용량을 정한 창의 것을 씁니다. 이력의 전환에는 옮기기 전·후 계정의 판정 사용량(`from_usage`·`to_usage`, `{five_hour, weekly}`)을, 건너뜀(옮길 곳 없음·계정 선택 실패)에는 지금 계정의 판정 사용량(`from_usage`)과 후보 보조 계정별 판정 사용량(`candidates`, 이름은 이력과 같이 가림)을 남기고, 모르는 값은 `null`입니다.
 - **바쁜 세션 판단**: 미루기와 재개 대상은 `claude agents --json`의 `status`(`busy`면 턴이 도는 중)로 봅니다. 상속한 환경(`CLAUDE_CONFIG_DIR`)으로 한 번, 기본·보조 계정의 폴더마다 한 번씩 부르고 같은 폴더는 한 번만 부릅니다. 이 판단은 세션 호스트와 무관합니다. 명령이 없거나 모두 실패하면 보드가 보는 세션 상태로 판단합니다. 재개는 호스트 터미널에 보내야 하므로 Orca 터미널에 붙은 세션 중 보드 세션 상태가 작업 중이거나 `claude agents`의 busy 항목과 pid·세션 id가 맞는 세션만 대상입니다.
 - macOS가 아니면 LaunchAgent를 등록하지 못합니다(`schedule.sh install-account-switch`가 exit 3과 cron 줄을 안내합니다).
 - 자체 계정 제공자에서는 "전환 뒤 끊긴 세션 재개"가 동작하지 않습니다(터미널을 모릅니다). 사용량 옆 "(추정)"은 그 계정으로 도는 세션이 없어 마지막 기록과 리셋 시각으로 어림한 값입니다.
 - **전환 뒤 위임 세션 옮기기(#1055)**: 실행기가 자동 전환하거나 직접 전환을 감지하면 옮기기 프로세스(`scripts/board/account_bg_move.py`) 하나를 띄웁니다. 기본·보조 계정 폴더와 기본 환경 폴더 가운데 지금 계정 폴더를 뺀 폴더마다 `claude agents --json --all`을 불러 백그라운드(`claude --bg`) 세션을 찾고, 세션을 워크플로 런(`~/.ai-harness/runs`)에 잇습니다 — 런을 띄운 세션(`launched_by`), 이 기능이 앞서 옮긴 기록, 그래도 없으면 세션 작업 폴더가 런 저장소와 같고 옮길 런이 하나뿐일 때. 런이 `running`(러너가 살아 있든 멈춰 남았든)이면, 또는 `stopped`이고 세션이 실패로 끝났으면 옮깁니다: 러너를 `workflow-driver.sh stop --run <id>`로 멈추고(프로세스를 이름으로 끄지 않습니다) → 옛 계정 폴더로 `claude stop` → 같은 작업 폴더에서 지금 계정 폴더로 `claude --bg --name <원래 이름>`을 띄워 `runner-control.md`대로 `resume --run <id>`해 멈춘 노드부터 잇게 합니다. 끝난 노드는 다시 돌지 않습니다. 끝난(done·failed·incomplete) 런, 런을 찾지 못한 세션, 지금 계정 폴더의 세션, 대화형 세션은 건드리지 않고, 옮길 것이 없으면 아무 기록도 남기지 않습니다. 옮긴 세션은 이력에 '위임 세션 옮김'(세션 이름·런 id·멈춘 노드·새 세션 id), 옮기지 못한 세션은 '위임 세션 옮기지 못함'과 사유로 남고, 런의 `progress.log`에도 한 줄을 덧붙입니다. 재개 토글과 무관하게 돌고, 끄려면 `~/.ai-harness/config`에 `HM_ACCOUNT_SWITCH_MOVE_BG=0`을 넣습니다(config에 없으면 같은 이름의 환경변수, 기본 1). 잠금(`account-switch/bg-move.lock`)으로 한 번에 하나만 돕니다.
-- **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다.
+- **러너 한도 재시도(#781)**: 개인 설정 `HM_RUNNER_LIMIT_ACCOUNT_RETRY=1`이면 그래프 러너의 claude 노드가 사용량 한도로 끝났을 때, 이 설정의 기본·보조 계정 순서에서 아직 시도하지 않았고 다시 로그인할 필요가 없으며 사용량이 100% 미만인 계정 폴더를 골라 그 노드 세션만 `CLAUDE_CONFIG_DIR=<계정 폴더>`로 곧바로 다시 돌립니다. 러너는 `python3 scripts/board/account_switch.py homes`(읽기 전용, `[{name, home, needs_sign_in, usage}]`)로 목록을 읽고, 호스트의 계정 선택은 바꾸지 않습니다. 러너가 물려받은 계정 폴더는 처음부터 시도한 것으로 치고, 다음 노드는 다시 물려받은 환경으로 돕니다. 계정이 둘 미만이거나 설정이 없거나 갈 곳이 없으면 리셋 시각까지 기다리는 기본 동작으로 넘어갑니다. 계정 자동 전환을 켜면 이 설정도 같이 켜는 것을 권장합니다 — 꺼 두면 무인 실행은 쉬지 않고 띄워져도(아래 휴지 판정) 한도에 걸린 노드는 리셋까지 기다립니다.
+- **무인 실행 사용량 한도 휴지(#924)**: 계정 자동 전환이 켜져 있고(`account-switch.json`의 `enabled`, `HM_RUNNER_LIMIT_ACCOUNT_RETRY`와 무관) `account_switch.py homes` 목록에 계정이 둘 이상이며 그중 다시 로그인할 필요가 없고 사용량이 100% 미만인 계정이 하나라도 있으면, 최근 사용량 한도 기록이 있어도 무인 실행(issue-auto·harvest·autofix)이 쉬지 않습니다(러너 한도 재시도와 같은 목록·규칙). 쓸 계정이 없거나 꺼져 있으면 가장 최근 한도 기록의 리셋 시각(`resets_at`, 기록 시각 + 192시간 이하일 때)까지, 리셋 시각을 모르면 `HM_LLM_BACKOFF_HOURS`시간 쉽니다.
 - **상태 표시줄에 지금 계정 보이기(#912)**: 러너 요약 상태 표시줄(`bash <플러그인>/scripts/runner-statusline.sh on`, setup 8-5b)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. 계정은 `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`의 `oauthAccount.emailAddress`에서 읽으므로 계정 폴더를 바꿔 띄운 세션은 그 계정이 보입니다. 순서는 `러너 요약 | 계정 | 원래 출력`(예: `▶ #7 deliver 4m · 1m 전 | user@example.com | <원래 상태 표시줄>`)이고 빈 칸은 빼며, 원래 출력에 같은 이메일이 이미 있으면 계정 칸을 붙이지 않습니다. 파일이나 계정 필드가 없으면 계정 칸 없이 예전과 같은 줄을 냅니다. 통과 모드(정체를 모르는 래퍼 위에서 `off`한 상태)에서는 요약처럼 계정도 내지 않습니다. 끄려면 `~/.ai-harness/config`에 `HM_STATUSLINE_ACCOUNT=0`을 넣습니다(config에 없으면 같은 이름의 환경변수, 기본 1). 보드 하네스 설정 > 개인의 '상태 표시줄에 지금 계정 보이기' 행이 지금 상태와 켜는 명령을 보입니다.
 
 <a id="account-local"></a>

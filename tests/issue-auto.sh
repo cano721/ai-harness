@@ -46,9 +46,10 @@ pass "issue-auto dedupes by record and stores UTC Z cursors"
 
 # A4. 오름차순 100건이 꽉 찬 페이지 → 커서는 페이지 최대 updated, 다음 회차가 101번째를 본다. 같은 시각 100건이면 커서 유지 + cursor_stalled.
 ia_reset
-jq -n '[range(1; 102) | . as $i | {number:$i, url:"https://github.com/acme/svc/issues/\($i)", title:"t", body:"",
+# shellcheck disable=SC2016  # jq 식이다
+ia_db_write -n '[range(1; 102) | . as $i | {number:$i, url:"https://github.com/acme/svc/issues/\($i)", title:"t", body:"",
     labels:[], author:{login:"mallory"}, state:"OPEN", createdAt:"2026-11-02T00:00:00Z",
-    updatedAt:(("2026-11-02T00:00:00Z" | fromdate) + (if $i == 101 then 500 else $i end) | todate)}]' >"$IA_STUB/issues.json"
+    updatedAt:(("2026-11-02T00:00:00Z" | fromdate) + (if $i == 101 then 500 else $i end) | todate)}]'
 ia run >/dev/null 2>&1
 assert_contains "$(head -n 1 "$IA_STUB/gh-search.log")" "sort:updated-asc" "candidates sorted by updated ascending"
 assert_eq "2026-11-02T00:01:40Z" "$(jq -r .cursors.acme "$IA_DATA/issue-auto/state.json")" "cursor moves to the page max"
@@ -57,8 +58,8 @@ ia run >/dev/null 2>&1
 assert_contains "$(sed -n '2p' "$IA_STUB/gh-search.log")" "updated:>=2026-11-02T00:01:40Z" "next round searches from the cursor"
 assert_eq ignored "$(ia_rec 101 .status)" "101st handled in the next round"
 ia_reset
-jq -n '[range(1; 102) | {number:., url:"u", title:"t", body:"", labels:[], author:{login:"mallory"}, state:"OPEN",
-    createdAt:"2026-11-01T00:00:00Z", updatedAt:"2026-11-01T00:00:00Z"}]' >"$IA_STUB/issues.json"
+ia_db_write -n '[range(1; 102) | {number:., url:"u", title:"t", body:"", labels:[], author:{login:"mallory"}, state:"OPEN",
+    createdAt:"2026-11-01T00:00:00Z", updatedAt:"2026-11-01T00:00:00Z"}]'
 ia run >/dev/null 2>&1
 assert_eq "$CUR0" "$(jq -r .cursors.acme "$IA_DATA/issue-auto/state.json")" "same-second full page keeps the cursor"
 assert_contains "$(cat "$IA_DATA/issue-auto/runs.jsonl")" '"event":"cursor_stalled"' "stalled cursor is recorded"
@@ -125,9 +126,9 @@ assert_eq 1 "$(grep -c '^21	' "$IA_STUB/comments.log")" "no repeated comment"
 # retry가 붙었는데 여전히 기준이 없으면: 코멘트 한 번 더, retry는 소비된다. 그 코멘트가 updatedAt을 바꿔도(실제 GitHub)
 # 다음 회차에 다시 코멘트하지 않는다. 시각은 커서보다 뒤로 고정해 같은 초에 걸려 seen으로 빠지지 않게 한다.
 ia_bump() { # $1=번호 $2=updatedAt $3=추가 라벨(선택)
-  jq --argjson n "$1" --arg u "$2" --arg l "${3:-}" \
-    '(.[] | select(.number == $n)) |= (.updatedAt = $u | if $l != "" then .labels += [{name:$l}] else . end)' \
-    "$IA_STUB/issues.json" >"$TEST_TMP/iss" && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+  # shellcheck disable=SC2016  # jq 식이다
+  ia_db_write --argjson n "$1" --arg u "$2" --arg l "${3:-}" \
+    '(.[] | select(.number == $n)) |= (.updatedAt = $u | if $l != "" then .labels += [{name:$l}] else . end)'
 }
 ia_bump 21 2099-01-01T00:00:01Z harness:retry
 ia run >/dev/null 2>&1
@@ -156,7 +157,7 @@ ia_issue 32 alice "" "$ACC"
 ia run >/dev/null 2>&1
 assert_eq '["harness:needs-review"]' "$(ia_labels 32)" "needs-review before merge (closed case)"
 printf '{"https://github.com/acme/svc/pull/7":"MERGED"}\n' >"$IA_STUB/prs.json"
-jq 'map(if .number == 32 then .state = "CLOSED" else . end)' "$IA_STUB/issues.json" >"$IA_STUB/issues.json.tmp" && mv "$IA_STUB/issues.json.tmp" "$IA_STUB/issues.json"
+ia_db_write 'map(if .number == 32 then .state = "CLOSED" else . end)'
 ia run >/dev/null 2>&1
 assert_eq '["harness:done"]' "$(ia_labels 32)" "closed issue relabeled done after merge"
 assert_eq "done" "$(ia_rec 32 .status)" "record done (closed issue)"
@@ -229,8 +230,7 @@ done
 starts="$(ia_starts)"
 ia run >/dev/null 2>&1
 assert_eq "$starts" "$(ia_starts)" "failed issues are not retried automatically"
-jq '(.[] | select(.number == 61)) |= (.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z")' "$IA_STUB/issues.json" >"$TEST_TMP/iss" \
-  && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+ia_db_write '(.[] | select(.number == 61)) |= (.labels += [{name:"harness:retry"}] | .updatedAt = "2099-01-01T00:00:00Z")'
 ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/7"}'
 ia run >/dev/null 2>&1
 assert_eq "$((starts + 1))" "$(ia_starts)" "retry label requeues and runs again"
@@ -368,9 +368,9 @@ pass "backfill-due runs the issue queue only when opted in"
 # 러너가 이미 질문 코멘트를 달았다. 허용 작성자의 /harness 코멘트는 resume --decide로 이어 가고, 허용되지 않은 작성자의 것은 무시·기록한다.
 # 같은 코멘트는 다음 회차에 다시 처리하지 않고(커서), 새 코멘트가 없으면 resume을 부르지 않는다(시간 경과로 확정하지 않음).
 ia_comment() { # $1=번호 $2=코멘트 id $3=작성자 login $4=본문 $5=createdAt
-  jq --argjson n "$1" --arg i "$2" --arg a "$3" --arg b "$4" --arg c "$5" \
-    '(.[] | select(.number == $n)) |= (.comments = ((.comments // []) + [{id:$i, author:{login:$a}, body:$b, createdAt:$c}]))' \
-    "$IA_STUB/issues.json" >"$TEST_TMP/iss" && mv "$TEST_TMP/iss" "$IA_STUB/issues.json"
+  # shellcheck disable=SC2016  # jq 식이다
+  ia_db_write --argjson n "$1" --arg i "$2" --arg a "$3" --arg b "$4" --arg c "$5" \
+    '(.[] | select(.number == $n)) |= (.comments = ((.comments // []) + [{id:$i, author:{login:$a}, body:$b, createdAt:$c}]))'
 }
 ia_resumes() { grep -c '^resume ' "$IA_STUB/runner.log" || true; }
 ia_reset
@@ -1741,5 +1741,44 @@ ia_mode '{"exit":1,"status":"incomplete","auth":true}'
 ia worker "acme#552" >/dev/null 2>&1
 assert_eq "" "$(ia notify 2>/dev/null)" "a second expiry in the same wait is not told again"
 pass "issue-auto notify tells an expired-login wait once"
+
+# C4(#924): 사용량 한도 기록이 있어도 계정 자동 전환이 켜져 있고 쓸 계정이 있으면 띄운다. 없으면 지금처럼 usage_backoff로 건너뛴다.
+for IA_CASE in usable none; do
+  ia_reset
+  mkdir -p "$IA_DATA/harvest-auto"
+  jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"x",reason:"usage_limit"}' >"$IA_DATA/harvest-auto/runs.jsonl"
+  printf '{"enabled":true}\n' >"$IA_DATA/account-switch.json"
+  if [[ "$IA_CASE" == usable ]]; then
+    printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","needs_sign_in":false,"usage":20}]\n' >"$IA_STUB/homes.json"
+  else
+    printf '[{"home":"/tmp/a","usage":100},{"home":"/tmp/b","usage":100}]\n' >"$IA_STUB/homes.json"
+  fi
+  ia_issue 561 alice "" "$ACC"
+  HM_USAGE_BACKOFF_HOMES_CMD="bash $IA_STUB/homes.sh" ia run >/dev/null 2>&1
+  if [[ "$IA_CASE" == usable ]]; then
+    assert_eq "1|0" "$(ia_starts)|$(ia_ev_count skipped usage_backoff)" "C4 a usable account launches despite a usage limit record"
+  else
+    assert_eq "0|queued" "$(ia_starts)|$(ia_rec 561 .status)" "C4 no usable account does not launch"
+    assert_contains "$(tail -n 1 "$IA_DATA/issue-auto/runs.jsonl")" '"reason":"usage_backoff"' "C4 no usable account records usage_backoff"
+  fi
+done
+pass "#924 issue-auto usage backoff follows usable accounts"
+
+# C6(#924): 러너가 한도 리셋을 기다리다 워커 제한 시간으로 kill된 실행(exit 143)은 state.json .limit_wait.resets_at(epoch)을
+# finished 이벤트와 처리 기록에 ISO UTC resets_at으로 남긴다. .limit_wait가 없으면 남기지 않는다.
+IA_RESET_EPOCH=$(( $(date -u +%s) + 7200 ))
+IA_RESET_ISO="$(jq -rn --argjson e "$IA_RESET_EPOCH" '$e | todate')"
+ia_reset
+ia_issue 562 alice "" "$ACC"
+ia_mode "$(jq -cn --argjson e "$IA_RESET_EPOCH" '{exit:143, status:"running", usage:true, state:{limit_wait:{node:"deliver", reason:"usage_limit", resets_at:$e}}}')"
+ia run >/dev/null 2>&1
+assert_eq "queued|usage_limit|$IA_RESET_ISO" "$(ia_rec 562 '| "\(.status)|\(.reason)|\(.resets_at)"')" "C6 the record keeps the runner's reset time"
+assert_eq "$IA_RESET_ISO" "$(jq -sr '[.[] | select(.event == "finished")] | last | .resets_at' "$IA_DATA/issue-auto/runs.jsonl")" "C6 the finished event keeps the reset time"
+ia_reset
+ia_issue 563 alice "" "$ACC"
+ia_mode '{"exit":143,"status":"running","usage":true}'
+ia run >/dev/null 2>&1
+assert_eq "usage_limit|false" "$(jq -sr '[.[] | select(.event == "finished")] | last | "\(.reason)|\(has("resets_at"))"' "$IA_DATA/issue-auto/runs.jsonl")" "C6 no limit_wait leaves no resets_at"
+pass "#924 issue-auto records the reset time of a usage limit run"
 
 finish_tests

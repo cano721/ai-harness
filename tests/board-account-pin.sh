@@ -38,7 +38,7 @@ chmod +x "$AP_BIN/claude" "$AP_SH"
 AP_BASE_PATH="$AP_BIN:$PATH"
 ap_env() {
   env -u CLAUDE_CONFIG_DIR -u ORCA_TERMINAL_HANDLE -u ORCA_CLAUDE_INJECTED_CONFIG_DIR -u HM_ACCOUNT_LOCAL_INJECTED -u HM_DATA_DIR \
-    HOME="$AP_HOME" PATH="$AP_BASE_PATH" HARNESS_METRICS_DIR="$AP_DATA" HARNESS_CLAUDE_SETTINGS="$AP_T/claude-settings.json" \
+    HOME="$AP_HOME" PATH="$AP_BASE_PATH" HARNESS_METRICS_DIR="$AP_DATA" HARNESS_CLAUDE_SETTINGS="$AP_T/claude-settings.json" HARNESS_CLAUDE_JSON="$AP_T/claude.json" \
     HM_ACCOUNT_LOCAL_RC="$AP_RC" HM_ACCOUNT_LOCAL_SHELL="$AP_SH" HM_ACCOUNT_PIN_RC="$AP_RC" HM_ACCOUNT_PIN_SHELL="$AP_SH" \
     ORCA_CLI_COMMAND=/nonexistent/orca HM_SCHEDULE_NO_LAUNCHCTL=1 HM_LAUNCH_AGENTS_DIR="$AP_T/agents" "$@"
 }
@@ -454,7 +454,8 @@ assert_eq "$AP_A" "$(ap_min "$AP_T/clone" /bin/sh HM_ACCOUNT_PIN_PATH="$AP_W/g/r
 # shellcheck disable=SC2016  # 안쪽 bash가 펼친다
 AP_ENVOUT="$(ap_env PATH="/usr/bin:/bin" bash -c '. "$1"; hm_account_pin_env "$2"; printf "%s|%s" "${PATH%%:*}" "$HM_ACCOUNT_PIN_PATH"' _ "$ROOT/scripts/lib.sh" "$AP_W/g/repo")"
 assert_eq "$AP_DATA/account-pin/bin|$AP_W/g/repo" "$AP_ENVOUT" "hm_account_pin_env exports the path and puts the shim first"
-for f in issue-auto harvest-auto autofix-auto auto-merge; do
+# autofix는 자기 claude를 띄우지 않는다 — 실행은 이슈 감시(issue-auto) worker가 한다(#1197).
+for f in issue-auto harvest-auto auto-merge; do
   assert_contains "$(<"$ROOT/scripts/$f.sh")" 'hm_account_pin_env "$' "$f runs claude through hm_account_pin_env"
 done
 pass "G4 unattended clones follow group rules through HM_ACCOUNT_PIN_PATH"

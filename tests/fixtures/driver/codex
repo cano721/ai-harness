@@ -424,6 +424,30 @@ case "$node:$scenario" in
       jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
         failures:["lint: feature.txt: HTTP 403 rate limit exceeded while validating the file"]}' >"$out"
     fi ;;
+  # 원격 CI 반복 실패(#1198): ci_loop_*는 실패 run이 같은 head·run으로 반복되는 경우다(gh는 run list --commit에 {id 4242, attempt}를 답한다).
+  #   ci_loop_apt: apt 403 원문(변경 파일 미포함, exit code 100)으로 한 번 실패한 뒤 통과.
+  #   ci_loop_flaky_pass: 환경 신호 없는 실패가 재실행(`gh run rerun`) 전까지 계속되고 재실행 뒤 통과. ci_loop_flaky_always: 재실행해도 계속 실패.
+  #   ci_loop_varying: 실패 원문이 관찰마다 달라(run list 답 없음) 같은 실패로 볼 수 없다 — repair 바퀴 상한만 막는다.
+  remote_ci:ci_loop_apt)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["lint: Err:7 https://packages.microsoft.com/ubuntu/22.04/prod jammy InRelease  403  Forbidden [IP: 20.0.0.1 443]",
+          "lint: E: Failed to fetch https://packages.microsoft.com/ubuntu/22.04/prod/dists/jammy/InRelease  403  Forbidden [IP: 20.0.0.1 443]",
+          "lint: Process completed with exit code 100."]}' >"$out"
+    fi ;;
+  remote_ci:ci_loop_flaky_pass)
+    if grep -q '^gh run rerun ' "$FAKE_LOG" 2>/dev/null; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): flaky step exited 1"]}' >"$out"
+    fi ;;
+  remote_ci:ci_loop_flaky_always) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): flaky step exited 1"]}' >"$out" ;;
+  remote_ci:ci_loop_varying)
+    echo x >>"$FAKE_LOG.ci_varying"
+    jq -n --arg c "$(git rev-parse HEAD)" --arg n "$(wc -l <"$FAKE_LOG.ci_varying" | tr -d ' ')" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): failure number \($n)"]}' >"$out" ;;
   remote_ci:ci_always_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): still red"]}' >"$out" ;;
   remote_ci:rel_ci_fail*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out" ;;
   remote_ci:ci_unverified) jq -n '{status:"unverified", commit:"", summary:"no CI tool or token for this host", failures:[]}' >"$out" ;;

@@ -41,7 +41,7 @@ usage:
   harvest-auto.sh agent                                              # 자동 실행에 쓸 에이전트(claude|codex)
   harvest-auto.sh runs [--limit N]                                   # 최근 자동 실행 기록
   harvest-auto.sh notify                                             # 세션 시작 안내: 무인 실행이 로그인 만료로 멈췄는지
-  harvest-auto.sh prune-orphans [--apply]                            # 고아 batch 목록(--apply: 원본으로 합치거나 harvest-orphans/로 이동)
+  harvest-auto.sh prune-orphans [--apply]                            # 고아 batch 목록(--apply: 무인 clone·Orca worktree는 원본으로 합치고 나머지는 harvest-orphans/로 이동)
 EOF
   exit 2
 }
@@ -130,6 +130,42 @@ release_given_up() { # $1=project $2=batch_id $3=marker
     --reason "$(last_fail_reason "$1" "$2")" >/dev/null 2>&1 || true
 }
 
+# 임시·테스트 clone은 project harvest 저장소로 쓰지 않는다(#1191): origin이 원격 주소가 아니거나(로컬 경로·file://)
+# 경로가 .claude/jobs/ 아래다. origin이 없는 저장소는 쓴다. 주소는 insteadOf를 풀지 않은 설정값이다(make_work_dir가 clone에 옮기는 값).
+unusable_repo_root() { # $1=repo_root → 쓰지 않을 저장소면 0
+  local url=""
+  case "$1/" in */.claude/jobs/*) return 0 ;; esac
+  url="$(git -C "$1" config --get remote.origin.url 2>/dev/null)" || return 1
+  case "$url" in git@*:*|ssh://*|http://*|https://*) return 1 ;; esac
+  return 0
+}
+
+# 업데이트 전 버전은 project 범위가 left_for_user로 끝난 batch의 표시를 launched로 남겼다. 실행 기록에서 그 batch의 마지막
+# finished가 left_for_user면 그 시각을 낸다. finished가 없는 launched(실행 중·비정상 종료)는 해당하지 않는다.
+legacy_left_for_user() { # $1=project $2=batch_id → finished 시각
+  local at=""
+  [[ -f "$RUNS_FILE" ]] || return 1
+  at="$(jq -Rrn --arg p "$1" --arg b "$(batch_key "$2")" '[inputs | fromjson? | objects
+    | select(.event == "finished" and .project == $p and .batch == $b)] | last
+    | select(.result == "left_for_user" and (.scope // "project") == "project") | .at // empty' "$RUNS_FILE" 2>/dev/null)"
+  [[ -n "$at" ]] || return 1
+  printf '%s\n' "$at"
+}
+
+# 사람에게 넘긴(left_for_user) project batch는 다시 돌리지 않고, HM_HARVEST_AUTO_LEFT_RELEASE_HOURS(기본 24)시간 뒤
+# 큐에서 푼다(#1191). 세션은 seen으로, history에는 outcome left_for_user가 남는다. 시각을 읽지 못하면 바로 푼다.
+release_left_for_user() { # $1=project $2=batch_id $3=marker
+  local hours="${HM_HARVEST_AUTO_LEFT_RELEASE_HOURS:-24}" at_epoch="" fails=0
+  [[ "$hours" =~ ^[0-9]+$ ]] || hours=24
+  at_epoch="$(iso_to_epoch "$(jq -r '.at // empty' "$3" 2>/dev/null)")"
+  if [[ "$at_epoch" =~ ^[0-9]+$ ]] && (( $(date +%s) - at_epoch < hours * 3600 )); then
+    return 0
+  fi
+  fails="$(jq -r '.fails // 0' "$3" 2>/dev/null || echo 0)"
+  [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+  "$DIR/harvest-queue.sh" give-up --project "$1" --batch-id "$2" --fails "$fails" --outcome left_for_user >/dev/null 2>&1 || true
+}
+
 command_trigger() {
   local status="$1" cwd="$2" agent="${3:-}" project="" batch_id="" repo_root="" marker=""
   [[ "${HM_HARVEST_AUTO:-0}" == "1" ]] || return 0
@@ -159,7 +195,7 @@ command_trigger() {
     # 하네스 저장소를 못 찾아 넘긴 batch만 다시 본다(이전 버전의 구분 없는 "skipped"는 한 번 재판단).
     # 실행했거나 정책상 건너뛴 batch는 끝.
     case "$prev_result" in
-      no_harness|skipped) ;;
+      no_harness|skipped|temp_clone) ;;
       # 일시 실패는 다시 시도하되, 같은 batch가 연속 MAX_FAILS번 실패하면 포기한다 —
       # 결정적으로 실패하는 batch가 매번 하루 상한을 먹어 다른 프로젝트를 굶기지 않게.
       failed)
@@ -172,6 +208,15 @@ command_trigger() {
         ;;
       # 업데이트 전에 포기해 batch가 큐에 남은 상태도 다음 판정에서 푼다.
       gave_up) release_given_up "$project" "$batch_id" "$marker"; return 0 ;;
+      left_for_user) release_left_for_user "$project" "$batch_id" "$marker"; return 0 ;;
+      launched)
+        local left_at=""
+        left_at="$(legacy_left_for_user "$project" "$batch_id")" || return 0
+        jq -c --arg at "$left_at" '.result = "left_for_user" | .at = $at' "$marker" >"$marker.tmp" 2>/dev/null \
+          && mv "$marker.tmp" "$marker"
+        release_left_for_user "$project" "$batch_id" "$marker"
+        return 0
+        ;;
       *) return 0 ;;
     esac
   fi
@@ -201,6 +246,13 @@ command_trigger() {
     [[ "$prev_result" == "no_harness" ]] && return 0
     mark_attempted no_harness
     log_skip "$project" "$batch_id" no_harness_repo "$cwd"
+    return 0
+  fi
+  # 임시 clone이면 batch를 소모하지 않고 건너뛴다. 정상 저장소 기록이 생기거나 그 저장소를 고치면 다시 판정한다.
+  if [[ "$scope" == "project" ]] && unusable_repo_root "$repo_root"; then
+    [[ "$prev_result" == "temp_clone" ]] && return 0
+    mark_attempted temp_clone
+    log_skip "$project" "$batch_id" temp_clone_repo "$cwd"
     return 0
   fi
   # 상한·동시 실행 제한은 batch를 소모하지 않고 다음 sweep에서 다시 시도한다.
@@ -234,7 +286,7 @@ command_trigger() {
   fi
 }
 
-# batch의 세션 기록에서 하네스가 있는 저장소 cwd와 도구(src)를 고른다. 없으면 첫 cwd.
+# batch의 세션 기록에서 하네스가 있는 저장소 cwd와 도구(src)를 고른다. 임시 clone(unusable_repo_root)은 건너뛴다. 없으면 첫 cwd.
 # 반복 안의 한 줄 읽기는 `read < <(...)` 대신 here-string으로 한다. macOS /bin/bash 3.2는 단일 명령의 프로세스 치환 fd를
 # 닫지 않아, 이벤트 파일이 많으면 fd 한도(256)에 닿은 뒤 하위 셸이 CPU 100%로 멈춘다(실측: 연쇄 sweep이 며칠씩 돎).
 batch_origin() { # $1=batch_file → "cwd<TAB>src"
@@ -247,7 +299,7 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
     [[ -n "$cwd" ]] || continue
     [[ -n "$first" ]] || first="$cwd"$'\t'"$src"
     root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
-    if [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]]; then
+    if [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]] && ! unusable_repo_root "$root"; then
       printf '%s\t%s\n' "$cwd" "$src"
       return
     fi
@@ -263,6 +315,7 @@ batch_origin() { # $1=batch_file → "cwd<TAB>src"
       [[ -n "$cwd" && -d "$cwd" ]] || continue
       root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
       [[ -n "$root" && -f "$root/.ai-harness/harness.json" ]] || continue
+      ! unusable_repo_root "$root" || continue
       [[ "$(project_id_for_cwd "$root")" == "$project" ]] || continue
       printf '%s\t%s\n' "$root" "$src"
       return
@@ -319,13 +372,15 @@ origin_index_close() {
 }
 
 # 같은 batch에 이미 끝난 판정(실행·정책상 건너뜀·orphaned)이 있으면 command_trigger도 아무것도 하지 않는다.
-# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·failed·gave_up)만 넘긴다.
-batch_settled() { # $1=marker $2=batch_id
+# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·temp_clone·failed·gave_up·left_for_user)만 넘긴다.
+# 업데이트 전에 left_for_user로 끝나 launched로 남은 batch도 넘겨 trigger가 풀게 한다.
+batch_settled() { # $1=marker $2=batch_id [$3=project]
   local result=""
   [[ -f "$1" && -n "$2" ]] || return 1
   result="$(jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null)"
   case "$result" in
-    ""|no_harness|skipped|failed|gave_up) return 1 ;;
+    ""|no_harness|skipped|temp_clone|failed|gave_up|left_for_user) return 1 ;;
+    launched) [[ -z "${3:-}" ]] || ! legacy_left_for_user "$3" "$2" >/dev/null || return 1 ;;
   esac
   return 0
 }
@@ -335,19 +390,49 @@ batch_marker_result() { # $1=marker $2=batch_id
   jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null || true
 }
 
-# 지워진 무인 작업 clone 세션의 batch를 원본 프로젝트 큐로 합친다. 세션 기록의 project를 고쳐 다시 기록하면
+# 지워진 cwd에서 나온 세션을 합칠 원본 프로젝트(NFC). 무인 작업 clone은 항상 본다.
+# $3=orca면 지워진 Orca 이슈 worktree(<repo>/<숫자>-<슬러그>)도 보되, project가 옛 휴리스틱 결과(leaf 이름 그대로)일 때만
+# 합친다 — git·harness로 얻은 이름은 덮지 않는다(#1192).
+orphan_merge_target() { # $1=cwd $2=현재 project $3=orca(선택)
+  local cwd="$1" project="$2" target="" leaf=""
+  [[ -n "$cwd" && ! -d "$cwd" ]] || return 1
+  if target="$(hm_auto_clone_project "$cwd")"; then
+    :
+  elif [[ "${3:-}" == "orca" ]] && target="$(hm_orca_worktree_project "$cwd")"; then
+    leaf="${cwd%/}"
+    leaf="${leaf##*/}"
+    [[ "$(hm_nfc "$project")" == "$(hm_nfc "$leaf")" ]] || return 1
+  else
+    return 1
+  fi
+  target="$(hm_nfc "$target")"
+  [[ -n "$target" && "$target" != "$project" ]] || return 1
+  printf '%s\n' "$target"
+}
+
+# batch 첫 세션 기록의 cwd(없으면 빈 출력).
+batch_first_cwd() { # $1=batch_file
+  local ev="" cwd=""
+  while IFS= read -r ev; do
+    [[ -n "$ev" ]] || continue
+    [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
+    [[ -f "$ev" ]] || continue
+    cwd="$(jq -r 'select(.kind=="session" and (.cwd // "") != "") | .cwd' "$ev" 2>/dev/null | head -n 1)"
+    [[ -z "$cwd" ]] || { printf '%s\n' "$cwd"; return 0; }
+  done <<<"$(jq -r '.event_files[]?' "$1" 2>/dev/null)"
+}
+
+# 지워진 작업 경로 세션의 batch를 원본 프로젝트 큐로 합친다. 세션 기록의 project를 고쳐 다시 기록하면
 # harvest-queue의 adopt_moved_session이 대기 세션을 옮기고 빈 batch를 해산한다(backfill relabel과 같은 경로).
-merge_orphan_batch() { # $1=batch_file → 원본으로 옮긴 세션이 있으면 0
-  local batch="$1" ev="" cwd="" old="" origin="" tmp="" moved=1
+# 기본은 무인 작업 clone만 합친다. $2=orca면 Orca 이슈 worktree도 합친다 — prune-orphans --apply만 쓴다.
+merge_orphan_batch() { # $1=batch_file $2=orca(선택) → 원본으로 옮긴 세션이 있으면 0
+  local batch="$1" mode="${2:-}" ev="" cwd="" old="" origin="" tmp="" moved=1
   while IFS= read -r ev; do
     [[ -n "$ev" ]] || continue
     [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/${ev##*/}"
     [[ -f "$ev" ]] || continue
     IFS=$'\t' read -r old cwd <<<"$(jq -r 'select(.kind=="session" and (.project // "") != "" and (.cwd // "") != "") | [.project, .cwd] | @tsv' "$ev" 2>/dev/null | head -n 1)"
-    [[ -n "$cwd" && ! -d "$cwd" ]] || continue
-    origin="$(hm_auto_clone_project "$cwd")" || continue
-    origin="$(hm_nfc "$origin")"
-    [[ -n "$origin" && "$origin" != "$old" ]] || continue
+    origin="$(orphan_merge_target "$cwd" "$old" "$mode")" || continue
     tmp="$(mktemp "${ev%/*}/.relabel.XXXXXX")" || continue
     if jq -c --arg p "$origin" 'if has("project") then .project = $p else . end' "$ev" >"$tmp" 2>/dev/null; then
       touch -r "$ev" "$tmp"
@@ -399,7 +484,7 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
     project="$(jq -r '.project // empty' <<<"$status")"
     [[ -n "$project" ]] || continue
     batch_id="$(jq -r '.batch_id // .created_at // empty' <<<"$status")"
-    batch_settled "$(attempt_marker "$project")" "$batch_id" && continue
+    batch_settled "$(attempt_marker "$project")" "$batch_id" "$project" && continue
     origin="$(batch_origin "$batch")"
     [[ -n "$origin" ]] || continue
     IFS=$'\t' read -r cwd src <<<"$origin"
@@ -711,8 +796,8 @@ last_review_after() { # $1=project $2=started_at → 이번 실행이 남긴 rev
   local history_file
   history_file="$HM_DATA_DIR/harvest-queue/$(hm_project_key "$1")/review-history.jsonl"
   [[ -f "$history_file" ]] || { printf 'null\n'; return; }
-  # 포기 기록(gave_up)은 실행 결과가 아니다 — 같은 초에 남은 포기 기록을 이번 실행의 검토로 읽지 않는다.
-  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since and (.review.outcome // "") != "gave_up")] | last // null' "$history_file" 2>/dev/null \
+  # 포기·사람에게 넘김 해제 기록(gave_up·left_for_user)은 실행 결과가 아니다 — 같은 초에 남은 해제 기록을 이번 실행의 검토로 읽지 않는다.
+  jq -sc --arg since "$2" '[.[] | select((.reviewed_at // "") >= $since and ((.review.outcome // "") | IN("gave_up", "left_for_user") | not))] | last // null' "$history_file" 2>/dev/null \
     || printf 'null\n'
 }
 
@@ -858,6 +943,15 @@ command_run() {
   else
     result="$(printf '%s' "$review" | jq -r '.review.outcome // "reviewed"')"
   fi
+  if [[ "$scope" == "project" && "$result" == "left_for_user" ]]; then
+    # 다시 돌리지 않고 시간이 지나면 trigger가 큐에서 푼다(#1191). 실패 횟수는 잇는다.
+    marker_file="$(attempt_marker "$project")"
+    fails="$(jq -r '.fails // 0' "$marker_file" 2>/dev/null || echo 0)"
+    [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+    mkdir -p "${marker_file%/*}"
+    jq -cn --arg batch_id "$batch_id" --arg at "$(now_iso)" --argjson fails "$fails" \
+      '{batch_id:$batch_id,at:$at,result:"left_for_user",fails:$fails,auth_checked:true}' >"$marker_file" 2>/dev/null || true
+  fi
   if [[ "$scope" == "sync" ]]; then
     mkdir -p "$SYNC_DIR"
     jq -cn --arg plugin "${batch_id#sync-}" --arg at "$(now_iso)" --arg result "$result" --argjson fails "$fails" \
@@ -912,6 +1006,7 @@ command_run() {
 }
 
 # 쌓인 고아 batch(orphaned 표시, 또는 작업 경로가 없고 하네스 저장소도 못 찾는 batch)를 정리한다(#1053).
+# 원본으로 되돌릴 수 있는 batch는 무인 작업 clone과 지워진 Orca 이슈 worktree(project가 leaf 이름 그대로, #1192)다.
 # 기본은 목록만 출력하고 파일을 바꾸지 않는다. --apply면 원본으로 되돌릴 수 있는 batch는 합치고, 나머지는
 # batch와 대기 세션을 $HM_DATA_DIR/harvest-orphans/<큐 키>-<시각>/로 옮긴다(지우지 않는다). 큐 seen/에 orphaned
 # 기록을 남겨 backfill이 같은 세션을 다시 기록해도 batch가 되살아나지 않게 한다.
@@ -939,13 +1034,10 @@ command_prune_orphans() {
       [[ -n "$origin" ]] || continue
       IFS=$'\t' read -r cwd src <<<"$origin"
       [[ ! -d "$cwd" ]] || continue
-      if target="$(hm_auto_clone_project "$cwd")"; then
-        target="$(hm_nfc "$target")"
-        [[ "$target" != "$project" ]] || target=""
-      else
-        target=""
-      fi
+    else
+      cwd="$(batch_first_cwd "$batch")"
     fi
+    target="$(orphan_merge_target "$cwd" "$project" orca)" || target=""
     found=$((found + 1))
     if [[ -n "$target" ]]; then
       printf '%s\t%s\tmerge:%s\t%s\n' "$qkey" "$project" "$target" "$cwd"
@@ -954,7 +1046,7 @@ command_prune_orphans() {
     fi
     (( apply == 1 )) || continue
     if [[ -n "$target" ]]; then
-      merge_orphan_batch "$batch" || true
+      merge_orphan_batch "$batch" orca || true
       [[ -f "$batch" ]] || continue
     fi
     move_orphan_queue "$qdir" "$project" "$batch_id"

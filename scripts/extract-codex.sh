@@ -13,15 +13,22 @@ SID="$(jq -Rr 'fromjson? | select(.type=="session_meta") | .payload.id // empty'
 CWD="$(jq -Rr 'fromjson? | select(.type=="session_meta") | .payload.cwd // empty' "$T" 2>/dev/null | head -n 1 || true)"
 REPO_URL="$(jq -Rr 'fromjson? | select(.type=="session_meta") | .payload.git.repository_url // empty' "$T" 2>/dev/null | head -n 1 || true)"
 PROJECT="$(project_id_for_cwd "$CWD" "$REPO_URL")"
+OUT="$HM_DATA_DIR/events/codex-${FILE_SID}.jsonl"
+# cwd로 정한 project는 출처를 남기고, cwd가 사라진 뒤 다시 추출하면 그 값을 잇는다(#1192).
+PROJECT_SOURCE=""
+if hm_project_from_cwd "$CWD"; then
+  PROJECT_SOURCE="cwd"
+elif PRESERVED="$(hm_preserved_project "${OUT##*/}" "$CWD")"; then
+  PROJECT="$PRESERVED"; PROJECT_SOURCE="cwd"
+fi
 SOURCE_MTIME="$(mtime "$T")"; SOURCE_MTIME="${SOURCE_MTIME:-0}"
 SOURCE_SIZE="$(filesize "$T")"; SOURCE_SIZE="${SOURCE_SIZE:-0}"
-OUT="$HM_DATA_DIR/events/codex-${FILE_SID}.jsonl"
 # 임시파일을 대상과 같은 디렉토리에 — cross-device mv 방지
 TMP="$(mktemp "$HM_DATA_DIR/events/.tmp.XXXXXX")"
 # -R + fromjson?: 손상 라인은 그 줄만 스킵
 if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
   --arg sid "$SID" --arg path "$T" --arg issue_re "$HM_ISSUE_RE" \
-  --arg project "$PROJECT" --argjson source_mtime "$SOURCE_MTIME" --argjson source_size "$SOURCE_SIZE" '
+  --arg project "$PROJECT" --arg project_source "$PROJECT_SOURCE" --argjson source_mtime "$SOURCE_MTIME" --argjson source_size "$SOURCE_SIZE" '
   include "redact";
   include "doc-read";
   def counted(k): group_by(.) | map({kind:k, target:.[0], n:length}) | .[];
@@ -121,6 +128,7 @@ if jq -c -R -n -L "$DIR" --argjson event_version "$HM_EVENT_VERSION" \
         "error_sample", "context"
       ]
     }
+    + (if $project_source != "" then {project_source: $project_source} else {} end)
     + ([($texts | first // "") | runner_prompt] | if length > 0 then {runner: .[0]} else {} end)),
   # Workflow commands are explicit in user prompts for both slash commands
   # and the Codex `$skill` invocation syntax.

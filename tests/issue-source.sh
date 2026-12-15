@@ -617,4 +617,79 @@ rc=0; is_run states >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "states without a ref is exit 2"
 pass "states reads many GitHub issue states in one graphql call"
 
+# monitor 소스(#1197): ref monitor:<provider>:<hash>는 설정과 상관없이 monitor로 간다. candidates --source monitor는 autofix 후보(linked 제외)를
+# 공통 이슈 객체로, fetch는 에러 요약·본문·합성 수용 기준(세 줄)을 낸다. 쓰기(set_state·comment·link_pr)는 autofix state.json 시그니처만 바꾸고
+# 트래커·모니터링 HTTP를 부르지 않는다. clear_state·status·close·create는 exit 5.
+is_local_rm
+is_manifest '{"project_id":"is-svc"}'
+mkdir -p "$IS_DATA/autofix/monitors"
+printf '%s\n' '{"provider":"sentry","org":"acme","project":"api","min_events":10,"window_hours":24}' >"$IS_DATA/autofix/monitors/is-svc.json"
+cat >"$IS_STUB/mon-http" <<'EOF2'
+#!/usr/bin/env bash
+printf '%s %s\n' "$1" "$2" >>"$IS_STUB/mon-http.log"
+case "$2" in
+  */issues/\?query=*) jq -cn '[{id:"abc",title:"TypeError: x is undefined",culprit:"cart.js",count:"50",firstSeen:"2026-12-01T00:00:00Z",
+      lastSeen:"2026-12-10T03:00:00.123Z",permalink:"https://acme.sentry.io/issues/abc/",stats:{"24h":[[1,20],[2,30]]}},
+    {id:"def",title:"rare",culprit:"y",count:"1",stats:{"24h":[[1,1]]}}]' ;;
+  */events/latest/) jq -cn '{message:"x is undefined",entries:[{type:"exception",data:{values:[{type:"TypeError",value:"x is undefined",stacktrace:{frames:[{filename:"cart.js",function:"add",lineNo:7,inApp:true}]}}]}}]}' ;;
+  *) echo "unexpected $2" >&2; exit 9 ;;
+esac
+EOF2
+chmod +x "$IS_STUB/mon-http"
+is_mon() { HM_MONITOR_HTTP="$IS_STUB/mon-http" is_run "$@"; }
+is_sig() { jq -c --arg s "${2:-sentry:abc}" ".signatures[\$s] | $1" "$IS_DATA/autofix/p-is-svc/state.json" 2>/dev/null; }
+is_reset_logs; rm -f "$IS_STUB/mon-http.log"
+assert_eq '{"source":"monitor","id":"sentry:abc"}' "$(is_mon detect monitor:sentry:abc)" "a monitor ref goes to the monitor source"
+# 깨진 트래커 설정이 있어도 monitor ref는 갈린다(설정과 무관).
+is_local 'not json'
+assert_eq '{"source":"monitor","id":"sentry:abc"}' "$(is_mon detect monitor:sentry:abc)" "the monitor ref does not read the tracker settings"
+is_local_rm
+out="$(is_mon candidates --source monitor --since 2026-01-01T00:00:00Z --by updated)"
+assert_eq 'monitor:sentry:abc|monitor|bug-fix|new|3|2026-12-10T03:00:00Z' \
+  "$(jq -r '.[] | "\(.id)|\(.source)|\(.type)|\(.monitor_reason)|\(.acceptance | length)|\(.updated)"' <<<"$out")" \
+  "candidates --source monitor maps autofix candidates to issue objects (rare errors stay out)"
+assert_eq "" "$(cat "$IS_STUB/gh.log")" "monitor candidates make no gh call"
+# autofix가 linked로 낸 후보(옛 시그니처가 진행 중)는 큐에 오지 않는다.
+mkdir -p "$IS_DATA/autofix/p-is-svc"
+jq -n '{project:"is-svc", signatures:{"sentry:abc":{status:"pr_open", pr:"https://github.com/acme/svc/pull/3", title:"TypeError: x is undefined", provider:"sentry", meta:{id:"abc"}}}}' \
+  >"$IS_DATA/autofix/p-is-svc/state.json"
+assert_eq "[]" "$(is_mon candidates --source monitor --since 2026-01-01T00:00:00Z | jq -c .)" "a signature in progress is not a candidate"
+rm -f "$IS_DATA/autofix/p-is-svc/state.json"
+is_mon candidates --source monitor --since 2026-01-01T00:00:00Z >/dev/null
+out="$(is_mon fetch monitor:sentry:abc)"
+assert_eq 'monitor:sentry:abc|monitor|TypeError: x is undefined|3|true' \
+  "$(jq -r '"\(.id)|\(.source)|\(.title)|\(.acceptance | length)|\(.updated | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$"))"' <<<"$out")" \
+  "fetch gives the error summary, three acceptance lines and an updated time"
+assert_contains "$(jq -r .body <<<"$out")" "외부 입력" "the body marks the error text as external input"
+assert_contains "$(jq -r .body <<<"$out")" "x is undefined" "the body carries the error detail"
+assert_contains "$(jq -r '.acceptance[2]' <<<"$out")" "sentry:abc" "the last acceptance line names the signature watched after deploy"
+assert_eq "sentry:abc" "$(jq -r .monitor.signature <<<"$out")" "fetch carries the monitor error for the runner"
+# 쓰기: autofix 상태만 바뀌고 트래커·모니터링 HTTP는 부르지 않는다.
+is_reset_logs; rm -f "$IS_STUB/mon-http.log"
+assert_eq '{"changed":true,"state":"queued","reason":"applied"}' "$(is_mon set_state monitor:sentry:abc queued)" "set_state answers like other sources"
+assert_eq '"queued"|"TypeError: x is undefined"|50' "$(is_sig '.status')|$(is_sig '.title')|$(is_sig '.baseline.count')" "queued copies the candidate into the signature"
+is_mon set_state monitor:sentry:abc working >/dev/null
+assert_eq '"working"|1' "$(is_sig '.status')|$(is_sig '.attempts')" "working counts one attempt"
+is_mon link_pr monitor:sentry:abc https://github.com/acme/svc/pull/9 >/dev/null
+is_mon set_state monitor:sentry:abc pr-open >/dev/null
+assert_eq '"pr_open"|"https://github.com/acme/svc/pull/9"' "$(is_sig '.status')|$(is_sig '.pr')" "link_pr and pr-open record the PR on the signature"
+printf 'ai-harness 이슈 감시 큐: 메모\n' >"$TEST_TMP/mon-comment.md"
+assert_eq '{"commented":true}' "$(is_mon comment monitor:sentry:abc "$TEST_TMP/mon-comment.md")" "comment is stored locally"
+assert_eq 'ai-harness 이슈 감시 큐: 메모' "$(is_mon comments monitor:sentry:abc | jq -r '.[0].body')" "comments returns the local comments"
+assert_eq "0" "$(is_mon comments monitor:sentry:abc --since 2099-01-01T00:00:00Z | jq length)" "comments --since filters by time"
+is_mon set_state monitor:sentry:abc "done" >/dev/null
+assert_eq '"pr_open"' "$(is_sig '.status')" "done keeps a PR signature for verify to judge"
+assert_eq "" "$(cat "$IS_STUB/gh.log")$(cat "$IS_STUB/http.log")$(cat "$IS_STUB/mon-http.log" 2>/dev/null)" "monitor writes call neither gh nor HTTP"
+for act in "close monitor:sentry:abc" "clear_state monitor:sentry:abc queued" "status monitor:sentry:abc" "states monitor:sentry:abc"; do
+  read -r -a act_args <<<"$act"
+  rc=0; out="$(is_mon "${act_args[@]}" 2>/dev/null)" || rc=$?
+  assert_eq "5|" "$rc|$out" "monitor $act is exit 5 with empty stdout"
+done
+rc=0; is_mon create monitor:sentry:abc "$TEST_TMP/mon-comment.md" >/dev/null 2>&1 || rc=$?
+assert_eq 5 "$rc" "monitor create is exit 5"
+rc=0; is_mon detect monitor:bad >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "a malformed monitor ref is an argument error"
+rm -rf "$IS_DATA/autofix"
+pass "#1197 the monitor source maps autofix candidates to issue objects and writes only local state"
+
 finish_tests

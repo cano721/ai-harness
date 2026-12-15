@@ -73,6 +73,7 @@ init-sync-stacks 13
 init-sync-traps 26
 issue-auto 127
 issue-auto-concurrency 13
+issue-auto-monitor 40
 issue-auto-overlap 23
 issue-auto-merge 55
 issue-source 9
