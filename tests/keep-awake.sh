@@ -398,4 +398,23 @@ assert_eq new-boot "$(jq -r .boot "$KA_OWNER")" "reboot: owner re-recorded with 
 assert_eq 1 "$(cat "$KA_T/pmset-state")" "reboot: SleepDisabled is 1 again"
 pass "keep-awake tick re-records ownership after a reboot while automation holds"
 
+# 17. plugin-root 갱신(#1211): run-keep-awake.sh shim도 가장 새 설치본을 찾으면 캐시 경로의 낡은 기록을 그 경로로 다시 쓰고,
+#     옛 버전이 지워진 뒤 검색 home이 비어도 갱신된 기록으로 fallback한다.
+ka_reset
+KA_PH="$KA_T/plugin-home"
+KA_PC="$KA_PH/.claude/plugins/cache/ai-harness/ai-harness"
+for version in 0.30.0 0.31.0; do
+  mkdir -p "$KA_PC/$version/scripts"
+  printf '#!/bin/bash\necho "tick %s"\n' "$version" >"$KA_PC/$version/scripts/keep-awake.sh"
+  chmod +x "$KA_PC/$version/scripts/keep-awake.sh"
+done
+ka install >/dev/null || fail "install for the plugin-root refresh exits 0"
+ka_shim() { env HARNESS_METRICS_DIR="$KA_DATA" HM_PLUGIN_SEARCH_HOME="$1" /bin/bash "$KA_DATA/bin/run-keep-awake.sh"; }
+printf '%s\n' "$KA_PC/0.30.0" >"$KA_DATA/bin/plugin-root"
+assert_eq "tick 0.31.0" "$(ka_shim "$KA_PH")" "keep-awake shim runs the newest installed plugin"
+assert_eq "$KA_PC/0.31.0" "$(<"$KA_DATA/bin/plugin-root")" "keep-awake shim rewrites a cache plugin-root to the newest installed plugin"
+find "$KA_PC/0.30.0" -depth -delete
+assert_eq "tick 0.31.0" "$(ka_shim "$KA_T/empty-plugin-home")" "keep-awake shim falls back to the refreshed plugin root once the old install is gone"
+pass "keep-awake shim refreshes a stale plugin-root"
+
 finish_tests
