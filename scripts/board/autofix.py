@@ -5,12 +5,13 @@
   부르므로 버튼으로만 돌리고,
   결과를 $HARNESS_METRICS_DIR/board/autofix/에 둔다. 화면을 열거나 새로 고쳐도 다시 부르지 않는다.
 - 진행·이력은 autofix-auto.sh status·runs, 개인 설정은 autofix-auto.sh configure(인자 없음 = 현재 값)를 그대로 쓴다.
-- 쓰기는 autofix-auto.sh configure만 거친다(값 검증·원자적 쓰기의 단일 작성자). 주기를 바꾸면 schedule.sh install-autofix·status를
-  돌린다(sweep 전용 에이전트만, 등록 즉시 실행 없음).
+- 쓰기는 autofix-auto.sh configure만 거친다(값 검증·원자적 쓰기의 단일 작성자). 켜기·대상 저장소·최대 시도 횟수만 쓴다.
+  실행·결정·주기·하루 상한·예산은 이슈 감시 큐(issue-auto.sh)가 정한다(#1197) — 보드는 그 큐 기록($DATA/issue-auto/state.json의
+  `<project>#monitor:<signature>`)을 읽어 시그니처마다 붙이기만 한다.
 - 설정 폼(#450): 최근 에러 조회(monitor-fetch.sh discover)는 버튼으로만 부르고 결과를 캐시한다. 저장은 캐시한 줄 가운데
   고른 것만으로 monitor를 만들어 monitor-fetch.sh save(검증·원자적 쓰기의 단일 작성자)에 넘긴다 — 보드가 파일을 직접 쓰지 않고,
   화면이 보낸 query·이름을 그대로 쓰지 않는다. 쓰는 곳은 개인 로컬 파일뿐이다.
-- 보드는 수정 실행(sweep·run)을 시작하지 않고 PR을 병합하지 않는다.
+- 보드는 수정 실행을 시작하지 않고 PR을 병합하지 않는다.
 """
 import glob, json, os, re, subprocess, sys, threading, time
 from datetime import datetime, timezone
@@ -36,8 +37,8 @@ DD_SITES = ("datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadogh
 SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DD_BARE_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 MONITOR_INT_KEYS = ("min_events", "window_hours", "grace_hours", "quiet_hours")
-CONFIG_FLAGS = (("add_repo", "--add-repo"), ("remove_repo", "--remove-repo"), ("interval_minutes", "--interval-minutes"),
-                ("daily_max", "--daily-max"), ("max_attempts", "--max-attempts"), ("budget_usd", "--budget-usd"))
+CONFIG_FLAGS = (("add_repo", "--add-repo"), ("remove_repo", "--remove-repo"), ("max_attempts", "--max-attempts"))
+MIGRATE_STATUSES = ("pr_open", "awaiting_approval", "verifying")  # autofix-auto.sh migrate가 issue-auto로 옮기는 상태
 
 
 def _utc():
@@ -107,6 +108,21 @@ def datadog_query(rows):
     clauses = " OR ".join("(" + " ".join([_dd_term("service", r["service"])] + ([_dd_term("env", r["env"])] if r["env"] else [])) + ")"
                           for r in rows)
     return f"({clauses}) status:error"
+
+
+def queue_key(project, signature):
+    """이슈 감시 큐의 기록 키. issue-source.sh의 monitor 소스가 `<project>#monitor:<signature>`로 둔다."""
+    return f"{project}#monitor:{signature}"
+
+
+def queue_of(sig, queue):
+    """시그니처의 이슈 감시 큐 기록({key, status, reason})과, 큐로 옮겨지지 않은 채 진행 중인지(needs_migrate).
+    기록이 없고 상태가 pr_open·awaiting_approval·verifying이면 `autofix-auto.sh migrate`가 옮길 대상이다."""
+    key = queue_key(sig.get("project"), sig.get("signature"))
+    rec = queue.get(key)
+    if isinstance(rec, dict):
+        return {"key": key, "status": str(rec.get("status") or "")[:40], "reason": str(rec.get("reason") or "")[:200]}, False
+    return None, sig.get("status") in MIGRATE_STATUSES and not sig.get("migrated_at")
 
 
 def board_state(sig):
@@ -202,6 +218,16 @@ class Store:
             os.replace(tmp, self._file(name))
 
     # ---- 읽기 ----
+    def queue(self):
+        """이슈 감시 큐 기록(`issue-auto/state.json`의 issues). 읽기만 하고, 없거나 깨졌으면 빈 값."""
+        try:
+            with open(os.path.join(self.data, "issue-auto", "state.json"), encoding="utf-8") as f:
+                v = json.load(f)
+        except Exception:
+            return {}
+        issues = v.get("issues") if isinstance(v, dict) else None
+        return issues if isinstance(issues, dict) else {}
+
     def readiness(self, repo):
         hit = self._ready.get(repo)
         if hit and time.time() - hit[0] < READY_TTL:
@@ -232,8 +258,10 @@ class Store:
                 last_run[(e.get("project"), e.get("signature"))] = {k: e.get(k) for k in ("at", "outcome", "reason", "cost_usd", "duration_s", "artifact")}
         titles = {(s.get("project"), s.get("signature")): s.get("title") for s in sigs}
         by_project = {}
+        queue = self.queue()
         for s in sigs:
-            s = {**s, "stage": stage(s), "last_run": last_run.get((s.get("project"), s.get("signature")))}
+            q, migrate = queue_of(s, queue)
+            s = {**s, "stage": stage(s), "last_run": last_run.get((s.get("project"), s.get("signature"))), "queue": q, "needs_migrate": migrate}
             by_project.setdefault(s.get("project"), []).append(s)
         for lst in by_project.values():
             lst.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
@@ -250,8 +278,6 @@ class Store:
             if pid and pid not in seen:  # project가 없는 기록은 어느 저장소에도 붙일 수 없어 뺀다
                 rows.append({"repo": None, "name": pid, "project": pid, "ready": None, "targeted": pid in targets,
                              "signatures": lst, "check": None, "candidates": None, "details": {}})
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        started = sum(1 for e in events if e.get("event") == "started" and str(e.get("at") or "").startswith(today))
         cost = sum(e["cost_usd"] for e in events if e.get("event") == "finished" and isinstance(e.get("cost_usd"), (int, float)))
         recent = []
         for e in reversed(events[-RECENT_RUNS:]):
@@ -261,8 +287,7 @@ class Store:
             if log and os.path.isfile(os.path.join(self.logs, log)):
                 r["log"] = log
             recent.append(r)
-        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4),
-                "today": {"started": started, "daily_max": cfg.get("daily_max")}}
+        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4)}
 
     def items(self, repos_fn, key_of, ttl=10):
         """보드 통합 목록에 넣을 에러 시그니처 카드. status(상태 파일 + 상태 파일을 잃은 프로젝트의 실행 기록 복구)를 그대로 옮긴다.
@@ -275,6 +300,7 @@ class Store:
         repo_of = {}
         for r in (repos_fn() if sigs else []):  # 자동 수정을 쓰지 않으면 저장소 찾기(git 호출)를 하지 않는다
             repo_of.setdefault(key_of(r), r)
+        queue = self.queue()
         cand_title = {}  # 상태 파일에 제목이 없는 시그니처(수동 track·복구)는 마지막 후보 조회의 제목을 빌린다
         for r, c in self._load("candidates.json").items():
             for it in (c or {}).get("items") or []:
@@ -293,6 +319,7 @@ class Store:
                 word = "포기 · 배포 확인 못 함"
             if s.get("status") == "failed" and s.get("last_reason"):
                 word = f"실행 실패 · {s['last_reason']}"
+            q, migrate = queue_of(s, queue)
             log = os.path.basename(str(s.get("last_log") or ""))
             pr = s.get("pr") if str(s.get("pr") or "").startswith("https://") else None
             item = {"id": f"autofix:{project}:{sig}", "section": "autofix", "kind": "autofix", "project": project,
@@ -302,7 +329,7 @@ class Store:
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
                     "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
-                    "followups": followups_of(s),
+                    "followups": followups_of(s), "queue": q, "needs_migrate": migrate,
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}
@@ -485,16 +512,4 @@ class Store:
         rows = _lines(out)
         if rc != 0 or not rows:
             return {"ok": False, "message": _last_line(err, out) or f"설정을 쓰지 못함(exit {rc})"}
-        res = {"ok": True, "message": "내 설정에 저장함 — 다음 sweep부터 적용", "config": rows[-1]}
-        if "interval_minutes" in req:
-            interval = rows[-1].get("interval_minutes")
-            env = {"HM_AUTOFIX_INTERVAL_MINUTES": str(interval) if interval else ""}
-            # install-autofix: sweep 전용 에이전트만, 등록 즉시 실행 없이(보드가 수정 실행을 시작하지 않게). backfill은 건드리지 않는다.
-            irc, iout, ierr = _run(SCHEDULE_SH, ["install-autofix"], 60, env)
-            _, sout, _ = _run(SCHEDULE_SH, ["status"], 30, env)
-            status = _lines(sout)
-            res["schedule"] = {"install_rc": irc, "install": ((iout or "") + (ierr or "")).strip()[-600:],
-                               "status": status[-1] if status else None}
-            if irc != 0:
-                res["message"] = "내 설정에 저장함 — 정기 실행 등록은 아래 안내를 확인"
-        return res
+        return {"ok": True, "message": "내 설정에 저장함", "config": rows[-1]}

@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# 회귀 테스트 — 이슈 감시 큐의 모니터링 소스(#1197): autofix 후보가 <project>#monitor:<signature> 기록으로 같은 큐에 들어가
+# 트래커 이슈와 함께 돌고, guard를 단 bug-fix 러너로만 실행되며, 중복·결정 대기·이어 가기·슬롯·연결 실패 처리를 그대로 받는다.
+# 실행: bash tests/run.sh issue-auto-monitor
+# shellcheck disable=SC2016  # jq 식·러너 hook·bash -c 본문은 작은따옴표 안의 $를 그대로 넘긴다
+# shellcheck source=tests/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-issue-auto.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-issue-auto.sh"
+
+# AC-design: 설계 문서가 이슈 번호대로 일곱 결정(3 = 수용 기준 합성)과 거부한 대안을 남긴다.
+IM_DOC="$ROOT/docs/design/autofix-issue-auto-queue.md"
+assert_file "$IM_DOC"
+for n in 1 2 3 4 5 6 7; do
+  grep -q "^## 결정 $n" "$IM_DOC" || fail "the design doc has a section for decision $n"
+done
+grep -q '^## 결정 3\. 모니터링 후보의 수용 기준 합성' "$IM_DOC" || fail "decision 3 is the acceptance synthesis for monitor candidates"
+IM_D3="$(sed -n '/^## 결정 3\./,/^## 결정 4\./p' "$IM_DOC")"
+assert_contains "$IM_D3" "needs-info" "decision 3 explains the needs-info gate"
+assert_contains "$IM_D3" "경로는 바꾸지 않는다" "decision 3 says why the needs-info path stays"
+assert_contains "$IM_D3" "거부한 대안" "decision 3 records rejected alternatives"
+assert_contains "$(cat "$IM_DOC")" "#1206" "the design doc leaves cross-signature root-cause duplicates to #1206"
+grep -q '^## 거부한 대안' "$IM_DOC" || fail "the design doc has a rejected alternatives section"
+assert_contains "$(sed -n '/^## 거부한 대안/,$p' "$IM_DOC")" "공통 무인 실행 라이브러리" "the rejected alternatives name the shared unattended library"
+pass "AC-design: the design doc records seven decisions and the rejected alternatives"
+
+# ── 모니터링 준비: 로컬 monitor 설정(acme), 가짜 Sentry, --guard·--monitor-error를 받는 러너와 bug-fix 그래프 ──
+mkdir -p "$IA_DATA/autofix/monitors"
+printf '%s\n' '{"provider":"sentry","org":"acme","project":"api","min_events":10,"window_hours":24,"deploy_branch":"develop","grace_hours":0,"quiet_hours":0}' \
+  >"$IA_DATA/autofix/monitors/acme.json"
+# im-errors: 가짜 Sentry가 내는 에러 id 목록(줄마다 하나). 기본은 101 하나.
+cat >"$IA_STUB/mon-http" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$1" "$2" >>"$IA_STUB/mon-http.log"
+case "$2" in
+  */issues/\?query=*)
+    while IFS= read -r i; do
+      [[ -n "$i" ]] || continue
+      jq -cn --arg i "$i" '{id:$i,title:"TypeError \($i)",culprit:"cart.js",count:"50",firstSeen:"2026-12-01T00:00:00Z",
+        lastSeen:"2026-12-10T03:00:00Z",permalink:"https://acme.sentry.io/issues/\($i)/",stats:{"24h":[[1,20],[2,30]]}}'
+    done <"$IA_STUB/im-errors" | jq -sc . ;;
+  */events/latest/) jq -cn '{message:"x is undefined",entries:[{type:"exception",data:{values:[{type:"TypeError",value:"x is undefined",stacktrace:{frames:[{filename:"cart.js",function:"add",lineNo:7,inApp:true}]}}]}}]}' ;;
+  */events/\?start=*) cat "$IA_STUB/im-events.json" 2>/dev/null || echo '[]' ;;
+  *) echo "unexpected $2" >&2; exit 9 ;;
+esac
+EOF
+cat >"$IA_STUB/af-pr" <<'EOF'
+#!/usr/bin/env bash
+cat "$IA_STUB/af-pr-state.json" 2>/dev/null || echo '{"state":"open"}'
+EOF
+chmod +x "$IA_STUB/mon-http" "$IA_STUB/af-pr"
+# 가짜 러너에 --guard·--monitor-error를 받는 분기를 넣는다(받은 파일을 복사해 둔다). 원래 러너는 IM_OLD_RUNNER로 남긴다.
+IM_OLD_RUNNER="$IA_STUB/old-runner.sh"
+cp "$IA_RUNNER" "$IM_OLD_RUNNER"
+awk '{print} /--issue\) ref="\$2"; shift 2 ;;/ {
+  print "    --guard) cp \"$2\" \"$IA_STUB/guard-arg.json\"; printf \"%s\\n\" \"$2\" >>\"$IA_STUB/guard-paths.log\"; shift 2 ;;"
+  print "    --monitor-error) cp \"$2\" \"$IA_STUB/monerr-arg.json\"; shift 2 ;;" }' "$IM_OLD_RUNNER" >"$IA_RUNNER"
+grep -q -- '--guard)' "$IA_RUNNER" || fail "setup: the fake runner takes --guard"
+im_commit_runner() { # $1=러너 파일 $2=bug-fix 그래프를 둘지(1|0)
+  cp "$1" "$IA_REPO/.ai-harness/workflows/workflow-driver.sh"
+  if [[ "$2" == 1 ]]; then cp "$ROOT/.ai-harness/workflows/bug-fix-graph.json" "$IA_REPO/.ai-harness/workflows/bug-fix-graph.json"
+  else rm -f "$IA_REPO/.ai-harness/workflows/bug-fix-graph.json"; fi
+  git -C "$IA_REPO" add -A && git -C "$IA_REPO" commit -q -m "runner $2" --allow-empty
+  git -C "$IA_REPO" push -q origin HEAD:develop 2>/dev/null
+  git -C "$IA_REPO" fetch -q origin
+}
+im_commit_runner "$IA_RUNNER" 1
+
+IM_STATE="$IA_DATA/autofix/$(hm_short_key acme)/state.json"
+im() {
+  HM_MONITOR_HTTP="$IA_STUB/mon-http" HM_AUTOFIX_REPOS_CMD="$IA_STUB/repos" HM_AUTOFIX_PR_STATUS_CMD="$IA_STUB/af-pr" ia "$@"
+}
+# shellcheck disable=SC2120  # 추가 줄은 블록이 넘긴다
+im_conf() { ia_conf "HM_AUTOFIX_AUTO=1" "HM_AUTOFIX_REPOS=acme" "$@"; }
+im_reset() {
+  ia_reset
+  im_conf
+  rm -rf "$IA_DATA/autofix/$(hm_short_key acme)"
+  rm -f "$IA_STUB"/{mon-http.log,guard-arg.json,guard-paths.log,monerr-arg.json,im-events.json,af-pr-state.json}
+  printf '101\n' >"$IA_STUB/im-errors"
+  jq --arg c "$CUR0" '.cursors["acme#monitor"] = $c' "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/im-st" && mv "$TEST_TMP/im-st" "$IA_DATA/issue-auto/state.json"
+  unset HM_AUTOFIX_GUARD_CMD
+}
+im_rec() { jq -r --arg k "acme#monitor:sentry:$1" ".issues[\$k]$2" "$IA_DATA/issue-auto/state.json"; }
+im_sig() { jq -r --arg s "sentry:$1" ".signatures[\$s]$2" "$IM_STATE"; }
+im_state() { jq "$1" "$IM_STATE" >"$TEST_TMP/im-sig" && mv "$TEST_TMP/im-sig" "$IM_STATE"; }
+im_ia_state() { jq "$@" "$IA_DATA/issue-auto/state.json" >"$TEST_TMP/im-st" && mv "$TEST_TMP/im-st" "$IA_DATA/issue-auto/state.json"; }
+
+# AC-coexist·AC-guard: 트래커 이슈와 모니터링 후보가 한 저장소에서 같은 tick에 큐에 들어간다. 기록 키·커서는 소스별이다.
+# 모니터링 기록만 러너에 --guard·--monitor-error를 넘기고, guard는 autofix-guard.sh의 guard_json과 같다.
+im_reset
+ia_issue 7 alice "" "$ACC"
+im run >/dev/null 2>&1
+assert_eq "needs-review|needs-review" "$(ia_rec 7 .status)|$(im_rec 101 .status)" "the tracker issue and the monitor candidate both run"
+assert_eq "monitor:sentry:101|bug-fix|acme" "$(im_rec 101 '| "\(.id)|\(.type)|\(.project)"')" "the monitor record keeps its own key"
+assert_eq "true|true" "$(jq -r '.cursors | "\(has("acme"))|\(has("acme#monitor"))"' "$IA_DATA/issue-auto/state.json")" "cursors are kept per source"
+[[ "$(jq -r '.cursors["acme#monitor"]' "$IA_DATA/issue-auto/state.json")" != "$CUR0" ]] || fail "the monitor cursor moves on"
+assert_eq 2 "$(ia_starts)" "two runs start"
+IM_TRACK_START="$(grep '^start --issue 7 ' "$IA_STUB/runner.log")"
+IM_MON_START="$(grep '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")"
+case "$IM_TRACK_START" in *--guard*|*--monitor-error*) fail "a tracker record gets no guard" ;; esac
+assert_contains "$IM_MON_START" "--workflow bug-fix --guard " "the monitor record starts the bug-fix runner with a guard"
+assert_contains "$IM_MON_START" "--monitor-error " "the monitor record passes the error to the runner"
+IM_WANT="$(env HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" bash -c \
+  'ROOT="$1"; source "$ROOT/scripts/lib.sh"; source "$ROOT/scripts/autofix-guard.sh"; guard_json' _ "$ROOT")"
+assert_eq "$(jq -c '{allow, disallow, unset_env}' <<<"$IM_WANT")" "$(jq -c '{allow, disallow, unset_env}' "$IA_STUB/guard-arg.json")" "the guard equals guard_json"
+assert_eq "sentry:101|cart.js" "$(jq -r '"\(.signature)|\(.detail.exception[0].frames[0].file)"' "$IA_STUB/monerr-arg.json")" "the runner gets the error detail"
+[[ ! -e "$(cat "$IA_STUB/guard-paths.log")" ]] || fail "the guard file outside the clone is removed after the run"
+assert_eq "pr_open|1" "$(im_sig 101 '| "\(.status)|\(.attempts)"')" "the signature follows the queue (working → pr-open)"
+if grep -q 'monitor' "$IA_STUB/gh.log"; then fail "the monitor record makes no tracker call"; fi
+pass "AC-coexist·AC-guard: tracker and monitor records share one queue with separate keys and cursors"
+
+# 이슈 감시가 꺼져 있어도 HM_AUTOFIX_AUTO=1 저장소는 모니터링 행만 돈다(트래커 검색 없음).
+im_reset
+printf 'HM_AUTOFIX_AUTO=1\nHM_AUTOFIX_REPOS=acme\n' >"$IA_DATA/config"
+ia_issue 8 alice "" "$ACC"
+im run >/dev/null 2>&1
+assert_eq "null|needs-review" "$(ia_rec 8 .status)|$(im_rec 101 .status)" "only the monitor row runs while issue-auto is off"
+[[ ! -s "$IA_STUB/gh-search.log" ]] || fail "no tracker search runs while issue-auto is off"
+pass "the autofix switch alone runs the monitor rows"
+
+# AC-guard: guard를 못 만들거나 러너가 --guard를 모르면 러너를 띄우지 않고 failed다.
+im_reset
+HM_AUTOFIX_GUARD_CMD=false im run >/dev/null 2>&1
+assert_eq "failed|guard_unavailable|0" "$(im_rec 101 '| "\(.status)|\(.reason)"')|$(ia_starts)" "no guard, no run"
+assert_eq "failed|0" "$(im_sig 101 '| "\(.status)|\(.attempts // 0)"')" "the signature is failed without using an attempt"
+pass "AC-guard: a missing guard stops the run before the runner"
+
+# 분류 결과(결정 4): 러너가 triage에서 사람 판단으로 멈췄으면(PR 없음) 코드 버그 아님 — 기록 ignored, 시그니처 skipped.
+im_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"history":[{"from":"triage","to":"user_decision"}]}}'
+im run >/dev/null 2>&1
+assert_eq "ignored|not_code_bug" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "a triage stop is ignored as not a code bug"
+assert_eq "skipped|not_code_bug|0" "$(im_sig 101 '| "\(.status)|\(.outcome)|\(.attempts)"')" "the signature is skipped without using an attempt"
+im_reset
+ia_mode '{"exit":20,"status":"user_decision","state":{"history":[{"from":"reproduce","to":"user_decision"}]}}'
+im run >/dev/null 2>&1
+assert_eq "ignored|not_reproducible" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "a reproduce stop is ignored as not reproducible"
+assert_eq "skipped|not_reproducible" "$(im_sig 101 '| "\(.status)|\(.outcome)"')" "the signature is skipped as not reproducible"
+pass "classified monitor runs are ignored and the signature is skipped"
+
+# AC-queue 결정 대기: 러너가 waiting_decision이면 needs-decision(시그니처 awaiting_approval)이 되고, 보드 답(answer)으로 resume한다.
+im_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+im run >/dev/null 2>&1
+assert_eq "needs-decision|awaiting_approval" "$(im_rec 101 .status)|$(im_sig 101 .status)" "a decision wait maps to awaiting_approval"
+rid="$(im_rec 101 .run_id)"; clone="$(im_rec 101 .clone)"; rdir="$(im_rec 101 .runner_dir)"
+jq -n '[{id:"D1", question:"범위?", options:[{key:"A", text:"좁게"}, {key:"B", text:"넓게"}], recommended:"A", rationale:"",
+  depends_on:[], round:1, status:"open", answer:null, answered_by:null, answered_at:null, applied:false}]' >"$rdir/decisions.json"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/21"}'
+im answer --run "$rid" --decide D1=A --decided-by board >/dev/null 2>&1 || fail "the board answer is accepted"
+assert_eq "resume --run $rid --repo $clone --decide D1=A --decided-by board" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "the answer resumes the monitor run"
+assert_eq "needs-review|pr_open|1" "$(im_rec 101 .status)|$(im_sig 101 '| "\(.status)|\(.attempts)"')" "the resumed run opens a PR without a second attempt"
+pass "AC-queue: a monitor decision wait resumes with the board answer"
+
+# AC-queue 이어 가기: worker가 사라진 working 모니터링 기록은 tick의 resume_lost가 같은 런으로 잇는다.
+im_reset
+dead="$(sh -c 'echo $$')"
+clone="$TEST_TMP/im-lost-clone"; rid="im-lost-run"; rdir="$IA_STUB/runs/$rid"
+mkdir -p "$clone/.ai-harness/workflows" "$rdir"
+cp "$IA_RUNNER" "$clone/.ai-harness/workflows/workflow-driver.sh"
+jq -n --arg id "$rid" --argjson pid "$dead" '{run_id:$id, status:"running", process:{pid:$pid, child_pgid:$pid}}' >"$rdir/state.json"
+im_ia_state --argjson pid "$dead" --arg id "$rid" --arg c "$clone" --arg d "$rdir" \
+  '.issues["acme#monitor:sentry:101"] = {project:"acme", id:"monitor:sentry:101", status:"working", worker_pid:$pid, action:"pr", type:"bug-fix",
+    run_id:$id, clone:$c, runner_dir:$d, started_at:"2026-11-02T00:00:00Z", seen:"2026-12-10T03:00:00Z"}'
+im run >/dev/null 2>&1
+assert_eq "resume --run $rid --repo $clone" "$(grep '^resume ' "$IA_STUB/runner.log" | tail -n 1)" "a lost monitor run is resumed in its clone"
+assert_eq "needs-review|true" "$(im_rec 101 '| "\(.status)|\(.auto_resumed)"')" "the resumed monitor run reaches review"
+pass "AC-queue: a lost monitor worker is resumed by tick"
+
+# AC-queue 슬롯: 동시 실행 1이면 모니터링 후보 둘 중 하나만 working이고 나머지는 queued로 남는다.
+im_reset
+printf '101\n202\n' >"$IA_STUB/im-errors"
+im_conf "HM_ISSUE_AUTO_CONCURRENCY=1"
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/31","hook":"jq -r \".issues | to_entries | map(.value.status) | sort | join(\\\",\\\")\" \"$HARNESS_METRICS_DIR/issue-auto/state.json\" >>\"$IA_STUB/slot.log\""}'
+rm -f "$IA_STUB/slot.log"
+im run >/dev/null 2>&1
+assert_eq "queued,working" "$(head -n 1 "$IA_STUB/slot.log")" "one slot runs one monitor record while the other waits"
+assert_eq 2 "$(jq '[.issues | to_entries[] | select(.key | startswith("acme#monitor:"))] | length' "$IA_DATA/issue-auto/state.json")" "both candidates are queued"
+pass "AC-queue: the slot limit applies to monitor records"
+
+# AC-queue 같은 기록 키 중복 PR: 같은 모니터링 기록의 러너 PR이 둘 이상 OPEN이면 duplicate_prs를 한 번 남긴다.
+# 다른 시그니처 간 근본 원인 중복(#1195 시나리오)은 기록 키가 달라 여기서 잡지 않는다 — #1206 범위.
+im_reset
+printf '' >"$IA_STUB/im-errors"
+im_ia_state '.issues["acme#monitor:sentry:101"] = {project:"acme", id:"monitor:sentry:101", status:"needs-review", pr:"https://github.com/acme/svc/pull/42", result:"pr_opened", reason:"pr_opened"}'
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at, event:"finished", project:"acme", issue:"acme#monitor:sentry:101", outcome:"pr_opened", pr:"https://github.com/acme/svc/pull/41"}' \
+  >"$IA_DATA/issue-auto/runs.jsonl"
+im run >/dev/null 2>&1
+assert_eq "acme#monitor:sentry:101|https://github.com/acme/svc/pull/41,https://github.com/acme/svc/pull/42" \
+  "$(jq -r 'select(.event == "duplicate_prs") | "\(.issue)|\(.prs | sort | join(","))"' "$IA_DATA/issue-auto/runs.jsonl")" "duplicate runner PRs of a monitor record are reported"
+assert_eq 2 "$(im_rec 101 '.dup_prs | length')" "the record keeps dup_prs"
+pass "AC-queue: duplicate PRs under the same monitor record key are detected"
+
+# AC-queue #1193 연결 실패: 러너가 이슈(어댑터)를 읽지 못하고 연결 오류로 끝나면 런을 만들지 않은 채 network_retry로 다시 큐에 넣는다.
+# 로그인 만료 대기(auth_wait) 중에는 모니터링 후보도 띄우지 않는다.
+im_reset
+ia_mode '{"early":"start --issue monitor:sentry:101: cannot read the issue (adapter exit 3): error connecting to api.github.com","exit":2}'
+im run >/dev/null 2>&1
+assert_eq "queued|network_retry|adapter_unreachable" "$(im_rec 101 '| "\(.status)|\(.reason)|\(.net_cause)"')" "an adapter connection error requeues the monitor record"
+assert_eq "null" "$(im_rec 101 .run_id)" "no run is created"
+im_reset
+im_ia_state --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.auth_wait = {since:$at, home:"", notified_session:"", checked_tick:""}'
+ia_auth_seam
+im run >/dev/null 2>&1
+assert_eq "0" "$(ia_starts)" "no monitor run starts while the login is expired"
+assert_eq "true" "$(jq -r '.auth_wait != null' "$IA_DATA/issue-auto/state.json")" "the auth wait stays"
+pass "AC-queue #1193: connection failures and the auth wait hold monitor runs"
+
+# AC-regress: tick은 후보를 모으기 전에 autofix verify를 부른다(병합된 PR → verifying). 재발로 regressed가 된 시그니처는
+# 같은 키로 다시 queued가 되고, 러너가 읽는 본문에 지난 PR과 재발 근거가 있다.
+im_reset
+mkdir -p "${IM_STATE%/*}"
+jq -n '{project:"acme", signatures:{"sentry:101":{status:"pr_open", pr:"https://github.com/acme/svc/pull/50", attempts:1, title:"TypeError 101",
+  provider:"sentry", meta:{id:"101"}, baseline:{count:50, window_hours:24}, first_detected_at:"2026-12-01T00:00:00Z"}}}' >"$IM_STATE"
+jq -n --arg c "$(git -C "$IA_REPO" rev-parse origin/develop)" '{state:"merged", merged_at:"2026-12-11T00:00:00Z", merge_commit:$c}' >"$IA_STUB/af-pr-state.json"
+im_ia_state '.issues["acme#monitor:sentry:101"] = {project:"acme", id:"monitor:sentry:101", status:"done", pr:"https://github.com/acme/svc/pull/50", result:"merged", reason:"merged", seen:"2026-12-10T03:00:00Z"}'
+im run >/dev/null 2>&1
+assert_eq "verifying" "$(im_sig 101 .status)" "tick verifies before collecting candidates"
+assert_eq 0 "$(ia_starts)" "a verifying signature is not queued"
+im_state '.signatures["sentry:101"] += {status:"regressed", regressions:[{at:"2026-12-12T00:00:00Z", since:"2026-12-11T00:00:00Z", count:12, last_seen:"2026-12-11T23:00:00Z", pr:"https://github.com/acme/svc/pull/50"}]}'
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+im run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")" "the regressed signature runs again under the same key"
+assert_eq "needs-decision|2" "$(im_rec 101 .status)|$(im_sig 101 .attempts)" "the requeued record runs as a second attempt"
+IM_BODY="$(cd "$IA_REPO" && HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_MONITOR_HTTP="$IA_STUB/mon-http" "$ROOT/scripts/issue-source.sh" fetch monitor:sentry:101 | jq -r .body)"
+assert_contains "$IM_BODY" "https://github.com/acme/svc/pull/50" "the body names the previous PR"
+assert_contains "$IM_BODY" "재발 근거: 2026-12-12T00:00:00Z" "the body carries the regression evidence"
+pass "AC-regress: tick verifies first and a regressed signature is requeued with its evidence"
+
+# AC-migrate 이어 가기: migrate --apply로 옮긴 기록은 다음 tick에서 이어진다 — needs-review는 PR 상태 동기화, needs-decision은 결정 대기.
+im_reset
+printf '' >"$IA_STUB/im-errors"
+mkdir -p "${IM_STATE%/*}" "$IA_STUB/runs/mig-run"
+cp "$IA_RUNNER" "$TEST_TMP/mig-runner.sh"
+printf '{"run_id":"mig-run","status":"waiting_decision"}\n' >"$IA_STUB/runs/mig-run/state.json"
+jq -n --arg st "$IA_STUB/runs/mig-run/state.json" '{project:"acme", signatures:{
+  "sentry:m1":{status:"pr_open", pr:"https://github.com/acme/svc/pull/61", attempts:1, title:"m1"},
+  "sentry:m2":{status:"awaiting_approval", attempts:1, title:"m2", runner:{run_id:"mig-run", state:$st, repo:"/tmp/none"}}}}' >"$IM_STATE"
+HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" "$ROOT/scripts/autofix-auto.sh" migrate --apply >/dev/null
+ia_pr https://github.com/acme/svc/pull/61 MERGED
+im run >/dev/null 2>&1
+assert_eq "done" "$(im_rec m1 .status)" "a migrated PR record follows the PR state on the next tick"
+assert_eq "needs-decision|mig-run" "$(im_rec m2 '| "\(.status)|\(.run_id)"')" "a migrated decision wait keeps waiting on its run"
+assert_eq 0 "$(ia_starts)" "migrated records start no new run"
+pass "AC-migrate: migrated records continue on the next tick"
+
+# AC-guard·needs_runner: 러너가 --guard를 모르면 runner_no_guard로 failed(러너 호출 없음), 러너나 bug-fix 그래프가 없으면 needs_runner만 남긴다.
+im_commit_runner "$IM_OLD_RUNNER" 1
+im_reset
+im run >/dev/null 2>&1
+assert_eq "failed|runner_no_guard|0" "$(im_rec 101 '| "\(.status)|\(.reason)"')|$(ia_starts)" "an old runner without --guard is not started"
+im_commit_runner "$IA_RUNNER" 0
+im_reset
+im run >/dev/null 2>&1
+assert_eq "null|0" "$(im_rec 101 .status)|$(ia_starts)" "a repo without the bug-fix graph queues nothing"
+assert_eq 1 "$(jq -Rn '[inputs | fromjson? | select(.event == "source_error" and .source == "monitor" and .reason == "needs_runner")] | length' "$IA_DATA/issue-auto/runs.jsonl")" "needs_runner is logged"
+pass "AC-guard: an old runner or a missing graph never runs a monitor record headless"
+
+finish_tests

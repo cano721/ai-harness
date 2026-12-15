@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# autofix 영역(tests/autofix*.sh)이 source하는 공용 준비: monitor 설정을 커밋한 저장소와 로컬 bare 원격, 모니터링 HTTP·에이전트·PR 상태 스텁,
+# autofix 영역(tests/autofix*.sh)이 source하는 공용 준비: monitor 설정을 커밋한 저장소와 로컬 bare 원격, 모니터링 HTTP·PR 상태 스텁,
 # monitor-fetch·autofix-auto 실행 함수. tests/lib.sh 다음에 source한다. 단독 실행하지 않는다.
 # shellcheck disable=SC2034  # 여기서 정한 값은 영역 파일이 쓴다
 AF_DATA="$TEST_TMP/autofix-data"
@@ -48,32 +48,32 @@ jq -n '{message:"boom token=abcd1234secretvalue",entries:[{type:"exception",data
 printf '[]\n' >"$AF_STUB/sentry-events.json"
 export AF_STUB
 af_fetch() { HARNESS_METRICS_DIR="$AF_DATA" HM_MONITOR_HTTP="$AF_STUB/http" "$ROOT/scripts/monitor-fetch.sh" "$@"; }
-cat >"$AF_STUB/agent" <<'EOF'
-#!/usr/bin/env bash
-n=$(( $(cat "$AF_STUB/agent-count" 2>/dev/null || echo 0) + 1 ))
-printf '%s\n' "$n" >"$AF_STUB/agent-count"
-cp "$1" "$AF_STUB/error-$n.json"
-{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; git remote get-url origin; git rev-parse HEAD; git config user.email; } >"$AF_STUB/git-$n.txt" 2>&1
-# AF_STUB_FOLLOWUPS: 작업 디렉토리의 후속 항목 파일 내용(#729). 결과 표식은 AF_STUB_RESULT로 따로 준다.
-if [[ -n "${AF_STUB_FOLLOWUPS:-}" ]]; then mkdir -p .ai-harness-stage/autofix; printf '%s\n' "$AF_STUB_FOLLOWUPS" >.ai-harness-stage/autofix/followups.json; fi
-printf '%s\n' "${AF_STUB_RESULT:-AI_HARNESS_AUTOFIX_RESULT outcome=pr_opened artifact=https://github.com/acme/svc/pull/$n}"
-EOF
 # $AF_STUB/pr-fail이 있으면 그 내용을 stderr로 내고 실패한다(PR 상태 조회 실패, #1194).
 cat >"$AF_STUB/pr" <<'EOF'
 #!/usr/bin/env bash
 if [[ -f "$AF_STUB/pr-fail" ]]; then cat "$AF_STUB/pr-fail" >&2; exit 1; fi
 cat "$AF_STUB/pr-state.json"
 EOF
-chmod +x "$AF_STUB/agent" "$AF_STUB/pr"
+chmod +x "$AF_STUB/pr"
+# 무인 실행은 이슈 감시 큐가 한다(#1197). autofix-auto.sh는 판정(sweep=verify)·후보·큐 상태 기록만 한다.
 af_auto() {
-  HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_AUTO=1 HM_AUTOFIX_FOREGROUND=1 HM_AUTOFIX_REPOS="${HM_AUTOFIX_REPOS-other, af-svc}" HM_MONITOR_HTTP="$AF_STUB/http" HM_AUTOFIX_DAILY_MAX="${HM_AUTOFIX_DAILY_MAX:-99}" \
-    HM_AUTOFIX_CMD="$AF_STUB/agent" HM_AUTOFIX_PR_STATUS_CMD="$AF_STUB/pr" \
+  HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_AUTO=1 HM_AUTOFIX_REPOS="${HM_AUTOFIX_REPOS-other, af-svc}" HM_MONITOR_HTTP="$AF_STUB/http" \
+    HM_AUTOFIX_PR_STATUS_CMD="$AF_STUB/pr" \
     HM_AUTOFIX_REPOS_CMD="$ROOT/scripts/sync-auto.sh repos --root $AF_REPO" "$ROOT/scripts/autofix-auto.sh" "$@"
 }
 af_sig() { HARNESS_METRICS_DIR="$AF_DATA" "$ROOT/scripts/autofix-auto.sh" status --project af-svc | jq -r --arg s "${2:-sentry:101}" "select(.signature==\$s) | $1"; }
 af_state() { jq "$1" "$AF_DATA/autofix/p-af-svc/state.json" >"$AF_STUB/st.tmp" && mv "$AF_STUB/st.tmp" "$AF_DATA/autofix/p-af-svc/state.json"; }
-# 뒤 블록 영역의 앞단: autofix 앞 블록이 남기던 상태(자동 수정이 연 PR 1, 상태 파일·실행 기록·에이전트 호출 수)를 다시 만든다.
+# 이슈 감시 worker가 모니터링 기록 하나를 PR까지 진행할 때 남기는 큐 상태 기록을 그대로 따라 한다: 후보 → queued → working → PR 연결 → pr-open.
+af_queue_pr() { # $1=PR URL [$2=signature]
+  local sig="${2:-sentry:101}"
+  af_auto queue candidates --project af-svc --root "$AF_REPO" >/dev/null
+  af_auto queue mark --project af-svc --signature "$sig" --state queued
+  af_auto queue mark --project af-svc --signature "$sig" --state working
+  af_auto queue link --project af-svc --signature "$sig" --pr "$1" >/dev/null
+  af_auto queue mark --project af-svc --signature "$sig" --state pr-open
+}
+# 뒤 블록 영역의 앞단: autofix 앞 블록이 남기던 상태(자동 수정이 연 PR 1, 상태 파일)를 다시 만든다.
 af_prime() {
-  af_auto sweep
-  [[ "$(af_sig '.status')" == pr_open ]] || fail "af_prime: the first sweep did not open a PR"
+  af_queue_pr https://github.com/acme/svc/pull/1
+  [[ "$(af_sig '.status')" == pr_open ]] || fail "af_prime: the queue did not record the PR"
 }
