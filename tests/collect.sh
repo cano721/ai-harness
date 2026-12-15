@@ -816,6 +816,48 @@ assert_eq "shop null" "$(jq -r 'select(.kind=="session") | "\(.project) \(.proje
 assert_eq "shop null" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$SRC_CODEX_EV")" "Codex re-extract of an old event uses the new path rule"
 pass "cwd-derived project survives a deleted worktree"
 
+# 이벤트가 prune된 뒤 worktree가 지워져도 rollup 보관본으로 cwd 유래 project를 보존한다(#1204).
+PRN_WT="$TEST_TMP/ws/shop/1204-prune-thing"
+mkdir -p "${PRN_WT%/*}"
+make_repo "$PRN_WT"
+mkdir -p "$PRN_WT/.ai-harness"
+jq -n '{project_id:"acme-core"}' >"$PRN_WT/.ai-harness/harness.json"
+PRN_DATA="$TEST_TMP/prn-data"
+PRN_CLAUDE="$TEST_TMP/prn-claude/ffffffff-1204-4000-8000-000000000001.jsonl"
+PRN_ROLLOUT="$TEST_TMP/prn-codex/rollout-2026-07-29T12-00-00-ffffffff-1204-4000-8000-000000000002.jsonl"
+mkdir -p "${PRN_CLAUDE%/*}" "${PRN_ROLLOUT%/*}"
+jq -cn --arg cwd "$PRN_WT" '{type:"user",uuid:"u1",cwd:$cwd,timestamp:"2026-07-29T00:00:00Z",message:{content:"hello"}}' >"$PRN_CLAUDE"
+jq -cR --arg cwd "$PRN_WT" 'fromjson? | if .type=="session_meta" then .payload.cwd=$cwd | del(.payload.git) else . end' \
+  "$CODEX_FIXTURE" >"$PRN_ROLLOUT"
+HARNESS_METRICS_DIR="$PRN_DATA" "$ROOT/scripts/extract-claude.sh" "$PRN_CLAUDE"
+HARNESS_METRICS_DIR="$PRN_DATA" "$ROOT/scripts/extract-codex.sh" "$PRN_ROLLOUT"
+PRN_CLAUDE_EV="$PRN_DATA/events/claude-ffffffff-1204-4000-8000-000000000001.jsonl"
+PRN_CODEX_EV="$PRN_DATA/events/codex-2026-07-29T12-00-00-ffffffff-1204-4000-8000-000000000002.jsonl"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$PRN_CLAUDE_EV")" "Claude session is cwd-derived before prune"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$PRN_CODEX_EV")" "Codex session is cwd-derived before prune"
+for PRN_EV in "$PRN_CLAUDE_EV" "$PRN_CODEX_EV"; do
+  touch -t 202001010000 "$PRN_EV"
+  HARNESS_METRICS_DIR="$PRN_DATA" HM_HARVEST_SESSION_THRESHOLD=1 \
+    "$ROOT/scripts/harvest-queue.sh" record "$PRN_EV" >/dev/null
+  # 세션마다 검토 완료 처리해야 둘 다 marker가 남아 prune 대상이 된다.
+  HARNESS_METRICS_DIR="$PRN_DATA" HM_HARVEST_SESSION_THRESHOLD=1 \
+    "$ROOT/scripts/harvest-queue.sh" mark-reviewed --project acme-core \
+      --outcome no-change --summary "prune 뒤 project 보존 테스트" >/dev/null
+done
+HARNESS_METRICS_DIR="$PRN_DATA" HM_EVENT_RETENTION_DAYS=1 HM_SIGNAL_EVENT_RETENTION_DAYS=1 \
+  "$ROOT/scripts/prune.sh" --project acme-core >/dev/null
+for PRN_EV in "$PRN_CLAUDE_EV" "$PRN_CODEX_EV"; do
+  assert_not_file "$PRN_EV"
+  assert_file "$PRN_DATA/rollups/${PRN_EV##*/}"
+done
+find "$PRN_WT" -depth -delete
+touch "$PRN_CLAUDE" "$PRN_ROLLOUT"
+HARNESS_METRICS_DIR="$PRN_DATA" "$ROOT/scripts/extract-claude.sh" "$PRN_CLAUDE"
+HARNESS_METRICS_DIR="$PRN_DATA" "$ROOT/scripts/extract-codex.sh" "$PRN_ROLLOUT"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$PRN_CLAUDE_EV")" "Claude re-extract after prune keeps the cwd-derived project"
+assert_eq "acme-core cwd" "$(jq -r 'select(.kind=="session") | "\(.project) \(.project_source)"' "$PRN_CODEX_EV")" "Codex re-extract after prune keeps the cwd-derived project"
+pass "cwd-derived project survives event prune and a deleted worktree"
+
 # 프로젝트 ID가 바뀐 재추출 세션은 이전 큐의 검토 상태를 이어받는다.
 MOVE_DATA="$TEST_TMP/move-data"
 HARNESS_METRICS_DIR="$MOVE_DATA" "$ROOT/scripts/extract-claude.sh" "$CLAUDE_FIXTURE" "user_exit"

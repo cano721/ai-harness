@@ -427,13 +427,15 @@ hm_project_from_cwd() { # $1=cwd
 
 # 다시 추출할 때 cwd가 사라졌으면, 살아 있을 때 cwd로 정해 둔(project_source=="cwd") project를 이어 쓴다(#1192).
 # 출처 표시가 없는 옛 이벤트는 보존하지 않는다 — 옛 휴리스틱 결과가 굳지 않게.
+# prune은 rollup에서 cwd를 지우므로(#1204) rollup에서는 cwd를 비교하지 않는다 — 파일 이름이 세션 단위라 같은 세션임이 보장된다.
 hm_preserved_project() { # $1=이벤트 파일 이름 $2=cwd
-  local name="$1" cwd="$2" ev="" project=""
+  local name="$1" cwd="$2" ev="" project="" rollup=0
   [[ -n "$name" && -n "$cwd" && ! -d "$cwd" ]] || return 1
   ev="$HM_DATA_DIR/events/$name"
-  [[ -f "$ev" ]] || ev="$HM_DATA_DIR/rollups/$name"
+  [[ -f "$ev" ]] || { ev="$HM_DATA_DIR/rollups/$name"; rollup=1; }
   [[ -f "$ev" ]] || return 1
-  project="$(jq -r --arg cwd "$cwd" 'select(.kind=="session" and .cwd==$cwd and .project_source=="cwd") | .project // empty' \
+  project="$(jq -r --arg cwd "$cwd" --arg rollup "$rollup" \
+    'select(.kind=="session" and ($rollup=="1" or .cwd==$cwd) and .project_source=="cwd") | .project // empty' \
     "$ev" 2>/dev/null | head -n 1 || true)"
   [[ -n "$project" ]] || return 1
   printf '%s\n' "$project"
