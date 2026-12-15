@@ -301,6 +301,23 @@ hm_claude_plugin_root() { # $1=찾지 못했을 때 쓸 경로
   printf '%s\n' "${best:-$1}"
 }
 
+# shim fallback(plugin-root)에 기록할 경로(#1211). 플러그인 캐시 설치본이면 Orca 같은 프로필 home의 symlink 경로 대신
+# 검색 home(${HM_PLUGIN_SEARCH_HOME:-$HOME}) 아래 같은 설치본 경로를 쓴다. 그쪽에 없거나 캐시 밖(개발 체크아웃)이면 그대로 둔다.
+hm_plugin_root_record() { # $1=플러그인 루트
+  local root="${1%/}" tool rest home="${HM_PLUGIN_SEARCH_HOME:-$HOME}"
+  case "$root" in
+    */.claude/plugins/cache/ai-harness/ai-harness/*) tool=.claude ;;
+    */.codex/plugins/cache/ai-harness/ai-harness/*) tool=.codex ;;
+    *) printf '%s\n' "$root"; return 0 ;;
+  esac
+  rest="${root##*/"$tool"/plugins/cache/ai-harness/ai-harness/}"
+  if [[ -n "$rest" && "$rest" != */* && -d "$home/$tool/plugins/cache/ai-harness/ai-harness/$rest" ]]; then
+    printf '%s\n' "$home/$tool/plugins/cache/ai-harness/ai-harness/$rest"
+  else
+    printf '%s\n' "$root"
+  fi
+}
+
 # 무인 실행이 플러그인 스크립트를 부르는 고정 경로. 허용 규칙(Bash(<경로>/*))은 문자열 앞부분 일치라
 # 설치 경로가 버전·프로필로 바뀌거나 공백이 있으면(에이전트가 따옴표로 감싼다) 일치하지 않는다(#400).
 # 데이터 디렉토리 아래 링크 하나가 이번에 로드할 설치본을 가리키게 해 규칙과 호출 경로를 그것으로 통일한다.

@@ -180,7 +180,7 @@ xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"$1"; 
 # scripts/schedule.sh write_shim과 같은 shim: 실행 시점에 가장 새 플러그인 설치본의 keep-awake.sh를 찾는다.
 write_shim() {
   mkdir -p "$BIN_DIR" "${AGENT_LOG%/*}"
-  printf '%s\n' "$ROOT" >"$BIN_DIR/plugin-root"
+  hm_plugin_root_record "$ROOT" >"$BIN_DIR/plugin-root"
   cat >"$SHIM" <<'SHIM'
 #!/bin/bash
 # ai-harness launchd shim — scripts/keep-awake.sh가 생성. 직접 고치지 말 것.
@@ -193,8 +193,22 @@ latest="$(for dir in "$plugins_home"/.claude/plugins/cache/ai-harness/ai-harness
   version="${dir%/}"; version="${version##*/}"
   printf '%s\t%s\n' "$version" "${dir%/}"
 done | sort -t$'\t' -k1,1V | tail -n 1)"
+root_file="$data_dir/bin/plugin-root"
+recorded="$(cat "$root_file" 2>/dev/null || true)"
 root="${latest#*$'\t'}"
-[[ -n "$root" ]] || root="$(cat "$data_dir/bin/plugin-root" 2>/dev/null || true)"
+if [[ -z "$root" ]]; then
+  root="$recorded"
+elif [[ "$root" != "$recorded" ]]; then
+  # 플러그인 업데이트 뒤 fallback이 옛 버전에 남지 않게 최신 설치본으로 다시 쓴다(#1211). 개발 체크아웃 등 살아 있는 캐시 밖 기록은 둔다.
+  refresh=0
+  case "$recorded" in
+    "" | */plugins/cache/ai-harness/ai-harness/*) refresh=1 ;;
+    *) [[ -e "$recorded" ]] || refresh=1 ;;
+  esac
+  if (( refresh )); then
+    { printf '%s\n' "$root" >"$root_file.tmp.$$" && mv -f "$root_file.tmp.$$" "$root_file"; } 2>/dev/null || rm -f "$root_file.tmp.$$" 2>/dev/null || true
+  fi
+fi
 [[ -x "$root/scripts/keep-awake.sh" ]] || { echo "$(date -u +%FT%TZ) ai-harness 설치본을 찾지 못함"; exit 0; }
 log="$data_dir/logs/launchd-keep-awake.log"
 if [[ -f "$log" ]] && (( $(wc -l <"$log") > 500 )); then
