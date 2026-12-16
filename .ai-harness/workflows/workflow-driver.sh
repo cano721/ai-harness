@@ -2821,6 +2821,20 @@ is_narrow_regression() {
 # 원격 CI 관문(#1065): 영역 이름만 적은 좁은 검사(--changed·--fast 없음)와 --changed 검사를 가른다.
 is_area_regression() { is_narrow_regression "$1" && [[ ! "$1" =~ [[:space:]]--(changed|fast)([[:space:]]|$) ]]; }
 is_changed_regression() { is_narrow_regression "$1" && [[ "$1" =~ [[:space:]]--changed([[:space:]]|$) ]]; }
+# 이번 변경(실행 기준부터 작업 트리까지, 미추적 포함)에 든 영역 파일 tests/<영역>.sh만 도는 검사(#1231). 없으면 빈 값.
+# 진입점(run)과 공용 헬퍼(lib·lib-*), 지운 파일은 영역이 아니다. 이름은 명령으로 풀리지 않는 낱말만 쓴다.
+changed_area_check() {
+  local from path name areas=""
+  from="$(state '.diff_base // .start_head // ""')"
+  [[ -n "$from" && "$from" != none ]] || return 0
+  while IFS= read -r path; do
+    [[ "$path" =~ ^tests/([A-Za-z0-9_][A-Za-z0-9_.-]*)\.sh$ && -f "$REPO/$path" ]] || continue
+    name="${BASH_REMATCH[1]}"
+    case "$name" in run | lib | lib-*) continue ;; esac
+    areas+=" $name"
+  done <<<"$({ git -c core.quotepath=false -C "$REPO" diff --name-only "$from" -- tests; git -c core.quotepath=false -C "$REPO" ls-files --others --exclude-standard -- tests; } 2>/dev/null | sort -u)"
+  [[ -z "$areas" ]] || printf 'bash tests/run.sh%s\n' "$areas"
+}
 # 실패한 tests/run.sh 검사를 실패 영역만 한 번 다시 돌릴 명령(#981). 로그의 마지막 `# FAILED:` 줄에서 `(N passed)`를 뗀 낱말이
 # 모두 영역 이름 꼴일 때만 낸다 — 로그 내용이 명령으로 풀리지 않게 낱말을 검증한다. 다른 명령·옵션이 붙은 run.sh(--lint 등)는 빈 값.
 rerun_command() { # command log → 재실행 명령 또는 빈 값
@@ -2856,7 +2870,7 @@ failure_excerpt() { # log
 run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문자열은 한 번만 실행한다(원소 하나 = bash -c 한 번, 여러 줄이어도 통째로, #549)
   local label="$1" i=0 failed=0 cmd rc full="" tree after start seconds has_passes="" cmds=() cmds_json="[]" hint
   local passes="" pass_args=() results="" result_args=() rc_source='(.checks // [])' rc_source_args=()
-  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args gate="local" area="" left=""
+  local check_log rerun rerun_rc flaky="" flaky_args=() state_filter state_args gate="local" area="" left="" auto_area="" has_changed=""
   [[ -z "${2:-}" ]] || { rc_source='$rc_commands'; rc_source_args=(--argjson rc_commands "$2"); }
   # 상태에 통과 기록이 있는지와 중복을 뺀 명령 배열을 jq 한 번에 얻는다(#640). 명령은 줄이 아니라 원소 단위로 받는다 — @sh가 따옴표로 감싸 eval해도 명령으로 풀리지 않는다.
   eval "$(jq -r ${rc_source_args[@]+"${rc_source_args[@]}"} "((.check_passes // []) | length > 0) as \$p
@@ -2874,12 +2888,24 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     if is_full_regression "$cmd"; then full="$cmd"; break; fi
   done
   # 원격 CI가 최종 관문이면 push한 커밋의 전체 회귀를 CI가 돈다. 같은 목록에 영역 이름 검사가 있으면 공용 파일 하나로
-  # 수십 영역까지 넓어지는 --changed는 로컬에서 돌리지 않는다(#1065). 영역 검사가 없으면 --changed가 유일한 테스트 근거라 돈다.
+  # 수십 영역까지 넓어지는 --changed는 로컬에서 돌리지 않는다(#1065). 영역 검사가 없으면 이번 변경에 든 영역 파일로 만들어 넣고(#1231),
+  # 바뀐 영역 파일도 없으면 --changed가 유일한 테스트 근거라 돈다.
   # release의 checks는 관문과 상관없이 모두 로컬에서 돈다(#1025).
   if [[ "$gate" == remote_ci && "$WORKFLOW" != release && -z "$full" ]]; then
     for cmd in ${cmds[@]+"${cmds[@]}"}; do
       if is_area_regression "$cmd"; then area="$cmd"; break; fi
+      ! is_changed_regression "$cmd" || has_changed=1
     done
+    if [[ -z "$area" && -n "$has_changed" ]]; then
+      auto_area="$(changed_area_check)"
+      # guard 실행은 만든 명령도 허용 목록 안일 때만 넣는다.
+      [[ -z "$auto_area" || -z "$(guard_check_gaps "$(jq -cn --arg c "$auto_area" '[$c]')")" ]] || auto_area=""
+      if [[ -n "$auto_area" ]]; then
+        area="$auto_area"
+        cmds=("$auto_area" "${cmds[@]}")
+        log "area check added by the driver (changed test areas): $auto_area"
+      fi
+    fi
   fi
   resolve_check_jobs
   tree=""
@@ -2958,11 +2984,14 @@ run_checks() { # label [commands-json] → $RUN/<label>.checks.json; 명령 문�
     tree="$after"
   done
   if [[ -n "$results" ]]; then
-    jq -n "[]$results" "${result_args[@]}" >"$RUN/$label.checks.json"
+    # 러너가 넣은 영역 검사는 출처를 남긴다(#1231).
+    jq -n --arg rs_auto "$auto_area" "[]$results | map(if \$rs_auto != \"\" and .command == \$rs_auto then . + {source:\"changed_test_areas\"} else . end)" \
+      "${result_args[@]}" >"$RUN/$label.checks.json"
   else
     printf '[]\n' >"$RUN/$label.checks.json"
   fi
-  state_filter='.last_checks = $l | .checks_left_to_ci = ($lc | split("\n") | map(select(length > 0)))' state_args=(--arg l "$label" --arg lc "$left")
+  state_filter='.last_checks = $l | .checks_left_to_ci = ($lc | split("\n") | map(select(length > 0))) | .auto_area_check = $aa'
+  state_args=(--arg l "$label" --arg lc "$left" --arg aa "$auto_area")
   if [[ -n "$passes" ]]; then
     state_filter=".check_passes = ((.check_passes // [])$passes | unique) | $state_filter"
     state_args+=("${pass_args[@]}")
@@ -3577,7 +3606,7 @@ final_gate() { # → 통과(또는 넓은 검사 없음)면 0, 실패면 finding
 # publish 프롬프트에 싣는 검사: 드라이버가 실제로 돌린 것과 원격 CI에 맡긴 것을 나눈다(#557).
 checks_ran_text() {
   state 'if .policy.final_gate == "remote_ci" then (.checks_left_to_ci // []) as $left
-      | "Checks the driver ran: " + (.checks - $left | join(" ; "))
+      | "Checks the driver ran: " + ([.auto_area_check // "" | select(length > 0)] + (.checks - $left) | join(" ; "))
       + (if ($left | length) > 0 then "\nChecks left to remote CI: " + ($left | join(" ; ")) else "" end)
       + (if (.final_checks // [] | length) > 0 then "\nFinal checks left to remote CI: " + (.final_checks | join(" ; ")) else "" end)
     else "Checks the driver ran: " + (.checks + (.final_checks // []) | join(" ; ")) end'

@@ -46,7 +46,7 @@ all_areas() {
 }
 
 # 바뀐 파일 하나를 다루는 영역: 경로를 그대로 언급하는 영역 파일, 없으면 상위 폴더를 언급하는 영역 파일.
-areas_for_file() {
+areas_for_file() { # file [이미 거친 보드 모듈 목록]
   local file="$1" probe="$1" hits hit n
   case "$file" in
     tests/lib.sh | tests/run.sh | tests/lib-repo-template.sh | scripts/lib.sh) all_areas; return ;; # lib-repo-template.sh: lib.sh·run.sh가 source
@@ -70,10 +70,29 @@ areas_for_file() {
       done <<<"$hits"
       return
     fi
+    # 보드 모듈은 폴더를 언급하는 영역이 수십 개라 폴더로 넓히지 않고, import하는 모듈의 영역으로 잇는다(#1231).
+    case "$file" in scripts/board/*.py) module_areas "$file" "${2:-}"; return ;; esac
     probe="${probe%/*}"
     # 최상위 폴더(scripts/, skills/ ...)만 남으면 모든 영역에 걸리므로 멈춘다
     [[ "$probe" == */* ]] || break
   done
+  printf 'run.sh: 이 파일을 다루는 영역이 없음 — PR 전 전체 실행으로 확인: %s\n' "$file" >&2
+}
+
+# 언급하는 영역이 없는 보드 Python 모듈: 같은 폴더에서 그 모듈을 import(없으면 이름으로 실행)하는 파일의 영역. 없으면 경고만 낸다.
+module_areas() { # file 거친 목록(공백 구분)
+  local file="$1" seen=" ${2:-} $1 " name importers importer found=""
+  name="${file##*/}"
+  name="${name%.py}"
+  importers="$(cd "$ROOT" && grep -lE "^[[:space:]]*(from[[:space:]]+${name}[[:space:]]+import|import[[:space:]]+([^#]*,[[:space:]]*)?${name}([[:space:],]|\$))" "${file%/*}"/*.py 2>/dev/null || true)"
+  # import하는 쪽이 없으면 그 파일 이름을 적어 실행하는 같은 폴더의 파일로 잇는다.
+  [[ -n "$importers" ]] || importers="$(cd "$ROOT" && find "${file%/*}" -maxdepth 1 -type f ! -path "$file" -exec grep -lF -- "$name.py" {} + 2>/dev/null | sort || true)"
+  while IFS= read -r importer; do
+    [[ -n "$importer" && "$seen" != *" $importer "* ]] || continue
+    found+="$(areas_for_file "$importer" "$seen" 2>/dev/null)"$'\n'
+  done <<<"$importers"
+  found="$(printf '%s' "$found" | grep -v '^$' || true)"
+  if [[ -n "$found" ]]; then printf '%s\n' "$found"; return 0; fi
   printf 'run.sh: 이 파일을 다루는 영역이 없음 — PR 전 전체 실행으로 확인: %s\n' "$file" >&2
 }
 

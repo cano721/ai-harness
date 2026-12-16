@@ -38,6 +38,7 @@ changed_run() { # scenario ci(yes|no) check extra → $GATE_LOG에 tests/run.sh 
   gate_repo "$1" pr-only "$2"
   mkdir -p "$DRIVER_REPO/tests"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q\n' "$GATE_LOG" >"$DRIVER_REPO/tests/run.sh"
+  printf 'true\n' >"$DRIVER_REPO/tests/gone.sh"
   git -C "$DRIVER_REPO" add tests && git -C "$DRIVER_REPO" commit -qm "fake test runner"
   FAKE_CHECK="$3" FAKE_EXTRA_CHECK="$4" driver start --runtime codex --request "add feature"
   say_in_claude "승인"
@@ -59,5 +60,22 @@ changed_run gate_changed_only yes 'bash tests/run.sh --changed' ''
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a remote-CI run with only --changed finishes"
 assert_eq "--changed" "$(sort -u "$GATE_LOG")" "--changed runs locally when no named-area check would run"
 pass "--changed still runs locally without remote CI or without a named-area check"
+
+# Brief에 영역 이름 검사가 없어도, 이번 변경에 영역 파일(tests/<영역>.sh)이 있으면 러너가 그 영역 검사를 만들어 로컬에서 돌리고
+# --changed는 원격 CI에 맡긴다. 공용 헬퍼(run·lib·lib-*)·하위 폴더·지운 영역은 영역 이름으로 쓰지 않는다. (#1231)
+export FAKE_DELIVER_SH='echo v1 >feature.txt; mkdir -p tests/fixtures; touch tests/{foo,bar,lib,lib-x}.sh tests/fixtures/deep.sh; rm -f tests/gone.sh'
+changed_run bc_gate_auto_area yes 'bash tests/run.sh --changed' ''
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a remote-CI run whose brief has only --changed finishes"
+assert_eq "bar foo" "$(sort -u "$GATE_LOG")" "the driver runs the changed test areas instead of --changed"
+assert_contains "$(<"$(run_dir)/progress.log")" "area check added by the driver (changed test areas): bash tests/run.sh bar foo" "the added check is logged with its origin"
+assert_eq "bash tests/run.sh bar foo|true|remote_ci" "$(jq -r '[.[] | select(.source == "changed_test_areas") | .command, (.exit == 0)] + [.[] | select(.skipped == "remote_ci") | .skipped] | map(tostring) | join("|")' "$(find "$(run_dir)" -name 'review-0.checks.json')")" "checks.json records the added check and the deferred --changed"
+GATE_PUBLISH="$(<"$FAKE_LOG.publish.prompt")"
+assert_eq "Checks the driver ran: bash tests/run.sh bar foo" "$(grep '^Checks the driver ran:' <<<"$GATE_PUBLISH")" "publish lists the added area check as run"
+assert_contains "$GATE_PUBLISH" "Checks left to remote CI: bash tests/run.sh --changed" "publish names the deferred --changed"
+changed_run bc_gate_auto_local no 'bash tests/run.sh --changed' ''
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a local-gate run with changed test areas finishes"
+assert_eq "--changed" "$(sort -u "$GATE_LOG")" "the local final gate keeps --changed and adds no area check"
+unset FAKE_DELIVER_SH
+pass "remote CI final gate: the driver runs the changed test areas and leaves --changed to remote CI"
 
 finish_tests

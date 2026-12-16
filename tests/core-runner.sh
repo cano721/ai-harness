@@ -390,6 +390,42 @@ assert_eq "# 선택: design-references init-native-design" "$(tail -n 1 <<<"$rea
 [[ "$(<"$TEST_TMP/real.err")" != *"영역이 없음"* ]] || fail "meta files must not warn about unmapped files: $(<"$TEST_TMP/real.err")"
 pass "a design Skill + CHANGELOG change stays within design and init"
 
+# 보드 Python 모듈은 언급하는 영역이 없어도 보드 영역 전체로 넓히지 않는다. 그 모듈을 import하는 파일의 영역을 고르고,
+# import하는 쪽도 없으면 영역 없음으로 경고한다. 폴더 경로를 소스에 이어 적으면 core-runner가 걸리므로 나눠 적는다. (#1231)
+MOD_FIXTURE="$TEST_TMP/changed-module"
+mod_dir="scripts/boa""rd"
+mkdir -p "$MOD_FIXTURE/tests" "$MOD_FIXTURE/$mod_dir"
+cp "$ROOT/tests/run.sh" "$MOD_FIXTURE/tests/run.sh"
+printf '# %s/server.py\n' "$mod_dir" >"$MOD_FIXTURE/tests/alpha.sh"
+printf '# %s/named.py\n' "$mod_dir" >"$MOD_FIXTURE/tests/beta.sh"
+printf '# %s/board.sh\n' "$mod_dir" >"$MOD_FIXTURE/tests/gamma.sh"
+printf 'import json\nimport middle as m  # noqa\n' >"$MOD_FIXTURE/$mod_dir/server.py"
+printf 'def f():\n    from leaf import x\n' >"$MOD_FIXTURE/$mod_dir/middle.py"
+printf 'import middle\nimport os, leaf\n' >"$MOD_FIXTURE/$mod_dir/leaf.py"
+printf 'x = 1\n' >"$MOD_FIXTURE/$mod_dir/named.py"
+printf 'x = "import orphan"\n' >"$MOD_FIXTURE/$mod_dir/orphan.py"
+printf 'x = 1\n' >"$MOD_FIXTURE/$mod_dir/tool-icon.py"
+printf 'python3 tool-icon.py\n' >"$MOD_FIXTURE/$mod_dir/board.sh"
+git -C "$MOD_FIXTURE" init -q
+git -C "$MOD_FIXTURE" config user.email test@example.com
+git -C "$MOD_FIXTURE" config user.name test
+git -C "$MOD_FIXTURE" add -A
+git -C "$MOD_FIXTURE" commit -q -m baseline
+mod_explain() { # module → --explain 출력
+  git -C "$MOD_FIXTURE" checkout -q -- .
+  printf 'y = 2\n' >>"$MOD_FIXTURE/$mod_dir/$1.py"
+  HM_TEST_BASE=HEAD bash "$MOD_FIXTURE/tests/run.sh" --changed --explain 2>"$TEST_TMP/mod.err"
+}
+assert_eq "# 선택: alpha" "$(mod_explain middle | tail -n 1)" "an unmentioned module selects the areas of the module that imports it"
+assert_eq "# 선택: alpha" "$(mod_explain leaf | tail -n 1)" "importers are followed through unmentioned modules and import cycles end"
+assert_eq "# 선택: beta" "$(mod_explain named | tail -n 1)" "a mentioned module selects only the areas that mention it"
+assert_eq "# 선택: gamma" "$(mod_explain tool-icon | tail -n 1)" "a script nobody imports selects the areas of the file that runs it"
+mod_out="$(mod_explain orphan)"
+assert_eq "# 선택: (없음)" "$(tail -n 1 <<<"$mod_out")" "a module nobody imports selects no area"
+assert_contains "$mod_out" "$mod_dir/orphan.py -> 영역 없음" "explain reports the module without areas"
+assert_contains "$(<"$TEST_TMP/mod.err")" "이 파일을 다루는 영역이 없음" "a module without areas still warns"
+pass "--changed maps board modules through their importers instead of the whole folder"
+
 # 무인 러너(issue-auto·harvest·sync·autofix·auto-merge)가 export한 재귀·무인 표시가 영역에 새면
 # 운영 가드가 테스트 픽스처 안에서 켜져 automation·autofix·workflow-merge 등이 늘 실패한다.
 # 하네스는 시작할 때 이 변수를 비우고, 블록이 직접 준 값은 자식에게 그대로 전달돼야 한다. (#805)
