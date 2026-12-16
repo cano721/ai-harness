@@ -128,6 +128,8 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   CI_RERUN_MAX="$(int_env HM_ISSUE_AUTO_CI_RERUN_MAX 1)"
   CI_RERUN_WAIT_MIN="$(int_env HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES 30)"
   CI_RERUN_POLL_SEC="${HM_ISSUE_AUTO_CI_RERUN_POLL_SEC:-30}"
+  # 실패한 GitHub 쓰기 재시도(#1221): 항목당 시도 횟수 상한(이 횟수만큼 실패하면 포기하고 pending_write_gave_up).
+  WRITE_RETRY_MAX="$(int_env HM_ISSUE_AUTO_WRITE_RETRY_MAX 5)"
   [[ "$CI_RERUN_POLL_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] || CI_RERUN_POLL_SEC=30
 }
 derive_limits
@@ -320,32 +322,107 @@ source_info() {
 }
 source_error_json() { jq -cn --arg e "$SRC_ERR" '{reason:"invalid_config", error:$e}'; }
 
-# 상태 라벨 쓰기는 실패해도 처리를 막지 않는다(처리 기록이 중복 방지의 기준이다). 실패만 기록한다.
+# 상태 라벨 쓰기는 실패해도 처리를 막지 않는다(처리 기록이 중복 방지의 기준이다). 실패는 이벤트로 남기고, 기록이 있으면
+# pending_writes에 적어 다음 회차 앞부분(retry_pending_writes)이 다시 쓴다(#1221).
+# 쓰기 한 번: $1=repo $2=op(label|clear_label|close|comment) $3=id $4=state|본문 → 실패면 1, WRITE_ERR에 메시지 300자.
+# 지원하지 않는 출처(어댑터 exit 5)의 라벨 떼기(command)·닫기(Jira·command)는 성공으로 본다.
+WRITE_ERR=""
+write_op() {
+  local rc=0 file=""
+  WRITE_ERR=""
+  case "$2" in
+    label) WRITE_ERR="$(src "$1" set_state "$3" "$4" 2>&1 >/dev/null)" || rc=$? ;;
+    clear_label) WRITE_ERR="$(src "$1" clear_state "$3" "$4" 2>&1 >/dev/null)" || rc=$?; (( rc != 5 )) || rc=0 ;;
+    close) WRITE_ERR="$(src "$1" close "$3" 2>&1 >/dev/null)" || rc=$?; (( rc != 5 )) || rc=0 ;;
+    comment)
+      mkdir -p "$PENDING_DIR"
+      file="$PENDING_DIR/comment-$$-$RANDOM.md"
+      printf '%s\n' "$4" >"$file"
+      WRITE_ERR="$(src "$1" comment "$3" "$file" 2>&1 >/dev/null)" || rc=$?
+      find "$file" -delete 2>/dev/null || true
+      ;;
+    *) WRITE_ERR="unknown op: $2"; rc=1 ;;
+  esac
+  WRITE_ERR="${WRITE_ERR:0:300}"
+  (( rc == 0 ))
+}
+# 남은 쓰기 추가: $1=key $2=op $3=state|본문 $4=오류. 기록이 없는 키는 건너뛴다(이벤트만 남는다).
+# label은 기록당 하나(최신이 대체), clear_label은 state별, close는 하나, comment는 본문별로 둔다.
+pending_add() {
+  [[ -n "$1" ]] || return 0
+  state_update 'if (.issues[$k] | type) != "object" then . else
+      .issues[$k].pending_writes = (((.issues[$k].pending_writes // []) | map(select(
+          if $op == "label" or $op == "close" then .op != $op
+          elif $op == "comment" then (.op == "comment" and .body == $v) | not
+          else (.op == $op and .state == $v) | not end)))
+        + [{op:$op, at:$now, attempts:1, error:$e} + (if $op == "comment" then {body:$v} elif $op == "close" then {} else {state:$v} end)])
+    end' --arg k "$1" --arg op "$2" --arg v "$3" --arg e "$4" || true
+}
 set_label() { # $1=project $2=repo $3=key $4=id $5=state
-  local err=""
-  err="$(src "$2" set_state "$4" "$5" 2>&1 >/dev/null)" \
-    || log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "${err:0:300}" '{state:$s,error:$e}')"
+  write_op "$2" label "$4" "$5" && return 0
+  log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "$WRITE_ERR" '{state:$s,error:$e}')"
+  pending_add "$3" label "$5" "$WRITE_ERR"
 }
-# 상태 라벨 떼기(#1144, 닫힌 이슈 포함)도 같은 관례다. 지원하지 않는 출처(어댑터 exit 5: command)는 조용히 넘긴다.
+# 상태 라벨 떼기(#1144, 닫힌 이슈 포함)도 같은 관례다.
 clear_label() { # $1=project $2=repo $3=key $4=id $5=state
-  local err="" rc=0
-  err="$(src "$2" clear_state "$4" "$5" 2>&1 >/dev/null)" || rc=$?
-  (( rc == 0 || rc == 5 )) || log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "${err:0:300}" '{state:$s,error:$e}')"
+  write_op "$2" clear_label "$4" "$5" && return 0
+  log_event "$1" label_error "$3" "$(jq -cn --arg s "$5" --arg e "$WRITE_ERR" '{state:$s,error:$e}')"
+  pending_add "$3" clear_label "$5" "$WRITE_ERR"
 }
-# 이슈 닫기도 같은 관례다. 닫기를 지원하지 않는 출처(어댑터 exit 5: Jira·command)는 done 라벨만 남긴다.
+# 이슈 닫기도 같은 관례다. 닫기를 지원하지 않는 출처는 done 라벨만 남긴다.
 close_issue() { # $1=project $2=repo $3=key $4=id
-  local err="" rc=0
-  err="$(src "$2" close "$4" 2>&1 >/dev/null)" || rc=$?
-  (( rc == 0 || rc == 5 )) || log_event "$1" close_error "$3" "$(jq -cn --arg e "${err:0:300}" '{error:$e}')"
+  write_op "$2" close "$4" "" && return 0
+  log_event "$1" close_error "$3" "$(jq -cn --arg e "$WRITE_ERR" '{error:$e}')"
+  pending_add "$3" close "" "$WRITE_ERR"
 }
 post_comment() { # $1=project $2=repo $3=key $4=id $5=본문
-  local file="" err=""
-  mkdir -p "$PENDING_DIR"
-  file="$PENDING_DIR/comment-$$-$RANDOM.md"
-  printf '%s\n' "$5" >"$file"
-  err="$(src "$2" comment "$4" "$file" 2>&1 >/dev/null)" \
-    || log_event "$1" comment_error "$3" "$(jq -cn --arg e "${err:0:300}" '{error:$e}')"
-  find "$file" -delete 2>/dev/null || true
+  write_op "$2" comment "$4" "$5" && return 0
+  log_event "$1" comment_error "$3" "$(jq -cn --arg e "$WRITE_ERR" '{error:$e}')"
+  pending_add "$3" comment "$5" "$WRITE_ERR"
+}
+# 남은 쓰기 다시 시도(#1221): tick·sync 앞부분에서 부른다. 저장소는 기록의 project로 rows에서 찾고, 못 찾으면 시도 횟수를 늘리지 않고 건너뛴다.
+# 라벨은 그 시점 기록 status를 따른다(상태 라벨 이름이면 그대로, merge-queued·verifying은 pr-open, 그 밖은 항목의 state).
+# 성공한 항목은 lock 안에서 최신 상태를 다시 읽어 op·at·state·body가 같은 것만 지운다 — 같은 회차에 worker가 붙인 항목을 잃지 않는다.
+# 코멘트는 성공했을 때만 지우므로 다시 시도해도 한 번만 달린다. 실패하면 attempts+1, 상한(WRITE_RETRY_MAX) 이상이면 지우고 pending_write_gave_up.
+PENDING_MATCH='(.op == $op and .at == $at and (.state // "") == $s and (.body // "") == $b)'
+retry_pending_writes() { # $1=허용 저장소 rows
+  local rows="$1" key="" project="" id="" status="" repo="" w="" op="" at="" st="" body="" val="" n=0
+  while IFS=$'\037' read -r key project id status; do
+    [[ -n "$key" ]] || continue
+    repo="$(jq -r --arg p "$project" 'select(.project == $p) | .repo' <<<"$rows" | head -n 1)"
+    [[ -n "$repo" ]] || continue
+    while IFS= read -r w; do
+      [[ -n "$w" ]] || continue
+      IFS=$'\037' read -r op at st n <<<"$(jq -r '[(.op // ""), (.at // ""), (.state // ""), ((.attempts // 0) | tostring)] | join("\u001f")' <<<"$w")"
+      body=""
+      [[ "$op" != comment ]] || body="$(jq -r '.body // ""' <<<"$w")"
+      val="$st"
+      if [[ "$op" == label ]]; then
+        case "$status" in
+          queued|working|pr-open|done|needs-info|needs-decision|needs-review|failed) val="$status" ;;
+          merge-queued|verifying) val="pr-open" ;;
+        esac
+      fi
+      [[ "$op" != comment ]] || val="$body"
+      if write_op "$repo" "$op" "$id" "$val"; then
+        state_update '.issues[$k].pending_writes |= ((. // []) | map(select('"$PENDING_MATCH"' | not)))' \
+          --arg k "$key" --arg op "$op" --arg at "$at" --arg s "$st" --arg b "$body" || true
+        continue
+      fi
+      [[ "$n" =~ ^[0-9]+$ ]] || n=0
+      n=$(( n + 1 ))
+      if (( n >= WRITE_RETRY_MAX )); then
+        state_update '.issues[$k].pending_writes |= ((. // []) | map(select('"$PENDING_MATCH"' | not)))' \
+          --arg k "$key" --arg op "$op" --arg at "$at" --arg s "$st" --arg b "$body" || true
+        log_event "$project" pending_write_gave_up "$key" "$(jq -cn --arg op "$op" --arg s "$st" --argjson n "$n" --arg e "$WRITE_ERR" \
+          '{op:$op, attempts:$n, error:$e} + (if $s == "" then {} else {state:$s} end)')"
+      else
+        state_update '.issues[$k].pending_writes |= ((. // []) | map(if '"$PENDING_MATCH"' then .attempts = $n | .error = $e else . end))' \
+          --arg k "$key" --arg op "$op" --arg at "$at" --arg s "$st" --arg b "$body" --argjson n "$n" --arg e "$WRITE_ERR" || true
+      fi
+    done <<<"$(state_q -c --arg k "$key" '(.issues[$k].pending_writes // []) | .[]? | objects')"
+  done <<<"$(state_q -r '.issues // {} | to_entries[] | select((.value | type) == "object" and ((.value.pending_writes // []) | length) > 0)
+    | [.key, (.value.project // ""), ((.value.id // "") | tostring), (.value.status // "")] | join("\u001f")')"
 }
 
 # ── 대상 판정(메타데이터만) ─────────────────────────────────────────────────────
@@ -1943,6 +2020,7 @@ tick_begin() { # tick·sync 공통: 가드·허용 저장소·tick lock·last_ti
 command_sync() {
   tick_begin || return 0
   reap_runs
+  retry_pending_writes "$TICK_ROWS"
   sync_records "$TICK_ROWS"
   check_duplicates "$TICK_ROWS"
   sync_labeled "$TICK_ROWS"
@@ -1953,6 +2031,7 @@ command_tick() {
   tick_begin || return 0
   reap_runs
   rows="$TICK_ROWS"
+  retry_pending_writes "$rows"
   # 관문 충돌 해결 worker(#1151)는 LLM 런을 띄우는 이 회차의 동기화에서만 띄운다(sync 명령은 LLM 없음).
   LLM_TICK=1
   sync_records "$rows"
