@@ -39,7 +39,7 @@ finish() {
     --slurpfile qhidden "$h/queue_hidden.json" \
     '{generated_at: $gen, window_days: $days, quiet_runs: $quiet[0], queue_hidden: $qhidden[0], items: ((add | map(
        .section = (if .kind == "runner" then "work" else "harness" end)
-       | .id = "\(.kind)|\(.project)|\(.at)"
+       | .id = (if .kind == "sync" and (.reason_key // "") != "" then "\(.kind)|\(.project)|\(.reason_key)" else "\(.kind)|\(.project)|\(.at)" end)
        | .actions = ([ (select(.state == "queued" and (.kind | startswith("harvest"))) | "harvest_now"),
                        (select(.state == "needs_human" and .repo != null) | "open_agent") ])
        | .cause = (if .state == "needs_human" and ((.detail // "") | test("whitelist|화이트리스트|HTTP 403|원격에 접근할 수 없|PR 생성 사전 점검 실패|PR을 열 수 없")) then "remote_blocked" else (.cause // null) end)))

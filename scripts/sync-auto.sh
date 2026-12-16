@@ -91,8 +91,11 @@ command_outdated() {
   [[ -n "$plugin" ]] || return 0
   local seen=$'\n'
   while IFS= read -r dir; do
+    # 무인 작업 clone(autofix·issue-auto·harvest)은 원격 origin이어도 원본이 아니다 — 같은 프로젝트의 원본을 고른다(#1213).
+    ! hm_auto_clone_key "$dir" >/dev/null || continue
     repo="$(main_checkout "$dir")"
     [[ -n "$repo" && "$seen" != *$'\n'"$(hm_nfc "$repo")"$'\n'* ]] || continue
+    ! hm_auto_clone_key "$repo" >/dev/null || continue
     seen+="$(hm_nfc "$repo")"$'\n'
     f="$fetch"
     [[ -n "$f" ]] || fetch_due "$repo" || f="--no-fetch"
@@ -122,8 +125,11 @@ command_repos() {
     esac
   done
   while IFS= read -r dir; do
+    # 무인 작업 clone(autofix·issue-auto·harvest)은 원격 origin이어도 원본이 아니다 — 같은 프로젝트의 원본을 고른다(#1213).
+    ! hm_auto_clone_key "$dir" >/dev/null || continue
     repo="$(main_checkout "$dir")"
     [[ -n "$repo" && "$seen" != *$'\n'"$(hm_nfc "$repo")"$'\n'* ]] || continue
+    ! hm_auto_clone_key "$repo" >/dev/null || continue
     seen+="$(hm_nfc "$repo")"$'\n'
     base="$(hm_resolve_base "$repo" --no-fetch)"
     manifest="$(git -C "$repo" show "$base:.ai-harness/harness.json" 2>/dev/null | jq -c . 2>/dev/null)" || continue

@@ -665,6 +665,11 @@ maybe_sync_run() {
       log_skip "$project" "sync-$plugin" busy
       return 0
     fi
+    # 사용량 한도 휴지 중이면 리셋 전에 띄워도 같은 이유로 실패한다(#1213). 한도는 모든 프로젝트가 같이 쓴다.
+    if hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}"; then
+      log_skip "$project" "sync-$plugin" usage_backoff
+      return 0
+    fi
     agent="$(resolve_agent)"
     # Codex 샌드박스는 .git이 읽기 전용이라 브랜치·커밋·PR까지 갈 수 없다.
     if [[ "$agent" != "claude" ]]; then
@@ -957,7 +962,9 @@ command_run() {
   if [[ "$scope" == "sync" ]]; then
     mkdir -p "$SYNC_DIR"
     jq -cn --arg plugin "${batch_id#sync-}" --arg at "$(now_iso)" --arg result "$result" --argjson fails "$fails" \
-      '{plugin:$plugin,at:$at,result:$result,fails:$fails,auth_checked:true}' >"$(sync_marker "$project")" 2>/dev/null || true
+      --arg reason "$([[ "$result" == "failed" ]] && printf '%s' "$fail_reason")" \
+      '{plugin:$plugin,at:$at,result:$result,fails:$fails,auth_checked:true} + (if $reason != "" then {reason:$reason} else {} end)' \
+      >"$(sync_marker "$project")" 2>/dev/null || true
   fi
   append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$project" --arg batch "$(batch_key "$batch_id")" \
     --arg scope "$scope" --arg result "$result" --argjson exit_code "$exit_code" \
