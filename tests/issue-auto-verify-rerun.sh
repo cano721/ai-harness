@@ -141,4 +141,110 @@ assert_contains "$(sed -n '/issue-auto-target-ci-rerun/,$p' "$ROOT/docs/automati
 assert_contains "$(cat "$ROOT/docs/configuration.md")" "HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX" "V6 configuration.md lists the key"
 pass "docs describe the post-merge target_ci rerun (#1184)"
 
+# ── 환경 미배정(runner 미할당 cancelled) 구분 재실행(#1218) ──
+# 미배정 job(cancelled·runner_name 없음) + 그 뒤 시작한 집계 job(test) 실패는 코드 실패가 아니다 — 별도 상한·간격으로 다시 돌리고, 소진되면 기준 브랜치 CI로 대체한다.
+IA_JOBS_ENV='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"macos (2)","conclusion":"cancelled","runner_name":"","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"success","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"docs","conclusion":"skipped","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:00:01Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_JOBS_ASSIGNED='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":"GitHub Actions 7","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"success","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_JOBS_NOUNASSIGNED='{"jobs":[
+  {"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_RUNS_CANCELLED='[{"databaseId":11,"status":"completed","conclusion":"cancelled"},{"databaseId":12,"status":"completed","conclusion":"success"}]'
+ia_env_ci() { # $1=run 목록 JSON(처음·재실행 뒤 모두 같다) $2=jobs JSON
+  printf '%s\n' "$1" >"$IA_STUB/ci-runs.json"; printf '%s\n' "$1" >"$IA_STUB/ci-runs-after.json"
+  printf '%s\n' "$2" >"$IA_STUB/ci-api-jobs.json"
+}
+ia_envrec() { ia_rec "$1" '| "\(.status)|\(.post_merge.target_ci.status)|\(.post_merge.target_ci.env_reruns // 0)|\(.post_merge.target_ci.reruns // 0)"'; }
+
+# V7. 환경 미배정 실패(run 결론 failure·cancelled 모두)는 첫 tick에 env rerun — target_ci_failed 아님, env_rerunning 기록.
+n=407
+for concl in failure cancelled; do
+  ia_merged "$n" 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=0'
+  runs="$IA_RUNS_FAILED"; [[ "$concl" == failure ]] || runs="$IA_RUNS_CANCELLED"
+  ia_env_ci "$runs" "$IA_JOBS_ENV"
+  ia run >/dev/null 2>&1
+  assert_contains "$(cat "$IA_STUB/gh.log")" "run rerun 11 --failed" "V7($concl) env rerun calls gh run rerun 11 --failed"
+  assert_contains "$(cat "$IA_STUB/gh.log")" "actions/runs/11/jobs" "V7($concl) jobs of run 11 are looked up"
+  assert_eq "verifying|env_rerunning|1|0" "$(ia_envrec "$n")" "V7($concl) record is env_rerunning with env_reruns 1 and reruns 0"
+  assert_eq '["harness:pr-open"]' "$(ia_labels "$n")" "V7($concl) label is not failed"
+  assert_eq 1 "$(ia_ev_count target_ci_env_rerun_started)" "V7($concl) target_ci_env_rerun_started event"
+  assert_eq 0 "$(ia_ev_count post_merge_failed)" "V7($concl) no post_merge_failed"
+  assert_eq 1 "$(ia_reruns)" "V7($concl) exactly one rerun"
+  n=$((n + 1))
+done
+pass "issue-auto reruns unassigned-runner CI failures as env reruns instead of code failures (#1218)"
+
+# V8. 코드 재실행 상한 0이어도 env rerun은 별도 상한(2)까지 돈다(reruns 미증가). 간격 안이면 다음 tick에 다시 하지 않는다.
+ia_merged 409 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0' 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2' 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=0'
+ia_env_ci "$IA_RUNS_FAILED" "$IA_JOBS_ENV"
+ia run >/dev/null 2>&1
+ia run >/dev/null 2>&1
+assert_eq "verifying|env_rerunning|2|0" "$(ia_envrec 409)" "V8 two env reruns, reruns stays 0"
+assert_eq 2 "$(ia_reruns)" "V8 two reruns after two ticks"
+ia run >/dev/null 2>&1
+assert_eq "2|verifying" "$(ia_reruns)|$(ia_rec 409 .status)" "V8 no third env rerun, still verifying within the wait"
+assert_eq 2 "$(ia_ev_count target_ci_env_rerun_started)" "V8 two target_ci_env_rerun_started events"
+ia_merged 410 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15'
+ia_env_ci "$IA_RUNS_FAILED" "$IA_JOBS_ENV"
+ia run >/dev/null 2>&1
+ia run >/dev/null 2>&1
+assert_eq "verifying|env_rerunning|1|0" "$(ia_envrec 410)" "V8 interval 15: still one env rerun on the next tick"
+assert_eq "1|[\"harness:pr-open\"]" "$(ia_reruns)|$(ia_labels 410)" "V8 interval 15: no second rerun, not failed"
+pass "issue-auto limits env reruns separately and waits the interval between them (#1218)"
+
+# V9. env rerun 소진 뒤 여전히 미배정뿐: 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체. 조상이 아닌 headSha 통과는 대체하지 않는다.
+echo substitute >"$IA_VER/substitute.txt"; git -C "$IA_VER" add -A; git -C "$IA_VER" commit -qm "after merge"
+IA_AFTER="$(git -C "$IA_VER" rev-parse HEAD)"
+git -C "$IA_VER" push -q origin HEAD:refs/heads/develop 2>/dev/null
+IA_BEFORE="$(git -C "$IA_VER" rev-parse "$IA_MC^")"
+ia_merged 411 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=0'
+ia_env_ci "$IA_RUNS_FAILED" "$IA_JOBS_ENV"
+jq -cn --arg h "$IA_AFTER" '[{databaseId:99, headSha:$h, status:"completed", conclusion:"success"}]' >"$IA_STUB/base-ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq '["harness:done"]|done|0' "$(ia_labels 411)|$(ia_rec 411 .status)|$(ia_reruns)" "V9 substitute passes → done without rerun"
+assert_eq "passed|substitute|99|$IA_AFTER" "$(ia_rec 411 '.post_merge.target_ci | "\(.status)|\(.reported)|\(.substitute_run)|\(.substitute_sha)"')" "V9 record carries the substitute run"
+full="$(ia_full_comment)"
+assert_contains "$full" "환경 미배정" "V9 comment says env unassigned"
+assert_contains "$full" "run 99" "V9 comment names run 99"
+ia_merged 412 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=0'
+ia_env_ci "$IA_RUNS_FAILED" "$IA_JOBS_ENV"
+jq -cn --arg h "$IA_BEFORE" '[{databaseId:98, headSha:$h, status:"completed", conclusion:"success"}]' >"$IA_STUB/base-ci-runs.json"
+ia run >/dev/null 2>&1
+assert_eq "verifying|[\"harness:pr-open\"]" "$(ia_rec 412 .status)|$(ia_labels 412)" "V9 non-ancestor headSha is not a substitute (waits)"
+ia_gate_conf 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=0' 'HM_ISSUE_VERIFY_WAIT_MINUTES=0'
+ia run >/dev/null 2>&1
+assert_eq '["harness:failed"]|target_ci_failed' "$(ia_labels 412)|$(ia_fail_reason 412)" "V9 non-ancestor substitute after the wait → target_ci_failed"
+assert_contains "$(ia_full_comment)" "HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX" "V9 failure comment names the env rerun limit key"
+pass "issue-auto substitutes a base-branch CI run containing the merge commit for unassigned-runner failures (#1218)"
+
+# V10. runner가 배정된 cancelled·미배정 job 없는 실패는 기존 코드 실패 경로(HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX)다.
+n=413
+for jobs in "$IA_JOBS_ASSIGNED" "$IA_JOBS_NOUNASSIGNED"; do
+  ia_merged "$n" 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=0'
+  ia_env_ci "$IA_RUNS_FAILED" "$jobs"
+  ia run >/dev/null 2>&1
+  assert_eq "verifying|rerunning|0|1" "$(ia_envrec "$n")" "V10($n) code failure uses the code rerun path"
+  assert_eq 0 "$(ia_ev_count target_ci_env_rerun_started)" "V10($n) no env rerun event"
+  ia run >/dev/null 2>&1
+  assert_eq '["harness:failed"]|target_ci_failed' "$(ia_labels "$n")|$(ia_fail_reason "$n")" "V10($n) second failure → target_ci_failed"
+  assert_contains "$(ia_full_comment)" "HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX" "V10($n) comment names the code rerun limit key"
+  n=$((n + 1))
+done
+pass "issue-auto keeps assigned-runner failures on the code failure path (#1218)"
+
+# V11. 문서
+for f in automation configuration; do
+  for k in HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN; do
+    assert_contains "$(cat "$ROOT/docs/$f.md")" "$k" "V11 $f.md documents $k"
+  done
+done
+pass "docs describe the env rerun keys (#1218)"
+
 finish_tests

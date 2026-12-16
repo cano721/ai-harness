@@ -21,6 +21,9 @@
 #   done | failed(+실패 단계·되돌리기 안내 코멘트)로 끝낸다. 자동 되돌림은 하지 않는다. 사람 리뷰 경로(needs-review → MERGED)는 바로 done이다.
 #   target_ci가 실패하면 병합 커밋의 실패 job만 다시 실행(gh run rerun --failed, 병합 커밋당 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX 기본 1회, #1184)하고
 #   결과는 다음 tick이 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 target_ci_failed(+다시 실행 횟수·실패 job 이름)다.
+#   실패가 runner 미배정 cancelled job(runner_name 없음)과 그 뒤 실패한 집계 job뿐이면 환경 미배정으로 보고(#1218) 따로
+#   HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX(기본 2)회, HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN(기본 15분) 간격(tick 단위)으로 다시 돌린다.
+#   그래도 환경 미배정뿐이면 병합 커밋을 조상으로 둔 기준 브랜치의 뒤이은 CI 통과를 대체 근거로 통과 처리한다.
 # done이 되면 이슈도 닫는다(어댑터 close, GitHub만) — 기준 브랜치가 기본 브랜치가 아니면 PR 본문의 Closes #N이 닫지 않는다(#838).
 # 큐 기록 없이 pr-open·needs-review 라벨만 남은 GitHub 이슈(수동 러너)도 병합된 PR 본문의 Closes #N으로 찾아 done + 닫기 한다.
 # PR 동기화(sync)는 LLM이 필요 없어 backfill-due가 한도 휴지와 상관없이 매 회차 부른다.
@@ -791,6 +794,8 @@ AM_PENDING_DIR="$HM_DATA_DIR/auto-merge/pending"
 VERIFY_CI_GRACE_MIN="$(int_env HM_ISSUE_VERIFY_CI_GRACE_MINUTES 10)"
 VERIFY_WAIT_MIN="$(int_env HM_ISSUE_VERIFY_WAIT_MINUTES 60)"
 TARGET_CI_RERUN_MAX="$(int_env HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX 1)"
+TARGET_CI_ENV_RERUN_MAX="$(int_env HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX 2)"
+TARGET_CI_ENV_RERUN_INTERVAL_MIN="$(int_env HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN 15)"
 SMOKE_TIMEOUT_MIN=15
 
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
@@ -1235,7 +1240,7 @@ target_ci_rerun() { # $1=key $2=project $3=repo $4=pr $5=merge commit $6=기록 
       done <<<"$ids"
       (( started == 0 )) || n=$((n + 1))
       if [[ -z "$note" ]]; then
-        rec_set "$1" '{post_merge:(($cur.post_merge // {}) + {target_ci:{status:"rerunning", merge_commit:$mc, reruns:$n, failed_jobs:$j, at:$now}})}' \
+        rec_set "$1" '{post_merge:(($cur.post_merge // {}) + {target_ci:((($cur.post_merge.target_ci // {}) | if (.merge_commit // "") == $mc then . else {} end) + {status:"rerunning", merge_commit:$mc, reruns:$n, failed_jobs:$j, at:$now})})}' \
           --arg mc "$5" --argjson n "$n" --argjson j "$(jq -Rn '[inputs | select(length > 0)]' <<<"$jobs")" || true
         log_event "$2" target_ci_rerun_started "$1" "$(jq -cn --arg u "$4" --arg mc "$5" --argjson a "$n" --arg r "$(printf '%s' "$ids" | awk 'NF' | paste -sd ' ' -)" \
           '{pr:$u, merge_commit:$mc, attempt:$a, runs:($r | split(" "))}')"
@@ -1250,42 +1255,142 @@ target_ci_rerun() { # $1=key $2=project $3=repo $4=pr $5=merge commit $6=기록 
   [[ -z "$note" ]] || TCR_TAIL+=$'\n'"$note"
   return 1
 }
+# ── 병합 커밋 CI 환경 미배정(#1218) ─────────────────────────────────────────
+# 실패 실행의 non-success job이 runner 미배정 cancelled job(runner_name null·"")과 그 뒤에 시작한 집계 job(runner 배정 failure,
+# started_at ≥ 미배정 job completed_at 최대값 — REST에는 needs가 없다)뿐이면 코드 실패가 아니라 환경 미배정이다.
+# gh run view --json jobs에는 runner 필드가 없어 REST jobs를 본다. 조회 실패·판단 불가는 코드 실패(기존 경로)다.
+TCE_JOBS_JQ='(.jobs // []) as $j
+  | [$j[] | select((.conclusion // "") == "cancelled" and (.runner_name // "") == "")] as $u
+  | ([$u[] | .completed_at // ""] | max // "") as $uc
+  | ((.total_count // ($j | length)) <= ($j | length)) and ($u | length) > 0 and $uc != ""
+    and all($j[] | select((.conclusion // "") | IN("success", "skipped", "neutral") | not)
+        | select(((.conclusion // "") == "cancelled" and (.runner_name // "") == "") | not);
+      (.conclusion // "") == "failure" and (.runner_name // "") != "" and (.started_at // "") >= $uc)'
+TCE_IDS="" TCE_N=0 TCE_AT=0 TCE_TAIL=""
+target_ci_env_only() { # $1=repo $2=merge commit → 0이면 실패 실행이 모두 환경 미배정. TCE_IDS에 그 run id(줄)
+  local runs="" id="" jobs=""
+  TCE_IDS=""
+  runs="$(cd "$1" && gh run list --commit "$2" --json databaseId,status,conclusion 2>/dev/null)" || return 1
+  TCE_IDS="$(jq -r 'if type == "array" then .[] | select((.status // "") == "completed"
+      and ((.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")))
+      | if (.conclusion | IN("failure", "cancelled")) then (.databaseId // "!" | tostring) else "!" end else "!" end' <<<"$runs" 2>/dev/null)" || return 1
+  [[ -n "$TCE_IDS" && "$TCE_IDS" != *'!'* ]] || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    jobs="$(cd "$1" && gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null)" || return 1
+    [[ "$(jq -r "$TCE_JOBS_JQ" <<<"$jobs" 2>/dev/null)" == true ]] || return 1
+  done <<<"$TCE_IDS"
+  return 0
+}
+# 환경 미배정 다시 실행: 병합 커밋당 env_reruns < HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX이고 마지막 다시 실행(env_at)에서
+# HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN이 지났으면 gh run rerun --failed. 간격 안이면 그 tick은 그대로 둔다(sleep 없음).
+# 0 = 다시 실행을 걸었거나 간격을 기다린다. 1 = 상한 소진·rerun 실패(TCE_N 횟수, TCE_AT 마지막 시각).
+target_ci_env_rerun() { # $1=key $2=project $3=repo $4=pr $5=merge commit $6=기록 JSON
+  local id="" started=0 jobs="" now=0
+  IFS=$'\037' read -r TCE_N TCE_AT <<<"$(jq -r --arg mc "$5" '(.post_merge.target_ci // {})
+    | if (.merge_commit // "") == $mc then [(.env_reruns // 0 | tostring), (.env_at // 0 | tostring)] else ["0", "0"] end | join("\u001f")' <<<"$6" 2>/dev/null)"
+  [[ "$TCE_N" =~ ^[0-9]+$ ]] || TCE_N=0
+  [[ "$TCE_AT" =~ ^[0-9]+$ ]] || TCE_AT=0
+  (( TCE_N < TARGET_CI_ENV_RERUN_MAX )) || return 1
+  now="$(date +%s)"
+  (( TCE_N == 0 || now - TCE_AT >= TARGET_CI_ENV_RERUN_INTERVAL_MIN * 60 )) || return 0
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    if (cd "$3" && gh run rerun "$id" --failed) >/dev/null 2>&1; then started=1; else break; fi
+  done <<<"$TCE_IDS"
+  (( started == 1 )) || return 1
+  TCE_N=$((TCE_N + 1)) TCE_AT="$now"
+  jobs="$(target_ci_failed_jobs "$3" "$TCE_IDS")"
+  rec_set "$1" '{post_merge:(($cur.post_merge // {}) + {target_ci:((($cur.post_merge.target_ci // {}) | if (.merge_commit // "") == $mc then . else {} end) + {status:"env_rerunning", merge_commit:$mc,
+      env_reruns:$n, env_at:$e, failed_jobs:$j, at:$now})})}' \
+    --arg mc "$5" --argjson n "$TCE_N" --argjson e "$now" --argjson j "$(jq -Rn '[inputs | select(length > 0)]' <<<"$jobs")" || true
+  log_event "$2" target_ci_env_rerun_started "$1" "$(jq -cn --arg u "$4" --arg mc "$5" --argjson a "$TCE_N" --arg r "$(printf '%s' "$TCE_IDS" | awk 'NF' | paste -sd ' ' -)" \
+    '{pr:$u, merge_commit:$mc, attempt:$a, runs:($r | split(" "))}')"
+  return 0
+}
+# 대체 근거: 기준 브랜치의 최근 실행을 headSha별로 묶어 CI_RUNS_JQ로 passed인 것 중 병합 커밋을 조상으로 둔(병합 커밋 자신은 제외) 커밋을 찾는다.
+# 출력 "<run id>\037<headSha>". 못 찾으면 1.
+target_ci_substitute() { # $1=repo $2=merge commit $3=기준 브랜치(origin/ 없이)
+  local runs="" cands="" rid="" sha=""
+  [[ -n "$3" && "$3" != HEAD ]] || return 1
+  runs="$(cd "$1" && gh run list --branch "$3" --limit 20 --json databaseId,headSha,status,conclusion 2>/dev/null)" || return 1
+  cands="$(jq -r --arg mc "$2" 'if type == "array" then [.[] | select((.headSha // "") != "" and .headSha != $mc)] | group_by(.headSha)[]
+      | {sha: .[0].headSha, id: (map(.databaseId // 0) | max), st: ('"$CI_RUNS_JQ"')} | select(.st == "passed") | "\(.id)\u001f\(.sha)"
+    else empty end' <<<"$runs" 2>/dev/null)"
+  [[ -n "$cands" ]] || return 1
+  hm_run_with_timeout "${HM_FETCH_TIMEOUT_SEC:-60}" git -C "$1" fetch -q origin "$3" >/dev/null 2>&1 || true
+  while IFS=$'\037' read -r rid sha; do
+    [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || continue
+    if git -C "$1" merge-base --is-ancestor "$2" "$sha" 2>/dev/null; then printf '%s\037%s\n' "$rid" "$sha"; return 0; fi
+  done <<<"$cands"
+  return 1
+}
 # verifying: target_ci → (개인 단계 deploy면) deploy → smoke. 끝난 단계는 다음 tick에 다시 하지 않는다.
 verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
   local key="$1" project="$2" id="$3" repo="$4" pr="$5" rec="" mc="" merged_epoch=0 elapsed=0 ci="" ci_done="" base="" branch=""
-  local level="" policy="" steps="" step="" vcmd="" tmo=0 dir="" log="" rc=0 lines="" st=""
+  local level="" policy="" steps="" step="" vcmd="" tmo=0 dir="" log="" rc=0 lines="" st="" env_at=0 waited=0 sub="" sub_run="" sub_sha=""
   rec="$(rec_get "$key")"
-  IFS=$'\037' read -r mc merged_epoch ci_done base <<<"$(jq -r '[(.merge_commit // ""), (.merged_epoch // 0 | tostring),
-    (.post_merge.target_ci.status // ""), (.merge_base // "")] | join("\u001f")' <<<"$rec")"
+  IFS=$'\037' read -r mc merged_epoch ci_done base env_at <<<"$(jq -r '[(.merge_commit // ""), (.merged_epoch // 0 | tostring),
+    (.post_merge.target_ci.status // ""), (.merge_base // ""),
+    ((.post_merge.target_ci // {}) as $t | if ($t.env_reruns // 0) > 0 and ($t.merge_commit // "") == (.merge_commit // "") then $t.env_at // 0 else 0 end | tostring)]
+    | join("\u001f")' <<<"$rec")"
   [[ "$merged_epoch" =~ ^[0-9]+$ ]] || merged_epoch=0
+  [[ "$env_at" =~ ^[0-9]+$ ]] || env_at=0
   if [[ -z "$mc" ]]; then
     mc="$(pr_merge_commit "$pr")"
     [[ -z "$mc" ]] || rec_set "$key" '{merge_commit:$mc}' --arg mc "$mc" || true
   fi
   [[ "$mc" =~ ^[0-9a-f]{7,40}$ ]] || { verify_fail "$key" "$project" "$id" "$repo" "$pr" "" merge no_merge_commit ""; return 0; }
   elapsed=$(( ($(date +%s) - merged_epoch) / 60 ))
+  # 결과 대기는 병합 시각부터, 환경 미배정 다시 실행이 있었으면 마지막 다시 실행 시각부터 잰다(#1218 — runner 대기로 timeout 나지 않게).
+  waited=$(( ($(date +%s) - (env_at > merged_epoch ? env_at : merged_epoch)) / 60 ))
+  [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"
   if [[ "$ci_done" != passed ]]; then
     ci="$(target_ci_status "$repo" "$mc")"
     case "$ci" in
       passed) ;;
       failed)
-        ! target_ci_rerun "$key" "$project" "$repo" "$pr" "$mc" "$rec" || return 0
-        verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed "$TCR_TAIL"
-        return 0 ;;
+        if ! target_ci_env_only "$repo" "$mc"; then
+          ! target_ci_rerun "$key" "$project" "$repo" "$pr" "$mc" "$rec" || return 0
+          verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed "$TCR_TAIL"
+          return 0
+        fi
+        ! target_ci_env_rerun "$key" "$project" "$repo" "$pr" "$mc" "$rec" || return 0
+        sub="$(target_ci_substitute "$repo" "$mc" "${base#origin/}")" || sub=""
+        if [[ -z "$sub" ]]; then
+          (( TCE_AT > merged_epoch )) || TCE_AT="$merged_epoch"
+          (( ($(date +%s) - TCE_AT) / 60 >= VERIFY_WAIT_MIN )) || return 0
+          rec_set "$key" '{target_ci_env_reruns:$n}' --argjson n "$TCE_N" || true
+          TCE_TAIL="$(printf '%s\n' "병합 커밋 CI 환경 미배정(runner 미배정 cancelled) 다시 실행 ${TCE_N}회(상한 ${TARGET_CI_ENV_RERUN_MAX}, HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX)." \
+            "병합 커밋을 포함한 기준 브랜치 CI 통과를 HM_ISSUE_VERIFY_WAIT_MINUTES(${VERIFY_WAIT_MIN}분) 안에 찾지 못했습니다.")"
+          verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_failed "$TCE_TAIL"
+          return 0
+        fi
+        IFS=$'\037' read -r sub_run sub_sha <<<"$sub" ;;
       none) (( elapsed >= VERIFY_CI_GRACE_MIN )) || return 0 ;;
       *)
-        (( elapsed >= VERIFY_WAIT_MIN )) || return 0
+        (( waited >= VERIFY_WAIT_MIN )) || return 0
         verify_fail "$key" "$project" "$id" "$repo" "$pr" "$mc" target_ci target_ci_timeout ""
         return 0 ;;
     esac
-    rec_set "$key" '{post_merge:(($cur.post_merge // {}) + {target_ci:{status:"passed", reported:$r, at:$now}})}' --arg r "$ci" || true
-    lines="- target_ci: 통과($ci)"
+    if [[ -n "$sub_run" ]]; then
+      rec_set "$key" '{post_merge:(($cur.post_merge // {}) + {target_ci:((($cur.post_merge.target_ci // {}) | if (.merge_commit // "") == $mc then . else {} end)
+          + {status:"passed", reported:"substitute", merge_commit:$mc, substitute_run:(($r | tonumber?) // $r), substitute_sha:$s, at:$now})})}' \
+        --arg mc "$mc" --arg r "$sub_run" --arg s "$sub_sha" || true
+      log_event "$project" target_ci_substituted "$key" "$(jq -cn --arg u "$pr" --arg mc "$mc" --arg r "$sub_run" --arg s "$sub_sha" \
+        '{pr:$u, merge_commit:$mc, substitute_run:$r, substitute_sha:$s}')"
+      lines="- target_ci: 통과(환경 미배정 — 병합 커밋을 포함한 기준 브랜치 CI run $sub_run 통과로 대체)"
+    else
+      rec_set "$key" '{post_merge:(($cur.post_merge // {}) + {target_ci:{status:"passed", reported:$r, at:$now}})}' --arg r "$ci" || true
+      lines="- target_ci: 통과($ci)"
+    fi
   else
-    lines="- target_ci: 통과($(jq -r '.post_merge.target_ci.reported // "passed"' <<<"$rec"))"
+    lines="$(jq -r '.post_merge.target_ci | if .reported == "substitute"
+      then "- target_ci: 통과(환경 미배정 — 병합 커밋을 포함한 기준 브랜치 CI run \(.substitute_run) 통과로 대체)"
+      else "- target_ci: 통과(\(.reported // "passed"))" end' <<<"$rec")"
   fi
   level="$(delivery_level_for "$project")"
   if [[ "$level" == deploy ]]; then
-    [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"
     branch="${base#origin/}"
     dir="$WORK_TREES_DIR/issue-verify-$(hm_short_key "$project")-$(date +%s)-$$"
     mkdir -p "$WORK_TREES_DIR" "$LOG_DIR"
@@ -2681,7 +2786,8 @@ chain_next() {
   for key in HM_ISSUE_AUTO HM_ISSUE_AUTO_REPOS HM_ISSUE_AUTO_DAILY_MAX HM_ISSUE_AUTO_CONCURRENCY HM_ISSUE_AUTO_AUTHORS HM_ISSUE_AUTO_BUDGET_USD \
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
     HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS HM_ISSUE_AUTO_CI_RERUN_MAX HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES \
-    HM_ISSUE_AUTO_CI_RERUN_POLL_SEC HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX HM_AUTOFIX_AUTO HM_AUTOFIX_REPOS; do
+    HM_ISSUE_AUTO_CI_RERUN_POLL_SEC HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX \
+    HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN HM_AUTOFIX_AUTO HM_AUTOFIX_REPOS; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"
