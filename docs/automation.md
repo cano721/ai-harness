@@ -269,6 +269,9 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **기다림**: 다시 돌린 회차는 기록 `post_merge.target_ci`를 `rerunning`(`reruns`·`failed_jobs`)으로 두고 이벤트 `target_ci_rerun_started`(`pr`·`merge_commit`·`attempt`·`runs`)를 남긴 뒤 바로 끝냅니다 — 회차 안에서 기다리지 않습니다. 결과는 다음 회차부터 `target_ci`가 보며, 끝나지 않은 채 `HM_ISSUE_VERIFY_WAIT_MINUTES`(병합 시각 기준)를 넘기면 `target_ci_timeout`입니다.
 - **통과하면**: 지금처럼 `target_ci` 통과를 기록하고 deploy·smoke로 이어 갑니다. 끝난 단계는 다음 회차에 다시 하지 않습니다.
 - **못 하면**: 상한 0·다시 돌려도 실패·다시 돌릴 실패 실행이 없음·`gh run rerun` 실패면 그 회차에 `target_ci_failed`로 끝납니다(`harness:failed`). 사유 코멘트에 `병합 커밋 CI 실패 job 다시 실행 N회(상한 M, HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX).`와 `실패 job: <이름, …>`(마지막 실패 시점, 읽지 못하면 앞서 기록한 `failed_jobs`)를 남기고, 기록에 `target_ci_reruns`가 남습니다.
+- **환경 미배정(#1218)**: 실패 실행(결론 `failure`·`cancelled`)의 non-success job이 실행 머신을 배정받지 못해 cancelled된 job(REST `gh api repos/{owner}/{repo}/actions/runs/<id>/jobs`의 `runner_name`이 null·빈 값)과, 그 뒤에 시작해 실패한 집계 job(runner 배정 `failure`, `started_at`이 미배정 job의 `completed_at` 이후)뿐이면 코드 실패가 아니라 환경 미배정으로 봅니다. 조회 실패·판단 불가는 지금처럼 코드 실패입니다.
+  - 환경 미배정은 코드 실패 상한과 따로 `HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX`(기본 2)회까지, 마지막 다시 실행에서 `HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN`(기본 15분)이 지난 회차에 `gh run rerun <id> --failed`로 다시 돌립니다. 간격 안이면 그 회차는 기다리지 않고 넘어갑니다. 기록은 `post_merge.target_ci`의 `env_rerunning`·`env_reruns`·`env_at`, 이벤트는 `target_ci_env_rerun_started`이고, 다시 실행 뒤 결과 대기(`HM_ISSUE_VERIFY_WAIT_MINUTES`)는 마지막 환경 미배정 다시 실행 시각부터 잽니다.
+  - 상한 뒤에도 환경 미배정뿐이면 기준 브랜치의 최근 실행(`gh run list --branch <base> --limit 20`)에서 병합 커밋을 조상으로 둔(`git merge-base --is-ancestor`) 뒤이은 커밋의 CI가 통과했는지 봅니다. 있으면 `target_ci` 통과(`reported:"substitute"`·`substitute_run`·`substitute_sha`)로 기록하고 코멘트에 `통과(환경 미배정 — 병합 커밋을 포함한 기준 브랜치 CI run <id> 통과로 대체)`를 남긴 뒤 deploy·smoke로 이어 갑니다. 없으면 `HM_ISSUE_VERIFY_WAIT_MINUTES` 동안 회차마다 다시 보고, 넘기면 `target_ci_failed`(환경 미배정 다시 실행 횟수·`HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX` 코멘트)입니다.
 
 **라벨 전이** — 진행 상태 라벨은 늘 하나입니다(어댑터 `set_state`가 다른 상태 라벨을 뗍니다).
 
