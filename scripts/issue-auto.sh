@@ -11,6 +11,9 @@
 #   .publish.transient, #926)·worker의 clone·이슈 fetch 실패는 failed 대신 queued(reason network_retry)로
 #   되돌리고 retry_after(HM_ISSUE_AUTO_NET_RETRY_MINUTES, 기본 30분)가 지난 회차에 새 clone·새 런으로 다시 한다. 코멘트는 달지 않고 오늘 시작 수에 세지 않는다.
 #   HM_ISSUE_AUTO_NET_RETRY_MAX(기본 3, 0이면 끔)번 되돌린 뒤 또 연결 오류면 failed(network_retry_exhausted)다. harness:retry는 횟수를 0부터 다시 센다.
+# 시간 제한·신호로 멈춘 런(#1230): 제한(HM_ISSUE_AUTO_TIMEOUT_MIN) 이상 돈 뒤 30·137·143으로 끝나면 timeout, 제한 전이라도 그 종료 코드에 러너 state가
+#   running이면 runner_signaled다. 첫 번째는 clone과 런을 남기고 queued로 되돌려 다음 회차가 같은 clone에서 resume한다(requeue_resume, #1132와 같은 경로).
+#   TIMEOUT_RESUME_MAX(1)번 이은 뒤 또 멈추면 failed로 두되 clone은 retry 때까지 남긴다. retry는 남은 런을 이어 갈 수 있으면 새 런 대신 잇는다.
 # 자동 병합 관문(#717, 조치 단계 merge + HM_ISSUE_AUTO_MERGE=1): PR이 열리면 clone을 지우기 전에 auto-merge.sh enqueue --scope issue로
 #   내용 조건(러너 결과의 수용 기준 대조·크기·금지 경로)과 독립 리뷰를 판정한다. 통과하면 라벨은 pr-open 그대로, 기록은 merge-queued이고
 #   병합은 auto-merge sweep(호스트 조건)이 한다 — 통과 직후 worker가 그 PR만 바로 sweep하고(#1061), 조건이 아직 안 맞으면 정기 sweep이
@@ -107,6 +110,9 @@ derive_limits() { # 환경 값에서 하루 상한·타임아웃·예산을 다�
   (( CONCURRENCY >= 1 && CONCURRENCY <= SLOT_MAX )) || CONCURRENCY=1
   TIMEOUT_MIN="$(int_env HM_ISSUE_AUTO_TIMEOUT_MIN 120)"
   (( TIMEOUT_MIN > 0 )) || TIMEOUT_MIN=120
+  # 이슈 런의 제한 초. HM_ISSUE_AUTO_TIMEOUT_SECONDS는 테스트 이음매다(사용자 설정은 분 단위 HM_ISSUE_AUTO_TIMEOUT_MIN).
+  TIMEOUT_SECONDS="$(int_env HM_ISSUE_AUTO_TIMEOUT_SECONDS 0)"
+  (( TIMEOUT_SECONDS > 0 )) || TIMEOUT_SECONDS=$((TIMEOUT_MIN * 60))
   # 실행당 예산: 'unlimited'면 비운다(감시 안 함). 그 밖의 틀린 값은 기본 10.
   BUDGET_USD="${HM_ISSUE_AUTO_BUDGET_USD:-10}"
   if [[ "$BUDGET_USD" == unlimited ]]; then
@@ -137,6 +143,8 @@ POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
 [[ "$POLL_SECONDS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || POLL_SECONDS=5
 # 어댑터 candidates는 오름차순 앞 100건을 돌려준다. 꽉 찬 페이지인지 볼 때 쓴다.
 PAGE_LIMIT=100
+# 시간 제한·신호로 멈춘 런을 자동으로 이어 가는 횟수(기록의 timeout_resumes, retry 때 비운다, #1230).
+TIMEOUT_RESUME_MAX=1
 LOG_KEEP=50
 ACTIONS="triage pr merge"
 
@@ -539,7 +547,7 @@ scan_monitor() { # $1=repo row
 
 scan_repo() { # $1=repo row [$2=monitor]
   local row="$1" mode="${2:-}" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone="" prev_rq="" ckey="" trust=""
+  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone="" prev_rq="" prev_rec="" retry_resume="" ckey="" trust=""
   local -a cand_src=()
   IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
   ckey="$project"
@@ -616,14 +624,26 @@ scan_repo() { # $1=repo row [$2=monitor]
         elif [[ -n "$prev_rq" ]]; then
           remove_clone "$prev_clone"
         fi
+        # 실패한 런의 clone이 남아 있으면(#1230) 같은 clone에서 잇는다. 이어 갈 수 없으면 지우고 새로 시작한다.
+        # 러너가 아직 살아 있는 런(worker만 사라짐)은 잇지도 지우지도 않는다.
+        retry_resume=""
+        if [[ "$prev_status" == failed && -n "$prev_clone" ]]; then
+          prev_rec="$(rec_get "$key")"
+          if ! requeue_resumable "$prev_rec"; then
+            remove_clone "$prev_clone"
+          elif ! run_busy "$(jq -r '.runner_dir // ""' <<<"$prev_rec")/state.json"; then
+            retry_resume=1
+          fi
+        fi
         rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
             queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
             run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
             runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
-            net_retries:null, retry_after:null, net_cause:null, requeue_resume:null}
+            net_retries:null, retry_after:null, net_cause:null, requeue_resume:null, timeout_resumes:null}
+            + (if $rr == "" then {} else {run_id:$cur.run_id, clone:$cur.clone, runner_dir:$cur.runner_dir, requeue_resume:true} end)
             + (if $title == "" then {} else {title:$title} end)
             + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // []), scope:(.scope // [])})' \
-          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" \
+          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" --arg rr "$retry_resume" \
           --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
         log_event "$project" queued "$key" "$(jq -c --arg r "$reason" --arg pr "$prev_run" '{reason:$r} + (if $pr == "" then {} else {replaced_run:$pr} end) + .' <<<"$(issue_ref_json "$title" "$url")")"
         ;;
@@ -656,13 +676,16 @@ run_resumable() { # $1=러너 state.json
     *) return 1 ;;
   esac
 }
+run_busy() { # $1=러너 state.json → running이고 러너나 노드 자식 그룹이 살아 있으면 0
+  [[ "$(jq -r '.status // ""' "$1" 2>/dev/null)" == running ]] && ! run_resumable "$1"
+}
 # 죽은 worker의 working 기록을 같은 clone에서 자동으로 이어 갈 수 있는가: 아직 자동으로 이은 적이 없고 런·clone·러너·state가 남아 있다.
 lost_resumable() { # $1=기록 JSON
   local run="" clone="" dir="" once=""
   IFS=$'\037' read -r run clone dir once <<<"$(jq -r '[(.run_id // ""), (.clone // ""), (.runner_dir // ""), (if .auto_resumed == true then "1" else "" end)] | join("\u001f")' <<<"$1")"
   [[ -z "$once" && -n "$run" && -n "$clone" && -n "$dir" && -f "$clone/$RUNNER_REL" ]] && run_resumable "$dir/state.json"
 }
-# 사용량 한도·로그인 만료로 되돌린 런(requeue_resume, #1132)을 같은 clone에서 이어 갈 수 있는가: 런·clone·러너·state가 남아 있고
+# 되돌린 런(requeue_resume: 사용량 한도·로그인 만료 #1132, 시간 제한·신호 #1230)을 같은 clone에서 이어 갈 수 있는가: 런·clone·러너·state가 남아 있고
 # 런이 끝나지(done·abandoned) 않았다. 애매하면 러너 resume의 거부가 마지막 안전망이다.
 requeue_resumable() { # $1=기록 JSON
   local run="" clone="" dir="" st=""
@@ -2276,6 +2299,32 @@ failed_text() { # $1=reason $2=exit $3=runner status $4=run id [$5=연결 오류
   [[ -z "$4" ]] || printf '%s\n' "- 런 ID: $4"
   printf '\n%s\n' "자동으로 다시 시도하지 않습니다. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요."
 }
+# 시간 제한(timeout)·신호(runner_signaled)로 멈춘 런의 코멘트(#1230). clone 경로의 홈은 ~로 줄인다.
+halted_text() { # $1=reason $2=requeued|capped|unresumable $3=멈춘 노드 $4=run id $5=clone
+  local dir="$5" driver="bash $RUNNER_REL"
+  if [[ "$2" == requeued ]]; then
+    printf '%s\n' "ai-harness 이슈 감시 큐: 실행이 중간에 멈춰 큐로 되돌렸습니다." ""
+  else
+    printf '%s\n' "ai-harness 이슈 감시 큐: 자동 처리에 실패했습니다." ""
+  fi
+  if [[ "$1" == timeout ]]; then
+    printf '%s\n' "- 사유: $1 — 시간 제한 ${TIMEOUT_MIN}분(\`HM_ISSUE_AUTO_TIMEOUT_MIN\`)을 넘겨 멈췄습니다."
+  else
+    printf '%s\n' "- 사유: $1 — 러너가 외부 신호로 멈췄습니다."
+  fi
+  printf '%s\n' "- 멈춘 노드: ${3:-(알 수 없음)}" "- 런 ID: ${4:-(없음)}" ""
+  case "$2" in
+    requeued) printf '%s\n' "작업 clone을 남겨 두었고, 다음 회차가 같은 clone에서 이 런을 자동으로 이어 갑니다(자동 이어 가기는 ${TIMEOUT_RESUME_MAX}회)." ;;
+    capped)
+      dir="$(printf '%q' "$dir")"
+      [[ -z "$HOME" || "$5" != "$HOME"/* ]] || dir="$(printf '%s/%q' '~' "${5#"$HOME"/}")"
+      printf '%s\n' "자동 이어 가기 ${TIMEOUT_RESUME_MAX}회를 이미 써서 더 시도하지 않습니다. 작업 clone은 남겨 두었습니다." "" \
+        "- 직접 이어 가기(이 런을 실행한 기기): \`cd $dir && $driver resume --run $4\`" \
+        "- 큐에서 이어 가기: \`${PREFIX}retry\` 라벨을 붙이면 같은 clone에서 이 런을 이어 갑니다." \
+        "- 새로 시작하기: \`cd $dir && $driver abandon --run $4\`로 이 런을 닫은 뒤 \`${PREFIX}retry\` 라벨을 붙이면 남은 clone을 지우고 새 런을 시작합니다." ;;
+    *) printf '%s\n' "이어 갈 런이 없어 자동으로 다시 시도하지 않습니다. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요." ;;
+  esac
+}
 # 이미 해결된 이슈(#850): 러너가 변경 없이 끝내며 남긴 판정(state.json .resolution)의 근거를 기준 브랜치에서 확인한다.
 # 판정이 true이고 refs·checks가 각각 하나 이상이며 모든 ref가 기준 ref에 있을 때만 통과(0)다. 형식을 모르는 ref도 실패다.
 resolution_verified() { # $1=repo $2=base ref $3=resolution JSON
@@ -2391,11 +2440,12 @@ command_worker() {
   local -a unset_env=()
   local remote_ci="" gate_rc="" gate_st="" ci_reruns=""
   local -a args=() acct_env=()
+  local run_start_sec=0 halt="" halt_mode="" halt_node="" halt_resumes=""
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
   local rec_status=""
   # 끊긴 worker 이어 가기(lost_resume, #1049): 같은 clone에서 같은 런을 인자 없이 resume한다.
-  # 사용량 한도·로그인 만료로 되돌린 런(requeue_resume, #1132): 남긴 clone에서 같은 런을 인자 없이 resume한다.
+  # 되돌린 런(requeue_resume, 사용량 한도·로그인 만료 #1132, 시간 제한·신호와 retry #1230): 남긴 clone에서 같은 런을 인자 없이 resume한다.
   # 계정 전환(#1131): account_home이 있으면 러너를 그 계정 폴더(CLAUDE_CONFIG_DIR)로 띄운다. auth_tried는 이번 만료 연쇄에서 이미 만료로 끝난 계정들.
   IFS=$'\037' read -r rec_status project id type resume_file resume_run resume_clone resume_dir lost net_prev account_home auth_tried requeue <<<"$(jq -r '[(.status // ""),
     (.project | tostring), (.id | tostring), (.type // "feature"), (.resume_args // ""), (.run_id // ""), (.clone // ""),
@@ -2498,7 +2548,7 @@ command_worker() {
   fi
 
   RUNNER_ID="" RUNNER_DIR="" rc=0
-  local timed_out=0 budget_hit=0
+  local budget_hit=0
   if [[ -n "$csmode" ]]; then
     work_dir="$cs_clone" RUNNER_ID="$cs_run" RUNNER_DIR="$cs_dir" pr="$cs_pr" base="$cs_base"
     [[ -n "$base" ]] || base="$(hm_resolve_base "$repo")"
@@ -2573,7 +2623,9 @@ command_worker() {
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
     [[ -z "$account_home" ]] || acct_env=("CLAUDE_CONFIG_DIR=$account_home")
-    (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$((TIMEOUT_MIN * 60))" env ${unset_env[@]+"${unset_env[@]}"} HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
+    # 시간 제한 판정은 타이머가 시작하는 이 시점부터 잰다(clone 시간을 세지 않는다).
+    run_start_sec="$SECONDS"
+    (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$TIMEOUT_SECONDS" env ${unset_env[@]+"${unset_env[@]}"} HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
       ${jobs_env[@]+"${jobs_env[@]}"} ${acct_env[@]+"${acct_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
@@ -2595,9 +2647,20 @@ command_worker() {
     done
     wait "$pid" || rc=$?
     [[ -n "$RUNNER_ID" ]] || runner_info "$log_file"
-    if (( rc == 143 || rc == 137 )) && (( SECONDS - start_sec >= TIMEOUT_MIN * 60 )); then
-      timed_out=1
-      [[ -z "$RUNNER_ID" ]] || bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "issue-auto time limit (${TIMEOUT_MIN}m)" >>"$log_file" 2>&1 || true
+    # 러너는 TERM을 잡아 state를 running으로 둔 채 30으로 끝난다(on_stop_signal). 잡지 못하면 143, 강제 종료면 137이다(#1230).
+    # stop이 state를 stopped로 바꾸므로 그 전에 읽는다. 남은 노드 프로세스는 stop이 끈다.
+    if (( rc == 30 || rc == 137 || rc == 143 )); then
+      halt="$(jq -r 'if .status == "running" then "running" elif .status == "incomplete" and .resolution != null then "resolved" else "" end' \
+        "${RUNNER_DIR:-/nonexistent}/state.json" 2>/dev/null)" || halt=""
+      if [[ "$halt" != resolved ]] && (( SECONDS - run_start_sec >= TIMEOUT_SECONDS )); then halt=timeout
+      elif [[ "$halt" == running ]]; then halt=runner_signaled
+      else halt=""
+      fi
+      if [[ -n "$halt" && -n "$RUNNER_ID" ]]; then
+        a="issue-auto time limit (${TIMEOUT_MIN}m)"
+        [[ "$halt" == timeout ]] || a="issue-auto runner stopped by a signal"
+        bash "$work_dir/$RUNNER_REL" stop --run "$RUNNER_ID" --repo "$work_dir" --reason "$a" >>"$log_file" 2>&1 || true
+      fi
     fi
     run_cost_budget "$RUNNER_DIR"; cost="$COST"
     if [[ "$budget_hit" == 0 && -n "$RUNNER_ID" ]] && (( COST_OVER )); then budget_hit=1; fi
@@ -2650,8 +2713,18 @@ command_worker() {
     fi
   elif (( budget_hit )); then
     next=failed reason="budget_exceeded"
-  elif (( timed_out )); then
-    next=failed reason="timeout"
+  elif [[ -n "$halt" ]]; then
+    # 시간 제한·신호로 멈춘 런(#1230): 이어 갈 수 있으면 TIMEOUT_RESUME_MAX번까지 같은 clone에서 잇고, 넘으면 clone을 남긴 채 실패로 둔다.
+    reason="$halt"
+    halt_node="$(jq -r '.node // "" | tostring | gsub("[\r\n`]+"; " ")' "$st_file" 2>/dev/null)" || halt_node=""
+    halt_resumes="$(jq -r '.timeout_resumes // 0' <<<"$rec")"
+    if ! requeue_resumable "$(jq -cn --arg r "$RUNNER_ID" --arg c "$work_dir" --arg d "$RUNNER_DIR" '{run_id:$r, clone:$c, runner_dir:$d}')"; then
+      next=failed halt_mode=unresumable
+    elif (( halt_resumes < TIMEOUT_RESUME_MAX )); then
+      next=queued halt_mode=requeued halt_resumes=$((halt_resumes + 1))
+    else
+      next=failed halt_mode=capped
+    fi
   elif [[ -n "$resume_file" && "$rc" == 2 ]]; then
     # 러너가 답을 거부했다(알 수 없는 id·아직 묻지 않은 결정·이미 반영된 답 등). 런은 그대로 결정을 기다린다.
     next=needs-decision reason="decision_rejected"
@@ -2703,6 +2776,7 @@ command_worker() {
   case "$next" in
     queued)
       set_label "$project" "$repo" "$key" "$id" queued
+      [[ -z "$halt_mode" ]] || post_comment "$project" "$repo" "$key" "$id" "$(halted_text "$reason" "$halt_mode" "$halt_node" "$RUNNER_ID" "$work_dir")"
       outcome=requeued
       ;;
     ignored)
@@ -2713,8 +2787,12 @@ command_worker() {
       ;;
     failed)
       set_label "$project" "$repo" "$key" "$id" failed
-      post_comment "$project" "$repo" "$key" "$id" "$(failed_text "$reason" "$([[ -n "$fail" ]] || printf '%s' "$rc")" "$rstatus" "$RUNNER_ID" \
-        "$([[ "$reason" != network_retry_exhausted ]] || printf '%s' "$net_n")")"
+      if [[ -n "$halt_mode" ]]; then
+        post_comment "$project" "$repo" "$key" "$id" "$(halted_text "$reason" "$halt_mode" "$halt_node" "$RUNNER_ID" "$work_dir")"
+      else
+        post_comment "$project" "$repo" "$key" "$id" "$(failed_text "$reason" "$([[ -n "$fail" ]] || printf '%s' "$rc")" "$rstatus" "$RUNNER_ID" \
+          "$([[ "$reason" != network_retry_exhausted ]] || printf '%s' "$net_n")")"
+      fi
       outcome=failed
       ;;
     needs-info)
@@ -2801,6 +2879,8 @@ command_worker() {
   if [[ "$next" == queued && ( "$reason" == usage_limit || "$reason" == auth_expired ) && -n "$RUNNER_ID" && -n "$work_dir" && -f "$work_dir/$RUNNER_REL" ]]; then
     keep=1
   fi
+  # 시간 제한·신호로 멈춘 런은 되돌릴 때도, 상한을 넘겨 실패로 둘 때도 clone을 남긴다(#1230). 실패한 clone은 retry가 잇거나 지운다.
+  case "$halt_mode" in requeued|capped) keep=1 ;; esac
   [[ -n "$keep" ]] || { remove_clone "$work_dir"; work_dir=""; }
   # 열린 결정 없이 exit 10으로 끝난 런은 기록에 waiting_decision을 남기지 않는다(#1121). 코멘트에는 실제 러너 상태를 보인다.
   rec_rstatus="$rstatus"
@@ -2816,6 +2896,7 @@ command_worker() {
          elif $eh != "" then {auth_tried:((($cur.auth_tried // []) + [$eh]) | unique)}
          elif ($cur.auth_tried // null) != null then {auth_tried:null} else {} end)
       + (if $s == "queued" then {queued_at:($cur.queued_at // $now)} else {} end)
+      + (if $hm == "requeued" then {timeout_resumes:($hr | tonumber)} else {} end)
       + (if $s == "needs-info" then {info_commented:($cur.seen // "")} else {} end)
       + (if $g == "" then {} else {merge_gate:$g, merge_gate_reason:(if $gr == "" then null else $gr end), merge_base:$b} end)
       + {conflict_sync:null} + (if $cd == "" then {} else {conflict_detail:$cd} end)
@@ -2826,7 +2907,8 @@ command_worker() {
          else {net_retries:$nn, net_cause:$nc, retry_after:null} end)' \
     --arg s "$next" --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg rd "$RUNNER_DIR" --arg c "$work_dir" --argjson cost "${cost:-0}" \
     --arg g "$gate" --arg gr "$gate_reason" --arg gc "$gate_class" --arg b "$base" --arg rst "$rec_rstatus" --arg nc "$net_cause" --argjson nn "$net_n" --arg ra "$retry_after" \
-    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" --arg lr "$limit_reset" --arg dup "$dup_json" || true
+    --arg sw "$switch_home" --arg eh "$expired_home" --arg cd "$cs_detail" --arg cr "$ci_reruns" --arg lr "$limit_reset" --arg dup "$dup_json" \
+    --arg hm "$halt_mode" --arg hr "$halt_resumes" || true
   [[ "$gate_res" != auto_merge_queued ]] || merge_sweep_now "$key" "$project" "$id" "$repo" "$pr" "$log_file"
   log_event "$project" finished "$key" "$(jq -cn --arg o "$outcome" --arg r "$reason" --arg pr "$pr" --arg id "$RUNNER_ID" --arg a "$action" \
     --argjson e "$rc" --argjson d "$(( SECONDS - start_sec ))" --argjson cost "${cost:-0}" --arg log "$log_file" \
@@ -2849,7 +2931,7 @@ command_worker() {
     "$DIR/health.sh" success issue_auto >/dev/null 2>&1 || true
   fi
   prune_logs
-  # 이어 실행(#900): 사용량 한도·로그인 만료로 되돌린 실행이 아니면 자기 칸의 lock을 놓고 큐의 다음 후보를 바로 띄운다(빈 자기 칸만큼 한 번).
+  # 이어 실행(#900): 큐로 되돌린 실행(사용량 한도·로그인 만료·연결 오류·시간 제한)이 아니면 자기 칸의 lock을 놓고 큐의 다음 후보를 바로 띄운다(빈 자기 칸만큼 한 번).
   # 고르는 순서·선행 대기·시작 전 한도(daily_max·busy·usage_backoff·auth_expired)는 정기 회차와 같은 launch_next다.
   [[ "$next" != queued ]] || return 0
   trap - EXIT
