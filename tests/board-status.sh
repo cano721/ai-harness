@@ -1260,4 +1260,21 @@ assert_contains "$(jq -r '.[0].detail // ""' <<<"$ST_IA_CARD")" "ia1" "the card 
 assert_eq true "$(st_ia_mentions "$ST_IA_CARD")" "and the issue watch"
 pass "board status folds an issue-auto login wait into the single expired-login card"
 
+# sync 실패 카드 id 안정(#1213): 같은 사유(usage_limit)로 실패가 되풀이돼도 id가 실패 시각마다 바뀌면 보드가 같은 카드를 새 카드로 본다.
+# 사유가 같으면 at가 달라도 id는 `sync|<project>|<reason_key>`로 같아야 한다.
+ST_STB="$ST_T/stable-data"
+mkdir -p "$ST_STB/harvest-auto"
+st_stb_status() {
+  env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$ST_STB" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" \
+    BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh" \
+    | jq -r '[.items[] | select(.project == "stb" and .kind == "sync")] | .[0].id'
+}
+st_fin 60 stb sync failed 1 "$ST_T/logs/none-stb1.log" '{"reason": "usage_limit"}' >"$ST_STB/harvest-auto/runs.jsonl"
+ST_STB_ID1="$(st_stb_status)"
+st_fin 5 stb sync failed 1 "$ST_T/logs/none-stb2.log" '{"reason": "usage_limit"}' >>"$ST_STB/harvest-auto/runs.jsonl"
+ST_STB_ID2="$(st_stb_status)"
+assert_eq "sync|stb|usage_limit" "$ST_STB_ID1" "a sync usage-limit failure card id is keyed by project and reason, not by time"
+assert_eq "sync|stb|usage_limit" "$ST_STB_ID2" "a later usage-limit failure of the same sync keeps the same card id"
+pass "board status keeps a sync failure card id stable across repeated failures of one reason"
+
 finish_tests

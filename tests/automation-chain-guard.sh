@@ -7,16 +7,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-sync-chain.sh"
 # 앞 sweep이 만들던 마커 디렉토리(이 영역은 앞 sweep 없이 시작한다).
 mkdir -p "$CHAIN_DATA/sync-auto"
-# 원래 순서에서 이 블록은 automation-chain-cap의 사용량 한도 실행 직후, 그 휴지(HM_LLM_BACKOFF_HOURS 기본 5시간) 안에서 돈다.
-# 그 실행이 남기는 finished·usage_limit 기록을 둬 같은 상태에서 시작한다.
-mkdir -p "$CHAIN_DATA/harvest-auto"
-jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"chain-1",scope:"sync",result:"failed",exit_code:1,reason:"usage_limit"}' >>"$CHAIN_DATA/harvest-auto/runs.jsonl"
-
 # 사용자가 다시 작업 중이면 잇지 않는다 — 다음 sweep(유휴 대기 포함)이 이어받는다.
 find "$CHAIN_DATA/sync-auto" -name '*.json' -delete
 : >"$TEST_TMP/chain-stub.out"
-mkdir -p "$TEST_TMP/chain-claude/-Users-me-work" && : >"$TEST_TMP/chain-claude/-Users-me-work/live.jsonl"
-HM_SYNC_AUTO_DAILY_MAX=99 chain_sweep
+# 한도 휴지 기록이 없고(첫 sync는 돈다), 방금 시각이 찍힌 대화 기록 때문에 연쇄만 멈춘다 — 저장소 3개가 있어 가드가 없으면 3건이 돈다.
+mkdir -p "$TEST_TMP/chain-claude/-Users-me-work"
+printf '{"timestamp":"%s.000Z"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >"$TEST_TMP/chain-claude/-Users-me-work/live.jsonl"
+HM_IDLE_MINUTES=20 HM_SYNC_AUTO_DAILY_MAX=99 chain_sweep
 assert_eq "1" "$(wc -l <"$TEST_TMP/chain-stub.out" | tr -d ' ')" "chain stops while the user is active"
 find "$TEST_TMP/chain-claude/-Users-me-work" -depth -delete
 # 결과 줄이 알려진 값이 아니면 left_for_user로 기록한다(실패 횟수 없는 failed로 무한 재시도하지 않게).
