@@ -25,6 +25,7 @@ POST /autofix/discover {t, provider, site?, org?, hours}  monitor-fetch.sh disco
 POST /autofix/monitor {t, repo, provider, site?, org?, picks, options?}  캐시한 discover 줄로 만든 monitor를 monitor-fetch.sh save로 씀
 GET  /api/issue-auto?t=...       이슈 감시: issue-auto.sh status·runs(상태·큐·처리 이력·하루 상한·동시 실행 수·사용 중인 칸). gh를 부르지 않음
 POST /api/issue-auto/decide {t, run, decides:[{id, answer|text}], all_recommended?}  결정 답 검증 → issue-auto.sh answer 또는 driver resume(detached)
+POST /api/issue-auto/retry {t, key}  모니터링 소스 기록 키 검증 → issue-auto.sh retry <key>(결정 질문 없이 멈춘·실패한 기록을 다시 큐에)
 POST /api/issue-auto/configure {t, on?, actions?, daily_max?, concurrency?, budget?, authors?, merge?}  issue-auto.sh configure·개인 설정(무인 병합)
 GET  /guide/changes?t=...        버전 바뀜 안내(#439): 확인한 버전 이후 CHANGELOG 절을 묶어서. 확인 상태가 없으면 현재 버전으로 기록
 POST /guide/changes/seen {t, to} 확인한 버전을 to(화면이 보여 준 버전)로 기록
@@ -3157,6 +3158,13 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("ok"):  # 답한 런은 지금 할 일에서 바뀐다 — 다음 읽기가 새로 모으게
                 _cache["data"] = None
             log({"action": "issue_auto_decide", "run": req.get("run") if isinstance(req.get("run"), str) else None, "ok": res["ok"], "message": res["message"]})
+            return self._send(code, res)
+        if path == "/api/issue-auto/retry":
+            code, res = ISSUE_AUTO.retry(req)
+            if res.get("ok"):  # 큐 줄이 바로 '대기'로 보이게 status와 자동 수정 항목 캐시를 함께 비운다
+                _cache["data"] = None
+                AUTOFIX.forget_items()
+            log({"action": "issue_auto_retry", "key": req.get("key") if isinstance(req.get("key"), str) else None, "ok": res["ok"], "message": res["message"]})
             return self._send(code, res)
         if path == "/api/issue-auto/configure":
             code, res = ISSUE_AUTO.configure({k: v for k, v in req.items() if k != "t"})

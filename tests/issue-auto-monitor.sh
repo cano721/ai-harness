@@ -331,6 +331,95 @@ assert_eq "needs-decision|runner_exit_20|null" "$(im_rec 202 '| "\(.status)|\(.r
 assert_eq "awaiting_approval|null" "$(im_sig 202 '| "\(.status)|\(.duplicate_of)"')" "B's signature waits for a person"
 pass "#1206: a duplicate report against a fix that is not in progress goes to a person"
 
+# ── #1223 retry <key>: 멈춘 모니터링 기록을 키로 다시 큐에 넣는다 ──
+IM_KEY="acme#monitor:sentry:101"
+im_cksum() { cksum <"$IA_DATA/issue-auto/state.json"; }
+im_runs_n() { wc -l <"$IA_DATA/issue-auto/runs.jsonl" | tr -d ' '; }
+
+# #1223 AC1: 결정 없이 멈춘 needs-decision(decision_cursor.ids=[]·runner_status·남은 clone·resume_args) 기록은 후보 목록에 시그니처가 없어도
+# retry로 queued가 되고(런 필드 비움, clone·resume_args 정리, replaced_run 이벤트), 다음 run이 새 clone에서 새 런으로 시작한다.
+im_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+im run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "setup: the monitor run stops without a decision question"
+IM_OLD_RUN="$(im_rec 101 .run_id)"; IM_OLD_CLONE="$(im_rec 101 .clone)"
+assert_file "$IM_OLD_CLONE/.ai-harness/workflows/workflow-driver.sh"
+IM_ARGS="$TEST_TMP/im-retry.args"
+printf -- '--decide x\n' >"$IM_ARGS"
+im_ia_state --arg f "$IM_ARGS" --arg k "$IM_KEY" '.issues[$k] += {resume_args:$f, decision_cursor:{at:"2026-12-10T00:00:00Z", ids:[]}, runner_status:"user_decision"}'
+printf '' >"$IA_STUB/im-errors"
+rc=0; IM_OUT="$(im retry "$IM_KEY" 2>"$TEST_TMP/im-retry.err")" || rc=$?
+assert_eq 0 "$rc" "retry on a stopped needs-decision monitor record succeeds ($(cat "$TEST_TMP/im-retry.err"))"
+assert_contains "$IM_OUT" '"changed":true' "retry reports the change"
+assert_eq "queued|retry|null|null|null|null" "$(im_rec 101 '| "\(.status)|\(.reason)|\(.run_id)|\(.clone)|\(.resume_args)|\(.runner_dir)"')" "the record is queued with the run fields cleared"
+[[ ! -d "$IM_OLD_CLONE" ]] || fail "retry removes the old clone ($IM_OLD_CLONE)"
+assert_not_file "$IM_ARGS"
+assert_eq "retry|$IM_OLD_RUN|cli" "$(jq -r 'select(.event == "queued" and .issue == "acme#monitor:sentry:101") | "\(.reason)|\(.replaced_run)|\(.by)"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" \
+  "the queued event names the replaced run"
+# 새 런도 결정 없이 멈추게 해 clone이 남게 한다(PR을 열면 clone을 지운다).
+im run >/dev/null 2>&1
+assert_eq 2 "$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")" "the next run starts the monitor record again"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+IM_NEW_CLONE="$(im_rec 101 .clone)"
+[[ -n "$IM_NEW_CLONE" && "$IM_NEW_CLONE" != null && "$IM_NEW_CLONE" != "$IM_OLD_CLONE" && -d "$IM_NEW_CLONE" ]] || fail "the new run uses a new clone ($IM_NEW_CLONE)"
+[[ "$(im_rec 101 .run_id)" != "$IM_OLD_RUN" ]] || fail "the new run has a new run id"
+assert_eq "needs-decision" "$(im_rec 101 .status)" "the retried monitor run finishes on its own"
+pass "#1223 AC1: retry requeues a needs-decision monitor record without a candidate and the next run starts fresh"
+
+# #1223 AC1: failed 모니터링 기록도 같은 흐름으로 queued가 되고 다음 run이 띄운다.
+im_reset
+HM_AUTOFIX_GUARD_CMD=false im run >/dev/null 2>&1
+assert_eq "failed" "$(im_rec 101 .status)" "setup: the monitor record failed"
+printf '' >"$IA_STUB/im-errors"
+im retry "$IM_KEY" >"$TEST_TMP/im-retry.out" 2>&1 || fail "retry on a failed monitor record succeeds ($(cat "$TEST_TMP/im-retry.out"))"
+assert_eq "queued|retry" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "the failed record is queued"
+assert_eq "null" "$(jq -r 'select(.event == "queued" and .issue == "acme#monitor:sentry:101") | .replaced_run' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "a failed record names no replaced run"
+im run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")" "the next run starts the failed record"
+pass "#1223 AC1: retry requeues a failed monitor record"
+
+# #1223 AC2: 열린 결정 질문(decisions.json open + waiting_decision)과 decision_rejected 기록은 거부한다 — exit 3, answer 안내, state 바이트 그대로.
+im_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+im run >/dev/null 2>&1
+assert_eq "needs-decision|waiting_decision" "$(im_rec 101 '| "\(.status)|\(.runner_status)"')" "setup: the monitor run waits for a decision"
+jq -n '[{id:"D1", question:"범위?", options:[{key:"A", text:"좁게"}], recommended:"A", status:"open"}]' >"$(im_rec 101 .runner_dir)/decisions.json"
+IM_SUM="$(im_cksum)"; IM_N="$(im_runs_n)"
+rc=0; im retry "$IM_KEY" >"$TEST_TMP/im-retry.out" 2>"$TEST_TMP/im-retry.err" || rc=$?
+assert_eq 3 "$rc" "retry refuses a record with an open decision question"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "answer --run $(im_rec 101 .run_id)" "the refusal points to answer"
+assert_eq "$IM_SUM|$IM_N" "$(im_cksum)|$(im_runs_n)" "the refused retry changes nothing"
+im_ia_state --arg k "$IM_KEY" '.issues[$k] += {reason:"decision_rejected", runner_status:"user_decision"}'
+IM_SUM="$(im_cksum)"
+rc=0; im retry "$IM_KEY" >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?
+assert_eq "3|$IM_SUM" "$rc|$(im_cksum)" "retry refuses a decision_rejected record without changes"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "answer" "the decision_rejected refusal points to answer"
+pass "#1223 AC2: retry refuses records with an open decision question"
+
+# #1223 AC3: 진행 중(working·queued) 기록은 아무것도 바꾸지 않는다 — exit 0, changed:false.
+for st in working queued; do
+  im_ia_state --arg k "$IM_KEY" --arg s "$st" '.issues[$k] += {status:$s}'
+  IM_SUM="$(im_cksum)"; IM_N="$(im_runs_n)"
+  rc=0; IM_OUT="$(im retry "$IM_KEY" 2>/dev/null)" || rc=$?
+  assert_eq "0|false|$st" "$rc|$(jq -r '"\(.changed)|\(.status)"' <<<"$IM_OUT")" "retry on a $st record is a no-op"
+  assert_eq "$IM_SUM|$IM_N" "$(im_cksum)|$(im_runs_n)" "retry on a $st record leaves state and events alone"
+done
+pass "#1223 AC3: retry leaves in-progress records alone"
+
+# #1223 인자 오류·tick lock: 인자 없음·트래커 키·없는 기록은 exit 2, tick lock을 살아 있는 pid가 잡고 있으면 exit 1이고 상태는 그대로다.
+rc=0; im retry >/dev/null 2>&1 || rc=$?; assert_eq 2 "$rc" "retry without a key is a usage error"
+rc=0; im retry 'acme#7' >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?; assert_eq 2 "$rc" "retry rejects a tracker key"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "harness:retry" "the tracker key error points to the retry label"
+rc=0; im retry 'acme#monitor:sentry:999' >/dev/null 2>&1 || rc=$?; assert_eq 2 "$rc" "retry on a missing record exits 2"
+im_ia_state --arg k "$IM_KEY" '.issues[$k] += {status:"failed", reason:"runner_failed"}'
+mkdir -p "$IA_DATA/issue-auto/.tick.lock" && printf '%s\n' "$$" >"$IA_DATA/issue-auto/.tick.lock/pid"
+IM_SUM="$(im_cksum)"
+rc=0; im retry "$IM_KEY" >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?
+rm -rf "$IA_DATA/issue-auto/.tick.lock"
+assert_eq "1|$IM_SUM" "$rc|$(im_cksum)" "retry waits briefly for the tick lock and gives up without changes"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "회차가 도는 중" "the lock error says a tick is running"
+pass "#1223: retry rejects bad keys and respects the tick lock"
+
 # AC-guard·needs_runner: 러너가 --guard를 모르면 runner_no_guard로 failed(러너 호출 없음), 러너나 bug-fix 그래프가 없으면 needs_runner만 남긴다.
 im_commit_runner "$IM_OLD_RUNNER" 1
 im_reset
