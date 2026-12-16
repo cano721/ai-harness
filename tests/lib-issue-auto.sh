@@ -21,6 +21,20 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 [[ ! -f "$IA_STUB/gh-hook" ]] || bash "$IA_STUB/gh-hook" "$@"
 # gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
+# gh-write-fail-edit·gh-write-fail-close·gh-write-fail-comment: 숫자 N>0이면 해당 쓰기 호출(issue edit·close·comment)이 N번 실패하고(N-1을 다시 씀) 이슈 DB·comments.log는 바뀌지 않는다.
+write_fail() { # $1=edit|close|comment
+  local f="$IA_STUB/gh-write-fail-$1" n=0
+  [[ -f "$f" ]] || return 1
+  IFS= read -r n <"$f" || true
+  [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) || return 1
+  printf '%s\n' "$((n - 1))" >"$f"
+  echo "error connecting to api.github.com" >&2
+}
+case "$1 $2" in
+  "issue edit") ! write_fail edit || exit 1 ;;
+  "issue close") ! write_fail close || exit 1 ;;
+  "issue comment") ! write_fail comment || exit 1 ;;
+esac
 DB="$IA_STUB/issues.json"
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
 # 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. ia_reset은 lock을 잡고 DB를 비운다(60초 넘게
@@ -229,7 +243,7 @@ ia() {
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES -u HM_ISSUE_AUTO_OVERLAP_MAX_TICKS \
     -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES -u HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX \
-    -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN \
+    -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN -u HM_ISSUE_AUTO_WRITE_RETRY_MAX \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
@@ -247,7 +261,7 @@ ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
   rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,ci-api-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,ci-api-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail,gh-write-fail-edit,gh-write-fail-close,gh-write-fail-comment}
   rm -f "$IA_STUB"/ci-api-jobs-*.json
   rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
