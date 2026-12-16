@@ -2553,11 +2553,10 @@ limit_next_account() { # node → 시도하지 않은 다음 계정 폴더를 SE
   local node="$1" root homes pick pin=()
   root="$(plugin_root)"
   [[ -n "$root" && -f "$root/scripts/board/account_switch.py" ]] || return 1
-  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 묶음 고정 규칙(#1054)에 걸리면 후보는 그 구성원뿐이다.
-  if [[ -s "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/groups.tsv" ]]; then
-    pin=(--pin-path "$REPO")
-    [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
-  fi
+  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 고정 규칙(#913·#1054)에 걸리면 후보는 그 규칙의 계정뿐이다
+  # (단일 규칙은 그 계정 하나, 묶음은 구성원, 쓸 수 없는 규칙은 없음 — #1236).
+  pin=(--pin-path "$REPO")
+  [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
   homes="$(python3 "$root/scripts/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null)" || return 1
   # 물려받은 계정 폴더와 고정 shim이 고른 묶음 계정(chosen)은 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
   pick="$(jq -rn --arg tried "$LIMIT_TRIED" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$homes" '
