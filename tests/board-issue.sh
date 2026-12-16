@@ -2,6 +2,7 @@
 # 회귀 테스트 — Harness Board 이슈 감시: GET /api/issue-auto(상태·큐·처리 이력·하루 상한), POST /api/issue-auto/decide(결정 답 검증 →
 # issue-auto.sh answer 또는 일반 이슈 런의 driver resume), POST /api/issue-auto/configure(감시 설정·무인 병합, 다른 줄·권한 보존).
 # 실제 GitHub·러너는 부르지 않는다: 격리 HARNESS_METRICS_DIR에 issue-auto 상태·기록을 두고, answer와 driver는 인자만 남기는 가짜다.
+# 다루는 모듈: scripts/board/issue_auto.py
 # 실행: bash tests/run.sh board-issue
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
