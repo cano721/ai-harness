@@ -348,4 +348,23 @@ unset HM_HEAVY_SLOTS HM_HEAVY_MEM_FREE_PCT HM_HEAVY_WAIT
 rm -f "$HS_DIR"/*.json
 pass "background heavy commands hold their slot while the server lives"
 
+# 5초 넘게 버려진 pid 없는 lock(1243): max_attempts가 5보다 작아도 회수해야 한다. 그렇지 않으면 backfill-due 같은 1회 시도 호출자가 영영 막힌다.
+# 방금 만든 pid 없는 lock(주인이 pid를 쓰기 직전일 수 있음)과 살아 있는 pid의 lock은 그대로 두고, 오래된 pid 없는 lock만 가져간다.
+WL_FRESH="$TEST_TMP/wl-fresh.lock"
+mkdir -p "$WL_FRESH"
+wl_rc=0; hm_acquire_lock "$WL_FRESH" 1 || wl_rc=$?
+assert_eq "1|yes" "$wl_rc|$([[ -d "$WL_FRESH" ]] && echo yes || echo no)" "a fresh lock without a pid is not taken over"
+rm -rf "$WL_FRESH"
+WL_LIVE="$TEST_TMP/wl-live.lock"
+mkdir -p "$WL_LIVE" && printf '%s\n' "$$" >"$WL_LIVE/pid"
+wl_rc=0; hm_acquire_lock "$WL_LIVE" 1 || wl_rc=$?
+assert_eq "1|$$" "$wl_rc|$(sed -n '1p' "$WL_LIVE/pid")" "a lock held by a live pid is not taken over"
+rm -rf "$WL_LIVE"
+WL_OLD="$TEST_TMP/wl-old.lock"
+mkdir -p "$WL_OLD" && touch -t 200001010000 "$WL_OLD"
+wl_rc=0; hm_acquire_lock "$WL_OLD" 1 || wl_rc=$?
+assert_eq "0|$$" "$wl_rc|$(sed -n '1p' "$WL_OLD/pid" 2>/dev/null)" "an old lock without a pid is taken over even with one attempt"
+rm -rf "$WL_OLD"
+pass "hm_acquire_lock reclaims an abandoned pid-less lock with a single attempt"
+
 finish_tests
