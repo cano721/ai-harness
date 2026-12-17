@@ -33,6 +33,7 @@ pass "ps --json prints an empty list without runs"
 rp_run a-live running $$ 60 '{"issue":{"ref":"7","title":"fix: the title"},"request":"이슈 #7: 다른 줄\n둘째 줄"}'
 mkdir -p "$RP_ROOT/repo-00000000/b-broken"
 printf '{"status":"running",' >"$RP_ROOT/repo-00000000/b-broken/state.json"
+rp_run b-odd running $$ 60 '{"history":"not a list"}' # 읽히지만 모양이 다른 런도 그 런만 빠진다
 rp_run c-quiet running $$ 1200 '{"request":"첫 줄 제목\n둘째 줄"}'
 rp_run d-gone running $$ 60 '{"process":{"lstart":"Thu Jan  1 00:00:00 1970"}}'
 rp_run e-nopid running "" 60 '{}'

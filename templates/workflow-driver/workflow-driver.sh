@@ -547,7 +547,7 @@ judge_runs() { # state.json... → active_runs의 줄(정렬 전)
     ($mtimes | table) as $mtime
     | ($procs | split("\n") | map(words | select(length > 1) | {key: .[0], value: (.[1:] | join(" "))}) | from_entries) as $proc
     | now as $now
-    | inputs | input_filename as $f | ($f | sub("/state\\.json$"; "")) as $dir | objects
+    | inputs | input_filename as $f | (($f | sub("/state\\.json$"; "")) as $dir | objects
     | (($mtime[$dir + "/progress.log"] // $mtime[$f] // "0") | tonumber) as $act
     | (.process.pid? // "" | tostring) as $pid
     | (if .status == "waiting_approval" then "approval" elif .status == "waiting_decision" then "decision" elif .status == "stale" then "gone"
@@ -559,7 +559,7 @@ judge_runs() { # state.json... → active_runs의 줄(정렬 전)
        (if (.limit_wait.resume_at? | type) == "number" then (.limit_wait.resume_at | strflocaltime("%H:%M")) else "" end),
        $pid, (.process.session.id? // ""), (.process.session.config_dir? // ""), (.process.session.terminal? // ""),
        (.issue.title? // ((.request // "") | tostring | split("\n")[0]) // "" | tostring | .[0:300])]
-    | map(tostring | gsub("[\u0000-\u001f]"; " ")) | join("\u001f")' "$@" 2>/dev/null
+    | map(tostring | gsub("[\u0000-\u001f]"; " ")) | join("\u001f"))?' "$@" 2>/dev/null
 }
 # 상태 표시줄용 한 줄(#810). stdout은 그 한 줄뿐이다(stderr도 내지 않는다).
 ps_line() {
