@@ -1297,6 +1297,103 @@ assert_eq 2 "$b_runs" "second round runs issue-auto run again"
 assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
 pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
 
+# C(#1252). 수집(backfill.sh)은 별도 lock 레인으로 돈다: 수집이 끝나지 않아도 같은 회차·다음 회차의 issue-auto run·sync와
+# auto-merge sweep이 돌고, 수집이 이미 도는 동안 다음 회차는 두 번째 수집을 띄우지 않고 sweep 레인도 건너뛴다.
+# digest·harvest는 같은 회차의 수집이 끝난 뒤에 돈다. scripts 사본의 backfill.sh를 풀어 줄 때까지 기다리는 스텁으로 바꿔 재현한다.
+c_dir="$TEST_TMP/ia-c1252"
+c_data="$c_dir/data"
+c_rel="$c_dir/release"
+c_order="$c_dir/order"
+c_is="$c_dir/issue-calls"
+c_am="$c_dir/merge-calls"
+mkdir -p "$c_data" "$c_dir/claude" "$c_dir/codex"
+cp -R "$ROOT/scripts" "$c_dir/scripts"
+cat >"$c_dir/scripts/backfill.sh" <<EOF
+#!/usr/bin/env bash
+echo collect-start >>"$c_order"
+for _ in \$(seq 1 300); do
+  [[ -e "$c_rel" ]] && break
+  sleep 0.1
+done
+echo collect-end >>"$c_order"
+EOF
+cat >"$c_dir/scripts/digest.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "run" ]] && echo digest >>"$c_order"
+exit 0
+EOF
+cat >"$c_dir/scripts/harvest-auto.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "sweep" ]] && echo harvest >>"$c_order"
+exit 0
+EOF
+cat >"$c_dir/scripts/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$c_is"
+EOF
+cat >"$c_dir/scripts/auto-merge.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$c_am"
+EOF
+for stub in autofix-auto.sh check-update.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$c_dir/scripts/$stub"
+done
+chmod +x "$c_dir"/scripts/*.sh
+printf 'HM_ISSUE_AUTO_REPOS=acme\n' >"$c_data/config"
+c_round() { # 백그라운드로 한 회차(foreground worker)를 돌린다. pid는 c_pid에 남긴다.
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    -u HM_HARVEST_AUTO_MERGE -u HM_SYNC_AUTO_MERGE -u HM_COLLECT_INTERVAL_MINUTES -u HM_AUTO_INTERVAL_MINUTES \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$c_data" HARNESS_CLAUDE_PROJECTS_DIR="$c_dir/claude" HARNESS_CODEX_SESSIONS_DIR="$c_dir/codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_ISSUE_AUTO=1 HM_HARVEST_AUTO=1 HM_DIGEST=1 HM_ISSUE_AUTO_MERGE=1 HM_BACKFILL_FOREGROUND=1 HM_IDLE_MINUTES=0 \
+    "$c_dir/scripts/backfill-due.sh" >/dev/null 2>&1 &
+  c_pid=$!
+}
+c_cleanup() {
+  : >"$c_rel"
+  wait "${c_pid1:-}" 2>/dev/null || true
+  wait "${c_pid2:-}" 2>/dev/null || true
+}
+c_poll() { # $1=파일 $2=줄 $3=기대 개수 — 최대 5초 기다린다
+  local _i
+  for _i in $(seq 1 50); do [[ "$(b_count "$1" "$2")" == "$3" ]] && return 0; sleep 0.1; done
+  return 1
+}
+c_round
+c_pid1=$c_pid
+c_poll "$c_order" collect-start 1 || { c_cleanup; fail "the first round never started collecting"; }
+c_poll "$c_is" sync 1 || { c_cleanup; fail "issue-auto run/sync must run while collection is blocked (run=$(b_count "$c_is" run) sync=$(b_count "$c_is" sync))"; }
+c_run1="$(b_count "$c_is" run)"
+c_merge1="$(b_count "$c_am" sweep)"
+c_early_sweeps="$(grep -cE '^(digest|harvest)$' "$c_order" || true)"
+for _ in $(seq 1 50); do [[ -d "$c_data/.backfill-due.lock" ]] || break; sleep 0.1; done
+[[ -d "$c_data/.backfill-due.lock" ]] && { c_cleanup; fail "the worker lock must be released while collection still runs"; }
+rm -f "$c_data/.auto-tick-at"
+jq -n '{components:{backfill:{last_attempt_at:"2020-01-01T00:00:00Z"}}}' >"$c_data/health.json"
+c_round
+c_pid2=$c_pid
+for _ in $(seq 1 50); do kill -0 "$c_pid2" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$c_pid2" 2>/dev/null; then
+  c_cleanup
+  fail "second round must return promptly while collection is held"
+fi
+c_runs="$(b_count "$c_is" run)"
+c_syncs="$(b_count "$c_is" sync)"
+c_merges="$(b_count "$c_am" sweep)"
+c_starts="$(b_count "$c_order" collect-start)"
+c_mid_sweeps="$(grep -cE '^(digest|harvest)$' "$c_order" || true)"
+c_cleanup
+assert_eq 1 "$c_run1" "first round runs issue-auto run before collection ends"
+assert_eq 1 "$c_merge1" "first round runs auto-merge sweep before collection ends"
+assert_eq 0 "$c_early_sweeps" "digest and harvest wait for the round's collection"
+assert_eq 2 "$c_runs" "second round runs issue-auto run while collection is held"
+assert_eq 2 "$c_syncs" "second round runs issue-auto sync while collection is held"
+assert_eq 2 "$c_merges" "second round runs auto-merge sweep while collection is held"
+assert_eq 1 "$c_starts" "second round does not start a second collection"
+assert_eq 0 "$c_mid_sweeps" "second round skips the sweep lane while the first round's collection runs"
+assert_eq "collect-start collect-end digest harvest" "$(paste -sd ' ' - <"$c_order")" "digest and harvest run once, after the round's collection ends"
+[[ -d "$c_data/.backfill-collect.lock" ]] && fail "collect lock must be released after collection"
+pass "backfill-due runs the issue queue and auto-merge without waiting for collection"
+
 
 # N1(#1120) 이슈 어댑터 연결 오류(start가 런 없이 exit 2, 로그에 'cannot read the issue (adapter exit 3)' + 연결 문구)는
 # failed 대신 queued로 되돌린다: 기록 network_retry·net_retries 1·net_cause·미래의 retry_after, 라벨 queued, 코멘트 없음, finished requeued.
