@@ -133,6 +133,7 @@ HM_TEAM_RULES_REFRESH_HOURS=24   # git 원본을 백그라운드로 다시 받�
 HM_TEAM_RULES_HINT=1             # 0이면 팀 규칙 갱신·미적용 원본 안내를 띄우지 않음
 HM_IMPACT_HINT=1                 # 0이면 설치 N일 뒤 /harness-impact 안내(프로젝트당 한 번)를 띄우지 않음
 HM_IMPACT_HINT_DAYS=30
+# HM_RUNNER_PANE=0               # 세션 시작에 러너 옆 패널을 자동으로 열지 않음(/runs로는 열림). 기본은 이 프로젝트에 움직이는 런이 있으면 엶
 # HM_STATUSLINE_ACCOUNT=0        # 러너 요약 상태 표시줄(runner-statusline.sh on)에 지금 세션의 Claude 계정 이메일 칸을 붙이지 않음. 기본 1(붙임)
 ```
 
