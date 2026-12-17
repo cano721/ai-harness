@@ -201,6 +201,14 @@ assert_eq "testcase-write:new" "$(team_cmd list | jq -r '.skills[] | select(.nam
 assert_contains "$(team_cmd diff testcase-write)" "+- 케이스 표 템플릿: templates/testcase.md" "diff works for a second-batch planning skill (#767)"
 assert_eq "applied" "$(team_cmd apply testcase-write --sha "$(team_cmd list | jq -r '.skills[] | select(.name=="testcase-write") | .sha256')" | jq -r '.action')" "apply works for a second-batch planning skill (#767)"
 assert_contains "$(<"$SETUP_T/data/skills/testcase-write.md")" "- 케이스 표 템플릿: templates/testcase.md" "second-batch planning skill team block written (#767)"
+# /qa·/issue(#1224)도 팀 규칙 대상이다. 확인한 뒤 원본을 지워 아래 단언의 원본 목록을 바꾸지 않는다.
+for TEAM_S in qa issue; do
+  printf -- '- 팀 규칙: %s\n' "$TEAM_S" >"$TEAM_SRC/skills/$TEAM_S.md"
+  assert_contains "$(team_cmd diff "$TEAM_S")" "+- 팀 규칙: $TEAM_S" "diff works for $TEAM_S (#1224)"
+  assert_eq "applied" "$(team_cmd apply "$TEAM_S" --sha "$(team_cmd list | jq -r --arg n "$TEAM_S" '.skills[] | select(.name==$n) | .sha256')" | jq -r '.action')" "apply works for $TEAM_S (#1224)"
+  assert_contains "$(<"$SETUP_T/data/skills/$TEAM_S.md")" "- 팀 규칙: $TEAM_S" "$TEAM_S team block written (#1224)"
+  rm "$TEAM_SRC/skills/$TEAM_S.md"
+done
 # 저장소 표식이 가리키지만 아직 가져오지 않은 원본은 원본마다 한 번 알린다.
 TEAM_REPO2="$SETUP_T/repo2"
 mkdir -p "$TEAM_REPO2/.ai-harness" "$SETUP_T/team2/skills"
