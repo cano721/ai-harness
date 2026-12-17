@@ -542,6 +542,18 @@ assert_contains "$DSL_BEFORE" 'design_system.rules' "design-screen reads design_
 assert_contains "$(grep '^| \*\*Design system sources\*\*' "$ROOT/skills/design-screen/SKILL.md")" 'design_system' "design-screen sources row reads tokens and package"
 pass "design-audit and design-screen read the manifest design_system location first (#768)"
 
+# 브라우저 기본 부품과 움직임(#1233): 축 C가 accent-color·기본 select 와 상태 전환 움직임을 잰다. 사본은 원본과 바이트 동일하다.
+NC_AUDIT="$(<"$ROOT/templates/design-audit/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 찾는다
+for phrase in '포커스, 브라우저 기본 부품, 상태 전환 움직임' '`accent-color`로 색만 바꾼 것을 넘어간다' \
+  '그래서 캡처가 아니라 소스로 판정한다' '상태가 바뀔 때의 움직임을 멈춘 캡처로만 보고 넘어간다'; do
+  assert_contains "$NC_AUDIT" "$phrase" "design-audit axis C native controls and motion: $phrase"
+done
+for NC_COPY in skills/design-screen/references/design-audit.md .claude/skills/design-audit/SKILL.md .agents/skills/design-audit/SKILL.md; do
+  cmp -s "$ROOT/$NC_COPY" "$ROOT/templates/design-audit/SKILL.md" || fail "$NC_COPY must match templates/design-audit/SKILL.md byte for byte"
+done
+pass "design-audit axis C scores browser-default controls and state motion (#1233)"
+
 # 기획 저장소 프로토타입(#767): design-screen 대상 표에 HTML 프로토타입 행이 있고 /prototype-kit 시작 폴더를 쓴다.
 # ux-writing-audit은 기획 저장소 프로토타입 문구도 대상이다. 규칙 문서 탐색 순서는 위 블록(#516)이 한 파일로 고정한다.
 PK_ROW="$(grep -F '**HTML prototype**' "$ROOT/skills/design-screen/SKILL.md" || true)"
