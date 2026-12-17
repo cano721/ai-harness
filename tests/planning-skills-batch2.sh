@@ -3,7 +3,7 @@
 # catalog·prototype-kit·persona-ux-check·qa-board, #767)
 # 다루는 파일: skills/plan-start skills/policy-sync skills/testcase-write skills/decision-needed skills/meeting-notes
 # skills/catalog skills/prototype-kit skills/persona-ux-check skills/qa-board README.md docs/skills.md docs/configuration.md
-# scripts/board/guide.json changelog.d/767-planning-skills-batch2.md
+# scripts/board/guide.json changelog.d/767-planning-skills-batch2.md changelog.d/1229-plan-start-persona-modes.md
 # 실행: bash tests/run.sh planning-skills-batch2
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -192,5 +192,48 @@ done
 assert_contains "$(<"$ROOT/docs/configuration.md")" "미정 항목 위치" "configuration.md documents the undecided location"
 assert_contains "$(cat "$ROOT"/changelog.d/1226-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1226)" "changelog entry for #1226"
 pass "policy-sync keeps undecided items where the repository rules say (#1226)"
+
+# plan-start 대화 모드(#1229): 러너를 시작하지 않고 시작 질문 → 갈래 → PRD → 화면·정책·스토리 → 자체 검토를
+# 단계마다 사람 확인을 받으며 진행한다. 확인 전에는 다음 산출물을 만들지 않고 커밋하지 않는다.
+PS2_CM="$(awk '/^## Conversation mode/{f=1;next} /^## /{f=0} f' "$ROOT/skills/plan-start/SKILL.md")"
+[ -n "$PS2_CM" ] || fail "plan-start has a Conversation mode section"
+for w in "does not start the runner" "workflow-driver.sh" "new feature" "improvement" "policy check" \
+  "opening questions" "PRD" "screens" "policies" "stories" "self-review" \
+  "Do not create the next artifact until the person confirms" "No commits"; do
+  assert_contains "$PS2_CM" "$w" "plan-start conversation mode says $w"
+done
+if printf '%s' "$PS2_CM" | grep -qF "start --workflow plan"; then fail "plan-start conversation mode does not start the plan runner"; fi
+assert_contains "$(skill_rules_section plan-start | grep -F '**May set**')" "default mode" "plan-start lets repository rules set the default mode"
+assert_contains "$PS2_PS" "runner" "plan-start names the runner mode"
+assert_contains "$PS2_PS" "conversation" "plan-start names the conversation mode"
+pass "plan-start conversation mode plans step by step with the person and never starts the runner (#1229)"
+
+# persona-ux-check 캡처 모드(#1229): 브라우저 없이 캡처와 화면 설명만으로 페르소나를 나란히 돌리고 합친다.
+# 캡처에 없는 동작은 본 것처럼 적지 않는다.
+PS2_CAP="$(awk '/^##+ Capture mode/{f=1;next} /^##+ /{f=0} f' "$ROOT/skills/persona-ux-check/SKILL.md")"
+[ -n "$PS2_CAP" ] || fail "persona-ux-check has a Capture mode section"
+for w in "without a browser" "in parallel" "merge" "Never describe an action the captures do not show" "Not shown in the captures"; do
+  assert_contains "$PS2_CAP" "$w" "persona-ux-check capture mode says $w"
+done
+pass "persona-ux-check capture mode runs personas in parallel on captures without a browser (#1229)"
+
+# persona-ux-check 리포트 규칙(#1229): 양식과 기록 위치를 저장소 규칙에서 받는다. 위치는 <product> 안 상대 경로,
+# 사용자 확인 뒤에만 쓴다. 그 밖은 읽기 전용이다.
+PS2_PXMAY="$(skill_rules_section persona-ux-check | grep -F '**May set**')"
+assert_contains "$PS2_PXMAY" "the report format" "persona-ux-check lets repository rules set the report format"
+assert_contains "$PS2_PXMAY" "where the report is recorded" "persona-ux-check lets repository rules set where the report is recorded"
+PS2_PX="$(<"$ROOT/skills/persona-ux-check/SKILL.md")"
+for w in "relative path inside \`<product>\`" "after the user confirms" "read-only"; do
+  assert_contains "$PS2_PX" "$w" "persona-ux-check report rules say $w"
+done
+pass "persona-ux-check records reports where the repository rules say, only after confirmation (#1229)"
+
+# 문서·CHANGELOG(#1229)
+assert_contains "$(<"$ROOT/docs/configuration.md")" "기본 모드" "configuration.md documents the plan-start default mode"
+assert_contains "$(<"$ROOT/docs/configuration.md")" "리포트 기록 위치" "configuration.md documents the persona report location"
+assert_contains "$(grep -F "| \`/plan-start\` |" "$ROOT/docs/skills.md")" "대화 모드" "docs/skills.md plan-start row names the conversation mode"
+assert_contains "$(grep -F "| \`/persona-ux-check\` |" "$ROOT/docs/skills.md")" "캡처 모드" "docs/skills.md persona-ux-check row names the capture mode"
+assert_contains "$(cat "$ROOT"/changelog.d/1229-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1229)" "changelog entry for #1229"
+pass "docs and changelog describe the plan-start and persona-ux-check modes (#1229)"
 
 finish_tests
