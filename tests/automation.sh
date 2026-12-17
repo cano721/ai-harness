@@ -1057,6 +1057,40 @@ HARNESS_METRICS_DIR="$TC3_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 H
 assert_eq "$(git -C "$AUTO_REPO" rev-parse --show-toplevel)" "$(jq -sr '[.[] | select(.event == "started")] | last | .repo' "$TC3_DATA/harvest-auto/runs.jsonl")" "sweep runs in the project's real repo instead of the temp clone"
 pass "auto harvest skips temp clones and prefers the project's real repo"
 
+# origin이 원격 주소이면 형식과 무관하게(ssh 별칭·user@host:path·git://) 쓸 수 있는 저장소다(#1205).
+# 허용 목록(git@*·ssh://·http(s)://) 밖이라는 이유로 임시 clone으로 오인해 harvest가 막히면 안 된다. 로컬 file:// origin만 skip한다.
+RO_DATA="$TEST_TMP/remote-origin-data"
+RO_ALIAS="$TEST_TMP/ro-alias"
+RO_USERHOST="$TEST_TMP/ro-userhost"
+RO_GIT="$TEST_TMP/ro-gitproto"
+RO_FILE="$TEST_TMP/ro-file"
+make_repo "$RO_ALIAS" "github-work:org/repo"
+make_repo "$RO_USERHOST" "user@host.example.com:org/repo.git"
+make_repo "$RO_GIT" "git://example.com/org/repo.git"
+make_repo "$RO_FILE" "file://$TEST_TMP/ro-origin.git"
+ro_trigger() { # $1=project $2=batch $3=cwd
+  HARNESS_METRICS_DIR="$RO_DATA" HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_AUTO_DAILY_MAX=99 \
+    HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$TEST_TMP/ro-stub.out" \
+    "$ROOT/scripts/harvest-auto.sh" trigger "$(auto_status "$1" "$2")" "$3" claude
+}
+ro_count() { # $1=project $2=jq 조건
+  jq -sr --arg p "$1" "[.[] | select(.project == \$p and $2)] | length" "$RO_DATA/harvest-auto/runs.jsonl" 2>/dev/null || printf '0'
+}
+for c in "ro-alias-svc|$RO_ALIAS" "ro-userhost-svc|$RO_USERHOST" "ro-git-svc|$RO_GIT" "ro-file-svc|$RO_FILE"; do
+  p="${c%%|*}"; d="${c#*|}"
+  mkdir -p "$d/.ai-harness" "$RO_DATA/harvest-queue/p-$p"
+  jq -n --arg p "$p" '{project_id:$p}' >"$d/.ai-harness/harness.json"
+  jq -cn --arg p "$p" '{project:$p,batch_id:"b-ro"}' >"$RO_DATA/harvest-queue/p-$p/analysis-batch.json"
+  ro_trigger "$p" b-ro "$d"
+done
+for p in ro-alias-svc ro-userhost-svc ro-git-svc; do
+  assert_eq "0" "$(ro_count "$p" '.event == "skipped" and .reason == "temp_clone_repo"')" "$p: a remote origin is not a temp clone"
+  assert_eq "1" "$(ro_count "$p" '.event == "started"')" "$p: a remote origin repo starts the harvest"
+done
+assert_eq "1" "$(ro_count ro-file-svc '.event == "skipped" and .reason == "temp_clone_repo"')" "ro-file-svc: a file:// origin is a temp clone"
+assert_eq "0" "$(ro_count ro-file-svc '.event == "started"')" "ro-file-svc: a file:// origin does not start a harvest"
+pass "auto harvest treats non-http remote origins as usable repos and skips only local origins"
+
 # 사람에게 넘긴(left_for_user) project batch는 다시 돌리지 않고, 정해진 시간이 지나면 큐에서 푼다(#1191).
 # 업데이트 전에 launched로 남은 같은 상태의 batch도 실행 기록의 finished로 알아보고 푼다.
 LF_DATA="$TEST_TMP/left-data"
@@ -1110,5 +1144,70 @@ GU_RC=0
 HARNESS_METRICS_DIR="$LF_DATA" "$ROOT/scripts/harvest-queue.sh" give-up --project lf-svc --batch-id b --fails 0 --outcome bogus >/dev/null 2>&1 || GU_RC=$?
 assert_eq "2" "$GU_RC" "give-up rejects an unknown outcome"
 pass "a left_for_user harvest batch is released after a while without running again"
+
+# plugin-root 갱신(#1211): shim은 실행 때마다 가장 새 설치본을 찾지만 기록(plugin-root)은 install 때만 써서, 플러그인을 업데이트하고
+# 옛 버전이 지워지면 최신 설치본이 있어도 기록이 죽은 경로로 남았다. 최신을 찾았고 기록이 비었거나 죽었거나 캐시 경로면 다시 쓴다.
+PR2_DATA="$TEST_TMP/pr2-data"
+PR2_AGENTS="$TEST_TMP/pr2-agents"
+PR2_HOME="$TEST_TMP/pr2-home"
+PR2_CACHE="$PR2_HOME/.claude/plugins/cache/ai-harness/ai-harness"
+pr2_schedule() {
+  HARNESS_METRICS_DIR="$PR2_DATA" HM_LAUNCH_AGENTS_DIR="$PR2_AGENTS" HM_SCHEDULE_NO_LAUNCHCTL=1 "$ROOT/scripts/schedule.sh" "$@"
+}
+pr2_shim() { # 검색 home → shim 출력
+  HARNESS_METRICS_DIR="$PR2_DATA" HM_PLUGIN_SEARCH_HOME="$1" HM_BACKFILL_INTERVAL_HOURS=0 /bin/bash "$PR2_DATA/bin/run-due.sh"
+}
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  for version in 0.30.0 0.31.0; do
+    mkdir -p "$PR2_CACHE/$version/scripts"
+    printf '#!/bin/bash\necho "due %s"\n' "$version" >"$PR2_CACHE/$version/scripts/backfill-due.sh"
+    chmod +x "$PR2_CACHE/$version/scripts/backfill-due.sh"
+  done
+  pr2_schedule install >/dev/null
+  printf '%s\n' "$PR2_CACHE/0.30.0" >"$PR2_DATA/bin/plugin-root"
+  pr2_shim "$PR2_HOME" >/dev/null
+  assert_eq "$PR2_CACHE/0.31.0" "$(<"$PR2_DATA/bin/plugin-root")" "shim rewrites a cache plugin-root to the newest installed plugin"
+  find "$PR2_CACHE/0.30.0" -depth -delete
+  assert_contains "$(pr2_shim "$TEST_TMP/pr2-empty-home")" " run $PR2_CACHE/0.31.0" "shim falls back to the refreshed plugin root once the old install is gone"
+  : >"$PR2_DATA/bin/plugin-root"
+  pr2_shim "$PR2_HOME" >/dev/null
+  assert_eq "$PR2_CACHE/0.31.0" "$(<"$PR2_DATA/bin/plugin-root")" "shim rewrites an empty plugin-root"
+  printf '%s\n' "$PR2_CACHE/0.29.0" >"$PR2_DATA/bin/plugin-root"
+  pr2_shim "$PR2_HOME" >/dev/null
+  assert_eq "$PR2_CACHE/0.31.0" "$(<"$PR2_DATA/bin/plugin-root")" "shim rewrites a dead cache plugin-root"
+  pr2_schedule uninstall >/dev/null
+fi
+pass "launchd shim refreshes a stale plugin-root"
+
+# 개발 체크아웃(캐시 밖의 살아 있는 경로)을 기록해 둔 사용자는 설치본이 있어도 기록이 바뀌면 안 된다.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PR3_DEV="$TEST_TMP/pr3-dev-checkout"
+  mkdir -p "$PR3_DEV/scripts"
+  printf '#!/bin/bash\necho "due dev"\n' >"$PR3_DEV/scripts/backfill-due.sh"
+  chmod +x "$PR3_DEV/scripts/backfill-due.sh"
+  mkdir -p "$PR2_CACHE/0.31.0/scripts"
+  printf '#!/bin/bash\necho "due 0.31.0"\n' >"$PR2_CACHE/0.31.0/scripts/backfill-due.sh"
+  chmod +x "$PR2_CACHE/0.31.0/scripts/backfill-due.sh"
+  pr2_schedule install >/dev/null
+  printf '%s\n' "$PR3_DEV" >"$PR2_DATA/bin/plugin-root"
+  pr2_shim "$PR2_HOME" >/dev/null
+  assert_eq "$PR3_DEV" "$(<"$PR2_DATA/bin/plugin-root")" "shim keeps a live development-checkout plugin-root"
+  pr2_schedule uninstall >/dev/null
+fi
+pass "launchd shim keeps a development-checkout plugin-root"
+
+# install이 기록하는 경로: 프로필 디렉터리(.claude/plugins가 검색 home으로 가는 symlink)로 실행해도 검색 home 기준 경로를 기록한다.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PR4_SEARCH="$TEST_TMP/pr4-search"
+  PR4_PROFILE="$TEST_TMP/pr4-profile"
+  mkdir -p "$PR4_SEARCH/.claude/plugins/cache/ai-harness/ai-harness/0.31.0" "$PR4_PROFILE/.claude"
+  cp -R "$ROOT/scripts" "$PR4_SEARCH/.claude/plugins/cache/ai-harness/ai-harness/0.31.0/scripts"
+  ln -s "$PR4_SEARCH/.claude/plugins" "$PR4_PROFILE/.claude/plugins"
+  HARNESS_METRICS_DIR="$PR2_DATA" HM_LAUNCH_AGENTS_DIR="$PR2_AGENTS" HM_SCHEDULE_NO_LAUNCHCTL=1 HM_PLUGIN_SEARCH_HOME="$PR4_SEARCH" \
+    "$PR4_PROFILE/.claude/plugins/cache/ai-harness/ai-harness/0.31.0/scripts/schedule.sh" install >/dev/null
+  assert_eq "$PR4_SEARCH/.claude/plugins/cache/ai-harness/ai-harness/0.31.0" "$(<"$PR2_DATA/bin/plugin-root")" "install records the search-home path instead of the profile symlink path"
+  pr2_schedule uninstall >/dev/null
+fi
+pass "schedule install records the plugin cache path under the search home"
 
 finish_tests

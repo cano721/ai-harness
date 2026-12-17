@@ -227,6 +227,13 @@ rm -f "$AF_STUB/pr-fail"
 jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
 af_auto verify
 assert_eq "pr_open|null|null|null" "$(af_sig '"\(.status)|\(.verify_fail_count)|\(.verify_failed_since)|\(.verify_fail_reason)"')" "a successful check clears the failure marks"
+# 복구 뒤 null로 남은 실패 필드 때문에 열린 PR 시그니처를 sweep마다 다시 쓰지 않는다(#1203).
+AF_U1="$(af_sig '.updated_at')"
+for AF_I in 1 2; do
+  sleep 1 # updated_at이 초 단위라 차이를 볼 수 있는 최소 대기
+  af_auto verify
+  assert_eq "$AF_U1" "$(af_sig '.updated_at')" "successful sweep $AF_I after recovery keeps updated_at"
+done
 printf 'HTTP 403 Forbidden\n' >"$AF_STUB/pr-fail"
 af_auto verify
 rm -f "$AF_STUB/pr-fail"

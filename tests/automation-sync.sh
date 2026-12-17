@@ -192,4 +192,55 @@ assert_contains "$(cat "$TEST_TMP/amh.log")" "--head $head_logged" "the gate get
 if git -C "$SYNC_REPO" cat-file -e "$head_logged^{commit}" 2>/dev/null; then fail "the head commit exists only in the work clone"; fi
 pass "auto sync passes the work clone to the merge gate before removing it"
 
+# 무인 작업 clone은 sync 대상이 아니다(#1213): 같은 project_id의 원본과 autofix clone이 둘 다 PR 가능한 https origin이면
+# 이름순으로 앞선 clone이 골라져 clone 경로로 sync가 도는 문제가 있었다. 원본만 내야 한다.
+SYNC_CL_WT="$TEST_TMP/cache/ai-harness/worktrees"
+mkdir -p "$SYNC_CL_WT"
+SYNC_CL_CLONE="$SYNC_CL_WT/autofix-p-sync-svc-1234567890-abc123"
+SYNC_CL_ORIG="$TEST_TMP/sync-cl-orig"
+git clone -q "$SYNC_ORIGIN" "$SYNC_CL_CLONE" 2>/dev/null
+git clone -q "$SYNC_ORIGIN" "$SYNC_CL_ORIG" 2>/dev/null
+git -C "$SYNC_CL_CLONE" checkout -q develop
+git -C "$SYNC_CL_ORIG" checkout -q develop
+git -C "$SYNC_CL_CLONE" remote set-url origin "https://github.com/example/sync-svc.git"
+git -C "$SYNC_CL_ORIG" remote set-url origin "https://github.com/example/sync-svc.git"
+SYNC_CL_ORIG_REAL="$(cd "$SYNC_CL_ORIG" && pwd -P)"
+assert_eq "$SYNC_CL_ORIG_REAL" "$(HM_AUTO_WORKTREE_DIR="$SYNC_CL_WT" sync_cmd outdated --root "$SYNC_CL_CLONE" --root "$SYNC_CL_ORIG" | jq -r '.repo')" \
+  "outdated skips an unattended work clone and picks the original checkout"
+assert_eq "$SYNC_CL_ORIG_REAL" "$(HM_AUTO_WORKTREE_DIR="$SYNC_CL_WT" sync_cmd repos --root "$SYNC_CL_CLONE" --root "$SYNC_CL_ORIG" | jq -r '.repo')" \
+  "repos skips an unattended work clone and picks the original checkout"
+pass "sync discovery excludes unattended work clones of the same project"
+
+# 사용량 한도 휴지 중에는 sync를 띄우지 않는다(#1213): 한도 기록이 리셋 전이면 새 started 없이 usage_backoff로 건너뛴다.
+SYNC_BO_DATA="$TEST_TMP/sync-bo-data"
+mkdir -p "$SYNC_BO_DATA/events" "$SYNC_BO_DATA/harvest-auto"
+jq -cn --arg a "$SYNC_REPO" '{kind:"session",cwd:$a}' >"$SYNC_BO_DATA/events/sync.jsonl"
+jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{at:$at,event:"finished",project:"other",scope:"sync",result:"failed",exit_code:1,reason:"usage_limit"}' \
+  >"$SYNC_BO_DATA/harvest-auto/runs.jsonl"
+rm -f "$TEST_TMP/sync-bo-stub.out"
+HM_SYNC_AUTO=1 HM_SYNC_AUTO_DAILY_MAX=99 HM_LLM_BACKOFF_HOURS=5 HARNESS_METRICS_DIR="$SYNC_BO_DATA" HM_HARVEST_AUTO_FOREGROUND=1 \
+  HM_HARVEST_AUTO_CMD="$SYNC_STUB" HM_HARVEST_AUTO_AGENT=claude SYNC_STUB_OUT="$TEST_TMP/sync-bo-stub.out" \
+  HARNESS_CLAUDE_PROJECTS_DIR="$TEST_TMP/chain-claude" HARNESS_CODEX_SESSIONS_DIR="$TEST_TMP/chain-codex" HM_HARVEST_GLOBAL_DAYS=0 \
+  "$ROOT/scripts/harvest-auto.sh" sweep >/dev/null 2>&1
+assert_eq "0" "$(jq -s '[.[] | select(.event=="started")] | length' "$SYNC_BO_DATA/harvest-auto/runs.jsonl")" "no sync run starts during a usage limit backoff"
+assert_eq "usage_backoff" "$(jq -sr '[.[] | select(.event=="skipped")] | last | .reason' "$SYNC_BO_DATA/harvest-auto/runs.jsonl")" "the sync sweep logs usage_backoff"
+assert_not_file "$TEST_TMP/sync-bo-stub.out"
+pass "sync sweep rests during a usage limit backoff"
+
+# 한도로 실패한 sync는 마커에 사유를 남기고 실패 횟수를 늘리지 않는다(#1213).
+SYNC_LM_DATA="$TEST_TMP/sync-lm-data"
+SYNC_LM_STUB="$TEST_TMP/sync-lm-stub.sh"
+cat >"$SYNC_LM_STUB" <<'STUB'
+#!/usr/bin/env bash
+echo '{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","total_cost_usd":0,"result":"limit"}'
+exit 1
+STUB
+chmod +x "$SYNC_LM_STUB"
+mkdir -p "$SYNC_LM_DATA/sync-auto"
+jq -cn --arg p "$SYNC_PLUGIN" '{plugin:$p,result:"launched",fails:1}' >"$SYNC_LM_DATA/sync-auto/p-sync-svc.json"
+HARNESS_METRICS_DIR="$SYNC_LM_DATA" HM_HARVEST_AUTO_CMD="$SYNC_LM_STUB" "$ROOT/scripts/harvest-auto.sh" run sync-svc "sync-$SYNC_PLUGIN" "$SYNC_REPO" claude sync
+assert_eq "usage_limit" "$(jq -sr '[.[] | select(.event=="finished")] | last | .reason' "$SYNC_LM_DATA/harvest-auto/runs.jsonl")" "the finished record names the usage limit"
+assert_eq "failed|1|usage_limit" "$(jq -r '"\(.result)|\(.fails)|\(.reason)"' "$SYNC_LM_DATA/sync-auto/p-sync-svc.json")" "the sync marker keeps the usage_limit reason and does not count a failure"
+pass "a usage-limited sync records its reason in the marker without counting a failure"
+
 finish_tests

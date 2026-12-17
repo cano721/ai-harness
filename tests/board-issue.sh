@@ -2,6 +2,7 @@
 # 회귀 테스트 — Harness Board 이슈 감시: GET /api/issue-auto(상태·큐·처리 이력·하루 상한), POST /api/issue-auto/decide(결정 답 검증 →
 # issue-auto.sh answer 또는 일반 이슈 런의 driver resume), POST /api/issue-auto/configure(감시 설정·무인 병합, 다른 줄·권한 보존).
 # 실제 GitHub·러너는 부르지 않는다: 격리 HARNESS_METRICS_DIR에 issue-auto 상태·기록을 두고, answer와 driver는 인자만 남기는 가짜다.
+# 다루는 모듈: scripts/board/issue_auto.py
 # 실행: bash tests/run.sh board-issue
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -43,8 +44,15 @@ jq -cn --arg repo "$BI_T/ia-clone" --arg id "$BI_IA_RUN" '{run_id:$id, status:"w
 jq -cn --arg repo "$BI_CLONE" --arg id "$BI_GEN_RUN" '{run_id:$id, status:"waiting_decision", node:"approval", repo:$repo, request:"이슈", started_at:"2026-11-01T00:00:00Z",
   issue:{ref:"42", source:"github", id:"42", url:"https://github.com/acme/svc/issues/42", title:"CSV 내보내기"}}' >"$BI_GEN_DIR/state.json"
 # 가짜 issue-auto: answer만 인자를 남기고 나머지는 진짜 스크립트로 넘긴다. 가짜 driver: 받은 인자를 한 줄에 하나씩 남긴다.
+# retry는 받은 인자를 남기고 retry.rc(기본 0)·retry.out·retry.err를 낸다.
 cat >"$BI_T/issue-auto.sh" <<EOF
 #!/usr/bin/env bash
+if [[ "\$1" == retry ]]; then
+  printf '%s\n' "\$@" >"$BI_T/retry.args"
+  printf '%s\n' "\${HM_RETRY_BY:-}" >"$BI_T/retry.by"
+  cat "$BI_T/retry.out" 2>/dev/null; cat "$BI_T/retry.err" >&2 2>/dev/null
+  exit "\$(cat "$BI_T/retry.rc" 2>/dev/null || echo 0)"
+fi
 if [[ "\$1" == answer ]]; then
   shift
   printf '%s\n' "\$@" >"$BI_T/answer.args"
@@ -374,6 +382,35 @@ BI_TPL_DUP="$(<"$ROOT/scripts/board/template.html")"
 assert_contains "$BI_TPL_DUP" "이슈 감시가 연 열린 PR이" "the screen words the duplicate PR notice"
 assert_contains "$BI_TPL_DUP" "하나만 남기고 닫으십시오" "the notice tells what to do"
 pass "board issue-auto view reports duplicate open PRs until they are cleared"
+
+# #1223 AC4. POST /api/issue-auto/retry {key}: 모니터링 기록 키만 받아 issue-auto.sh retry <key>를 인자 배열로 부른다.
+# 성공은 200, no-op·거부(rc 3 등)는 409와 안내. 잘못된 키는 400이고 가짜가 불리지 않는다. 토큰·Origin이 틀리면 403.
+BI_RKEY="acme#monitor:sentry:4f2a9c"
+rm -f "$BI_T/retry.args" "$BI_T/retry.rc" "$BI_T/retry.err"
+printf '%s\n' "{\"ok\":true,\"changed\":true,\"key\":\"$BI_RKEY\",\"status\":\"queued\"}" >"$BI_T/retry.out"
+code="$(bi_post retry "$(jq -cn --arg k "$BI_RKEY" '{key:$k}')")"
+assert_eq 200 "$code" "retry accepts a monitor record key ($(cat "$BI_T/resp"))"
+assert_eq "$(printf '%s\n' retry "$BI_RKEY")" "$(cat "$BI_T/retry.args")" "retry calls issue-auto.sh retry with exactly the key"
+assert_eq board "$(cat "$BI_T/retry.by")" "the board marks the retry as its own"
+assert_eq "true|다시 큐에 넣었습니다. 다음 확인 때 새로 시작합니다." "$(jq -r '"\(.ok)|\(.message)"' "$BI_T/resp")" "retry reports the requeue"
+printf '%s\n' '{"ok":true,"changed":false,"status":"working"}' >"$BI_T/retry.out"
+assert_eq 409 "$(bi_post retry "$(jq -cn --arg k "$BI_RKEY" '{key:$k}')")" "a no-op retry is 409"
+assert_contains "$(jq -r .message "$BI_T/resp")" "working" "the no-op names the state"
+: >"$BI_T/retry.out"; printf '3\n' >"$BI_T/retry.rc"
+printf '%s\n' '열린 결정 질문이 있어 다시 실행하지 않습니다. 답을 넘기세요: issue-auto.sh answer --run r1 --decide <ID>=<답>' >"$BI_T/retry.err"
+assert_eq 409 "$(bi_post retry "$(jq -cn --arg k "$BI_RKEY" '{key:$k}')")" "a refused retry is 409"
+assert_contains "$(jq -r .message "$BI_T/resp")" "issue-auto.sh answer --run r1" "the refusal carries the answer hint"
+rm -f "$BI_T/retry.args" "$BI_T/retry.rc" "$BI_T/retry.err"
+# shellcheck disable=SC2016  # 셸 메타 문자를 문자 그대로 보낸다
+BI_META='acme#monitor:sentry:$(id)'
+for bad in 'acme#7' "$BI_META" 'acme#monitor:sentry:a;b' '' 7; do
+  assert_eq 400 "$(bi_post retry "$(jq -cn --arg k "$bad" '{key:(if $k == "7" then 7 else $k end)}')")" "a bad retry key is 400 ($bad)"
+done
+assert_not_file "$BI_T/retry.args"
+assert_eq 403 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "$(jq -cn --arg t "$BI_TOKEN" --arg k "$BI_RKEY" '{t:$t, key:$k}')" "$BI_BASE/api/issue-auto/retry")" "retry checks the Origin"
+assert_eq 403 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BI_BASE" -d "$(jq -cn --arg k "$BI_RKEY" '{t:"wrong", key:$k}')" "$BI_BASE/api/issue-auto/retry")" "retry checks the token"
+assert_not_file "$BI_T/retry.args"
+pass "#1223 AC4: board retry hands a monitor record key to issue-auto.sh retry"
 
 assert_eq "true" "$(bi_sh stop | jq -r '.stopped')" "issue board stops"
 finish_tests

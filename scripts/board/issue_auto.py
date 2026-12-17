@@ -7,6 +7,8 @@
 - 결정 답: 서버가 먼저 런 ID·알려진 런·열린 결정·옵션 key·자유 서술 제약을 검사한다. 이슈 감시 기록의 런은 issue-auto.sh answer
   (같은 lock·기록·라벨 경로)로, 사람이 start --issue로 띄운 이슈 런은 그 저장소의 driver resume --decide ... --decided-by board를
   detached로 띄운다(출력은 런 폴더 로그). 보드 요청은 resume이 도는 동안 막히지 않는다.
+- 다시 실행(#1223): 결정 질문 없이 멈추거나 실패한 모니터링 소스 기록은 키를 검사한 뒤 issue-auto.sh retry <key>(tick lock 안 재큐잉의
+  단일 작성자)로만 다시 큐에 넣는다. 진행 중·대상 아닌 상태와 거부(열린 결정 질문·회차 진행 중)는 409로 안내한다.
 - 설정: 감시 켜기·조치 단계·상한·동시 실행 수(1~5)·예산·허용 작성자는 issue-auto.sh configure(값 검증·원자적 쓰기의 단일 작성자),
   무인 병합(HM_ISSUE_AUTO_MERGE)은 settings.write_user_config(다른 줄·권한 보존)로 쓴다.
 - 외부 프로세스는 subprocess 인자 배열로만 부른다. 셸 문자열을 만들지 않는다.
@@ -23,6 +25,7 @@ RUNNER_REL = os.path.join(".ai-harness", "workflows", "workflow-driver.sh")
 RUNS_LIMIT = 50
 RUN_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+RETRY_KEY_RE = re.compile(r"^[^#\s]+#monitor:[A-Za-z0-9_-]+:[A-Za-z0-9._:-]+$")  # issue-auto.sh retry와 같은 키 규칙
 KEY_LIKE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")  # issue-auto.sh answer와 같은 규칙: 옵션 key처럼 생긴 짧은 낱말은 오타로 본다
 TEXT_MAX = 500
 DECIDES_MAX = 20
@@ -37,10 +40,10 @@ def _child_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("HM_ISSUE_")}
 
 
-def _run(args, timeout):
+def _run(args, timeout, extra_env=None):
     try:
         out = subprocess.run([hplatform.bash(), ISSUE_AUTO_SH, *args], capture_output=True, text=True, timeout=timeout,
-                             env=_child_env(), stdin=subprocess.DEVNULL)
+                             env={**_child_env(), **(extra_env or {})}, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return "timeout", "", f"{timeout}초 안에 끝나지 않았습니다"
     return out.returncode, out.stdout, out.stderr
@@ -337,6 +340,21 @@ class Store:
         except OSError as e:
             return 409, {"ok": False, "message": f"러너를 띄우지 못했습니다: {e.strerror or e}"}
         return 200, {"ok": True, "launched": True, "message": "답을 넘겼습니다. 러너가 이어 가는 중입니다."}
+
+    # ── 다시 실행 ──────────────────────────────────────────────────────────────
+    def retry(self, req):
+        key = req.get("key")
+        if not isinstance(key, str) or len(key) > 300 or not RETRY_KEY_RE.fullmatch(key):
+            return 400, {"ok": False, "message": "다시 실행할 모니터링 기록 키가 올바르지 않습니다."}
+        rc, out, err = _run(["retry", key], 60, {"HM_RETRY_BY": "board"})
+        rows = _json_lines(out)
+        res = rows[-1] if rows and isinstance(rows[-1], dict) else {}
+        if rc == 0 and res.get("changed") is True:
+            return 200, {"ok": True, "message": "다시 큐에 넣었습니다. 다음 확인 때 새로 시작합니다."}
+        if rc == 0 and res.get("changed") is False:
+            st = res.get("status") if isinstance(res.get("status"), str) else ""
+            return 409, {"ok": False, "message": f"지금 상태({st[:40] or '알 수 없음'})에서는 다시 실행하지 않습니다. 화면을 새로 고쳐 확인하세요."}
+        return 409, {"ok": False, "message": _last_line(err, out) or "다시 실행하지 못했습니다."}
 
     # ── 설정 ────────────────────────────────────────────────────────────────
     def configure(self, req):

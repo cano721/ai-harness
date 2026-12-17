@@ -130,14 +130,16 @@ release_given_up() { # $1=project $2=batch_id $3=marker
     --reason "$(last_fail_reason "$1" "$2")" >/dev/null 2>&1 || true
 }
 
-# 임시·테스트 clone은 project harvest 저장소로 쓰지 않는다(#1191): origin이 원격 주소가 아니거나(로컬 경로·file://)
-# 경로가 .claude/jobs/ 아래다. origin이 없는 저장소는 쓴다. 주소는 insteadOf를 풀지 않은 설정값이다(make_work_dir가 clone에 옮기는 값).
+# 임시·테스트 clone은 project harvest 저장소로 쓰지 않는다(#1191): origin이 로컬 경로(/·./·../·~ 시작, file://,
+# 저장소 루트 기준으로 있는 디렉터리)거나 경로가 .claude/jobs/ 아래다. 그 밖의 scp형([user@]host:path)·URL형(scheme://)은
+# 원격으로 본다(#1205). origin이 없는 저장소는 쓴다. 주소는 insteadOf를 풀지 않은 설정값이다(make_work_dir가 clone에 옮기는 값).
 unusable_repo_root() { # $1=repo_root → 쓰지 않을 저장소면 0
   local url=""
   case "$1/" in */.claude/jobs/*) return 0 ;; esac
   url="$(git -C "$1" config --get remote.origin.url 2>/dev/null)" || return 1
-  case "$url" in git@*:*|ssh://*|http://*|https://*) return 1 ;; esac
-  return 0
+  case "$url" in /*|./*|../*|\~*|file://*) return 0 ;; esac
+  [[ -d "$1/$url" ]] && return 0
+  return 1
 }
 
 # 업데이트 전 버전은 project 범위가 left_for_user로 끝난 batch의 표시를 launched로 남겼다. 실행 기록에서 그 batch의 마지막
@@ -663,6 +665,11 @@ maybe_sync_run() {
       log_skip "$project" "sync-$plugin" busy
       return 0
     fi
+    # 사용량 한도 휴지 중이면 리셋 전에 띄워도 같은 이유로 실패한다(#1213). 한도는 모든 프로젝트가 같이 쓴다.
+    if hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}"; then
+      log_skip "$project" "sync-$plugin" usage_backoff
+      return 0
+    fi
     agent="$(resolve_agent)"
     # Codex 샌드박스는 .git이 읽기 전용이라 브랜치·커밋·PR까지 갈 수 없다.
     if [[ "$agent" != "claude" ]]; then
@@ -955,7 +962,9 @@ command_run() {
   if [[ "$scope" == "sync" ]]; then
     mkdir -p "$SYNC_DIR"
     jq -cn --arg plugin "${batch_id#sync-}" --arg at "$(now_iso)" --arg result "$result" --argjson fails "$fails" \
-      '{plugin:$plugin,at:$at,result:$result,fails:$fails,auth_checked:true}' >"$(sync_marker "$project")" 2>/dev/null || true
+      --arg reason "$([[ "$result" == "failed" ]] && printf '%s' "$fail_reason")" \
+      '{plugin:$plugin,at:$at,result:$result,fails:$fails,auth_checked:true} + (if $reason != "" then {reason:$reason} else {} end)' \
+      >"$(sync_marker "$project")" 2>/dev/null || true
   fi
   append_run "$(jq -cn --arg at "$(now_iso)" --arg project "$project" --arg batch "$(batch_key "$batch_id")" \
     --arg scope "$scope" --arg result "$result" --argjson exit_code "$exit_code" \

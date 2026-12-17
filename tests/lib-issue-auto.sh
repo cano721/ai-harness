@@ -21,6 +21,20 @@ printf '%s\n' "$*" >>"$IA_STUB/gh.log"
 [[ ! -f "$IA_STUB/gh-hook" ]] || bash "$IA_STUB/gh-hook" "$@"
 # gh-view-fail: 이 파일이 있으면 issue view가 실패한다(조회 실패 재현. gh-hook은 종료 코드가 무시돼 못 쓴다).
 [[ "$1 $2" != "issue view" || ! -f "$IA_STUB/gh-view-fail" ]] || { echo "gh: connection error" >&2; exit 1; }
+# gh-write-fail-edit·gh-write-fail-close·gh-write-fail-comment: 숫자 N>0이면 해당 쓰기 호출(issue edit·close·comment)이 N번 실패하고(N-1을 다시 씀) 이슈 DB·comments.log는 바뀌지 않는다.
+write_fail() { # $1=edit|close|comment
+  local f="$IA_STUB/gh-write-fail-$1" n=0
+  [[ -f "$f" ]] || return 1
+  IFS= read -r n <"$f" || true
+  [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) || return 1
+  printf '%s\n' "$((n - 1))" >"$f"
+  echo "error connecting to api.github.com" >&2
+}
+case "$1 $2" in
+  "issue edit") ! write_fail edit || exit 1 ;;
+  "issue close") ! write_fail close || exit 1 ;;
+  "issue comment") ! write_fail comment || exit 1 ;;
+esac
 DB="$IA_STUB/issues.json"
 # 가짜 이슈 DB는 테스트(ia_issue·ia_edit_issue)와 백그라운드 worker의 가짜 gh issue edit·close가 함께 고친다 — 같은 lock으로 직렬화한다(#1166).
 # 남은 lock을 가져가지 않는다 — 가져가는 판정(기다린 시간·잡은 pid)은 막 풀리고 다시 잡힌 lock을 지워 쓰기를 잃는다. ia_reset은 lock을 잡고 DB를 비운다(60초 넘게
@@ -112,6 +126,10 @@ case "$1 $2" in
     touch "$IA_STUB/ci-rerun-done" ;;
   "run view") # 병합 커밋 CI 실패 job 이름(#1184): ci-jobs.json이 있으면 그것을, 없으면 빈 jobs를 답한다.
     if [[ -f "$IA_STUB/ci-jobs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-jobs.json")"; else echo '{"jobs":[]}'; fi ;;
+  api\ repos/*/actions/runs/*/jobs*) # 병합 커밋 CI run의 job 목록(REST, 환경 미배정 판별): ci-api-jobs-<run id>.json 우선, 없으면 ci-api-jobs.json, 둘 다 없으면 빈 jobs.
+    rid="${2#*/actions/runs/}"; rid="${rid%%/*}"
+    if [[ -f "$IA_STUB/ci-api-jobs-$rid.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-api-jobs-$rid.json")"
+    elif [[ -f "$IA_STUB/ci-api-jobs.json" ]]; then printf '%s\n' "$(<"$IA_STUB/ci-api-jobs.json")"; else echo '{"jobs":[]}'; fi ;;
   "api graphql") # 이슈 상태 묶음 조회(#1124): 저장소 alias(rN) 아래 이슈 alias(iN)를 issues.json의 같은 번호 state로 답한다(저장소는 구분하지 않는다).
     [[ ! -f "$IA_STUB/graphql-fail" ]] || { echo "graphql: could not connect" >&2; exit 1; }
     q="$(arg -f "$@")"; q="${q#query=}"
@@ -172,6 +190,17 @@ if [[ "$(mode hang)" == true ]]; then
   for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
   status=stopped code=30
 fi
+# term_wait(#1230): 제한 시간 TERM을 기다린다. state.json(status running, .node)을 대기 전에 써 두고 짧게 쉬며 기다린다(최대 약 15초 — TERM이 안 와도 끝난다).
+# catch: TERM을 잡아 state를 running으로 둔 채 exit 30(실제 러너의 on_stop_signal). nocatch: TERM을 잡지 않아 rc 143. proceed: TERM을 받으면 평소 경로로 마저 진행.
+# TERM이 오지 않으면 catch·nocatch는 state running·exit 30으로 끝난다(수정 전 증상 그대로). 받았으면 term-received 파일을 남긴다(proceed·catch).
+if [[ -n "$(mode term_wait)" ]]; then
+  jq -n --arg id "$id" --arg n "$(mode node)" '{run_id:$id, status:"running", node:($n | if . == "" then "behavior_review" else . end)}' >"$run/state.json"
+  termed=""
+  [[ "$(mode term_wait)" == nocatch ]] || trap 'termed=1; touch "$IA_STUB/term-received"' TERM
+  for _ in $(seq 1 300); do [[ -z "$termed" ]] || break; sleep 0.05; done
+  [[ "$(mode term_wait)" == proceed ]] || exit 30
+  trap - TERM
+fi
 if [[ -n "$pr" ]]; then issue set_state "$ref" pr-open; trace; fi
 [[ "$(mode write)" != true ]] || echo x >dirty.txt
 if [[ "$(mode commit)" == true ]]; then echo y >c.txt; git add c.txt && git commit -qm c; fi
@@ -221,12 +250,13 @@ CUR0="2026-11-01T00:00:00Z"
 ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
-    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_TIMEOUT_SECONDS -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES -u HM_ISSUE_AUTO_OVERLAP_MAX_TICKS \
     -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES -u HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX \
+    -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN -u HM_ISSUE_AUTO_WRITE_RETRY_MAX \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
-    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
+    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" HM_ISSUE_AUTO_TIMEOUT_SECONDS="${IA_TIMEOUT_SECONDS:-}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
 # shellcheck disable=SC2120  # 추가 줄은 영역 파일이 넘긴다
@@ -241,8 +271,9 @@ ia_ncpu() {
 ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
-  rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
-  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail}
+  rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,term-received,last-request.md}
+  rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,ci-api-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail,gh-write-fail-edit,gh-write-fail-close,gh-write-fail-comment}
+  rm -f "$IA_STUB"/ci-api-jobs-*.json
   rm -rf "$IA_RUNS"
   rm -rf "$IA_DATA/auto-merge"
   # 로그인 만료 대기(#1131) 이음매: 가짜 확인·계정 목록 기록과 계정 전환 설정, 이음매 env를 비운다.

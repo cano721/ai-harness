@@ -88,7 +88,7 @@ HM_ISSUE_AUTO_DAILY_MAX=5        # 하루 시작 상한. 0 = 하루 0회, 1000 �
 HM_ISSUE_AUTO_CONCURRENCY=1      # 동시에 처리할 이슈 수(1~5, 틀리면 1). 칸마다 issue-auto/running(.<n>).lock. 하루 상한은 칸 합계. 2 이상은 로컬 CPU·메모리·clone 디스크 부하, 사용량 한도에 더 빨리 닿음, 같은 저장소 PR끼리 충돌·base sync 증가
 HM_ISSUE_AUTO_BUDGET_USD=10      # 실행당 예산(노드 로그 total_cost_usd 합계, codex는 비용 정보 없음). unlimited = 감시 안 함
 HM_ISSUE_AUTO_AUTHORS=           # 허용 작성자(쉼표 구분, GitHub login·Jira accountId). 비면 harness:auto 라벨 이슈만 처리
-HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run
+HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow-driver.sh stop --run 후 같은 clone에서 한 번 자동 resume, 또 넘으면 failed(clone 보존, harness:retry로 이어 감)
 HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
@@ -100,6 +100,8 @@ HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조�
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
 HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
+HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미배정 cancelled job(+그 때문에 실패한 집계 job)뿐일 때(환경 미배정) 코드 실패 상한과 따로 다시 돌리는 병합 커밋당 최대 횟수. 그 뒤에도 같으면 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체한다
+HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365

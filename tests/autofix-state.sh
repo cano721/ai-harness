@@ -390,4 +390,46 @@ assert_eq "$AFM_IA_SAVED" "$(<"$AFM_IA")" "a second apply changes nothing"
 assert_eq "옮길 autofix 상태가 없습니다" "$(afm --project af-svc)" "--project limits the scan to one project"
 pass "AC-migrate: autofix migrate previews, backs up and moves in-flight signatures once"
 
+# #1206 queue mark --state duplicate: 대상이 같은 프로젝트에서 진행 중(pr_open·verifying·awaiting_approval)일 때만 연결한다.
+# --pr이 없으면 대상의 PR을 쓴다. 대상이 진행 중이 아니거나 없거나 자기 자신이면 0이 아닌 종료 코드와 오류 문구를 내고 쓰지 않는다.
+AFD_FILE="$AF_DATA/autofix/$(hm_short_key af-dup)/state.json"
+mkdir -p "${AFD_FILE%/*}"
+jq -n '{project:"af-dup", signatures:{
+  "sentry:hashA":{status:"pr_open", pr:"https://example.com/acme/repo/pull/1", title:"A"},
+  "sentry:hashB":{status:"working", attempts:1, title:"B"},
+  "sentry:hashC":{status:"working", attempts:1, title:"C"},
+  "sentry:hashD":{status:"declined", pr:"https://example.com/acme/repo/pull/4", title:"D"}}}' >"$AFD_FILE"
+afd() { HARNESS_METRICS_DIR="$AF_DATA" "$ROOT/scripts/autofix-auto.sh" queue mark --project af-dup "$@"; }
+AFD_OUT="$(afd --signature sentry:hashB --state duplicate --duplicate-of sentry:hashA --pr https://example.com/acme/repo/pull/1 2>&1)" \
+  || fail "queue mark duplicate against an in-progress target succeeds: $AFD_OUT"
+assert_eq "duplicate|sentry:hashA|https://example.com/acme/repo/pull/1|0" \
+  "$(jq -r '.signatures["sentry:hashB"] | "\(.status)|\(.duplicate_of.signature)|\(.duplicate_of.pr)|\(.attempts)"' "$AFD_FILE")" "B is linked to A and its attempt is returned"
+afd --signature sentry:hashC --state duplicate --duplicate-of sentry:hashA >/dev/null 2>&1 || fail "--pr is optional"
+assert_eq "https://example.com/acme/repo/pull/1" "$(jq -r '.signatures["sentry:hashC"].duplicate_of.pr' "$AFD_FILE")" "without --pr the target's PR is used"
+AFD_SAVED="$(<"$AFD_FILE")"
+for afd_t in sentry:hashD sentry:nothere sentry:hashB; do
+  afd_rc=0
+  AFD_OUT="$(afd --signature sentry:hashB --state duplicate --duplicate-of "$afd_t" 2>&1)" || afd_rc=$?
+  [[ "$afd_rc" != 0 ]] || fail "a duplicate of $afd_t (not in progress, missing or itself) is refused"
+  assert_contains "$AFD_OUT" "진행 중" "the refusal against $afd_t says the target is not in progress"
+done
+afd_rc=0; afd --signature sentry:hashB --state duplicate >/dev/null 2>&1 || afd_rc=$?
+[[ "$afd_rc" != 0 ]] || fail "--state duplicate needs --duplicate-of"
+assert_eq "$AFD_SAVED" "$(<"$AFD_FILE")" "a refused duplicate writes nothing"
+pass "#1206 queue mark duplicate links only to an in-progress target of the same project"
+
+# #1206 후보: duplicate 시그니처는 대상이 진행 중이거나 resolved(재발 판정은 verify가 한다)인 동안 후보로 나오지 않는다.
+# 대상이 그 밖의 끝 상태(PR 닫힘 등)로 가면 reason unlinked로 다시 후보가 된다.
+AFC_SAVED="$(<"$AF_DATA/autofix/p-af-svc/state.json")"
+afc_reason() { af_auto candidates --project af-svc --root "$AF_REPO" | jq -r 'select(.signature == "sentry:101") | .reason'; }
+af_state '.signatures["sentry:101"] = {status:"duplicate", duplicate_of:{signature:"sentry:900", pr:"https://github.com/acme/svc/pull/90", at:"2026-12-01T00:00:00Z"}, attempts:0, title:"t"}
+  | .signatures["sentry:900"] = {status:"pr_open", pr:"https://github.com/acme/svc/pull/90", attempts:1, title:"A"}'
+assert_eq "" "$(afc_reason)" "a duplicate of an in-progress fix is not a candidate"
+af_state '.signatures["sentry:900"].status = "resolved"'
+assert_eq "" "$(afc_reason)" "a duplicate of a resolved fix waits for verify"
+af_state '.signatures["sentry:900"].status = "declined"'
+assert_eq "unlinked" "$(afc_reason)" "a duplicate of a declined fix becomes a candidate again"
+printf '%s\n' "$AFC_SAVED" >"$AF_DATA/autofix/p-af-svc/state.json"
+pass "#1206 candidates hold a duplicate while its target is in progress and release it otherwise"
+
 finish_tests

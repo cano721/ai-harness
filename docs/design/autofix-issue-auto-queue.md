@@ -24,7 +24,20 @@
 
 ### 큐가 주는 것과 주지 않는 것
 
-중복 감지·결정 대기·이어 가기·슬롯·PR 호스트 연결 실패 처리(`adapter_unreachable`·`auth_wait`)는 이슈 기록과 같은 코드가 한다. 중복 감지(`check_duplicates`)는 **같은 기록 키**에 러너 PR이 둘 이상 열린 경우만 잡는다(`duplicate_prs`). 예외 클래스가 다른 두 시그니처가 같은 근본 원인인 경우(#1195 시나리오)는 기록 키가 달라 이 통합으로는 막히지 않는다 — 진행 중 시그니처 목록을 러너 입력에 싣고 `duplicate_of`로 잇는 일은 #1206 범위다.
+중복 감지·결정 대기·이어 가기·슬롯·PR 호스트 연결 실패 처리(`adapter_unreachable`·`auth_wait`)는 이슈 기록과 같은 코드가 한다. 중복 감지(`check_duplicates`)는 **같은 기록 키**에 러너 PR이 둘 이상 열린 경우만 잡는다(`duplicate_prs`). 예외 클래스가 다른 두 시그니처가 같은 근본 원인인 경우(#1195 시나리오)는 기록 키가 달라 `check_duplicates`로는 막히지 않는다 — 아래 #1206 절차가 맡는다.
+
+### 근본 원인이 같은 다른 시그니처(#1206)
+
+같은 기록 키 중복(`check_duplicates`)은 그대로 두고, 다른 시그니처끼리의 중복은 에이전트 판단과 큐 연결로 막는다. 스택·메시지 유사도로 자동 판정하지 않는다.
+
+- **입력**: `queue fetch`가 러너 입력(`--monitor-error`)에 `in_progress`를 싣는다 — 같은 프로젝트 autofix 상태에서 자기를 뺀 `pr_open`·`verifying`·`awaiting_approval` 시그니처를 최근 갱신 순으로 최대 20개, 항목 `{signature, title, pr, summary}`(제목·요약 300자). 러너 본문에는 외부 입력 경고와 함께 `## 진행 중인 다른 자동 수정` 절이 붙는다.
+- **보고**: bug-fix Brief가 `duplicate_of`(`{signature, pr}` 또는 null)를 낸다. 진행 중 PR과 근본 원인이 같으면 새 PR을 열지 않고 duplicate로 보고한다. `--monitor-error` 런에서 값이 있으면 러너는 상태 `.duplicate_of`를 남기고 승인·수정 없이 `brief → user_decision`(`duplicate_of_in_progress_fix`)으로 멈춘다(exit 20). Brief는 PR·코드 변경보다 앞이라 중복 수정이 생기기 전에 멈춘다.
+- **연결**: worker가 rc 20과 `.duplicate_of`를 보면 `autofix-auto.sh queue mark --state duplicate --duplicate-of <sig> [--pr <url>]`를 부른다. 대상이 같은 프로젝트에서 진행 중일 때만(lock 안에서 확인) 시그니처는 `duplicate`(`duplicate_of:{signature, pr, at}`, 시도 횟수는 되돌림), 기록은 `ignored`(reason `duplicate_of`)가 된다. 에이전트 출력도 외부 입력을 읽은 결과라 믿지 않는다 — 없는·끝난 대상이면 연결하지 않고 기존 결정 대기(`needs-decision`)로 둔다.
+- **재큐 금지**: `candidates_for`는 대상이 진행 중이거나 `resolved`인 동안 `duplicate` 시그니처를 후보로 내지 않는다(옛 `linked`와 같은 방식). 대상이 그 밖의 끝 상태(PR 닫힘·포기·재발 등)로 가면 `unlinked`로 다시 낸다 — 연결이 막힘이 되지 않게 하는 최소 처리다.
+- **재발 판정**: `verify`가 대상 `resolved`를 보면 연결된 시그니처를 `verifying`으로 옮기고 대상의 `pr`·`merged_at`·`merge_commit`·`deployed_at`을 받는다. 다음 판정부터 자기 meta로 같은 관찰 창 규칙을 돈다(다시 나오면 `regressed`, 조용하면 `resolved`).
+- **표시**: `autofix-auto.sh status`는 `duplicate_of`와 역방향 `duplicates`를, `issue-auto.sh status`는 `linked`(`duplicate_of`가 있는 기록)를 낸다. 보드 자동 수정 화면은 중복 배지와 대상 시그니처·PR, 대상 쪽의 연결된 시그니처를 보인다.
+
+다른 저장소 사이의 중복과 bug-fix가 아닌 그래프는 다루지 않는다.
 
 ## 결정 2. guard는 유지하고 러너에 넘긴다
 

@@ -816,4 +816,72 @@ assert_contains "$BAF729_DRAWER" "b.append(el('p', 'ds-caption', f.reason))" "ea
 case "$BAF729_DRAWER" in *"innerHTML"*) fail "followups are not inserted as HTML" ;; esac
 pass "#729 AC6: the autofix card and drawer show followups"
 
+# #1206 AC5: 근본 원인이 같아 다른 시그니처에 연결된 에러(duplicate)는 대상 시그니처·PR을, 대상은 연결된 시그니처 목록을 싣는다.
+# 상태 값을 믿지 않는다: 시그니처는 문자열, PR은 https만, 목록은 문자열만 최대 20개. 연결이 없으면 duplicate_of null·duplicates 빈 배열이다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+sigs = [{"project": "shop", "signature": "sentry:1", "status": "pr_open", "title": "TypeError in cart", "pr": "https://github.com/acme/shop/pull/11",
+         "updated_at": "2026-12-03T00:00:00Z", "duplicates": ["sentry:2", 5]},
+        {"project": "shop", "signature": "sentry:2", "status": "duplicate", "title": "KeyError in cart", "updated_at": "2026-12-03T00:00:00Z",
+         "duplicate_of": {"signature": "sentry:1", "pr": "https://github.com/acme/shop/pull/11", "at": "2026-12-02T00:00:00Z"}, "duplicates": []},
+        {"project": "shop", "signature": "sentry:3", "status": "duplicate", "title": "bad", "updated_at": "2026-12-03T00:00:00Z",
+         "duplicate_of": {"signature": "sentry:1", "pr": "javascript:alert(1)"}},
+        {"project": "shop", "signature": "sentry:4", "status": "pr_open", "title": "plain", "updated_at": "2026-12-03T00:00:00Z"}]
+st = af.Store(sys.argv[2])
+st._cached = lambda args: "".join(json.dumps(s) + "\n" for s in sigs)
+st._load = lambda name: {}
+items = {i["signature"]: i for i in st.items(lambda: [], lambda r: r, ttl=0)}
+assert items["sentry:2"]["duplicate_of"] == {"signature": "sentry:1", "pr": "https://github.com/acme/shop/pull/11", "at": "2026-12-02T00:00:00Z"}, items["sentry:2"]
+assert items["sentry:2"]["stage"] == "duplicate" and items["sentry:2"]["state"] == "running", items["sentry:2"]
+assert items["sentry:3"]["duplicate_of"]["pr"] is None, items["sentry:3"]
+assert items["sentry:1"]["duplicates"] == ["sentry:2"] and items["sentry:1"]["duplicate_of"] is None, items["sentry:1"]
+assert items["sentry:4"]["duplicates"] == [] and items["sentry:4"]["duplicate_of"] is None, items["sentry:4"]
+st.config = lambda: {"repos": ["shop"]}
+st.readiness = lambda repo: {}
+view = st.view([], lambda r: r)
+vs = {s["signature"]: s for r in view["repos"] for s in r["signatures"]}
+assert vs["sentry:2"]["duplicate_of"]["signature"] == "sentry:1" and vs["sentry:1"]["duplicates"] == ["sentry:2"], vs
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1206" || fail "autofix items and view carry cleaned duplicate links"
+assert_contains "$(sed -n '/function afStatus(i) {/,/^  }$/p' "$ROOT/scripts/board/template.html")" "if (st === 'duplicate') return" "afStatus has a badge for a linked duplicate"
+BAF1206_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+assert_contains "$BAF1206_DRAWER" "같은 원인으로 추적 중인 시그니처" "the drawer shows the target signature of a duplicate"
+assert_contains "$BAF1206_DRAWER" "it.duplicate_of.pr" "the drawer links the target PR"
+assert_contains "$BAF1206_DRAWER" "같은 원인으로 연결된 시그니처" "the drawer shows the linked signatures of a target"
+assert_contains "$BAF1206_DRAWER" "(it.duplicates || []).length" "the linked line appears only when there are linked signatures"
+case "$BAF1206_DRAWER" in *"innerHTML"*) fail "duplicate links are not inserted as HTML" ;; esac
+pass "#1206 AC5: the autofix board shows duplicate links both ways"
+
+# #1223 AC4: 자동 수정 서랍은 이슈 감시 기록이 needs-decision·failed이고 보드 서버로 열었을 때만 [다시 실행]을 그리고,
+# 누르면 /api/issue-auto/retry에 기록 키를 보낸 뒤 결과를 토스트로 알리고 다시 읽어 그린다.
+BAF1223_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+BAF1223_RETRY="$(sed -n "/if (SERVER && it.queue && \['needs-decision', 'failed'\].includes(it.queue.status)) {/,/^      }$/p" <<<"$BAF1223_DRAWER")"
+[[ -n "$BAF1223_RETRY" ]] || fail "the retry button is guarded by SERVER and a needs-decision or failed queue record"
+assert_contains "$BAF1223_RETRY" "btn('다시 실행', 'ds-btn--sm')" "the drawer draws a small retry button"
+assert_contains "$BAF1223_RETRY" "post('/api/issue-auto/retry', { key: it.queue.key })" "the retry button posts the record key"
+assert_contains "$BAF1223_RETRY" "busy(rb, " "the retry button shows it is busy"
+assert_contains "$BAF1223_RETRY" "await loadAutofix(true); renderDrawer();" "the drawer reloads after a retry"
+assert_contains "$BAF1223_RETRY" "보드 서버에 닿지 못했습니다" "an unreachable server shows a failure toast"
+assert_eq 1 "$(grep -c "다시 실행'" <<<"$BAF1223_DRAWER")" "the retry button appears only in the guarded block"
+# 성공하면 서랍의 큐 줄이 바로 '대기'가 되게: 화면은 it.queue를 queued로 바꾸고 /status.json을 다시 읽으며,
+# 서버는 status 캐시와 자동 수정 항목(items) 캐시를 함께 비운다. items 캐시를 비우면 다음 읽기가 새 큐 상태를 본다.
+assert_contains "$BAF1223_RETRY" "if (res.ok) { it.queue = { ...it.queue, status: 'queued', reason: 'retry' }; lastSig = ''; await refresh().catch(() => {}); }" "a successful retry shows the queued record and reloads the list"
+assert_contains "$(sed -n '/if path == "\/api\/issue-auto\/retry":/,/return self._send/p' "$ROOT/scripts/board/board-server.py")" "AUTOFIX.forget_items()" "the retry endpoint drops the autofix items cache"
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+st = af.Store(sys.argv[2])
+st._cached = lambda args: json.dumps({"project": "acme", "signature": "sentry:aaa111", "status": "needs_decision", "title": "t", "updated_at": "2026-12-03T00:00:00Z"}) + "\n"
+st._load = lambda name: {}
+qs = [{"acme#monitor:sentry:aaa111": {"status": "needs-decision", "reason": "no_decision"}}]
+st.queue = lambda: qs[0]
+q = lambda: [i.get("queue") for i in st.items(lambda: [], lambda r: r)][0]
+assert q()["status"] == "needs-decision", q()
+qs[0] = {"acme#monitor:sentry:aaa111": {"status": "queued", "reason": "retry"}}
+assert q()["status"] == "needs-decision", "items are cached within the ttl"
+st.forget_items()
+assert q()["status"] == "queued" and q()["reason"] == "retry", q()
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1223" || fail "forget_items makes the next items read the new queue state"
+pass "#1223 AC4: the autofix drawer offers retry only for stopped or failed queue records"
+
 finish_tests

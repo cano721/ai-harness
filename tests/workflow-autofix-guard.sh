@@ -352,4 +352,35 @@ assert_eq "10" "$DRIVER_RC" "a repository with broken .claude/settings.json star
 [[ -n "$(calls reproduce | head -n 1)" ]] || fail "reproduce ran with a broken settings file"
 pass "repo allow (fallback): a missing or broken settings file does not stop start"
 
+# #1206 AC2 문구: 수정 절차(fix-bug SKILL.md와 render 사본)와 러너의 bug-fix Brief 프롬프트에 중복 보고 규칙이 있다.
+DUP_RULE="진행 중 PR과 근본 원인이 같으면 새 PR을 열지 않고 duplicate로 보고"
+for dup_f in templates/fix-bug/SKILL.md .claude/commands/fix-bug.md .agents/skills/fix-bug/SKILL.md templates/workflow-driver/workflow-driver.sh; do
+  assert_contains "$(<"$ROOT/$dup_f")" "$DUP_RULE" "$dup_f carries the duplicate rule"
+done
+# shellcheck disable=SC2016  # sed 범위식이다 — $는 문자 그대로 넘긴다
+DUP_PROMPT_RANGE='/^brief_prompt() {/,/^  elif \[\[ "\$WORKFLOW" == general \]\]; then/p'
+assert_contains "$(sed -n "$DUP_PROMPT_RANGE" "$ROOT/templates/workflow-driver/workflow-driver.sh")" "\$DUPLICATE_RULE" \
+  "the bug-fix brief prompt includes the duplicate rule"
+grep -q '"from": "brief", "to": "user_decision", "when": "duplicate_of_in_progress_fix"' "$ROOT/templates/fix-bug/references/bug-fix-graph.json" \
+  || fail "the bug-fix graph declares brief -> user_decision on duplicate_of_in_progress_fix"
+pass "#1206 AC2: the fix-bug procedure and the bug-fix brief tell the agent to report a same-root-cause duplicate"
+
+# #1206 AC2: --monitor-error 런에서 Brief가 duplicate_of를 내면 러너는 state .duplicate_of를 남기고 승인·수정 없이 user_decision(exit 20)으로 멈춘다.
+# --monitor-error가 없는 런은 같은 Brief에서도 멈추지 않는다(필드를 무시하고 승인 대기로 간다).
+printf '%s\n' '{"signature":"sentry:202","title":"KeyError 202","in_progress":[{"signature":"sentry:101","title":"TypeError 101","pr":"https://github.com/acme/app/pull/77","summary":"x"}]}' \
+  >"$DRIVER_TMP/dup-error.json"
+export FAKE_BRIEF_EXTRA='{"duplicate_of":{"signature":"sentry:101","pr":"https://github.com/acme/app/pull/77"}}'
+new_driver_repo dup_monitor
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --workflow bug-fix --runtime claude --request "fix the crash" --monitor-error "$DRIVER_TMP/dup-error.json"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a duplicate brief stops the monitor run for a decision"
+assert_eq "sentry:101|https://github.com/acme/app/pull/77" "$(run_state '"\(.duplicate_of.signature)|\(.duplicate_of.pr)"')" "the state keeps the duplicate target"
+assert_eq "brief:duplicate_of_in_progress_fix:user_decision" "$(run_state '.history[-1] | "\(.from):\(.outcome):\(.to)"')" "the run stops on the brief -> user_decision edge"
+[[ -z "$(calls regression)$(calls fix)$(calls approval)" ]] || fail "no regression, fix or approval session runs after a duplicate brief"
+new_driver_repo dup_plain
+driver start --workflow bug-fix --runtime claude --request "total ignores tax"
+assert_eq "10:null" "$DRIVER_RC:$(run_state '.duplicate_of // null')" "a run without --monitor-error ignores duplicate_of and waits for approval"
+unset FAKE_BRIEF_EXTRA
+pass "#1206 AC2: a monitor run stops on a duplicate brief before approval and any change"
+
 finish_tests

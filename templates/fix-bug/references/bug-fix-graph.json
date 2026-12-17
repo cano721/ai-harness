@@ -31,6 +31,7 @@
     {"from": "reproduce", "to": "brief", "when": "reproduced_or_evidence_sufficient"},
     {"from": "reproduce", "to": "user_decision", "when": "cannot_reproduce_and_no_observation_plan"},
     {"from": "brief", "to": "approval"},
+    {"from": "brief", "to": "user_decision", "when": "duplicate_of_in_progress_fix"},
     {"from": "approval", "to": "brief", "when": "brief_changed_or_not_approved"},
     {"from": "approval", "to": "regression", "when": "user_explicitly_approved"},
     {"from": "approval", "to": "regression", "when": "auto_approved_by_policy"},

@@ -432,8 +432,22 @@ latest="$(for dir in "$plugins_home"/.claude/plugins/cache/ai-harness/ai-harness
   version="${dir%/}"; version="${version##*/}"
   printf '%s\t%s\n' "$version" "${dir%/}"
 done | sort -t$'\t' -k1,1V | tail -n 1)"
+root_file="$data_dir/board/bin/plugin-root"
+recorded="$(cat "$root_file" 2>/dev/null || true)"
 root="${latest#*$'\t'}"
-[[ -n "$root" ]] || root="$(cat "$data_dir/board/bin/plugin-root" 2>/dev/null)"
+if [[ -z "$root" ]]; then
+  root="$recorded"
+elif [[ "$root" != "$recorded" ]]; then
+  # 플러그인 업데이트 뒤 fallback이 옛 버전에 남지 않게 최신 설치본으로 다시 쓴다(#1211). 개발 체크아웃 등 살아 있는 캐시 밖 기록은 둔다.
+  refresh=0
+  case "$recorded" in
+    "" | */plugins/cache/ai-harness/ai-harness/*) refresh=1 ;;
+    *) [[ -e "$recorded" ]] || refresh=1 ;;
+  esac
+  if (( refresh )); then
+    { printf '%s\n' "$root" >"$root_file.tmp.$$" && mv -f "$root_file.tmp.$$" "$root_file"; } 2>/dev/null || rm -f "$root_file.tmp.$$" 2>/dev/null || true
+  fi
+fi
 [[ -f "$root/scripts/board/board.sh" ]] || fail "ai-harness 설치본을 찾지 못했습니다. 플러그인을 다시 설치하거나 /ai-harness:board로 여세요."
 case "$mode" in
   alive)
@@ -704,7 +718,7 @@ launcher_install() {
     action=installed
   fi
   # 보드 열기가 부른 재빌드는 그 체크아웃(지워질 수 있는 작업 폴더 등)을 대체 경로로 남기지 않는다.
-  [[ "$mode" == keep ]] || printf '%s\n' "$plugin_root" >"$LAUNCHER_ROOT_FILE"
+  [[ "$mode" == keep ]] || hm_plugin_root_record "$plugin_root" >"$LAUNCHER_ROOT_FILE"
   launcher_json "$action"
 }
 

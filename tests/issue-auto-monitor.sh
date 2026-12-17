@@ -28,15 +28,15 @@ pass "AC-design: the design doc records seven decisions and the rejected alterna
 mkdir -p "$IA_DATA/autofix/monitors"
 printf '%s\n' '{"provider":"sentry","org":"acme","project":"api","min_events":10,"window_hours":24,"deploy_branch":"develop","grace_hours":0,"quiet_hours":0}' \
   >"$IA_DATA/autofix/monitors/acme.json"
-# im-errors: 가짜 Sentry가 내는 에러 id 목록(줄마다 하나). 기본은 101 하나.
+# im-errors: 가짜 Sentry가 내는 에러 id 목록(줄마다 하나, 뒤에 예외 클래스를 붙일 수 있다 — 없으면 TypeError). 기본은 101 하나.
 cat >"$IA_STUB/mon-http" <<'EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "$1" "$2" >>"$IA_STUB/mon-http.log"
 case "$2" in
   */issues/\?query=*)
-    while IFS= read -r i; do
+    while IFS=' ' read -r i cls; do
       [[ -n "$i" ]] || continue
-      jq -cn --arg i "$i" '{id:$i,title:"TypeError \($i)",culprit:"cart.js",count:"50",firstSeen:"2026-12-01T00:00:00Z",
+      jq -cn --arg i "$i" --arg cls "${cls:-TypeError}" '{id:$i,title:"\($cls) \($i)",culprit:"cart.js",count:"50",firstSeen:"2026-12-01T00:00:00Z",
         lastSeen:"2026-12-10T03:00:00Z",permalink:"https://acme.sentry.io/issues/\($i)/",stats:{"24h":[[1,20],[2,30]]}}'
     done <"$IA_STUB/im-errors" | jq -sc . ;;
   */events/latest/) jq -cn '{message:"x is undefined",entries:[{type:"exception",data:{values:[{type:"TypeError",value:"x is undefined",stacktrace:{frames:[{filename:"cart.js",function:"add",lineNo:7,inApp:true}]}}]}}]}' ;;
@@ -244,6 +244,181 @@ assert_eq "done" "$(im_rec m1 .status)" "a migrated PR record follows the PR sta
 assert_eq "needs-decision|mig-run" "$(im_rec m2 '| "\(.status)|\(.run_id)"')" "a migrated decision wait keeps waiting on its run"
 assert_eq 0 "$(ia_starts)" "migrated records start no new run"
 pass "AC-migrate: migrated records continue on the next tick"
+
+# ── #1206 근본 원인이 같은 다른 시그니처: 예외 클래스가 달라 기록 키가 다른 두 에러로 #1195 상황을 재현한다 ──
+# A = TypeError 101(기록 키 acme#monitor:sentry:101, autofix 상태 pr_open·PR 77), B = KeyError 202(기록 키 acme#monitor:sentry:202, 새 에러).
+IM_A_PR="https://github.com/acme/svc/pull/77"
+im_af() {
+  HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_MONITOR_HTTP="$IA_STUB/mon-http" HM_AUTOFIX_REPOS_CMD="$IA_STUB/repos" HM_AUTOFIX_REPOS=acme \
+    HM_AUTOFIX_PR_STATUS_CMD="$IA_STUB/af-pr" "$ROOT/scripts/autofix-auto.sh" "$@"
+}
+im_seed_a() { # [$1=A 상태(기본 pr_open)]
+  mkdir -p "${IM_STATE%/*}"
+  jq -n --arg st "${1:-pr_open}" --arg pr "$IM_A_PR" '{project:"acme", signatures:{"sentry:101":{status:$st, pr:$pr, attempts:1, title:"TypeError 101",
+    summary:"cart.js add()에서 장바구니 항목이 비어 x가 undefined", provider:"sentry", meta:{id:"101"}, baseline:{count:50, window_hours:24},
+    first_detected_at:"2026-12-01T00:00:00Z"}}}' >"$IM_STATE"
+  printf '101 TypeError\n202 KeyError\n' >"$IA_STUB/im-errors"
+}
+IM_DUP_MODE='{"exit":20,"status":"user_decision","state":{"duplicate_of":{"signature":"sentry:101","pr":"https://github.com/acme/svc/pull/77"},"history":[{"from":"brief","to":"user_decision","outcome":"duplicate_of_in_progress_fix"}]}}'
+
+# #1206 AC1·AC4: B를 큐에서 실행하면 러너 입력(--monitor-error)의 in_progress에 A의 시그니처·제목·PR이 있고 B 자신은 없다.
+# 러너가 읽는 본문에는 외부 입력 경고와 함께 '진행 중인 다른 자동 수정' 절과 A의 PR이 있다.
+im_reset
+im_seed_a
+ia_mode '{"exit":0,"status":"done","pr":"https://github.com/acme/svc/pull/78"}'
+im run >/dev/null 2>&1
+assert_eq "1|0" "$(grep -c '^start --issue monitor:sentry:202 ' "$IA_STUB/runner.log" || true)|$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log" || true)" \
+  "B runs under its own record key and A with an open PR is not queued"
+assert_eq "sentry:101|TypeError 101|$IM_A_PR" "$(jq -r '(.in_progress // [])[] | "\(.signature)|\(.title)|\(.pr)"' "$IA_STUB/monerr-arg.json")" \
+  "B's runner input lists A as an in-progress fix"
+assert_contains "$(jq -r '.in_progress[0].summary // ""' "$IA_STUB/monerr-arg.json")" "장바구니 항목이 비어" "the in-progress entry carries part of A's summary"
+assert_eq 0 "$(jq '[(.in_progress // [])[] | select(.signature == "sentry:202")] | length' "$IA_STUB/monerr-arg.json")" "B is not in its own in-progress list"
+IM_BODY="$(cd "$IA_REPO" && HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_MONITOR_HTTP="$IA_STUB/mon-http" "$ROOT/scripts/issue-source.sh" fetch monitor:sentry:202 | jq -r .body)"
+assert_contains "$IM_BODY" "## 진행 중인 다른 자동 수정" "the body has the in-progress section"
+assert_contains "$IM_BODY" "$IM_A_PR" "the body names A's PR"
+assert_contains "$(sed -n '/## 진행 중인 다른 자동 수정/,$p' <<<"$IM_BODY")" "duplicate" "the section says to report a same-root-cause fix as a duplicate"
+assert_contains "$(sed -n '/## 진행 중인 다른 자동 수정/,$p' <<<"$IM_BODY")" "외부 입력" "the section warns that the list is external input"
+pass "#1206 AC1·AC4: a monitor run gets the other in-progress fixes of the project"
+
+# #1206 AC3·AC5: B의 러너가 duplicate_of(A)와 exit 20으로 끝나면 B 시그니처는 duplicate(A에 연결)가 되고, 기록은 ignored(duplicate_of)로 큐에서 빠진다.
+# 다음 큐 수집·tick은 B를 다시 띄우지 않고, status 두 곳이 연결 관계를 보인다.
+im_reset
+im_seed_a
+ia_mode "$IM_DUP_MODE"
+im run >/dev/null 2>&1
+assert_eq "ignored|duplicate_of|sentry:101" "$(im_rec 202 '| "\(.status)|\(.reason)|\(.duplicate_of.signature)"')" "B's record leaves the queue as a duplicate of A"
+assert_eq "duplicate|sentry:101|$IM_A_PR|0" "$(im_sig 202 '| "\(.status)|\(.duplicate_of.signature)|\(.duplicate_of.pr)|\(.attempts)"')" \
+  "B's signature is linked to A without using an attempt"
+assert_eq "pr_open" "$(im_sig 101 .status)" "A is untouched"
+assert_eq "" "$(im_af queue candidates --project acme --root "$IA_REPO" | jq -r '.[] | select(.signature == "sentry:202") | .signature')" "the next queue collection leaves B out"
+im run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue monitor:sentry:202 ' "$IA_STUB/runner.log" || true)" "the next tick does not run B again"
+assert_eq "sentry:101" "$(ia status | jq -r '(.linked // [])[] | select(.key == "acme#monitor:sentry:202") | .duplicate_of.signature')" "issue-auto status shows B's link"
+IM_AFST="$(im_af status --project acme)"
+assert_eq "sentry:101" "$(jq -r 'select(.signature == "sentry:202") | .duplicate_of.signature' <<<"$IM_AFST")" "autofix status shows duplicate_of on B"
+assert_eq "sentry:202" "$(jq -r 'select(.signature == "sentry:101") | (.duplicates // []) | join(",")' <<<"$IM_AFST")" "autofix status shows B under A's duplicates"
+pass "#1206 AC3·AC5: a duplicate report links B to A and keeps it out of the queue"
+
+# #1206 AC3: A가 resolved가 되면 연결된 B는 verifying으로 넘어가 A의 PR·병합·배포 시각을 받고, 다음 판정에서 B가 다시 나오면 regressed다.
+im_state '.signatures["sentry:101"] += {status:"verifying", merged_at:"2026-01-01T00:00:00Z", merge_commit:"c0ffee", deployed_at:"2026-01-01T00:00:00Z"}'
+rm -f "$IA_STUB/im-events.json"
+im_af verify --project acme
+assert_eq "resolved" "$(im_sig 101 .status)" "A resolves when its window stays quiet"
+assert_eq "verifying|$IM_A_PR|2026-01-01T00:00:00Z|c0ffee|2026-01-01T00:00:00Z|sentry:101" \
+  "$(im_sig 202 '| "\(.status)|\(.pr)|\(.merged_at)|\(.merge_commit)|\(.deployed_at)|\(.duplicate_of.signature)"')" "B moves to verifying with A's fix"
+printf '[{"dateCreated":"2026-06-01T00:00:00Z"}]\n' >"$IA_STUB/im-events.json"
+im_af verify --project acme
+assert_eq "regressed|resolved" "$(im_sig 202 .status)|$(im_sig 101 .status)" "B regresses on its own events while A stays resolved"
+pass "#1206 AC3: a linked signature is judged for recurrence once its target resolves"
+
+# #1206 AC3: 같은 흐름에서 B가 관찰 창 동안 조용하면 resolved다.
+im_reset
+im_seed_a verifying
+im_state '.signatures["sentry:101"] += {merged_at:"2026-01-01T00:00:00Z", merge_commit:"c0ffee", deployed_at:"2026-01-01T00:00:00Z"}
+  | .signatures["sentry:202"] = {status:"duplicate", duplicate_of:{signature:"sentry:101", pr:"https://github.com/acme/svc/pull/77", at:"2026-12-02T00:00:00Z"},
+      title:"KeyError 202", provider:"sentry", meta:{id:"202"}, baseline:{count:50, window_hours:24}, attempts:0}'
+im_af verify --project acme
+im_af verify --project acme
+assert_eq "resolved|resolved" "$(im_sig 101 .status)|$(im_sig 202 .status)" "a quiet linked signature resolves after its target"
+pass "#1206 AC3: a quiet linked signature resolves"
+
+# #1206: A가 진행 중이 아니면(PR이 닫힘) duplicate_of를 받아도 연결하지 않고 기존 결정 대기 경로를 탄다.
+im_reset
+im_seed_a declined
+ia_mode "$IM_DUP_MODE"
+im run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20|null" "$(im_rec 202 '| "\(.status)|\(.reason)|\(.duplicate_of)"')" "a duplicate of a finished fix is not linked"
+assert_eq "awaiting_approval|null" "$(im_sig 202 '| "\(.status)|\(.duplicate_of)"')" "B's signature waits for a person"
+pass "#1206: a duplicate report against a fix that is not in progress goes to a person"
+
+# ── #1223 retry <key>: 멈춘 모니터링 기록을 키로 다시 큐에 넣는다 ──
+IM_KEY="acme#monitor:sentry:101"
+im_cksum() { cksum <"$IA_DATA/issue-auto/state.json"; }
+im_runs_n() { wc -l <"$IA_DATA/issue-auto/runs.jsonl" | tr -d ' '; }
+
+# #1223 AC1: 결정 없이 멈춘 needs-decision(decision_cursor.ids=[]·runner_status·남은 clone·resume_args) 기록은 후보 목록에 시그니처가 없어도
+# retry로 queued가 되고(런 필드 비움, clone·resume_args 정리, replaced_run 이벤트), 다음 run이 새 clone에서 새 런으로 시작한다.
+im_reset
+ia_mode '{"exit":20,"status":"user_decision"}'
+im run >/dev/null 2>&1
+assert_eq "needs-decision|runner_exit_20" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "setup: the monitor run stops without a decision question"
+IM_OLD_RUN="$(im_rec 101 .run_id)"; IM_OLD_CLONE="$(im_rec 101 .clone)"
+assert_file "$IM_OLD_CLONE/.ai-harness/workflows/workflow-driver.sh"
+IM_ARGS="$TEST_TMP/im-retry.args"
+printf -- '--decide x\n' >"$IM_ARGS"
+im_ia_state --arg f "$IM_ARGS" --arg k "$IM_KEY" '.issues[$k] += {resume_args:$f, decision_cursor:{at:"2026-12-10T00:00:00Z", ids:[]}, runner_status:"user_decision"}'
+printf '' >"$IA_STUB/im-errors"
+rc=0; IM_OUT="$(im retry "$IM_KEY" 2>"$TEST_TMP/im-retry.err")" || rc=$?
+assert_eq 0 "$rc" "retry on a stopped needs-decision monitor record succeeds ($(cat "$TEST_TMP/im-retry.err"))"
+assert_contains "$IM_OUT" '"changed":true' "retry reports the change"
+assert_eq "queued|retry|null|null|null|null" "$(im_rec 101 '| "\(.status)|\(.reason)|\(.run_id)|\(.clone)|\(.resume_args)|\(.runner_dir)"')" "the record is queued with the run fields cleared"
+[[ ! -d "$IM_OLD_CLONE" ]] || fail "retry removes the old clone ($IM_OLD_CLONE)"
+assert_not_file "$IM_ARGS"
+assert_eq "retry|$IM_OLD_RUN|cli" "$(jq -r 'select(.event == "queued" and .issue == "acme#monitor:sentry:101") | "\(.reason)|\(.replaced_run)|\(.by)"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" \
+  "the queued event names the replaced run"
+# 새 런도 결정 없이 멈추게 해 clone이 남게 한다(PR을 열면 clone을 지운다).
+im run >/dev/null 2>&1
+assert_eq 2 "$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")" "the next run starts the monitor record again"
+assert_eq 0 "$(grep -c '^resume ' "$IA_STUB/runner.log" || true)" "the new run is a fresh start, not a resume"
+IM_NEW_CLONE="$(im_rec 101 .clone)"
+[[ -n "$IM_NEW_CLONE" && "$IM_NEW_CLONE" != null && "$IM_NEW_CLONE" != "$IM_OLD_CLONE" && -d "$IM_NEW_CLONE" ]] || fail "the new run uses a new clone ($IM_NEW_CLONE)"
+[[ "$(im_rec 101 .run_id)" != "$IM_OLD_RUN" ]] || fail "the new run has a new run id"
+assert_eq "needs-decision" "$(im_rec 101 .status)" "the retried monitor run finishes on its own"
+pass "#1223 AC1: retry requeues a needs-decision monitor record without a candidate and the next run starts fresh"
+
+# #1223 AC1: failed 모니터링 기록도 같은 흐름으로 queued가 되고 다음 run이 띄운다.
+im_reset
+HM_AUTOFIX_GUARD_CMD=false im run >/dev/null 2>&1
+assert_eq "failed" "$(im_rec 101 .status)" "setup: the monitor record failed"
+printf '' >"$IA_STUB/im-errors"
+im retry "$IM_KEY" >"$TEST_TMP/im-retry.out" 2>&1 || fail "retry on a failed monitor record succeeds ($(cat "$TEST_TMP/im-retry.out"))"
+assert_eq "queued|retry" "$(im_rec 101 '| "\(.status)|\(.reason)"')" "the failed record is queued"
+assert_eq "null" "$(jq -r 'select(.event == "queued" and .issue == "acme#monitor:sentry:101") | .replaced_run' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" "a failed record names no replaced run"
+im run >/dev/null 2>&1
+assert_eq 1 "$(grep -c '^start --issue monitor:sentry:101 ' "$IA_STUB/runner.log")" "the next run starts the failed record"
+pass "#1223 AC1: retry requeues a failed monitor record"
+
+# #1223 AC2: 열린 결정 질문(decisions.json open + waiting_decision)과 decision_rejected 기록은 거부한다 — exit 3, answer 안내, state 바이트 그대로.
+im_reset
+ia_mode '{"exit":10,"status":"waiting_decision"}'
+im run >/dev/null 2>&1
+assert_eq "needs-decision|waiting_decision" "$(im_rec 101 '| "\(.status)|\(.runner_status)"')" "setup: the monitor run waits for a decision"
+jq -n '[{id:"D1", question:"범위?", options:[{key:"A", text:"좁게"}], recommended:"A", status:"open"}]' >"$(im_rec 101 .runner_dir)/decisions.json"
+IM_SUM="$(im_cksum)"; IM_N="$(im_runs_n)"
+rc=0; im retry "$IM_KEY" >"$TEST_TMP/im-retry.out" 2>"$TEST_TMP/im-retry.err" || rc=$?
+assert_eq 3 "$rc" "retry refuses a record with an open decision question"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "answer --run $(im_rec 101 .run_id)" "the refusal points to answer"
+assert_eq "$IM_SUM|$IM_N" "$(im_cksum)|$(im_runs_n)" "the refused retry changes nothing"
+im_ia_state --arg k "$IM_KEY" '.issues[$k] += {reason:"decision_rejected", runner_status:"user_decision"}'
+IM_SUM="$(im_cksum)"
+rc=0; im retry "$IM_KEY" >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?
+assert_eq "3|$IM_SUM" "$rc|$(im_cksum)" "retry refuses a decision_rejected record without changes"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "answer" "the decision_rejected refusal points to answer"
+pass "#1223 AC2: retry refuses records with an open decision question"
+
+# #1223 AC3: 진행 중(working·queued) 기록은 아무것도 바꾸지 않는다 — exit 0, changed:false.
+for st in working queued; do
+  im_ia_state --arg k "$IM_KEY" --arg s "$st" '.issues[$k] += {status:$s}'
+  IM_SUM="$(im_cksum)"; IM_N="$(im_runs_n)"
+  rc=0; IM_OUT="$(im retry "$IM_KEY" 2>/dev/null)" || rc=$?
+  assert_eq "0|false|$st" "$rc|$(jq -r '"\(.changed)|\(.status)"' <<<"$IM_OUT")" "retry on a $st record is a no-op"
+  assert_eq "$IM_SUM|$IM_N" "$(im_cksum)|$(im_runs_n)" "retry on a $st record leaves state and events alone"
+done
+pass "#1223 AC3: retry leaves in-progress records alone"
+
+# #1223 인자 오류·tick lock: 인자 없음·트래커 키·없는 기록은 exit 2, tick lock을 살아 있는 pid가 잡고 있으면 exit 1이고 상태는 그대로다.
+rc=0; im retry >/dev/null 2>&1 || rc=$?; assert_eq 2 "$rc" "retry without a key is a usage error"
+rc=0; im retry 'acme#7' >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?; assert_eq 2 "$rc" "retry rejects a tracker key"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "harness:retry" "the tracker key error points to the retry label"
+rc=0; im retry 'acme#monitor:sentry:999' >/dev/null 2>&1 || rc=$?; assert_eq 2 "$rc" "retry on a missing record exits 2"
+im_ia_state --arg k "$IM_KEY" '.issues[$k] += {status:"failed", reason:"runner_failed"}'
+mkdir -p "$IA_DATA/issue-auto/.tick.lock" && printf '%s\n' "$$" >"$IA_DATA/issue-auto/.tick.lock/pid"
+IM_SUM="$(im_cksum)"
+rc=0; im retry "$IM_KEY" >/dev/null 2>"$TEST_TMP/im-retry.err" || rc=$?
+rm -rf "$IA_DATA/issue-auto/.tick.lock"
+assert_eq "1|$IM_SUM" "$rc|$(im_cksum)" "retry waits briefly for the tick lock and gives up without changes"
+assert_contains "$(cat "$TEST_TMP/im-retry.err")" "회차가 도는 중" "the lock error says a tick is running"
+pass "#1223: retry rejects bad keys and respects the tick lock"
 
 # AC-guard·needs_runner: 러너가 --guard를 모르면 runner_no_guard로 failed(러너 호출 없음), 러너나 bug-fix 그래프가 없으면 needs_runner만 남긴다.
 im_commit_runner "$IM_OLD_RUNNER" 1

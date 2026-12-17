@@ -603,4 +603,38 @@ assert_eq "/PID $BW_PID /T /F" "$(cat "$BW_T/taskkill.log")" "the server from an
 bw_win stop >/dev/null
 pass "harness board opens, checks and stops on Windows through cmd.exe, tasklist and taskkill (#618)"
 
+# 런처 shim의 plugin-root 갱신(#1211): shim은 실행 때마다 가장 새 설치본을 찾지만 기록(board/bin/plugin-root)은 install 때만 써서,
+# 플러그인을 업데이트하고 옛 버전이 지워지면 최신 설치본이 있어도 기록이 죽은 경로로 남았다. 캐시 경로의 낡은 기록은 최신으로 다시 쓰고,
+# 개발 체크아웃(캐시 밖 살아 있는 경로) 기록은 바꾸지 않는다.
+PRL_HOME="$BOARD_T/plugin-root-home"
+PRL_CACHE="$PRL_HOME/.claude/plugins/cache/ai-harness/ai-harness"
+PRL_CALLS="$BOARD_T/plugin-root-calls"
+PRL_ROOT_FILE="$BOARD_DATA/board/bin/plugin-root"
+for v in 0.30.0 0.31.0; do
+  mkdir -p "$PRL_CACHE/$v/scripts/board"
+  printf '#!/bin/bash\necho "%s $*" >>"%s"\n' "$v" "$PRL_CALLS" >"$PRL_CACHE/$v/scripts/board/board.sh"
+done
+prl_shim() { # 검색 home
+  env -i HOME="$HOME" PATH=/usr/bin:/bin HM_PLUGIN_SEARCH_HOME="$1" HARNESS_METRICS_DIR="$BOARD_DATA" BOARD_NO_BROWSER=1 \
+    BOARD_LAUNCHER_DIR="$BL_APPS" /bin/bash "$BL_SHIM" open --app >/dev/null 2>&1 || true
+}
+launcher_sh install >/dev/null
+: >"$PRL_CALLS"
+printf '%s\n' "$PRL_CACHE/0.30.0" >"$PRL_ROOT_FILE"
+prl_shim "$PRL_HOME"
+assert_eq "0.31.0 open --no-browser" "$(<"$PRL_CALLS")" "the launcher shim opens the newest installed board"
+assert_eq "$PRL_CACHE/0.31.0" "$(<"$PRL_ROOT_FILE")" "the launcher shim rewrites a cache plugin-root to the newest installed plugin"
+find "$PRL_CACHE/0.30.0" -depth -delete
+: >"$PRL_CALLS"
+prl_shim "$BOARD_T/plugin-root-empty-home"
+assert_eq "0.31.0 open --no-browser" "$(<"$PRL_CALLS")" "the launcher shim falls back to the refreshed plugin root once the old install is gone"
+PRL_DEV="$BOARD_T/plugin-root-dev"
+mkdir -p "$PRL_DEV/scripts/board"
+printf '#!/bin/bash\n' >"$PRL_DEV/scripts/board/board.sh"
+printf '%s\n' "$PRL_DEV" >"$PRL_ROOT_FILE"
+prl_shim "$PRL_HOME"
+assert_eq "$PRL_DEV" "$(<"$PRL_ROOT_FILE")" "the launcher shim keeps a live development-checkout plugin-root"
+launcher_sh remove >/dev/null
+pass "the launcher shim refreshes a stale plugin-root"
+
 finish_tests
