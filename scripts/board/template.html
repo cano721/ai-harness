@@ -4789,7 +4789,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     unknown: ['attention', '계정 목록을 읽지 못함'],
     fallback: ['attention', '고를 계정 없음 — 대체 계정'],
   };
-  // 풀리지 않은 규칙 설명: 쓸 수 없는 규칙(missing·needs_sign_in)은 shim이 실행을 거부하고(#1236), unknown은 마지막 캐시를 따른다.
+  // 풀리지 않은 규칙 설명: 쓸 수 없는 규칙(missing·needs_sign_in)은 shim이 실행을 거부하고(이슈 1236), unknown은 마지막 캐시를 따른다.
   const pinSkipLine = (status) => descLine(status === 'unknown' ? '계정 목록을 읽지 못해 마지막 캐시를 따릅니다.' : '이 폴더에서는 claude를 실행하지 않습니다. 다시 로그인하거나 규칙을 고치십시오.');
   function pinGroupLine(saved) {
     if (saved.status !== 'ok' && saved.status !== 'fallback') return pinSkipLine(saved.status);
