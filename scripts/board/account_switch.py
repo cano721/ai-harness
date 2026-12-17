@@ -6,7 +6,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 순서: 설정 읽기 → 호스트 감지(account_host.detect) → 계정 제공자로 계정·사용량 조회 → 규칙 적용 → 계정 선택
 → (켜져 있으면) 세션 제어기로 끊긴 세션 재개 → 이력 기록. `python3 account_switch.py detect`는 지원 여부 JSON만 낸다(setup 안내용).
 `python3 account_switch.py homes`는 설정한 계정의 폴더·재로그인 필요·사용량 JSON 배열만 낸다(러너의 한도 재시도용, 읽기 전용).
-`homes --pin-path <저장소>`는 그 경로가 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 낸다.
+`homes --pin-path <저장소>`는 그 경로가 고정 규칙에 걸리면 그 규칙의 계정만 낸다 — 단일 규칙(#913)은 그 계정 하나, 묶음 규칙(#1054)은
+구성원, 쓸 수 없는 규칙은 빈 목록이다(#1236).
 `python3 account_switch.py dialog on|off|status`는 '다른 계정 세션' 확인 창 끄기 키를 넣고 빼거나 상태 JSON을 낸다(account_dialog.py, #1046).
 `python3 account_switch.py notice on|off|status`는 'auto mode를 기본으로?' 권유 창을 본 것으로 표시하는 .claude.json 키를 넣고 빼거나
 상태 JSON을 낸다(account_notice.py, #1103).
@@ -977,7 +978,8 @@ def _dialog_view(host, listing=_UNSET):
 def homes(d=None, host=_UNSET, pin_paths=None):
     """러너의 다음 계정 재시도(#781)가 읽는 계정 폴더 목록: account-switch.json의 primary → secondaries 순서로
     [{name, home, needs_sign_in, usage}]. 읽기만 한다 — 계정을 선택(select)하지 않고 상태·이력도 쓰지 않는다.
-    pin_paths(저장소 경로들)가 켜진 묶음 고정 규칙(#1054)에 걸리면 그 구성원만 묶음 순서로 내고, 지금 고른 계정에는 chosen: true를 붙인다.
+    pin_paths(저장소 경로들)가 켜진 고정 규칙에 걸리면 그 규칙의 계정만 낸다(account_pin.group_homes): 단일 규칙은 그 계정 하나,
+    묶음 규칙은 구성원(묶음 순서), 쓸 수 없는 규칙은 []다(#1236). 지금 고른 계정에는 chosen: true를 붙인다.
     설정이 없거나 호스트·계정 목록을 읽지 못하면 []."""
     cfg = load_settings(d)
     names = [n for n in [(cfg or {}).get("primary"), *((cfg or {}).get("secondaries") or [])] if isinstance(n, str) and n.strip()]

@@ -1668,14 +1668,15 @@ claim_lost() { # $1=key $2=본 죽은 worker pid
 auth_waiting() { state_q -e '(.auth_wait | type) == "object"' >/dev/null 2>&1; }
 # 계정 home 비교용 실효 경로. 비어 있으면 claude 기본 폴더다.
 default_home() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; }
-# 계정 자동 전환 목록(account_switch.py homes와 같은 JSON 배열 [{name, home, needs_sign_in, usage}]). 묶음 고정 규칙이 있으면 원본 저장소로 거른다.
+# 계정 자동 전환 목록(account_switch.py homes와 같은 JSON 배열 [{name, home, needs_sign_in, usage}]). 원본 저장소가 고정 규칙에 걸리면
+# 그 규칙의 계정만 남는다(단일 규칙은 그 계정 하나, 묶음은 구성원, 쓸 수 없는 규칙은 빈 목록 — #1236).
 account_homes() { # [$1=원본 저장소]
   local -a cmd=() pin=()
   if [[ -n "${HM_ISSUE_AUTO_HOMES_CMD:-}" ]]; then
     read -r -a cmd <<<"$HM_ISSUE_AUTO_HOMES_CMD"; "${cmd[@]}" 2>/dev/null
     return
   fi
-  [[ -z "${1:-}" || ! -s "$HM_DATA_DIR/account-pin/groups.tsv" ]] || pin=(--pin-path "$1")
+  [[ -z "${1:-}" ]] || pin=(--pin-path "$1")
   python3 "$DIR/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null
 }
 # 계정 자동 전환이 켜져 있을 때만 만료된 home($1)과 이미 만료로 끝난 home($2, 줄 단위) 밖의 재로그인 필요 없는 첫 계정을 낸다.

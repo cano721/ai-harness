@@ -78,11 +78,18 @@ fi
 if [[ -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/bin" ]]; then
   bash "$ROOT/scripts/account-pin.sh" refresh >/dev/null 2>&1 || true
 fi
-# 자동 전환기가 활성 계정이 계정 묶음(#1054) 밖으로 직접 바뀐 것을 감지해 남긴 파일 — 계정 제공자는 부르지 않는다.
+# 고정 캐시가 남긴 경고 파일 — 계정 제공자는 부르지 않는다. kind unusable은 쓸 수 없는 고정 계정(#1236), 그 밖에는 자동 전환기가
+# 활성 계정이 계정 묶음(#1054) 밖으로 직접 바뀐 것을 감지해 남긴 기록이다.
 pin_outside="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/outside.json"
 if [[ -f "$pin_outside" ]]; then
-  pin_to="$(jq -r '.to // empty' "$pin_outside" 2>/dev/null || true)"
-  messages+=("활성 계정이 묶음 밖(${pin_to:-알 수 없는 계정})으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다.")
+  pin_kind="$(jq -r '.kind // empty' "$pin_outside" 2>/dev/null || true)"
+  if [[ "$pin_kind" == unusable ]]; then
+    pin_paths="$(jq -r '[(.paths // [])[] | strings] | join(", ")' "$pin_outside" 2>/dev/null || true)"
+    messages+=("고정 계정을 쓸 수 없음: ${pin_paths:-알 수 없는 폴더}. 그 폴더에서는 claude가 실행되지 않습니다. 다시 로그인하거나 규칙을 고치십시오.")
+  else
+    pin_to="$(jq -r '.to // empty' "$pin_outside" 2>/dev/null || true)"
+    messages+=("활성 계정이 묶음 밖(${pin_to:-알 수 없는 계정})으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다.")
+  fi
 fi
 
 # 미완료 러너 실행(#165): run 디렉터리 키가 저장소 경로라 다른 worktree에서 시작한 실행은 이 체크아웃에서 보이지 않는다.

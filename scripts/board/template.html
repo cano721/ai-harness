@@ -4787,12 +4787,14 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     missing: ['attention', '계정을 찾지 못함'],
     needs_sign_in: ['attention', '다시 로그인 필요'],
     unknown: ['attention', '계정 목록을 읽지 못함'],
-    fallback: ['attention', '고를 계정 없음 — 기본 계정'],
+    fallback: ['attention', '고를 계정 없음 — 대체 계정'],
   };
+  // 풀리지 않은 규칙 설명: 쓸 수 없는 규칙(missing·needs_sign_in)은 shim이 실행을 거부하고(이슈 1236), unknown은 마지막 캐시를 따른다.
+  const pinSkipLine = (status) => descLine(status === 'unknown' ? '계정 목록을 읽지 못해 마지막 캐시를 따릅니다.' : '이 폴더에서는 claude를 실행하지 않습니다. 다시 로그인하거나 규칙을 고치십시오.');
   function pinGroupLine(saved) {
-    if (saved.status !== 'ok' && saved.status !== 'fallback') return descLine('이 규칙은 건너뛰고 기본 계정으로 실행합니다.');
+    if (saved.status !== 'ok' && saved.status !== 'fallback') return pinSkipLine(saved.status);
     const names = (saved.members || []).map((m) => `${m.name}${m.found === false ? ' (찾지 못함)' : ''}`).join('·');
-    return descLine(saved.status === 'fallback' ? `묶음: ${names} — 고를 계정이 없어 기본 계정 ${saved.chosen}로 실행합니다` : `묶음: ${names} — 지금 ${saved.chosen}로 실행합니다`);
+    return descLine(saved.status === 'fallback' ? `묶음: ${names} — 고를 계정이 없어 ${saved.chosen}로 실행합니다` : `묶음: ${names} — 지금 ${saved.chosen}로 실행합니다`);
   }
   // 여러 계정 묶음: 체크한 순서가 묶음 순서(첫 계정이 기본 계정). select에서 '여러 계정 묶음'을 고른 목록 규칙에만 보인다.
   function pinMembers(r, i, names) {
@@ -4818,7 +4820,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const group = r.accounts != null;
     const descs = [];
     if (saved && group) descs.push(pinGroupLine(saved));
-    else if (saved) descs.push(descLine(saved.status === 'ok' ? `이 폴더 아래에서 ${saved.account} 계정으로 실행합니다.` : '이 규칙은 건너뛰고 기본 계정으로 실행합니다.'));
+    else if (saved) descs.push(saved.status === 'ok' ? descLine(`이 폴더 아래에서 ${saved.account} 계정으로 실행합니다.`) : pinSkipLine(saved.status));
     else descs.push(descLine('저장하지 않은 규칙입니다.'));
     const errOf = (field) => pErr && pErr.index === i && pErr.field === field;
     const inp = el('input', 'ds-input'); inp.type = 'text'; inp.id = `set-ap-path-${i}`; inp.value = r.path; inp.placeholder = '예: /Users/me/work/acme'; inp.setAttribute('aria-label', `규칙 ${i + 1} 폴더 경로`);
@@ -4871,7 +4873,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (!P.supported) { sec.append(notice('info', '계정 제공자가 없어 쓸 수 없습니다. Orca를 쓰거나 아래 자체 계정 제공자에서 계정을 등록하면 쓸 수 있습니다.')); return [sec]; }
     if (!pdraft) pdraft = { rules: pSaved() };
     if (P.accounts_error) sec.append(notice('danger', P.accounts_error));
-    if (P.outside) sec.append(notice('attention', `활성 계정이 묶음 밖(${P.outside.to || '알 수 없는 계정'})으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다.`));
+    if (P.outside && P.outside.kind === 'unusable') sec.append(notice('attention', `고정 계정을 쓸 수 없음: ${(P.outside.paths || []).join(', ')}. 그 폴더에서는 claude가 실행되지 않습니다. 다시 로그인하거나 규칙을 고치십시오.`));
+    else if (P.outside) sec.append(notice('attention', `활성 계정이 묶음 밖(${P.outside.to || '알 수 없는 계정'})으로 바뀌었습니다. 묶음 규칙을 건 경로(회사 경로 등)는 계속 묶음 계정으로 돕니다.`));
     if (P.shell_warning) sec.append(notice('attention', `새 셸에서 claude가 고정 연결이 아닌 다른 것으로 풀립니다(${P.shell_warning}). 셸 함수·alias가 앞서 있으면 고정이 반영되지 않습니다. 그 함수·alias를 지우거나 이 연결로 옮기십시오.`));
     const rows = el('div', 'ds-rows');
     const tdesc = [P.enabled ? (P.installed ? '켜짐. claude 실행 연결과 셸 PATH 설정이 설치돼 있습니다. 새 터미널부터 적용됩니다.' : '켜짐으로 저장됐지만 claude 실행 연결이 없습니다. 끄고 다시 켜십시오.')
