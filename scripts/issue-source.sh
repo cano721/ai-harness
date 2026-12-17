@@ -27,6 +27,12 @@
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
 #   create <title> <body-file>     GitHub: 설정 저장소에 이슈를 만들고 감시 큐 auto 라벨(<prefix>auto)과 priority_labels 첫 라벨을 붙인다
 #                                  {source,id,url}. Jira·command 출처는 exit 5(#1070)
+# 아래 넷은 /issue story-sync(skills/issue/scripts/story_sync.py, #1228)가 쓴다. command·monitor 출처는 모두 exit 5.
+#   body <ref>                     원문 본문 {id,source,url,body,attachments:[파일 이름],record}. fetch와 달리 본문을 바꾸지 않는다 —
+#                                  Jira는 REST v2(wiki markup)로 읽어 이미지 표기가 남는다. record는 지문 기록(GitHub 본문의 숨은 줄, Jira 이슈 속성), 없으면 null
+#   set_body <ref> <file>          본문을 파일 내용으로 바꾼다(Jira는 wiki markup)
+#   attach <ref> <file>            파일을 첨부한다 {attached,id,name}. GitHub는 첨부 API가 없어 exit 5
+#   set_record <ref> <json-file>   Jira 이슈 속성 ai-harness.story-sync에 지문 기록을 쓴다. GitHub는 본문에 담으므로 exit 5
 # 종료 코드(monitor-fetch.sh와 같다): 2 인자 오류, 3 요청 실패, 4 설정·자격증명 오류, 5 설정 없음(그 출처를 쓸 수 없음).
 # 라벨 설정(exclude_labels·priority_labels·state_labels)의 형식이 틀리면 모든 동작이 사유 한 줄과 exit 4로 멈춘다(규칙은 issue-labels.jq).
 # 자격증명은 설정 파일에 두지 않는다: Jira는 프로세스 환경 → Claude settings.json env → ~/.ai-harness/secrets.env 순.
@@ -54,10 +60,14 @@ usage:
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
   issue-source.sh create <title> <body-file>
+  issue-source.sh body <ref>
+  issue-source.sh set_body <ref> <file>
+  issue-source.sh attach <ref> <file>
+  issue-source.sh set_record <ref> <json-file>
 ref: 123 · #123 (GitHub), ABC-123 (Jira, HM_ISSUE_RE), 이슈 URL, monitor:<provider>:<hash>(모니터링 에러, 설정과 무관).
      command 설정이면 URL·monitor:가 아닌 ref는 모두 command로 간다.
 env:
-  HM_ISSUE_HTTP   테스트용 HTTP 실행기: "<cmd> <METHOD> <URL> [<body>]" → 응답 본문
+  HM_ISSUE_HTTP   테스트용 HTTP 실행기: "<cmd> <METHOD> <URL> [<body>]" → 응답 본문. 첨부는 <body> 자리에 @<파일>
 EOF
   exit 2
 }
@@ -531,6 +541,19 @@ gh_link_pr() {
   jq -cn --arg k "$REF_ID" --arg l "$line" '{key: $k, closes: $l}'
 }
 
+gh_body() {
+  local raw=""
+  raw="$(gh_view number,url,body)"
+  jq -c '{id: (.number | tostring), source: "github", url: (.url // ""), body: (.body // ""), attachments: [],
+    record: ([(.body // "") | split("\n")[] | capture("^<!-- ai-harness:story-sync (?<j>\\{.*\\}) -->\\s*$") | .j] | last
+      | if . == null then null else (try fromjson catch null) end)}' <<<"$raw" || die "gh 응답을 읽지 못했습니다: $GH_REPO#$REF_ID" 3
+}
+
+gh_set_body() {
+  gh issue edit "$REF_ID" --body-file "$FILE" --repo "$GH_REPO" >/dev/null || die "gh issue edit 실패: $GH_REPO#$REF_ID (본문)" 3
+  jq -cn '{updated: true}'
+}
+
 # ── Jira (REST v3, Basic 인증) ─────────────────────────────────────────────────
 JIRA_BASE=""; JIRA_USER=""; JIRA_TOKEN=""; JIRA_PREFIX="harness-"; JIRA_AF=""
 
@@ -582,7 +605,7 @@ jira_setup() {
 
 curl_quote() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
 
-# 자격증명은 프로세스 인자(ps에 보임) 대신 curl -K - 의 stdin 설정으로 넘긴다. $1=METHOD $2=URL [$3=body]
+# 자격증명은 프로세스 인자(ps에 보임) 대신 curl -K - 의 stdin 설정으로 넘긴다. $1=METHOD $2=URL [$3=JSON body | @<첨부할 파일>]
 http() {
   if [[ -n "${HM_ISSUE_HTTP:-}" ]]; then
     local -a cmd=()
@@ -590,11 +613,14 @@ http() {
     "${cmd[@]}" "$@" || die "요청 실패: $1 $2" 3
     return 0
   fi
-  local response="" status=""
+  local response="" status="" max_time=30
   local -a data_args=()
-  if [[ -n "${3:-}" ]]; then data_args=(-H 'Content-Type: application/json' --data-binary "$3"); fi
+  if [[ "${3:-}" == @* ]]; then
+    max_time=180
+    data_args=(-H 'X-Atlassian-Token: no-check' -F "file=@\"$(curl_quote "${3#@}")\"")
+  elif [[ -n "${3:-}" ]]; then data_args=(-H 'Content-Type: application/json' --data-binary "$3"); fi
   response="$(printf 'user = "%s"\n' "$(curl_quote "$JIRA_USER:$JIRA_TOKEN")" \
-    | curl -sS --max-time 30 -K - -H 'Accept: application/json' -X "$1" "${data_args[@]+"${data_args[@]}"}" -w '\n%{http_code}' "$2")" \
+    | curl -sS --max-time "$max_time" -K - -H 'Accept: application/json' -X "$1" "${data_args[@]+"${data_args[@]}"}" -w '\n%{http_code}' "$2")" \
     || die "요청 실패: $1 $2" 3
   status="${response##*$'\n'}"
   [[ "$status" == 2* ]] || die "HTTP $status: $1 $2 — $(printf '%s' "${response%$'\n'*}" | head -c 200)" 3
@@ -721,6 +747,37 @@ jira_link_pr() {
   body="$(jq -cn --arg u "$PR_URL" '{object: {url: $u, title: ((($u | capture("/pull/(?<n>[0-9]+)") | "PR #" + .n) // "Pull request"))}}')"
   jira_json POST "$JIRA_BASE/rest/api/3/issue/$REF_ID/remotelink" "$body" >/dev/null
   jq -cn --arg k "$REF_ID" '{key: $k, branch_hint: $k, commit_hint: $k}'
+}
+
+JIRA_RECORD_KEY="ai-harness.story-sync"
+
+# 이슈 속성은 같은 요청의 properties로 읽는다 — 속성 API는 없을 때 404라 실패와 가르기 어렵다.
+jira_body() {
+  local raw=""
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/2/issue/$REF_ID?fields=description,attachment&properties=$JIRA_RECORD_KEY")"
+  # shellcheck disable=SC2016  # jq 변수
+  jq -ce --arg base "$JIRA_BASE" --arg k "$JIRA_RECORD_KEY" --arg id "$REF_ID" '(.fields.description // "") as $d
+    | if ($d | type) != "string" then error("description") else {id: (.key // $id), source: "jira", url: ($base + "/browse/" + (.key // $id)), body: $d,
+        attachments: [(.fields.attachment // [])[] | .filename // empty], record: (.properties[$k]? // null)} end' <<<"$raw" 2>/dev/null \
+    || die "Jira 응답을 읽지 못했습니다: $REF_ID" 3
+}
+
+jira_set_body() {
+  local body=""
+  body="$(jq -cRs '{fields: {description: .}}' <"$FILE")"
+  http PUT "$JIRA_BASE/rest/api/2/issue/$REF_ID" "$body" >/dev/null
+  jq -cn '{updated: true}'
+}
+
+jira_attach() {
+  local resp=""
+  resp="$(http POST "$JIRA_BASE/rest/api/3/issue/$REF_ID/attachments" "@$FILE")"
+  jq -ce '.[0] | {attached: true, id: ((.id // "") | tostring), name: (.filename // "")}' <<<"$resp" 2>/dev/null || die "Jira 첨부 응답을 읽지 못했습니다: $REF_ID" 3
+}
+
+jira_set_record() {
+  http PUT "$JIRA_BASE/rest/api/3/issue/$REF_ID/properties/$JIRA_RECORD_KEY" "$(jq -c . "$FILE")" >/dev/null
+  jq -cn '{updated: true}'
 }
 
 # ── command (저장소 안 사용자 스크립트, 같은 JSON 계약) ─────────────────────────
@@ -918,6 +975,31 @@ case "$action" in
     REF_SOURCE="$(cfg_source)"
     [[ "$REF_SOURCE" == github ]] || die "$REF_SOURCE 출처는 create를 지원하지 않습니다" 5
     dispatch create
+    ;;
+  body)
+    [[ $# -eq 1 ]] || usage
+    need_ref "$1"
+    [[ "$REF_SOURCE" == github || "$REF_SOURCE" == jira ]] || die "$REF_SOURCE 출처는 body를 지원하지 않습니다" 5
+    dispatch body
+    ;;
+  set_body)
+    [[ $# -eq 2 ]] || usage
+    [[ -f "$2" && -r "$2" ]] || die "본문 파일을 읽을 수 없습니다: $2" 2
+    FILE="$2"
+    need_ref "$1"
+    [[ "$REF_SOURCE" == github || "$REF_SOURCE" == jira ]] || die "$REF_SOURCE 출처는 set_body를 지원하지 않습니다" 5
+    dispatch set_body
+    ;;
+  attach | set_record)
+    [[ $# -eq 2 ]] || usage
+    [[ -f "$2" && -r "$2" ]] || die "파일을 읽을 수 없습니다: $2" 2
+    if [[ "$action" == set_record ]]; then
+      jq -se 'length == 1 and (.[0] | type == "object")' "$2" >/dev/null 2>&1 || die "기록 파일이 JSON 객체 하나가 아닙니다: $2" 2
+    fi
+    FILE="$2"
+    need_ref "$1"
+    [[ "$REF_SOURCE" == jira ]] || die "$REF_SOURCE 출처는 지원하지 않습니다: $action" 5
+    dispatch "$action"
     ;;
   *) usage ;;
 esac
