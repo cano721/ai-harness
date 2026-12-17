@@ -133,15 +133,17 @@ assert_eq "$(ap_home acme-a2)" "$(ap_launch "$AP_W/p")" "the re-registered accou
 AP_A="$(ap_home acme-a2)"
 pass "C6 rules follow the email across account re-registration"
 
-# C7: 찾지 못한 계정·다시 로그인해야 하는 계정의 규칙은 캐시에서 빠져 기본 동작으로 실행한다.
+# C7: 찾지 못한 계정·다시 로그인해야 하는 계정의 규칙은 캐시에서 빠지고, 그 폴더에서는 claude 실행을 거부한다(기본 계정으로 넘어가지 않는다).
 ap_al register acme-c >/dev/null || fail "register acme-c"
 mkdir -p "$AP_W/m" "$AP_W/n"
 ap_rules true "$AP_W/m=zz@example.com" "$AP_W/n=acme-c" "$AP_W/p=a@example.com"
 assert_eq "missing|needs_sign_in|ok" "$(ap_env python3 "$AP_PY" resolve | jq -r 'map(.status) | join("|")')" "resolve reports rule states"
-assert_eq "<default>" "$(ap_launch "$AP_W/m")" "a missing account falls back to the default"
-assert_eq "<default>" "$(ap_launch "$AP_W/n")" "an account needing sign-in falls back to the default"
+assert_eq "" "$(ap_launch "$AP_W/m")" "a missing account refuses to run claude"
+assert_eq "0" "$(wc -l <"$AP_ENVLOG" | tr -d ' ')" "the real claude is not run for a missing account"
+assert_eq "" "$(ap_launch "$AP_W/n")" "an account needing sign-in refuses to run claude"
+assert_eq "0" "$(wc -l <"$AP_ENVLOG" | tr -d ' ')" "the real claude is not run for an account needing sign-in"
 assert_eq "1" "$(wc -l <"$AP_CACHE" | tr -d ' ')" "only resolved rules are cached"
-pass "C7 unresolved rules fall back to the default behaviour"
+pass "C7 unresolved rules refuse to run instead of falling back"
 
 # C9: 재개 제외 — 규칙 폴더 cwd에 고정 계정 config_dir인 세션은 '폴더에 고정된 계정 세션'으로 건너뛰고, 규칙 밖 같은 계정 세션은 재개한다.
 jq -n --arg in "$AP_W/p/a" --arg out "$AP_W/q" --arg h "$AP_A" '[
@@ -312,7 +314,8 @@ assert_eq "false|1" "$(ap_get | jq -r '"\(.enabled)|\(.rules | length)"')" "disa
 ap_board stop >/dev/null 2>&1 || true
 AP_TPL="$(<"$ROOT/scripts/board/template.html")"
 assert_contains "$AP_TPL" "'폴더별 계정 고정'" "the template has the section"
-assert_contains "$AP_TPL" "이 규칙은 건너뛰고 기본 계정으로 실행합니다." "the template explains skipped rules"
+assert_contains "$AP_TPL" "이 폴더에서는 claude를 실행하지 않습니다. 다시 로그인하거나 규칙을 고치십시오." "the template explains refused rules"
+assert_contains "$AP_TPL" "계정 목록을 읽지 못해 마지막 캐시를 따릅니다." "the template explains unknown rules"
 assert_contains "$AP_TPL" "'계정을 찾지 못함'" "the template marks missing accounts"
 assert_contains "$AP_TPL" "'다시 로그인 필요'" "the template marks accounts needing sign-in"
 assert_contains "$AP_TPL" "셸 함수·alias가 앞서 있으면 고정이 반영되지 않습니다." "the template shows the shell warning"
@@ -406,7 +409,7 @@ $AP_W/s" "$(<"$AP_DATA/account-pin/fallback.tsv")" "fallback.tsv lists the warne
 ap_usage acme-b ""
 assert_eq "fallback" "$(ap_group_rules | jq -r '.[0].status')" "an unknown secondary usage is not picked (A4)"
 jq '.primary = "zz@example.com"' "$AP_DATA/account-switch.json" >"$AP_T/sw.json" && mv "$AP_T/sw.json" "$AP_DATA/account-switch.json"
-assert_eq "missing" "$(ap_group_rules | jq -r '.[1].status')" "a switch group without its primary is missing"
+assert_eq "fallback" "$(ap_group_rules | jq -r '.[1].status')" "a switch group without its primary falls back to a signed-in secondary"
 jq '.primary = "a@example.com"' "$AP_DATA/account-switch.json" >"$AP_T/sw.json" && mv "$AP_T/sw.json" "$AP_DATA/account-switch.json"
 pass "G2 group rules pick the active member, then the switcher's choice, else the primary"
 
@@ -438,7 +441,7 @@ ap_usage acme-a3 85; ap_usage acme-b 95
 ap_group_rules >/dev/null
 for interp in /bin/sh /bin/bash; do
   assert_eq "$AP_A" "$(ap_min "$AP_W/g" "$interp")" "$interp: the fallback runs the primary"
-  assert_contains "$(<"$AP_T/shim.err")" "고를 계정이 없어 기본 계정" "$interp: the fallback warns on stderr (A4)"
+  assert_contains "$(<"$AP_T/shim.err")" "사용량 기준으로 고를 계정이 없어" "$interp: the fallback warns on stderr (A4)"
 done
 assert_eq "$AP_A" "$(ap_launch "$AP_W/one")" "the single rule still pins through the rc block"
 pass "G3 the shim resolves group rules from the cache only, under /bin/sh and bash"
@@ -505,7 +508,7 @@ assert_contains "$AP_TPL" "'자동 전환 묶음(기본·보조 계정)'" "the e
 assert_contains "$AP_TPL" "'여러 계정 묶음'" "the editor offers the member checkboxes"
 assert_contains "$AP_TPL" "const members = Array.isArray(r.accounts) ? pinMembers(" "member checkboxes show only for list rules"
 assert_contains "$AP_TPL" "opts.splice(2, 0, [P_LIST, " "the select always offers the list group"
-assert_contains "$AP_TPL" "'고를 계정 없음 — 기본 계정'" "the editor marks fallback rules"
+assert_contains "$AP_TPL" "'고를 계정 없음 — 대체 계정'" "the editor marks fallback rules"
 assert_contains "$AP_TPL" "pin_outside: '묶음 밖 계정'" "history names pin_outside"
 assert_contains "$AP_TPL" "— 지금 \${saved.chosen}로 실행합니다" "the editor shows the chosen account"
 pass "G6 board API and editor for group rules"
@@ -522,5 +525,156 @@ assert_contains "$(cat "$ROOT"/changelog.d/1054-*.md "$ROOT/CHANGELOG.md" "$ROOT
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" "$ROOT/scripts/lib.sh" "$ROOT/scripts/session-start.sh" "$ROOT/scripts/board/template.html" \
   "$AP_PY" "$AP_SCRIPT" "$ROOT/tests/board-account-pin.sh" >/dev/null || fail "identifier scan passes"
 pass "G7 turning off removes every cache file; docs"
+
+# ---- 쓸 수 없는 고정 계정(#1236): 규칙 계정을 못 쓰면 활성 계정으로 조용히 돌지 않고 거부한다 ----
+# 각 블록(# U<id>:)은 규칙·사용량·활성 계정을 스스로 만든다. 규칙 없는 폴더가 그대로 도는 것은 C2(p2)·G3(q)가 이미 본다.
+ap_sh install >/dev/null 2>&1 || fail "install for unusable pins"
+AP_BLOCKED="$AP_DATA/account-pin/blocked.tsv"
+AP_A="$(ap_home acme-a3)"; AP_B="$(ap_home acme-b)"  # G6가 AP_B를 보드 주소로 바꿔 뒀다
+mkdir -p "$AP_W/m/sub" "$AP_W/gp" "$AP_W/Cs" "$AP_W/cs/repo" "$AP_T/cfclone"
+ap_rules_json() { # 규칙 JSON 배열 → 켜고 resolve로 캐시를 쓴다(resolve 출력을 낸다)
+  jq -n --argjson r "$1" '{enabled: true, rules: $r}' >"$AP_DATA/account-pin.json"
+  ap_env python3 "$AP_PY" resolve || fail "resolve exits 0"
+}
+ap_deny() { # 폴더 interp [변수=값...] → 종료 코드를 AP_DENY_RC, stderr를 $AP_T/shim.err, 가짜 claude 기록을 $AP_ENVLOG에 남긴다
+  local dir="$1" interp="$2"; shift 2
+  : >"$AP_ENVLOG"
+  AP_DENY_RC=0
+  (cd "$dir" && env -i PATH="$AP_MIN" ${GIT_EXEC_PATH:+GIT_EXEC_PATH="$GIT_EXEC_PATH"} "$@" "$interp" "$AP_SHIM" --version) >/dev/null 2>"$AP_T/shim.err" || AP_DENY_RC=$?
+}
+ap_assert_denied() { # 설명 규칙폴더
+  assert_eq "1" "$AP_DENY_RC" "$1: the shim exits 1"
+  assert_contains "$(<"$AP_T/shim.err")" "고정 계정을 쓸 수 없습니다" "$1: stderr says the pinned account is unusable"
+  assert_contains "$(<"$AP_T/shim.err")" "($2)" "$1: stderr names the rule folder"
+  assert_contains "$(<"$AP_T/shim.err")" "다시 로그인하거나" "$1: stderr tells to sign in again"
+  assert_contains "$(<"$AP_T/shim.err")" "규칙을 고치십시오" "$1: stderr tells to fix the rule"
+  assert_eq "0" "$(wc -l <"$AP_ENVLOG" | tr -d ' ')" "$1: the real claude is not run"
+}
+ap_stage() { ap_usage acme-a3 50; ap_usage acme-b 10; ap_active acme-p; }
+
+# Ua: 규칙 계정을 찾지 못하면(missing) 활성 계정으로 돌지 않고 거부한다. /bin/sh·/bin/bash 둘 다.
+ap_stage
+ap_rules_json "$(jq -cn --arg p "$AP_W/m" '[{path: $p, account: "zz@example.com"}]')" >/dev/null
+for interp in /bin/sh /bin/bash; do
+  ap_deny "$AP_W/m/sub" "$interp"
+  ap_assert_denied "$interp missing account" "$AP_W/m"
+done
+assert_eq "<default>" "$(ap_min "$AP_W/q" /bin/sh)" "a folder with no rule still runs normally beside a blocked rule"
+pass "Ua a single rule whose account is missing refuses to run claude"
+
+# Ub: 규칙 계정이 다시 로그인해야 하면(needs_sign_in) 거부한다.
+ap_stage
+ap_rules_json "$(jq -cn --arg p "$AP_W/n" '[{path: $p, account: "acme-c"}]')" >/dev/null
+ap_deny "$AP_W/n" /bin/sh
+ap_assert_denied "needs_sign_in account" "$AP_W/n"
+pass "Ub a single rule whose account needs sign-in refuses to run claude"
+
+# Uc: 캐시를 쓴 뒤 계정 폴더가 사라지면 규칙 없는 길로 빠지지 않고 거부한다(캐시는 resolve가 만들고, 그 뒤에 폴더를 지운다).
+ap_stage
+ap_al register acme-d >/dev/null || fail "register acme-d"
+ap_signin acme-d d@example.com
+mkdir -p "$AP_W/vd"
+ap_rules_json "$(jq -cn --arg p "$AP_W/vd" '[{path: $p, account: "d@example.com"}]')" >/dev/null
+assert_eq "$AP_W/vd	$(ap_home acme-d)" "$(<"$AP_CACHE")" "the rule is cached while the account folder exists"
+rm -rf "$(ap_home acme-d)"
+ap_deny "$AP_W/vd" /bin/sh
+ap_assert_denied "vanished account folder" "$AP_W/vd"
+ap_al unregister acme-d >/dev/null 2>&1 || true
+pass "Uc a cached account folder that vanished refuses to run claude"
+
+# Ud: 자동 전환 묶음의 primary가 비어 있고 쓸 구성원이 없으면 거부한다.
+ap_stage
+cp "$AP_DATA/account-switch.json" "$AP_T/sw.keep"
+jq '.primary = "" | .secondaries = ["zz@example.com"]' "$AP_T/sw.keep" >"$AP_DATA/account-switch.json"
+ap_rules_json "$(jq -cn --arg s "$AP_W/s" '[{path: $s, accounts: "switch"}]')" >/dev/null
+ap_deny "$AP_W/s" /bin/sh
+cp "$AP_T/sw.keep" "$AP_DATA/account-switch.json"
+ap_assert_denied "switch group without primary" "$AP_W/s"
+pass "Ud a switch group with an empty primary and no usable member refuses to run claude"
+
+# Ue: 묶음 primary의 계정 폴더가 없어도 쓸 수 있는 secondary가 있으면 shim이 그 secondary로 실행한다.
+ap_stage
+ap_al register acme-e >/dev/null || fail "register acme-e"
+ap_signin acme-e e@example.com
+rm -rf "$(ap_home acme-e)"
+ap_rules_json "$(jq -cn --arg g "$AP_W/gp" '[{path: $g, accounts: ["e@example.com", "b@example.com"]}]')" >/dev/null
+assert_eq "$AP_B" "$(ap_min "$AP_W/gp" /bin/sh)" "a missing primary folder hands over to the secondary"
+ap_al unregister acme-e >/dev/null 2>&1 || true
+pass "Ue a group whose primary folder is gone runs with the secondary"
+
+# Uf: 사용량을 모르는 로그인된 secondary가 다시 로그인해야 하는 primary보다 앞선다(fallback).
+ap_stage
+ap_usage acme-b ""
+AP_UF="$(ap_rules_json "$(jq -cn --arg g "$AP_W/gp" '[{path: $g, accounts: ["acme-c", "b@example.com"]}]')")"
+assert_eq "fallback|b@example.com" "$(jq -r '.[0] | "\(.status)|\(.chosen)"' <<<"$AP_UF")" "an unknown-usage signed-in secondary beats a primary needing sign-in"
+assert_eq "$AP_B" "$(ap_line "$AP_W/gp")" "the cache runs the signed-in secondary"
+pass "Uf a signed-in secondary without usage data is chosen over a primary needing sign-in"
+
+# Ug: 막힌 규칙이 있으면 outside.json이 {kind: unusable, paths}이고, note_active가 지우지 않으며, 규칙이 풀리면 사라진다. 보드 view에도 실린다.
+ap_stage
+ap_rules_json "$(jq -cn --arg p "$AP_W/m" '[{path: $p, account: "zz@example.com"}]')" >/dev/null
+assert_file "$AP_OUTSIDE"
+assert_eq "unusable|$AP_W/m" "$(jq -r '"\(.kind)|\(.paths | join(","))"' "$AP_OUTSIDE" 2>/dev/null)" "outside.json records the unusable rule folders"
+assert_eq "600" "$(ap_mode "$AP_OUTSIDE")" "outside.json is private"
+ap_py 'import account_host, account_pin as P
+l = account_host.detect().provider.list()
+rows = P.resolve(P.load(), l["accounts"], l["active"])
+P.note_active(rows, l["accounts"], l["active"], False)'
+assert_eq "unusable" "$(jq -r '.kind' "$AP_OUTSIDE" 2>/dev/null)" "note_active keeps the unusable record"
+assert_eq "true" "$(ap_py 'import account_pin as P; print(str(P.view()["outside"] is not None).lower())')" "the board view carries the unusable record"
+ap_rules true "$AP_W/p=a@example.com"
+assert_not_file "$AP_OUTSIDE"
+pass "Ug outside.json keeps an unusable record until the rule works again"
+
+# Uh: session-start가 고정 계정을 쓸 수 없다고 안내한다.
+ap_stage
+ap_rules_json "$(jq -cn --arg p "$AP_W/m" '[{path: $p, account: "zz@example.com"}]')" >/dev/null
+AP_SS="$(printf '{}' | ap_env HM_UPDATE_RELEASE_URL="file://$ROOT/release.json" HM_FEATURE_RUNS_DIR="$AP_T/runs" bash "$ROOT/scripts/session-start.sh" 2>/dev/null || true)"
+assert_contains "$(jq -r '.systemMessage // ""' <<<"$AP_SS")" "고정 계정을 쓸 수 없음: $AP_W/m. 그 폴더에서는 claude가 실행되지 않습니다. 다시 로그인하거나 규칙을 고치십시오." "session start announces the unusable pin"
+ap_rules true "$AP_W/p=a@example.com"
+pass "Uh session start announces an unusable pinned account"
+
+# Ui: 러너의 한도 계정 재시도(homes --pin-path)는 단일 규칙이면 그 계정 하나, 막힌 규칙이면 []를 낸다(자동 전환 목록 전체가 아니다).
+ap_stage
+AP_SW="$ROOT/scripts/board/account_switch.py"
+ap_rules_json "$(jq -cn --arg o "$AP_W/one" --arg m "$AP_W/m" '[{path: $o, account: "b@example.com"}, {path: $m, account: "zz@example.com"}]')" >/dev/null
+AP_UI="$(ap_env python3 "$AP_SW" homes --pin-path "$AP_W/one")"
+assert_eq "$AP_B|true" "$(jq -r '"\(map(.home) | join(","))|\(.[0].chosen)"' <<<"$AP_UI")" "a single rule gives only its account"
+assert_eq "[]" "$(ap_env python3 "$AP_SW" homes --pin-path "$AP_W/m" | jq -c .)" "a blocked rule gives no account"
+pass "Ui homes --pin-path follows single and blocked rules"
+
+# Uj: 대소문자 구분 없는 파일 시스템(macOS)을 위해 HM_ACCOUNT_PIN_CASEFOLD=1이면 match·validate 중복 판정이 대소문자를 접는다. 0이면 접지 않는다.
+AP_UJ="$(HM_ACCOUNT_PIN_CASEFOLD=1 ap_py "import account_pin as P, json
+rows = [{'path': '$AP_W/CASE'}]
+m = P.match(rows, ['$AP_W/case/repo'])
+ok, err = P.validate({'rules': [dict(path='$AP_W/Cs', account='a@example.com'), dict(path='$AP_W/cs', account='b@example.com')]})
+print(json.dumps({'match': m and m['path'], 'dup': err and [err['field'], err['index']]}))")"
+assert_eq "$AP_W/CASE" "$(jq -r '.match' <<<"$AP_UJ")" "match folds the case of rule and candidate"
+assert_eq '["path",1]' "$(jq -c '.dup' <<<"$AP_UJ")" "validate treats folders differing in case as duplicates"
+AP_UJ0="$(HM_ACCOUNT_PIN_CASEFOLD=0 ap_py "import account_pin as P, json
+print(json.dumps(P.match([{'path': '$AP_W/CASE'}], ['$AP_W/case/repo'])))")"
+assert_eq "null" "$AP_UJ0" "CASEFOLD=0 keeps the comparison exact"
+pass "Uj the Python rule match and duplicate check fold case when asked"
+
+# Uk: shim도 HM_ACCOUNT_PIN_CASEFOLD=1이면 후보(HM_ACCOUNT_PIN_PATH)와 규칙 폴더의 대소문자를 접어 비교한다.
+ap_stage
+ap_rules_json "$(jq -cn --arg p "$AP_W/CS" '[{path: $p, account: "a@example.com"}]')" >/dev/null
+assert_eq "$AP_A" "$(ap_min "$AP_T/cfclone" /bin/sh HM_ACCOUNT_PIN_CASEFOLD=1 HM_ACCOUNT_PIN_PATH="$AP_W/cs/repo")" "the shim matches folders differing only in case"
+pass "Uk the shim folds case when HM_ACCOUNT_PIN_CASEFOLD=1"
+
+# Ul: blocked.tsv는 missing·needs_sign_in 규칙만 `규칙폴더<TAB>상태`로 담고(600), 끄거나 uninstall하면 사라진다.
+ap_stage
+ap_rules_json "$(jq -cn --arg m "$AP_W/m" --arg n "$AP_W/n" --arg p "$AP_W/p" '[{path: $m, account: "zz@example.com"}, {path: $n, account: "acme-c"}, {path: $p, account: "a@example.com"}]')" >/dev/null
+assert_file "$AP_BLOCKED"
+assert_eq "$AP_W/m	missing
+$AP_W/n	needs_sign_in" "$(cat "$AP_BLOCKED" 2>/dev/null)" "blocked.tsv lists only the blocked rules with their state"
+assert_eq "600" "$(ap_mode "$AP_BLOCKED")" "blocked.tsv is private"
+ap_rules false "$AP_W/m=zz@example.com"
+assert_not_file "$AP_BLOCKED"
+ap_rules_json "$(jq -cn --arg m "$AP_W/m" '[{path: $m, account: "zz@example.com"}]')" >/dev/null
+assert_file "$AP_BLOCKED"
+ap_sh uninstall >/dev/null 2>&1
+assert_not_file "$AP_BLOCKED"
+pass "Ul blocked.tsv holds the blocked rules and goes away with the pin"
 
 finish_tests
