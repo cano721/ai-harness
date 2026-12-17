@@ -328,6 +328,13 @@ Orca 없이도 계정마다 따로 둔 Claude 설정 폴더(`CLAUDE_CONFIG_DIR`)
   - **대상**: `/policy-lookup`·`/policy-sync`·`/policy-code-check`·`/decision-needed`·`/dev-request`·`/testcase-write`·`/meeting-notes`·`/catalog`·`/plan-start`·`/persona-ux-check`·`/qa-board`와 `/issue` story-sync는 기획 저장소의 문서를, `/qa`는 현재 저장소의 문서를 읽습니다. `/setup team`으로 가져오는 팀 규칙의 대상은 여기에 `/prototype-kit`과 카탈로그 스킬을 더한 것입니다.
   - **우선순위**: 값마다 개인 블록 > 저장소 규칙 > 팀 블록 > 스킬 기본값입니다. 개인 블록은 `~/.ai-harness/skills/<스킬>.md`의 `ai-harness:team-rules` 마커 밖, 팀 블록은 마커 안입니다. 규칙 문서를 읽은 스킬은 그 경로와 저장소의 현재 브랜치를 답에 적습니다. 규칙 문서가 없으면 동작은 전과 같습니다.
   - **경계**: 규칙 문서는 스킬 본문의 "바꿀 수 있는 것"(양식·저장 위치·식별자 형식·브랜치 갈래·검사/수집 스크립트 경로 중 해당하는 것)만 바꿉니다. 읽기 전용, 쓰기 전 확인, 운영 브랜치 쓰기 금지, 커밋 금지는 바꿀 수 없습니다. 스크립트는 저장소 안 상대 경로만 받고 사용자 확인 뒤 실행합니다.
+  - **미정 항목 위치(#1226)**: `/policy-sync`가 정해지지 않은 내용을 둘 곳을 규칙 문서 `policy-sync.md`에서 정합니다. 정하지 않으면 정책 본문에 `미정`으로 적습니다. 문서를 지정하면 그 문서에 대상 절·질문·출처를 모으고, 정책 본문에는 표기를 남기지 않습니다. 경로는 기획 저장소 안 상대 경로만 받고(앞 `/`·`..` 금지), 잘못되면 본문에 적지 않고 멈춰 알립니다. 예:
+
+    ```markdown
+    ## 미정 항목
+
+    - 미정 항목은 `docs/undecided.md`에 적는다. 정책 본문에는 정해진 것만 둔다.
+    ```
   - **통합 브랜치**: `/policy-lookup`은 규칙이 통합 브랜치를 줄 때만 그 브랜치에서 바뀐 절을 운영 브랜치·모든 릴리즈 브랜치의 내용과 비교해, 어느 릴리즈에도 없는 변경을 "릴리즈 미배정(통합 브랜치에만 있음)"으로 답합니다.
   - `scripts/harness-manifest.sh skill-rules --skill <스킬> --root <저장소>`는 문서가 있으면 `rules<TAB>repo<TAB><저장소 기준 상대 경로>` 한 줄을 내고, 없으면 아무것도 내지 않습니다(둘 다 exit 0). 이 명령만 manifest가 없어도 기본 폴더로 동작합니다. manifest가 잘못되면 exit 1, `--skill`이 없거나 이름에 `a-z`·`0-9`·`-` 밖의 글자가 있으면 usage와 exit 2입니다.
   - `scripts/harness-manifest.sh product --root <저장소>`는 `product`의 `policy_glob`·`template`·`issue_key`·`branch_rule` 중 있는 것만 이 순서로 `<필드><TAB><값>` 줄로 냅니다(값은 원문 그대로). 코드 저장소면 아무것도 내지 않고 exit 0, manifest가 잘못되면 exit 1, 없으면 exit 2입니다. 스킬은 규칙 문서를 찾았는데 그 값이 없을 때만 이 값으로 채웁니다.
