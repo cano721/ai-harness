@@ -29,6 +29,7 @@ class AccountProvider:
     usage는 사용량 창 전체의 최댓값이다 — 보드 표시와 러너 한도 재시도(어느 창이든 한도에 닿으면 막힘)가 쓴다.
     창별 값을 아는 구현은 전환 판정용으로 usage_5h(5시간 창)·usage_5h_resets_at·usage_weekly(주간 창들의 최댓값, 모델별 주간 포함)·
     usage_weekly_resets_at(epoch)을 더한다(#1047). 없으면(None) 전환 판정은 usage로 하고 주간 안전선은 걸지 않는다.
+    last_5h는 사용량 조회가 거절된 계정의 마지막 5시간 값이다(#1239). 리셋(usage_5h_resets_at) 전이면 한도 도달 판정에만 쓴다.
     list(stale_after=초)는 선택 인자다 — 갱신 시각을 모르는 구현은 받아도 무시한다(#819).
     select_unavailable은 select가 없을 때 화면에 보일 이유(없으면 None)."""
     capabilities = ()

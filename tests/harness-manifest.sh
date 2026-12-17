@@ -786,4 +786,103 @@ for sub in "design-surfaces" "design-system --surface admin"; do
 done
 pass "no --root in a subdirectory finds the root manifest (#1059)"
 
+# #1224 skill-rules: 저장소 안 스킬 규칙 문서의 위치. 저장소에 문서만 있어도 쓸 수 있게 manifest가 없으면 기본 폴더로 찾는다.
+hmf_run() { # args... → hmf_code, $TEST_TMP/hmf.out, $TEST_TMP/hmf.err
+  hmf_code=0
+  "$HMF" "$@" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || hmf_code=$?
+}
+SR_BARE="$TEST_TMP/sr-bare"
+mkdir -p "$SR_BARE/.ai-harness/docs/skill-rules"
+printf 'rule\n' >"$SR_BARE/.ai-harness/docs/skill-rules/policy-lookup.md"
+SR_DEFAULT_LINE="$(printf 'rules\trepo\t.ai-harness/docs/skill-rules/policy-lookup.md')"
+hmf_run skill-rules --skill policy-lookup --root "$SR_BARE"
+assert_eq "0:$SR_DEFAULT_LINE:" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "skill-rules without a manifest"
+SR_WITH="$(hmf_project sr-with "$LEGACY")"
+mkdir -p "$SR_WITH/.ai-harness/docs/skill-rules"
+printf 'rule\n' >"$SR_WITH/.ai-harness/docs/skill-rules/policy-lookup.md"
+hmf_run skill-rules --skill policy-lookup --root "$SR_WITH"
+assert_eq "0:$SR_DEFAULT_LINE" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "skill-rules default folder with a manifest"
+hmf_run kind --root "$SR_BARE"
+assert_eq 2 "$hmf_code" "other commands still need a manifest"
+pass "skill-rules finds the default rule document with or without a manifest (#1224)"
+
+# #1224 규칙 문서가 없으면 조용히 exit 0 — 스킬은 기존 절차를 그대로 쓴다.
+for SR_ROOT in "$SR_BARE" "$SR_WITH" "$LEGACY_ROOT" "$NOGIT_DIR"; do
+  hmf_run skill-rules --skill testcase-write --root "$SR_ROOT"
+  assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "skill-rules without a rule document ($SR_ROOT)"
+done
+pass "skill-rules is silent when there is no rule document (#1224)"
+
+# #1224 skill_rules.dir이 있으면 그 폴더만 본다(기본 폴더로 되돌아가지 않는다).
+SR_DIR="$(hmf_project sr-dir '{"kind":"product","skill_rules":{"dir":"rules/"}}')"
+mkdir -p "$SR_DIR/rules" "$SR_DIR/.ai-harness/docs/skill-rules"
+printf 'rule\n' >"$SR_DIR/rules/qa.md"
+printf 'rule\n' >"$SR_DIR/.ai-harness/docs/skill-rules/issue.md"
+"$HMF" validate --root "$SR_DIR" || fail "skill_rules.dir validates on a product repository"
+hmf_run skill-rules --skill qa --root "$SR_DIR"
+assert_eq "0:$(printf 'rules\trepo\trules/qa.md')" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "skill-rules reads the configured folder"
+hmf_run skill-rules --skill issue --root "$SR_DIR"
+assert_eq "0:" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "skill-rules ignores the default folder when dir is set"
+pass "skill_rules.dir moves the rule folder (#1224)"
+
+# #1224 형식 위반은 exit 1과 필드 이름. skill-rules도 잘못된 manifest에서는 exit 1이다.
+hmf_invalid '{"skill_rules":{"dir":"/abs"}}' skill_rules.dir: "skill_rules absolute"
+hmf_invalid '{"skill_rules":{"dir":"../outside"}}' skill_rules.dir: "skill_rules dotdot"
+hmf_invalid '{"skill_rules":{"dir":""}}' skill_rules.dir: "skill_rules empty"
+hmf_invalid '{"product_repo":{"path":"../acme-product","policy_glob":"p/**"},"skill_rules":{"dir":"product_repo:rules"}}' skill_rules.dir: "skill_rules product_repo prefix"
+hmf_invalid '{"skill_rules":{"dir":["rules"]}}' skill_rules.dir: "skill_rules array dir"
+hmf_invalid '{"skill_rules":{}}' skill_rules: "skill_rules without dir"
+hmf_invalid '{"skill_rules":"rules"}' skill_rules: "skill_rules string"
+hmf_run skill-rules --skill qa --root "$(hmf_project sr-bad '{"skill_rules":{"dir":"../outside"}}')"
+assert_eq "1:" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "skill-rules on an invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: skill_rules.dir:" "skill-rules names the violation"
+pass "invalid skill_rules exits 1 and names the field (#1224)"
+
+# #1224 --skill은 skill-rules 전용이고 이름은 [a-z0-9-]만 — 경로로 폴더를 벗어날 수 없다.
+hmf_usage() { # label args...
+  local label="$1"
+  shift
+  hmf_run "$@"
+  assert_eq "2:" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "$label: exit"
+  assert_contains "$(cat "$TEST_TMP/hmf.err")" "usage:" "$label: usage"
+}
+hmf_usage "skill-rules without --skill" skill-rules --root "$SR_BARE"
+hmf_usage "skill-rules without a value" skill-rules --root "$SR_BARE" --skill
+for SR_NAME in "" "../x" "a/b" "QA" "qa.md" "qa x"; do
+  hmf_usage "skill name '$SR_NAME'" skill-rules --skill "$SR_NAME" --root "$SR_BARE"
+done
+hmf_usage "kind --skill" kind --skill qa --root "$SR_WITH"
+hmf_usage "product --skill" product --skill qa --root "$SR_WITH"
+hmf_usage "skill-rules --path" skill-rules --skill qa --path a --root "$SR_WITH"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "skill-rules" "usage lists skill-rules"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "--skill <name>" "usage lists --skill"
+pass "skill-rules rejects missing and unsafe skill names (#1224)"
+
+# #1224 product: 검증만 하던 네 값을 있는 것만 정해진 순서로 낸다. issue_key의 역슬래시는 원문 그대로다.
+PV_ALL="$(hmf_project pv-all '{"kind":"product","product":{"branch_rule":"policy/<topic>","issue_key":"ACME-\\d+","template":"templates/policy.md","policy_glob":"policies/**/*.md","guards":[]}}')"
+hmf_run product --root "$PV_ALL"
+assert_eq "0:$(printf 'policy_glob\tpolicies/**/*.md\ntemplate\ttemplates/policy.md\nissue_key\tACME-\\d+\nbranch_rule\tpolicy/<topic>')" \
+  "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product prints all four values in order"
+PV_SOME="$(hmf_project pv-some '{"kind":"product","product":{"branch_rule":"policy/<topic>","policy_glob":"policies/**/*.md"}}')"
+hmf_run product --root "$PV_SOME"
+assert_eq "0:$(printf 'policy_glob\tpolicies/**/*.md\nbranch_rule\tpolicy/<topic>')" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product prints only the values present"
+for PV_ROOT in "$LEGACY_ROOT" "$PRODUCT_ROOT"; do
+  hmf_run product --root "$PV_ROOT"
+  assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product without the field is silent"
+done
+hmf_run product --root "$(hmf_project pv-bad '{"kind":"product","product":{}}')"
+assert_eq "1:" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product on an invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: product.policy_glob" "product names the violation"
+hmf_usage "product without a manifest" product --root "$SR_BARE"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "|product>" "usage lists product"
+pass "product prints policy_glob, template, issue_key and branch_rule (#1224)"
+
+# #1224 문서 계약: 필드·두 명령·우선순위.
+for SR_W in "| \`skill_rules\`" 'harness-manifest.sh skill-rules' 'harness-manifest.sh product ' '개인 블록 > 저장소 규칙 > 팀 블록 > 스킬 기본값'; do
+  assert_contains "$(<"$ROOT/docs/configuration.md")" "$SR_W" "configuration.md documents $SR_W"
+done
+assert_contains "$(grep -F '저장소 종류 필드 검증' "$ROOT/skills/harness-init/SKILL.md")" skill_rules "harness-init sync validation lists skill_rules"
+assert_contains "$(<"$ROOT/skills/harness-init/SKILL.md")" "\`skill_rules\`(선택" "harness-init documents the skill_rules manifest field"
+pass "docs describe skill_rules and the skill-rules and product commands (#1224)"
+
 finish_tests

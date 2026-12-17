@@ -1686,4 +1686,375 @@ bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" 
   "$ROOT/scripts/board/account_notice.py" "$ROOT/changelog.d/1103-auto-mode-notice.md" "$ROOT/scripts/board/account_local.py" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
+# R1(#1237): Orca가 세션을 새 핸들로 다시 띄워도(sid는 같음) 전환 때 잡은 대상(sid)을 찾아 새 핸들로 재개를 보낸다.
+# 이력 terminal은 새 핸들, from_terminal은 옛 핸들이고 '세션을 찾지 못함'은 남기지 않는다.
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+as_session 61 '{"status":"busy","state":"running","sid":"sid-61"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "sid-61" "$(jq -r --arg h "$(as_handle 61)" '.resume.target_sids[$h]' "$AS_STATE")" "#1237 R1 the switch records the sid of each target"
+as_session 62 '{"sid":"sid-61"}' | jq -s . >"$AS_SESS"
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "1" "$(grep -c "^terminal send $(as_handle 62) " "$AS_LOG" || true)" "#1237 R1 the resume goes to the new handle once"
+assert_eq "1" "$(as_sends)" "#1237 R1 nothing else is sent"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "resume")] | length' "$AS_HIST")" "#1237 R1 one resume in history"
+assert_eq "$(as_handle 62)" "$(jq -rs '[.[] | select(.kind == "resume")][0].terminal' "$AS_HIST")" "#1237 R1 history terminal is the new handle"
+assert_eq "$(as_handle 61)" "$(jq -rs '[.[] | select(.kind == "resume")][0].from_terminal' "$AS_HIST")" "#1237 R1 history from_terminal is the old handle"
+case "$(<"$AS_HIST")" in *"세션을 찾지 못함"*) fail "#1237 R1 a target found by sid is not recorded as missing" ;; esac
+assert_eq "1" "$(jq '.resume.sent | length' "$AS_STATE")" "#1237 R1 sent has one entry"
+pass "#1237 R1 resume follows a session whose handle changed (same sid)"
+
+# R2(#1237): 헤드리스(`claude -p`) 러너 세션은 재개 대상에 넣지 않는다. 대조군 일반 세션은 그대로 대상이다.
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+{ as_session 63 '{"status":"busy","state":"running","sid":"sid-63","headless":true}'; as_session 64 "$AS_BUSY"; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "no" "$(jq -r --arg h "$(as_handle 63)" 'if (.resume.targets | index($h)) == null then "no" else "yes" end' "$AS_STATE")" "#1237 R2 the headless session is not a target"
+assert_eq "yes" "$(jq -r --arg h "$(as_handle 64)" 'if (.resume.targets | index($h)) == null then "no" else "yes" end' "$AS_STATE")" "#1237 R2 the interactive session is a target"
+{ as_session 63 '{"status":"busy","state":"running","sid":"sid-63","headless":true}'; as_session 64; } | jq -s . >"$AS_SESS"
+for _ in 1 2; do as_run || fail "runner run"; done
+assert_eq "0" "$(grep -c "^terminal send $(as_handle 63) " "$AS_LOG" || true)" "#1237 R2 no resume to the headless session"
+assert_eq "0" "$(jq -s --arg h "$(as_handle 63)" '[.[] | select(.kind == "resume_skip" and .terminal == $h)] | length' "$AS_HIST")" "#1237 R2 no skip record for the headless session"
+assert_eq "1" "$(grep -c "^terminal send $(as_handle 64) " "$AS_LOG" || true)" "#1237 R2 the interactive session is resumed once"
+pass "#1237 R2 headless sessions are excluded from resume targets"
+
+# R3(#1237): 같은 sid가 새 핸들에서 진짜 작업 중이면 보내지 않고 '작업 중인 세션'만 남긴다(terminal은 새 핸들, from_terminal은 옛 핸들).
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+as_session 65 '{"status":"busy","state":"running","sid":"sid-65"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+as_session 66 '{"status":"busy","state":"running","sid":"sid-65"}' | jq -s . >"$AS_SESS"
+for _ in 1 2; do as_run || fail "runner run"; done
+assert_eq "0" "$(as_sends)" "#1237 R3 a busy session gets no resume"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "resume_skip")] | length' "$AS_HIST")" "#1237 R3 exactly one skip record"
+assert_eq "작업 중인 세션" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].reason' "$AS_HIST")" "#1237 R3 skip reason is busy"
+assert_eq "$(as_handle 66)" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].terminal' "$AS_HIST")" "#1237 R3 skip terminal is the new handle"
+assert_eq "$(as_handle 65)" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].from_terminal' "$AS_HIST")" "#1237 R3 skip from_terminal is the old handle"
+case "$(<"$AS_HIST")" in *"세션을 찾지 못함"*) fail "#1237 R3 a target found by sid is not recorded as missing" ;; esac
+pass "#1237 R3 a really busy session found by sid is skipped once as busy"
+
+# R4(#1237): view()가 history.jsonl 전체를 세어 state.resume_summary를 낸다. 읽기만 하고 파일·state.json은 건드리지 않는다.
+as_reset
+mkdir -p "$AS_DATA/account-switch"
+{
+  jq -cn '{at:"2026-01-01T00:00:00Z", kind:"switch", switch_id:"s1"}'
+  jq -cn '{at:"2026-01-01T00:01:00Z", kind:"resume", switch_id:"s1", terminal:"term_a"}'
+  jq -cn '{at:"2026-01-01T00:01:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_b", reason:"작업 중인 세션"}'
+  jq -cn '{at:"2026-01-01T00:02:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_c", reason:"작업 중인 세션"}'
+  jq -cn '{at:"2026-01-01T00:02:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_d", reason:"세션을 찾지 못함"}'
+} >"$AS_HIST"
+as_mtime() { python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+AS_H_BEFORE="$(<"$AS_HIST")"; AS_M_BEFORE="$(as_mtime "$AS_HIST")"
+AS_HAD_STATE=0; [ -f "$AS_STATE" ] && AS_HAD_STATE=1
+AS_SUM="$(HARNESS_METRICS_DIR="$AS_DATA" python3 -c 'import sys,json; sys.path.insert(0,sys.argv[1]); import account_switch; print(json.dumps(account_switch.view(host=None)["state"]["resume_summary"], ensure_ascii=False, sort_keys=True))' "$ROOT/scripts/board" 2>&1)" || fail "#1237 R4 view() has state.resume_summary: $AS_SUM"
+assert_eq '{"sent": 1, "skipped": {"세션을 찾지 못함": 1, "작업 중인 세션": 2}}' "$AS_SUM" "#1237 R4 resume_summary counts the whole history"
+assert_eq "$AS_H_BEFORE" "$(<"$AS_HIST")" "#1237 R4 view does not rewrite history"
+assert_eq "$AS_M_BEFORE" "$(as_mtime "$AS_HIST")" "#1237 R4 view does not touch the history mtime"
+AS_HAS_STATE=0; [ -f "$AS_STATE" ] && AS_HAS_STATE=1
+assert_eq "$AS_HAD_STATE" "$AS_HAS_STATE" "#1237 R4 view does not create state.json"
+pass "#1237 R4 view reports resume_summary without writing"
+
+# R5(#1237): annotate가 claude 명령줄 인자의 -p/--print로 headless를 표시한다. 환경 토큰(NAME=…) 안의 --print는 무시한다.
+mkdir -p "$AS_T/psbin"
+cat >"$AS_T/psbin/ps" <<EOF2
+#!/usr/bin/env bash
+cat <<'OUT'
+  701 claude -p --output-format stream-json ORCA_TERMINAL_HANDLE=$(as_handle 71) HOME=/x
+  702 claude --resume x ORCA_TERMINAL_HANDLE=$(as_handle 72) HOME=/x
+  703 claude --resume y HM_X=--print ORCA_TERMINAL_HANDLE=$(as_handle 73)
+OUT
+EOF2
+chmod +x "$AS_T/psbin/ps"
+AS_ANN="$(PATH="$AS_T/psbin:$PATH" python3 -c 'import sys,json; sys.path.insert(0,sys.argv[1]); import account_host_orca as O; items=[{"pid":701},{"pid":702},{"pid":703}]; O.OrcaSessions("/nonexistent").annotate(items); print(json.dumps(items))' "$ROOT/scripts/board")" || fail "#1237 R5 annotate runs"
+assert_eq "$(as_handle 71) $(as_handle 72) $(as_handle 73)" "$(jq -r 'map(.host_ref) | join(" ")' <<<"$AS_ANN")" "#1237 R5 host_ref is the Orca handle of each process"
+assert_eq "true false false" "$(jq -r 'map(.headless == true) | map(tostring) | join(" ")' <<<"$AS_ANN")" "#1237 R5 only the -p process is headless"
+pass "#1237 R5 annotate marks headless claude -p sessions"
+
+# ---- #1239: 계정 자동 전환의 판정·경쟁·기록 유실 회귀 (T1·T3·T5·T6·T7) ----
+# $1=Python 본문(account_switch를 sw로 import한 뒤, 추가 인자는 sys.argv[2:]) — as_run과 같은 격리 환경으로 실행기 함수를 직접 부른다.
+as_py() {
+  local code="$1"
+  shift
+  env PATH="$AS_BIN:$PATH" ORCA_CLI_COMMAND="$AS_BIN/orca" HARNESS_METRICS_DIR="$AS_DATA" \
+    HM_ACCOUNT_SWITCH_SESSIONS_FILE="$AS_SESS" HM_ACCOUNT_OWNER_WATCH_SPAWN_LOG="$AS_T/owner-watch-spawn.log" HM_ACCOUNT_BG_MOVE_SPAWN_LOG="$AS_T/bg-move-spawn.log" \
+    HARNESS_CLAUDE_SETTINGS="$AS_T/settings.json" HARNESS_CLAUDE_JSON="$AS_T/claude.json" \
+    python3 -B -I -c "import sys, os, time
+sys.path.insert(0, sys.argv[1])
+import account_switch as sw
+$code" "$ROOT/scripts/board" "$@"
+}
+# 실행기를 지금 시각 + $1초로 한 번 돈다(sleep 없이 시간 경과를 만든다).
+as_run_at() { as_py 'sw.run(now=time.time() + float(sys.argv[2]))' "$1"; }
+# 마지막 select가 고른 계정 번호(a=1·b=2·c=3), select가 없으면 빈 값.
+as_sel() { grep '^account select' "$AS_LOG" | tail -n 1 | sed 's/^account select 0000000\(.\)-.*/\1/' || true; }
+# 지금보다 $1초 전의 ISO 시각(음수면 앞날).
+as_ago() { jq -rn --argjson s "$1" '(now - $s) | floor | todate'; }
+# $1=계정 인덱스(0=a 1=b 2=c) $2=마지막 5시간 값 $3=리셋 ISO(빈 값이면 리셋 시각 없음) — status가 error인 응답이 마지막 값만 들고 있는 계정.
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_limited() {
+  as_model --argjson i "$1" --argjson v "$2" --arg r "$3" \
+    '.accounts[$i].rate = ({status: "error", session: $v} + (if $r == "" then {} else {sessionResetsAt: $r} end))'
+}
+as_t_reset() { as_reset; rm -rf "$AS_DATA/issue-auto" "$AS_DATA/harvest-auto" "$AS_DATA/autofix" "$AS_DATA/account-pin" "$AS_DATA/account-pin.json"; }
+AS_ID_A="00000001-0000-4000-8000-000000000001"
+AS_ID_B="00000002-0000-4000-8000-000000000001"
+# issue-auto/state.json을 issue-auto.sh가 쓰는 모양으로 쓴다: $1=auth_wait home(빈 값이면 없음) $2=auth_tried home(빈 값이면 없음) $3=기록 시각(ISO)
+as_ia_state() {
+  mkdir -p "$AS_DATA/issue-auto"
+  jq -n --arg wh "$1" --arg th "$2" --arg at "$3" \
+    '(if $wh == "" then {} else {auth_wait: {since: $at, home: $wh, notified_session: null, checked_tick: null}} end)
+     + {issues: (if $th == "" then {} else {"proj#1": {status: "queued", result: "failed", reason: "auth_expired", finished_at: $at, auth_tried: [$th], at: $at}} end)}' \
+    >"$AS_DATA/issue-auto/state.json"
+}
+# 정기 실행 직후의 상태를 흉내낸다: 마지막 전환은 한 시간 전, 지난 실행의 활성 계정은 $1.
+as_seed_state() {
+  mkdir -p "$AS_DATA/account-switch"
+  jq -n --argjson t "$(($(date +%s) - 3600))" --arg id "$1" '{last_switch_at: $t, active_seen: $id}' >"$AS_STATE"
+}
+
+# T1a(#1239): 후보 b에서 인증 실패가 관찰됐으면(issue-auto의 auth_wait 또는 auth_tried) 사용량이 여유 있어도 건너뛰고 c로 옮긴다.
+# 대조군(기록 없음)은 지금도 b로 옮긴다(characterization).
+as_t_reset
+as_accounts a 95 10 10
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 1200)" '.accounts[1].rate.updatedAt = $u'
+as_settings true 0
+as_ia_state "$AS_B_HOME" "" "$(as_ago 600)"
+as_run || fail "T1a runner run (auth_wait)"
+assert_eq "3" "$(as_sel)" "#1239 T1a a candidate in issue-auto's auth_wait is skipped, the next candidate is chosen"
+as_t_reset
+as_accounts a 95 10 10
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 1200)" '.accounts[1].rate.updatedAt = $u'
+as_settings true 0
+as_ia_state "" "$AS_B_HOME" "$(as_ago 600)"
+as_run || fail "T1a runner run (auth_tried)"
+assert_eq "3" "$(as_sel)" "#1239 T1a a candidate in an issue's auth_tried is skipped, the next candidate is chosen"
+as_t_reset
+as_accounts a 95 10 10
+as_settings true 0
+as_run || fail "T1a runner run (control)"
+assert_eq "2" "$(as_sel)" "#1239 T1a control: without an auth failure record the first usable candidate is chosen"
+pass "#1239 T1a a candidate with an observed auth failure is skipped"
+
+# T1b(#1239): 활성 보조 계정 b의 인증 실패가 관찰되면(auth_wait 또는 auth_tried) 사용량이 여유 있어도 c로 옮긴다. 대조군은 머문다(characterization).
+as_t_reset
+as_accounts b 90 10 10
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 1200)" '.accounts[1].rate.updatedAt = $u'
+as_settings true 0
+as_ia_state "$AS_B_HOME" "" "$(as_ago 600)"
+as_run || fail "T1b runner run (auth_wait)"
+assert_eq "3" "$(as_sel)" "#1239 T1b the active secondary in auth_wait is left for the next account"
+as_t_reset
+as_accounts b 90 10 10
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 1200)" '.accounts[1].rate.updatedAt = $u'
+as_settings true 0
+as_ia_state "" "$AS_B_HOME" "$(as_ago 600)"
+as_run || fail "T1b runner run (auth_tried)"
+assert_eq "3" "$(as_sel)" "#1239 T1b the active secondary in auth_tried is left for the next account"
+as_t_reset
+as_accounts b 90 10 10
+as_settings true 0
+as_run || fail "T1b runner run (control)"
+assert_eq "" "$(as_sel)" "#1239 T1b control: without an auth failure record the active secondary stays"
+pass "#1239 T1b an active secondary with an observed auth failure is left"
+
+# T1c(#1239): 활성 보조 계정의 사용량을 15분 못 읽으면 다음 후보로 옮긴다. 15분 전에는 머문다(sleep 없이 run(now=...)).
+as_t_reset
+as_accounts b 90 rl 10
+as_settings true 0
+as_run_at 0 || fail "T1c run at 0"
+assert_eq "" "$(as_sel)" "#1239 T1c unknown usage just observed keeps the account"
+as_run_at 840 || fail "T1c run at 14 minutes"
+assert_eq "" "$(as_sel)" "#1239 T1c unknown usage for 14 minutes keeps the account"
+as_run_at 960 || fail "T1c run at 16 minutes"
+assert_eq "3" "$(as_sel)" "#1239 T1c unknown usage for 16 minutes moves to the next candidate"
+pass "#1239 T1c unknown usage for 15 minutes excludes the active secondary"
+
+# T1d(#1239): 제외된 계정은 어느 단계에서도 고르지 않다가, 제외 시각보다 새로운 사용량을 읽으면 풀려 다시 후보가 된다.
+as_t_reset
+as_accounts b 90 rl 10
+as_settings true 0
+as_run_at 0 || fail "T1d run at 0"
+as_run_at 960 || fail "T1d run at 16 minutes"
+assert_eq "1" "$(as_selects)" "#1239 T1d b is excluded after 15 minutes of unknown usage"
+as_model '.accounts[2].rate.session = 95'
+as_run_at 1000 || fail "T1d run while excluded"
+assert_eq "1" "$(as_selects)" "#1239 T1d an excluded account is not chosen even as the last resort"
+as_model '.accounts[1].rate = {status: "ok", session: 10, updatedAt: ((now + 1050) | floor | todate)}'
+as_run_at 1100 || fail "T1d run after a newer reading"
+assert_eq "2" "$(as_sel)" "#1239 T1d a usage reading newer than the exclusion releases the account"
+pass "#1239 T1d an exclusion is released by a newer usage reading"
+
+# T1e(#1239): harvest-auto·autofix의 auth_expired 기록(계정 폴더 없음)은 전환 뒤의 기록이고 활성 계정 사용량을 모를 때만 근거다.
+# 사용량을 알면 정상 계정을 빼지 않고, 전환 전의 기록도 근거가 아니다(둘 다 characterization).
+for AS_KIND in harvest-auto autofix; do
+  as_t_reset
+  as_accounts b 90 rl 10
+  as_settings true 0
+  as_seed_state "$AS_ID_B"
+  mkdir -p "$AS_DATA/$AS_KIND"
+  jq -cn --arg at "$(as_ago 300)" '{at: $at, event: "finished", project: "x", outcome: "failed", reason: "auth_expired"}' >"$AS_DATA/$AS_KIND/runs.jsonl"
+  as_run || fail "T1e runner run ($AS_KIND)"
+  assert_eq "3" "$(as_sel)" "#1239 T1e $AS_KIND auth_expired after the last switch with unknown usage moves the active secondary"
+done
+as_t_reset
+as_accounts b 90 10 10
+as_settings true 0
+as_seed_state "$AS_ID_B"
+mkdir -p "$AS_DATA/harvest-auto"
+jq -cn --arg at "$(as_ago 300)" '{at: $at, event: "finished", project: "x", outcome: "failed", reason: "auth_expired"}' >"$AS_DATA/harvest-auto/runs.jsonl"
+as_run || fail "T1e runner run (known usage)"
+assert_eq "" "$(as_sel)" "#1239 T1e a known-usage account is not excluded by a folderless auth_expired"
+as_t_reset
+as_accounts b 90 rl 10
+as_settings true 0
+as_seed_state "$AS_ID_B"
+mkdir -p "$AS_DATA/harvest-auto"
+jq -cn --arg at "$(as_ago 7200)" '{at: $at, event: "finished", project: "x", outcome: "failed", reason: "auth_expired"}' >"$AS_DATA/harvest-auto/runs.jsonl"
+as_run || fail "T1e runner run (before the switch)"
+assert_eq "" "$(as_sel)" "#1239 T1e an auth_expired before the last switch is no evidence"
+as_t_reset
+pass "#1239 T1e folderless auth_expired counts only after the switch and with unknown usage"
+
+# T3(#1239): homes는 오래된 사용량(기본 30분 넘김)을 usage null로 낸다. --pin-path로 고른 계정도 같다. 읽기만 한다.
+as_t_reset
+as_accounts a 40 10 10
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 18000)" '.accounts[0].rate.updatedAt = $u'
+# shellcheck disable=SC2016  # as_model은 jq 래퍼다 — 작은따옴표 안 $변수는 jq가 펼친다
+as_model --arg u "$(as_ago 10)" '.accounts[1].rate.updatedAt = $u'
+as_settings true 0
+AS_T3="$(as_run homes)" || fail "T3 homes exits 0"
+assert_eq "a@example.com|null;b@example.com|10;c@example.com|10" "$(jq -r 'map("\(.name)|\(.usage)") | join(";")' <<<"$AS_T3")" "#1239 T3 homes reports a 5-hour-old usage as null and a fresh one as is"
+assert_eq "0" "$(as_selects)" "#1239 T3 homes never selects an account"
+assert_not_file "$AS_STATE" "#1239 T3 homes writes no state"
+mkdir -p "$AS_T/pinned/repo"
+AS_T3_REPO="$(cd "$AS_T/pinned/repo" && pwd -P)"
+jq -n --arg p "$AS_T3_REPO" '{enabled: true, rules: [{path: $p, account: "a@example.com"}]}' >"$AS_DATA/account-pin.json"
+AS_T3P="$(as_run homes --pin-path "$AS_T3_REPO")" || fail "T3 homes --pin-path exits 0"
+assert_eq "a@example.com|null|true" "$(jq -r 'map("\(.name)|\(.usage)|\(.chosen)") | join(";")' <<<"$AS_T3P")" "#1239 T3 a pinned account's stale usage is null too"
+as_t_reset
+pass "#1239 T3 homes and homes --pin-path report stale usage as null"
+
+# T5(#1239): 8개 프로세스가 20번씩 record()해도 160줄이 모두 남는다. 실행기 잠금을 쥔 채 record()를 불러도 멈추지 않는다(후반은 지금도 통과, characterization).
+as_t_reset
+rm -f "$AS_T/t5.go"
+for AS_I in 1 2 3 4 5 6 7 8; do
+  as_py 'go = os.path.join(os.environ["HARNESS_METRICS_DIR"], "t5.go")
+deadline = time.time() + 30
+while not os.path.exists(go) and time.time() < deadline:
+    time.sleep(0.001)
+for k in range(20):
+    sw.record({"kind": "t5", "i": int(sys.argv[2]), "k": k})' "$AS_I" &
+done
+: >"$AS_DATA/t5.go"
+wait
+rm -f "$AS_DATA/t5.go"
+assert_eq "160" "$(jq -s '[.[] | select(.kind == "t5")] | length' "$AS_HIST")" "#1239 T5 eight writers x 20 records keep all 160 history lines"
+assert_eq "160" "$(jq -s '[.[] | select(.kind == "t5") | "\(.i)-\(.k)"] | unique | length' "$AS_HIST")" "#1239 T5 every record is distinct"
+AS_T5L="$(as_py 'import signal
+lock = sw._lock(sw.data_dir())
+if not lock:
+    print("no-lock")
+    sys.exit(3)
+def stuck(*_):
+    raise TimeoutError("blocked")
+signal.signal(signal.SIGALRM, stuck)
+signal.alarm(10)
+try:
+    sw.record({"kind": "t5-locked"})
+    print("done")
+except TimeoutError:
+    print("blocked")' 2>&1)" || fail "T5 locked record script failed: $AS_T5L"
+assert_eq "done" "$AS_T5L" "#1239 T5 record() does not wait on the runner lock it is called under"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "t5-locked")] | length' "$AS_HIST")" "#1239 T5 the record written under the runner lock is kept"
+pass "#1239 T5 record() keeps concurrent lines and works under the runner lock"
+
+# T6(#1239): select 성공 뒤 이력 쓰기(record switch)에서 OSError가 나도 예외는 그대로 올라오고, last_switch_at·switch_id·재개 대상은 저장된다.
+# 그래서 다음 실행이 자동 전환을 manual(사람이 직접 바꿈)로 기록하지 않는다.
+as_t_reset
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+as_session 81 '{"status":"busy","state":"running","sid":"sid-81"}' | jq -s . >"$AS_SESS"
+mkdir -p "$AS_DATA/account-switch"
+jq -n --arg id "$AS_ID_A" '{active_seen: $id}' >"$AS_STATE"
+AS_T6="$(as_py 'orig = sw.record
+def boom(e, d=None):
+    if e.get("kind") == "switch":
+        raise OSError(28, "No space left on device")
+    return orig(e, d)
+sw.record = boom
+try:
+    sw.run()
+    print("no-exception")
+except OSError as e:
+    print("raised", e.errno)' 2>&1)" || fail "T6 injected run failed: $AS_T6"
+assert_eq "raised 28" "$AS_T6" "#1239 T6 the history write error propagates"
+assert_eq "1" "$(as_selects)" "#1239 T6 the account was selected"
+assert_eq "yes" "$(jq -r 'if (.last_switch_at | type) == "number" then "yes" else "no" end' "$AS_STATE" 2>/dev/null || echo no)" "#1239 T6 last_switch_at is saved"
+assert_eq "yes" "$(jq -r 'if (.switch_id | type) == "string" and .switch_id != "" then "yes" else "no" end' "$AS_STATE" 2>/dev/null || echo no)" "#1239 T6 switch_id is saved"
+assert_eq "yes" "$(jq -r --arg h "$(as_handle 81)" 'if ((.resume.targets // []) | index($h)) == null then "no" else "yes" end' "$AS_STATE" 2>/dev/null || echo no)" "#1239 T6 the resume target is saved"
+as_run || fail "T6 next run"
+assert_eq "0" "$(jq -s '[.[] | select(.kind == "manual")] | length' "$AS_HIST")" "#1239 T6 the next run does not record the automatic switch as manual"
+pass "#1239 T6 a history write failure after select keeps the switch state"
+
+# T7a(#1239): 활성 기본 계정이 status error여도 마지막 5시간 값이 switch_at 이상이고 리셋 전이면 한도 도달이라 전환한다.
+# 리셋이 지났거나(과거), 값이 임계값 미만이거나, 리셋 시각이 없으면 지금처럼 모름이라 머문다(characterization).
+as_t_reset
+as_accounts a 10 10 10
+as_limited 0 100 "$(as_ago -3600)"
+as_settings true 0
+as_run || fail "T7a runner run"
+assert_eq "2" "$(as_sel)" "#1239 T7a an active primary at the limit with a future reset switches"
+for AS_CASE in "100|$(as_ago 3600)|reset passed" "70|$(as_ago -3600)|below the threshold" "100||no reset time"; do
+  as_t_reset
+  as_accounts a 10 10 10
+  as_limited 0 "${AS_CASE%%|*}" "$(cut -d'|' -f2 <<<"$AS_CASE")"
+  as_settings true 0
+  as_run || fail "T7a runner run ($AS_CASE)"
+  assert_eq "" "$(as_sel)" "#1239 T7a active primary stays when it is unknown: $(cut -d'|' -f3 <<<"$AS_CASE")"
+done
+pass "#1239 T7a a limit-reached active primary switches, unknown ones stay"
+
+# T7b(#1239): 활성 보조 계정도 같다. 음성 대조는 첫 실행에서 머문다.
+as_t_reset
+as_accounts b 90 10 10
+as_limited 1 100 "$(as_ago -3600)"
+as_settings true 0
+as_run || fail "T7b runner run"
+assert_eq "3" "$(as_sel)" "#1239 T7b an active secondary at the limit with a future reset is left"
+for AS_CASE in "100|$(as_ago 3600)|reset passed" "70|$(as_ago -3600)|below the threshold" "100||no reset time"; do
+  as_t_reset
+  as_accounts b 90 10 10
+  as_limited 1 "${AS_CASE%%|*}" "$(cut -d'|' -f2 <<<"$AS_CASE")"
+  as_settings true 0
+  as_run || fail "T7b runner run ($AS_CASE)"
+  assert_eq "" "$(as_sel)" "#1239 T7b active secondary stays when it is unknown: $(cut -d'|' -f3 <<<"$AS_CASE")"
+done
+pass "#1239 T7b a limit-reached active secondary is left, unknown ones stay"
+
+# T7c(#1239): 한도 도달 계정은 옮길 곳(사용량 모름 대체 계정)으로도 고르지 않는다. 음성 대조는 모름 보조 계정이라 지금처럼 고른다.
+as_t_reset
+as_accounts a 95 "" ""
+as_limited 1 100 "$(as_ago -3600)"
+as_settings true 0
+as_run || fail "T7c runner run"
+assert_eq "3" "$(as_sel)" "#1239 T7c a limit-reached candidate is skipped for the next unknown one"
+for AS_CASE in "100|$(as_ago 3600)|reset passed" "70|$(as_ago -3600)|below the threshold" "100||no reset time"; do
+  as_t_reset
+  as_accounts a 95 "" ""
+  as_limited 1 "${AS_CASE%%|*}" "$(cut -d'|' -f2 <<<"$AS_CASE")"
+  as_settings true 0
+  as_run || fail "T7c runner run ($AS_CASE)"
+  assert_eq "2" "$(as_sel)" "#1239 T7c an unknown candidate is still a last resort: $(cut -d'|' -f3 <<<"$AS_CASE")"
+done
+as_t_reset
+pass "#1239 T7c a limit-reached candidate is not chosen as an unknown fallback"
+
 finish_tests

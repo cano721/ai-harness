@@ -2,6 +2,7 @@
 # 미처리/갱신된 transcript 전체 스캔 (Claude + Codex).
 # - 이벤트 파일이 없거나 원본/추출기가 더 최신이거나 event version이 다르면 재추출 (멱등)
 # - 진행 중 JSONL도 fromjson?로 불완전한 마지막 줄만 버릴 수 있으므로 즉시 처리
+# - 바뀌지 않은 세션은 수정 시각·크기를 한 번에 읽어 지난 회차 색인(.backfill-index)과 묶어 비교한다(#1252)
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
@@ -69,7 +70,7 @@ enqueue_event() {
     queue_n=$((queue_n + 1))
     : >"$STAMP_DIR/${ev##*/}"
     action="$(printf '%s' "$queue_result" | jq -r '.record_action // empty' 2>/dev/null || true)"
-    rollup="$HM_DATA_DIR/rollups/$(basename "$ev")"
+    rollup="$HM_DATA_DIR/rollups/${ev##*/}"
     # mtime만 바뀐 동일 transcript를 확인하려 상세 이벤트를 잠시 복원했더라도,
     # revision이 같으면 기존 rollup을 유지하고 상세 복사본은 다시 제거한다.
     if [[ "$action" == "unchanged" && -f "$rollup" && -f "$ev" ]]; then
@@ -105,7 +106,7 @@ process() { # $1=transcript $2=event파일 $3=extractor
 
   # 검토 완료 후 보관 정책으로 rollup된 세션은 extractor 변경만으로 상세 이벤트를 되살리지 않는다.
   # 단, 같은 세션 transcript가 실제로 갱신됐으면 재개된 세션이므로 다시 추출·큐 등록한다.
-  rollup="$HM_DATA_DIR/rollups/$(basename "$ev")"
+  rollup="$HM_DATA_DIR/rollups/${ev##*/}"
   if [[ ! -f "$ev" && -f "$rollup" ]]; then
     source_mtime="$(jq -sr 'map(select(.kind=="session") | .source_mtime // 0) | first // 0' "$rollup" 2>/dev/null || printf '0')"
     source_size="$(jq -sr 'map(select(.kind=="session") | .source_size // 0) | first // 0' "$rollup" 2>/dev/null || printf '0')"
@@ -147,18 +148,100 @@ process() { # $1=transcript $2=event파일 $3=extractor
   fi
 }
 
-for t in "$HM_CLAUDE_PROJECTS_DIR"/*/*.jsonl; do
-  [[ -f "$t" ]] || continue
-  process "$t" "$HM_DATA_DIR/events/claude-$(basename "$t" .jsonl).jsonl" extract-claude.sh
-done
+# 바뀌지 않은 세션 묶음 판정(#1252). 세션마다 mtime·jq를 부르면 변경 없는 재수집도 세션 수만큼 프로세스를 띄운다.
+# 색인 항목은 process()가 건너뛰기로 판정한(이벤트가 있으면 큐 기록도 유지한) 세션의 판정 입력 전부다:
+# transcript 수정 시각·크기, 서브에이전트 최신 수정 시각, 이벤트(없으면 rollup) 수정 시각, 큐 스탬프 수정 시각.
+# 머리(이벤트 버전·추출기·큐 로직 시각)나 항목이 하나라도 다르면 지금처럼 process()가 판정한다.
+INDEX_FILE="$HM_DATA_DIR/.backfill-index"
+index_head="v1 $HM_EVENT_VERSION $claude_dep_mt $codex_dep_mt $queue_dep_mt"
+if stat -c %Y / >/dev/null 2>&1; then
+  STAT_OPT=-c; STAT_FMT='%Y %s %n'
+else
+  STAT_OPT=-f; STAT_FMT='%m %z %N'
+fi
+stat_batch() { # 인자 파일마다 "mtime size path" 한 줄. xargs가 묶어 부르므로 프로세스 수는 파일 수와 무관하다.
+  (( $# > 0 )) || return 0
+  printf '%s\0' "$@" | xargs -0 stat "$STAT_OPT" "$STAT_FMT" 2>/dev/null
+}
+scan_state() { # 구획(@T Claude·@A 서브에이전트·@X Codex·@E 이벤트·@R rollup·@S 스탬프)별 stat 묶음
+  local root=""
+  echo @T; stat_batch "$HM_CLAUDE_PROJECTS_DIR"/*/*.jsonl
+  echo @A; stat_batch "$HM_CLAUDE_PROJECTS_DIR"/*/*/subagents/*.jsonl
+  echo @X
+  while IFS= read -r root; do
+    [[ -d "$root" ]] || continue
+    find "$root" -name 'rollout-*.jsonl' -type f -exec stat "$STAT_OPT" "$STAT_FMT" {} + 2>/dev/null
+  done <<<"$(codex_session_roots)"
+  echo @E; stat_batch "$HM_DATA_DIR"/events/*.jsonl
+  echo @R; stat_batch "$HM_DATA_DIR"/rollups/*.jsonl
+  echo @S; stat_batch "$STAMP_DIR"/*
+}
+index_tmp="$(mktemp "$HM_DATA_DIR/.backfill-index.XXXXXX")"
+candidates="$index_tmp.todo"
+trap 'find "$index_tmp" "$candidates" -maxdepth 0 -type f -delete 2>/dev/null' EXIT
+printf '%s\n' "$index_head" >"$index_tmp"
+# 출력: 판정할 후보 "추출기<TAB>transcript<TAB>키"와 마지막 줄 "@<TAB>건너뛴 수<TAB>큐 유지 수". 같은 항목은 새 색인에 그대로 옮긴다.
+# 경로는 -v 대신 환경 변수로 넘긴다 — -v는 역슬래시 이스케이프를 해석한다.
+scan_state | BF_HEAD="$index_head" BF_IDX="$INDEX_FILE" BF_OUT="$index_tmp" awk '
+  BEGIN {
+    head = ENVIRON["BF_HEAD"]; idx = ENVIRON["BF_IDX"]; out = ENVIRON["BF_OUT"]
+    if ((getline line < idx) > 0 && line == head)
+      while ((getline line < idx) > 0) if ((i = index(line, "\t"))) old[substr(line, 1, i - 1)] = substr(line, i + 1)
+    close(idx)
+  }
+  /^@/ { sec = $0; next }
+  {
+    i = index($0, " "); mt = substr($0, 1, i - 1); rest = substr($0, i + 1)
+    j = index(rest, " "); sz = substr(rest, 1, j - 1); p = substr(rest, j + 1)
+    name = p; sub(/.*\//, "", name)
+    if (sec == "@T" || sec == "@X") { order[++n] = p; kind[p] = sec; st[p] = mt " " sz }
+    else if (sec == "@A") { parent = p; sub(/\/subagents\/[^\/]*$/, "", parent); parent = parent ".jsonl"
+      if (!(parent in agent) || mt + 0 > agent[parent] + 0) agent[parent] = mt }
+    else if (sec == "@E") ev[name] = mt
+    else if (sec == "@R") ru[name] = mt
+    else if (sec == "@S") stamp[name] = mt
+  }
+  END {
+    for (k = 1; k <= n; k++) {
+      p = order[k]; b = p; sub(/.*\//, "", b); sub(/\.jsonl$/, "", b)
+      if (kind[p] == "@T") { e = "claude-" b ".jsonl"; ex = "extract-claude.sh"; a = (p in agent) ? agent[p] : "-" }
+      else { sub(/^rollout-/, "", b); e = "codex-" b ".jsonl"; ex = "extract-codex.sh"; a = "-" }
+      if (e in ev) key = st[p] " " a " E " ev[e] " " ((e in stamp) ? stamp[e] : "-")
+      else if (e in ru) key = st[p] " " a " R " ru[e]
+      else key = st[p] " " a " N"
+      if ((p in old) && old[p] == key) {
+        print p "\t" key >> out
+        skipped++; if (key ~ / E /) kept++
+      } else print ex "\t" p "\t" key
+    }
+    print "@\t" skipped + 0 "\t" kept + 0
+  }' >"$candidates"
 
-while IFS= read -r codex_root; do
-  [[ -d "$codex_root" ]] || continue
-  while IFS= read -r t; do
-    sid="$(basename "$t" .jsonl | sed 's/^rollout-//')"
-    process "$t" "$HM_DATA_DIR/events/codex-${sid}.jsonl" extract-codex.sh
-  done < <(find "$codex_root" -name 'rollout-*.jsonl' -type f 2>/dev/null)
-done < <(codex_session_roots)
+# 후보는 fd 3으로 읽는다 — 추출기·큐 기록이 표준 입력을 읽어도 목록을 삼키지 않게.
+while IFS=$'\t' read -r ex t key <&3; do
+  if [[ "$ex" == "@" ]]; then
+    skip_n=$((skip_n + t)); queue_skip_n=$((queue_skip_n + key))
+    continue
+  fi
+  [[ -f "$t" ]] || continue
+  b="${t##*/}"; b="${b%.jsonl}"
+  if [[ "$ex" == "extract-claude.sh" ]]; then
+    ev="$HM_DATA_DIR/events/claude-$b.jsonl"
+  else
+    ev="$HM_DATA_DIR/events/codex-${b#rollout-}.jsonl"
+  fi
+  before="$done_n $fail_n $skip_n $queue_n $queue_skip_n $queue_fail_n"
+  process "$t" "$ev" "$ex"
+  # 건너뛰기로 판정됐고 아무것도 다시 쓰지 않았으면 키가 그대로 유효하다. 추출·큐 기록·실패한 세션은 다음 회차에 다시 판정한다.
+  case "$key" in
+    *" E "*) [[ "$before" == "$done_n $fail_n $((skip_n - 1)) $queue_n $((queue_skip_n - 1)) $queue_fail_n" ]] || continue ;;
+    *" R "*) [[ "$before" == "$done_n $fail_n $((skip_n - 1)) $queue_n $queue_skip_n $queue_fail_n" ]] || continue ;;
+    *) continue ;;
+  esac
+  printf '%s\t%s\n' "$t" "$key" >>"$index_tmp"
+done 3<"$candidates"
+find "$candidates" -maxdepth 0 -type f -delete
+mv "$index_tmp" "$INDEX_FILE"
 
 # 원본 transcript가 지워진(Claude는 오래된 기록을 자동 정리한다) 세션은 위에서 다시 추출되지 않아,
 # 프로젝트 ID 규칙이 바뀌어도 옛 이름으로 남는다(실측: 같은 workspace 681세션이 옛 이름).

@@ -189,7 +189,7 @@ $ROOT/scripts/setup.sh check <name>
 $ROOT/scripts/setup.sh team list
 ```
 
-`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 기획 스킬(`policy-lookup`·`policy-code-check`·`dev-request`·`plan-start`·`policy-sync`·`testcase-write`·`decision-needed`·`meeting-notes`·`catalog`·`prototype-kit`·`persona-ux-check`·`qa-board` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계·케이스·회의록 템플릿·프로토타입 표면·페르소나·트래커 필드)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
+`source`(찾은 원본, 없으면 `null`)·`from`(`config` 또는 표식 파일 경로)과 원본에 있는 팀 규칙 대상 스킬마다 `name`·`sha256`·`state`가 나온다. 대상은 카탈로그 스킬과, 설치하지 않아도 `~/.ai-harness/skills/<name>.md`를 읽는 플러그인 스킬(`policy-lookup`·`policy-code-check`·`dev-request`·`plan-start`·`policy-sync`·`testcase-write`·`decision-needed`·`meeting-notes`·`catalog`·`prototype-kit`·`persona-ux-check`·`qa-board`·`qa`·`issue` — 정책 경로·운영/릴리즈 브랜치 규칙·이슈 키 형식·인계·케이스·회의록 템플릿·프로토타입 표면·페르소나·트래커 필드)이다. git 원본은 `skills/`만 받는다(프롬프트·hook 없이). 원본 내용은 에이전트 지시가 되므로 이 두 곳 말고 다른 데서 찾지 않는다.
 
 | state | 뜻 |
 |---|---|
@@ -212,7 +212,7 @@ $ROOT/scripts/setup.sh team list
    ```
    `stale`이면 원본이 그사이 바뀐 것이다 — diff부터 다시 보여 준다.
 
-파일은 팀 블록(`<!-- ai-harness:team-rules:begin source=… ref=… sha256=… -->` ~ `<!-- ai-harness:team-rules:end -->`)과 그 밖의 개인 블록으로 나뉜다. 다시 적용하면 팀 블록만 바뀌고 개인 블록은 그대로다. 개인 값(기본 프로젝트 등)은 아래 질문으로 개인 블록에 적는다 — 팀 블록이 이미 답한 질문은 건너뛴다. 원본에도 이 파일에도 자격 증명을 두지 않는다.
+파일은 팀 블록(`<!-- ai-harness:team-rules:begin source=… ref=… sha256=… -->` ~ `<!-- ai-harness:team-rules:end -->`)과 그 밖의 개인 블록으로 나뉜다. 다시 적용하면 팀 블록만 바뀌고 개인 블록은 그대로다. 개인 값(기본 프로젝트 등)은 아래 질문으로 개인 블록에 적는다 — 팀 블록이 이미 답한 질문은 건너뛴다. `prototype-kit`을 뺀 위 플러그인 스킬은 저장소 안 규칙 문서(기본 `.ai-harness/docs/skill-rules/<name>.md`, manifest `skill_rules.dir`로 폴더 변경)도 읽고, 값마다 개인 블록 > 저장소 규칙 > 팀 블록 > 스킬 기본값 순서로 쓴다 — 이 스킬(setup)은 그 문서를 만들거나 고치지 않는다. 원본에도 이 파일에도 자격 증명을 두지 않는다.
 
 갱신 알림: 세션 시작 안내가 적용한 팀 블록의 sha와 원본을 비교해 바뀌었으면 "팀 규칙 원본이 갱신됐습니다 — `/ai-harness:setup team`으로 반영"을 한 번 알린다(자동으로 덮어쓰지 않음). git 원본은 세션 시작을 막지 않게 하루 한 번(`HM_TEAM_RULES_REFRESH_HOURS`, 기본 24) 백그라운드로 받아 두고 다음 세션에 비교한다. 저장소 표식이 가리키는 원본을 아직 가져오지 않았으면 그것도 원본마다 한 번 알린다. 끄려면 `HM_TEAM_RULES_HINT=0`.
 
@@ -384,7 +384,7 @@ $ROOT/scripts/setup.sh gradle-headless install    # 지우기: gradle-headless r
 
 ### 8-5b. 상태 표시줄 러너 요약 (선택, 기본 꺼짐, Claude Code 전용)
 
-조율 세션의 Claude Code 상태 표시줄 앞에 진행 중·대기 중인 러너 요약(`workflow-driver.sh ps --line`, 예: `▶ #809 deliver 4m · 1m 전 | <원래 상태 표시줄>`)을 붙인다. `~/.claude/settings.json`의 `statusLine`을 바꾸므로 **묻지 않고 켜지 않는다.** 러너를 여러 개 띄워 두고 조율하는 사용자에게만 권한다.
+조율 세션의 Claude Code 상태 표시줄 앞에 진행 중·대기 중인 러너 요약(`workflow-driver.sh ps --line`, 예: `▶ #809 deliver 4m · 1m 전 | <원래 상태 표시줄>`)을 붙인다. `~/.claude/settings.json`의 `statusLine`을 바꾸므로 **묻지 않고 켜지 않는다.** mod를 켠 Claude Code에는 같은 정보를 보이는 러너 옆 패널(`/runs`)이 이미 있으므로 권하지 않고, 패널을 쓸 수 없는 환경에서 러너를 여러 개 띄워 두고 조율하는 사용자에게만 권한다.
 
 ```bash
 bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status

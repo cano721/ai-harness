@@ -5,6 +5,8 @@
 # 실행: bash tests/run.sh qa
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-skill-rules.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-skill-rules.sh"
 
 WQ="$ROOT/scripts/qa.py"
 WQ_CDP="$ROOT/scripts/qa-web-cdp.js"
@@ -391,5 +393,11 @@ assert_contains "$WQ_S4" "페르소나로도 볼까요?(기본 아니오)" "qa a
 assert_contains "$WQ_S4" "/persona-ux-check" "qa hands the persona pass to persona-ux-check"
 assert_contains "$WQ_S4" "/qa-board" "qa hands the issue draft board to qa-board"
 pass "qa offers persona-ux-check (default no) and hands the board to qa-board (#767)"
+
+# 저장소 규칙(#1224): /qa는 지금 검증하는 저장소의 규칙 문서를 읽는다.
+assert_skill_rules qa ko
+assert_contains "$(skill_rules_section qa)" "현재 저장소" "qa reads the current repository's rules"
+assert_contains "$(skill_rules_section qa)" "사용자 확인 뒤" "qa runs repository scripts only after confirmation"
+pass "qa reads the current repository's rule document with a fixed priority and limits (#1224)"
 
 finish_tests

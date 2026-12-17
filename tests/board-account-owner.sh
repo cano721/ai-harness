@@ -13,6 +13,7 @@ OW_BIN="$OW_T/bin"
 OW_SCREENS="$OW_T/screens"
 OW_KEYLOG="$OW_T/orca.log"
 OW_LIST="$OW_T/terminal-list.json"
+OW_HOLD="$OW_T/list-hold"
 OW_ACCOUNTS="$OW_T/accounts.json"
 OW_SESS="$OW_T/sessions.json"
 OW_AGENTS_OUT="$OW_T/claude-agents.json"
@@ -24,14 +25,15 @@ OW_CLAUDE_SETTINGS="$OW_T/claude-settings.json"
 mkdir -p "$OW_BIN" "$OW_DATA" "$OW_SCREENS"
 
 # 가짜 orca. $OW_KEYLOG 한 줄씩:
-#  - terminal list → `list`, 응답은 $OW_LIST(없으면 터미널 없음).
+#  - terminal list → `list`, 응답은 $OW_LIST(없으면 터미널 없음). $OW_HOLD 파일이 있으면 기록 직후 `$OW_HOLD.started`를 만들고
+#    그 파일이 지워질 때까지 응답을 붙잡는다(감시가 tick 중인 상태를 만든다, T2).
 #  - terminal read → `read <핸들>`, 응답은 $screens/<핸들>.json(없으면 빈 프롬프트 화면).
 #  - terminal send → `<핸들> kind=<text|down|up|cr|other> enter=<0|1> dialog=<0|1> cursor=<exit|copy|continue|goback|none>`(전송 시점 화면 기준).
 #    send를 받으면 $screens/<핸들>.on-<kind>.json이 있으면 그 파일로 화면을 바꾸고 지운다(한 번만).
 #  - account list → $OW_ACCOUNTS, account select → `select <id>`와 활성 계정 이동.
 cat >"$OW_BIN/orca" <<EOF
 #!/usr/bin/env bash
-keylog="$OW_KEYLOG"; screens="$OW_SCREENS"; list="$OW_LIST"; accounts="$OW_ACCOUNTS"
+keylog="$OW_KEYLOG"; screens="$OW_SCREENS"; list="$OW_LIST"; accounts="$OW_ACCOUNTS"; hold="$OW_HOLD"
 EOF
 cat >>"$OW_BIN/orca" <<'EOF'
 arg() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { printf '%s' "$2"; return; }; shift; done; }
@@ -44,6 +46,7 @@ case "$1 $2" in
     echo '{"ok":true,"result":{}}' ;;
   "terminal list")
     echo "list" >>"$keylog"
+    if [[ -f "$hold" ]]; then : >"$hold.started"; while [[ -f "$hold" ]]; do sleep 0.1; done; fi
     if [[ -f "$list" ]]; then cat "$list"; else echo '{"ok":true,"result":{"terminals":[]}}'; fi ;;
   "terminal read")
     h="$(arg --terminal "$@")"
@@ -660,6 +663,107 @@ pass "W4 the runner spawns no watch when the account dialog is off everywhere"
 # O2(전체): 모든 케이스에서 창 위 위반 0건.
 assert_eq "0" "$OW_VIOLATIONS" "O2 no violation across cases"
 pass "O2 no Enter over Exit in any case"
+
+# T2(#1239): 옛 감시가 tick 중(terminal list 응답이 붙잡힘)일 때 switch_id가 바뀌어 새 감시가 뜨면, 새 감시는 interval+5초를 넘겨서도
+# 옛 감시의 잠금을 기다렸다가 이어받는다 — 응답을 풀면 옛 감시는 끝나고 새 감시가 목록을 부르며 정확히 하나만 남는다.
+# 대기 중에 새 감시의 switch_id가 무효가 되면 그 감시도 끝난다. 같은 switch_id의 중복 감시가 곧 끝나는 O6은 그대로다.
+# $1=switch_id $2=pid 파일: 감시를 띄우고(간격 0.2초 → 잠금 대기 5.2초) pid 파일에 exec 뒤의 실제 파이썬 pid를 남긴다.
+ow_watch_bg() {
+  # shellcheck disable=SC2016  # $$·$1은 안쪽 bash가 펼친다(pid 파일에 exec 뒤 pid를 남긴다)
+  ow_env HM_ACCOUNT_OWNER_WATCH_INTERVAL=0.2 HM_ACCOUNT_OWNER_WATCH_MAX_TICKS=100000 \
+    bash -c 'echo $$ >"$1"; shift; exec "$@"' _ "$2" python3 "$ROOT/scripts/board/account_owner_watch.py" --switch-id "$1" >/dev/null 2>&1 &
+}
+ow_pid_alive() { local p; p="$(cat "$1" 2>/dev/null || true)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+ow_pid_state() { if ow_pid_alive "$1"; then echo alive; else echo exited; fi; }
+# $1=pid 파일 $2=최대 0.1초 단위 횟수: 끝날 때까지 기다린다
+ow_wait_exit() { local _; for _ in $(seq 1 "$2"); do ow_pid_alive "$1" || return 0; sleep 0.1; done; }
+ow_t2_stop() {
+  local f p
+  rm -f "$OW_HOLD"
+  for f in "$OW_T/t2-old.pid" "$OW_T/t2-new.pid"; do
+    p="$(cat "$f" 2>/dev/null || true)"
+    if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+  done
+}
+# 옛 감시를 tick 중으로 만든 뒤 state의 switch_id를 sw2로 바꾸고 새 감시(sw2)를 띄운다
+ow_t2_setup() {
+  ow_reset
+  rm -f "$OW_HOLD" "$OW_HOLD.started" "$OW_T"/t2-*.pid
+  ow_state "$OW_ORG_A" "$OW_ORG_A"
+  : >"$OW_HOLD"
+  ow_watch_bg sw1 "$OW_T/t2-old.pid"
+  for _ in $(seq 1 100); do [ -f "$OW_HOLD.started" ] && break; sleep 0.1; done
+  [ -f "$OW_HOLD.started" ] || { ow_t2_stop; fail "T2 the old watch is inside a tick (expected=held terminal list actual=none)"; }
+  jq '.switch_id = "sw2" | .resume.switch_id = "sw2"' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"
+  ow_watch_bg sw2 "$OW_T/t2-new.pid"
+  for _ in $(seq 1 100); do [ -s "$OW_T/t2-new.pid" ] && break; sleep 0.1; done
+}
+ow_t2_setup
+# "interval+5초(5.2초)를 넘겨도 살아 있음"을 보는 대기라 줄일 수 없다 — 5.2초에 잠금을 포기하면 끝나므로 1.3초 여유를 두고 6.5초 본다.
+sleep 6.5
+assert_eq "alive" "$(ow_pid_state "$OW_T/t2-new.pid")" "T2 the new watch outlives interval+5 seconds while the old watch is in its tick"
+assert_eq "alive" "$(ow_pid_state "$OW_T/t2-old.pid")" "T2 the old watch is still in its tick"
+assert_eq "1" "$(ow_count '^list$')" "T2 only the old watch has listed so far"
+rm -f "$OW_HOLD"
+ow_wait_exit "$OW_T/t2-old.pid" 100
+assert_eq "exited" "$(ow_pid_state "$OW_T/t2-old.pid")" "T2 the old watch ends once its tick is done (its switch id is no longer current)"
+for _ in $(seq 1 100); do [ "$(ow_count '^list$')" -ge 2 ] && break; sleep 0.1; done
+OW_T2_LISTS="$(ow_count '^list$')"
+[ "$OW_T2_LISTS" -ge 2 ] || { ow_t2_stop; fail "T2 the new watch lists after taking over (expected=at least 2 actual=$OW_T2_LISTS)"; }
+assert_eq "alive" "$(ow_pid_state "$OW_T/t2-new.pid")" "T2 exactly one watch is left and it is the new one"
+assert_eq "sw2" "$(jq -r '.switch_id' "$OW_DATA/account-switch/owner-watch.json")" "T2 the watch record belongs to the new switch id"
+jq '.switch_id = "sw3" | .resume.switch_id = "sw3"' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"
+ow_wait_exit "$OW_T/t2-new.pid" 100
+assert_eq "exited" "$(ow_pid_state "$OW_T/t2-new.pid")" "T2 the new watch ends on the next tick once its switch id is no longer current"
+ow_t2_stop
+
+# 새 감시가 잠금을 기다리는 동안 자기 switch_id가 무효가 되면 옛 감시가 아직 tick 중이어도 끝난다(영원히 기다리지 않는다).
+ow_t2_setup
+# 새 감시가 이미 잠금을 기다리는 중인지 보려는 최소 대기(파이썬 기동 몫).
+sleep 1
+jq '.switch_id = "sw3" | .resume.switch_id = "sw3"' "$OW_STATE" >"$OW_STATE.tmp" && mv "$OW_STATE.tmp" "$OW_STATE"
+ow_wait_exit "$OW_T/t2-new.pid" 30
+assert_eq "exited" "$(ow_pid_state "$OW_T/t2-new.pid")" "T2 a waiting watch ends when its switch id is no longer current"
+assert_eq "alive" "$(ow_pid_state "$OW_T/t2-old.pid")" "T2 the old watch is still holding its tick then"
+ow_t2_stop
+pass "T2 a new watch waits out a long tick of the old watch and exactly one watch is left"
+
+# T4(#1239): 직접 전환(active_seen이 지금 활성 계정과 다름)을 감지한 실행이 busy 세션 때문에 전환을 미뤄도(defer, 최소 유지 시간 0)
+# 그 실행에서 확인 창 감시와 위임 세션 옮기기가 하나씩 뜬다 — 새 switch_id·watch_since·빈 targets의 resume을 저장하고 감시 id가 그 switch_id다.
+# 다음 실행(같은 defer)은 같은 전환을 다시 처리하지 않는다.
+ow_lines() { if [ -f "$1" ]; then grep -c . "$1" || true; else echo 0; fi; }
+ow_t4_run() {
+  ow_env HOME="$OW_T/home" CLAUDE_CONFIG_DIR="$OW_T/home/.claude" HM_ACCOUNT_SWITCH_AUTO_NOTICE=0 python3 "$ROOT/scripts/board/account_switch.py"
+}
+OW_BG_SPAWN="$OW_T/bg-move-spawn.log"
+ow_reset
+rm -f "$OW_BG_SPAWN"
+mkdir -p "$OW_T/home/.claude"
+ow_accounts 95 10
+jq '.defer_when_busy = true' "$OW_CFG" >"$OW_CFG.tmp" && mv "$OW_CFG.tmp" "$OW_CFG"
+echo '[{"pid":4200,"status":"busy","sessionId":"x"}]' >"$OW_AGENTS_OUT"
+ow_manual_state old1
+ow_t4_run || fail "T4 runner exits 0"
+assert_eq "0" "$(ow_count '^select ')" "T4 the busy session defers the switch (no select)"
+assert_eq "1" "$(ow_hist manual)" "T4 the manual switch is noted"
+assert_eq "1" "$(ow_hist defer)" "T4 the deferral is noted"
+assert_eq "1" "$(ow_spawns)" "T4 one watch is spawned in the run that detected the manual switch"
+assert_eq "1" "$(ow_lines "$OW_BG_SPAWN")" "T4 one bg move is spawned in that run"
+OW_NEW_SID="$(jq -r '.switch_id // ""' "$OW_STATE")"
+[ -n "$OW_NEW_SID" ] && [ "$OW_NEW_SID" != "old1" ] || fail "T4 a new switch id is made (expected=not old1 actual=$OW_NEW_SID)"
+assert_eq "$OW_NEW_SID" "$(cat "$OW_SPAWN")" "T4 the watch id is the saved switch id"
+assert_eq "$OW_NEW_SID" "$(jq -r '.switch_id' "$OW_BG_SPAWN")" "T4 the bg move id is the saved switch id"
+assert_eq "$OW_A_HOME" "$(jq -r '.home' "$OW_BG_SPAWN")" "T4 the bg move targets the current account folder"
+assert_eq "$OW_NEW_SID" "$(jq -r '.resume.switch_id' "$OW_STATE")" "T4 resume carries the new switch id"
+assert_eq "[]" "$(jq -c '.resume.targets' "$OW_STATE")" "T4 no resume targets"
+assert_eq "number" "$(jq -r '.watch_since | type' "$OW_STATE")" "T4 watch_since is a number"
+assert_eq "false" "$(jq 'has("last_switch_at")' "$OW_STATE")" "T4 last_switch_at stays absent (the runner did not switch)"
+ow_t4_run || fail "T4 runner exits 0 on the next run"
+assert_eq "1" "$(ow_spawns)" "T4 the next run does not spawn the watch again"
+assert_eq "1" "$(ow_lines "$OW_BG_SPAWN")" "T4 the next run does not spawn the bg move again"
+assert_eq "1" "$(ow_hist manual)" "T4 the manual switch is noted once"
+assert_eq "0" "$(ow_count '^select ')" "T4 still no select"
+pass "T4 a deferred run still spawns the watch and the bg move for a manual switch it detected"
 
 # O11: 바꾼 파일에 조직·개인 식별자가 없다.
 bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_owner_watch.py" "$ROOT/scripts/board/account_switch.py" \

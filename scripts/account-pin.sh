@@ -2,7 +2,7 @@
 # 폴더별 Claude 계정 고정(#913)의 설치·제거. 규칙 저장과 캐시는 board/account_pin.py(보드 하네스 설정 > 개인)가 한다.
 #   install    PATH shim($DATA/account-pin/bin/claude)을 쓰고 셸 rc에 표식 블록을 덧붙여 그 폴더를 PATH 앞에 둔다.
 #              규칙 설정을 켬(enabled=true)으로 두고 캐시(account-pin/homes.tsv)를 다시 쓴다.
-#   uninstall  rc 블록만 정확히 지우고 shim·캐시(homes.tsv·groups.tsv·fallback.tsv·outside.json)를 지운다. 규칙 목록은 꺼짐(enabled=false)으로 남겨 다시 켤 때 쓴다.
+#   uninstall  rc 블록만 정확히 지우고 shim·캐시(homes.tsv·groups.tsv·fallback.tsv·blocked.tsv·outside.json)를 지운다. 규칙 목록은 꺼짐(enabled=false)으로 남겨 다시 켤 때 쓴다.
 #   status     shim·rc 블록 설치 여부와 경고.
 #   refresh    설치된 shim만 지금 설치 경로로 다시 쓴다(session-start가 부른다).
 # shim 규칙(실행마다 외부 CLI는 git만, 캐시에 규칙이 있을 때만 부른다. 나머지는 파일 읽기와 셸 내장 명령이다. 묶음 규칙도 캐시만 읽고 다시 풀지 않는다):
@@ -10,11 +10,15 @@
 #      모두 다르면 사용자가 직접 준 값이다 — 그대로 실행한다. 단, 걸린 규칙이 묶음 규칙(groups.tsv)이고 그 값이 구성원 폴더가 아니면
 #      캐시의 계정 폴더로 바꾸고 stderr에 한 줄 남긴다(#1054). 묶음 규칙이 하나도 없으면 git을 부르지 않고 바로 실행한다.
 #   2. 지금 폴더(pwd -P)와, git 저장소 안이면 원본 저장소 기준 경로(git-common-dir의 부모 + show-prefix)와, HM_ACCOUNT_PIN_PATH
-#      (무인 clone이 넘기는 원본 저장소 경로)가 캐시의 규칙 폴더 p와 같거나 p/ 아래면 걸린다. 가장 긴 p가 이기고, 그 계정 폴더가 있으면
-#      CLAUDE_CONFIG_DIR로 넣는다. 그 규칙이 fallback.tsv에 있으면(묶음에서 고를 계정이 없어 기본 계정) stderr에 경고한다.
+#      (무인 clone이 넘기는 원본 저장소 경로)가 캐시(homes.tsv·blocked.tsv)의 규칙 폴더 p와 같거나 p/ 아래면 걸린다. 가장 긴 p가 이긴다.
+#      비교는 HM_ACCOUNT_PIN_CASEFOLD(기본: 설치 때 macOS면 1)가 1이면 ASCII 대소문자를 접어서 한다(LC_ALL=C tr, 캐시에 규칙이 있을 때만).
+#      이긴 규칙이 homes.tsv에 있고 그 계정 폴더가 있으면 CLAUDE_CONFIG_DIR로 넣는다. 그 규칙이 fallback.tsv에 있으면(묶음에서 사용량 기준으로
+#      고를 계정이 없어 대체 계정) stderr에 경고한다. 이긴 규칙이 blocked.tsv에 있거나(계정을 찾지 못함·다시 로그인 필요) 계정 폴더가
+#      사라졌으면 활성 계정으로 실행하지 않고 이유와 해결 방법을 stderr에 낸 뒤 1로 끝난다(#1236).
 #   3. 안 걸리면 지금과 같다: 주입값은 그대로, account-local shim이 설치돼 있으면 그 current.json 규칙, 그 밖에는 손대지 않는다.
 # 실제 claude는 PATH에서 pin·account-local shim 폴더(와 그 폴더를 가리키는 링크)를 건너뛰어 찾는다.
-# 테스트 이음매: HM_ACCOUNT_PIN_RC(rc 파일), HM_ACCOUNT_PIN_SHELL(`type claude`를 확인할 셸, 기본 $SHELL), HARNESS_METRICS_DIR(데이터 폴더).
+# 테스트 이음매: HM_ACCOUNT_PIN_RC(rc 파일), HM_ACCOUNT_PIN_SHELL(`type claude`를 확인할 셸, 기본 $SHELL), HARNESS_METRICS_DIR(데이터 폴더),
+#   HM_ACCOUNT_PIN_CASEFOLD(1·0, shim 실행 때 경로 대소문자 접기).
 set -euo pipefail
 umask 077
 
@@ -61,10 +65,14 @@ rc_block() { printf '%s\nexport PATH=%s":$PATH"\n%s\n' "$RC_BEGIN" "$(sq "$BIN")
 
 # ---- PATH shim ----
 write_claude_shim() {
+  local fold=0 tmp
+  [[ "$(uname -s 2>/dev/null)" != Darwin ]] || fold=1
   mkdir -p "$BIN"
-  {
+  # 프로세스마다 다른 임시 파일 — 세션 여러 개가 동시에 refresh해도 서로의 임시 파일을 옮겨 가지 않는다(#1240)
+  tmp="$(mktemp "$BIN/.claude.XXXXXX")" || return 1
+  if ! {
     printf '#!/bin/sh\n# %s (#913) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
-    printf 'AP=%s\nAL=%s\n' "$(sq "$AP")" "$(sq "$AL")"
+    printf 'AP=%s\nAL=%s\nFOLD=%s\n' "$(sq "$AP")" "$(sq "$AL")" "$fold"
     cat <<'SH'
 case "$0" in */*) self_dir=${0%/*} ;; *) self_dir=. ;; esac
 self_dir=$(cd "$self_dir" 2>/dev/null && pwd -P)
@@ -98,7 +106,7 @@ if [ -n "$cfg" ] && [ "$cfg" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ] && [ "$
   explicit=1
   [ -s "$AP/groups.tsv" ] || exec "$real" "$@"
 fi
-if [ -s "$AP/homes.tsv" ]; then
+if [ -s "$AP/homes.tsv" ] || [ -s "$AP/blocked.tsv" ]; then
   c1=$(pwd -P)
   c2=""
   if command -v git >/dev/null 2>&1 && g=$(git rev-parse --git-common-dir --show-prefix 2>/dev/null); then
@@ -111,18 +119,64 @@ if [ -s "$AP/homes.tsv" ]; then
   fi
   c3=""
   [ -z "${HM_ACCOUNT_PIN_PATH:-}" ] || c3=$(cd "$HM_ACCOUNT_PIN_PATH" 2>/dev/null && pwd -P) || c3=""
+  fold=${HM_ACCOUNT_PIN_CASEFOLD:-$FOLD}
+  if [ "$fold" = 1 ]; then
+    trc=$(command -v tr 2>/dev/null) || trc=/usr/bin/tr
+    [ -x "$trc" ] || fold=0
+  fi
+  if [ "$fold" = 1 ]; then
+    c1=$(printf '%s' "$c1" | LC_ALL=C "$trc" 'A-Z' 'a-z')
+    [ -z "$c2" ] || c2=$(printf '%s' "$c2" | LC_ALL=C "$trc" 'A-Z' 'a-z')
+    [ -z "$c3" ] || c3=$(printf '%s' "$c3" | LC_ALL=C "$trc" 'A-Z' 'a-z')
+  fi
   tab=$(printf '\t')
-  best=""; home=""
-  while IFS=$tab read -r p h; do
-    [ -n "$p" ] && [ -n "$h" ] || continue
-    hit=""
-    for c in "$c1" "$c2" "$c3"; do
-      [ -n "$c" ] || continue
-      case "$c" in "$p"|"$p"/*) hit=1 ;; esac
+  best=""; bfile=""; bline=0
+  scan_rules() { # 캐시 파일(표준 입력은 비교용 줄) → 가장 긴 매치를 best·bfile·bline에 남긴다
+    n=0
+    while IFS=$tab read -r p h; do
+      n=$((n + 1))
+      [ -n "$p" ] && [ -n "$h" ] || continue
+      hit=""
+      for c in "$c1" "$c2" "$c3"; do
+        [ -n "$c" ] || continue
+        case "$c" in "$p"|"$p"/*) hit=1 ;; esac
+      done
+      [ -n "$hit" ] && [ "${#p}" -gt "${#best}" ] || continue
+      best=$p; bfile=$1; bline=$n
     done
-    [ -n "$hit" ] || continue
-    if [ "${#p}" -gt "${#best}" ]; then best=$p; home=$h; fi
-  done <"$AP/homes.tsv"
+  }
+  for f in "$AP/homes.tsv" "$AP/blocked.tsv"; do
+    [ -s "$f" ] || continue
+    if [ "$fold" = 1 ]; then
+      folded=$(LC_ALL=C "$trc" 'A-Z' 'a-z' <"$f")
+      scan_rules "$f" <<EOF
+$folded
+EOF
+    else
+      scan_rules "$f" <"$f"
+    fi
+  done
+  home=""; state=""
+  if [ -n "$bfile" ]; then
+    n=0
+    while IFS=$tab read -r p h; do
+      n=$((n + 1))
+      [ "$n" = "$bline" ] || continue
+      best=$p
+      if [ "$bfile" = "$AP/blocked.tsv" ]; then state=$h; else home=$h; fi
+      break
+    done <"$bfile"
+  fi
+  if [ -n "$bfile" ] && [ -z "$explicit" ] && { [ -n "$state" ] || [ ! -d "$home" ]; }; then
+    case "$state" in
+      missing) why="계정을 찾지 못함" ;;
+      needs_sign_in) why="다시 로그인 필요" ;;
+      "") why="계정 폴더 없음: $home" ;;
+      *) why=$state ;;
+    esac
+    echo "claude: 이 폴더는 폴더별 계정 고정 규칙($best)에 걸렸지만 고정 계정을 쓸 수 없습니다($why). 그 계정에 다시 로그인하거나 보드 하네스 설정 > 개인 > 폴더별 계정 고정에서 규칙을 고치십시오 (ai-harness account-pin)" >&2
+    exit 1
+  fi
   if [ -n "$home" ] && [ -d "$home" ]; then
     grouped=""; member=""; given=""
     [ -z "$explicit" ] || given=$(cd "$cfg" 2>/dev/null && pwd -P) || given=""
@@ -139,7 +193,7 @@ if [ -s "$AP/homes.tsv" ]; then
     fi
     if [ -n "$grouped" ] && [ -s "$AP/fallback.tsv" ]; then
       while IFS= read -r p; do
-        [ "$p" != "$best" ] || echo "claude: 계정 묶음에서 고를 계정이 없어 기본 계정($home)으로 실행합니다 (ai-harness account-pin)" >&2
+        [ "$p" != "$best" ] || echo "claude: 계정 묶음에서 사용량 기준으로 고를 계정이 없어 ${home}로 실행합니다 (ai-harness account-pin)" >&2
       done <"$AP/fallback.tsv"
     fi
     CLAUDE_CONFIG_DIR=$home
@@ -158,9 +212,10 @@ if [ -z "$cfg" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f "$AL/bin/claude" 
 fi
 exec "$real" "$@"
 SH
-  } >"$CLAUDE_SHIM.tmp"
-  chmod 755 "$CLAUDE_SHIM.tmp"
-  mv "$CLAUDE_SHIM.tmp" "$CLAUDE_SHIM"
+  } >"$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$CLAUDE_SHIM"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # ---- rc 블록 ----
@@ -252,7 +307,7 @@ cmd_install() {
 
 cmd_uninstall() {
   rc_uninstall
-  rm -f "$CLAUDE_SHIM" "$AP/homes.tsv" "$AP/groups.tsv" "$AP/fallback.tsv" "$AP/outside.json"
+  rm -f "$CLAUDE_SHIM" "$AP/homes.tsv" "$AP/groups.tsv" "$AP/fallback.tsv" "$AP/blocked.tsv" "$AP/outside.json"
   rmdir "$BIN" 2>/dev/null || true
   [[ ! -f "$DATA/account-pin.json" ]] || set_enabled disable
   printf 'claude 폴더별 계정 고정 제거. 규칙 목록은 그대로 둡니다: %s\n' "$DATA/account-pin.json"

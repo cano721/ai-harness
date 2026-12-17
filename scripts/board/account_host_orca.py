@@ -11,9 +11,11 @@
   usage는 창 전체 최댓값(표시·러너 한도 재시도용 — 어느 창이든 한도에 닿으면 막힌다)이고 그 창의 resetsAt을 usage_resets_at(epoch)로 싣는다.
   전환 판정용으로 5시간 창(session) 값을 usage_5h·usage_5h_resets_at, session이 아닌 창들(weekly·모델별 주간 창)의 최댓값을
   usage_weekly·usage_weekly_resets_at으로 따로 싣는다(#1047). updatedAt(객체, 없으면 창들 중 가장 늦은 값)을 usage_at으로 싣는다.
+  status가 ok가 아니면 세션 창의 마지막 값을 last_5h로 따로 싣는다 — 한도에 닿아 조회까지 거절된 계정을 전환 판정이 알아보는 근거다(#1239).
   updatedAt이 list(stale_after=초)보다 오래되면 usage_stale=true이고 사용량 값(usage·usage_5h·usage_weekly)은 None.
   시각은 ISO 8601과 epoch 초·밀리초를 모두 받는다.
-- 세션: 보드 세션 항목의 pid 환경변수에서 Orca 터미널 핸들(term_…)을 읽어 host_ref로 붙이고, `terminal send`로 재개 지시를,
+- 세션: 보드 세션 항목의 pid 환경변수에서 Orca 터미널 핸들(term_…)을 읽어 host_ref로 붙이고(같은 ps 결과의 명령줄 인자에
+  -p·--print가 있으면 headless=True, #1237), `terminal send`로 재개 지시를,
   `terminal read --screen`으로 입력창 글을 읽는다.
 - 계정 확인 창(#919): Claude Code는 다른 계정이 만든 세션에 메시지를 보내면 `This session belongs to another account` 창을 띄우고
   기본 선택이 `Exit Claude Code`다. 화면에서 이 문구와 `and continue`로 끝나는 메뉴 줄을 함께 보면 창으로 본다.
@@ -99,11 +101,12 @@ def _top(wins):
 
 
 def usage_of(rate, now=None, stale_after=None):
-    """rateLimits 객체 하나 → {usage, resets_at, session, session_resets_at, weekly, weekly_resets_at, updated_at, stale}. 순수 함수.
+    """rateLimits 객체 하나 → {usage, resets_at, session, session_resets_at, weekly, weekly_resets_at, last_session, updated_at, stale}. 순수 함수.
 
     창은 usedPercent가 숫자인 dict 값 전부(session·weekly·모델별 주간 창). usage는 그 최댓값, resets_at은 그 창(같으면 리셋이 늦은 창)의
     resetsAt — 그런 창이 없으면 resetsAt이 있는 dict 중 가장 늦은 값. session은 session 창 값, weekly는 session이 아닌 창들의 최댓값이고
     각 *_resets_at은 그 창의 resetsAt이다(#1047). status가 ok가 아니면 사용량 값(usage·session·weekly)만 None이고 리셋 시각은 그대로 싣는다.
+    그때만 session 창의 마지막 값을 last_session으로 싣는다(#1239, ok면 None).
     updated_at(객체 updatedAt, 없으면 창들 중 가장 늦은 값)이 stale_after초보다 오래됐으면 stale=True·사용량 값 None. updatedAt이 없으면 값을 믿는다."""
     rate = _dict(rate)
     named = [(k, (_num(w.get("usedPercent")), _epoch(w.get("resetsAt")), _epoch(w.get("updatedAt"))))
@@ -120,10 +123,11 @@ def usage_of(rate, now=None, stale_after=None):
         ups = [w[2] for w in wins if w[2] is not None]
         updated_at = max(ups) if ups else None
     stale = updated_at is not None and stale_after is not None and now is not None and now - updated_at > stale_after
+    last_session = session if rate.get("status") != "ok" else None
     if rate.get("status") != "ok" or stale:
         usage = session = weekly = None
     return {"usage": usage, "resets_at": resets_at, "session": session, "session_resets_at": session_resets_at,
-            "weekly": weekly, "weekly_resets_at": weekly_resets_at, "updated_at": updated_at, "stale": stale}
+            "weekly": weekly, "weekly_resets_at": weekly_resets_at, "last_session": last_session, "updated_at": updated_at, "stale": stale}
 
 
 def _line(ln):
@@ -209,7 +213,7 @@ def prompt_text(term):
 
 def parse_list(res, now=None, stale_after=None):
     """`orca account list --json` 응답 → {accounts, active} 또는 None. 계정 항목에 usage_resets_at(epoch)·usage_at(ISO)·usage_stale와
-    전환 판정용 usage_5h·usage_5h_resets_at·usage_weekly·usage_weekly_resets_at(#1047)을 더한다."""
+    전환 판정용 usage_5h·usage_5h_resets_at·usage_weekly·usage_weekly_resets_at(#1047), status가 ok가 아닐 때의 마지막 5시간 값 last_5h(#1239)를 더한다."""
     if not _ok(res):
         return None
     if now is None:
@@ -239,6 +243,7 @@ def parse_list(res, now=None, stale_after=None):
         accounts.append({"id": a["id"], "email": email, "label": label, "name": email or label,
                          "usage": u.get("usage"), "usage_resets_at": u.get("resets_at"),
                          "usage_5h": u.get("session"), "usage_5h_resets_at": u.get("session_resets_at"),
+                         "last_5h": u.get("last_session"),
                          "usage_weekly": u.get("weekly"), "usage_weekly_resets_at": u.get("weekly_resets_at"),
                          "usage_at": _iso(u["updated_at"]) if u.get("updated_at") is not None else None,
                          "usage_stale": u.get("stale") is True, "needs_sign_in": a.get("needsSignIn") is True,
@@ -261,6 +266,40 @@ class OrcaAccounts(account_host.AccountProvider):
         return _ok(_run(self.exe, ["account", "select", "--agent", "claude", "--account", account_id, "--json"]))
 
 
+ENV_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+HEADLESS_ARGS = ("-p", "--print")
+
+
+def ps_line(line):
+    """`ps eww -o pid=,command=` 한 줄 → (pid, 핸들 또는 None, headless). pid가 없으면 None. 순수 함수.
+    eww는 명령줄 뒤에 환경변수(NAME=…)를 붙이므로 헤드리스 판정은 첫 환경 토큰 앞의 인자만 본다."""
+    pid, _, rest = line.strip().partition(" ")
+    if not pid.isdigit():
+        return None
+    m = re.search(r"ORCA_TERMINAL_HANDLE=(" + HANDLE.pattern + ")", rest)
+    args = []
+    for tok in rest.split():
+        if ENV_TOKEN.match(tok):
+            break
+        args.append(tok)
+    return int(pid), (m.group(1) if m else None), any(a in HEADLESS_ARGS for a in args[1:])
+
+
+def _ps_procs(pids):
+    """살아 있는 프로세스 → {pid: (핸들 또는 None, headless)}. Windows에는 ps eww가 없어 빈 결과(#618)."""
+    import platform_compat
+    if not pids or platform_compat.is_windows():
+        return {}
+    out = subprocess.run(["ps", "eww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True, timeout=5).stdout
+    found = {}
+    for line in out.splitlines():
+        p = ps_line(line)
+        if p:
+            found[p[0]] = p[1:]
+    return found
+
+
 class OrcaSessions(account_host.SessionController):
     capabilities = ("resume",)
 
@@ -268,14 +307,20 @@ class OrcaSessions(account_host.SessionController):
         self.exe = exe
 
     def annotate(self, items):
+        """세션 항목에 Orca 터미널 핸들(host_ref)을 붙이고, `claude -p`/`--print`로 뜬 헤드리스 프로세스에는 headless=True를
+        붙인다(#1237) — 러너 노드처럼 타이핑으로 재개할 수 없는 세션이다."""
         try:
-            import groups
-            handles = groups._handles_of([i["pid"] for i in items if isinstance(i, dict) and i.get("pid")])
+            procs = _ps_procs([i["pid"] for i in items if isinstance(i, dict) and i.get("pid")])
         except Exception:
-            handles = {}
+            procs = {}
         for i in items:
-            if isinstance(i, dict) and i.get("pid") in handles:
-                i["host_ref"] = handles[i["pid"]]
+            if not isinstance(i, dict) or i.get("pid") not in procs:
+                continue
+            handle, headless = procs[i["pid"]]
+            if handle:
+                i["host_ref"] = handle
+            if headless:
+                i["headless"] = True
 
     def valid_ref(self, ref):
         return isinstance(ref, str) and bool(HANDLE.fullmatch(ref))

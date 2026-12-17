@@ -276,4 +276,26 @@ assert_eq "$LR_PB" "$(lr_dirs brief)" "the next node gets the group account inst
 lr_pin uninstall
 pass "AC16 group pins choose the node account and limit the account retry to members"
 
+# AC17(#1236): 단일 고정 규칙(묶음 아님) 저장소는 groups.tsv가 비어도 한도 계정 재시도 후보가 고정 계정뿐이다 —
+# 자동 전환 목록의 고정 밖 계정(g, 사용량 1)이 더 한가해도 그 계정으로 돌지 않는다.
+lr_new lim_pin_single
+LR_R="$(cd "$LR_T" && pwd -P)/pin-single"
+LR_SG="$LR_R/g" LR_SC="$LR_R/c"
+mkdir -p "$LR_SG" "$LR_SC"
+jq -n --arg a "$LR_INH" --arg g "$LR_SG" --arg c "$LR_SC" '
+  {active: "00000001-0000-4000-8000-000000000001", accounts: [
+    {id: "00000001-0000-4000-8000-000000000001", email: "a@example.com", home: $a, usage: 5},
+    {id: "00000007-0000-4000-8000-000000000001", email: "g@example.com", home: $g, usage: 1},
+    {id: "00000003-0000-4000-8000-000000000001", email: "c@example.com", home: $c, usage: 10}]}' >"$LR_MODEL"
+lr_settings a@example.com g@example.com c@example.com
+jq -n --arg p "$DRIVER_REPO" '{enabled: true, rules: [{path: $p, account: "c@example.com"}]}' >"$DRIVER_TMP/data/account-pin.json"
+lr_pin install || fail "the pin shim installs"
+assert_eq "$DRIVER_REPO	$LR_SC" "$(<"$DRIVER_TMP/data/account-pin/homes.tsv")" "the single rule resolves to its account"
+assert_not_file "$DRIVER_TMP/data/account-pin/groups.tsv"
+FAKE_CLAUDE_LIMIT=event FAKE_CLAUDE_LIMIT_HOMES="$LR_INH" FAKE_CLAUDE_RESET_IN=3600 HM_RUNNER_LIMIT_MAX_WAIT_HOURS=0 HM_RUNNER_LIMIT_ACCOUNT_RETRY=1 \
+  driver start --runtime claude --request "add feature"
+assert_eq "0" "$(lr_dirs | tr ';' '\n' | grep -cxF "$LR_SG" || true)" "the account retry never runs on an account outside the single pin ($(lr_dirs))"
+lr_pin uninstall
+pass "AC17 a single pin limits the account retry to the pinned account"
+
 finish_tests

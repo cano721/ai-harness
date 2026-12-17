@@ -1297,6 +1297,103 @@ assert_eq 2 "$b_runs" "second round runs issue-auto run again"
 assert_eq 1 "$b_sweeps" "second round skips the held sweep lane"
 pass "backfill-due runs the issue queue without waiting for a slow harvest sweep"
 
+# C(#1252). 수집(backfill.sh)은 별도 lock 레인으로 돈다: 수집이 끝나지 않아도 같은 회차·다음 회차의 issue-auto run·sync와
+# auto-merge sweep이 돌고, 수집이 이미 도는 동안 다음 회차는 두 번째 수집을 띄우지 않고 sweep 레인도 건너뛴다.
+# digest·harvest는 같은 회차의 수집이 끝난 뒤에 돈다. scripts 사본의 backfill.sh를 풀어 줄 때까지 기다리는 스텁으로 바꿔 재현한다.
+c_dir="$TEST_TMP/ia-c1252"
+c_data="$c_dir/data"
+c_rel="$c_dir/release"
+c_order="$c_dir/order"
+c_is="$c_dir/issue-calls"
+c_am="$c_dir/merge-calls"
+mkdir -p "$c_data" "$c_dir/claude" "$c_dir/codex"
+cp -R "$ROOT/scripts" "$c_dir/scripts"
+cat >"$c_dir/scripts/backfill.sh" <<EOF
+#!/usr/bin/env bash
+echo collect-start >>"$c_order"
+for _ in \$(seq 1 300); do
+  [[ -e "$c_rel" ]] && break
+  sleep 0.1
+done
+echo collect-end >>"$c_order"
+EOF
+cat >"$c_dir/scripts/digest.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "run" ]] && echo digest >>"$c_order"
+exit 0
+EOF
+cat >"$c_dir/scripts/harvest-auto.sh" <<EOF
+#!/usr/bin/env bash
+[[ "\${1:-}" == "sweep" ]] && echo harvest >>"$c_order"
+exit 0
+EOF
+cat >"$c_dir/scripts/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$c_is"
+EOF
+cat >"$c_dir/scripts/auto-merge.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$c_am"
+EOF
+for stub in autofix-auto.sh check-update.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$c_dir/scripts/$stub"
+done
+chmod +x "$c_dir"/scripts/*.sh
+printf 'HM_ISSUE_AUTO_REPOS=acme\n' >"$c_data/config"
+c_round() { # 백그라운드로 한 회차(foreground worker)를 돌린다. pid는 c_pid에 남긴다.
+  env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+    -u HM_HARVEST_AUTO_MERGE -u HM_SYNC_AUTO_MERGE -u HM_COLLECT_INTERVAL_MINUTES -u HM_AUTO_INTERVAL_MINUTES \
+    HOME="$IA_HOME" HARNESS_METRICS_DIR="$c_data" HARNESS_CLAUDE_PROJECTS_DIR="$c_dir/claude" HARNESS_CODEX_SESSIONS_DIR="$c_dir/codex" \
+    HM_BACKFILL_INTERVAL_HOURS=6 HM_ISSUE_AUTO=1 HM_HARVEST_AUTO=1 HM_DIGEST=1 HM_ISSUE_AUTO_MERGE=1 HM_BACKFILL_FOREGROUND=1 HM_IDLE_MINUTES=0 \
+    "$c_dir/scripts/backfill-due.sh" >/dev/null 2>&1 &
+  c_pid=$!
+}
+c_cleanup() {
+  : >"$c_rel"
+  wait "${c_pid1:-}" 2>/dev/null || true
+  wait "${c_pid2:-}" 2>/dev/null || true
+}
+c_poll() { # $1=파일 $2=줄 $3=기대 개수 — 최대 5초 기다린다
+  local _i
+  for _i in $(seq 1 50); do [[ "$(b_count "$1" "$2")" == "$3" ]] && return 0; sleep 0.1; done
+  return 1
+}
+c_round
+c_pid1=$c_pid
+c_poll "$c_order" collect-start 1 || { c_cleanup; fail "the first round never started collecting"; }
+c_poll "$c_is" sync 1 || { c_cleanup; fail "issue-auto run/sync must run while collection is blocked (run=$(b_count "$c_is" run) sync=$(b_count "$c_is" sync))"; }
+c_run1="$(b_count "$c_is" run)"
+c_merge1="$(b_count "$c_am" sweep)"
+c_early_sweeps="$(grep -cE '^(digest|harvest)$' "$c_order" || true)"
+for _ in $(seq 1 50); do [[ -d "$c_data/.backfill-due.lock" ]] || break; sleep 0.1; done
+[[ -d "$c_data/.backfill-due.lock" ]] && { c_cleanup; fail "the worker lock must be released while collection still runs"; }
+rm -f "$c_data/.auto-tick-at"
+jq -n '{components:{backfill:{last_attempt_at:"2020-01-01T00:00:00Z"}}}' >"$c_data/health.json"
+c_round
+c_pid2=$c_pid
+for _ in $(seq 1 50); do kill -0 "$c_pid2" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$c_pid2" 2>/dev/null; then
+  c_cleanup
+  fail "second round must return promptly while collection is held"
+fi
+c_runs="$(b_count "$c_is" run)"
+c_syncs="$(b_count "$c_is" sync)"
+c_merges="$(b_count "$c_am" sweep)"
+c_starts="$(b_count "$c_order" collect-start)"
+c_mid_sweeps="$(grep -cE '^(digest|harvest)$' "$c_order" || true)"
+c_cleanup
+assert_eq 1 "$c_run1" "first round runs issue-auto run before collection ends"
+assert_eq 1 "$c_merge1" "first round runs auto-merge sweep before collection ends"
+assert_eq 0 "$c_early_sweeps" "digest and harvest wait for the round's collection"
+assert_eq 2 "$c_runs" "second round runs issue-auto run while collection is held"
+assert_eq 2 "$c_syncs" "second round runs issue-auto sync while collection is held"
+assert_eq 2 "$c_merges" "second round runs auto-merge sweep while collection is held"
+assert_eq 1 "$c_starts" "second round does not start a second collection"
+assert_eq 0 "$c_mid_sweeps" "second round skips the sweep lane while the first round's collection runs"
+assert_eq "collect-start collect-end digest harvest" "$(paste -sd ' ' - <"$c_order")" "digest and harvest run once, after the round's collection ends"
+[[ -d "$c_data/.backfill-collect.lock" ]] && fail "collect lock must be released after collection"
+pass "backfill-due runs the issue queue and auto-merge without waiting for collection"
+
 
 # N1(#1120) 이슈 어댑터 연결 오류(start가 런 없이 exit 2, 로그에 'cannot read the issue (adapter exit 3)' + 연결 문구)는
 # failed 대신 queued로 되돌린다: 기록 network_retry·net_retries 1·net_cause·미래의 retry_after, 라벨 queued, 코멘트 없음, finished requeued.
@@ -1780,6 +1877,38 @@ ia_mode '{"exit":143,"status":"running","usage":true}'
 ia run >/dev/null 2>&1
 assert_eq "usage_limit|false" "$(jq -sr '[.[] | select(.event == "finished")] | last | "\(.reason)|\(has("resets_at"))"' "$IA_DATA/issue-auto/runs.jsonl")" "C6 no limit_wait leaves no resets_at"
 pass "#924 issue-auto records the reset time of a usage limit run"
+
+# AW9(#1236): 단일 고정 규칙(묶음 아님) 저장소는 groups.tsv가 없어도 계정 자동 전환 후보가 고정 계정뿐이다 —
+# 자동 전환 목록의 앞선 고정 밖 계정(g, 사용량 5)이 아니라 고정 계정(b)으로 되돌린다. 계정 목록은 가짜 Orca로 실제 account_switch.py homes를 거친다.
+ia_reset
+acct_main="$TEST_TMP/ia-pin-main"; acct_g="$TEST_TMP/ia-pin-g"; acct_b="$TEST_TMP/ia-pin-b"
+mkdir -p "$acct_main" "$acct_g" "$acct_b"
+IA_PIN_ORCA="$TEST_TMP/ia-pin-orca"; IA_PIN_MODEL="$TEST_TMP/ia-pin-model.json"
+cat >"$IA_PIN_ORCA" <<EOF
+#!/usr/bin/env bash
+exec jq 'def rl(\$u): {status: "ok", session: {usedPercent: \$u}};
+  {ok: true, result: {claude: {accounts: [.accounts[] | del(.usage)], activeAccountId: .active},
+    rateLimits: {claude: (rl(.accounts[0].usage) + {usageMetadata: {readingAccount: {accountId: .active}}}),
+      inactiveClaudeAccounts: [.accounts[1:][] | {accountId: .id, rateLimits: rl(.usage)}]}}}' "$IA_PIN_MODEL"
+EOF
+chmod +x "$IA_PIN_ORCA"
+jq -n --arg m "$acct_main" --arg g "$acct_g" --arg b "$acct_b" '
+  {active: "00000001-0000-4000-8000-000000000001", accounts: [
+    {id: "00000001-0000-4000-8000-000000000001", email: "main@example.com", home: $m, usage: 80},
+    {id: "00000007-0000-4000-8000-000000000001", email: "g@example.com", home: $g, usage: 5},
+    {id: "00000002-0000-4000-8000-000000000001", email: "b@example.com", home: $b, usage: 10}]}' >"$IA_PIN_MODEL"
+jq -n '{enabled: true, primary: "main@example.com", secondaries: ["g@example.com", "b@example.com"], switch_at: 80, secondary_max: 90,
+  return_below: 30, min_hold_minutes: 0, defer_when_busy: false, resume: false}' >"$IA_DATA/account-switch.json"
+jq -n --arg p "$(cd "$IA_REPO" && pwd -P)" '{enabled: true, rules: [{path: $p, account: "b@example.com"}]}' >"$IA_DATA/account-pin.json"
+assert_not_file "$IA_DATA/account-pin/groups.tsv"
+export CLAUDE_CONFIG_DIR="$acct_main"
+ia_mode '{"exit":1,"status":"incomplete","auth":true}'
+ia_issue 571 alice "" "$ACC"
+ORCA_CLI_COMMAND="$IA_PIN_ORCA" ia run >/dev/null 2>&1
+assert_eq "queued|$acct_b" "$(ia_rec 571 '| "\(.status)|\(.account_home)"')" "an expired run switches to the single pinned account, not an earlier account outside the pin"
+unset CLAUDE_CONFIG_DIR
+rm -f "$IA_DATA/account-pin.json"
+pass "issue-auto limits the account switch to the single pinned account without groups.tsv"
 
 # E(#1243). 버려진 빈 .backfill-due.lock(pid 파일 없음, 오래됨)이 남아도 worker 회차는 lock을 되찾아
 # issue-auto run·sync와 auto-merge sweep을 돌고 .auto-tick-at을 남겨야 한다. scripts 사본의 하위 스크립트는 호출 인자만 기록하는 스텁이다.
