@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # 수집·정리·자동 harvest의 단일 진입점. 에이전트 hook(SessionStart, 응답마다 Stop → tick.sh)이 부른다 —
 # OS 스케줄러에 기대지 않아 macOS·Linux·Windows(WSL)와 Claude Code·Codex에서 똑같이 돈다.
-# 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위로
-# backfill(HM_COLLECT_INTERVAL_MINUTES, 기본 60분마다) → 이슈 감시 큐(LLM 단계) → 자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신을 돌고,
-# worker lock을 놓은 뒤 sweep 레인(LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정)을 별도 lock으로 돈다.
-# 느린 sweep이 같은 회차·다음 회차의 이슈 감시 큐를 막지 않는다(#1050). 레인이 아직 돌고 있으면 다음 회차는 레인만 건너뛴다.
+# 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위 worker가
+# 수집 레인(backfill, HM_COLLECT_INTERVAL_MINUTES 기본 60분마다)을 별도 lock의 자식으로 띄우고 기다리지 않은 채
+# 이슈 감시 큐(LLM 단계) → 자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신을 돈다(#1252). 수집이 이미 도는 중이면 그 회차의 수집만 건너뛴다.
+# worker lock을 놓은 뒤 이번 회차의 수집이 끝나기를 기다렸다가 sweep 레인(LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정)을
+# 별도 lock으로 돈다 — 새로 회수된 세션이 필요한 단계라 같은 회차의 수집 뒤에 돈다. 다른 회차의 수집이 돌고 있었으면 그 회차가 sweep을 돈다.
+# 느린 수집·sweep이 같은 회차·다음 회차의 이슈 감시 큐를 막지 않는다(#1050). 레인이 아직 돌고 있으면 다음 회차는 레인만 건너뛴다.
 # LLM 단계는 사용자 활동과 상관없이 돈다(사용량 한도 직후엔 휴지). HM_IDLE_MINUTES를 두면 쉬는 동안만 돈다.
 # 무인 실행 lock은 종류별(harvest·sync / autofix / 이슈 감시)이라, 한 종류가 돌고 있어도 다른 종류는 띄운다.
 # 여러 호출이 겹쳐도 주기 판정과 lock을 공유하므로 한 번만 돈다.
@@ -12,6 +14,17 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
+
+# 수집 레인 lock(#1252). --collect 진입이 자기 pid로 잡는다 — 잡지 못하면 COLLECT_BUSY로 끝나 worker가 이번 회차 sweep을 건너뛴다.
+COLLECT_LOCK_DIR="$HM_DATA_DIR/.backfill-collect.lock"
+COLLECT_BUSY=75
+# 주기 판정보다 앞에 둔다: worker가 막 쓴 회차 시각(.auto-tick-at) 때문에 바로 끝나지 않게.
+if [[ "${1:-}" == "--collect" ]]; then
+  hm_acquire_lock "$COLLECT_LOCK_DIR" 1 || exit "$COLLECT_BUSY"
+  trap 'hm_release_lock "$COLLECT_LOCK_DIR"' EXIT
+  nice -n 10 "$DIR/backfill.sh" >/dev/null 2>&1 || true
+  exit 0
+fi
 
 # 주기(분, lib의 hm_auto_interval_minutes): 예전 HM_BACKFILL_INTERVAL_HOURS(시간)는 새 값이 없을 때만 읽는다 — 0이면 끈다.
 INTERVAL_MINUTES="$(hm_auto_interval_minutes)"
@@ -79,11 +92,14 @@ if [[ "${1:-}" == "--worker" ]]; then
   hm_acquire_lock "$LOCK_DIR" 1 || exit 0
   trap 'hm_release_lock "$LOCK_DIR"' EXIT
   date +%s >"$TICK_FILE" 2>/dev/null || true
-  # 수집은 transcript 전체를 훑어 무거우므로 수집 주기가 됐을 때만 한다.
+  # 수집은 transcript 전체를 훑어 무거우므로 수집 주기가 됐을 때만 한다. 수집 레인으로 띄우고 기다리지 않는다(#1252) —
+  # 수집이 얼마나 걸리든 아래 이슈 감시 큐·자동 병합·이슈 PR 동기화가 자기 주기에 돈다.
+  # health.json의 수집 시각은 수집이 끝날 때 쓰이므로 수집 중인 다음 회차도 여기 들어온다 — 두 번째 수집은 수집 lock이 막는다.
+  collect_pid=""
   if elapsed_min "$(backfill_epoch)" "$COLLECT_MINUTES"; then
-    nice -n 10 "$DIR/backfill.sh" >/dev/null 2>&1 || true
+    "$DIR/backfill-due.sh" --collect </dev/null >/dev/null 2>&1 &
+    collect_pid=$!
   fi
-  # LLM 단계는 새로 회수된 세션까지 반영된 뒤 돈다.
   llm_ready=0
   if [[ "${HM_DIGEST:-0}" != "1" && "${HM_HARVEST_AUTO:-0}" != "1" && "${HM_SYNC_AUTO:-0}" != "1" && "${HM_AUTOFIX_AUTO:-0}" != "1" && "${HM_ISSUE_AUTO:-0}" != "1" ]]; then
     schedule_log off
@@ -109,7 +125,15 @@ if [[ "${1:-}" == "--worker" ]]; then
   # 앞 회차 레인이 아직 돌고 있으면 이번 회차 sweep은 건너뛴다. 종류별 lock(harvest·sync / autofix)은 각 sweep이 따로 잡는다.
   hm_release_lock "$LOCK_DIR"
   trap - EXIT
+  # digest·harvest는 새로 회수된 세션이 필요하므로 이번 회차의 수집이 끝난 뒤에 돈다. 다른 회차의 수집이 돌고 있어
+  # 이번 회차가 수집하지 못했으면(COLLECT_BUSY) sweep은 그 회차가 자기 수집 뒤에 돈다.
+  collect_rc=0
+  if [[ -n "$collect_pid" ]]; then
+    wait "$collect_pid"
+    collect_rc=$?
+  fi
   (( llm_ready == 1 )) || exit 0
+  (( collect_rc == 0 )) || exit 0
   [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" ]] || exit 0
   hm_acquire_lock "$SWEEP_LOCK_DIR" 1 || exit 0
   trap 'hm_release_lock "$SWEEP_LOCK_DIR"' EXIT
