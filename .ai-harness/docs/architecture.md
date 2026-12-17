@@ -24,6 +24,7 @@ ai-harness는 Claude Code·Codex CLI 공용 플러그인의 **원본 저장소**
 | `scripts/board/` | `/board` 로컬 서버(Python 표준 라이브러리 + 셸 진입점). Claude 계정 자동 전환(#738)은 실행기 `account_switch.py`(규칙·설정·이력)가 호스트 경계 `account_host.py`(계정 제공자·세션 제어기 인터페이스·등록부·`detect`)만 보고, 호스트 CLI 호출은 구현 모듈 `account_host_<이름>.py`(지금은 `account_host_orca.py` 하나)에만 둔다. 전환 뒤 확인 창 감시(#934) `account_owner_watch.py`는 실행기가 자동 전환 직후 또는 수동 전환 감지 뒤 분리해 띄우는 별도 프로세스다 | `/board` |
 | `templates/` | `/harness-init`이 **다른 프로젝트**에 생성하는 진입점·그래프·러너 원본. `templates/managed-files.json`이 관리 생성물 카탈로그의 단일 출처 | `/harness-init`, sync |
 | `catalog/` | `/setup`이 사용자 전역에 선택 설치하는 기본 스킬 원본(`catalog.json`, `design-skills.json`) | `/setup` |
+| `mods/runner-pane/` | 본 플러그인에 든 Claude Code mod(#1242). 러너 런을 옆 패널로 보인다. 데이터는 `workflow-driver.sh ps --json`, 순수 함수는 `model.js`. `.claude-plugin/plugin.json`의 `hooks`로만 등록한다 — `hooks/hooks.json`에 `modules`를 넣으면 Codex가 hook을 모두 버린다. 검증은 `tests/runner-pane.sh`와 `claude plugin validate .`·`claude plugin test .`(루트에서 돌리면 `harness-delegations`의 화면 테스트 1건은 그 플러그인이 아니라서 실패한다) | Claude Code (mod를 켠 사용자) |
 | `mods/harness-delegations/` | 선택 설치 Claude Code mod(마켓플레이스의 별도 플러그인). 맡긴 Orca 탭 상태를 프롬프트 위 한 줄로 보이고 조율 세션에 알린다. 판정 문구는 `scripts/wait-delegation.sh`와 같게(`tests/automation.sh` 검사), 검증은 `claude plugin validate`·`claude plugin test` | Claude Code (mod를 켠 사용자) |
 | `vendor/archify/` | `/diagram` 엔진 고정 사본과 `vendor/archify.lock.json`. `scripts/vendor-archify.sh`로만 갱신 | `/diagram` |
 | `evals/` | Skill 평가 과제(`evals/<skill>/<case>/`)와 A/B 통제 실험(`evals/ab/`, `scripts/ab.sh`가 사용) | 메인테이너 |
