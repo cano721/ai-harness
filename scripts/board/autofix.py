@@ -11,7 +11,7 @@
 - 설정 폼(#450): 최근 에러 조회(monitor-fetch.sh discover)는 버튼으로만 부르고 결과를 캐시한다. 저장은 캐시한 줄 가운데
   고른 것만으로 monitor를 만들어 monitor-fetch.sh save(검증·원자적 쓰기의 단일 작성자)에 넘긴다 — 보드가 파일을 직접 쓰지 않고,
   화면이 보낸 query·이름을 그대로 쓰지 않는다. 쓰는 곳은 개인 로컬 파일뿐이다.
-- 보드는 수정 실행을 시작하지 않고 PR을 병합하지 않는다.
+- 보드는 수정 실행을 직접 시작하지 않고 issue-auto.sh retry로만 다시 큐에 넣으며(#1223), PR을 병합하지 않는다.
 """
 import glob, json, os, re, subprocess, sys, threading, time
 from datetime import datetime, timezone
@@ -303,6 +303,10 @@ class Store:
                 r["log"] = log
             recent.append(r)
         return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4)}
+
+    def forget_items(self):
+        """items() 캐시를 버린다 — 큐 기록을 바꾼 직후 다음 목록이 새 상태를 읽게."""
+        self._items = None
 
     def items(self, repos_fn, key_of, ttl=10):
         """보드 통합 목록에 넣을 에러 시그니처 카드. status(상태 파일 + 상태 파일을 잃은 프로젝트의 실행 기록 복구)를 그대로 옮긴다.

@@ -852,4 +852,36 @@ assert_contains "$BAF1206_DRAWER" "(it.duplicates || []).length" "the linked lin
 case "$BAF1206_DRAWER" in *"innerHTML"*) fail "duplicate links are not inserted as HTML" ;; esac
 pass "#1206 AC5: the autofix board shows duplicate links both ways"
 
+# #1223 AC4: 자동 수정 서랍은 이슈 감시 기록이 needs-decision·failed이고 보드 서버로 열었을 때만 [다시 실행]을 그리고,
+# 누르면 /api/issue-auto/retry에 기록 키를 보낸 뒤 결과를 토스트로 알리고 다시 읽어 그린다.
+BAF1223_DRAWER="$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")"
+BAF1223_RETRY="$(sed -n "/if (SERVER && it.queue && \['needs-decision', 'failed'\].includes(it.queue.status)) {/,/^      }$/p" <<<"$BAF1223_DRAWER")"
+[[ -n "$BAF1223_RETRY" ]] || fail "the retry button is guarded by SERVER and a needs-decision or failed queue record"
+assert_contains "$BAF1223_RETRY" "btn('다시 실행', 'ds-btn--sm')" "the drawer draws a small retry button"
+assert_contains "$BAF1223_RETRY" "post('/api/issue-auto/retry', { key: it.queue.key })" "the retry button posts the record key"
+assert_contains "$BAF1223_RETRY" "busy(rb, " "the retry button shows it is busy"
+assert_contains "$BAF1223_RETRY" "await loadAutofix(true); renderDrawer();" "the drawer reloads after a retry"
+assert_contains "$BAF1223_RETRY" "보드 서버에 닿지 못했습니다" "an unreachable server shows a failure toast"
+assert_eq 1 "$(grep -c "다시 실행'" <<<"$BAF1223_DRAWER")" "the retry button appears only in the guarded block"
+# 성공하면 서랍의 큐 줄이 바로 '대기'가 되게: 화면은 it.queue를 queued로 바꾸고 /status.json을 다시 읽으며,
+# 서버는 status 캐시와 자동 수정 항목(items) 캐시를 함께 비운다. items 캐시를 비우면 다음 읽기가 새 큐 상태를 본다.
+assert_contains "$BAF1223_RETRY" "if (res.ok) { it.queue = { ...it.queue, status: 'queued', reason: 'retry' }; lastSig = ''; await refresh().catch(() => {}); }" "a successful retry shows the queued record and reloads the list"
+assert_contains "$(sed -n '/if path == "\/api\/issue-auto\/retry":/,/return self._send/p' "$ROOT/scripts/board/board-server.py")" "AUTOFIX.forget_items()" "the retry endpoint drops the autofix items cache"
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+st = af.Store(sys.argv[2])
+st._cached = lambda args: json.dumps({"project": "acme", "signature": "sentry:aaa111", "status": "needs_decision", "title": "t", "updated_at": "2026-12-03T00:00:00Z"}) + "\n"
+st._load = lambda name: {}
+qs = [{"acme#monitor:sentry:aaa111": {"status": "needs-decision", "reason": "no_decision"}}]
+st.queue = lambda: qs[0]
+q = lambda: [i.get("queue") for i in st.items(lambda: [], lambda r: r)][0]
+assert q()["status"] == "needs-decision", q()
+qs[0] = {"acme#monitor:sentry:aaa111": {"status": "queued", "reason": "retry"}}
+assert q()["status"] == "needs-decision", "items are cached within the ttl"
+st.forget_items()
+assert q()["status"] == "queued" and q()["reason"] == "retry", q()
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1223" || fail "forget_items makes the next items read the new queue state"
+pass "#1223 AC4: the autofix drawer offers retry only for stopped or failed queue records"
+
 finish_tests

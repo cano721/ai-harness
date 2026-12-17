@@ -505,7 +505,7 @@ hm_heredoc() { local l=""; while IFS= read -r l || [[ -n "$l" ]]; do printf '%s\
 hm_first_line() { local l=""; IFS= read -r l 2>/dev/null <"$1" || true; printf '%s\n' "$l"; }
 # 디렉토리 lock. 소유는 lock 디렉토리 안 pid 파일의 배타 생성으로 정하고, 소유 pid가 죽었으면 stale로 회수한다.
 hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
-  local lock_dir="$1" max_attempts="${2:-50}" attempt=0 unowned_attempts=0 owner="" lock_mt=""
+  local lock_dir="$1" max_attempts="${2:-50}" attempt=0 reclaimed_unowned=0 owner="" lock_mt=""
   while (( attempt < max_attempts )); do
     # uutils mkdir(Ubuntu 26.04 기본)는 확인 후 생성이라 동시 호출이 둘 다 성공한다. mkdir 성공만으로
     # 소유로 보지 않고, pid 파일 배타 생성(noclobber = O_EXCL)을 이긴 쪽만 소유자로 확정한다.
@@ -520,18 +520,21 @@ hm_acquire_lock() { # $1=lock_dir $2=max_attempts(기본 50)
     if [[ ! "$owner" =~ ^[0-9]+$ ]]; then
       # mkdir 직후 pid 파일을 쓰기 전인 정상 소유자를 stale lock으로 오인하지 않는다. 저우선순위(nice)
       # 실행에서는 pid 기록이 늦을 수 있어, pid 없는 lock은 5초 넘게 지났을 때만 버려진 것으로 본다.
-      unowned_attempts=$((unowned_attempts + 1))
+      # 버려진 lock은 max_attempts와 상관없이 회수한다(1번만 시도하는 호출이 영구히 막히지 않게, #1243).
+      # 회수는 호출당 한 번만 attempt를 쓰지 않는다 — 삭제가 계속 실패해도 반복이 끝난다.
       lock_mt="$(mtime "$lock_dir" 2>/dev/null || echo 0)"
-      if (( unowned_attempts >= 5 )) && [[ "$lock_mt" =~ ^[0-9]+$ ]] && (( $(date +%s) - lock_mt > 5 )); then
+      if [[ "$lock_mt" =~ ^[0-9]+$ ]] && (( lock_mt > 0 && $(date +%s) - lock_mt > 5 )); then
         find "$lock_dir" -depth -delete 2>/dev/null || true
-        unowned_attempts=0
+        if (( reclaimed_unowned )); then
+          attempt=$((attempt + 1))
+        fi
+        reclaimed_unowned=1
       else
         sleep 0.02
         attempt=$((attempt + 1))
       fi
       continue
     fi
-    unowned_attempts=0
     if ! kill -0 "$owner" 2>/dev/null; then
       # owner가 정상 release 뒤 끝났으면 그 사이 다른 프로세스가 새 lock을 잡았을 수 있다.
       # pid가 여전히 죽은 owner일 때만 지운다 — 아니면 남의 살아 있는 lock을 지워 둘이 동시에 들어간다.

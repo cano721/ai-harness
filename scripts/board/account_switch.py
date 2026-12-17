@@ -37,7 +37,9 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
   (호스트가 세션을 다시 띄우는 중에 보내면 글이 사라질 수 있다). 화면에 프롬프트 줄이 없으면 보내지 않고 다음 실행에 다시 보며,
-  세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818).
+  세션 목록에 없는 대상은 '세션을 찾지 못함'으로 전환마다 한 번 남긴다(#818). 호스트가 세션을 새 참조로 다시 띄우면(Orca는 pid·핸들이
+  바뀌고 sid는 같다) 전환 때 저장한 target_sids로 같은 세션을 찾아 새 참조로 보내고, 이력에 옛 참조를 from_terminal로 남긴다.
+  헤드리스(`claude -p`) 러너 세션은 타이핑으로 재개할 수 없어 대상에서 뺀다(#1237).
 - 전환 뒤 확인 창 감시(#934): 재개가 켜진 상태에서 이 실행기가 전환하면 account_owner_watch.py를 분리해 띄운다. 감시는 다음 전환까지
   쉬던 세션의 '다른 계정 세션' 확인 창을 찾아 같은 조직이면 복사 후 계속만 고른다(문구는 다시 보내지 않음). 재개가 아직 맡은 대상은
   이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
@@ -258,6 +260,29 @@ def record(entry, d=None):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
+
+
+def resume_summary(d=None):
+    """history.jsonl 전체(HISTORY_KEEP 보존 범위)의 재개 성공 수와 건너뜀 사유별 수(#1237). 읽기만 한다."""
+    out = {"sent": 0, "skipped": {}}
+    try:
+        with open(os.path.join(state_dir(d), "history.jsonl"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        if e.get("kind") == "resume":
+            out["sent"] += 1
+        elif e.get("kind") == "resume_skip":
+            why = e.get("reason") if isinstance(e.get("reason"), str) else "알 수 없음"
+            out["skipped"][why] = out["skipped"].get(why, 0) + 1
+    return out
 
 
 def history(n=10, d=None):
@@ -516,23 +541,33 @@ def _busy(sessions):
 
 
 def _resumable(item, controller):
-    return item.get("kind") == "agent" and item.get("live") and controller.valid_ref(item.get("host_ref"))
+    """재개 문구를 타이핑할 수 있는 세션. 헤드리스(`claude -p`) 러너 세션은 입력창이 없어 뺀다(#1237)."""
+    return (item.get("kind") == "agent" and item.get("live") and not item.get("headless")
+            and controller.valid_ref(item.get("host_ref")))
 
 
-def resume_targets(sessions, controller, agents=None):
-    """select 직전에 턴이 돌던 agent 세션의 호스트 참조 — 전환으로 끊길 세션이다.
+def _target_items(sessions, controller, agents):
+    """select 직전에 턴이 돌던 agent 세션 — 전환으로 끊길 세션이다.
     보드 세션 상태가 busy인 세션과, `claude agents`의 busy 항목과 pid 또는 session id가 맞는 세션의 합집합."""
     if not controller:
         return []
     pids = {a.get("pid") for a in agents or [] if a.get("pid")}
     sids = {a.get("sessionId") for a in agents or [] if a.get("sessionId")}
-    out = set()
-    for i in sessions:
-        if not _resumable(i, controller):
-            continue
-        if session_state.close_level(i) == "busy" or (i.get("pid") and i.get("pid") in pids) or (i.get("sid") and i.get("sid") in sids):
-            out.add(i["host_ref"])
-    return sorted(out)
+    return [i for i in sessions if _resumable(i, controller) and (
+        session_state.close_level(i) == "busy" or (i.get("pid") and i.get("pid") in pids)
+        or (i.get("sid") and i.get("sid") in sids))]
+
+
+def resume_targets(sessions, controller, agents=None):
+    """전환으로 끊길 세션의 호스트 참조."""
+    return sorted({i["host_ref"] for i in _target_items(sessions, controller, agents)})
+
+
+def resume_target_sids(sessions, controller, agents=None):
+    """전환으로 끊길 세션의 {호스트 참조: session id}. sid가 없는 세션은 넣지 않는다 — 호스트가 세션을 새 참조로 다시 띄워도
+    sid는 같으므로 resume()이 이 값으로 같은 세션을 다시 찾는다(#1237)."""
+    return {i["host_ref"]: i["sid"] for i in _target_items(sessions, controller, agents)
+            if isinstance(i.get("sid"), str) and i["sid"]}
 
 
 def _managed(cfg, accounts):
@@ -589,22 +624,27 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
     managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
     other_homes = {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes
     pins = _pins(accounts, d)
+    target_sids = rs.get("target_sids") if isinstance(rs.get("target_sids"), dict) else {}
+    by_sid = {v: k for k, v in target_sids.items() if k in rs["targets"] and isinstance(v, str) and v}
     seen = set()
     for item in sessions:
         if not _resumable(item, controller):
             continue
-        ref = item["host_ref"]
+        new = item["host_ref"]
+        # 호스트가 세션을 새 참조로 다시 띄웠으면 sid로 옛 대상을 찾는다. sent·skipped 키는 옛 대상 참조로 둬 중복 전송을 막는다(#1237).
+        ref = new if new in rs["targets"] else by_sid.get(item.get("sid"), new)
         seen.add(ref)
         if ref not in rs["targets"] or ref in rs["sent"]:
             continue
-        why = pinned_reason(item, pins) or _try_resume(item, ref, rs, managed_homes, other_homes, controller)
+        where = {"terminal": new, **({"from_terminal": ref} if ref != new else {})}
+        why = pinned_reason(item, pins) or _try_resume(item, new, rs, managed_homes, other_homes, controller)
         if why is None:
             rs["sent"].append(ref)
             rs["skipped"].pop(ref, None)
-            record({"kind": "resume", "switch_id": sid, "terminal": ref}, d)
+            record({"kind": "resume", "switch_id": sid, **where}, d)
         elif rs["skipped"].get(ref) != why:
             rs["skipped"][ref] = why
-            record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": why}, d)
+            record({"kind": "resume_skip", "switch_id": sid, **where, "reason": why}, d)
     # 호스트가 세션을 다시 띄우며 참조가 바뀌었거나 세션이 사라진 대상 — 조용히 넘기지 않고 전환마다 한 번 남긴다(#818).
     for ref in rs["targets"]:
         if ref not in seen and ref not in rs["sent"] and ref not in rs["skipped"]:
@@ -732,7 +772,7 @@ def _run_locked(cfg, host, d, now):
             if primary and target["id"] == primary["id"]:
                 st["primary_resets_at"] = None
             st["resume"] = {"switch_id": st["switch_id"], "targets": resume_targets(sessions, controller, agents),
-                            "sent": [], "skipped": {},
+                            "target_sids": resume_target_sids(sessions, controller, agents), "sent": [], "skipped": {},
                             "from_org": cur.get("org") if cur else None, "to_org": target.get("org")}
             switched = True
             try:  # 묶음 규칙(#1054)은 새 활성 계정 기준으로 다시 푼다
@@ -896,6 +936,7 @@ def revert_on_disable(prev_cfg, new_cfg, host, d=None):
 # ---- 보드가 쓰는 표시 ----
 def view(d=None, host=_UNSET):
     """GET /settings/account-switch: 지원 여부·설정·계정(사용량·현재·재로그인 필요)·찾지 못한 계정·최근 이력 10건,
+    state.resume_summary(이력 전체의 재개 성공 수·건너뜀 사유별 수, #1237),
     '다른 계정 세션' 확인 창 끄기 상태 dialog(#1046, 지원 호스트가 없으면 None). 아무 파일도 쓰지 않는다."""
     if host is _UNSET:
         host = account_host.detect()
@@ -904,7 +945,8 @@ def view(d=None, host=_UNSET):
            "accounts_error": None, "missing": [], "history": history(10, d), "select_unavailable": None, "dialog": None}
     st = load_state(d)
     out["state"] = {"last_switch_at": utc(st["last_switch_at"]) if isinstance(st.get("last_switch_at"), (int, float)) else None,
-                    "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None}
+                    "defer_since": utc(st["defer_since"]) if isinstance(st.get("defer_since"), (int, float)) else None,
+                    "resume_summary": resume_summary(d)}
     if host and host.provider and not host.can("select"):
         out["select_unavailable"] = getattr(host.provider, "select_unavailable", None)
     if not host or not host.provider or not host.can("usage"):
