@@ -179,9 +179,14 @@ def move_one(a, run, current_home):
 
 
 def _progress(run, line):
+    """러너의 활동이 아니므로 수정 시각은 되돌린다 — ps·패널이 그 시각을 마지막 활동으로 읽어 꺼진 런이 최근 런으로 보인다(#1242)."""
+    path = os.path.join(run["dir"], "progress.log")
     try:
-        with open(os.path.join(run["dir"], "progress.log"), "a", encoding="utf-8") as f:
+        before = os.stat(path) if os.path.exists(path) else None
+        with open(path, "a", encoding="utf-8") as f:
             f.write(f"[{sw.utc()}] {line}\n")
+        if before:
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     except OSError:
         pass
 

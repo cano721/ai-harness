@@ -384,7 +384,7 @@ $ROOT/scripts/setup.sh gradle-headless install    # 지우기: gradle-headless r
 
 ### 8-5b. 상태 표시줄 러너 요약 (선택, 기본 꺼짐, Claude Code 전용)
 
-조율 세션의 Claude Code 상태 표시줄 앞에 진행 중·대기 중인 러너 요약(`workflow-driver.sh ps --line`, 예: `▶ #809 deliver 4m · 1m 전 | <원래 상태 표시줄>`)을 붙인다. `~/.claude/settings.json`의 `statusLine`을 바꾸므로 **묻지 않고 켜지 않는다.** 러너를 여러 개 띄워 두고 조율하는 사용자에게만 권한다.
+조율 세션의 Claude Code 상태 표시줄 앞에 진행 중·대기 중인 러너 요약(`workflow-driver.sh ps --line`, 예: `▶ #809 deliver 4m · 1m 전 | <원래 상태 표시줄>`)을 붙인다. `~/.claude/settings.json`의 `statusLine`을 바꾸므로 **묻지 않고 켜지 않는다.** mod를 켠 Claude Code에는 같은 정보를 보이는 러너 옆 패널(`/runs`)이 이미 있으므로 권하지 않고, 패널을 쓸 수 없는 환경에서 러너를 여러 개 띄워 두고 조율하는 사용자에게만 권한다.
 
 ```bash
 bash $ROOT/scripts/runner-statusline.sh on      # 끄기: off · 상태: status
