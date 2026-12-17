@@ -1781,4 +1781,36 @@ ia run >/dev/null 2>&1
 assert_eq "usage_limit|false" "$(jq -sr '[.[] | select(.event == "finished")] | last | "\(.reason)|\(has("resets_at"))"' "$IA_DATA/issue-auto/runs.jsonl")" "C6 no limit_wait leaves no resets_at"
 pass "#924 issue-auto records the reset time of a usage limit run"
 
+# E(#1243). 버려진 빈 .backfill-due.lock(pid 파일 없음, 오래됨)이 남아도 worker 회차는 lock을 되찾아
+# issue-auto run·sync와 auto-merge sweep을 돌고 .auto-tick-at을 남겨야 한다. scripts 사본의 하위 스크립트는 호출 인자만 기록하는 스텁이다.
+e1243_dir="$TEST_TMP/ia-e1243"
+e1243_data="$e1243_dir/data"
+e1243_is="$e1243_dir/issue-calls"
+e1243_am="$e1243_dir/merge-calls"
+mkdir -p "$e1243_data" "$e1243_dir/claude" "$e1243_dir/codex"
+cp -R "$ROOT/scripts" "$e1243_dir/scripts"
+cat >"$e1243_dir/scripts/issue-auto.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$e1243_is"
+EOF
+cat >"$e1243_dir/scripts/auto-merge.sh" <<EOF
+#!/usr/bin/env bash
+echo "\${1:-}" >>"$e1243_am"
+EOF
+for stub in harvest-auto.sh autofix-auto.sh check-update.sh backfill.sh digest.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$e1243_dir/scripts/$stub"
+done
+chmod +x "$e1243_dir"/scripts/*.sh
+printf 'HM_ISSUE_AUTO_REPOS=acme\n' >"$e1243_data/config"
+mkdir -p "$e1243_data/.backfill-due.lock"
+touch -t 200001010000 "$e1243_data/.backfill-due.lock"
+env -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_MERGE -u HM_HARVEST_AUTO -u HM_SYNC_AUTO -u HM_AUTOFIX_AUTO -u HM_DIGEST \
+  HOME="$IA_HOME" HARNESS_METRICS_DIR="$e1243_data" HARNESS_CLAUDE_PROJECTS_DIR="$e1243_dir/claude" HARNESS_CODEX_SESSIONS_DIR="$e1243_dir/codex" \
+  HM_BACKFILL_INTERVAL_HOURS=6 HM_ISSUE_AUTO=1 HM_ISSUE_AUTO_MERGE=1 HM_IDLE_MINUTES=0 \
+  "$e1243_dir/scripts/backfill-due.sh" --worker >/dev/null 2>&1 || true
+assert_eq "run sync" "$(paste -sd' ' "$e1243_is" 2>/dev/null)" "a leftover empty worker lock does not stop issue-auto run and sync"
+assert_eq "sweep" "$(paste -sd' ' "$e1243_am" 2>/dev/null)" "a leftover empty worker lock does not stop the auto-merge sweep"
+assert_file "$e1243_data/.auto-tick-at"
+pass "backfill-due worker reclaims an abandoned empty worker lock"
+
 finish_tests

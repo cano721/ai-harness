@@ -190,6 +190,17 @@ if [[ "$(mode hang)" == true ]]; then
   for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
   status=stopped code=30
 fi
+# term_wait(#1230): 제한 시간 TERM을 기다린다. state.json(status running, .node)을 대기 전에 써 두고 짧게 쉬며 기다린다(최대 약 15초 — TERM이 안 와도 끝난다).
+# catch: TERM을 잡아 state를 running으로 둔 채 exit 30(실제 러너의 on_stop_signal). nocatch: TERM을 잡지 않아 rc 143. proceed: TERM을 받으면 평소 경로로 마저 진행.
+# TERM이 오지 않으면 catch·nocatch는 state running·exit 30으로 끝난다(수정 전 증상 그대로). 받았으면 term-received 파일을 남긴다(proceed·catch).
+if [[ -n "$(mode term_wait)" ]]; then
+  jq -n --arg id "$id" --arg n "$(mode node)" '{run_id:$id, status:"running", node:($n | if . == "" then "behavior_review" else . end)}' >"$run/state.json"
+  termed=""
+  [[ "$(mode term_wait)" == nocatch ]] || trap 'termed=1; touch "$IA_STUB/term-received"' TERM
+  for _ in $(seq 1 300); do [[ -z "$termed" ]] || break; sleep 0.05; done
+  [[ "$(mode term_wait)" == proceed ]] || exit 30
+  trap - TERM
+fi
 if [[ -n "$pr" ]]; then issue set_state "$ref" pr-open; trace; fi
 [[ "$(mode write)" != true ]] || echo x >dirty.txt
 if [[ "$(mode commit)" == true ]]; then echo y >c.txt; git add c.txt && git commit -qm c; fi
@@ -239,13 +250,13 @@ CUR0="2026-11-01T00:00:00Z"
 ia() {
   env -u GH_HOST -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_RE -u HM_INTERNAL_SESSION -u HM_HARVEST_RUNNING \
     -u HM_LLM_TICK_STARTED_AT -u HM_ISSUE_AUTO -u HM_ISSUE_AUTO_REPOS -u HM_ISSUE_ACTION_REPOS -u HM_ISSUE_AUTO_AUTHORS \
-    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
+    -u HM_ISSUE_AUTO_DAILY_MAX -u HM_ISSUE_AUTO_CONCURRENCY -u HM_ISSUE_AUTO_BUDGET_USD -u HM_ISSUE_AUTO_TIMEOUT_MIN -u HM_ISSUE_AUTO_TIMEOUT_SECONDS -u HM_ISSUE_AUTO_BASE_CI_GATE -u HM_PLUGIN_ROOT \
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES -u HM_ISSUE_AUTO_OVERLAP_MAX_TICKS \
     -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES -u HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX \
     -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN -u HM_ISSUE_AUTO_WRITE_RETRY_MAX \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
-    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" \
+    HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" HM_ISSUE_AUTO_TIMEOUT_SECONDS="${IA_TIMEOUT_SECONDS:-}" \
     "$ROOT/scripts/issue-auto.sh" "$@"
 }
 # shellcheck disable=SC2120  # 추가 줄은 영역 파일이 넘긴다
@@ -260,7 +271,7 @@ ia_ncpu() {
 ia_mode() { printf '%s\n' "$1" >"$IA_STUB/runner-mode.json"; }
 ia_reset() { # 이슈·라벨·기록을 비우고 커서를 CUR0로
   rm -rf "$IA_DATA/issue-auto" "$IA_DATA/harvest-auto" "$IA_STUB/runs"
-  rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,last-request.md}
+  rm -f "$IA_STUB"/{gh.log,gh-search.log,gh-label.log,pr-search.log,prs-list.json,runner.log,runner-env.log,comments.log,comments-full.log,label-trace.log,stop-requested,term-received,last-request.md}
   rm -f "$IA_STUB"/{am.log,am-reply,ci-runs.json,ci-runs-after.json,ci-rerun-done,ci-rerun-fail,ci-jobs.json,ci-api-jobs.json,base-ci-runs.json,base-ci-error,pr-merge-commit,smoke.log,smoke-count,gh-hook,graphql-fail,gh-write-fail-edit,gh-write-fail-close,gh-write-fail-comment}
   rm -f "$IA_STUB"/ci-api-jobs-*.json
   rm -rf "$IA_RUNS"
