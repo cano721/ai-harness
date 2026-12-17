@@ -186,13 +186,14 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
-  ps      [--all] [--line]                              모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
+  ps      [--all] [--line] [--json]                     모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
                                                         러너 생존 · 노드 경과 · 마지막 활동 경과와 그 줄. 기본은 running·waiting_approval·waiting_decision·stale
                                                         (running인데 러너가 없으면 stale), --all이면 끝난 런도. cwd·--repo와 무관하고 읽기만 한다. 런이 없으면 안내 한 줄과 0
           --line                                        상태 표시줄용 한 줄(--all과 함께 쓰지 않는다): "<기호> <이슈|worktree> <노드> <노드 경과> · <마지막 활동 경과> 전"을
                                                         " | "로 잇는다. 기호 ▶ 실행 중 · ? pid 없음(생존 미상) · ⚠ stale · … quiet · ⏸ 승인·결정 대기. 마지막 활동이 최근인 순으로
                                                         최대 HM_RUN_LINE_MAX(기본 3)개와 넘친 수 +K, HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빼고 +K 낡음만.
                                                         줄바꿈 없이 내고, 표시할 런이 없으면 빈 출력과 0. 읽지 못한 상태는 조용히 건너뛴다
+          --json                                        화면용 JSON 하나(--all·--line과 함께 쓰지 않는다): {project, config_dir, runs[]}. --line과 같은 런·판정이고 낡은 런도 old로 표시해 싣는다
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
@@ -289,6 +290,7 @@ WATCH_ONCE=""
 WATCH_LINES=""
 PS_ALL=""
 PS_LINE=""
+PS_JSON=""
 SB_RUN_DIR=""
 while (($#)); do
   case "$1" in
@@ -327,6 +329,7 @@ while (($#)); do
     --lines) [[ $# -ge 2 ]] || usage; WATCH_LINES="$2"; shift 2 ;;
     --all) PS_ALL=1; shift ;;
     --line) PS_LINE=1; shift ;;
+    --json) PS_JSON=1; shift ;;
     --run-dir) [[ $# -ge 2 && -n "$2" ]] || usage; SB_RUN_DIR="$2"; shift 2 ;;
     # base-compare(#950): -- 뒤는 모두 검사 명령이다(여러 낱말이면 공백으로 잇는다).
     --) [[ "$CMD" == base-compare ]] || usage; shift; BC_COMMAND="$*"; BC_GIVEN=1; break ;;
@@ -387,6 +390,8 @@ unset decide_arg
 [[ -z "$WATCH_LINES" || "$WATCH_LINES" =~ ^[1-9][0-9]*$ ]] || { printf -- '--lines must be a positive whole number, not %s\n' "$WATCH_LINES" >&2; usage; }
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
+[[ -z "$PS_JSON" || "$CMD" == ps ]] || { printf -- '--json is an option of ps\n' >&2; usage; }
+[[ -z "$PS_JSON" || -z "$PS_ALL$PS_LINE" ]] || { printf -- 'ps --json lists active runs as one JSON object; do not pass --all or --line with it\n' >&2; usage; }
 [[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
 # sync-base(#1151)는 다시 열 런을 이름으로만 받는다. 최근 런으로 짐작하지 않는다.
 [[ -z "$SB_RUN_DIR" || "$CMD" == sync-base ]] || { printf -- '--run-dir is an option of sync-base\n' >&2; usage; }
@@ -398,6 +403,12 @@ command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 2; }
 proc_lstart() { # pid → 시작 시각. ps lstart는 로케일·TZ를 따르므로 고정해야 다른 환경에서 부른 stop·resume과 비교된다.
   LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null
 }
+# 러너를 지금 쥔 Claude 세션(#1242): {session:{id, config_dir, terminal}}. start의 launched_by와 달리 resume·approve로 이어 간 세션으로 바뀐다 —
+# 패널이 그 세션(계정 폴더·터미널 탭)으로 바로 간다. 무인 실행과 세션 밖 실행은 {}.
+# 러너의 jq 호출 수를 늘리지 않도록 .process를 쓰는 jq 안에서 환경 변수를 바로 읽는다.
+# shellcheck disable=SC2016  # jq 프로그램이라 셸이 펼치지 않는다
+JQ_PROCESS_SESSION='(if $ENV.HM_INTERNAL_SESSION == "1" or ($ENV.CLAUDE_CODE_SESSION_ID // "") == "" then {}
+  else {session: {id: $ENV.CLAUDE_CODE_SESSION_ID, config_dir: ($ENV.CLAUDE_CONFIG_DIR // ""), terminal: ($ENV.ORCA_TERMINAL_HANDLE // "")}} end)'
 runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된 러너가 살아 있으면 0. lstart가 다르면 PID를 다른 프로세스가 다시 쓴 것이다.
   local pid
   if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
@@ -498,62 +509,132 @@ short_dur() { # seconds → "45s" · "4m" · "2h07m" (상태 표시줄용)
   elif ((s < 3600)); then printf '%sm' $((s / 60))
   else printf '%sh%02dm' $((s / 3600)) $((s % 3600 / 60)); fi
 }
-# 상태 표시줄용 한 줄(#810). ps_runs와 같은 상태 필드·러너 생존 판정을 쓰고, stdout은 그 한 줄뿐이다(stderr도 내지 않는다).
-ps_line() {
-  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" f dir fields repo node status pid lstart entry ref act now
-  local quiet_min old_h max sym label suffix lim items="" old=0 out="" n=0 rest=0 line
+# 활성 런 수집(#810·#1242): ps --line과 ps --json이 함께 쓴다. 런마다 \037로 나눈 한 줄
+#   마지막 활동 · 판정 · old(0|1) · 저장소 · run · workflow · 노드 · 노드 진입 · 이슈 · 한도 재개 시각 · pid · 세션 id · 세션 계정 폴더 · 세션 터미널 · 제목
+# 을 최근 활동 순으로 낸다. 판정: approval·decision 대기 · gone(러너 꺼짐) · unknown(pid 없음) · quiet · active.
+# 상시 표시가 부르므로 런 수와 상관없이 프로세스를 몇 개만 띄운다: 후보 고르기(grep)·수정 시각(stat)·러너 생존(ps)·판정(jq) 한 번씩.
+# jq는 깨진 파일을 만나면 뒤의 파일을 읽지 않는다. 실패하면 깨진 파일을 골라내고 다시 읽는다(쓰는 도중 깨지는 일은 없어 드물다).
+active_runs() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" f out
+  local -a files=() good=()
   [[ -d "$root" ]] || return 0
-  now="$(date +%s)"
-  quiet_min="${HM_RUN_QUIET_MINUTES:-10}"
+  while IFS= read -r f; do
+    [[ -z "$f" ]] || files+=("$f")
+  done <<<"$(find "$root/" -mindepth 3 -maxdepth 3 -name state.json -exec grep -lE '"status" *: *"(running|waiting_approval|waiting_decision|stale)"' {} + 2>/dev/null || true)"
+  ((${#files[@]})) || return 0
+  if ! out="$(judge_runs "${files[@]}")"; then
+    for f in "${files[@]}"; do
+      if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then good+=("$f"); fi
+    done
+    ((${#good[@]})) || return 0
+    out="$(judge_runs "${good[@]}")" || return 0
+  fi
+  [[ -z "$out" ]] || printf '%s\n' "$out" | sort -t $'\037' -k1,1nr
+}
+run_mtimes() { # state.json... → "<epoch> <경로>" 줄(그 파일과 옆 progress.log). 없는 progress.log는 빠진다
+  if stat -c %Y / >/dev/null 2>&1; then stat -c '%Y %n' "$@" "${@/%state.json/progress.log}" 2>/dev/null || true
+  else stat -f '%m %N' "$@" "${@/%state.json/progress.log}" 2>/dev/null || true; fi
+}
+judge_runs() { # state.json... → active_runs의 줄(정렬 전)
+  local quiet_min="${HM_RUN_QUIET_MINUTES:-10}" old_h="${HM_RUN_OLD_HOURS:-24}"
   [[ "$quiet_min" =~ ^[0-9]+$ ]] || quiet_min=10
-  old_h="${HM_RUN_OLD_HOURS:-24}"
   [[ "$old_h" =~ ^[1-9][0-9]*$ ]] || old_h=24
+  jq -rn --argjson quiet "$((10#$quiet_min * 60))" --argjson old "$((old_h * 3600))" \
+    --rawfile mtimes <(run_mtimes "$@") --rawfile procs <(LC_ALL=C TZ=UTC ps -Ao pid=,lstart= 2>/dev/null || true) "$JQ_DUR"'
+    def words: split(" ") | map(select(. != ""));
+    def table: split("\n") | map(index(" ") as $i | select($i) | {key: .[$i + 1:], value: .[:$i]}) | from_entries;
+    def base: split("/") | map(select(. != "")) | last // "";
+    ($mtimes | table) as $mtime
+    | ($procs | split("\n") | map(words | select(length > 1) | {key: .[0], value: (.[1:] | join(" "))}) | from_entries) as $proc
+    | now as $now
+    | inputs | input_filename as $f | (($f | sub("/state\\.json$"; "")) as $dir | objects
+    | (($mtime[$dir + "/progress.log"] // $mtime[$f] // "0") | tonumber) as $act
+    | (.process.pid? // "" | tostring) as $pid
+    | (if .status == "waiting_approval" then "approval" elif .status == "waiting_decision" then "decision" elif .status == "stale" then "gone"
+       elif .status != "running" then empty elif $pid == "" then "unknown"
+       elif ($proc[$pid] // "") == "" or $proc[$pid] != (.process.lstart? // "" | tostring | words | join(" ")) then "gone"
+       elif $now - $act >= $quiet then "quiet" else "active" end) as $kind
+    | [$act, $kind, (if $now - $act > $old then 1 else 0 end), (.repo // ($dir | split("/")[:-1] | last)), (.run_id // ($dir | base)),
+       (.workflow // "feature"), (.node // ""), ((.history // [])[-1].at // .started_at | epoch_of // ""), (.issue.ref? // ""),
+       (if (.limit_wait.resume_at? | type) == "number" then (.limit_wait.resume_at | strflocaltime("%H:%M")) else "" end),
+       $pid, (.process.session.id? // ""), (.process.session.config_dir? // ""), (.process.session.terminal? // ""),
+       (.issue.title? // ((.request // "") | tostring | split("\n")[0]) // "" | tostring | .[0:300])]
+    | map(tostring | gsub("[\u0000-\u001f]"; " ")) | join("\u001f"))?' "$@" 2>/dev/null
+}
+# 상태 표시줄용 한 줄(#810). stdout은 그 한 줄뿐이다(stderr도 내지 않는다).
+ps_line() {
+  local act kind is_old repo id wf node entry ref lim _rest now max sym label suffix old=0 out="" n=0 rest=0
+  now="$(date +%s)"
   max="${HM_RUN_LINE_MAX:-3}"
   [[ "$max" =~ ^[1-9][0-9]*$ ]] || max=3
-  for f in "$root"/*/*/state.json; do
-    [[ -f "$f" ]] || continue
-    dir="$(dirname "$f")"
-    fields="$(jq -r "$JQ_DUR"' [(.repo // ""), (.node // ""), (.status // ""), (.process.pid // ""), (.process.lstart // ""),
-        ((.history // [])[-1].at // .started_at | epoch_of // ""), (.issue.ref // ""),
-        (if (.limit_wait.resume_at? | type) == "number" then (.limit_wait.resume_at | strflocaltime("%H:%M")) else "" end)] | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || continue
-    [[ -n "$fields" ]] || continue
-    IFS=$'\037' read -r repo node status pid lstart entry ref lim <<<"$fields"
-    case "$status" in running|waiting_approval|waiting_decision|stale) ;; *) continue ;; esac
-    act="$(file_mtime "$dir/progress.log" || file_mtime "$f")" || continue
-    if ((now - act > old_h * 3600)); then old=$((old + 1)); continue; fi
+  while IFS=$'\037' read -r act kind is_old repo id wf node entry ref lim _rest; do
+    [[ -n "$act" ]] || continue
+    if [[ "$is_old" == 1 ]]; then old=$((old + 1)); continue; fi
+    if ((n >= max)); then rest=$((rest + 1)); continue; fi
     suffix=""
-    case "$status" in
-      waiting_approval) sym="⏸"; suffix=" 승인 대기" ;;
-      waiting_decision) sym="⏸"; suffix=" 결정 대기" ;;
-      stale) sym="⚠" ;;
-      *)
-        if [[ -z "$pid" ]]; then sym="?"
-        elif ! runner_alive "$pid" "$lstart"; then sym="⚠"
-        elif ((now - act >= 10#$quiet_min * 60)); then sym="…"
-        else sym="▶"; fi
-        [[ -z "$lim" ]] || suffix=" usage limit · resumes $lim" ;;
+    case "$kind" in
+      approval) sym="⏸"; suffix=" 승인 대기" ;;
+      decision) sym="⏸"; suffix=" 결정 대기" ;;
+      gone) sym="⚠" ;;
+      unknown) sym="?" ;;
+      quiet) sym="…" ;;
+      *) sym="▶" ;;
     esac
-    if [[ -n "$ref" ]]; then
-      label="$ref"
-      [[ ! "$label" =~ ^[0-9]+$ ]] || label="#$label"
-    else
-      label="$(basename "${repo:-$(dirname "$dir")}")"
-    fi
+    case "$kind" in approval|decision) ;; *) [[ -z "$lim" ]] || suffix=" usage limit · resumes $lim" ;; esac
+    label="$ref"
+    [[ ! "$label" =~ ^[0-9]+$ ]] || label="#$label"
+    [[ -n "$label" ]] || label="${repo##*/}"
     if [[ "$entry" =~ ^[0-9]+$ ]]; then entry="$(short_dur $((now - entry)))"; else entry="-"; fi
-    items+="$act"$'\t'"$sym $label ${node:--} $entry · $(short_dur $((now - act))) 전$suffix"$'\n'
-  done
-  if [[ -n "$items" ]]; then
-    while IFS= read -r line; do
-      [[ -n "$line" ]] || continue
-      if ((n < max)); then out+="${out:+ | }$line"; n=$((n + 1)); else rest=$((rest + 1)); fi
-    done <<<"$(printf '%s' "$items" | sort -t$'\t' -k1,1nr | cut -f2-)"
-  fi
+    out+="${out:+ | }$sym $label ${node:--} $entry · $(short_dur $((now - act))) 전$suffix"
+    n=$((n + 1))
+  done <<<"$(active_runs)"
   ((rest == 0)) || out+="${out:+ | }+$rest"
   ((old == 0)) || out+="${out:+ | }+$old 낡음"
   printf '%s' "$out"
 }
+# 경로 → 프로젝트 이름. worktree·clone이 원래 저장소와 같은 이름이 되게 공용 git 폴더 config의 origin 주소 끝을 쓴다. git을 부르지 않고 파일만 읽는다.
+project_of() {
+  local d="$1" g line url="" in_origin=""
+  while [[ "$d" == /?* && ! -e "$d/.git" ]]; do d="${d%/*}"; done
+  if [[ "$d" != /?* ]]; then printf '%s\n' "${1##*/}"; return 0; fi
+  g="$d/.git"
+  if [[ -f "$g" ]]; then
+    IFS= read -r line <"$g" || true
+    line="${line#gitdir: }"
+    [[ "$line" == /* ]] || line="$d/$line"
+    g="${line%/worktrees/*}"
+  fi
+  if [[ -r "$g/config" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      case "$line" in
+        '[remote "origin"]'*) in_origin=1 ;;
+        '['*) in_origin="" ;;
+        *url*=*) [[ -z "$in_origin" || -n "$url" || ! "$line" =~ ^[[:space:]]*url[[:space:]]*=[[:space:]]*(.*)$ ]] || url="${BASH_REMATCH[1]}" ;;
+      esac
+    done <"$g/config"
+  fi
+  url="${url%/}"
+  url="${url%.git}"
+  url="${url##*[/:]}"
+  if [[ -n "$url" ]]; then printf '%s\n' "$url"; else g="${g%/.git}"; printf '%s\n' "${g##*/}"; fi
+}
+# 화면용 JSON(#1242): 러너 옆 패널(mods/runner-pane/)이 읽는다.
+ps_json() {
+  local line repo out=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    IFS=$'\037' read -r _ _ _ repo _ <<<"$line"
+    out+="$(project_of "$repo")"$'\037'"$line"$'\n'
+  done <<<"$(active_runs)"
+  printf '%s' "$out" | jq -Rn --arg project "$(project_of "$PWD")" --arg cfg "${CLAUDE_CONFIG_DIR:-}" '
+    def num: tonumber? // null;
+    {project: $project, config_dir: $cfg, runs: [inputs | split("\u001f") | {
+      project: .[0], last_activity: (.[1] | num), kind: .[2], old: (.[3] == "1"), repo: .[4], id: .[5], workflow: .[6], node: .[7], node_since: (.[8] | num),
+      ref: .[9], limit_resume: .[10], pid: (.[11] | num),
+      session: (if .[12] == "" then null else {id: .[12], config_dir: .[13], terminal: .[14]} end), title: .[15]}]}'
+}
 if [[ "$CMD" == ps ]]; then
-  if [[ -n "$PS_LINE" ]]; then ps_line; else ps_runs; fi
+  if [[ -n "$PS_LINE" ]]; then ps_line; elif [[ -n "$PS_JSON" ]]; then ps_json; else ps_runs; fi
   exit 0
 fi
 # 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.
@@ -1540,11 +1621,13 @@ finish() { # status message — 종료 코드는 status_exit_code가 정한다
 # 추적 파일 diff + 미추적 파일 내용까지 포함한 작업 트리 지문. .gitignore 대상(빌드 산출물)은 제외된다.
 # 매번 새로 구한다. 노드 사이 재사용은 fp_now가 맡는다.
 fingerprint() { # [rev-parse HEAD 출력] — 방금 read_head로 읽은 값을 넘기면 HEAD를 다시 읽지 않는다
-  {
-    if (($#)); then [[ -z "$1" ]] || printf '%s\n' "$1"; else git -C "$REPO" rev-parse HEAD 2>/dev/null || true; fi
-    git -C "$REPO" diff HEAD --binary 2>/dev/null || true
-    git -C "$REPO" ls-files --others --exclude-standard -z | untracked_hashes
-  } | git hash-object --stdin
+  fingerprint_input "$@" | git hash-object --stdin
+}
+# 지문이 해시하는 바이트열: HEAD, git diff HEAD --binary, 미추적 파일 이름·해시. 읽기 전용 노드 위반 증거(#1247)도 이 바이트열을 남긴다.
+fingerprint_input() { # [rev-parse HEAD 출력]
+  if (($#)); then [[ -z "$1" ]] || printf '%s\n' "$1"; else git -C "$REPO" rev-parse HEAD 2>/dev/null || true; fi
+  git -C "$REPO" diff HEAD --binary 2>/dev/null || true
+  git -C "$REPO" ls-files --others --exclude-standard -z | untracked_hashes
 }
 # NUL로 끊은 미추적 파일 이름을 받아 파일마다 "<이름>\0<해시>\n"을 낸다. 해시는 hash-object --stdin-paths 한 번으로 구한다(#585).
 # 줄바꿈이 든 이름이 있거나 한 번에 다 구하지 못하면 예전처럼 파일마다 구한다 — 바이트열이 같아야 저장된 기준점 지문과 맞는다.
@@ -2553,11 +2636,10 @@ limit_next_account() { # node → 시도하지 않은 다음 계정 폴더를 SE
   local node="$1" root homes pick pin=()
   root="$(plugin_root)"
   [[ -n "$root" && -f "$root/scripts/board/account_switch.py" ]] || return 1
-  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 묶음 고정 규칙(#1054)에 걸리면 후보는 그 구성원뿐이다.
-  if [[ -s "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/account-pin/groups.tsv" ]]; then
-    pin=(--pin-path "$REPO")
-    [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
-  fi
+  # 저장소(무인 clone이면 HM_ACCOUNT_PIN_PATH의 원본)가 고정 규칙(#913·#1054)에 걸리면 후보는 그 규칙의 계정뿐이다
+  # (단일 규칙은 그 계정 하나, 묶음은 구성원, 쓸 수 없는 규칙은 없음 — #1236).
+  pin=(--pin-path "$REPO")
+  [[ -z "${HM_ACCOUNT_PIN_PATH:-}" ]] || pin+=(--pin-path "$HM_ACCOUNT_PIN_PATH")
   homes="$(python3 "$root/scripts/board/account_switch.py" homes ${pin[@]+"${pin[@]}"} 2>/dev/null)" || return 1
   # 물려받은 계정 폴더와 고정 shim이 고른 묶음 계정(chosen)은 처음부터 시도한 것으로 친다. 재로그인이 필요하거나 사용량을 모르거나 100% 이상인 계정은 고르지 않는다.
   pick="$(jq -rn --arg tried "$LIMIT_TRIED" --arg inh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" --argjson h "$homes" '
@@ -2730,7 +2812,7 @@ record_resolution() { # node label
 }
 
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
-  local node="$1" before writable rn_commands rn_approved rn_head
+  local node="$1" before writable rn_commands rn_approved rn_head rn_ev rn_dir rn_head0 rn_tree0 rn_tree1 rn_changed
   read -r writable _ _ rn_commands _ <<<"$(node_attrs "$node")"
   # 승인 여부와 지켜야 할 HEAD를 에이전트 전에 jq 한 번에 읽는다(#640). .head는 이 러너만 옮기고 에이전트가 도는 동안에는 옮기지 않는다.
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
@@ -2754,16 +2836,36 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
     run_agent "$@"
     guard_head "$node" "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'none')" "$rn_head"
   else
-    fp_now
-    before="$FP"
+    # 전후 지문은 캐시 없이 새로 구하고 그 입력을 파일로 둔다(#1247). 같으면 지우고, 다르면 증거 폴더로 옮긴다.
+    rn_ev="$RUN/readonly-$node"
+    read_head
+    rn_head0="$REPO_HEAD"
+    fingerprint_input "$REPO_HEAD_OUT" >"$rn_ev.before.input"
+    before="$(git hash-object --stdin <"$rn_ev.before.input")"
+    rn_tree0="$(worktree_tree)"
     run_agent "$@"
     # 에이전트가 끝난 뒤 HEAD를 한 번 읽어 지문 비교와 HEAD 감시에 같이 쓴다.
     read_head
-    fp_now "$REPO_HEAD_OUT"
+    fingerprint_input "$REPO_HEAD_OUT" >"$rn_ev.after.input"
+    FP="$(git hash-object --stdin <"$rn_ev.after.input")"
+    FP_CACHE="$FP" FP_CACHE_HEAD="$REPO_HEAD_OUT"
     # remote_ci 도중 깨끗한 작업 트리에 base 병합 커밋 하나만 더해진 것은 remote_ci가 sync_base로 넘긴다(#508).
-    [[ "$FP" == "$before" ]] \
-      || { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; } \
-      || finish invariant_violation "read-only node '$node' changed the working tree: $(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
+    if [[ "$FP" != "$before" ]] && ! { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; }; then
+      rn_tree1="$(worktree_tree)"
+      rn_dir="$RUN/readonly-violation-$node"
+      rm -rf "$rn_dir"
+      mkdir -p "$rn_dir"
+      mv "$rn_ev.before.input" "$rn_dir/before.input"
+      mv "$rn_ev.after.input" "$rn_dir/after.input"
+      printf '%s\n' "$before" >"$rn_dir/before.fingerprint"
+      printf '%s\n' "$FP" >"$rn_dir/after.fingerprint"
+      printf 'before %s\nafter %s\n' "$rn_head0" "$REPO_HEAD" >"$rn_dir/head"
+      printf 'before %s\nafter %s\n' "$rn_tree0" "$rn_tree1" >"$rn_dir/tree"
+      git -c core.quotepath=false -C "$REPO" diff --name-status "$rn_tree0" "$rn_tree1" >"$rn_dir/changes" 2>&1 || true
+      rn_changed="$(head -n 10 "$rn_dir/changes" | tr '\t' ' ' | paste -sd ';' -)"
+      finish invariant_violation "read-only node '$node' changed the working tree: ${rn_changed:-no file differs from the start tree}; see $rn_dir. Remove those changes before starting again"
+    fi
+    rm -f "$rn_ev.before.input" "$rn_ev.after.input"
     guard_head "$node" "$REPO_HEAD" "$rn_head"
   fi
 }
@@ -7255,7 +7357,11 @@ Return a concise summary of the regression evidence and the commands you ran.
 $(brief_context)"
         rg_paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$rg_before" "$(worktree_tree)")"
         checkpoint regression
-        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0)))' --arg rg_p "$rg_paths"
+        # fix의 무변경 판정 기준(#1247): fix가 처음 시작하는 트리. resume으로 fix를 다시 돌아도 이 값과 비교한다.
+        fp_invalidate
+        fp_now
+        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0))) | .fix_start_fingerprint = $rg_fp' \
+          --arg rg_p "$rg_paths" --arg rg_fp "$FP"
         ;;
       fix)
         local before_fix denied
@@ -7292,15 +7398,20 @@ $(brief_context)"
           go fix ""
           continue
         fi
-        local fx_cause fx_gap
+        local fx_cause fx_gap fx_start fx_checks
         fx_cause="$(jq -r '.cause_location // "production"' "$RUN/brief.json" 2>/dev/null || true)"
-        fp_now
-        before_fix="$FP"
+        state_vars 'fx_start=(.fix_start_fingerprint // "")' 'fx_checks=((.checks // []) | join(" ; "))'
+        if [[ -n "$fx_start" ]]; then
+          before_fix="$fx_start"
+        else
+          fp_now
+          before_fix="$FP"
+        fi
         run_node fix fix "$CONTEXT
 
 You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.$([[ "$fx_cause" != tests ]] || printf '%s' "
 The approved brief puts the cause in the tests: when the regression node's change already removed it, you do not need to change production code. Do not weaken the regression verification.")
-Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
+Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $fx_checks
 $FULL_REGRESSION_RULE
 Return JSON matching the schema: summary is a concise summary of the cause, the changed areas, and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
@@ -7316,7 +7427,7 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
               else "" end')"
           if [[ "$fx_cause" == tests && -z "$fx_gap" ]]; then
             log "fix skipped: cause fixed in regression ($(state '.regression_paths | join(", ")'))"
-            go fix "" '.fix_skipped = "cause fixed in regression"'
+            go fix "" '.fix_skipped = "cause fixed in regression" | del(.fix_start_fingerprint)'
             continue
           fi
           [[ "$fx_cause" == tests ]] || fx_gap="the brief does not put the cause in tests"
@@ -7324,7 +7435,7 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
           finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause ($fx_gap)"
         fi
         checkpoint fix
-        go fix ""
+        go fix "" 'del(.fix_start_fingerprint)'
         ;;
       plan) release_plan ;;
       prepare) release_prepare ;;
@@ -8420,7 +8531,7 @@ case "$CMD" in
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
-        | .process = {pid: $pr_p, pgid: $pr_g, lstart: $pr_l}
+        | .process = ({pid: $pr_p, pgid: $pr_g, lstart: $pr_l} + '"$JQ_PROCESS_SESSION"')
         | if $rissue == null then . else .request_issue = $rissue end
         | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE.tmp.$$"
     # 시작 상태도 임시 파일에 쓰고 비어 있지 않을 때만 옮긴다(#1178). 위 jq는 객체 리터럴 하나만 낸다.
@@ -9040,7 +9151,7 @@ if [[ "$CMD" == start ]]; then
   GO_NODE="$GRAPH_ENTRY"
 else
   # 대기 중 끊긴 런의 사용량 한도 대기 기록(#781)은 이어 가는 러너가 같은 노드를 다시 돌리므로 지운다.
-  state_set '.status = "running" | .process = {pid: $p, pgid: $g, lstart: $l} | del(.limit_wait)' --argjson p "$$" \
+  state_set '.status = "running" | .process = ({pid: $p, pgid: $g, lstart: $l} + '"$JQ_PROCESS_SESSION"') | del(.limit_wait)' --argjson p "$$" \
     --argjson g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(proc_lstart $$)"
   rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.

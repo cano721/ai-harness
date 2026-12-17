@@ -972,6 +972,14 @@ mv "$DUE_DATA/health.tmp" "$DUE_DATA/health.json"
 run_due 24
 assert_eq "4" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "running backfill is not duplicated"
 find "$DUE_DATA/.backfill-due.lock" -depth -delete
+# 수집 레인 lock(#1252)을 다른 수집이 쥐고 있으면 회차는 돌되 두 번째 수집은 띄우지 않는다.
+mkdir -p "$DUE_DATA/.backfill-collect.lock"
+printf '%s\n' "$$" >"$DUE_DATA/.backfill-collect.lock/pid"
+run_due 24
+assert_eq "4" "$(jq -r '.components.backfill.success_count' "$DUE_DATA/health.json")" "a held collect lock is not duplicated"
+assert_eq "1" "$(( $(date +%s) - $(cat "$DUE_DATA/.auto-tick-at") < 60 ))" "the round still runs while another collection holds the collect lock"
+assert_file "$DUE_DATA/.backfill-collect.lock/pid"
+find "$DUE_DATA/.backfill-collect.lock" -depth -delete
 assert_contains "$(<"$ROOT/scripts/session-start.sh")" "backfill-due.sh" "SessionStart schedules backfill"
 pass "scheduled background backfill"
 
@@ -1353,5 +1361,99 @@ HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --export "$TEST_TMP/ru
 RUNS_IMPORT_STATS="$(HARNESS_METRICS_DIR="$RUNS_DATA" "$ROOT/scripts/stats.sh" --import "$TEST_TMP/runs-export.json")" || fail "import with runner runs exits 0"
 case "$RUNS_IMPORT_STATS" in *"## 러너 런"*) fail "import report has no runner run section" ;; esac
 pass "stats import leaves out runner runs"
+
+# #1252 바뀌지 않은 세션 묶음 판정: 변경 없는 재수집이 띄우는 외부 프로세스 수는 세션 수 N에 비례하지 않는다.
+# 색인(.backfill-index)이 있어도 transcript·서브에이전트 갱신, 추출기·이벤트 버전 변경, 오래된 이벤트, rollup 뒤 갱신은 다시 추출한다.
+# PATH 앞에 호출 수를 세는 래퍼를 두고 scripts 사본으로 돌린다(사본의 추출기·lib.sh를 바꿔 무효화를 재현한다).
+IDX_WRAP="$TEST_TMP/idx-wrap"
+IDX_CALLS="$TEST_TMP/idx-calls"
+mkdir -p "$IDX_WRAP"
+for idx_cmd in stat jq basename sed find awk date mkdir cat shasum; do
+  idx_real="$(command -v "$idx_cmd")" || continue
+  printf '#!/bin/sh\necho %s >>"%s"\nexec "%s" "$@"\n' "$idx_cmd" "$IDX_CALLS" "$idx_real" >"$IDX_WRAP/$idx_cmd"
+  chmod +x "$IDX_WRAP/$idx_cmd"
+done
+IDX_ROOT="$TEST_TMP/idx-plugin"
+mkdir -p "$IDX_ROOT"
+cp -R "$ROOT/scripts" "$IDX_ROOT/"
+idx_setup() { # $1=이름 $2=Claude transcript 수 — 첫 세션부터 3개마다 서브에이전트, Codex rollout 2개
+  local base="$TEST_TMP/idx-$1" i sid
+  mkdir -p "$base/claude/project" "$base/codex/2026/07/29" "$base/data"
+  for i in $(seq 1 "$2"); do
+    sid="$(printf 'c4000000-0000-4000-8000-%012d' "$i")"
+    cp "$CLAUDE_FIXTURE" "$base/claude/project/$sid.jsonl"
+    if (( i % 3 == 1 )); then
+      mkdir -p "$base/claude/project/$sid/subagents"
+      printf '%s\n' '{"type":"assistant","isSidechain":true,"message":{"id":"s1","model":"claude-test-model","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"x"}]}}' \
+        >"$base/claude/project/$sid/subagents/agent-s1.jsonl"
+    fi
+  done
+  for i in 1 2; do
+    cp "$CODEX_FIXTURE" "$base/codex/2026/07/29/rollout-2026-07-29T12-00-0$i-d4000000-0000-4000-8000-00000000000$i.jsonl"
+  done
+}
+idx_bf() { # $1=이름 — scripts 사본으로 수집, 출력 마지막 줄
+  local base="$TEST_TMP/idx-$1"
+  HARNESS_METRICS_DIR="$base/data" HARNESS_CLAUDE_PROJECTS_DIR="$base/claude" HARNESS_CODEX_SESSIONS_DIR="$base/codex" \
+    "$IDX_ROOT/scripts/backfill.sh" 2>/dev/null | tail -n 1
+}
+idx_counted() { # $1=이름 — 호출 수를 세며 수집, 출력은 IDX_OUT
+  : >"$IDX_CALLS"
+  IDX_OUT="$(PATH="$IDX_WRAP:$PATH" idx_bf "$1")"
+}
+idx_setup small 2
+idx_setup large 20
+for idx_name in small large; do idx_bf "$idx_name" >/dev/null; idx_bf "$idx_name" >/dev/null; done
+idx_counted small
+IDX_SMALL_OUT="$IDX_OUT"
+IDX_SMALL_CALLS="$(sort "$IDX_CALLS" | uniq -c | awk '{print $2"="$1}' | paste -sd ' ' -)"
+idx_counted large
+IDX_LARGE_OUT="$IDX_OUT"
+IDX_LARGE_CALLS="$(sort "$IDX_CALLS" | uniq -c | awk '{print $2"="$1}' | paste -sd ' ' -)"
+assert_contains "$IDX_SMALL_OUT" "처리 0, 스킵 4, 실패 0, 큐 0, 큐 유지 4," "unchanged small set is skipped as a batch"
+assert_contains "$IDX_LARGE_OUT" "처리 0, 스킵 22, 실패 0, 큐 0, 큐 유지 22," "unchanged large set is skipped as a batch"
+assert_eq "$IDX_SMALL_CALLS" "$IDX_LARGE_CALLS" "process count of an unchanged re-collect does not grow with the session count"
+assert_file "$TEST_TMP/idx-large/data/.backfill-index"
+pass "unchanged sessions are judged in one batch"
+
+IDX_L="$TEST_TMP/idx-large"
+IDX_T1="$IDX_L/claude/project/c4000000-0000-4000-8000-000000000001.jsonl"
+jq -cn '{type:"user",uuid:"u9",cwd:"/tmp/service",timestamp:"2026-08-10T00:00:00Z",message:{content:"갱신"}}' >>"$IDX_T1"
+assert_contains "$(idx_bf large)" "처리 1, 스킵 21," "an updated transcript is re-extracted with an index present"
+idx_bf large >/dev/null
+IDX_AGENT_DIR="$IDX_L/claude/project/c4000000-0000-4000-8000-000000000002/subagents"
+mkdir -p "$IDX_AGENT_DIR"
+cp "$IDX_L/claude/project/c4000000-0000-4000-8000-000000000001/subagents/agent-s1.jsonl" "$IDX_AGENT_DIR/agent-s9.jsonl"
+touch -t 203001010000 "$IDX_AGENT_DIR/agent-s9.jsonl"
+assert_contains "$(idx_bf large)" "처리 1, 스킵 21," "an updated subagent transcript is re-extracted with an index present"
+assert_eq "1" "$(jq -r 'select(.kind=="session") | .agents' "$IDX_L/data/events/claude-c4000000-0000-4000-8000-000000000002.jsonl")" "the re-extracted event counts the new subagent"
+rm -rf "$IDX_AGENT_DIR"
+idx_bf large >/dev/null
+idx_bf large >/dev/null
+IDX_CODEX_EV="$IDX_L/data/events/codex-2026-07-29T12-00-01-d4000000-0000-4000-8000-000000000001.jsonl"
+cp "$ROOT/tests/fixtures/stale-codex-event.jsonl" "$IDX_CODEX_EV"
+assert_contains "$(idx_bf large)" "처리 1, 스킵 21," "a stale-version event is re-extracted with an index present"
+assert_eq "4" "$(jq -r 'select(.kind=="session") | .v' "$IDX_CODEX_EV")" "the stale event is rewritten at the current version"
+idx_bf large >/dev/null
+IDX_T4="c4000000-0000-4000-8000-000000000004.jsonl"
+mkdir -p "$IDX_L/data/rollups"
+mv "$IDX_L/data/events/claude-$IDX_T4" "$IDX_L/data/rollups/claude-$IDX_T4"
+rm -f "$IDX_L/data/.enqueued/claude-$IDX_T4"
+idx_bf large >/dev/null
+assert_contains "$(idx_bf large)" "처리 0, 스킵 22, 실패 0, 큐 0, 큐 유지 21," "a rolled-up session stays skipped from the index"
+assert_not_file "$IDX_L/data/events/claude-$IDX_T4"
+jq -cn '{type:"user",uuid:"u9",cwd:"/tmp/service",timestamp:"2026-08-10T00:00:00Z",message:{content:"재개"}}' >>"$IDX_L/claude/project/$IDX_T4"
+assert_contains "$(idx_bf large)" "처리 1, 스킵 21," "a transcript updated after rollup is re-extracted with an index present"
+assert_file "$IDX_L/data/events/claude-$IDX_T4"
+idx_bf large >/dev/null
+sleep 1
+printf '\n# changed\n' >>"$IDX_ROOT/scripts/extract-claude.jq"
+assert_contains "$(idx_bf large)" "처리 20, 스킵 2," "changed extractor content re-extracts every Claude session with an index present"
+idx_bf large >/dev/null
+sleep 1
+sed 's/^HM_EVENT_VERSION=4$/HM_EVENT_VERSION=5/' "$IDX_ROOT/scripts/lib.sh" >"$IDX_ROOT/scripts/lib.sh.tmp" && mv "$IDX_ROOT/scripts/lib.sh.tmp" "$IDX_ROOT/scripts/lib.sh"
+assert_contains "$(idx_bf large)" "처리 22, 스킵 0," "an event version change re-extracts every session with an index present"
+assert_eq "5" "$(jq -r 'select(.kind=="session") | .v' "$IDX_CODEX_EV")" "the version change rewrites events at the new version"
+pass "an index never hides updated sessions"
 
 finish_tests

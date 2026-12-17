@@ -1,9 +1,11 @@
 {
   "name": "ai-harness",
   "description": "AI 하네스 라이프사이클: hook 자동 수집·누적량 트리거·건강/보관 관리, /metrics 리포트, /harvest 개선 PR.",
-  "version": "0.134.0",
+  "version": "0.137.0",
   "license": "MIT",
   "author": {
     "name": "cano721"
-  }
+  },
+  "hooks": "./mods/runner-pane/hooks.json",
+  "types": "./mods/runner-pane/types.d.ts"
 }

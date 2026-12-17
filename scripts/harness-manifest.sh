@@ -15,7 +15,8 @@ set -euo pipefail
 #     선택이고 상대 경로 배열). reviewer가 경계 밖 영향을 볼 때 읽기 전용으로 조회한다,
 #     framework_traps (#1008) {acknowledged: [{id, reason}]} — 의도된 구성으로 인정한 프레임워크 함정. id는 정의 폴더
 #     (${HM_FRAMEWORK_TRAPS_DIR:-scripts/framework-traps}/*.json)에 있어야 하고 중복 불가, reason은 공백만이 아닌 문자열.
-#     sync plan은 인정된 함정을 제안하지 않고 acknowledged_traps로 사유와 함께 보고한다
+#     sync plan은 인정된 함정을 제안하지 않고 acknowledged_traps로 사유와 함께 보고한다,
+#     skill_rules (#1224) {dir} — 저장소 안 스킬 규칙 문서 폴더(필수 상대 경로, product_repo: 접두어 불가, 필드 생략은 .ai-harness/docs/skill-rules)
 # validate·kind·classify는 형식만 본다. product-repo는 코드 저장소의 기획 저장소 연결(path·policy_glob·branch)을 내고,
 # product_repo.path가 이 PC에 git 저장소로 없으면 경고만 하고 진행한다(#764). 상대 경로는 --root 기준, 링크된 worktree면 메인
 # worktree 루트 기준으로도 찾고 그렇게 찾았을 때만 path 줄이 절대 경로다(#955). code_repos 실재는 보지 않는다.
@@ -25,8 +26,11 @@ set -euo pipefail
 # ux-writing은 rules 한 줄을 같은 형식으로 낸다(필드가 없으면 무출력, 기본값 적용은 소비처 몫). 경고 규칙도 같다.
 # related-repos는 저장소마다 repo<TAB>name<TAB>path 줄과 이어서 contract<TAB>name<TAB>contract_path 줄을 낸다. path는 product-repo와
 # 같은 규칙으로 해석하고, 이 PC에 git 저장소로 없으면 그 저장소는 stdout에 내지 않고 stderr 경고 한 줄 뒤 진행한다(exit 0).
+# skill-rules --skill <name>(#1224)은 <폴더>/<name>.md가 있으면 rules<TAB>repo<TAB><상대 경로> 한 줄, 없으면 무출력(exit 0)이다. 규칙
+# 문서만 둔 저장소에서도 쓰도록 이 명령만 manifest가 없어도 기본 폴더로 찾는다(잘못된 manifest는 다른 명령처럼 exit 1).
+# product(#1224)는 product의 policy_glob·template·issue_key·branch_rule 중 있는 것만 이 순서로 <필드><TAB><값> 줄로 원문 그대로 낸다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
-# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos·framework_traps는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
+# kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos·framework_traps·skill_rules는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
 # validate는 issue_source의 라벨 설정(exclude_labels·priority_labels·state_labels, #777) 형식도 본다 — 규칙은 issue-labels.jq로
 # 이슈 소스 어댑터(issue-source.sh)와 같다.
 # --root를 생략하면 현재 git 저장소 루트(git rev-parse --show-toplevel, 링크된 worktree면 그 worktree 루트)를, git 밖이면 $PWD를 쓴다(#1059).
@@ -34,7 +38,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos> [--root <project-root> (default: git toplevel or current directory)] [--path <relative-path>] [--surface <id> (design-system only)]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product> [--root <project-root> (default: git toplevel or current directory)] [--path <relative-path>] [--surface <id> (design-system only)] [--skill <name> (skill-rules only, required, a-z 0-9 -)]\n' "$0" >&2
   exit 2
 }
 
@@ -166,6 +170,13 @@ def violations:
            | .ux_writing | rules_violations("ux_writing.rules"; $linked)
          end)
        else empty end),
+      (if has("skill_rules") then
+        (if (.skill_rules | type) != "object" or (.skill_rules | has("dir") | not)
+          then "skill_rules: must be an object with dir"
+         elif (.skill_rules.dir | relpath | not) or (.skill_rules.dir | startswith("product_repo:"))
+          then "skill_rules.dir: invalid path \(.skill_rules.dir | tojson) (non-empty relative path, no leading / or .. segment, no product_repo: prefix)"
+         else empty end)
+       else empty end),
       (if has("entrypoints") then
         (if (.entrypoints | type) != "object" then "entrypoints: must be an object {claude}"
          else .entrypoints | to_entries[]
@@ -295,21 +306,30 @@ display_repo_path() { # written resolved
   if [[ "$1" == /* || "$2" == "$root/$1" ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
 }
 
+# 규칙 폴더에 그 스킬의 문서가 있으면 위치를 한 줄로 낸다.
+print_skill_rules() { # dir
+  local file="${1%/}/$skill.md"
+  [[ ! -f "$root/$file" ]] || printf 'rules\trepo\t%s\n' "$file"
+}
+
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product) ;; *) usage ;; esac
 
 root=""
 path=""
 has_path=false
 surface=""
 has_surface=false
+skill=""
+has_skill=false
 while (($#)); do
   case "$1" in
     --root) (($# >= 2)) || usage; root="$2"; shift 2 ;;
     --path) (($# >= 2)) || usage; path="$2"; has_path=true; shift 2 ;;
     --surface) (($# >= 2)) || usage; surface="$2"; has_surface=true; shift 2 ;;
+    --skill) (($# >= 2)) || usage; skill="$2"; has_skill=true; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -325,8 +345,19 @@ fi
 if [[ "$has_surface" == true ]]; then
   [[ "$command_name" == design-system && -n "$surface" ]] || usage
 fi
+if [[ "$command_name" == skill-rules ]]; then
+  # 글자를 늘어놓는다 — a-z 범위는 로케일에 따라 대문자도 맞는다.
+  case "$skill" in ""|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) usage ;; esac
+else
+  [[ "$has_skill" == false ]] || usage
+fi
 
+default_skill_rules_dir=".ai-harness/docs/skill-rules"
 manifest="$root/.ai-harness/harness.json"
+if [[ "$command_name" == skill-rules && ! -e "$manifest" ]]; then
+  print_skill_rules "$default_skill_rules_dir"
+  exit 0
+fi
 [[ -f "$manifest" ]] || {
   printf 'harness manifest not found: %s\n' "$manifest" >&2
   usage
@@ -424,6 +455,12 @@ case "$command_name" in
     else
       printf 'rules\trepo\t%s\n' "$ux_rules"
     fi
+    ;;
+  skill-rules)
+    print_skill_rules "$(jq -r --arg d "$default_skill_rules_dir" '.skill_rules.dir // $d' "$manifest")"
+    ;;
+  product)
+    jq -r '.product // empty | ("policy_glob", "template", "issue_key", "branch_rule") as $f | select(has($f)) | "\($f)\t\(.[$f])"' "$manifest"
     ;;
   related-repos)
     rr_lines="$(jq -r '(.related_repos // [])[] | "repo\t\(.name)\t\(.path)", ((.contract_paths // [])[] | "contract\t\(.)")' "$manifest")"

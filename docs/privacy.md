@@ -38,7 +38,7 @@ ai-harness 보드의 '내 일정' 화면이 무엇을 읽고 어디에 두는지
 | 파일 | 내용 |
 |---|---|
 | `~/.ai-harness/account-switch.json` | 켜기 여부, 기본·보조 계정의 이메일(없으면 Orca 라벨), 임계값. Orca 계정 ID는 저장하지 않습니다(권한 600) |
-| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들, 지난 실행의 현재 계정 ID(직접 전환 감지용)와 직접 전환을 감지한 시각, 기본 계정의 마지막 리셋 시각, 옮긴 위임 세션 기록(`bg_moves`: 런 id·새 세션 id·세션 이름·작업 폴더, 최근 50개)(권한 600) |
+| `~/.ai-harness/account-switch/state.json` | 마지막 전환 시각, 미루기 시작 시각, 전환 id, 재개 대상(전환 때 작업 중이던 세션)과 재개를 보낸 Orca 터미널 핸들, 지난 실행의 현재 계정 ID(직접 전환 감지용)와 직접 전환을 감지한 시각, 기본 계정의 마지막 리셋 시각, 마지막으로 계정을 선택한 시각, 계정 ID별 한도 오류 시각과 리셋 시각(`limit_hits`, 오류 원문은 남기지 않습니다), 계정 ID별 사용량을 못 읽기 시작한 시각(`unknown_since`)과 후보에서 뺀 시각·사유·계정 폴더(`excluded`), 옮긴 위임 세션 기록(`bg_moves`: 런 id·새 세션 id·세션 이름·작업 폴더·시각, 최근 50개. 옮기는 중이거나 다시 옮길 런은 원래 세션 id·옛 계정과 옮겨 갈 계정의 폴더·런 상태 표시(상태와 러너 pid·시작 시각 또는 멈춘 시각·사유)도), 옮기지 못한 사유(`bg_skips`: 런 id별 사유. 옮기거나 런 폴더가 없어지면 지움)(권한 600) |
 | `~/.ai-harness/account-switch/history.jsonl` | 최근 전환·재개·건너뜀 이력(최대 200줄). 계정은 라벨, 라벨이 없으면 이메일 앞부분을 가린 형태(`a***@example.com`)로만 남깁니다. 위임 세션을 옮기면 세션 이름·런 id·멈춘 노드·새 세션 id도 남깁니다 |
 | `~/.ai-harness/account-switch/owner-watch.json` | 확인 창 감시의 처리 기록(전환 id·터미널 핸들별 결과·시도 횟수). 처리에 실패한 터미널은 첫 실패와 마지막 시도 때 화면 끝부분(마지막 20줄, 최대 2000자)을 남깁니다 — 대화 내용이 섞일 수 있어 보드에는 보이지 않습니다(권한 600) |
 | `~/.claude/settings.json`, 계정 폴더마다 `settings.json` | '다른 계정 세션' 확인 창 끄기를 켰을 때만 `env`에 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1"` 하나를 넣습니다. 다른 키와 형식은 그대로 두고, 끄면 이 키만 지웁니다 |
@@ -63,8 +63,9 @@ Orca 없이 자체 계정 제공자(`scripts/account-local.sh install`)를 쓰�
 | `~/.ai-harness/account-pin.json` | 켜기 여부, 규칙(폴더 실경로와 계정 이메일, 없으면 라벨). 계정 ID는 저장하지 않습니다(권한 600) |
 | `~/.ai-harness/account-pin/homes.tsv` | shim이 읽는 캐시: 풀린 규칙의 폴더와 계정 폴더 경로(권한 600). 끄면 지웁니다 |
 | `~/.ai-harness/account-pin/groups.tsv` | shim이 읽는 캐시: 계정 묶음 규칙의 폴더와 구성원 계정 폴더 경로(권한 600). 끄면 지웁니다 |
-| `~/.ai-harness/account-pin/fallback.tsv` | shim이 읽는 캐시: 묶음에서 고를 계정이 없어 기본 계정으로 넣은 규칙 폴더(권한 600). 끄면 지웁니다 |
-| `~/.ai-harness/account-pin/outside.json` | 활성 계정이 묶음 밖으로 직접 바뀐 것을 자동 전환기가 감지한 기록: 계정 라벨(없으면 앞부분을 가린 이메일)과 시각(권한 600). 묶음 안으로 돌아오거나 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/fallback.tsv` | shim이 읽는 캐시: 묶음에서 사용량 기준으로 고를 계정이 없어 대체 계정으로 넣은 규칙 폴더(권한 600). 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/blocked.tsv` | shim이 읽는 캐시: 규칙 계정을 쓸 수 없는(찾지 못함·다시 로그인 필요) 규칙 폴더와 그 상태(권한 600). shim은 이 폴더에서 claude를 실행하지 않습니다. 규칙이 풀리거나 끄면 지웁니다 |
+| `~/.ai-harness/account-pin/outside.json` | 안내 기록(권한 600). 쓸 수 없는 고정 규칙이 있으면 `kind: "unusable"`과 그 규칙 폴더·시각, 그 밖에는 활성 계정이 묶음 밖으로 직접 바뀐 것을 자동 전환기가 감지한 계정 라벨(없으면 앞부분을 가린 이메일)과 시각. 규칙이 풀리거나 묶음 안으로 돌아오거나 끄면 지웁니다 |
 | `~/.ai-harness/account-pin/rc.state` | 덧붙인 셸 rc 경로와 구분 개행·새로 만든 rc 여부(제거 때 되돌리는 용도) |
 
 ## 보내는 곳

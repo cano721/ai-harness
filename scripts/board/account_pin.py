@@ -9,21 +9,27 @@
 - 묶음 규칙(#1054): "switch"는 자동 전환 설정의 primary + secondaries(자동 전환을 꺼 둬도 설정값을 읽는다), 목록은 첫 계정이 primary,
   나머지가 secondaries다. 임계값은 자동 전환 설정의 switch_at·secondary_max(비었으면 GROUP_DEFAULT_PCT)다. 고르는 순서:
   활성 계정이 구성원이고 다시 로그인할 필요가 없으면 그 계정 → 사용량을 알고 switch_at 미만인 primary → 사용량을 알고 secondary_max 미만인
-  첫 secondary → 없으면 primary(status fallback, 경고). primary나 그 폴더가 없으면 missing이라 건너뛴다.
+  첫 secondary → 없으면 다시 로그인할 필요가 없는 primary, 그다음 그런 첫 secondary(사용량을 몰라도 됨, status fallback, 경고).
+  primary가 비었거나 그 폴더가 없으면 secondary만 본다. 로그인된 구성원이 없으면 needs_sign_in(찾은 구성원 중 다시 로그인할 계정이 있으면)
+  또는 missing이다(#1236).
 - 캐시: 같은 폴더의 account-pin/homes.tsv(600) `규칙 폴더<TAB>계정 폴더` 줄. shim(scripts/account-pin.sh가 쓰는 /bin/sh 스크립트)이
   실행마다 외부 CLI 없이 읽는다. 켜져 있고, 계정을 찾았고, 다시 로그인할 필요가 없고, 계정 폴더가 있는 규칙만 넣는다. 꺼져 있으면 지운다.
   묶음 규칙은 고른 계정 폴더로 풀어 같은 형식으로 넣는다(옛 shim도 읽는다). groups.tsv(600)는 묶음 구성원 `규칙 폴더<TAB>계정 폴더` 줄,
-  fallback.tsv(600)는 고를 계정이 없어 primary로 넣은 규칙 폴더 줄이다. 끄면 셋과 outside.json을 함께 지운다.
+  fallback.tsv(600)는 사용량 기준으로 고를 계정이 없어 대체 계정으로 넣은 규칙 폴더 줄이다. blocked.tsv(600)는 쓸 수 없는(missing·needs_sign_in)
+  규칙 `규칙 폴더<TAB>상태` 줄이다 — shim은 이 규칙에 걸린 폴더에서 활성 계정으로 실행하지 않고 거부한다(#1236). 계정 목록을 읽지 못한(unknown)
+  때는 캐시를 다시 쓰지 않는다. 끄면 넷과 outside.json을 함께 지운다.
   다시 쓰는 때: 보드 저장, 보드 GET(내용이 바뀐 경우만), 자동 전환 실행기(account_switch._run_locked, 활성 계정을 넘긴다), `account_pin.py resolve`.
-- outside.json(600, {to, at}): 자동 전환기가 활성 계정이 켜진 묶음 밖으로 직접 바뀐 것을 감지하면 쓰고, 묶음 안으로 돌아오면 지운다.
-  보드(view의 outside)와 session-start.sh가 안내에 쓴다.
+- outside.json(600): 쓸 수 없는 규칙이 있으면 write_cache가 {kind: "unusable", paths, at}로 쓰고, 모두 풀리면 지운다. 그 밖에는 {to, at}(kind 없음):
+  자동 전환기가 활성 계정이 켜진 묶음 밖으로 직접 바뀐 것을 감지하면 쓰고, 묶음 안으로 돌아오면 지운다. unusable이 우선이다 — note_active는 그
+  기록을 지우거나 덮지 않는다. 보드(view의 outside)와 session-start.sh가 안내에 쓴다.
 - 규칙 판정(match)은 shim과 같다: 후보 경로(지금 폴더, git 저장소면 원본 저장소 기준 경로)가 규칙 폴더와 같거나 그 아래면 걸리고,
-  가장 긴 규칙 폴더가 이긴다. 자동 전환의 재개 제외(account_switch.resume)도 이 판정을 쓴다.
+  가장 긴 규칙 폴더가 이긴다. macOS(또는 HM_ACCOUNT_PIN_CASEFOLD=1)에서는 ASCII 대소문자를 가리지 않는다(0이면 가린다).
+  자동 전환의 재개 제외(account_switch.resume)도 이 판정을 쓴다.
 - 설치·제거(shim·셸 rc 블록)는 scripts/account-pin.sh가 한다. 보드의 켜기·끄기가 그 스크립트를 부른다.
 
 CLI: account_pin.py resolve | enable | disable — 캐시를 다시 쓰고(enable·disable은 enabled도 바꿈) 규칙 상태 JSON을 낸다.
 러너의 한도 계정 재시도는 account_switch.py homes --pin-path <경로>로 group_homes를 거친다.
-테스트 이음매: HM_ACCOUNT_PIN_SHELL(보드 경고용 `type claude`를 확인할 셸, 기본 $SHELL).
+테스트 이음매: HM_ACCOUNT_PIN_SHELL(보드 경고용 `type claude`를 확인할 셸, 기본 $SHELL), HM_ACCOUNT_PIN_CASEFOLD(1·0, 경로 대소문자 접기).
 """
 import json
 import os
@@ -42,6 +48,8 @@ MAX_RULES = 50
 MAX_GROUP = 1 + account_switch.MAX_SECONDARIES
 GROUP_DEFAULT_PCT = {"switch_at": 90, "secondary_max": 90}  # 자동 전환 설정에 임계값이 없을 때
 CACHED = ("ok", "fallback")  # homes.tsv에 들어가는 규칙 상태
+BLOCKED = ("missing", "needs_sign_in")  # blocked.tsv에 들어가는 규칙 상태 — shim이 실행을 거부한다
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 SHIM_MARK = "ai-harness account-pin claude shim"
 _UNSET = object()
 
@@ -68,6 +76,10 @@ def groups_path(d=None):
 
 def fallback_path(d=None):
     return os.path.join(pin_dir(d), "fallback.tsv")
+
+
+def blocked_path(d=None):
+    return os.path.join(pin_dir(d), "blocked.tsv")
 
 
 def outside_path(d=None):
@@ -114,6 +126,13 @@ def is_group(r):
     return "accounts" in r
 
 
+def _fold(path):
+    """규칙 경로 비교용 — macOS(대소문자 구분 없는 파일 시스템) 또는 HM_ACCOUNT_PIN_CASEFOLD=1이면 ASCII만 소문자로, 0이면 그대로."""
+    v = os.environ.get("HM_ACCOUNT_PIN_CASEFOLD")
+    on = v == "1" if v in ("0", "1") else sys.platform == "darwin"
+    return path.translate(_ASCII_LOWER) if on else path
+
+
 def _bad(s):
     return any(c in s for c in "\t\n\r")
 
@@ -142,9 +161,10 @@ def validate(raw):
         real = os.path.realpath(path)
         if real == "/" or _bad(real):
             return None, {"field": "path", "index": i, "message": "이 폴더에는 계정을 고정할 수 없습니다."}
-        if real in seen:
-            return None, {"field": "path", "index": i, "message": f"같은 폴더를 두 번 고정할 수 없습니다: {real} (규칙 {seen[real] + 1})"}
-        seen[real] = i
+        key = _fold(real)
+        if key in seen:
+            return None, {"field": "path", "index": i, "message": f"같은 폴더를 두 번 고정할 수 없습니다: {real} (규칙 {seen[key] + 1})"}
+        seen[key] = i
         if "accounts" in r:
             if "account" in r:
                 return None, {"field": "accounts", "index": i, "message": "계정 하나(account)와 계정 묶음(accounts)을 함께 둘 수 없습니다."}
@@ -235,24 +255,26 @@ def _resolve_group(r, accounts, active, settings):
         found.append(a if ok else None)
     row["member_homes"] = [os.path.realpath(a["home"]) for a in found if a]
     row["member_ids"] = [a["id"] for a in found if a]
-    primary = found[0] if names and names[0] and found else None
-    if not primary:
-        row["status"] = "missing"
+    has_primary = bool(names and names[0])
+    primary = found[0] if has_primary and found else None
+    secs = [a for a in (found[1:] if has_primary else found) if a]
+    signed_in = [a for a in [primary, *secs] if a and not a.get("needs_sign_in")]
+    if not signed_in:
+        row["status"] = "needs_sign_in" if any(a for a in found) else "missing"
         return row
-    secs = [a for a in found[1:] if a]
 
     def under(a, key):
-        return account_switch._known(a) and not a.get("needs_sign_in") and a["usage"] < _pct(settings, key)
+        return bool(a) and account_switch._known(a) and not a.get("needs_sign_in") and a["usage"] < _pct(settings, key)
 
-    act = next((a for a in [primary, *secs] if a["id"] == active), None) if active else None
-    if act and not act.get("needs_sign_in"):
+    act = next((a for a in signed_in if a["id"] == active), None) if active else None
+    if act:
         pick, why = act, "active"
     elif under(primary, "switch_at"):
         pick, why = primary, "primary"
     else:
         pick = next((a for a in secs if under(a, "secondary_max")), None)
         why = "switch" if pick else "fallback"
-        pick = pick or primary
+        pick = pick or signed_in[0]
     row.update(status="fallback" if why == "fallback" else "ok", home=os.path.realpath(pick["home"]),
                chosen=pick["name"], pick=why)
     return row
@@ -289,18 +311,38 @@ def _write_private(path, body):
 
 
 def cached_rows(rows):
-    """shim 캐시(homes.tsv)에 들어가는 규칙: 풀렸거나(ok) 묶음에서 primary로 넣은(fallback) 규칙."""
+    """shim 캐시(homes.tsv)에 들어가는 규칙: 풀렸거나(ok) 묶음에서 대체 계정으로 넣은(fallback) 규칙."""
     return [r for r in rows if r["status"] in CACHED and r.get("home") and not _bad(r["path"]) and not _bad(r["home"])]
 
 
+def blocked_rows(rows):
+    """blocked.tsv에 들어가는 규칙: 계정 목록을 읽었는데 규칙 계정(묶음이면 구성원 전부)을 쓸 수 없는(missing·needs_sign_in) 규칙."""
+    return [r for r in rows if r["status"] in BLOCKED and not _bad(r["path"])]
+
+
+def _note_unusable(blocked, d=None):
+    """쓸 수 없는 규칙이 있으면 outside.json을 {kind: unusable, paths, at}로 쓰고(같은 폴더 목록이면 그대로), 없으면 unusable 기록만 지운다."""
+    cur = account_switch._read_json(outside_path(d))
+    unusable = isinstance(cur, dict) and cur.get("kind") == "unusable"
+    paths = [r["path"] for r in blocked]
+    if paths:
+        if not (unusable and cur.get("paths") == paths):
+            account_switch._write_json(outside_path(d), {"kind": "unusable", "paths": paths, "at": account_switch.utc()})
+    elif unusable:
+        _write_private(outside_path(d), None)
+
+
 def write_cache(cfg, rows, d=None):
-    """켜져 있으면 풀린 규칙을 homes.tsv에, 묶음 구성원을 groups.tsv에, 경고 대상을 fallback.tsv에 쓰고(내용이 같으면 쓰지 않음),
-    꺼져 있으면 셋과 outside.json을 지운다. homes.tsv를 바꿨으면 True."""
+    """켜져 있으면 풀린 규칙을 homes.tsv에, 묶음 구성원을 groups.tsv에, 경고 대상을 fallback.tsv에, 쓸 수 없는 규칙을 blocked.tsv에 쓰고
+    (내용이 같으면 쓰지 않음) outside.json의 unusable 기록을 맞춘다. 꺼져 있으면 넷과 outside.json을 지운다. homes.tsv를 바꿨으면 True."""
     if not cfg.get("enabled"):
         changed = _write_private(cache_path(d), None)
-        for p in (groups_path(d), fallback_path(d), outside_path(d)):
+        for p in (groups_path(d), fallback_path(d), blocked_path(d), outside_path(d)):
             _write_private(p, None)
         return changed
+    blocked = sorted(blocked_rows(rows), key=lambda r: r["path"])
+    _write_private(blocked_path(d), "".join(f"{r['path']}\t{r['status']}\n" for r in blocked) or None)
+    _note_unusable(blocked, d)
     rows = sorted(cached_rows(rows), key=lambda r: r["path"])
     body = "".join(f"{r['path']}\t{r['home']}\n" for r in rows)
     groups = "".join(f"{r['path']}\t{h}\n" for r in rows if is_group(r) for h in r.get("member_homes") or [] if not _bad(h))
@@ -323,7 +365,11 @@ def refresh_cache(accounts, d=None, active=None):
 
 def note_active(rows, accounts, active, manual, d=None):
     """활성 계정이 켜진 묶음 규칙의 구성원인지 본다(#1054). 구성원이면(또는 묶음 규칙이 없으면) outside.json을 지우고,
-    직접 전환(manual)으로 묶음 밖이 됐으면 outside.json({to, at})을 쓰고 표시 이름을 돌려준다. 아니면 None."""
+    직접 전환(manual)으로 묶음 밖이 됐으면 outside.json({to, at})을 쓰고 표시 이름을 돌려준다. 아니면 None.
+    outside.json이 쓸 수 없는 규칙 기록(kind unusable)이면 지우거나 덮지 않는다 — 그 기록은 write_cache가 맞춘다(#1236)."""
+    cur = account_switch._read_json(outside_path(d))
+    if isinstance(cur, dict) and cur.get("kind") == "unusable":
+        return None
     groups = [r for r in rows if is_group(r) and r["status"] in CACHED]
     if not groups or not isinstance(active, str) or any(active in r.get("member_ids") or [] for r in groups):
         if os.path.exists(outside_path(d)):
@@ -338,22 +384,34 @@ def note_active(rows, accounts, active, manual, d=None):
 
 
 def outside(d=None):
-    """outside.json의 {to, at}, 없거나 깨졌으면 None."""
+    """outside.json의 {to, at}(묶음 밖 경고) 또는 {kind: "unusable", paths, at}(쓸 수 없는 고정 계정), 없거나 깨졌으면 None."""
     v = account_switch._read_json(outside_path(d))
-    return {"to": v.get("to"), "at": v.get("at")} if isinstance(v, dict) else None
+    if not isinstance(v, dict):
+        return None
+    if v.get("kind") == "unusable":
+        paths = v.get("paths")
+        return {"kind": "unusable", "paths": [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else [], "at": v.get("at")}
+    return {"to": v.get("to"), "at": v.get("at")}
 
 
 def group_homes(paths, accounts, active, d=None):
-    """경로(들)가 켜진 묶음 규칙에 걸리면 구성원 [{name, home, needs_sign_in, usage, chosen}](묶음 순서), 아니면 None.
-    판정은 shim과 같다 — 캐시에 들어가는 규칙 중 가장 긴 폴더. 러너의 한도 계정 재시도가 쓴다(account_switch.homes)."""
+    """경로(들)가 켜진 고정 규칙에 걸리면 그 규칙이 허락하는 계정 [{name, home, needs_sign_in, usage, chosen}], 규칙이 없으면 None.
+    단일 규칙은 그 계정 하나(chosen: true), 묶음 규칙은 구성원(묶음 순서), 쓸 수 없는(missing·needs_sign_in) 규칙은 []다(#1236).
+    판정은 shim과 같다 — homes.tsv·blocked.tsv에 들어가는 규칙 중 가장 긴 폴더. 러너의 한도 계정 재시도·issue-auto·auto-merge가
+    쓴다(account_switch.homes --pin-path)."""
     cfg = load(d)
     if not cfg["enabled"]:
         return None
-    rows = cached_rows(resolve(cfg, accounts, active, d=d))
+    rows = resolve(cfg, accounts, active, d=d)
     cands = [c for p in paths for c in candidates(p)]
-    rule = match(rows, cands)
-    if not rule or not is_group(rule):
+    rule = match(cached_rows(rows) + blocked_rows(rows), cands)
+    if not rule:
         return None
+    if rule["status"] not in CACHED:
+        return []
+    if not is_group(rule):
+        a = account_switch.find_account(accounts, rule["account"])
+        return [{"name": a["name"], "home": a.get("home"), "needs_sign_in": a["needs_sign_in"], "usage": a["usage"], "chosen": True}]
     out = []
     for m in rule["members"]:
         a = account_switch.find_account(accounts, m["name"]) if m["found"] else None
@@ -385,9 +443,11 @@ def candidates(cwd):
 def match(rows, cands):
     """후보 경로 중 하나가 규칙 폴더와 같거나 그 아래인 규칙 중 가장 긴 것, 없으면 None. 순수 함수."""
     best = None
+    folded = [_fold(c) for c in cands]
     for r in rows:
         p = r["path"]
-        if any(c == p or c.startswith(p + "/") for c in cands) and (best is None or len(p) > len(best["path"])):
+        fp = _fold(p)
+        if any(c == fp or c.startswith(fp + "/") for c in folded) and (best is None or len(p) > len(best["path"])):
             best = r
     return best
 

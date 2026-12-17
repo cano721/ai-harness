@@ -80,6 +80,8 @@ usage:
       [--first-pass pass|revised]   # 독립 검토에서 모든 개선안이 1회차에 통과했는지(자동 병합 판정에 쓴다)
   harvest-queue.sh give-up --project <project> --batch-id <id> --fails <n> [--reason <text>] [--outcome gave_up|left_for_user]
                                           # 자동 harvest가 포기하거나 사람에게 넘긴 batch를 풀고 이력에 그 outcome(기본 gave_up)으로 남긴다
+  harvest-queue.sh reevaluate --project <project> --batch-id <id>
+                                          # 세션 수로만 만든 batch를 대기 세션으로 다시 판정해 신호가 기준을 넘으면 새 batch로 바꾼다
   harvest-queue.sh notify                # SessionStart hook; stdin JSON의 cwd 사용
 EOF
   exit 2
@@ -555,19 +557,9 @@ pending_snapshot() {
   ' "${files[@]}"
 }
 
-evaluate_analysis_batch() {
-  local project="$1" qdir="" batch_file="" snapshot="" reasons="" stored="" response="" tmp=""
-  qdir="$(queue_dir "$project")"
-  batch_file="$qdir/analysis-batch.json"
-  migrate_legacy_state "$project"
-
-  if [[ -f "$batch_file" ]]; then
-    jq -c '. + {has_analysis_batch:true,new_analysis_batch:false}' "$batch_file"
-    return
-  fi
-
-  snapshot="$(pending_snapshot "$project")"
-  reasons="$(printf '%s' "$snapshot" | jq -c '[
+# snapshot이 넘은 기준 목록. 새 batch 판정(evaluate_analysis_batch)과 재판정(command_reevaluate)이 같은 식을 쓴다.
+analysis_reasons() { # $1=snapshot JSON
+  printf '%s' "$1" | jq -c '[
     if .thresholds.sessions > 0 and .pending_total_sessions >= .thresholds.sessions then "sessions" else empty end,
     if .thresholds.corrections > 0
       and .trigger_counts.corrections >= .thresholds.corrections
@@ -589,16 +581,14 @@ evaluate_analysis_batch() {
       and (.trigger_counts.insights // 0) >= .thresholds.insights
       and (.thresholds.insight_sessions == 0 or (.trigger_counts.insight_sessions // 0) >= .thresholds.insight_sessions)
       then "insights" else empty end
-  ]')"
+  ]'
+}
 
-  if [[ "$(printf '%s' "$reasons" | jq 'length')" == "0" ]]; then
-    printf '%s' "$snapshot" | jq -c '. + {has_analysis_batch:false,new_analysis_batch:false,reasons:[]}'
-    return
-  fi
-
-  stored="$(printf '%s' "$snapshot" | jq -c \
+# analysis-batch.json에 저장할 batch. batch_id는 고른 세션 marker로 정한다.
+stored_batch() { # $1=snapshot $2=reasons
+  printf '%s' "$1" | jq -c \
     --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --argjson reasons "$reasons" \
+    --argjson reasons "$2" \
     '. + {
       v:1,
       batch_id:(.markers | join(",")),
@@ -606,7 +596,29 @@ evaluate_analysis_batch() {
       new_analysis_batch:false,
       created_at:$created_at,
       reasons:$reasons
-    }')"
+    }'
+}
+
+evaluate_analysis_batch() {
+  local project="$1" qdir="" batch_file="" snapshot="" reasons="" stored="" response="" tmp=""
+  qdir="$(queue_dir "$project")"
+  batch_file="$qdir/analysis-batch.json"
+  migrate_legacy_state "$project"
+
+  if [[ -f "$batch_file" ]]; then
+    jq -c '. + {has_analysis_batch:true,new_analysis_batch:false}' "$batch_file"
+    return
+  fi
+
+  snapshot="$(pending_snapshot "$project")"
+  reasons="$(analysis_reasons "$snapshot")"
+
+  if [[ "$(printf '%s' "$reasons" | jq 'length')" == "0" ]]; then
+    printf '%s' "$snapshot" | jq -c '. + {has_analysis_batch:false,new_analysis_batch:false,reasons:[]}'
+    return
+  fi
+
+  stored="$(stored_batch "$snapshot" "$reasons")"
   response="$(printf '%s' "$stored" | jq -c '.new_analysis_batch = true')"
   tmp="$(mktemp "$qdir/.analysis-batch.XXXXXX")"
   printf '%s\n' "$stored" >"$tmp"
@@ -882,6 +894,34 @@ command_give_up() {
   trap - EXIT
 }
 
+# 세션 수로만 만든 batch(reasons ["sessions"])를 대기 세션 전체로 다시 판정한다(#1253). 자동 harvest가 그 batch를
+# 건너뛴(sessions_only) 뒤 들어온 교정·오류 등 신호가 그 batch에 가려지지 않게 한다. 신호가 기준을 넘으면 새 snapshot으로
+# batch를 바꾸고, 아니면 batch를 그대로 둔다(batch_id가 같아야 같은 건너뜀을 되풀이하지 않는다). 세션은 옮기지 않는다.
+command_reevaluate() {
+  local project="$1" batch_id="$2" qdir="" batch_file="" lock_dir="" snapshot="" reasons="" tmp=""
+  qdir="$(queue_dir "$project")"
+  batch_file="$qdir/analysis-batch.json"
+  mkdir -p "$qdir/sessions" "$qdir/seen"
+  lock_dir="$(acquire_queue_lock "$qdir")" || return 1
+  release_queue_lock_on_exit "$lock_dir"
+  migrate_legacy_state "$project"
+  if [[ -f "$batch_file" ]] \
+    && [[ "$(jq -r '.batch_id // empty' "$batch_file" 2>/dev/null)" == "$batch_id" ]] \
+    && [[ "$(jq -c '.reasons // []' "$batch_file" 2>/dev/null)" == '["sessions"]' ]]; then
+    snapshot="$(pending_snapshot "$project")"
+    reasons="$(analysis_reasons "$snapshot")"
+    if [[ "$(printf '%s' "$reasons" | jq 'map(select(. != "sessions")) | length')" != "0" ]]; then
+      tmp="$(mktemp "$qdir/.analysis-batch.XXXXXX")"
+      stored_batch "$snapshot" "$reasons" >"$tmp"
+      mv "$tmp" "$batch_file"
+      find "$qdir/notified-analysis-batch" -maxdepth 0 -type f -delete 2>/dev/null || true
+    fi
+  fi
+  evaluate_analysis_batch "$project"
+  release_queue_lock "$lock_dir"
+  trap - EXIT
+}
+
 command_notify() {
   local input="" cwd="" project="" status="" qdir="" notified_file="" batch_id="" previous_batch=""
   local previous_at=0 now_epoch=0 remind_seconds=0 notify_tmp="" message="" lock_dir=""
@@ -972,6 +1012,18 @@ case "$command" in
     done
     [[ -n "$gu_project" && -n "$gu_batch" && -n "$gu_fails" ]] || usage
     command_give_up "$gu_project" "$gu_batch" "$gu_fails" "$gu_reason" "$gu_outcome"
+    ;;
+  reevaluate)
+    re_project=""; re_batch=""
+    while (( $# > 0 )); do
+      case "$1" in
+        --project) [[ -n "${2:-}" ]] || usage; re_project="$2"; shift 2 ;;
+        --batch-id) [[ -n "${2:-}" ]] || usage; re_batch="$2"; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    [[ -n "$re_project" && -n "$re_batch" ]] || usage
+    command_reevaluate "$re_project" "$re_batch"
     ;;
   notify)
     # SessionStart를 깨뜨리지 않도록 알림 경로는 실패해도 조용히 성공한다.

@@ -3,10 +3,12 @@
 # catalog·prototype-kit·persona-ux-check·qa-board, #767)
 # 다루는 파일: skills/plan-start skills/policy-sync skills/testcase-write skills/decision-needed skills/meeting-notes
 # skills/catalog skills/prototype-kit skills/persona-ux-check skills/qa-board README.md docs/skills.md docs/configuration.md
-# scripts/board/guide.json changelog.d/767-planning-skills-batch2.md
+# scripts/board/guide.json changelog.d/767-planning-skills-batch2.md changelog.d/1229-plan-start-persona-modes.md
 # 실행: bash tests/run.sh planning-skills-batch2
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-skill-rules.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-skill-rules.sh"
 
 PS2_SKILLS="plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit persona-ux-check qa-board"
 # 기획 저장소 manifest를 읽어 정책·코드 저장소를 찾는 스킬. persona-ux-check·qa-board는 /qa 흐름에서 이어져 출처 단어를 강제하지 않는다.
@@ -157,5 +159,81 @@ PS2_TEAM_LINE="$(grep -nF '/.ai-harness/skills/prototype-kit.md' "$ROOT/skills/p
 [ -n "$PS2_SURF_LINE" ] && [ -n "$PS2_TEAM_LINE" ] && [ "$PS2_SURF_LINE" -lt "$PS2_TEAM_LINE" ] \
   || fail "prototype-kit reads manifest surfaces before team rules (surfaces=$PS2_SURF_LINE team=$PS2_TEAM_LINE)"
 pass "prototype-kit reads surfaces and menu from the manifest before team rules (#1033)"
+
+# 저장소 규칙(#1224): prototype-kit을 뺀 여덟 스킬이 기획 저장소 안 규칙 문서를 읽는다.
+for s in $PS2_SKILLS; do
+  [ "$s" != prototype-kit ] || continue
+  assert_skill_rules "$s" en
+  assert_contains "$(skill_rules_section "$s")" "without a manifest" "$s handles a planning repository without a manifest"
+done
+assert_contains "$(skill_rules_section testcase-write)" "does not have to exist" "testcase-write works with repository rules alone"
+pass "second-batch planning skills read repository rule documents with a fixed priority and limits (#1224)"
+
+# policy-sync prd 모드(#1226): PRD나 그 diff만 받아 절마다 diff와 PRD 위치를 낸다. 확인 전에는 <product>를 고치지 않고
+# 제안본은 밖의 임시 폴더에 둔다. 언급이 없다는 이유로 규칙을 지우지 않는다.
+for w in "| **\`prd\`**" "PRD diff" "unified diff per section" "\`<PRD path> § <heading> (L<n>) @ <branch>\`" \
+  "temporary folder outside \`<product>\`" "no file in \`<product>\` changes" "Silence in the PRD is not a removal" \
+  "PRD 바뀐 거 정책에 반영해줘"; do
+  assert_contains "$PS2_SY" "$w" "policy-sync prd mode says $w"
+done
+PS2_ORDER="$(grep -oE 'policy-doc\.py (values|renumber|undecided)' "$ROOT/skills/policy-sync/SKILL.md" | awk '!seen[$2]++{printf "%s ", $2}')"
+assert_eq "values renumber undecided " "$PS2_ORDER" "policy-sync runs the document checks in order"
+assert_contains "$PS2_SY" "Never ask for confirmation while a check fails" "policy-sync does not present a failing proposal"
+assert_contains "$PS2_SY" "Exit 0 does not cover these: compare them yourself" "policy-sync states what the value check cannot read"
+pass "policy-sync turns a PRD change into cited section diffs without writing before confirmation (#1226)"
+
+# 미정 항목 위치(#1226): 저장소 규칙이 정하고 기본은 본문 표기다. 경로가 잘못되면 본문으로 되돌아가지 않고 멈춘다.
+PS2_MAY="$(skill_rules_section policy-sync | grep -F '**May set**')"
+assert_contains "$PS2_MAY" "where undecided items go" "policy-sync lets repository rules set the undecided location"
+PS2_UND="$(awk '/^### Undecided items$/{f=1; next} /^#/{f=0} f' "$ROOT/skills/policy-sync/SKILL.md")"
+for w in "Default" "\`미정\`" "no leading \`/\`, no \`..\`" "stop and report" "leave no marker in the policy body"; do
+  assert_contains "$PS2_UND" "$w" "policy-sync undecided items say $w"
+done
+assert_contains "$(<"$ROOT/docs/configuration.md")" "미정 항목 위치" "configuration.md documents the undecided location"
+assert_contains "$(cat "$ROOT"/changelog.d/1226-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1226)" "changelog entry for #1226"
+pass "policy-sync keeps undecided items where the repository rules say (#1226)"
+
+# plan-start 대화 모드(#1229): 러너를 시작하지 않고 시작 질문 → 갈래 → PRD → 화면·정책·스토리 → 자체 검토를
+# 단계마다 사람 확인을 받으며 진행한다. 확인 전에는 다음 산출물을 만들지 않고 커밋하지 않는다.
+PS2_CM="$(awk '/^## Conversation mode/{f=1;next} /^## /{f=0} f' "$ROOT/skills/plan-start/SKILL.md")"
+[ -n "$PS2_CM" ] || fail "plan-start has a Conversation mode section"
+for w in "does not start the runner" "workflow-driver.sh" "new feature" "improvement" "policy check" \
+  "opening questions" "PRD" "screens" "policies" "stories" "self-review" \
+  "Do not create the next artifact until the person confirms" "No commits"; do
+  assert_contains "$PS2_CM" "$w" "plan-start conversation mode says $w"
+done
+if printf '%s' "$PS2_CM" | grep -qF "start --workflow plan"; then fail "plan-start conversation mode does not start the plan runner"; fi
+assert_contains "$(skill_rules_section plan-start | grep -F '**May set**')" "default mode" "plan-start lets repository rules set the default mode"
+assert_contains "$PS2_PS" "runner" "plan-start names the runner mode"
+assert_contains "$PS2_PS" "conversation" "plan-start names the conversation mode"
+pass "plan-start conversation mode plans step by step with the person and never starts the runner (#1229)"
+
+# persona-ux-check 캡처 모드(#1229): 브라우저 없이 캡처와 화면 설명만으로 페르소나를 나란히 돌리고 합친다.
+# 캡처에 없는 동작은 본 것처럼 적지 않는다.
+PS2_CAP="$(awk '/^##+ Capture mode/{f=1;next} /^##+ /{f=0} f' "$ROOT/skills/persona-ux-check/SKILL.md")"
+[ -n "$PS2_CAP" ] || fail "persona-ux-check has a Capture mode section"
+for w in "without a browser" "in parallel" "merge" "Never describe an action the captures do not show" "Not shown in the captures"; do
+  assert_contains "$PS2_CAP" "$w" "persona-ux-check capture mode says $w"
+done
+pass "persona-ux-check capture mode runs personas in parallel on captures without a browser (#1229)"
+
+# persona-ux-check 리포트 규칙(#1229): 양식과 기록 위치를 저장소 규칙에서 받는다. 위치는 <product> 안 상대 경로,
+# 사용자 확인 뒤에만 쓴다. 그 밖은 읽기 전용이다.
+PS2_PXMAY="$(skill_rules_section persona-ux-check | grep -F '**May set**')"
+assert_contains "$PS2_PXMAY" "the report format" "persona-ux-check lets repository rules set the report format"
+assert_contains "$PS2_PXMAY" "where the report is recorded" "persona-ux-check lets repository rules set where the report is recorded"
+PS2_PX="$(<"$ROOT/skills/persona-ux-check/SKILL.md")"
+for w in "relative path inside \`<product>\`" "after the user confirms" "read-only"; do
+  assert_contains "$PS2_PX" "$w" "persona-ux-check report rules say $w"
+done
+pass "persona-ux-check records reports where the repository rules say, only after confirmation (#1229)"
+
+# 문서·CHANGELOG(#1229)
+assert_contains "$(<"$ROOT/docs/configuration.md")" "기본 모드" "configuration.md documents the plan-start default mode"
+assert_contains "$(<"$ROOT/docs/configuration.md")" "리포트 기록 위치" "configuration.md documents the persona report location"
+assert_contains "$(grep -F "| \`/plan-start\` |" "$ROOT/docs/skills.md")" "대화 모드" "docs/skills.md plan-start row names the conversation mode"
+assert_contains "$(grep -F "| \`/persona-ux-check\` |" "$ROOT/docs/skills.md")" "캡처 모드" "docs/skills.md persona-ux-check row names the capture mode"
+assert_contains "$(cat "$ROOT"/changelog.d/1229-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1229)" "changelog entry for #1229"
+pass "docs and changelog describe the plan-start and persona-ux-check modes (#1229)"
 
 finish_tests

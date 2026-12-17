@@ -72,8 +72,11 @@ rc_block() { printf '%s\nexport PATH=%s":$PATH"\n%s\n' "$RC_BEGIN" "$(sq "$BIN")
 
 # ---- PATH shim ----
 write_claude_shim() {
+  local tmp
   mkdir -p "$BIN"
-  {
+  # 프로세스마다 다른 임시 파일 — 세션 여러 개가 동시에 refresh해도 서로의 임시 파일을 옮겨 가지 않는다(#1240)
+  tmp="$(mktemp "$BIN/.claude.XXXXXX")" || return 1
+  if ! {
     printf '#!/bin/sh\n# %s (#780) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
     printf 'AL=%s\nPIN=%s\n' "$(sq "$AL")" "$(sq "$DATA/account-pin/bin/claude")"
     cat <<'SH'
@@ -116,9 +119,10 @@ if [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f
 fi
 exec "$real" "$@"
 SH
-  } >"$CLAUDE_SHIM.tmp"
-  chmod 755 "$CLAUDE_SHIM.tmp"
-  mv "$CLAUDE_SHIM.tmp" "$CLAUDE_SHIM"
+  } >"$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$CLAUDE_SHIM"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # ---- rc 블록 ----
@@ -137,10 +141,13 @@ rc_install() {
   elif [[ -s "$rc" && "$(tail -c 1 "$rc" | od -An -c | tr -d ' ')" != '\n' ]]; then
     sep=1
   fi
-  {
-    [[ "$sep" == 0 ]] || printf '\n'
-    rc_block
-  } >>"$rc"
+  local nl=""
+  [[ "$sep" == 0 ]] || nl=$'\n'
+  # 단순 명령으로 쓴다 — bash 3.2는 { … } >>rc 리다이렉션이 실패해도(읽기 전용 rc·링크) 0을 돌려준다
+  if ! printf '%s%s\n' "$nl" "$(rc_block)" 2>/dev/null >>"$rc"; then
+    printf '오류: 셸 설정 파일에 PATH 설정을 쓰지 못했습니다(쓰기 권한 확인): %s\n' "$rc" >&2
+    return 1
+  fi
   printf '%s\n%s\n%s\n' "$rc" "$sep" "$created" >"$RC_STATE"
   printf 'PATH 설정 추가: %s (새 터미널부터 적용)\n' "$rc"
 }
@@ -178,17 +185,20 @@ PY
 
 # ---- 상태 표시줄 기록기 ----
 write_statusline_shim() {
+  local tmp
   mkdir -p "$BIN"
-  {
+  tmp="$(mktemp "$BIN/.statusline.XXXXXX")" || return 1
+  if ! {
     printf '#!/bin/sh\n# ai-harness account-local statusline recorder (#780)\n'
     printf 'if [ -f %s ]; then exec bash %s record; fi\n' "$(sq "$SELF")" "$(sq "$SELF")"
     # 설치본이 없으면(플러그인 업데이트 직후) 보관한 원래 명령을 바로 실행해 원래 줄을 지킨다.
     # shellcheck disable=SC2016  # $(cat ...)는 여기서가 아니라 shim이 실행될 때 펼친다
     printf 'if [ -s %s ]; then exec sh -c "$(cat %s)"; fi\n' "$(sq "$ORIG")" "$(sq "$ORIG")"
     printf 'cat >/dev/null\n'
-  } >"$SHIM.tmp"
-  chmod 755 "$SHIM.tmp"
-  mv "$SHIM.tmp" "$SHIM"
+  } >"$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$SHIM"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 is_hf() {
@@ -317,7 +327,12 @@ cmd_install() {
   mkdir -p "$AL"
   write_claude_shim
   printf 'claude 실행 연결 설치: %s\n' "$CLAUDE_SHIM"
-  rc_install
+  if ! rc_install; then
+    rm -f "$CLAUDE_SHIM"
+    rmdir "$BIN" 2>/dev/null || true
+    printf '설치를 되돌렸습니다: claude 실행 연결을 지웠습니다\n' >&2
+    exit 1
+  fi
   statusline_install || true
   claude_check
   printf '다음: 보드 하네스 설정 > 개인에서 계정을 등록하거나 python3 %s register <이름>\n' "$(sq "$ROOT/scripts/board/account_local.py")"

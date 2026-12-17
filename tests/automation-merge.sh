@@ -1705,6 +1705,37 @@ assert_eq "0" "$(am_pending)" "R7 the merged PR leaves the queue"
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 pass "R7 a usage limit retries on another eligible account folder only when switching is on"
 
+# R8(#1236): 단일 고정 규칙(묶음 아님) 저장소의 다른 계정 리뷰는 고정 계정만 후보로 삼는다 — 고정 밖 계정(hg, 사용량 5)으로 돌지 않는다.
+# 고정 계정(hb)뿐이면 후보가 둘 미만이라 다른 계정 재시도 없이 usage_limit로 끝난다. 계정 목록은 가짜 Orca로 실제 account_switch.py homes를 거친다(이음매 없음).
+amr_start r8
+mkdir -p "$AMR_HD/hg" "$AMR_HD/hb"
+AMR_ORCA="$TEST_TMP/amr-orca"; AMR_ORCA_MODEL="$TEST_TMP/amr-orca-model.json"
+cat >"$AMR_ORCA" <<EOF
+#!/usr/bin/env bash
+exec jq 'def rl(\$u): {status: "ok", session: {usedPercent: \$u}};
+  {ok: true, result: {claude: {accounts: [.accounts[] | del(.usage)], activeAccountId: .active},
+    rateLimits: {claude: (rl(.accounts[0].usage) + {usageMetadata: {readingAccount: {accountId: .active}}}),
+      inactiveClaudeAccounts: [.accounts[1:][] | {accountId: .id, rateLimits: rl(.usage)}]}}}' "$AMR_ORCA_MODEL"
+EOF
+chmod +x "$AMR_ORCA"
+jq -n --arg m "$AMR_HD/h0" --arg g "$AMR_HD/hg" --arg b "$AMR_HD/hb" '
+  {active: "00000001-0000-4000-8000-000000000001", accounts: [
+    {id: "00000001-0000-4000-8000-000000000001", email: "main@example.com", home: $m, usage: 80},
+    {id: "00000007-0000-4000-8000-000000000001", email: "g@example.com", home: $g, usage: 5},
+    {id: "00000002-0000-4000-8000-000000000001", email: "b@example.com", home: $b, usage: 10}]}' >"$AMR_ORCA_MODEL"
+amr_acct false
+jq -n '{enabled: true, primary: "main@example.com", secondaries: ["g@example.com", "b@example.com"], switch_at: 80, secondary_max: 90,
+  return_below: 30, min_hold_minutes: 0, defer_when_busy: false, resume: false}' >"$AM_DATA/account-switch.json"
+jq -n --arg p "$(cd "$AMU/remote" && pwd -P)" '{enabled: true, rules: [{path: $p, account: "b@example.com"}]}' >"$AM_DATA/account-pin.json"
+assert_not_file "$AM_DATA/account-pin/groups.tsv"
+amr_wall $AMR_SEOUL 2 23
+amr_homemsg h0 "resets $AMR_MD at $AMR_CLK (Asia/Seoul)"
+amr_mode byhome; amr_host
+R8_OUT="$(ORCA_CLI_COMMAND="$AMR_ORCA" amr_enqueue "$AMR_RID" "$AMR_RH")"
+assert_eq "h0 " "$(amr_envs)" "R8 the retry never runs on an account outside the single pin"
+assert_eq "auto_merge_review_pending independent_review_error:usage_limit" "$R8_OUT" "R8 a single pin leaves no other account to retry on"
+pass "R8 a single pin limits the other-account review to the pinned account"
+
 # AM-P(#1061) sweep --pr <url>: 그 PR 하나만 같은 lock·sweep_one·기록 흐름으로 처리한다. 이슈 감시 큐 worker가 관문 통과 직후 부른다.
 AM_DATA="$TEST_TMP/am-sweep-pr"
 export AM_PR_STATE_DIR="$TEST_TMP/am-sweep-pr-state" AM_PR_LOG="$TEST_TMP/am-sweep-pr-merged"
