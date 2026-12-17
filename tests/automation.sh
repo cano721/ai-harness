@@ -1210,4 +1210,192 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 pass "schedule install records the plugin cache path under the search home"
 
+# 세션 수로만 만든 batch(reasons ["sessions"], 표시 sessions_only)는 뒤에 교정·오류 등 신호 세션이 쌓여도 다시 판정되지 않아 큐가 영구히 멈췄다(#1253).
+# 실제 큐로 batch를 만들고 trigger·sweep을 반복한다. 세션 2개가 batch 기준, 신호는 항목마다 2건·2세션이 기준이다.
+rj_init() { # $1=이름 — 시나리오마다 자기 데이터 폴더·프로젝트를 쓴다
+  RJ_NAME="$1"; RJ_DATA="$TEST_TMP/rj-$1-data"; RJ_PROJ="rj-$1"; RJ_Q="$RJ_DATA/harvest-queue/p-rj-$1"
+  RJ_OUT="$TEST_TMP/rj-$1-stub.out"; RJ_SO=0
+  RJ_CORR=0; RJ_ERR=0; RJ_GUARD=0; RJ_PERM=0; RJ_INS=0
+}
+rj_env() {
+  env -u HM_HARVEST_RUNNING HARNESS_METRICS_DIR="$RJ_DATA" HM_HARVEST_SESSION_THRESHOLD=2 \
+    HM_HARVEST_CORRECTION_THRESHOLD="$RJ_CORR" HM_HARVEST_CORRECTION_SESSION_THRESHOLD=2 \
+    HM_HARVEST_ERROR_THRESHOLD="$RJ_ERR" HM_HARVEST_ERROR_SESSION_THRESHOLD=2 \
+    HM_HARVEST_GUARD_THRESHOLD="$RJ_GUARD" HM_HARVEST_GUARD_SESSION_THRESHOLD=2 \
+    HM_HARVEST_PERMISSION_THRESHOLD="$RJ_PERM" HM_HARVEST_PERMISSION_SESSION_THRESHOLD=2 \
+    HM_HARVEST_INSIGHT_THRESHOLD="$RJ_INS" HM_HARVEST_INSIGHT_SESSION_THRESHOLD=2 \
+    HM_HARVEST_AUTO=1 HM_HARVEST_AUTO_DAILY_MAX=99 HM_HARVEST_AUTO_AGENT=claude HM_HARVEST_AUTO_FOREGROUND=1 HM_HARVEST_GLOBAL_DAYS=0 \
+    HM_HARVEST_AUTO_SESSIONS_ONLY="$RJ_SO" HM_HARVEST_AUTO_CMD="$AUTO_STUB" AUTO_STUB_OUT="$RJ_OUT" "$@"
+}
+rj_queue() { rj_env "$ROOT/scripts/harvest-queue.sh" "$@"; }
+rj_trigger() { rj_env "$ROOT/scripts/harvest-auto.sh" trigger "$1" "$AUTO_REPO" claude; }
+rj_sweep() { rj_env "$ROOT/scripts/harvest-auto.sh" sweep; }
+rj_event() { # $1=sid [$2=error|guard_block|permission_deny] → 이벤트 파일 경로
+  local f="$RJ_DATA/events/claude-$1.jsonl"
+  mkdir -p "$RJ_DATA/events"
+  jq -cn --arg sid "$1" --arg p "$RJ_PROJ" --arg cwd "$AUTO_REPO" \
+    '{kind:"session",v:1,project:$p,src:"claude",sid:$sid,cwd:$cwd,started:"2026-12-01T00:00:00Z",ended:"2026-12-01T01:00:00Z"}' >"$f"
+  [[ -z "${2:-}" ]] || jq -cn --arg k "$2" '{kind:$k,n:1}' >>"$f"
+  printf '%s\n' "$f"
+}
+rj_record() { # $1=sid $2=none|error|guard_block|permission_deny|correction|insight → 큐 status JSON
+  local kind=""
+  mkdir -p "$RJ_DATA/digests"
+  case "$2" in
+    correction | insight)
+      jq -cn --arg c "$([[ "$2" == correction ]] && echo correction || echo missing_context)" \
+        '{v:2,findings:[{category:$c,summary:"s",evidence:"e",harness_fix:"f",confidence:"high"}]}' >"$RJ_DATA/digests/claude-$1.json"
+      ;;
+    error | guard_block | permission_deny) kind="$2" ;;
+  esac
+  rj_queue record "$(rj_event "$1" "$kind")"
+}
+rj_stub_count() {
+  if [[ -f "$RJ_OUT" ]]; then wc -l <"$RJ_OUT" | tr -d ' '; else echo 0; fi
+}
+rj_skips() { # runs.jsonl의 sessions_only 건너뜀 줄 수
+  if [[ -f "$RJ_DATA/harvest-auto/runs.jsonl" ]]; then
+    jq -sr '[.[] | select(.event == "skipped" and .reason == "sessions_only")] | length' "$RJ_DATA/harvest-auto/runs.jsonl"
+  else
+    echo 0
+  fi
+}
+rj_batch_id() { jq -r '.batch_id' "$RJ_Q/analysis-batch.json"; }
+rj_marker() { jq -r '"\(.batch_id)|\(.result)"' "$RJ_Q/auto-attempted-batch"; }
+rj_build() { # sessions_only batch를 만들고 trigger가 표시를 남기게 한다
+  rj_record "$RJ_NAME-a" none >/dev/null
+  RJ_S0="$(rj_record "$RJ_NAME-b" none)"
+  RJ_B0="$(jq -r '.batch_id' <<<"$RJ_S0")"
+  assert_eq '["sessions"]' "$(jq -c '.reasons' <<<"$RJ_S0")" "$RJ_NAME: the session count alone forms the batch"
+  rj_trigger "$RJ_S0"
+  assert_eq "$RJ_B0|sessions_only" "$(rj_marker)" "$RJ_NAME: the sessions-only batch is marked sessions_only"
+  assert_eq "1" "$(rj_skips)" "$RJ_NAME: one sessions_only skip is logged"
+  assert_eq "0" "$(rj_stub_count)" "$RJ_NAME: a sessions-only batch is not launched"
+  cp "$RJ_Q/analysis-batch.json" "$RJ_DATA/batch0.json"
+}
+
+# (c) 신호 없는 세션만 더 쌓이면 batch·표시·실행 기록이 그대로다. 세션은 seen으로 가지 않는다. (수정 전에도 통과하는 가드)
+rj_init nosignal
+rj_build
+rj_ST="$(rj_record rj-nosignal-c none)"
+rj_ST="$(rj_record rj-nosignal-d none)"
+for _ in 1 2 3; do
+  rj_trigger "$rj_ST"
+  rj_sweep
+done
+assert_eq "0" "$(rj_stub_count)" "nosignal: sessions without signals never launch the batch"
+assert_eq "$RJ_B0" "$(rj_batch_id)" "nosignal: batch_id stays the same"
+cmp -s "$RJ_DATA/batch0.json" "$RJ_Q/analysis-batch.json" || fail "nosignal: analysis-batch.json (created_at, markers) must stay untouched"
+assert_eq "$RJ_B0|sessions_only" "$(rj_marker)" "nosignal: the marker stays sessions_only"
+assert_eq "1" "$(rj_skips)" "nosignal: the sessions_only skip is logged exactly once"
+assert_eq "4" "$(find "$RJ_Q/sessions" -type f -name '*.json' | wc -l | tr -d ' ')" "nosignal: pending sessions stay pending"
+assert_eq "0" "$(find "$RJ_Q/seen" -type f 2>/dev/null | wc -l | tr -d ' ')" "nosignal: no session moves to seen"
+pass "a sessions-only batch without any new signal is neither re-judged nor re-logged"
+
+# (d) 이미 실행했거나 신호로 만든 batch는 새 신호 세션이 쌓여도 고정이다. (수정 전에도 통과하는 가드)
+rj_init fixed
+RJ_ERR=2
+rj_build
+jq -cn --arg b "$RJ_B0" '{batch_id:$b,at:"2026-12-01T00:00:00Z",result:"launched",fails:0,auth_checked:true}' >"$RJ_Q/auto-attempted-batch"
+rj_record rj-fixed-e1 error >/dev/null
+rj_ST="$(rj_record rj-fixed-e2 error)"
+rj_trigger "$rj_ST"
+rj_sweep
+cmp -s "$RJ_DATA/batch0.json" "$RJ_Q/analysis-batch.json" || fail "fixed: a launched batch must keep batch_id, markers and reasons"
+assert_eq "$RJ_B0|launched" "$(rj_marker)" "fixed: the launched marker stays"
+assert_eq "0" "$(rj_stub_count)" "fixed: a launched batch does not run again"
+rj_init fixederr
+RJ_ERR=2
+rj_record rj-fixederr-a error >/dev/null
+RJ_S0="$(rj_record rj-fixederr-b error)"
+assert_eq "true" "$(jq -r '.reasons | index("errors") != null' <<<"$RJ_S0")" "fixederr: errors form the batch"
+rj_trigger "$RJ_S0"
+assert_eq "1" "$(rj_stub_count)" "fixederr: the errors batch runs"
+cp "$RJ_Q/analysis-batch.json" "$RJ_DATA/batch0.json"
+RJ_CORR=2
+rj_record rj-fixederr-c correction >/dev/null
+rj_ST="$(rj_record rj-fixederr-d correction)"
+rj_trigger "$rj_ST"
+rj_sweep
+cmp -s "$RJ_DATA/batch0.json" "$RJ_Q/analysis-batch.json" || fail "fixederr: a batch with errors must keep batch_id, markers and reasons"
+assert_eq "1" "$(rj_stub_count)" "fixederr: no second run for the fixed batch"
+pass "launched batches and batches formed by a signal are not re-judged"
+
+# (f) HM_HARVEST_AUTO_SESSIONS_ONLY=1이면 세션 수만 넘은 batch도 바로 실행한다. (수정 전에도 통과하는 가드)
+rj_init soon
+RJ_SO=1
+rj_record rj-soon-a none >/dev/null
+RJ_S0="$(rj_record rj-soon-b none)"
+assert_eq '["sessions"]' "$(jq -c '.reasons' <<<"$RJ_S0")" "soon: the session count alone forms the batch"
+rj_trigger "$RJ_S0"
+assert_eq "1" "$(rj_stub_count)" "soon: SESSIONS_ONLY=1 launches the sessions-only batch at once"
+assert_eq "0" "$(rj_skips)" "soon: no sessions_only skip is logged"
+assert_eq "$(jq -r '.batch_id' <<<"$RJ_S0")" "$(jq -r '.batch_id' "$RJ_Q/auto-attempted-batch")" "soon: the marker holds the launched batch"
+pass "SESSIONS_ONLY=1 still launches a sessions-only batch immediately"
+
+# (a) 교정 신호가 뒤늦게 쌓이면 sessions_only batch를 다시 판정해 새 batch로 바꾸고 한 번 실행한다(#1253).
+rj_init corr
+RJ_CORR=2
+rj_build
+rj_ST="$(rj_record rj-corr-c correction)"
+rj_trigger "$rj_ST"
+assert_eq "0" "$(rj_stub_count)" "corr: one correction session is below the thresholds, nothing runs"
+assert_eq "$RJ_B0" "$(rj_batch_id)" "corr: the batch stays while the signal is below the thresholds"
+rj_ST="$(rj_record rj-corr-d correction)"
+rj_trigger "$rj_ST"
+assert_eq "true" "$(jq -r '.reasons | index("corrections") != null' "$RJ_Q/analysis-batch.json")" "corr: the batch is re-judged with the corrections reason"
+[[ "$(rj_batch_id)" != "$RJ_B0" ]] || fail "corr: the re-judged batch gets a new batch_id"
+assert_eq "1" "$(rj_stub_count)" "corr: the re-judged batch runs once"
+assert_eq "$(rj_batch_id)" "$(jq -r '.batch_id' "$RJ_Q/auto-attempted-batch")" "corr: the marker follows the new batch"
+rj_trigger "$rj_ST"
+rj_sweep
+assert_eq "1" "$(rj_stub_count)" "corr: the new batch does not run twice"
+pass "a sessions-only batch is re-judged and launched when correction signals arrive"
+
+# (b) 오류·가드 차단·권한 거부·insights도 같은 방식으로 다시 판정한다.
+for rj_kind in errors:error guard:guard_block permission:permission_deny insights:insight; do
+  rj_init "k-${rj_kind%%:*}"
+  case "${rj_kind%%:*}" in
+    errors) RJ_ERR=2; rj_reason=errors ;;
+    guard) RJ_GUARD=2; rj_reason=guard_blocks ;;
+    permission) RJ_PERM=2; rj_reason=permission_denials ;;
+    insights) RJ_INS=2; rj_reason=insights ;;
+  esac
+  rj_build
+  rj_record "$RJ_NAME-c" "${rj_kind#*:}" >/dev/null
+  rj_ST="$(rj_record "$RJ_NAME-d" "${rj_kind#*:}")"
+  rj_trigger "$rj_ST"
+  assert_eq "true" "$(jq -r --arg r "$rj_reason" '.reasons | index($r) != null' "$RJ_Q/analysis-batch.json")" "$RJ_NAME: the batch is re-judged with the $rj_reason reason"
+  [[ "$(rj_batch_id)" != "$RJ_B0" ]] || fail "$RJ_NAME: the re-judged batch gets a new batch_id"
+  assert_eq "1" "$(rj_stub_count)" "$RJ_NAME: the re-judged batch runs once"
+done
+pass "errors, guard blocks, permission denials and insights re-judge a sessions-only batch"
+
+# (e) 업데이트 전에 sessions_only로 멈춘 큐: trigger 없이 sweep 한 번이 다시 판정해 실행한다.
+rj_init stuck
+RJ_ERR=2
+rj_record rj-stuck-a none >/dev/null
+RJ_S0="$(rj_record rj-stuck-b none)"
+RJ_B0="$(jq -r '.batch_id' <<<"$RJ_S0")"
+jq -cn --arg b "$RJ_B0" '{batch_id:$b,at:"2026-12-01T00:00:00Z",result:"sessions_only",fails:0,auth_checked:true}' >"$RJ_Q/auto-attempted-batch"
+rj_record rj-stuck-c error >/dev/null
+rj_record rj-stuck-d error >/dev/null
+assert_eq '["sessions"]' "$(jq -c '.reasons' "$RJ_Q/analysis-batch.json")" "stuck: the old batch is still sessions-only before the sweep"
+rj_sweep
+assert_eq "true" "$(jq -r '.reasons | index("errors") != null' "$RJ_Q/analysis-batch.json")" "stuck: one sweep re-judges the batch with the errors reason"
+assert_eq "1" "$(rj_stub_count)" "stuck: that sweep launches the re-judged batch"
+rj_sweep
+assert_eq "1" "$(rj_stub_count)" "stuck: the next sweep does not run it again"
+pass "a sessions_only queue stuck before the update is re-judged by one sweep"
+
+# reevaluate CLI: 지금 batch가 없으면 일반 판정이고, batch가 없는데 만들지 않는다.
+RJ_EMPTY="$TEST_TMP/rj-empty-data"
+mkdir -p "$RJ_EMPTY"
+RJ_CLI_RC=0
+RJ_CLI_OUT="$(HARNESS_METRICS_DIR="$RJ_EMPTY" "$ROOT/scripts/harvest-queue.sh" reevaluate --project demo --batch-id none 2>/dev/null)" || RJ_CLI_RC=$?
+assert_eq "0" "$RJ_CLI_RC" "reevaluate without a batch exits 0"
+assert_eq "false" "$(jq -r '.has_analysis_batch' <<<"$RJ_CLI_OUT")" "reevaluate without a batch reports has_analysis_batch false"
+assert_not_file "$RJ_EMPTY/harvest-queue/p-demo/analysis-batch.json"
+pass "harvest-queue reevaluate on an empty queue evaluates normally and creates no batch"
+
 finish_tests

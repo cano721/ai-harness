@@ -185,4 +185,23 @@ assert_contains "$DRIVER_OUT" "baseline warning" "status shows the warning"
 assert_contains "$DRIVER_OUT" "$BL_WHY" "the warning in status carries the explanation"
 pass "baseline_changed stops and warnings explain that a person decides and how to continue (#926)"
 
+# #1247: 읽기 전용 노드 위반 메시지는 노드 시작 트리 대비 바뀐 파일만 보이고, 증거 폴더에 전후 지문과 지문 입력을 남긴다.
+# 증거 폴더 계약: $RUN/readonly-violation-<node>/ 안에 before.input·after.input(fingerprint가 해시하는 바이트열), before.fingerprint·after.fingerprint(그 해시).
+new_driver_repo fp_review_new
+start_and_approve fp_review_new
+assert_eq "40" "$DRIVER_RC" "a review that adds scratch.txt after feature.txt exists stops the run"
+assert_contains "$DRIVER_OUT" "read-only node 'review' changed the working tree: " "the stop keeps the read-only message prefix"
+assert_contains "$DRIVER_OUT" "scratch.txt" "the stop names the file the read-only node changed"
+case "$DRIVER_OUT" in *feature.txt*) fail "the stop lists feature.txt, which an earlier node wrote ($DRIVER_OUT)" ;; esac
+RO_RUN="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+RO_DIR="$(find "$RO_RUN" -maxdepth 1 -type d -name 'readonly-violation*' | head -n 1)"
+[[ -n "$RO_DIR" ]] || fail "the run folder has no readonly-violation evidence folder"
+for RO_F in before.input after.input before.fingerprint after.fingerprint; do assert_file "$RO_DIR/$RO_F"; done
+for RO_SIDE in before after; do
+  assert_eq "$(tr -d '[:space:]' <"$RO_DIR/$RO_SIDE.fingerprint")" "$(git hash-object --stdin <"$RO_DIR/$RO_SIDE.input")" "the $RO_SIDE input hashes to the recorded fingerprint"
+done
+case "$(<"$RO_DIR/after.input")" in *scratch.txt*) ;; *) fail "the after input lists scratch.txt" ;; esac
+case "$(<"$RO_DIR/before.input")" in *scratch.txt*) fail "the before input lists scratch.txt" ;; esac
+pass "#1247: a read-only violation lists only the node's own changes and keeps fingerprint evidence"
+
 finish_tests

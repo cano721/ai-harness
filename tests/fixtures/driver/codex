@@ -184,6 +184,13 @@ case "$node:$scenario" in
   regression:*) mkdir -p tests; echo 'expect 110' >tests/total.test; printf 'regression test added\n' >"$out" ;;
   # 이미 해결된 이슈(#850): 아무것도 바꾸지 않고 구조화된 판정(JSON)만 출력한다.
   fix:bug_resolved) printf '%s\n' '{"summary":"already fixed in the code","already_resolved":true,"resolution_evidence":{"refs":["feature.txt:1"],"checks":[{"command":"test -f feature.txt","result":"exit 0"}]}}' >"$out" ;;
+  # #1247: 첫 fix 호출은 원인 파일을 고친 뒤 $FAKE_LOG.hold가 있는 동안 버틴다(러너 stop 테스트). 두 번째 호출(resume)은 아무것도 바꾸지 않는다.
+  fix:bug_fix_stop_resume)
+    if [[ "$(grep -c '^fix ' "$FAKE_LOG")" == 1 ]]; then
+      echo v1 >feature.txt; touch "$FAKE_LOG.fix.wrote"
+      while [[ -f "$FAKE_LOG.hold" ]]; do sleep 0.2; done
+    fi
+    printf 'fixed\n' >"$out" ;;
   fix:bug_noop|fix:bug_fix_noop|fix:bug_tests_*) printf 'nothing\n' >"$out" ;;
   fix:*) echo v1 >feature.txt; printf 'fixed\n' >"$out" ;;
   # 검사 명령마다 출처 문서를 낸다(#895). FAKE_SCOPE_CHECKS(JSON 배열)가 있으면 그 checks를 그대로 낸다.
@@ -497,6 +504,8 @@ case "$node:$scenario" in
       touch "$FAKE_LOG.missing_criterion"
       jq -n '{summary:"x", blocking_findings:[{finding:"completion condition CSV export not met", evidence:"git diff has no CSV export"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
+  # #1247: 앞 노드가 만든 feature.txt가 있는 상태에서 review가 새 파일 scratch.txt만 만든다.
+  review:fp_review_new) echo scratch >scratch.txt; jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   review:fp_review_edits) echo edited >scratch.txt; jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
   # 디자인 절 대조(#963): 첫 리뷰는 design.reuse 대신 새로 만든 표를 blocking finding으로 낸다. repair 뒤에는 깨끗하다.
   review:ui_design_mismatch)
