@@ -547,4 +547,34 @@ assert_eq "go" "$(ub_check 0)" "C3 hours=0 turns the backoff off"
 assert_eq "rest" "$(ub_check)" "C3 a resets_at past the 192h cap falls back to at+hours"
 pass "#924 usage backoff is per account and follows the recorded reset time"
 
+# #1239 T3: 휴지 판정이 읽는 homes는 오래된 사용량을 null(모름)로 낸다. 이음매(HM_USAGE_BACKOFF_HOMES_CMD)에 가짜 JSON을 주지 않고
+# 가짜 orca와 실제 account_switch.py homes 출력으로 본다. 두 계정 모두 5시간 전 값 40%면 쓸 계정이 없어 쉰다.
+# 대조군(방금 읽은 값)은 쓸 계정이 있어 쉬지 않는다 — 지금도 통과(characterization).
+UBH_BIN="$UB_DATA/real-homes"
+mkdir -p "$UBH_BIN" "$UB_DATA/home"
+# shellcheck disable=SC2016  # 작은따옴표 안 $는 가짜 orca·bash -c가 펼친다
+printf '%s\n' '#!/bin/sh' 'cat "${0%/*}/list.json"' >"$UBH_BIN/orca"
+chmod +x "$UBH_BIN/orca"
+printf '%s' '{"enabled":true,"primary":"a@example.com","secondaries":["b@example.com"]}' >"$UB_DATA/account-switch.json"
+ubh_list() { # $1=a의 값이 갱신된 지 몇 초 $2=b의 값 $3=b가 갱신된 지 몇 초
+  jq -n --argjson aa "$1" --argjson bu "$2" --argjson ba "$3" '{ok: true, result: {
+    claude: {activeAccountId: "a", accounts: [{id: "a", email: "a@example.com", home: "/tmp/a"}, {id: "b", email: "b@example.com", home: "/tmp/b"}]},
+    rateLimits: {claude: {status: "ok", updatedAt: (now - $aa), usageMetadata: {readingAccount: {accountId: "a"}}, session: {usedPercent: 40}},
+      inactiveClaudeAccounts: [{accountId: "b", rateLimits: {status: "ok", updatedAt: (now - $ba), session: {usedPercent: $bu}}}]}}}' >"$UBH_BIN/list.json"
+}
+# shellcheck disable=SC2016  # 작은따옴표 안 $는 가짜 orca·bash -c가 펼친다
+ubh_check() {
+  env -u HM_USAGE_BACKOFF_HOMES_CMD HOME="$UB_DATA/home" HARNESS_METRICS_DIR="$UB_DATA" ORCA_CLI_COMMAND="$UBH_BIN/orca" \
+    bash -c 'source "$1"; hm_in_usage_backoff 5 && echo rest || echo go' _ "$ROOT/scripts/lib.sh"
+}
+ub_clear; ub_rec harvest-auto "$UB_NOW"
+ubh_list 18000 40 18000
+assert_eq "rest" "$(ubh_check)" "#1239 T3 stale usage on every account is unknown, so the backoff rests"
+ubh_list 18000 10 10
+assert_eq "go" "$(ubh_check)" "#1239 T3 a freshly read usable account keeps the backoff off"
+ubh_list 10 40 10
+assert_eq "go" "$(ubh_check)" "#1239 T3 fresh values below 100 keep the backoff off"
+ub_clear
+pass "#1239 T3 hm_in_usage_backoff treats stale homes usage as unknown"
+
 finish_tests

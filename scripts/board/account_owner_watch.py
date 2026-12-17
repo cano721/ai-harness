@@ -12,7 +12,9 @@
   폴더에 고정된 계정 세션(이력 owner_copy_skip), 조직이 다르거나 모르는 세션(owner_copy_skip, 세션당 한 번).
 - 끝나는 때(#1046): 자동 전환이나 재개가 꺼짐, state.json의 switch_id가 바뀜(다음 전환의 새 감시가 잠금을 이어받음),
   '다른 계정 세션' 확인 창 끄기 키가 모든 대상 settings.json에 켜짐(account_dialog — 창이 더 뜨지 않음). 시간으로는 끝나지 않는다.
-  잠금 account-switch/owner-watch.lock으로 한 번에 하나만 돈다 — interval+5초 안에 잠금을 못 잡으면 아무것도 하지 않고 끝난다.
+  잠금 account-switch/owner-watch.lock으로 한 번에 하나만 돈다. 앞 전환의 감시가 잠금을 쥐고 있으면(owner-watch.json의
+  switch_id가 다름) 그 tick이 길어도 자기 switch_id가 유효한 동안 기다려 이어받고(#1239), 같은 전환의 감시가 돌거나 기록이 없으면
+  interval+5초 뒤 아무것도 하지 않고 끝난다.
 - 처리 기록은 account-switch/owner-watch.json(600)에만 쓴다. 복사 확인 창 처리에 실패하면 첫 실패와 마지막 시도(MAX_TRIES)에
   화면 끝부분(ANSI를 지운 마지막 20줄, 최대 2000자)을 failures[터미널] = {first:{at, tail}, last:{at, tail}}로 남긴다 — 대화 내용이
   섞일 수 있어 보드가 보이는 history.jsonl에는 싣지 않는다(#1046). state.json은 읽기만 하고 실행기 잠금을 잡지 않는다.
@@ -46,7 +48,14 @@ def _env_num(name, default):
     return v if v >= 0 else default
 
 
-def _lock(d, wait):
+def _superseding(d, switch_id):
+    """잠금을 쥔 감시가 다른 전환의 것이면 True — 그 감시는 tick을 마치면 끝나므로 이어받을 때까지 기다린다."""
+    rec = sw._read_json(_record_path(d))
+    return isinstance(rec, dict) and isinstance(rec.get("switch_id"), str) and rec["switch_id"] != switch_id
+
+
+def _lock(d, wait, switch_id):
+    """감시 잠금. 기다리는 동안 자기 switch_id가 무효가 되거나, wait초가 지났는데 앞 전환의 감시가 쥔 것이 아니면 None."""
     os.makedirs(sw.state_dir(d), exist_ok=True)
     lock = open(os.path.join(sw.state_dir(d), "owner-watch.lock"), "w")
     deadline = time.time() + wait
@@ -55,10 +64,11 @@ def _lock(d, wait):
             hplatform.lock(lock, blocking=False)
             return lock
         except OSError:
-            if time.time() >= deadline:
+            late = time.time() >= deadline
+            if not _alive(sw.load_settings(d), sw.load_state(d), switch_id) or (late and not _superseding(d, switch_id)):
                 lock.close()
                 return None
-            time.sleep(0.2)
+            time.sleep(1 if late else 0.2)
 
 
 def _record_path(d):
@@ -193,7 +203,7 @@ def run(switch_id, d=None):
     settle = _env_num("HM_ACCOUNT_OWNER_WATCH_SETTLE", 10.0)
     max_ticks = os.environ.get("HM_ACCOUNT_OWNER_WATCH_MAX_TICKS")
     max_ticks = int(max_ticks) if max_ticks and max_ticks.isdigit() else None
-    lock = _lock(d, interval + 5)
+    lock = _lock(d, interval + 5, switch_id)
     if not lock:
         return 0
     try:

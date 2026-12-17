@@ -677,4 +677,25 @@ ap_sh uninstall >/dev/null 2>&1
 assert_not_file "$AP_BLOCKED"
 pass "Ul blocked.tsv holds the blocked rules and goes away with the pin"
 
+# shellcheck disable=SC2016  # shim 마지막 줄 리터럴
+AP_EXEC_LINE='exec "$real" "$@"'
+# U8(#1240): 동시에 도는 refresh가 고정 임시 이름 `.tmp`를 서로 옮겨 일부가 ENOENT로 실패하면 안 된다.
+ap_sh install >/dev/null 2>&1 || fail "install for concurrent refresh"
+AP_SHIM_BIN="$(dirname "$AP_SHIM")"
+AP_U8_FAIL=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  AP_U8_PIDS=()
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    ap_env /bin/bash "$AP_SCRIPT" refresh >/dev/null 2>&1 &
+    AP_U8_PIDS+=("$!")
+  done
+  for AP_U8_PID in "${AP_U8_PIDS[@]}"; do wait "$AP_U8_PID" || AP_U8_FAIL=$((AP_U8_FAIL + 1)); done
+done
+assert_eq "0" "$AP_U8_FAIL" "every concurrent refresh exits 0"
+sh -n "$AP_SHIM" || fail "the claude shim parses after concurrent refresh"
+assert_eq "$AP_EXEC_LINE" "$(tail -n 1 "$AP_SHIM")" "the claude shim is complete after concurrent refresh"
+assert_eq "claude" "$(ls -A "$AP_SHIM_BIN")" "no temporary file is left in the shim bin"
+ap_sh uninstall >/dev/null 2>&1
+pass "U8 concurrent refresh keeps the shim intact"
+
 finish_tests

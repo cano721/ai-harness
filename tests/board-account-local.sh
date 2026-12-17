@@ -432,4 +432,46 @@ bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_host_local.
   ${AL_FRAG:+"$AL_FRAG"} >/dev/null || fail "identifier scan passes"
 pass "L13 identifier scan"
 
+# L15(#1240): rc에 쓰지 못하면 bash 3.2는 `{ ...; } >>"$rc"` 실패에 set -e가 걸리지 않는다 — 성공처럼 rc.state를 쓰지 말고 실패로 끝내며 shim도 되돌린다.
+al_sh uninstall >/dev/null 2>&1
+: >"$AL_RC"; chmod 444 "$AL_RC"
+if [[ "$(id -u)" != 0 ]]; then  # root는 읽기 전용 파일에도 써서 이 실패를 만들 수 없다
+  AL_L15_RC=0
+  AL_L15_OUT="$(al_env /bin/bash "$AL_SCRIPT" install 2>"$AL_T/l15.err")" || AL_L15_RC=$?
+  AL_L15_ERR="$(<"$AL_T/l15.err")"
+  chmod 644 "$AL_RC"
+  if [[ "$AL_L15_RC" == 0 ]]; then fail "install exits non-zero when the rc cannot be written (exit=0 stdout=$AL_L15_OUT stderr=$AL_L15_ERR)"; fi
+  assert_not_file "$AL_DIR/rc.state"
+  assert_eq "0" "$(grep -c 'ai-harness account-local' "$AL_RC" || true)" "the rc has no account-local block"
+  assert_contains "$AL_L15_ERR" "$AL_RC" "the rc write failure is reported on stderr with the rc path"
+  case "$AL_L15_OUT" in *"PATH 설정 추가"*) fail "stdout must not claim the PATH setting was added ($AL_L15_OUT)" ;; esac
+  assert_not_file "$AL_SHIM_BIN/claude"
+  assert_not_file "$AL_SHIM_BIN/statusline"
+fi
+chmod 644 "$AL_RC"
+al_sh uninstall >/dev/null 2>&1
+pass "L15 install fails and rolls back when the rc cannot be written"
+
+# shellcheck disable=SC2016  # shim 마지막 줄 리터럴
+AL_EXEC_LINE='exec "$real" "$@"'
+# L16(#1240): 동시에 도는 refresh(session-start가 여러 세션에서 동시에 부른다)가 고정 임시 이름 `.tmp`를 서로 옮겨 일부가 ENOENT로 실패하면 안 된다.
+al_sh install >/dev/null 2>&1 || fail "install for concurrent refresh"
+AL_L16_FAIL=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  AL_L16_PIDS=()
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    al_env /bin/bash "$AL_SCRIPT" refresh >/dev/null 2>&1 &
+    AL_L16_PIDS+=("$!")
+  done
+  for AL_L16_PID in "${AL_L16_PIDS[@]}"; do wait "$AL_L16_PID" || AL_L16_FAIL=$((AL_L16_FAIL + 1)); done
+done
+assert_eq "0" "$AL_L16_FAIL" "every concurrent refresh exits 0"
+sh -n "$AL_SHIM_BIN/claude" || fail "the claude shim parses after concurrent refresh"
+sh -n "$AL_SHIM_BIN/statusline" || fail "the statusline shim parses after concurrent refresh"
+assert_eq "$AL_EXEC_LINE" "$(tail -n 1 "$AL_SHIM_BIN/claude")" "the claude shim is complete after concurrent refresh"
+assert_eq "claude
+statusline" "$(ls -A "$AL_SHIM_BIN")" "no temporary file is left in the shim bin"
+al_sh uninstall >/dev/null 2>&1
+pass "L16 concurrent refresh keeps the shims intact"
+
 finish_tests
