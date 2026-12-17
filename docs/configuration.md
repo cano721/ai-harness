@@ -403,6 +403,37 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 - **Jira 자격증명**은 설정 파일에 두지 않습니다. `JIRA_BASE_URL`·`ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN`을 프로세스 환경 → `~/.claude/settings.json`의 `env` → `~/.ai-harness/secrets.env`(`/setup`이 쓰는 파일) 순으로 찾습니다. GitHub는 `gh` 로그인을 씁니다.
 - **command 계약**: `<command> <동작> <인자...>`를 저장소 루트에서 실행합니다. `fetch <id>`는 이슈 객체(`created`·`updated`가 있으면 UTC Z로 맞춤), `candidates --since <ISO>`·`comments <id> [--since <ISO>]`는 배열을 JSON으로 냅니다. 빠진 키는 빈 값으로 채웁니다. `set_state`·`comment`·`link_pr`은 종료 코드를 그대로 돌려줍니다. command 설정이면 URL이 아닌 ref는 모두 command로 갑니다.
 
+- **본문·첨부(`body`·`set_body`·`attach`·`set_record`)**: `/issue story-sync`가 씁니다. command·monitor 출처는 넷 다 exit 5입니다.
+
+  | 동작 | GitHub | Jira |
+  |---|---|---|
+  | `body <ref>` | 원문 본문과 본문 속 지문 기록 | REST v2 본문(wiki markup)·첨부 파일 이름·이슈 속성의 지문 기록 |
+  | `set_body <ref> <파일>` | `gh issue edit --body-file` | REST v2 `PUT`(파일 내용은 wiki markup) |
+  | `attach <ref> <파일>` | exit 5(첨부 API 없음) | 파일 첨부 |
+  | `set_record <ref> <json 파일>` | exit 5(기록은 본문에 담음) | 이슈 속성 `ai-harness.story-sync` |
+
+  `body`는 `{"id","source","url","body","attachments":[이름],"record":{…}|null}`을 냅니다. 본문을 평문으로 바꾸는 `fetch`와 달리 이미지 표기가 남습니다.
+
+<a id="story-sync"></a>
+
+### 스토리 카드 동기화 (`/issue story-sync`)
+
+`skills/issue/scripts/story_sync.py`가 카드·이미지·첨부·정책의 지문과 마지막으로 올린 이슈 본문의 지문을 비교합니다. 바뀐 것이 없으면 쓰지 않고, 트래커에서 사람이 본문을 고쳤거나 올린 첨부를 지웠으면 덮지 않고 `conflict`로 멈춥니다. 지문은 GitHub 이슈 본문 마지막의 숨은 줄(`<!-- ai-harness:story-sync {...} -->`)이나 Jira 이슈 속성에 남고, 경로 대신 해시만 담습니다.
+
+- **쓰기 전 확인**: `plan`이 바뀐 항목·본문 diff·보낼 쓰기와 `plan_id`를 내고, `apply --confirm <plan_id>`만 씁니다. 그 사이 이슈나 원본이 바뀌면 거부합니다.
+- **이미지와 첨부**: Jira는 파일과 묶은 폴더(zip)를 올리고 본문에 넣습니다. 바뀐 파일은 새 이름으로 더하고 옛 첨부는 지우지 않습니다. GitHub는 첨부 API가 없어, 이슈 화면에 직접 올린 주소를 넣어야 합니다. 폴더를 묶을 때 심볼릭 링크, 점으로 시작하는 파일·폴더, `node_modules`는 뺍니다. 묶은 파일 안의 내용은 검사하지 않습니다.
+- **본문 검사**: 로컬 절대 경로(`/Users/…`·`/home/…`·`C:\Users\…`), `file://`, localhost·루프백·사설 IP 링크는 늘 막습니다. 저장소가 더 막을 것은 [규칙 문서](#skill-rules)(`.ai-harness/docs/skill-rules/issue.md`)에 아래 울타리로 적습니다. 한 줄에 `<이름> <정규식>`이고 `#`으로 시작하는 줄은 설명입니다. 정규식이 틀리거나 규칙 파일이 없으면 올리지 않고 멈춥니다(exit 2).
+
+  ````markdown
+  ```story-sync-forbid
+  # 공개 이슈에 싣지 않을 것
+  internal-doc docs/internal/
+  private-wiki https://wiki\.example\.com/
+  ```
+  ````
+
+- **다른 검사 도구에서**: `python3 -I <플러그인>/skills/issue/scripts/story_sync.py check-body <파일> [--rules <규칙 문서>]... [--format json]`은 트래커를 부르지 않습니다. 위반이 있으면 줄 번호와 규칙 이름을 내고 exit 1입니다.
+
 저장 위치를 바꾸려면 셸 프로파일에 설정합니다.
 
 ```bash
