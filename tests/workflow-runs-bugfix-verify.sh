@@ -85,4 +85,25 @@ bug_run bug_noop
 assert_eq "30:null" "$DRIVER_RC:$(run_state '.resolution // null')" "a plain-text no-change fix leaves no resolution"
 pass "#850: fix records an already-resolved judgment without changing the exit"
 
+# #1247: fix가 파일을 고친 뒤 stop → resume하면 fix가 다시 돌고 추가 변경이 없어도, 처음 fix가 시작한 트리 대비 변경이 있으므로 verify로 간다.
+new_driver_repo bug_fix_stop_resume
+driver start --workflow bug-fix --runtime codex --request "total ignores tax"
+assert_eq "10" "$DRIVER_RC" "the bug-fix run waits for approval before the stop/resume check"
+touch "$FAKE_LOG.hold"
+driver_tty_approve >/dev/null 2>&1 &
+BF_APPROVE_PID=$!
+for _ in $(seq 1 100); do [[ -f "$FAKE_LOG.fix.wrote" ]] && break; sleep 0.1; done
+[[ -f "$FAKE_LOG.fix.wrote" ]] || { pkill -P "$BF_APPROVE_PID" 2>/dev/null || true; fail "the first fix call did not write the cause file within 10s"; }
+driver stop
+assert_eq "0:stopped" "$DRIVER_RC:$(run_state .status)" "stop ends the run during fix ($DRIVER_OUT)"
+rm -f "$FAKE_LOG.hold"
+wait "$BF_APPROVE_PID" 2>/dev/null || true
+pkill -P "$BF_APPROVE_PID" 2>/dev/null || true
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "resume after a stop in fix reaches done, not 'fix changed nothing' ($DRIVER_OUT)"
+assert_eq "2" "$(grep -c '^fix ' "$FAKE_LOG")" "fix ran twice: the first call, then the resumed one that changed nothing"
+assert_contains "$(run_state '[.history[] | .from + ">" + .to] | join(",")')" "fix>verify" "the resumed fix goes to verify"
+assert_eq "false" "$(run_state 'has("fix_start_fingerprint")')" "the fix start fingerprint is dropped once fix moves on to verify"
+pass "#1247: a fix interrupted by stop keeps its start tree, so the resumed fix is judged against it"
+
 finish_tests

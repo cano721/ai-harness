@@ -1621,11 +1621,13 @@ finish() { # status message — 종료 코드는 status_exit_code가 정한다
 # 추적 파일 diff + 미추적 파일 내용까지 포함한 작업 트리 지문. .gitignore 대상(빌드 산출물)은 제외된다.
 # 매번 새로 구한다. 노드 사이 재사용은 fp_now가 맡는다.
 fingerprint() { # [rev-parse HEAD 출력] — 방금 read_head로 읽은 값을 넘기면 HEAD를 다시 읽지 않는다
-  {
-    if (($#)); then [[ -z "$1" ]] || printf '%s\n' "$1"; else git -C "$REPO" rev-parse HEAD 2>/dev/null || true; fi
-    git -C "$REPO" diff HEAD --binary 2>/dev/null || true
-    git -C "$REPO" ls-files --others --exclude-standard -z | untracked_hashes
-  } | git hash-object --stdin
+  fingerprint_input "$@" | git hash-object --stdin
+}
+# 지문이 해시하는 바이트열: HEAD, git diff HEAD --binary, 미추적 파일 이름·해시. 읽기 전용 노드 위반 증거(#1247)도 이 바이트열을 남긴다.
+fingerprint_input() { # [rev-parse HEAD 출력]
+  if (($#)); then [[ -z "$1" ]] || printf '%s\n' "$1"; else git -C "$REPO" rev-parse HEAD 2>/dev/null || true; fi
+  git -C "$REPO" diff HEAD --binary 2>/dev/null || true
+  git -C "$REPO" ls-files --others --exclude-standard -z | untracked_hashes
 }
 # NUL로 끊은 미추적 파일 이름을 받아 파일마다 "<이름>\0<해시>\n"을 낸다. 해시는 hash-object --stdin-paths 한 번으로 구한다(#585).
 # 줄바꿈이 든 이름이 있거나 한 번에 다 구하지 못하면 예전처럼 파일마다 구한다 — 바이트열이 같아야 저장된 기준점 지문과 맞는다.
@@ -2810,7 +2812,7 @@ record_resolution() { # node label
 }
 
 run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로, 쓰기 노드는 승인으로 지킨다
-  local node="$1" before writable rn_commands rn_approved rn_head
+  local node="$1" before writable rn_commands rn_approved rn_head rn_ev rn_dir rn_head0 rn_tree0 rn_tree1 rn_changed
   read -r writable _ _ rn_commands _ <<<"$(node_attrs "$node")"
   # 승인 여부와 지켜야 할 HEAD를 에이전트 전에 jq 한 번에 읽는다(#640). .head는 이 러너만 옮기고 에이전트가 도는 동안에는 옮기지 않는다.
   IFS=$'\037' read -r rn_approved rn_head <<<"$(state_fields '((.approval.brief_hash // "" | tostring) == (.brief_hash | tostring)), (.head // .start_head)')"
@@ -2834,16 +2836,36 @@ run_node() { # node label prompt [schema]: 읽기 전용 노드는 지문으로,
     run_agent "$@"
     guard_head "$node" "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'none')" "$rn_head"
   else
-    fp_now
-    before="$FP"
+    # 전후 지문은 캐시 없이 새로 구하고 그 입력을 파일로 둔다(#1247). 같으면 지우고, 다르면 증거 폴더로 옮긴다.
+    rn_ev="$RUN/readonly-$node"
+    read_head
+    rn_head0="$REPO_HEAD"
+    fingerprint_input "$REPO_HEAD_OUT" >"$rn_ev.before.input"
+    before="$(git hash-object --stdin <"$rn_ev.before.input")"
+    rn_tree0="$(worktree_tree)"
     run_agent "$@"
     # 에이전트가 끝난 뒤 HEAD를 한 번 읽어 지문 비교와 HEAD 감시에 같이 쓴다.
     read_head
-    fp_now "$REPO_HEAD_OUT"
+    fingerprint_input "$REPO_HEAD_OUT" >"$rn_ev.after.input"
+    FP="$(git hash-object --stdin <"$rn_ev.after.input")"
+    FP_CACHE="$FP" FP_CACHE_HEAD="$REPO_HEAD_OUT"
     # remote_ci 도중 깨끗한 작업 트리에 base 병합 커밋 하나만 더해진 것은 remote_ci가 sync_base로 넘긴다(#508).
-    [[ "$FP" == "$before" ]] \
-      || { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; } \
-      || finish invariant_violation "read-only node '$node' changed the working tree: $(git -c core.quotepath=false -C "$REPO" status --porcelain | head -n 10 | paste -sd ';' -). Remove those changes before starting again"
+    if [[ "$FP" != "$before" ]] && ! { [[ "$node" == remote_ci ]] && outside_base_merge "$REPO_HEAD_OUT"; }; then
+      rn_tree1="$(worktree_tree)"
+      rn_dir="$RUN/readonly-violation-$node"
+      rm -rf "$rn_dir"
+      mkdir -p "$rn_dir"
+      mv "$rn_ev.before.input" "$rn_dir/before.input"
+      mv "$rn_ev.after.input" "$rn_dir/after.input"
+      printf '%s\n' "$before" >"$rn_dir/before.fingerprint"
+      printf '%s\n' "$FP" >"$rn_dir/after.fingerprint"
+      printf 'before %s\nafter %s\n' "$rn_head0" "$REPO_HEAD" >"$rn_dir/head"
+      printf 'before %s\nafter %s\n' "$rn_tree0" "$rn_tree1" >"$rn_dir/tree"
+      git -c core.quotepath=false -C "$REPO" diff --name-status "$rn_tree0" "$rn_tree1" >"$rn_dir/changes" 2>&1 || true
+      rn_changed="$(head -n 10 "$rn_dir/changes" | tr '\t' ' ' | paste -sd ';' -)"
+      finish invariant_violation "read-only node '$node' changed the working tree: ${rn_changed:-no file differs from the start tree}; see $rn_dir. Remove those changes before starting again"
+    fi
+    rm -f "$rn_ev.before.input" "$rn_ev.after.input"
     guard_head "$node" "$REPO_HEAD" "$rn_head"
   fi
 }
@@ -7335,7 +7357,11 @@ Return a concise summary of the regression evidence and the commands you ran.
 $(brief_context)"
         rg_paths="$(git -c core.quotepath=false -C "$REPO" diff --name-only "$rg_before" "$(worktree_tree)")"
         checkpoint regression
-        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0)))' --arg rg_p "$rg_paths"
+        # fix의 무변경 판정 기준(#1247): fix가 처음 시작하는 트리. resume으로 fix를 다시 돌아도 이 값과 비교한다.
+        fp_invalidate
+        fp_now
+        go regression "" '.regression_paths = ($rg_p | split("\n") | map(select(length > 0))) | .fix_start_fingerprint = $rg_fp' \
+          --arg rg_p "$rg_paths" --arg rg_fp "$FP"
         ;;
       fix)
         local before_fix denied
@@ -7372,15 +7398,20 @@ $(brief_context)"
           go fix ""
           continue
         fi
-        local fx_cause fx_gap
+        local fx_cause fx_gap fx_start fx_checks
         fx_cause="$(jq -r '.cause_location // "production"' "$RUN/brief.json" 2>/dev/null || true)"
-        fp_now
-        before_fix="$FP"
+        state_vars 'fx_start=(.fix_start_fingerprint // "")' 'fx_checks=((.checks // []) | join(" ; "))'
+        if [[ -n "$fx_start" ]]; then
+          before_fix="$fx_start"
+        else
+          fp_now
+          before_fix="$FP"
+        fi
         run_node fix fix "$CONTEXT
 
 You are the fix node of the bug-fix graph. Fix the cause in production code within the approved scope, delegating to the project's role agents when the workflow says so. Do not weaken, skip, or delete the regression verification.$([[ "$fx_cause" != tests ]] || printf '%s' "
 The approved brief puts the cause in the tests: when the regression node's change already removed it, you do not need to change production code. Do not weaken the regression verification.")
-Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')
+Do not commit, push, create a PR, or change scope. $HEAD_RULE After you finish, the driver itself runs these checks: $fx_checks
 $FULL_REGRESSION_RULE
 Return JSON matching the schema: summary is a concise summary of the cause, the changed areas, and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
 
@@ -7396,7 +7427,7 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
               else "" end')"
           if [[ "$fx_cause" == tests && -z "$fx_gap" ]]; then
             log "fix skipped: cause fixed in regression ($(state '.regression_paths | join(", ")'))"
-            go fix "" '.fix_skipped = "cause fixed in regression"'
+            go fix "" '.fix_skipped = "cause fixed in regression" | del(.fix_start_fingerprint)'
             continue
           fi
           [[ "$fx_cause" == tests ]] || fx_gap="the brief does not put the cause in tests"
@@ -7404,7 +7435,7 @@ $(brief_context)" "$RESOLUTION_SCHEMA"
           finish incomplete "fix changed nothing; an approved bug fix cannot be done without a change to the cause ($fx_gap)"
         fi
         checkpoint fix
-        go fix ""
+        go fix "" 'del(.fix_start_fingerprint)'
         ;;
       plan) release_plan ;;
       prepare) release_prepare ;;
