@@ -1686,4 +1686,91 @@ bash "$ROOT/scripts/identifier-scan.sh" "$ROOT/scripts/board/account_switch.py" 
   "$ROOT/scripts/board/account_notice.py" "$ROOT/changelog.d/1103-auto-mode-notice.md" "$ROOT/scripts/board/account_local.py" >/dev/null || fail "identifier scan passes"
 pass "A12 identifier scan"
 
+# R1(#1237): Orca가 세션을 새 핸들로 다시 띄워도(sid는 같음) 전환 때 잡은 대상(sid)을 찾아 새 핸들로 재개를 보낸다.
+# 이력 terminal은 새 핸들, from_terminal은 옛 핸들이고 '세션을 찾지 못함'은 남기지 않는다.
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+as_session 61 '{"status":"busy","state":"running","sid":"sid-61"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "sid-61" "$(jq -r --arg h "$(as_handle 61)" '.resume.target_sids[$h]' "$AS_STATE")" "#1237 R1 the switch records the sid of each target"
+as_session 62 '{"sid":"sid-61"}' | jq -s . >"$AS_SESS"
+for _ in 1 2 3; do as_run || fail "runner run"; done
+assert_eq "1" "$(grep -c "^terminal send $(as_handle 62) " "$AS_LOG" || true)" "#1237 R1 the resume goes to the new handle once"
+assert_eq "1" "$(as_sends)" "#1237 R1 nothing else is sent"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "resume")] | length' "$AS_HIST")" "#1237 R1 one resume in history"
+assert_eq "$(as_handle 62)" "$(jq -rs '[.[] | select(.kind == "resume")][0].terminal' "$AS_HIST")" "#1237 R1 history terminal is the new handle"
+assert_eq "$(as_handle 61)" "$(jq -rs '[.[] | select(.kind == "resume")][0].from_terminal' "$AS_HIST")" "#1237 R1 history from_terminal is the old handle"
+case "$(<"$AS_HIST")" in *"세션을 찾지 못함"*) fail "#1237 R1 a target found by sid is not recorded as missing" ;; esac
+assert_eq "1" "$(jq '.resume.sent | length' "$AS_STATE")" "#1237 R1 sent has one entry"
+pass "#1237 R1 resume follows a session whose handle changed (same sid)"
+
+# R2(#1237): 헤드리스(`claude -p`) 러너 세션은 재개 대상에 넣지 않는다. 대조군 일반 세션은 그대로 대상이다.
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+{ as_session 63 '{"status":"busy","state":"running","sid":"sid-63","headless":true}'; as_session 64 "$AS_BUSY"; } | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+assert_eq "no" "$(jq -r --arg h "$(as_handle 63)" 'if (.resume.targets | index($h)) == null then "no" else "yes" end' "$AS_STATE")" "#1237 R2 the headless session is not a target"
+assert_eq "yes" "$(jq -r --arg h "$(as_handle 64)" 'if (.resume.targets | index($h)) == null then "no" else "yes" end' "$AS_STATE")" "#1237 R2 the interactive session is a target"
+{ as_session 63 '{"status":"busy","state":"running","sid":"sid-63","headless":true}'; as_session 64; } | jq -s . >"$AS_SESS"
+for _ in 1 2; do as_run || fail "runner run"; done
+assert_eq "0" "$(grep -c "^terminal send $(as_handle 63) " "$AS_LOG" || true)" "#1237 R2 no resume to the headless session"
+assert_eq "0" "$(jq -s --arg h "$(as_handle 63)" '[.[] | select(.kind == "resume_skip" and .terminal == $h)] | length' "$AS_HIST")" "#1237 R2 no skip record for the headless session"
+assert_eq "1" "$(grep -c "^terminal send $(as_handle 64) " "$AS_LOG" || true)" "#1237 R2 the interactive session is resumed once"
+pass "#1237 R2 headless sessions are excluded from resume targets"
+
+# R3(#1237): 같은 sid가 새 핸들에서 진짜 작업 중이면 보내지 않고 '작업 중인 세션'만 남긴다(terminal은 새 핸들, from_terminal은 옛 핸들).
+as_reset; rm -f "$AS_SCREENS"/*.json
+as_accounts a 95/50 10 10
+as_settings true 0 false true
+as_session 65 '{"status":"busy","state":"running","sid":"sid-65"}' | jq -s . >"$AS_SESS"
+as_run || fail "runner run"
+as_session 66 '{"status":"busy","state":"running","sid":"sid-65"}' | jq -s . >"$AS_SESS"
+for _ in 1 2; do as_run || fail "runner run"; done
+assert_eq "0" "$(as_sends)" "#1237 R3 a busy session gets no resume"
+assert_eq "1" "$(jq -s '[.[] | select(.kind == "resume_skip")] | length' "$AS_HIST")" "#1237 R3 exactly one skip record"
+assert_eq "작업 중인 세션" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].reason' "$AS_HIST")" "#1237 R3 skip reason is busy"
+assert_eq "$(as_handle 66)" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].terminal' "$AS_HIST")" "#1237 R3 skip terminal is the new handle"
+assert_eq "$(as_handle 65)" "$(jq -rs '[.[] | select(.kind == "resume_skip")][0].from_terminal' "$AS_HIST")" "#1237 R3 skip from_terminal is the old handle"
+case "$(<"$AS_HIST")" in *"세션을 찾지 못함"*) fail "#1237 R3 a target found by sid is not recorded as missing" ;; esac
+pass "#1237 R3 a really busy session found by sid is skipped once as busy"
+
+# R4(#1237): view()가 history.jsonl 전체를 세어 state.resume_summary를 낸다. 읽기만 하고 파일·state.json은 건드리지 않는다.
+as_reset
+mkdir -p "$AS_DATA/account-switch"
+{
+  jq -cn '{at:"2026-01-01T00:00:00Z", kind:"switch", switch_id:"s1"}'
+  jq -cn '{at:"2026-01-01T00:01:00Z", kind:"resume", switch_id:"s1", terminal:"term_a"}'
+  jq -cn '{at:"2026-01-01T00:01:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_b", reason:"작업 중인 세션"}'
+  jq -cn '{at:"2026-01-01T00:02:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_c", reason:"작업 중인 세션"}'
+  jq -cn '{at:"2026-01-01T00:02:00Z", kind:"resume_skip", switch_id:"s1", terminal:"term_d", reason:"세션을 찾지 못함"}'
+} >"$AS_HIST"
+as_mtime() { python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+AS_H_BEFORE="$(<"$AS_HIST")"; AS_M_BEFORE="$(as_mtime "$AS_HIST")"
+AS_HAD_STATE=0; [ -f "$AS_STATE" ] && AS_HAD_STATE=1
+AS_SUM="$(HARNESS_METRICS_DIR="$AS_DATA" python3 -c 'import sys,json; sys.path.insert(0,sys.argv[1]); import account_switch; print(json.dumps(account_switch.view(host=None)["state"]["resume_summary"], ensure_ascii=False, sort_keys=True))' "$ROOT/scripts/board" 2>&1)" || fail "#1237 R4 view() has state.resume_summary: $AS_SUM"
+assert_eq '{"sent": 1, "skipped": {"세션을 찾지 못함": 1, "작업 중인 세션": 2}}' "$AS_SUM" "#1237 R4 resume_summary counts the whole history"
+assert_eq "$AS_H_BEFORE" "$(<"$AS_HIST")" "#1237 R4 view does not rewrite history"
+assert_eq "$AS_M_BEFORE" "$(as_mtime "$AS_HIST")" "#1237 R4 view does not touch the history mtime"
+AS_HAS_STATE=0; [ -f "$AS_STATE" ] && AS_HAS_STATE=1
+assert_eq "$AS_HAD_STATE" "$AS_HAS_STATE" "#1237 R4 view does not create state.json"
+pass "#1237 R4 view reports resume_summary without writing"
+
+# R5(#1237): annotate가 claude 명령줄 인자의 -p/--print로 headless를 표시한다. 환경 토큰(NAME=…) 안의 --print는 무시한다.
+mkdir -p "$AS_T/psbin"
+cat >"$AS_T/psbin/ps" <<EOF2
+#!/usr/bin/env bash
+cat <<'OUT'
+  701 claude -p --output-format stream-json ORCA_TERMINAL_HANDLE=$(as_handle 71) HOME=/x
+  702 claude --resume x ORCA_TERMINAL_HANDLE=$(as_handle 72) HOME=/x
+  703 claude --resume y HM_X=--print ORCA_TERMINAL_HANDLE=$(as_handle 73)
+OUT
+EOF2
+chmod +x "$AS_T/psbin/ps"
+AS_ANN="$(PATH="$AS_T/psbin:$PATH" python3 -c 'import sys,json; sys.path.insert(0,sys.argv[1]); import account_host_orca as O; items=[{"pid":701},{"pid":702},{"pid":703}]; O.OrcaSessions("/nonexistent").annotate(items); print(json.dumps(items))' "$ROOT/scripts/board")" || fail "#1237 R5 annotate runs"
+assert_eq "$(as_handle 71) $(as_handle 72) $(as_handle 73)" "$(jq -r 'map(.host_ref) | join(" ")' <<<"$AS_ANN")" "#1237 R5 host_ref is the Orca handle of each process"
+assert_eq "true false false" "$(jq -r 'map(.headless == true) | map(tostring) | join(" ")' <<<"$AS_ANN")" "#1237 R5 only the -p process is headless"
+pass "#1237 R5 annotate marks headless claude -p sessions"
+
 finish_tests

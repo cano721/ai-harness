@@ -13,7 +13,8 @@
   usage_weekly·usage_weekly_resets_at으로 따로 싣는다(#1047). updatedAt(객체, 없으면 창들 중 가장 늦은 값)을 usage_at으로 싣는다.
   updatedAt이 list(stale_after=초)보다 오래되면 usage_stale=true이고 사용량 값(usage·usage_5h·usage_weekly)은 None.
   시각은 ISO 8601과 epoch 초·밀리초를 모두 받는다.
-- 세션: 보드 세션 항목의 pid 환경변수에서 Orca 터미널 핸들(term_…)을 읽어 host_ref로 붙이고, `terminal send`로 재개 지시를,
+- 세션: 보드 세션 항목의 pid 환경변수에서 Orca 터미널 핸들(term_…)을 읽어 host_ref로 붙이고(같은 ps 결과의 명령줄 인자에
+  -p·--print가 있으면 headless=True, #1237), `terminal send`로 재개 지시를,
   `terminal read --screen`으로 입력창 글을 읽는다.
 - 계정 확인 창(#919): Claude Code는 다른 계정이 만든 세션에 메시지를 보내면 `This session belongs to another account` 창을 띄우고
   기본 선택이 `Exit Claude Code`다. 화면에서 이 문구와 `and continue`로 끝나는 메뉴 줄을 함께 보면 창으로 본다.
@@ -261,6 +262,40 @@ class OrcaAccounts(account_host.AccountProvider):
         return _ok(_run(self.exe, ["account", "select", "--agent", "claude", "--account", account_id, "--json"]))
 
 
+ENV_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+HEADLESS_ARGS = ("-p", "--print")
+
+
+def ps_line(line):
+    """`ps eww -o pid=,command=` 한 줄 → (pid, 핸들 또는 None, headless). pid가 없으면 None. 순수 함수.
+    eww는 명령줄 뒤에 환경변수(NAME=…)를 붙이므로 헤드리스 판정은 첫 환경 토큰 앞의 인자만 본다."""
+    pid, _, rest = line.strip().partition(" ")
+    if not pid.isdigit():
+        return None
+    m = re.search(r"ORCA_TERMINAL_HANDLE=(" + HANDLE.pattern + ")", rest)
+    args = []
+    for tok in rest.split():
+        if ENV_TOKEN.match(tok):
+            break
+        args.append(tok)
+    return int(pid), (m.group(1) if m else None), any(a in HEADLESS_ARGS for a in args[1:])
+
+
+def _ps_procs(pids):
+    """살아 있는 프로세스 → {pid: (핸들 또는 None, headless)}. Windows에는 ps eww가 없어 빈 결과(#618)."""
+    import platform_compat
+    if not pids or platform_compat.is_windows():
+        return {}
+    out = subprocess.run(["ps", "eww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True, timeout=5).stdout
+    found = {}
+    for line in out.splitlines():
+        p = ps_line(line)
+        if p:
+            found[p[0]] = p[1:]
+    return found
+
+
 class OrcaSessions(account_host.SessionController):
     capabilities = ("resume",)
 
@@ -268,14 +303,20 @@ class OrcaSessions(account_host.SessionController):
         self.exe = exe
 
     def annotate(self, items):
+        """세션 항목에 Orca 터미널 핸들(host_ref)을 붙이고, `claude -p`/`--print`로 뜬 헤드리스 프로세스에는 headless=True를
+        붙인다(#1237) — 러너 노드처럼 타이핑으로 재개할 수 없는 세션이다."""
         try:
-            import groups
-            handles = groups._handles_of([i["pid"] for i in items if isinstance(i, dict) and i.get("pid")])
+            procs = _ps_procs([i["pid"] for i in items if isinstance(i, dict) and i.get("pid")])
         except Exception:
-            handles = {}
+            procs = {}
         for i in items:
-            if isinstance(i, dict) and i.get("pid") in handles:
-                i["host_ref"] = handles[i["pid"]]
+            if not isinstance(i, dict) or i.get("pid") not in procs:
+                continue
+            handle, headless = procs[i["pid"]]
+            if handle:
+                i["host_ref"] = handle
+            if headless:
+                i["headless"] = True
 
     def valid_ref(self, ref):
         return isinstance(ref, str) and bool(HANDLE.fullmatch(ref))
