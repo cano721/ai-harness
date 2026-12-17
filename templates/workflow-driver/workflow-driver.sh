@@ -405,10 +405,10 @@ proc_lstart() { # pid → 시작 시각. ps lstart는 로케일·TZ를 따르므
 }
 # 러너를 지금 쥔 Claude 세션(#1242): {session:{id, config_dir, terminal}}. start의 launched_by와 달리 resume·approve로 이어 간 세션으로 바뀐다 —
 # 패널이 그 세션(계정 폴더·터미널 탭)으로 바로 간다. 무인 실행과 세션 밖 실행은 {}.
-process_session() {
-  if [[ "${HM_INTERNAL_SESSION:-}" == 1 || -z "${CLAUDE_CODE_SESSION_ID:-}" ]]; then printf '{}'; return 0; fi
-  jq -cn --arg id "$CLAUDE_CODE_SESSION_ID" --arg cfg "${CLAUDE_CONFIG_DIR:-}" --arg term "${ORCA_TERMINAL_HANDLE:-}" '{session: {id: $id, config_dir: $cfg, terminal: $term}}'
-}
+# 러너의 jq 호출 수를 늘리지 않도록 .process를 쓰는 jq 안에서 환경 변수를 바로 읽는다.
+# shellcheck disable=SC2016  # jq 프로그램이라 셸이 펼치지 않는다
+JQ_PROCESS_SESSION='(if $ENV.HM_INTERNAL_SESSION == "1" or ($ENV.CLAUDE_CODE_SESSION_ID // "") == "" then {}
+  else {session: {id: $ENV.CLAUDE_CODE_SESSION_ID, config_dir: ($ENV.CLAUDE_CONFIG_DIR // ""), terminal: ($ENV.ORCA_TERMINAL_HANDLE // "")}} end)'
 runner_alive() { # [pid lstart — 방금 상태에서 읽은 값] → 기록된 러너가 살아 있으면 0. lstart가 다르면 PID를 다른 프로세스가 다시 쓴 것이다.
   local pid
   if (($#)); then pid="$1"; else pid="$(state '.process.pid // ""')"; fi
@@ -8482,7 +8482,7 @@ case "$CMD" in
       --arg rb_fs "$RUN_FORK_SOURCE" --arg rb_fv "$RUN_FORK_VIA" --arg rb_rf "$RUN_RULE_FROM" --arg rb_rb "$RUN_RULE_BASE" \
       --arg bl_head "$REPO_HEAD" --arg bl_fp "$FP" --arg bl_tree "$(worktree_tree 2>/dev/null || true)" --arg bl_at "$(now_utc)" \
       --argjson pr_p "$$" --argjson pr_g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg pr_l "$(proc_lstart $$)" \
-      --argjson pr_s "$(process_session)" --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" --arg ig "$manifest_interrogate" \
+      --arg lb_rt "$lb_rt" --arg lb_sid "$lb_sid" --arg lb_human "$lb_human" --argjson prod "$product_json" --arg repo_settings "$repo_settings" --arg ig "$manifest_interrogate" \
       --arg acc_bl "$manifest_accept_repair" --argjson acc_sub "${manifest_accept_substitute:-[]}" \
       '{run_id:$id, workflow:$wf, repo:$repo, runtime:$rt, request:$req, graph:$graph, node:$node, start_head:$head, head:$head, started_at:$t,
         branch:(if $br == "" then null else $br end),
@@ -8500,7 +8500,7 @@ case "$CMD" in
           tag:(if $ver == "" then null else $rel.tag_prefix + $ver end), branch:(if $ver == "" then null else $rel.branch_prefix + $ver end)} else null end),
         monitor_error:$mon, investigation:(if $inv == "" then null else $inv end), review_delivery:$rd, issue:$issue, status:"running", attempts:0, cli_checks:($cli | map(select(length > 0))), checks:[], checkpoints:[], findings:[], history:[]}
         | .repo_baseline = {head: $bl_head, fingerprint: $bl_fp, tree: $bl_tree, at: $bl_at}
-        | .process = ({pid: $pr_p, pgid: $pr_g, lstart: $pr_l} + $pr_s)
+        | .process = ({pid: $pr_p, pgid: $pr_g, lstart: $pr_l} + '"$JQ_PROCESS_SESSION"')
         | if $rissue == null then . else .request_issue = $rissue end
         | if $lb_rt != "" then .launched_by = {runtime: $lb_rt, session_id: $lb_sid} elif $lb_human == "1" then .launched_by = {human: true} else . end' >"$STATE.tmp.$$"
     # 시작 상태도 임시 파일에 쓰고 비어 있지 않을 때만 옮긴다(#1178). 위 jq는 객체 리터럴 하나만 낸다.
@@ -9120,7 +9120,7 @@ if [[ "$CMD" == start ]]; then
   GO_NODE="$GRAPH_ENTRY"
 else
   # 대기 중 끊긴 런의 사용량 한도 대기 기록(#781)은 이어 가는 러너가 같은 노드를 다시 돌리므로 지운다.
-  state_set '.status = "running" | .process = ({pid: $p, pgid: $g, lstart: $l} + $s) | del(.limit_wait)' --argjson p "$$" --argjson s "$(process_session)" \
+  state_set '.status = "running" | .process = ({pid: $p, pgid: $g, lstart: $l} + '"$JQ_PROCESS_SESSION"') | del(.limit_wait)' --argjson p "$$" \
     --argjson g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(proc_lstart $$)"
   rm -f "$REVISE_CLOSED"
   # resume은 처음 읽은 노드를 그대로 잇는다. 그 뒤 이 러너의 쓰기(기준점 수락·running)는 노드를 바꾸지 않는다.
