@@ -54,6 +54,9 @@ case "$1 $2" in
   "POST "*/rest/api/3/issue/ABC-123/comment) echo '{"id":"9"}' ;;
   "POST "*/rest/api/3/issue/ABC-123/remotelink) echo '{"id":1}' ;;
   "PUT "*/rest/api/3/issue/ABC-123) : ;;
+  "PUT "*/rest/api/2/issue/ABC-123 | "PUT "*/rest/api/3/issue/ABC-123/properties/ai-harness.story-sync) : ;;
+  "POST "*/rest/api/3/issue/ABC-123/attachments) jq -cn --arg f "${3##*/}" '[{id: "5", filename: $f}]' ;;
+  "GET "*/rest/api/2/issue/ABC-123*) cat "$IS_JIRA_ISSUE" ;;
   "GET "*/rest/api/3/issue/ABC-123*) cat "${IS_JIRA_ISSUE:-$IS_FIX/jira-issue.json}" ;;
   "POST "*/rest/api/3/search/jql)
     if [[ "${3:-}" == *tok2* ]]; then cat "$IS_FIX/jira-search-2.json"; else cat "$IS_FIX/jira-search-1.json"; fi ;;
@@ -691,5 +694,88 @@ rc=0; is_mon detect monitor:bad >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "a malformed monitor ref is an argument error"
 rm -rf "$IS_DATA/autofix"
 pass "#1197 the monitor source maps autofix candidates to issue objects and writes only local state"
+
+# 19(#1228). story-sync용 본문·첨부·기록 동작: GitHub는 본문만, Jira는 v2 본문(wiki markup)·첨부·이슈 속성. 나머지 출처는 exit 5.
+is_manifest '{"project_id":"is-svc"}'
+is_reset_logs
+jq -n --arg b $'본문\r\n\r\n<!-- ai-harness:story-sync {"v":1,"body":"ab"} -->\r\n' '{number: 42, url: "https://github.com/acme/svc/issues/42", body: $b}' >"$TEST_TMP/gh-body.json"
+out="$(IS_GH_VIEW="$TEST_TMP/gh-body.json" is_run body 42)" || fail "github body fails"
+assert_eq '42|github|[]|{"v":1,"body":"ab"}' "$(jq -r '"\(.id)|\(.source)|\(.attachments)|\(.record)"' <<<"$out")" "gh body carries the record"
+assert_eq "$(jq .body "$TEST_TMP/gh-body.json")" "$(jq .body <<<"$out")" "gh body is the raw text"
+out="$(is_run body 42)"
+assert_eq null "$(jq -c .record <<<"$out")" "gh body without a record"
+printf '새 본문\n' >"$TEST_TMP/new-body.md"
+is_reset_logs
+is_run set_body 42 "$TEST_TMP/new-body.md" >/dev/null || fail "github set_body fails"
+assert_eq "issue edit 42 --body-file $TEST_TMP/new-body.md --repo acme/svc" "$(cat "$IS_STUB/gh.log")" "gh set_body request"
+is_reset_logs
+printf '{"v":1}\n' >"$TEST_TMP/record.json"
+for act in "attach 42 $TEST_TMP/new-body.md" "set_record 42 $TEST_TMP/record.json"; do
+  read -r -a act_args <<<"$act"
+  rc=0; is_run "${act_args[@]}" >/dev/null 2>&1 || rc=$?
+  assert_eq 5 "$rc" "github does not support ${act_args[0]}"
+done
+assert_eq "" "$(cat "$IS_STUB/gh.log")" "unsupported github actions make no call"
+pass "issue-source github body and set_body (#1228)"
+
+is_local "$JIRA_CFG"
+is_jira_creds
+jq -n '{key: "ABC-123", fields: {description: "h2. 요구\r\n!a.png!", attachment: [{id: "1", filename: "a.png"}]}, properties: {"ai-harness.story-sync": {v: 1}}}' >"$TEST_TMP/jira-body.json"
+is_reset_logs
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-body.json" is_run body ABC-123)" || fail "jira body fails"
+assert_eq 'ABC-123|jira|["a.png"]|{"v":1}|true' "$(jq -r '"\(.id)|\(.source)|\(.attachments)|\(.record)|\(.body | contains("!a.png!"))"' <<<"$out")" "jira body keeps the image markup"
+assert_contains "$(cat "$IS_STUB/http.log")" "GET https://acme.atlassian.net/rest/api/2/issue/ABC-123?fields=description,attachment&properties=ai-harness.story-sync" "jira body uses REST v2"
+jq -n '{key: "ABC-123", fields: {description: null}}' >"$TEST_TMP/jira-empty.json"
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-empty.json" is_run body ABC-123)"
+assert_eq '|[]|null' "$(jq -r '"\(.body)|\(.attachments)|\(.record)"' <<<"$out")" "an empty jira issue"
+is_reset_logs
+is_run set_body ABC-123 "$TEST_TMP/new-body.md" >/dev/null || fail "jira set_body fails"
+assert_eq 'PUT https://acme.atlassian.net/rest/api/2/issue/ABC-123 {"fields":{"description":"새 본문\n"}}' "$(cat "$IS_STUB/http-args.log")" "jira set_body request"
+is_reset_logs
+out="$(is_run attach ABC-123 "$TEST_TMP/new-body.md")" || fail "jira attach fails"
+assert_eq "POST https://acme.atlassian.net/rest/api/3/issue/ABC-123/attachments @$TEST_TMP/new-body.md" "$(cat "$IS_STUB/http-args.log")" "jira attach request"
+assert_eq "new-body.md" "$(jq -r .name <<<"$out")" "jira attach returns the stored name"
+is_reset_logs
+is_run set_record ABC-123 "$TEST_TMP/record.json" >/dev/null || fail "jira set_record fails"
+assert_eq 'PUT https://acme.atlassian.net/rest/api/3/issue/ABC-123/properties/ai-harness.story-sync {"v":1}' "$(cat "$IS_STUB/http-args.log")" "jira set_record request"
+is_reset_logs
+printf 'not json\n' >"$TEST_TMP/bad-record.json"
+rc=0; is_run set_record ABC-123 "$TEST_TMP/bad-record.json" >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "a broken record file is an argument error"
+rc=0; is_run attach ABC-123 "$TEST_TMP/no-such-file" >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "a missing file is an argument error"
+assert_eq "" "$(cat "$IS_STUB/http.log")" "argument errors make no request"
+pass "issue-source jira body, attachments, and record (#1228)"
+
+# 실제 curl 호출 모양: 토큰은 stdin 설정으로만, 첨부는 XSRF 헤더와 파일 폼으로 보낸다.
+mkdir -p "$IS_STUB/curl-bin"
+cat >"$IS_STUB/curl-bin/curl" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$IS_STUB/curl-args.log"
+cat >"$IS_STUB/curl-stdin.log"
+printf '[{"id":"5","filename":"a.txt"}]\n200'
+EOS
+chmod +x "$IS_STUB/curl-bin/curl"
+printf 'x' >"$TEST_TMP/a;b\"c.txt"
+out="$( (cd "$IS_REPO" && env -u JIRA_BASE_URL -u ATLASSIAN_USER -u ATLASSIAN_API_TOKEN -u HM_ISSUE_HTTP -u HM_ISSUE_RE HARNESS_METRICS_DIR="$IS_DATA" \
+  HARNESS_CLAUDE_SETTINGS="$IS_SETTINGS" PATH="$IS_STUB/curl-bin:$PATH" "$ROOT/scripts/issue-source.sh" attach ABC-123 "$TEST_TMP/a;b\"c.txt") 2>&1)" || fail "attach through curl fails: $out"
+args="$(cat "$IS_STUB/curl-args.log")"
+assert_contains "$args" "X-Atlassian-Token: no-check" "attach sends the XSRF header"
+assert_contains "$args" "file=@\"$TEST_TMP/a;b\\\"c.txt\"" "attach quotes the file name"
+[[ "$args$out" != *tok-SECRET-123* ]] || fail "the token leaked into curl arguments or output"
+assert_contains "$(cat "$IS_STUB/curl-stdin.log")" "tok-SECRET-123" "the token goes through stdin"
+pass "issue-source attach keeps the token out of arguments (#1228)"
+
+is_local '{"source":"command","command":"scripts/fake-tracker.sh"}'
+for ref in 7 monitor:sentry:abc; do
+  for act in body set_body attach set_record; do
+    act_args=("$act" "$ref")
+    if [[ "$act" == set_record ]]; then act_args+=("$TEST_TMP/record.json"); elif [[ "$act" != body ]]; then act_args+=("$TEST_TMP/new-body.md"); fi
+    rc=0; out="$(is_run "${act_args[@]}" 2>/dev/null)" || rc=$?
+    assert_eq "5|" "$rc|$out" "$ref $act is exit 5"
+  done
+done
+is_local_rm
+pass "issue-source story-sync actions are exit 5 for other sources (#1228)"
 
 finish_tests

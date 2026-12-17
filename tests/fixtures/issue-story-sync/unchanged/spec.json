@@ -1,0 +1,22 @@
+{
+  "ref": "#42",
+  "card": {
+    "id": "docs/prd/point.md#포인트 적립",
+    "text_file": "tests/fixtures/issue-story-sync/unchanged/card.md"
+  },
+  "body_file": "tests/fixtures/issue-story-sync/unchanged/body.md",
+  "images": [
+    {
+      "name": "적립 화면",
+      "url": "https://example.com/earn.png",
+      "alt": "적립 화면"
+    }
+  ],
+  "attachments": [],
+  "policies": [
+    {
+      "id": "policies/point.md#적립",
+      "text_file": "tests/fixtures/issue-story-sync/unchanged/policy.md"
+    }
+  ]
+}

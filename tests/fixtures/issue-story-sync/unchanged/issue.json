@@ -1,0 +1,27 @@
+{
+  "id": "42",
+  "source": "github",
+  "url": "https://github.com/acme/svc/issues/42",
+  "body": "<!-- ai-harness:story docs/prd/point.md#포인트 적립 -->\n## 요구\n\n구매 확정 시 포인트를 적립한다.\n\n![적립 화면](https://example.com/earn.png)\n\n## 수용 기준\n\n- [ ] 구매 확정 뒤 1분 안에 적립 내역이 보인다.\n\n<!-- ai-harness:story-sync {\"attachments\":{},\"body\":\"00934ccb93c51f841e0081bd61508d54888af5ae2bde14664d9208c9d3e8626a\",\"card\":{\"h\":\"e66e6dd8df56a43592b1eb95c7960d1638743f1453258e3f53d5bd7b0bd2566e\",\"k\":\"68c0b6e3449d3d61\"},\"images\":{\"5649c49f6e843008\":{\"h\":\"aa628a5be98cc912056ddd13830b3acb0a8c835bce596ba7864f2475589c0ad4\",\"u\":\"aa628a5be98cc912\"}},\"policies\":{\"609d5fbb133582a0\":{\"h\":\"694d337266dcac1b2ff36dab1dd837e48eae3b8fe9b6b2b3080e16ac8199f3c1\"}},\"v\":1} -->\n",
+  "attachments": [],
+  "record": {
+    "attachments": {},
+    "body": "00934ccb93c51f841e0081bd61508d54888af5ae2bde14664d9208c9d3e8626a",
+    "card": {
+      "h": "e66e6dd8df56a43592b1eb95c7960d1638743f1453258e3f53d5bd7b0bd2566e",
+      "k": "68c0b6e3449d3d61"
+    },
+    "images": {
+      "5649c49f6e843008": {
+        "h": "aa628a5be98cc912056ddd13830b3acb0a8c835bce596ba7864f2475589c0ad4",
+        "u": "aa628a5be98cc912"
+      }
+    },
+    "policies": {
+      "609d5fbb133582a0": {
+        "h": "694d337266dcac1b2ff36dab1dd837e48eae3b8fe9b6b2b3080e16ac8199f3c1"
+      }
+    },
+    "v": 1
+  }
+}
