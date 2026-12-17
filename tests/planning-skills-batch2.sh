@@ -169,4 +169,28 @@ done
 assert_contains "$(skill_rules_section testcase-write)" "does not have to exist" "testcase-write works with repository rules alone"
 pass "second-batch planning skills read repository rule documents with a fixed priority and limits (#1224)"
 
+# policy-sync prd 모드(#1226): PRD나 그 diff만 받아 절마다 diff와 PRD 위치를 낸다. 확인 전에는 <product>를 고치지 않고
+# 제안본은 밖의 임시 폴더에 둔다. 언급이 없다는 이유로 규칙을 지우지 않는다.
+for w in "| **\`prd\`**" "PRD diff" "unified diff per section" "\`<PRD path> § <heading> (L<n>) @ <branch>\`" \
+  "temporary folder outside \`<product>\`" "no file in \`<product>\` changes" "Silence in the PRD is not a removal" \
+  "PRD 바뀐 거 정책에 반영해줘"; do
+  assert_contains "$PS2_SY" "$w" "policy-sync prd mode says $w"
+done
+PS2_ORDER="$(grep -oE 'policy-doc\.py (values|renumber|undecided)' "$ROOT/skills/policy-sync/SKILL.md" | awk '!seen[$2]++{printf "%s ", $2}')"
+assert_eq "values renumber undecided " "$PS2_ORDER" "policy-sync runs the document checks in order"
+assert_contains "$PS2_SY" "Never ask for confirmation while a check fails" "policy-sync does not present a failing proposal"
+assert_contains "$PS2_SY" "Exit 0 does not cover these: compare them yourself" "policy-sync states what the value check cannot read"
+pass "policy-sync turns a PRD change into cited section diffs without writing before confirmation (#1226)"
+
+# 미정 항목 위치(#1226): 저장소 규칙이 정하고 기본은 본문 표기다. 경로가 잘못되면 본문으로 되돌아가지 않고 멈춘다.
+PS2_MAY="$(skill_rules_section policy-sync | grep -F '**May set**')"
+assert_contains "$PS2_MAY" "where undecided items go" "policy-sync lets repository rules set the undecided location"
+PS2_UND="$(awk '/^### Undecided items$/{f=1; next} /^#/{f=0} f' "$ROOT/skills/policy-sync/SKILL.md")"
+for w in "Default" "\`미정\`" "no leading \`/\`, no \`..\`" "stop and report" "leave no marker in the policy body"; do
+  assert_contains "$PS2_UND" "$w" "policy-sync undecided items say $w"
+done
+assert_contains "$(<"$ROOT/docs/configuration.md")" "미정 항목 위치" "configuration.md documents the undecided location"
+assert_contains "$(cat "$ROOT"/changelog.d/1226-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1226)" "changelog entry for #1226"
+pass "policy-sync keeps undecided items where the repository rules say (#1226)"
+
 finish_tests
