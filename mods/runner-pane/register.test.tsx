@@ -44,7 +44,13 @@ test('opens for this project, shows the run, and attaches to its session', async
   expect((await ui.find({ type: 'Text', text: /입력 대기/ }))?.text).toContain('백그라운드 세션 입력 대기')
   expect((await ui.find({ type: 'Text', text: /끊김/ }))?.text).toContain('1')
 
+  // 접힌 항목도 누를 수 있다는 표시가 보이고, 누르면 그 항목만 펼침 표시로 바뀐다.
+  expect((await ui.findAll({ type: 'Text', text: /^▸$/ })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^▾$/ })).length).toBe(0)
   await ui.press({ key: 'row-r1' })
+  expect((await ui.findAll({ type: 'Text', text: /^▸$/ })).length).toBe(1)
+  expect((await ui.findAll({ type: 'Text', text: /^▾$/ })).length).toBe(1)
+
   await ui.press({ key: 'go-r1' })
   const attach = ran.find(argv => argv.includes('create'))
   expect(attach?.join(' ')).toContain("CLAUDE_CONFIG_DIR='/acct-b' claude attach 'ab12'")

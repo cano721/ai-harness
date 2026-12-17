@@ -209,6 +209,9 @@ export const register: Register = on => {
                   {run.node} {run.node_since ? duration(now - run.node_since) : '-'} · {duration(now - run.last_activity)} 전{look.note}
                   {run.limit_resume ? ` · 한도 대기, ${run.limit_resume} 재개` : ''}
                 </Text>
+                <Box flexShrink={0}>
+                  <Text>{isOpen ? '▾' : '▸'}</Text>
+                </Box>
               </Box>
               {title ? (
                 <Text dimColor wrap={isOpen ? 'wrap' : 'truncate'}>
