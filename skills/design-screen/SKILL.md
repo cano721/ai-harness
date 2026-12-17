@@ -1,6 +1,6 @@
 ---
 name: design-screen
-description: Draw a new product screen, or extend an existing one, from the project's design system only — in Figma with the design system library's component instances and variables, or in the repository's code with its tokens and shared components — with its empty, loading, and error states, then have it scored with the design-audit rubric and fix it until it passes. Picks the target from what the design system has (a Figma library, code tokens and components, or both) and from the request (디자인 시스템으로 화면 그려줘, 이 기획으로 시안 만들어줘, 피그마에 디자인 시스템으로 화면 그려줘, 이 피그마 화면에 필터 추가해줘, 디자인 시스템 컴포넌트로 이 화면 코드로 그려줘). Do not use to create or change the design system or its Figma library (that is design-system-builder), to build marketing pages (landing-page), or to deliver a feature with data wiring, tests, and a pull request (the project's feature workflow, such as implement-feature).
+description: Draw a new product screen, or extend an existing one, from the project's design system only — in Figma with the design system library's component instances and variables, or in the repository's code with its tokens and shared components — with its empty, loading, and error states, then check it against the rules mechanically, have it scored once with the design-audit rubric, and fix what the audit found. Picks the target from what the design system has (a Figma library, code tokens and components, or both) and from the request (디자인 시스템으로 화면 그려줘, 이 기획으로 시안 만들어줘, 피그마에 디자인 시스템으로 화면 그려줘, 이 피그마 화면에 필터 추가해줘, 디자인 시스템 컴포넌트로 이 화면 코드로 그려줘). Do not use to create or change the design system or its Figma library (that is design-system-builder), to build marketing pages (landing-page), or to deliver a feature with data wiring, tests, and a pull request (the project's feature workflow, such as implement-feature).
 ---
 
 # Design Screen
@@ -57,6 +57,7 @@ Write a short brief and show it. Ask at most three questions, each with a recomm
 - **Design system mapping**: for each element, the component and variant it uses. An element with no match is a **gap** (step 3). A content asset the design system does not hold (logo, photo) is not a gap.
 - **The spec as a mockup**: when the spec is already a high-fidelity screen, note the differences you will make on purpose (design system version, values off the scale) so they reach the report's difference table.
 - **Viewport** from `## 메타`/`## 반응형`, or the spec frame's width.
+- **Rule table**: before drawing, pull into one short table the values the audit will check this screen against — the mode or theme, the rule sections that apply to this screen class and surface, the type sizes and spacing the siblings use for the same elements, and the color roles the rule document names (brand, status, highlight or review marks). Build from the table. When several states show numbers or dates, also fix one example data table (counts, amounts, dates) that every state and every surface of the requirement uses, so no two states contradict each other.
 
 ## 3. Build
 
@@ -68,11 +69,12 @@ Follow the target reference. For both targets:
 - **Each state must be coherent.** An action that depends on what this state lacks (a primary CTA while the data it needs failed to load or is still loading, a submit while required input is empty) uses the component's disabled state, or is removed when the rule document or siblings do that. Default to disabled, and list the choice as an assumption.
 - **Gaps**: no look-alike built from raw values, no detached or copied near match, no new local component posing as the design system's. Build the smallest version from design system components and tokens, named `제안 / <name>` (a Figma frame, or a component file and export with that comment at its top), and list it. The audit holds `제안` items for a decision instead of deducting.
 - Extending an existing screen: change only what the requirement asks.
+- **Mechanical check before the audit.** Check everything that text or computed styles can settle — raw values outside the tokens, font families, the mode or theme attribute, the rule table's sizes, numbers and dates that must agree across states — in one script run that prints only violations. Fix them all before the first audit: the audit is for judgment, not for what a script can find.
 
 ## 4. Score and fix — the loop
 
 ```
-build → independent audit → fix violations, highest deduction first → independent audit
+build → mechanical check → one independent audit → fix violations, highest deduction first → report
 ```
 
 - **The audit is independent.** Run each round in a fresh agent (a subagent, or a new session) that gets only:
@@ -80,14 +82,15 @@ build → independent audit → fix violations, highest deduction first → inde
   - the target: Figma file and state frame node-ids, or source paths, the address of each state, and the captures from the target reference;
   - sibling node-ids or paths;
   - the brief's **decision list** — facts, not reasoning: assumptions taken, `스펙 미정` items, `제안 / ` and `자산 필요 / ` items, skipped states, and decisions the user made, each quoting the user's words;
-  - from round two, the previous round's violation list and what changed since.
+  - for a further round, the previous round's violation list and what changed since.
 
   The rubric decides how each of these is scored; do not tell the auditor what to conclude.
 
   It does not see your reasoning and must not write to any file. If the host cannot start one, audit yourself and mark every score `자기 채점` in the report.
 - Run the audit exactly as the rubric says — same axes, points, units, and output contract. Do not adjust the rubric to the screen.
-- **Stop when the verdict is 통과 and no axis is below half or `미확인`.** (The rubric's own thresholds decide 통과.) An axis left `미확인` — siblings unreadable, a rule section missing — means the screen has not passed. Before stopping, fix every remaining violation that needs no new raw spacing value, no requirement change, and no rule decision — all of them in one pass — then audit once more if anything changed.
-- **At most three audits**, the clean-up audit included. If the third still fails, stop and report the remaining violations with their evidence and why each was not fixed. A round that could not finish (tool-call limit, tool error) counts toward the three; report it as `불성립` with the error. Any fix made after the last finished audit is reported as unverified.
+- **One audit by default.** Each audit re-reads the rules, the siblings, and the captures in a fresh agent, so it costs far more than the fixes it checks. After it, fix every violation that needs no new raw spacing value, no requirement change, and no rule decision — all of them in one pass — and report those fixes as unverified. Then ask the user once whether to audit again. Audit again only when the user says so, or when the request asked to repeat until the screen passes (for example "통과할 때까지").
+- **A pass is the verdict 통과 with no axis below half or `미확인`.** (The rubric's own thresholds decide 통과.) An axis left `미확인` — siblings unreadable, a rule section missing — means the screen has not passed; the report says so.
+- **At most three audits** when the user asked for more, the clean-up audit included. Stop once one passes. If the third still fails, stop and report the remaining violations with their evidence and why each was not fixed. A round that could not finish (tool-call limit, tool error) counts toward the three; report it as `불성립` with the error. Any fix made after the last finished audit is reported as unverified.
 - Never raise the score by removing what the requirement asked for, by inventing design system components, by adding off-scale spacing, or by editing the design system. A rule-vs-requirement conflict goes to the user as a question, not a silent choice.
 - `규칙 결정 필요` items (proposals, token drift, structure that differs from siblings because the requirement says so) do not block the stop condition; they go to the report.
 
@@ -96,7 +99,7 @@ build → independent audit → fix violations, highest deduction first → inde
 End with, in this order:
 
 1. The surface (`id` and `label`, and whether a label, an alias, or the user's answer chose it) when the manifest has `surfaces`. Where the screen is: the Figma section link (`figma.com/design/<fileKey>/…?node-id=…`) and frames, or the route, the address of each state, and the files created or changed.
-2. The final audit in the rubric's output contract, plus each round's score in one line (`1차 78 → 2차 88 → 3차 93`), and whether the audits were independent. `규칙 결정 필요` items are the union across all rounds, not only the last one.
+2. The final audit in the rubric's output contract, plus each round's score in one line when there were several (`1차 78 → 2차 88`), whether the audits were independent, and the fixes made after the last audit as unverified. `규칙 결정 필요` items are the union across all rounds, not only the last one.
 3. **Differences from the spec mockup** (when the spec is a mockup), using the design handoff kinds unchanged — Matched, Adjusted, Missing, Conflicting, Added without approval — plus a separate list of spec elements the design system has no component or token for.
 4. Gaps proposed as `제안 / …`, `자산 필요 / …` placeholders, skipped states with the reason, and `스펙 미정` choices, and service-level facts proposed for `### 서비스`.
 5. Raw values that remain and why; any read-only script run on another file.
