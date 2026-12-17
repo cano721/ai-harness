@@ -168,6 +168,17 @@ release_left_for_user() { # $1=project $2=batch_id $3=marker
   "$DIR/harvest-queue.sh" give-up --project "$1" --batch-id "$2" --fails "$fails" --outcome left_for_user >/dev/null 2>&1 || true
 }
 
+# 세션 수만 넘은(sessions_only) batch를 대기 세션 전체로 다시 판정한다(#1253). 뒤에 들어온 신호가 기준을 넘어 batch가
+# 신호 있는 batch로 바뀌었거나 큐의 지금 batch가 $2와 다르면 그 status를 내고 0. 같은 batch가 그대로면 1.
+rejudge_sessions_only() { # $1=project $2=batch_id → 지금 batch status
+  local status=""
+  status="$("$DIR/harvest-queue.sh" reevaluate --project "$1" --batch-id "$2" 2>/dev/null)" || return 1
+  [[ "$(jq -r '.has_analysis_batch // false' <<<"$status" 2>/dev/null)" == "true" ]] || return 1
+  [[ "$(jq -r '.batch_id // .created_at // empty' <<<"$status" 2>/dev/null)" != "$2" ]] \
+    || [[ "$(jq -c '.reasons // []' <<<"$status" 2>/dev/null)" != '["sessions"]' ]] || return 1
+  printf '%s\n' "$status"
+}
+
 command_trigger() {
   local status="$1" cwd="$2" agent="${3:-}" project="" batch_id="" repo_root="" marker=""
   [[ "${HM_HARVEST_AUTO:-0}" == "1" ]] || return 0
@@ -211,6 +222,12 @@ command_trigger() {
       # 업데이트 전에 포기해 batch가 큐에 남은 상태도 다음 판정에서 푼다.
       gave_up) release_given_up "$project" "$batch_id" "$marker"; return 0 ;;
       left_for_user) release_left_for_user "$project" "$batch_id" "$marker"; return 0 ;;
+      # 세션 수만으로 건너뛴 batch는 뒤에 들어온 신호로 다시 판정해, 바뀌었으면 새 batch로 이어 간다.
+      sessions_only)
+        status="$(rejudge_sessions_only "$project" "$batch_id")" || return 0
+        batch_id="$(printf '%s' "$status" | jq -r '.batch_id // .created_at // empty')"
+        [[ -n "$batch_id" ]] || return 0
+        ;;
       launched)
         local left_at=""
         left_at="$(legacy_left_for_user "$project" "$batch_id")" || return 0
@@ -226,6 +243,12 @@ command_trigger() {
   # 세션 수만 넘은 batch는 실측상 거의 노이즈였다. 교정·오류 등 신호가 있는 batch만 자동으로 돈다.
   if [[ "${HM_HARVEST_AUTO_SESSIONS_ONLY:-0}" != "1" ]] \
     && [[ "$(printf '%s' "$status" | jq -c '.reasons // []')" == '["sessions"]' ]]; then
+    # 넘겨받은 status가 지난 batch이거나 그 뒤 신호가 들어왔으면 지금 batch로 다시 판정한다 — 지난 status로 표시를 덮지 않는다.
+    local current=""
+    if current="$(rejudge_sessions_only "$project" "$batch_id")"; then
+      command_trigger "$current" "$cwd" "$agent"
+      return
+    fi
     [[ "$prev_result" == "skipped" ]] && { mark_attempted sessions_only; return 0; }
     mark_attempted sessions_only
     log_skip "$project" "$batch_id" sessions_only "$cwd"
@@ -374,14 +397,15 @@ origin_index_close() {
 }
 
 # 같은 batch에 이미 끝난 판정(실행·정책상 건너뜀·orphaned)이 있으면 command_trigger도 아무것도 하지 않는다.
-# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·temp_clone·failed·gave_up·left_for_user)만 넘긴다.
+# 그 batch는 batch_origin(경로 탐색)도 건너뛴다. 다시 볼 결과(no_harness·skipped·temp_clone·failed·gave_up·left_for_user·sessions_only)만 넘긴다.
+# sessions_only는 sweep_batches가 먼저 다시 판정해 신호로 바뀐 batch만 여기에 온다.
 # 업데이트 전에 left_for_user로 끝나 launched로 남은 batch도 넘겨 trigger가 풀게 한다.
 batch_settled() { # $1=marker $2=batch_id [$3=project]
   local result=""
   [[ -f "$1" && -n "$2" ]] || return 1
   result="$(jq -r --arg b "$2" 'select(.batch_id == $b) | .result // empty' "$1" 2>/dev/null)"
   case "$result" in
-    ""|no_harness|skipped|temp_clone|failed|gave_up|left_for_user) return 1 ;;
+    ""|no_harness|skipped|temp_clone|failed|gave_up|left_for_user|sessions_only) return 1 ;;
     launched) [[ -z "${3:-}" ]] || ! legacy_left_for_user "$3" "$2" >/dev/null || return 1 ;;
   esac
   return 0
@@ -486,6 +510,11 @@ sweep_batches() { # [$1=--chain: 실행 뒤 연쇄. 주기 단위인 전역 분�
     project="$(jq -r '.project // empty' <<<"$status")"
     [[ -n "$project" ]] || continue
     batch_id="$(jq -r '.batch_id // .created_at // empty' <<<"$status")"
+    # 세션 수만으로 건너뛴 batch는 신호가 들어와 바뀐 경우에만 경로 탐색·trigger로 넘긴다(#1253).
+    if [[ "$(batch_marker_result "$(attempt_marker "$project")" "$batch_id")" == "sessions_only" ]]; then
+      status="$(rejudge_sessions_only "$project" "$batch_id")" || continue
+      batch_id="$(jq -r '.batch_id // .created_at // empty' <<<"$status")"
+    fi
     batch_settled "$(attempt_marker "$project")" "$batch_id" "$project" && continue
     origin="$(batch_origin "$batch")"
     [[ -n "$origin" ]] || continue
