@@ -5,6 +5,8 @@
 # 실행: bash tests/run.sh planning-skills
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-skill-rules.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-skill-rules.sh"
 
 PS_SKILLS="policy-lookup policy-code-check dev-request"
 
@@ -81,5 +83,25 @@ pass "README, docs/skills.md, and the repo kind section list the planning skills
 # CHANGELOG(#765): 릴리스 전에는 조각, 릴리스 뒤에는 CHANGELOG.md에 항목이 있다.
 assert_contains "$(cat "$ROOT"/changelog.d/765-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#765)" "changelog entry for #765"
 pass "changelog entry for the planning skills (#765)"
+
+# 저장소 규칙(#1224): 기획 저장소 안 규칙 문서를 찾는 절차·우선순위·출처·경계를 본문에 적는다.
+for s in $PS_SKILLS; do
+  assert_skill_rules "$s" en
+  assert_contains "$(skill_rules_section "$s")" "without a manifest" "$s handles a planning repository without a manifest"
+  assert_contains "$(skill_rules_section "$s")" "after the user confirms" "$s runs repository scripts only after confirmation"
+done
+assert_contains "$(skill_rules_section policy-lookup)" "does not have to exist" "policy-lookup works with repository rules alone"
+pass "planning skills read repository rule documents with a fixed priority and limits (#1224)"
+
+# 통합 브랜치(#1224): 규칙이 줄 때만 세 번째 갈래. 커밋이 아니라 절 내용을 모든 릴리즈 후보와 비교한다.
+for w in "<operating-branch>...<integration-branch>" "only when the rules name one" "every release branch" "Compare content, not commits" \
+  "릴리즈 미배정(통합 브랜치에만 있음)" "Integration (\`<branch>\`)" "keep the two-column table"; do
+  assert_contains "$PL" "$w" "policy-lookup integration branch: $w"
+done
+pass "policy-lookup separates policy changes that exist only on the integration branch (#1224)"
+
+# CHANGELOG(#1224)
+assert_contains "$(cat "$ROOT"/changelog.d/1224-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1224)" "changelog entry for #1224"
+pass "changelog entry for repository skill rules (#1224)"
 
 finish_tests

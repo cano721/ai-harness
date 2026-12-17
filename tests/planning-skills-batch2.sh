@@ -7,6 +7,8 @@
 # 실행: bash tests/run.sh planning-skills-batch2
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-skill-rules.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-skill-rules.sh"
 
 PS2_SKILLS="plan-start policy-sync testcase-write decision-needed meeting-notes catalog prototype-kit persona-ux-check qa-board"
 # 기획 저장소 manifest를 읽어 정책·코드 저장소를 찾는 스킬. persona-ux-check·qa-board는 /qa 흐름에서 이어져 출처 단어를 강제하지 않는다.
@@ -157,5 +159,14 @@ PS2_TEAM_LINE="$(grep -nF '/.ai-harness/skills/prototype-kit.md' "$ROOT/skills/p
 [ -n "$PS2_SURF_LINE" ] && [ -n "$PS2_TEAM_LINE" ] && [ "$PS2_SURF_LINE" -lt "$PS2_TEAM_LINE" ] \
   || fail "prototype-kit reads manifest surfaces before team rules (surfaces=$PS2_SURF_LINE team=$PS2_TEAM_LINE)"
 pass "prototype-kit reads surfaces and menu from the manifest before team rules (#1033)"
+
+# 저장소 규칙(#1224): prototype-kit을 뺀 여덟 스킬이 기획 저장소 안 규칙 문서를 읽는다.
+for s in $PS2_SKILLS; do
+  [ "$s" != prototype-kit ] || continue
+  assert_skill_rules "$s" en
+  assert_contains "$(skill_rules_section "$s")" "without a manifest" "$s handles a planning repository without a manifest"
+done
+assert_contains "$(skill_rules_section testcase-write)" "does not have to exist" "testcase-write works with repository rules alone"
+pass "second-batch planning skills read repository rule documents with a fixed priority and limits (#1224)"
 
 finish_tests

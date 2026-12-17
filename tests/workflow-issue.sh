@@ -6,6 +6,8 @@
 # 실행: bash tests/run.sh workflow-issue
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/lib-skill-rules.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-skill-rules.sh"
 # shellcheck source=tests/lib-driver.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-driver.sh"
 
@@ -473,5 +475,12 @@ say_in_claude "승인"
 driver resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the legacy brief runs to done ($DRIVER_OUT)"
 pass "evidence checks must be in checks; legacy briefs still pass (#967)"
+
+# 저장소 규칙(#1224): /issue story-sync는 기획 저장소의 규칙 문서를 읽는다.
+assert_skill_rules issue ko
+assert_contains "$(skill_rules_section issue)" "story-sync" "the issue rules apply to story-sync"
+assert_contains "$(skill_rules_section issue)" "manifest가 없는" "issue handles a planning repository without a manifest"
+assert_contains "$(skill_rules_section issue)" "사용자 확인 뒤" "issue runs repository scripts only after confirmation"
+pass "issue story-sync reads the planning repository's rule document with a fixed priority and limits (#1224)"
 
 finish_tests
