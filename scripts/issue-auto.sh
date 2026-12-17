@@ -53,6 +53,8 @@
 #   러너가 진행 중인 다른 시그니처와 근본 원인이 같다고(Brief duplicate_of) 멈추면(#1206) 대상이 진행 중일 때만 기록은 ignored(duplicate_of),
 #   시그니처는 duplicate로 대상에 연결된다. 연결하지 못하면 기존 결정 대기(needs-decision)다.
 #   이슈 감시가 꺼져 있어도(HM_ISSUE_AUTO≠1) HM_AUTOFIX_AUTO=1이면 모니터링 소스만 돈다.
+#   결정 질문 없이 멈춘 needs-decision·failed 모니터링 기록은 retry <key>(보드 자동 수정 서랍의 [다시 실행])가 retry 라벨과 같은 규칙으로
+#   tick lock 안에서 다시 큐에 넣는다(#1223) — 후보 목록에 없어도 autofix 시그니처 기록으로 러너 입력을 만들고, 다음 run이 새 clone·새 런으로 띄운다.
 # 동시 실행 수는 HM_ISSUE_AUTO_CONCURRENCY(기본 1, 1~5)이고 칸마다 이슈 감시 전용 lock을 따로 둔다(칸 1 running.lock, 칸 n running.<n>.lock —
 # autofix·harvest와 따로 돈다). 실행은 사용자 체크아웃이 아니라 작업 전용 clone에서 프로젝트 러너를 HM_INTERNAL_SESSION=1로 띄운다. 무인 러너는 병합하지 않는다 — 조치 단계 merge의 병합은 auto-merge 관문(sweep)만 한다.
 set -uo pipefail
@@ -161,6 +163,8 @@ usage:
   issue-auto.sh runs [--limit N]     # 실행 기록(runs.jsonl)
   issue-auto.sh answer --run <run_id> --decide <ID>=<KEY|답|all=recommended>... [--decided-by <출처>]
                                      # 결정 대기 런에 답한다(보드). 검증 뒤 이슈 코멘트 답과 같은 경로로 resume, 틀리면 exit 2
+  issue-auto.sh retry <key>          # 모니터링 기록(<project>#monitor:<provider>:<hash>)을 다시 큐에 넣는다(결정 질문 없이 멈춘 needs-decision·failed만).
+                                     # 진행 중·그 밖 상태는 그대로(exit 0, changed:false), 열린 결정 질문 exit 3, 인자·기록 오류 exit 2, tick lock 실패 exit 1
   issue-auto.sh notify               # SessionStart 요약: 마지막 알림 뒤의 결정 필요·실패와 새 인증 대기({systemMessage}, 없으면 출력 없음)
   issue-auto.sh worker <key>         # run이 띄우는 detached worker(직접 부르지 않는다)
 EOF
@@ -547,7 +551,7 @@ scan_monitor() { # $1=repo row
 
 scan_repo() { # $1=repo row [$2=monitor]
   local row="$1" mode="${2:-}" project="" repo="" cursor="" cands="" err="" rc=0 decisions="" next="" line="" key="" id="" upd=""
-  local decision="" reason="" type="" url="" errf="" title="" prev_run="" prev_args="" prev_status="" prev_clone="" prev_rq="" prev_rec="" retry_resume="" ckey="" trust=""
+  local decision="" reason="" type="" url="" errf="" title="" ckey="" trust=""
   local -a cand_src=()
   IFS=$'\037' read -r project repo <<<"$(jq -r '[(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
   ckey="$project"
@@ -610,45 +614,53 @@ scan_repo() { # $1=repo row [$2=monitor]
         log_event "$project" needs_info "$key" "$(issue_ref_json "$title" "$url")"
         ;;
       queue)
-        set_label "$project" "$repo" "$key" "$id" queued
-        # 결정 질문 없이 멈춘 needs-decision을 retry로 다시 큐에 넣는다(#811): 남은 clone을 지우고 옛 런의 resume 상태를 비운다.
-        # 안 비우면 command_worker가 옛 런을 resume한다.
-        # 기록 하나에서 네 값을 jq 한 번으로 읽는다(#1063). 옛 런 ID는 needs-decision일 때만 남긴다.
-        # 사용량 한도로 되돌리며 이어 가기용으로 남긴 clone(requeue_resume, #1132)도 지운다 — 새 런으로 다시 시작한다.
-        IFS=$'\037' read -r prev_status prev_run prev_clone prev_args prev_rq <<<"$(state_q -r --arg k "$key" \
-          '.issues[$k] // {} | [.status // "", .run_id // "", .clone // "", .resume_args // "", (if .requeue_resume == true then "1" else "" end)] | join("\u001f")')"
-        [[ "$prev_status" == needs-decision ]] || prev_run=""
-        if [[ "$prev_status" == needs-decision ]]; then
-          remove_clone "$prev_clone"
-          [[ -z "$prev_args" || ! -f "$prev_args" ]] || find "$prev_args" -delete 2>/dev/null || true
-        elif [[ -n "$prev_rq" ]]; then
-          remove_clone "$prev_clone"
-        fi
-        # 실패한 런의 clone이 남아 있으면(#1230) 같은 clone에서 잇는다. 이어 갈 수 없으면 지우고 새로 시작한다.
-        # 러너가 아직 살아 있는 런(worker만 사라짐)은 잇지도 지우지도 않는다.
-        retry_resume=""
-        if [[ "$prev_status" == failed && -n "$prev_clone" ]]; then
-          prev_rec="$(rec_get "$key")"
-          if ! requeue_resumable "$prev_rec"; then
-            remove_clone "$prev_clone"
-          elif ! run_busy "$(jq -r '.runner_dir // ""' <<<"$prev_rec")/state.json"; then
-            retry_resume=1
-          fi
-        fi
-        rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
-            queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
-            run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
-            runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
-            net_retries:null, retry_after:null, net_cause:null, requeue_resume:null, timeout_resumes:null}
-            + (if $rr == "" then {} else {run_id:$cur.run_id, clone:$cur.clone, runner_dir:$cur.runner_dir, requeue_resume:true} end)
-            + (if $title == "" then {} else {title:$title} end)
-            + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // []), scope:(.scope // [])})' \
-          --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" --arg rr "$retry_resume" \
-          --argjson x "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")" || true
-        log_event "$project" queued "$key" "$(jq -c --arg r "$reason" --arg pr "$prev_run" '{reason:$r} + (if $pr == "" then {} else {replaced_run:$pr} end) + .' <<<"$(issue_ref_json "$title" "$url")")"
+        requeue_record "$project" "$repo" "$key" "$id" "$upd" "$reason" "$type" "$url" "$title" \
+          "$(jq -c --arg k "$key" 'first(.[] | select(.key == $k))' <<<"$decisions")"
         ;;
     esac
   done <<<"$(jq -r '.[] | select(.decision == "needs-info" or .decision == "queue") | [.key, .id, .updated, .decision, .reason, .type, .url] | @tsv' <<<"$decisions")"
+}
+
+# 다시 큐에 넣기(scan_repo의 queue 판정과 retry 명령이 같이 쓴다): 라벨 queued → 남은 clone·resume 상태 정리 → 기록 queued(런 필드 비움) → queued 이벤트.
+requeue_record() { # $1=project $2=repo $3=key $4=id $5=seen $6=reason $7=type $8=url $9=title $10=판정 JSON(priority·depends_on·scope) [$11=이벤트 추가 JSON]
+  local project="$1" repo="$2" key="$3" id="$4" upd="$5" reason="$6" type="$7" url="$8" title="$9"
+  local extra="${11:-}" prev_run="" prev_args="" prev_status="" prev_clone="" prev_rq="" prev_rec="" retry_resume=""
+  [[ -n "$extra" ]] || extra='{}'
+  set_label "$project" "$repo" "$key" "$id" queued
+  # 결정 질문 없이 멈춘 needs-decision을 retry로 다시 큐에 넣는다(#811): 남은 clone을 지우고 옛 런의 resume 상태를 비운다.
+  # 안 비우면 command_worker가 옛 런을 resume한다.
+  # 기록 하나에서 네 값을 jq 한 번으로 읽는다(#1063). 옛 런 ID는 needs-decision일 때만 남긴다.
+  # 사용량 한도로 되돌리며 이어 가기용으로 남긴 clone(requeue_resume, #1132)도 지운다 — 새 런으로 다시 시작한다.
+  IFS=$'\037' read -r prev_status prev_run prev_clone prev_args prev_rq <<<"$(state_q -r --arg k "$key" \
+    '.issues[$k] // {} | [.status // "", .run_id // "", .clone // "", .resume_args // "", (if .requeue_resume == true then "1" else "" end)] | join("\u001f")')"
+  [[ "$prev_status" == needs-decision ]] || prev_run=""
+  if [[ "$prev_status" == needs-decision ]]; then
+    remove_clone "$prev_clone"
+    [[ -z "$prev_args" || ! -f "$prev_args" ]] || find "$prev_args" -delete 2>/dev/null || true
+  elif [[ -n "$prev_rq" ]]; then
+    remove_clone "$prev_clone"
+  fi
+  # 실패한 런의 clone이 남아 있으면(#1230) 같은 clone에서 잇는다. 이어 갈 수 없으면 지우고 새로 시작한다.
+  # 러너가 아직 살아 있는 런(worker만 사라짐)은 잇지도 지우지도 않는다.
+  if [[ "$prev_status" == failed && -n "$prev_clone" ]]; then
+    prev_rec="$(rec_get "$key")"
+    if ! requeue_resumable "$prev_rec"; then
+      remove_clone "$prev_clone"
+    elif ! run_busy "$(jq -r '.runner_dir // ""' <<<"$prev_rec")/state.json"; then
+      retry_resume=1
+    fi
+  fi
+  rec_set "$key" '{project:$p, id:$id, status:"queued", seen:$u, reason:$r, type:$t, url:$url,
+      queued_at:(if $cur.status == "queued" then ($cur.queued_at // $now) else $now end),
+      run_id:null, pr:null, result:null, clone:null, waiting_on:null, wait_reason:null,
+      runner_dir:null, resume_args:null, decision_cursor:null, runner_status:null, lost_resume:null, auto_resumed:null,
+      net_retries:null, retry_after:null, net_cause:null, requeue_resume:null, timeout_resumes:null}
+      + (if $rr == "" then {} else {run_id:$cur.run_id, clone:$cur.clone, runner_dir:$cur.runner_dir, requeue_resume:true} end)
+      + (if $title == "" then {} else {title:$title} end)
+      + ($x | {priority_rank:(.priority.rank // null), priority_label:(.priority.label // null), depends_on:(.depends_on // []), scope:(.scope // [])})' \
+    --arg p "$project" --arg id "$id" --arg u "$upd" --arg r "$reason" --arg t "$type" --arg url "$url" --arg title "$title" --arg rr "$retry_resume" \
+    --argjson x "${10}" || true
+  log_event "$project" queued "$key" "$(jq -c --arg r "$reason" --arg pr "$prev_run" '{reason:$r} + (if $pr == "" then {} else {replaced_run:$pr} end) + . + $x' --argjson x "$extra" <<<"$(issue_ref_json "$title" "$url")")"
 }
 
 needs_info_text() {
@@ -3281,6 +3293,65 @@ notify_runs() { # command_notify의 실행 기록 요약 → msg (마지막 알�
   mkdir -p "$IA_DIR" && printf '%s\n' "$total" >"$marker"
 }
 
+# ── 모니터링 기록 다시 실행(retry, #1223) ─────────────────────────────────────
+# 키(<project>#monitor:<provider>:<hash>)로 지정한 기록을 harness:retry 라벨과 같은 규칙으로 다시 큐에 넣는다(requeue_record).
+# 대상: 결정 질문 없이 멈춘 needs-decision과 failed. 열린 결정 질문은 DECIDE의 $no_open_question과 같은 규칙으로 판정해 거부한다(exit 3, answer 안내).
+# 그 밖의 상태는 아무것도 바꾸지 않는다(exit 0, changed:false). 인자·기록·저장소 오류 exit 2, tick lock·입력 확인 실패 exit 1.
+# tick lock 안에서 바꿔 회차와 겹쳐 쓰지 않는다. worker는 띄우지 않는다 — 다음 run의 launch_next가 새 clone·새 런으로 띄운다(failed에 이어 갈 clone이 남았으면 그 clone에서 resume, #1230).
+# queued 이벤트의 by는 HM_RETRY_BY(보드는 board, 없으면 cli)다.
+command_retry() {
+  local key="" project="" id="" rec="" status="" rdir="" no_ids="" n="" row="" repo="" by="${HM_RETRY_BY:-cli}" prev_run=""
+  [[ $# -eq 1 ]] || usage
+  key="$1"
+  if [[ ! "$key" =~ ^([^#[:space:]]+)#(monitor:[A-Za-z0-9_-]+:[A-Za-z0-9._:-]+)$ ]]; then
+    if [[ "$key" =~ ^[^#[:space:]]+#[^[:space:]]+$ ]]; then
+      echo "retry는 모니터링 소스 기록(<project>#monitor:<provider>:<hash>)만 받습니다. 트래커 이슈는 ${PREFIX:-harness:}retry 라벨을 붙이세요: $key" >&2
+    else
+      echo "기록 키가 올바르지 않습니다(<project>#monitor:<provider>:<hash>): $key" >&2
+    fi
+    exit 2
+  fi
+  project="${BASH_REMATCH[1]}" id="${BASH_REMATCH[2]}"
+  [[ "$by" =~ ^[A-Za-z0-9._:@,-]{1,100}$ ]] || by=cli
+  [[ -d "$IA_DIR" ]] || mkdir -p "$IA_DIR" || exit 1
+  # 회차가 도는 중이면 잠깐(약 5초) 기다린다. 보드 요청을 오래 붙잡지 않는다.
+  hm_acquire_lock "$TICK_LOCK" 250 || { echo "이슈 감시 회차가 도는 중입니다. 잠시 뒤 다시 실행하세요." >&2; exit 1; }
+  trap 'hm_release_lock "$TICK_LOCK"' EXIT
+  rec="$(rec_get "$key")"
+  [[ "$rec" != "{}" ]] || { echo "이슈 감시 기록이 없습니다: $key" >&2; exit 2; }
+  IFS=$'\037' read -r status rdir no_ids prev_run <<<"$(jq -r '[(.status // ""), (.runner_dir // ""),
+    (if (.decision_cursor.ids? // null) == [] then "1" else "" end), (.run_id // "")] | join("\u001f")' <<<"$rec")"
+  if [[ "$status" == needs-decision ]]; then
+    # 열린 결정 수: DECIDE와 같다 — runner_dir이 없으면 알 수 없음, decisions.json이 있으면 그 수, 없으면 decision_cursor.ids == []일 때만 0.
+    n=null
+    if [[ -n "$rdir" ]]; then
+      if [[ -f "$rdir/decisions.json" ]]; then n="$(open_decisions "$rdir")"; elif [[ "$no_ids" == 1 ]]; then n=0; fi
+    fi
+    if [[ "$(jq -r --argjson n "$n" '(.runner_status // null) as $rst
+        | (((.reason // "") == "decision_rejected"
+            or (($rst == "waiting_decision" or ($rst == null and (.reason // "") == "runner_exit_10")) and $n != 0)) | not)' <<<"$rec")" != true ]]; then
+      echo "열린 결정 질문이 있어 다시 실행하지 않습니다. 답을 넘기세요: issue-auto.sh answer --run ${prev_run:-<run_id>} --decide <ID>=<답>" >&2
+      exit 3
+    fi
+  elif [[ "$status" != failed ]]; then
+    jq -cn --arg s "$status" '{ok:true, changed:false, status:$s}'
+    return 0
+  fi
+  row="$(allowed_rows "$project" | jq -c 'select(.monitor != null)' 2>/dev/null | head -n 1)"
+  repo="$(jq -r '.repo // empty' <<<"$row" 2>/dev/null)"
+  [[ -n "$repo" ]] || { echo "모니터링 소스가 켜진 저장소가 아닙니다: $project" >&2; exit 2; }
+  rec_source "$repo" "$id"
+  # 러너 입력을 지금 만들 수 있는지 먼저 본다(후보 목록에 없어도 autofix 시그니처 기록으로 만든다) — 다음 회차에 실패할 기록을 큐에 넣지 않는다.
+  if ! src "$repo" fetch "$id" >/dev/null 2>&1; then
+    echo "러너 입력을 만들지 못해 다시 실행하지 않습니다(autofix 시그니처 기록 확인): $key" >&2
+    exit 1
+  fi
+  requeue_record "$project" "$repo" "$key" "$id" "$(jq -r '.seen // ""' <<<"$rec")" retry "$(jq -r '.type // "bug-fix"' <<<"$rec")" \
+    "$(jq -r '.url // ""' <<<"$rec")" "$(jq -r '.title // ""' <<<"$rec")" '{"priority":null,"depends_on":[],"scope":[]}' \
+    "$(jq -cn --arg b "$by" '{by:$b}')"
+  jq -cn --arg k "$key" '{ok:true, changed:true, key:$k, status:"queued"}'
+}
+
 TICK_STARTED=""
 command="${1:-}"
 shift || true
@@ -3292,6 +3363,7 @@ case "$command" in
   status) [[ $# -eq 0 ]] || usage; command_status ;;
   runs) command_runs "$@" ;;
   answer) command_answer "$@" ;;
+  retry) command_retry "$@" ;;
   notify) [[ $# -eq 0 ]] || usage; command_notify ;;
   worker) [[ $# -eq 1 ]] || usage; command_worker "$1" ;;
   *) usage ;;

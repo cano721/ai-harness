@@ -3244,6 +3244,12 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
         parts.push(p);
       }
       { const p = el('p', 'ds-caption b-line'); p.append('실행·결정은 이슈 감시에서 진행합니다. ', goLink('이슈 감시 보기', 'list', null, 'harness')); parts.push(p); }
+      // 결정 질문 없이 멈췄거나 실패한 이슈 감시 기록은 issue-auto.sh retry로 다시 큐에 넣는다. 열린 질문이 있으면 서버가 거부한다.
+      if (SERVER && it.queue && ['needs-decision', 'failed'].includes(it.queue.status)) {
+        const rb = btn('다시 실행', 'ds-btn--sm');
+        rb.onclick = async () => { busy(rb, '보내는 중'); try { const res = await post('/api/issue-auto/retry', { key: it.queue.key }); toast(res.message, !!res.ok); if (res.ok) { it.queue = { ...it.queue, status: 'queued', reason: 'retry' }; lastSig = ''; await refresh().catch(() => {}); } } catch (e) { toast('다시 실행하지 못했습니다. 보드 서버에 닿지 못했습니다.', false); } await loadAutofix(true); renderDrawer(); };
+        const c = el('div', 'ds-cluster'); c.append(rb, el('span', 'ds-caption', '다음 확인 때 새 clone에서 새로 시작합니다.')); parts.push(c);
+      }
       if (it.key_rule === 1) parts.push(el('p', 'ds-caption b-line', '이전 묶음 규칙 — 갈라진 에러 모두를 재발로 봄'));
       const now = it.status === 'skipped' && it.outcome === 'left_for_user' ? '무인 실행이 고치지 않고 넘겼습니다. 아래 분석을 보고 고칠지 정하세요.' : bodyOf(it);
       parts.push(block('지금 상황', el('p', null, now)));
