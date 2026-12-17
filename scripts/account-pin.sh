@@ -65,10 +65,12 @@ rc_block() { printf '%s\nexport PATH=%s":$PATH"\n%s\n' "$RC_BEGIN" "$(sq "$BIN")
 
 # ---- PATH shim ----
 write_claude_shim() {
-  local fold=0
+  local fold=0 tmp
   [[ "$(uname -s 2>/dev/null)" != Darwin ]] || fold=1
   mkdir -p "$BIN"
-  {
+  # 프로세스마다 다른 임시 파일 — 세션 여러 개가 동시에 refresh해도 서로의 임시 파일을 옮겨 가지 않는다(#1240)
+  tmp="$(mktemp "$BIN/.claude.XXXXXX")" || return 1
+  if ! {
     printf '#!/bin/sh\n# %s (#913) — 지우기: bash %s uninstall\n' "$SHIM_TAG" "$(sq "$SELF")"
     printf 'AP=%s\nAL=%s\nFOLD=%s\n' "$(sq "$AP")" "$(sq "$AL")" "$fold"
     cat <<'SH'
@@ -210,9 +212,10 @@ if [ -z "$cfg" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ -f "$AL/bin/claude" 
 fi
 exec "$real" "$@"
 SH
-  } >"$CLAUDE_SHIM.tmp"
-  chmod 755 "$CLAUDE_SHIM.tmp"
-  mv "$CLAUDE_SHIM.tmp" "$CLAUDE_SHIM"
+  } >"$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$CLAUDE_SHIM"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # ---- rc 블록 ----
