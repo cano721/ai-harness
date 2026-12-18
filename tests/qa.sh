@@ -400,4 +400,11 @@ assert_contains "$(skill_rules_section qa)" "현재 저장소" "qa reads the cur
 assert_contains "$(skill_rules_section qa)" "사용자 확인 뒤" "qa runs repository scripts only after confirmation"
 pass "qa reads the current repository's rule document with a fixed priority and limits (#1224)"
 
+# 평소 말 트리거(#1283): "버그 있는지 확인해줘"류 표현으로도 qa가 불리게 description 예시에 넣는다. 제외 문장은 유지한다.
+WQ_DESCRIPTION="$(awk '/^description:/{print; exit}' "$ROOT/skills/qa/SKILL.md")"
+assert_contains "$WQ_DESCRIPTION" "버그 있는지 확인해줘" "qa description matches everyday bug-check requests"
+assert_contains "$WQ_DESCRIPTION" "이 버튼 안 눌리는지 봐줘" "qa description matches everyday button-check requests"
+assert_contains "$WQ_DESCRIPTION" "Not for writing unit tests or reviewing code." "qa description keeps its exclusion"
+pass "qa description carries everyday bug-check phrases and keeps its exclusion (#1283)"
+
 finish_tests
