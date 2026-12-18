@@ -104,4 +104,16 @@ pass "policy-lookup separates policy changes that exist only on the integration 
 assert_contains "$(cat "$ROOT"/changelog.d/1224-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1224)" "changelog entry for #1224"
 pass "changelog entry for repository skill rules (#1224)"
 
+# 기획 스킬(#1288): <product>를 product-root로 정하고, workspace 루트에서 멤버로 진행하면 그 멤버 규칙을 따른다.
+for s in $PS_SKILLS; do
+  body="$(<"$ROOT/skills/$s/SKILL.md")"
+  # shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+  for w in 'harness-manifest.sh product-root --root <session root>' "Several lines" 'Read `<product>/AGENTS.md`' \
+    "skill-rules --skill $s --root <product>" "exactly as a session opened in that repository would" \
+    "member worktree" "never change the member's main checkout"; do
+    assert_contains "$body" "$w" "$s finds <product> with product-root: $w"
+  done
+done
+pass "planning skills find <product> with product-root and follow a workspace member's rules (#1288)"
+
 finish_tests
