@@ -698,4 +698,43 @@ assert_eq "claude" "$(ls -A "$AP_SHIM_BIN")" "no temporary file is left in the s
 ap_sh uninstall >/dev/null 2>&1
 pass "U8 concurrent refresh keeps the shim intact"
 
+# Om(#1280): 묶음 규칙 폴더에서 Orca가 넣은 CLAUDE_CONFIG_DIR가 groups.tsv 구성원이면 캐시 계정으로 덮지 않는다. 비구성원·없는/쓰기 불가 폴더는 캐시, 단일 규칙은 고정.
+ap_sh install >/dev/null 2>&1 || fail "install for the Orca value under group rules"
+ap_usage acme-a3 50; ap_usage acme-b 10; ap_active acme-p; ap_group_rules >/dev/null
+AP_A="$(ap_home acme-a3)"; AP_B="$(ap_home acme-b)"; AP_P="$(ap_home acme-p)"
+assert_eq "$AP_A|$AP_A" "$(ap_line "$AP_W/s")|$(ap_line "$AP_W/one")" "the cache gives the primary for the switch and single rules"
+mkdir -p "$AP_T/OrcaCase" "$AP_T/OrcaRo"
+AP_OM_CASE="$(cd "$AP_T/OrcaCase" && pwd -P)"
+AP_OM_FOLD="$(printf '%s' "$AP_OM_CASE" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+AP_OM_RO="$(cd "$AP_T/OrcaRo" && pwd -P)"
+[[ "$AP_OM_FOLD" != "$AP_OM_CASE" ]] || fail "the folded path differs from the real path"
+for interp in /bin/sh /bin/bash; do
+  assert_eq "$AP_B" "$(ap_min "$AP_W/s" "$interp" CLAUDE_CONFIG_DIR="$AP_B" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_B")" "$interp: an Orca value that is a group member is kept"
+  [[ ! -s "$AP_T/shim.err" ]] || fail "$interp: a kept Orca member folder is silent"
+  assert_eq "$AP_A" "$(ap_min "$AP_W/s" "$interp" CLAUDE_CONFIG_DIR="$AP_P" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_P")" "$interp: a non-member Orca value is replaced"
+  assert_contains "$(<"$AP_T/shim.err")" "계정 묶음 밖이라 묶음 계정" "$interp: the Orca replacement is reported on stderr"
+  assert_eq "1" "$(grep -c . "$AP_T/shim.err")" "$interp: one Orca replacement line"
+  assert_eq "$AP_A" "$(ap_min "$AP_W/one" "$interp" CLAUDE_CONFIG_DIR="$AP_B" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_B")" "$interp: a single rule ignores the Orca value"
+  printf '%s\t%s\n' "$AP_W/s" "$AP_OM_FOLD" >>"$AP_DATA/account-pin/groups.tsv"
+  assert_eq "$AP_OM_CASE" "$(ap_min "$AP_W/s" "$interp" HM_ACCOUNT_PIN_CASEFOLD=1 CLAUDE_CONFIG_DIR="$AP_OM_CASE" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_OM_CASE")" "$interp: casefold 1 matches a member that differs only in case"
+  [[ ! -s "$AP_T/shim.err" ]] || fail "$interp: a casefolded Orca member is silent"
+  assert_eq "$AP_A" "$(ap_min "$AP_W/s" "$interp" HM_ACCOUNT_PIN_CASEFOLD=0 CLAUDE_CONFIG_DIR="$AP_OM_CASE" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_OM_CASE")" "$interp: casefold 0 compares exactly"
+  assert_contains "$(<"$AP_T/shim.err")" "계정 묶음 밖이라 묶음 계정" "$interp: the exact comparison reports the replacement"
+  assert_eq "1" "$(grep -c . "$AP_T/shim.err")" "$interp: one exact-comparison line"
+  ap_group_rules >/dev/null
+  assert_eq "$AP_A" "$(ap_min "$AP_W/s" "$interp" CLAUDE_CONFIG_DIR="$AP_T/nope" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_T/nope")" "$interp: a missing Orca folder gives the cache account"
+  [[ ! -s "$AP_T/shim.err" ]] || fail "$interp: a missing Orca folder is silent"
+  if [[ "$(id -u)" != 0 ]]; then  # root는 -w가 늘 참이다
+    printf '%s\t%s\n' "$AP_W/s" "$AP_OM_RO" >>"$AP_DATA/account-pin/groups.tsv"
+    chmod 500 "$AP_T/OrcaRo"
+    AP_OM_GOT="$(ap_min "$AP_W/s" "$interp" CLAUDE_CONFIG_DIR="$AP_OM_RO" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$AP_OM_RO")"
+    chmod 700 "$AP_T/OrcaRo"
+    assert_eq "$AP_A" "$AP_OM_GOT" "$interp: an unwritable member Orca folder gives the cache account"
+    [[ ! -s "$AP_T/shim.err" ]] || fail "$interp: an unwritable Orca folder is silent"
+    ap_group_rules >/dev/null
+  fi
+done
+ap_sh uninstall >/dev/null 2>&1
+pass "Om the shim keeps an Orca-injected group member folder and replaces the rest"
+
 finish_tests
