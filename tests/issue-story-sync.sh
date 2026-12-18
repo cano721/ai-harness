@@ -57,4 +57,13 @@ assert_contains "$(<"$ROOT/docs/configuration.md")" "story-sync-forbid" "the con
 assert_contains "$(<"$ROOT/docs/skills.md")" "story_sync.py" "the skill guide names the script"
 pass "the issue skill documents the story-sync commands (#1228)"
 
+# 기획 저장소 판정(#1288): story-sync도 product-root로 기획 저장소를 정하고, workspace 멤버면 그 멤버 규칙을 따른다.
+SS_ALL="$(<"$ROOT/skills/issue/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱·$ROOT를 문자 그대로 찾는다
+for w in 'harness-manifest.sh product-root --root <세션 루트>' "여러 줄이면 사람에게 고르게" '`<기획 저장소>/AGENTS.md`' \
+  "skill-rules --skill issue --root <기획 저장소>" "그 저장소에서 연 세션과 똑같이" "멤버 worktree" "멤버 본 체크아웃은 바꾸지 않는다"; do
+  assert_contains "$SS_ALL" "$w" "story-sync finds the planning repository with product-root: $w"
+done
+pass "story-sync finds the planning repository with product-root (#1288)"
+
 finish_tests
