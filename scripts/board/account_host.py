@@ -9,6 +9,8 @@
 - SessionController: 끊긴 세션 재개(`resume`) — 세션 항목에 호스트 참조(`host_ref`)를 붙이고, 재개 지시를 보내고, 입력창 글을 읽는다.
   재개 대상 화면에 '다른 계정 세션' 확인 창이 뜨면 알아보고, 같은 조직일 때 복사 후 계속을 고른다(#919, 기본 구현은 창 없음).
   전환 뒤 감시(account_owner_watch.py, #934)는 dialog_refs()로 목록 한 번에 창이 의심되는 세션만 고른다.
+  옛 계정 폴더로 쉬는 대화형 세션 다시 띄우기(`relaunch`, #1274) — launch_args()로 원래 실행 인자를 읽고, relaunch()로 같은 터미널에서
+  끝낸 뒤 새 계정 폴더로 같은 대화(`--resume <sid>`)를 다시 띄운다. 이 capability가 없는 호스트는 실행기가 "호스트 미지원"으로 남긴다.
 - 구현은 할 수 있는 일을 `capabilities`로 스스로 밝힌다. 화면·setup은 describe()의 결과로만 가른다.
 """
 import importlib
@@ -83,6 +85,15 @@ class SessionController:
     def screen_tail(self, ref):
         """화면 끝 줄 목록, 읽지 못하면 None(#1046 — 창 처리 실패 기록용). 기본 구현은 None."""
         return None
+
+    def launch_args(self, item):
+        """세션 프로세스의 원래 실행 인자(실행 파일 뒤, 세션 지정 인자 제외) 목록, 읽지 못하면 None(#1274)."""
+        return None
+
+    def relaunch(self, ref, item, home, args, wait=0):
+        """세션을 끝내고 같은 자리에서 계정 폴더 home으로 `--resume <item의 sid>`와 args를 붙여 다시 띄운다.
+        다시 띄우는 입력을 보냈으면 True(#1274). 기본 구현은 하지 않는다."""
+        return False
 
 
 class Host:

@@ -876,7 +876,7 @@ as_post() { # 설정 객체(JSON) → "본문\n상태 코드"
 
 # A13·표시: 계정별 사용량(비활성 계정도 숫자, status가 ok가 아닌 계정만 null), 현재 계정, 재로그인 경고 플래그, 지원 호스트.
 AS_GET="$(curl -s "$AS_BASE/settings/account-switch?t=$AS_TOKEN")"
-assert_eq "true|orca|resume,select,usage" "$(jq -r '.account_switch | "\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_GET")" "the view reports the supported host"
+assert_eq "true|orca|relaunch,resume,select,usage" "$(jq -r '.account_switch | "\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_GET")" "the view reports the supported host"
 assert_eq "a@example.com=42=true=false b@example.com=10=false=true c@example.com=null=false=false x@example.com=null=false=false" \
   "$(jq -r '[.accounts[] | "\(.name)=\(.usage // "null")=\(.active)=\(.needs_sign_in)"] | join(" ")' <<<"$AS_GET")" \
   "accounts carry usage, the active flag and the sign-in warning"
@@ -1045,7 +1045,7 @@ pass "A11 install-account-switch follows the enabled flag"
 
 # D1: `account_switch.py detect`는 describe() JSON을 내고 exit 0 — 가짜 orca면 supported·orca·능력 셋, 없으면 supported:false.
 AS_D1="$(as_run detect)" || fail "detect exits 0"
-assert_eq "true|orca|resume,select,usage" "$(jq -r '"\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_D1")" "detect reports the Orca host"
+assert_eq "true|orca|relaunch,resume,select,usage" "$(jq -r '"\(.supported)|\(.host)|\(.capabilities | join(","))"' <<<"$AS_D1")" "detect reports the Orca host"
 AS_D1="$(AS_ORCA=/nonexistent/orca as_run detect)" || fail "detect exits 0 without a host"
 assert_eq "false" "$(jq -r '.supported' <<<"$AS_D1")" "detect reports no supported host"
 pass "D1 detect reports the supported host"

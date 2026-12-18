@@ -27,9 +27,16 @@
   있다. preview에 확인 문구가 있거나, 문구가 잘려 나가도 메뉴의 `Exit Claude Code`와 `and continue` 줄이 함께 보이면 후보다.
   두 번째 창은 preview에 `Copy this session to`와 `Go Back`이 함께 보이면 후보다.
   후보는 화면을 다시 읽어 account_dialog로 확인하므로 넓게 잡아도 키를 잘못 보내지 않는다.
+- 다시 띄우기(#1274): Orca CLI에는 터미널 재기동 명령이 없어(1.4.306 실측) 입력으로 한다. 원래 인자는 `ps eww`의 첫 환경 토큰 앞에서
+  basename이 `claude`인 토큰 뒤 인자이고, 세션 지정 인자(`--resume`/`-r`·`--session-id`의 값, `--continue`/`-c`·`--fork-session`)는 뺀다.
+  헤드리스이거나 실행 파일을 못 찾으면 None. 순서는 `/exit`+Enter → 옛 pid가 끝나길 기다림(안 끝나면 명령을 보내지 않음 — claude 입력창에
+  셸 명령이 들어가지 않게) → `CLAUDE_CONFIG_DIR=<폴더> claude <인자> --resume <sid>`+Enter. 떠 있는 셸 환경에 옛 CLAUDE_CONFIG_DIR이
+  남아 있으므로 폴더를 명시하고, claude는 PATH 이름으로 불러 폴더 고정 shim이 적용되게 한다. ps가 공백이 든 인자를 나누지 못하는 한계가 있다.
 """
 import json
+import os
 import re
+import shlex
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -285,6 +292,61 @@ def ps_line(line):
     return int(pid), (m.group(1) if m else None), any(a in HEADLESS_ARGS for a in args[1:])
 
 
+SESSION_VALUE_ARGS = ("--resume", "-r", "--session-id")
+SESSION_FLAG_ARGS = ("--continue", "-c", "--fork-session")
+
+
+def launch_args(line):
+    """`ps eww -o pid=,command=` 한 줄 → claude 실행 파일 뒤 원래 인자(세션 지정 인자 제외) 목록. 순수 함수.
+    실행 파일(basename `claude`, node·인터프리터 뒤 스크립트 포함)을 못 찾거나 헤드리스(-p·--print)면 None.
+    `--resume`·`--session-id`는 값이 없을 수 있어(대화 고르기) 다음 토큰이 `-`로 시작하지 않을 때만 값으로 본다."""
+    pid, _, rest = line.strip().partition(" ")
+    if not pid.isdigit():
+        return None
+    toks = []
+    for tok in rest.split():
+        if ENV_TOKEN.match(tok):
+            break
+        toks.append(tok)
+    exe = next((n for n, t in enumerate(toks) if os.path.basename(t) == "claude"), None)
+    if exe is None:
+        return None
+    args = toks[exe + 1:]
+    if any(a in HEADLESS_ARGS for a in args):
+        return None
+    out, n = [], 0
+    while n < len(args):
+        a = args[n]
+        if a in SESSION_VALUE_ARGS:
+            n += 2 if n + 1 < len(args) and not args[n + 1].startswith("-") else 1
+            continue
+        if a in SESSION_FLAG_ARGS or any(a.startswith(f + "=") for f in SESSION_VALUE_ARGS if f.startswith("--")):
+            n += 1
+            continue
+        out.append(a)
+        n += 1
+    return out
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _wait_gone(pid, wait):
+    deadline = time.time() + max(wait, 0)
+    while _alive(pid):
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def _ps_procs(pids):
     """살아 있는 프로세스 → {pid: (핸들 또는 None, headless)}. Windows에는 ps eww가 없어 빈 결과(#618)."""
     import platform_compat
@@ -301,7 +363,7 @@ def _ps_procs(pids):
 
 
 class OrcaSessions(account_host.SessionController):
-    capabilities = ("resume",)
+    capabilities = ("resume", "relaunch")
 
     def __init__(self, exe):
         self.exe = exe
@@ -428,6 +490,29 @@ class OrcaSessions(account_host.SessionController):
         term = self._screen(ref)
         tail = term.get("tail") if term is not None else None
         return [ln for ln in tail if isinstance(ln, str)] if isinstance(tail, list) else None
+
+    def launch_args(self, item):
+        import platform_compat
+        pid = item.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or platform_compat.is_windows():
+            return None
+        try:
+            out = subprocess.run(["ps", "eww", "-o", "pid=,command=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        line = next((ln for ln in out.splitlines() if ln.strip().partition(" ")[0] == str(pid)), None)
+        return launch_args(line) if line else None
+
+    def relaunch(self, ref, item, home, args, wait=10):
+        pid, sid = item.get("pid"), item.get("sid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(sid, str) or not sid or not home:
+            return False
+        if not self.send_resume(ref, "/exit") or not _wait_gone(pid, wait):
+            return False
+        cmd = " ".join(["CLAUDE_CONFIG_DIR=" + shlex.quote(home), "claude", *(shlex.quote(a) for a in args),
+                        "--resume", shlex.quote(sid)])
+        return self.send_resume(ref, cmd)
 
 
 def detect():
