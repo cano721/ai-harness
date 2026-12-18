@@ -52,6 +52,17 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
   이 실행기 몫이다. 창 끄기 키가 모든 대상 settings.json에 켜져 있으면(account_dialog, #1046) 창이 뜨지 않으므로 감시를 띄우지 않는다.
 - 전환 뒤 위임 세션 옮기기(#1055): 자동·직접 전환이면 account_bg_move.py를 분리해 띄워 다른 계정에 남은 `--bg` 위임 세션의 러너를
   stop → 현재 계정 세션으로 resume하게 한다. 재개 토글과 무관하고, HM_ACCOUNT_SWITCH_MOVE_BG=0이면 띄우지 않는다.
+- 전환 뒤 쉬는 대화형 세션 다시 띄우기(#1274): 호스트의 계정 선택(`orca account select`)은 이후 새로 띄우는 에이전트에만 적용되어
+  떠 있는 claude는 옛 계정 폴더로 계속 돈다. 그래서 이 실행기가 자동 전환한 뒤 실행마다(전환한 실행 자체는 빼고, 재개 다음에)
+  옛 관리 계정 폴더로 쉬는 세션 — 호스트 터미널 세션(_resumable), config_dir가 관리 계정 폴더이면서 활성 계정 폴더가 아님,
+  폴더 고정 규칙 밖, busy·waiting·ask 아님, 입력창 빔 — 을 세션 제어기의 relaunch로 같은 대화(`--resume <sid>`)·원래 인자 그대로
+  새 계정 폴더에서 다시 띄운다. 기대 폴더는 cwd에 묶음 규칙이 있으면 shim이 고른 계정(account_pin.group_homes의 chosen), 없으면 활성 계정.
+  다시 띄운 뒤 세션 목록을 다시 읽어 새 프로세스의 계정 폴더가 기대와 다르면 relaunch_failed. 확인 창은 재개와 같은 규칙(같은 조직만
+  복사 후 계속, 재개 문구는 보내지 않음)을 따른다. 상태는 state의 relaunch {switch_id, done, skipped, unsupported}로 자동 전환마다
+  새로 시작하고, 이력 relaunch_skip은 같은 세션·같은 사유마다 전환당 한 번이며 건너뛴 세션은 다음 실행에서 다시 본다. 직접 전환은
+  Orca가 다시 띄우므로(#947) 대상이 아니다. 호스트에 relaunch가 없으면 "호스트 미지원"을 전환당 한 번 남긴다. 재개 토글과 무관하고,
+  끄려면 HM_ACCOUNT_SWITCH_RELAUNCH=0(<데이터 폴더>/config의 마지막 줄 > 환경변수 > 기본 켬). HM_ACCOUNT_SWITCH_RELAUNCH_WAIT(초, 기본 20)는
+  옛 프로세스 종료와 새 세션 확인을 기다리는 상한이다.
 - 권유 창 막기(#1103): 계정 목록을 읽은 직후, 전환 판단보다 먼저 ~/.claude.json과 계정 폴더마다 .claude.json에 권유 창 키를 채운다
   (account_notice.apply). 새로 생긴 계정 폴더도 다음 실행에 채워진다. HM_ACCOUNT_SWITCH_AUTO_NOTICE=0이면 하지 않고, 실패해도 전환은 이어 간다.
 - 테스트: HM_ACCOUNT_SWITCH_SESSIONS_FILE(보드 항목 모양의 JSON 배열, host_ref 포함)이 있으면 work.sh 대신 그 세션 목록을 쓴다.
@@ -74,6 +85,8 @@ RESUME_WINDOW = 60 * 60    # 전환 뒤 이 시간 안에만 재개를 보낸다
 RESUME_TEXT = "이어서 진행해 주세요"
 WHY_OTHER_ORG = "다른 조직 계정의 대화라 복사 확인 창을 그대로 둠"
 WHY_DIALOG_FAILED = "복사 확인 창을 처리하지 못함"
+WHY_UNSUPPORTED = "호스트 미지원"
+RELAUNCH_WAIT = 20         # 다시 띄우기에서 옛 프로세스 종료·새 세션 확인을 각각 기다리는 기본 상한(초, #1274)
 NO_TARGET = ("옮길 보조 계정이 없음", "옮길 다음 보조 계정이 없음")  # 전환이 필요한데 옮길 곳이 없는 decide 사유 — 이력에 한 번 남긴다
 HISTORY_KEEP = 200
 PCT_KEYS = ("switch_at", "secondary_max", "return_below", "weekly_max")
@@ -763,13 +776,15 @@ def _same_org(rs):
     return isinstance(a, str) and bool(a) and a == b
 
 
-def _through_dialog(controller, ref, rs):
+def _through_dialog(controller, ref, rs, resend=True):
     """확인 창이 뜬 세션 — 같은 조직이면 '복사 후 계속'을 고르고 재개를 다시 보낸다. 보냈으면 None, 아니면 사유(#919).
-    조직이 다르거나 모르면 키를 하나도 보내지 않는다."""
+    조직이 다르거나 모르면 키를 하나도 보내지 않는다. resend=False(다시 띄우기, #1274)면 창만 넘기고 재개 문구는 보내지 않는다."""
     if not _same_org(rs):
         return WHY_OTHER_ORG
     if not controller.accept_account_copy(ref):
         return WHY_DIALOG_FAILED
+    if not resend:
+        return None
     if not controller.send_resume(ref, RESUME_TEXT):
         return "보내지 못함"
     if controller.dialog_after_send(ref):
@@ -835,6 +850,117 @@ def resume(cfg, st, controller, accounts, sessions, d, now):
             rs["skipped"][ref] = "세션을 찾지 못함"
             record({"kind": "resume_skip", "switch_id": sid, "terminal": ref, "reason": "세션을 찾지 못함"}, d)
     st["resume"] = rs
+
+
+def _home_account(home, accounts):
+    return next((a for a in accounts if a.get("home") and _real(a["home"]) == home), None)
+
+
+def _relaunch_home(item, accounts, active, active_home, d):
+    """다시 띄울 계정 폴더(실경로): cwd가 켜진 고정 규칙에 걸리면 shim이 고르는 계정, 없으면 활성 계정. 규칙의 계정을 쓸 수 없으면 None."""
+    grp = None
+    if item.get("cwd"):
+        try:
+            import account_pin
+            grp = account_pin.group_homes([item["cwd"]], accounts, active, d)
+        except Exception:  # 고정 규칙을 읽지 못하면 활성 계정으로 본다 — shim도 규칙 없이 돈다
+            grp = None
+    if grp is None:
+        return active_home
+    chosen = next((g for g in grp if g.get("chosen") and g.get("home")), None)
+    return _real(chosen["home"]) if chosen else None
+
+
+def _relaunch_one(item, home, ctx):
+    """세션 하나를 다시 띄운다. ("relaunch", None) | ("relaunch_failed", 사유) | ("relaunch_skip", 사유)."""
+    controller, accounts = ctx["controller"], ctx["accounts"]
+    ref = item["host_ref"]
+    why = pinned_reason(item, ctx["pins"]) or _pinned_reason(item, ctx["managed_homes"], ctx["other_homes"])
+    if why:
+        return "relaunch_skip", why
+    expect = _relaunch_home(item, accounts, ctx["active"], ctx["active_home"], ctx["d"])
+    if not expect:
+        return "relaunch_skip", "폴더 고정 규칙의 계정을 쓸 수 없음"
+    frm, to = _home_account(home, accounts), _home_account(expect, accounts)
+    rs = {"from_org": frm.get("org") if frm else None, "to_org": to.get("org") if to else None}
+    # 확인 창은 busy·입력 줄 검사보다 먼저 본다 — 창의 메뉴 커서를 입력 줄로 읽으면 안 된다(_try_resume과 같은 순서).
+    if controller.account_dialog(ref):
+        why = _through_dialog(controller, ref, rs, resend=False)
+        if why:
+            return "relaunch_skip", why
+    why = resume_skip_reason(item, ctx["managed_homes"], ctx["other_homes"], controller)
+    if why:
+        return "relaunch_skip", why
+    args = controller.launch_args(item)
+    if args is None:
+        return "relaunch_skip", "실행 인자를 읽지 못함"
+    wait = _relaunch_wait()
+    if not controller.relaunch(ref, item, expect, args, wait=wait):
+        return "relaunch_failed", "이전 세션을 끝내지 못해 다시 띄우지 않음"
+    if controller.dialog_after_send(ref):
+        why = _through_dialog(controller, ref, rs, resend=False)
+        if why:
+            return "relaunch_failed", why
+    deadline = time.time() + wait
+    while True:
+        new = next((i for i in collect_sessions(controller) if i.get("host_ref") == ref
+                    and i.get("pid") and i.get("pid") != item.get("pid")), None)
+        if new or time.time() >= deadline:
+            break
+        time.sleep(1)
+    if not new:
+        return "relaunch_failed", "다시 띄운 세션을 찾지 못함"
+    got = _real(new["config_dir"]) if new.get("config_dir") else None
+    if got != expect:
+        return "relaunch_failed", "다시 띄운 세션이 다른 계정 폴더로 뜸"
+    return "relaunch", None
+
+
+def relaunch(cfg, st, host, controller, accounts, active, sessions, d, skip_refs=()):
+    """자동 전환 뒤 옛 관리 계정 폴더로 쉬는 대화형 세션을 새 계정 폴더로 다시 띄운다(#1274). 전환을 고른 실행에서는 부르지 않는다.
+    sessions가 None이면 필요할 때 읽는다. skip_refs는 이번 실행에 재개를 보낸 세션 — 막 턴을 시작했으므로 끄지 않는다."""
+    rl = st.get("relaunch")
+    if not isinstance(rl, dict) or not rl.get("switch_id") or rl["switch_id"] != st.get("switch_id") or not _relaunch_on(d):
+        return
+    sw = rl["switch_id"]
+    done = rl["done"] if isinstance(rl.get("done"), list) else []
+    skipped = rl["skipped"] if isinstance(rl.get("skipped"), dict) else {}
+    rl.update({"done": done, "skipped": skipped})
+    st["relaunch"] = rl
+    if not controller or not host.can("relaunch"):
+        if not rl.get("unsupported"):
+            rl["unsupported"] = True
+            record({"kind": "relaunch_skip", "switch_id": sw, "reason": WHY_UNSUPPORTED}, d)
+        return
+    managed_homes = {_real(a["home"]) for a in _managed(cfg, accounts) if a.get("home")}
+    cur = next((a for a in accounts if a["id"] == active), None)
+    active_home = _real(cur["home"]) if cur and cur.get("home") else None
+    if not active_home:
+        return
+    ctx = {"controller": controller, "accounts": accounts, "active": active, "active_home": active_home, "d": d,
+           "managed_homes": managed_homes, "other_homes": {_real(a["home"]) for a in accounts if a.get("home")} - managed_homes,
+           "pins": _pins(accounts, d)}
+    for item in collect_sessions(controller) if sessions is None else sessions:
+        if not _resumable(item, controller) or item["host_ref"] in skip_refs:
+            continue
+        home = _real(item["config_dir"]) if item.get("config_dir") else None
+        if not home or home not in managed_homes or home == active_home:
+            continue  # 기본 폴더·관리 대상이 아닌 계정·이미 활성 계정 — 기록 없이 둔다
+        sid = item.get("sid") if isinstance(item.get("sid"), str) and item.get("sid") else None
+        key = sid or item["host_ref"]
+        if key in done:
+            continue
+        kind, why = ("relaunch_skip", "세션 id를 모름") if not sid else _relaunch_one(item, home, ctx)
+        entry = {"kind": kind, "switch_id": sw, "terminal": item["host_ref"]}
+        if kind == "relaunch_skip":
+            seen = skipped.get(key) if isinstance(skipped.get(key), list) else []
+            if why not in seen:
+                skipped[key] = seen + [why]
+                record({**entry, "reason": why}, d)
+            continue
+        done.append(key)
+        skipped.pop(key, None)
+        record({**entry, **({"reason": why} if why else {})}, d)
 
 
 def note_missing(cfg, accounts, st, d):
@@ -982,6 +1108,8 @@ def _run_locked(cfg, host, d, now, limit=None):
     controller = host.controller if host.can("resume") else None
     note_missing(cfg, accounts, st, d)
     manual = note_manual(accounts, active, st, d, now)
+    if manual:
+        st.pop("relaunch", None)  # 직접 전환은 Orca가 세션을 다시 띄운다(#947) — 다시 띄우기 대상이 아니다(#1274)
     note_pin_outside(pin_rows, accounts, active, manual, d)
     primary = find_account(accounts, cfg.get("primary"))
     if primary and _known(primary) and _reset_5h(primary) is not None:
@@ -1017,7 +1145,8 @@ def _run_locked(cfg, host, d, now, limit=None):
         if host.provider.select(target["id"]):
             switched = True
             st.update({"last_switch_at": now, "last_select_at": time.time(), "watch_since": now, "switch_id": switch_id, "defer_since": None,
-                       "active_seen": target["id"], "resume": rs, "no_target": None})
+                       "active_seen": target["id"], "resume": rs, "no_target": None,
+                       "relaunch": {"switch_id": switch_id, "done": [], "skipped": {}, "unsupported": False}})
             if primary and target["id"] == primary["id"]:
                 st["primary_resets_at"] = None
             save_state(st, d)  # 선택한 사실을 다른 기록보다 먼저 남긴다 — 뒤의 오류로 잃으면 다음 실행이 직접 전환으로 본다(#1239)
@@ -1053,8 +1182,16 @@ def _run_locked(cfg, host, d, now, limit=None):
             raise failed
         return 0
     watch = _begin_manual(cfg, host, st, manual, now)
+    sessions, resumed = None, set()
     if cfg["resume"] and controller and st.get("switch_id"):
-        resume(cfg, st, controller, accounts, collect_sessions(controller), d, now)
+        sessions = collect_sessions(controller)
+        before = set((st.get("resume") or {}).get("sent") or [])
+        resume(cfg, st, controller, accounts, sessions, d, now)
+        resumed = set((st.get("resume") or {}).get("sent") or []) - before
+        # 재개는 옛 참조를 키로 남기므로(#1237) 같은 sid로 다시 뜬 세션의 새 참조도 뺀다
+        sids = (st.get("resume") or {}).get("target_sids") or {}
+        resumed |= {i.get("host_ref") for i in sessions if i.get("sid") and i.get("sid") in {sids.get(r) for r in resumed}}
+    relaunch(cfg, st, host, host.controller, accounts, active, sessions, d, resumed)
     save_state(st, d)
     if manual:
         _spawn_followups(cfg, host, listing, st, d, watch, st["switch_id"] if watch else uuid.uuid4().hex[:12], manual["to"])
@@ -1073,21 +1210,36 @@ def fill_notice(host, listing, d=None):
         print(f"권유 창 키를 넣지 못했습니다({account_notice.claude_json_path()} 등): {e}", file=sys.stderr)
 
 
-def _move_bg_on(d=None):
-    """HM_ACCOUNT_SWITCH_MOVE_BG: <데이터 폴더>/config의 그 키(마지막 줄, hm_load_config와 같은 규칙) > 환경변수 > 기본 켬.
+def _toggle_on(key, d=None):
+    """<데이터 폴더>/config의 key(마지막 줄, hm_load_config와 같은 규칙) > 환경변수 > 기본 켬.
     LaunchAgent는 config를 환경에 싣지 않으므로 직접 읽는다. 0이면 끔."""
     val = None
     try:
         with open(os.path.join(d or data_dir(), "config"), encoding="utf-8") as f:
             for line in f:
-                m = re.match(r"^\s*(?:export\s+)?HM_ACCOUNT_SWITCH_MOVE_BG=[\"']?([^\"'\s#]*)", line)
+                m = re.match(r"^\s*(?:export\s+)?" + re.escape(key) + r"=[\"']?([^\"'\s#]*)", line)
                 if m:
                     val = m.group(1)
     except OSError:
         pass
     if val is None:
-        val = os.environ.get("HM_ACCOUNT_SWITCH_MOVE_BG")
+        val = os.environ.get(key)
     return val != "0"
+
+
+def _move_bg_on(d=None):
+    """HM_ACCOUNT_SWITCH_MOVE_BG(#1055)."""
+    return _toggle_on("HM_ACCOUNT_SWITCH_MOVE_BG", d)
+
+
+def _relaunch_on(d=None):
+    """HM_ACCOUNT_SWITCH_RELAUNCH(#1274)."""
+    return _toggle_on("HM_ACCOUNT_SWITCH_RELAUNCH", d)
+
+
+def _relaunch_wait():
+    v = _int_in(os.environ.get("HM_ACCOUNT_SWITCH_RELAUNCH_WAIT"), 0, 600)
+    return RELAUNCH_WAIT if v is None else v
 
 
 def _bg_homes(cfg, accounts, host):
