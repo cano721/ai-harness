@@ -148,14 +148,17 @@ command_compare() {
   # 세션별 이벤트 파일 이름(확장자 뺀 것)이 digest 파일 이름과 같다.
   if ((${#files[@]} > 0)); then
     # 기록 중인 파일의 잘린 마지막 줄 같은 깨진 줄은 건너뛴다.
-    jq -cRn 'inputs | (fromjson? // empty) | select(type == "object" and .kind != null)
-      | . + {_f: (input_filename | split("/") | last | rtrimstr(".jsonl"))}' "${files[@]}" >"$tmp/events.jsonl"
+    # 파일 목록은 xargs로 나눠 넘긴다 — 수천 개를 인자 하나로 넘기면 ARG_MAX를 넘는다(#1276).
+    printf '%s\0' "${files[@]}" | xargs -0 jq -cRn 'inputs | (fromjson? // empty) | select(type == "object" and .kind != null)
+      | . + {_f: (input_filename | split("/") | last | rtrimstr(".jsonl"))}' >"$tmp/events.jsonl"
   else
     : >"$tmp/events.jsonl"
   fi
   if ((${#digests[@]} > 0)); then
     # LLM이 쓴 JSON이라 파일 단위로 읽고, 깨진 파일은 건너뛴다(-R 줄 단위 → 파일별로 다시 붙여 파싱).
-    jq -cRn '[inputs | {f: input_filename, l: .}] | group_by(.f)
+    # xargs가 나눈 묶음마다 객체가 하나씩 나오므로(파일은 묶음을 넘지 않는다) 마지막에 하나로 합친다.
+    # shellcheck disable=SC2016  # xargs가 실행하는 jq 식이라 $k·$j는 jq 변수다
+    printf '%s\0' "${digests[@]}" | xargs -0 jq -cRn '[inputs | {f: input_filename, l: .}] | group_by(.f)
       | map((.[0].f | split("/") | last | rtrimstr(".json")) as $k
         | (map(.l) | join("\n") | fromjson? // null) as $j
         | select($j | type == "object" and (((.v // 0) | numbers) >= 2))
@@ -163,7 +166,7 @@ command_compare() {
         | {($k): {c: [$fs[] | select(.category == "correction") | {summary, evidence}],
                   m: [$fs[] | select(.category == "missing_context") | {summary, evidence}],
                   f: [$fs[] | {category, summary}]}})
-      | add // {}' "${digests[@]}" >"$tmp/digests.json"
+      | add // {}' | jq -cs 'add // {}' >"$tmp/digests.json"
   else
     printf '{}\n' >"$tmp/digests.json"
   fi

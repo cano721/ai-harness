@@ -47,8 +47,25 @@ discover_dirs() {
     while IFS= read -r member; do
       [[ -n "$member" ]] && printf '%s\n' "$cwd/$member"
     done < <(jq -r '.members[]?.path // empty' "$cwd/.ai-harness/workspace.json" 2>/dev/null)
-  done < <(grep -ho '"cwd":"[^"]*"' "$HM_DATA_DIR"/events/*.jsonl 2>/dev/null | sort -u \
-    | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null)
+  done < <(event_cwds)
+}
+
+# 이벤트 파일에 나온 cwd(중복 제거). 파일이 수천 개면 인자 하나로 넘길 때 ARG_MAX를 넘으므로 xargs로 나눈다(#1276).
+# 일치 없음(grep 1 → stderr 없이 xargs 1(BSD)·123(GNU))은 정상이고, 그 밖의 실패는 원인을 stderr에 남긴 채 얻은 만큼 낸다.
+event_cwds() {
+  local files=() out="" err="" rc=0
+  shopt -s nullglob
+  files=("$HM_DATA_DIR"/events/*.jsonl)
+  shopt -u nullglob
+  (( ${#files[@]} > 0 )) || return 0
+  err="$(mktemp "${TMPDIR:-/tmp}/sync-auto-grep.XXXXXX")" || return 0
+  out="$(printf '%s\0' "${files[@]}" | xargs -0 grep -ho -e '"cwd":"[^"]*"' -- 2>"$err")" || rc=$?
+  if [[ -s "$err" ]] || (( rc != 0 && rc != 1 && rc != 123 )); then
+    printf 'sync-auto: 이벤트 파일 cwd 탐색이 실패했다(exit %s): %s\n' "$rc" "$(head -c 2000 "$err")" >&2
+  fi
+  rm -f "$err"
+  [[ -n "$out" ]] || return 0
+  printf '%s\n' "$out" | sort -u | jq -Rr '("{" + . + "}" | fromjson? | .cwd) // empty' 2>/dev/null
 }
 
 # 같은 프로젝트의 clone이 여럿이면 앞에 온 하나만 쓴다. PR을 열 수 있는 원격(open-pr.sh가 아는 URL 형식)을 가진

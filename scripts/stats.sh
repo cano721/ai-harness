@@ -91,17 +91,19 @@ if [[ -n "$EXPORT" ]]; then
   # 같은 디렉터리에 쓴 뒤 mv로 바꿔 끼워 반쯤 쓴 export가 남지 않게 한다.
   export_tmp="$(mktemp "$(dirname "$EXPORT")/.stats-export.XXXXXX")"
   trap 'rm -f "$export_tmp"' EXIT
-  jq -s -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" \
+  # jq -s는 한 번에 모아야 하므로 xargs로 나눈 cat의 이어진 스트림을 넘긴다(ARG_MAX, #1276).
+  printf '%s\0' "${files[@]}" | xargs -0 cat | jq -s -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" \
     --arg home "$(basename "${HOME:-}")" --arg user "${USER:-}" \
-    -f "$DIR/stats-export.jq" "${files[@]}" >"$export_tmp"
+    -f "$DIR/stats-export.jq" >"$export_tmp"
   sessions="$(jq '[.records[] | select(.kind=="session")] | length' "$export_tmp")"
   mv "$export_tmp" "$EXPORT"
   echo "export: $EXPORT (세션 $sessions)"
   exit 0
 fi
 
-jq -s -r -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" --arg merged "" \
-  -f "$DIR/stats.jq" "${files[@]}"
+printf '%s\0' "${files[@]}" | xargs -0 cat \
+  | jq -s -r -L "$DIR" --arg cutoff "$CUTOFF" --arg until "$UNTIL" --arg project "$PROJECT" --arg merged "" \
+    -f "$DIR/stats.jq"
 
 # 그래프 러너 런 결과는 보드와 같은 runs/<러너>/<실행>/state.json에서 읽는다. 깨진 파일은 조용히 건너뛴다.
 run_states=""

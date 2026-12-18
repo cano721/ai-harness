@@ -253,9 +253,10 @@ command_effect() {
   (( ${#files[@]} > 0 )) || return 0
   # 신호는 오류 발췌와 LLM 정리(digest)의 판정 문구다. 옛 이벤트의 문구 규칙 교정(correction_mark)은
   # 적용 전 구간에만 있어 비교를 기울이므로 쓰지 않는다.
-  { grep -h -E '"kind":"(session|error_sample)"' "${files[@]}" 2>/dev/null
-    (( ${#digests[@]} == 0 )) || jq -c 'select(.sid != null) | {kind:"insight", src, sid,
-      target:([.findings[]? | select(.confidence != "low") | "\(.summary) \(.evidence)"] | join("\n"))}' "${digests[@]}" 2>/dev/null
+  # 파일 목록은 xargs로 나눠 넘긴다 — 수천 개를 인자 하나로 넘기면 ARG_MAX를 넘는다(#1276).
+  { printf '%s\0' "${files[@]}" | xargs -0 grep -h -E -e '"kind":"(session|error_sample)"' -- 2>/dev/null
+    (( ${#digests[@]} == 0 )) || printf '%s\0' "${digests[@]}" | xargs -0 jq -c 'select(.sid != null) | {kind:"insight", src, sid,
+      target:([.findings[]? | select(.confidence != "low") | "\(.summary) \(.evidence)"] | join("\n"))}' 2>/dev/null
   } | jq -sc --argjson rules "$rules" --argjson min "${HM_EFFECT_MIN_SESSIONS:-30}" \
       --argjson min_expected "${HM_EFFECT_MIN_EXPECTED:-5}" '
       (map(select(.kind == "session" and ((.internal // false) | not)))
