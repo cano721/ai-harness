@@ -66,6 +66,19 @@ for w in "harness-manifest.sh kind" "product" "/product-plan" "--workflow plan" 
 done
 pass "plan-start enters the product-plan graph only in a planning repository that has it (#767)"
 
+# plan-start(#1284): workspace 루트에서 불리면 대상 기획 저장소를 확인하고, 그 저장소에 규칙 문서가 있으면
+# 두 방법(멤버 세션·/cd, 백그라운드 인계)을 안내하고 멈춘다. 기획 저장소 안 세션의 동작은 그대로다.
+PS2_S1="$(awk '/^## 1\. Check the repository/{f=1;next} /^## /{f=0} f' "$ROOT/skills/plan-start/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱·$ROOT를 문자 그대로 쓴다
+for w in "**Workspace root**" ".ai-harness/workspace.json" 'has no `.ai-harness/harness.json`' 'with `kind` `"product"`' \
+  "harness-manifest.sh kind --root <member>" "skill-rules --skill plan-start --root <member>" "/cd <member>" \
+  "background session in a member worktree" "Stop. Do not continue without the rules" \
+  "A session opened inside the planning repository does not take this branch" 'treat that member as `<product>`' \
+  'run `$ROOT/scripts/harness-manifest.sh kind --root <product>`. Continue only when it prints `product`'; do
+  assert_contains "$PS2_S1" "$w" "plan-start section 1 says $w"
+done
+pass "plan-start at a workspace root routes to the planning member and stops when it has rules (#1284)"
+
 # policy-sync(#767): 코드에서 정책 초안·형식 이전·재대조. 변경안(diff)을 보이고 사용자 확인 뒤 작업 브랜치에만 쓴다.
 PS2_SY="$(<"$ROOT/skills/policy-sync/SKILL.md")"
 for w in "Draft from code" "Migrate format" "Re-check" "/policy-code-check" "정책과 다름" "diff" \
