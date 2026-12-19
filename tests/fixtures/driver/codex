@@ -456,6 +456,25 @@ case "$node:$scenario" in
     echo x >>"$FAKE_LOG.ci_varying"
     jq -n --arg c "$(git rev-parse HEAD)" --arg n "$(wc -l <"$FAKE_LOG.ci_varying" | tr -d ' ')" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): failure number \($n)"]}' >"$out" ;;
   remote_ci:ci_always_fail) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (ubuntu): still red"]}' >"$out" ;;
+  # 릴리스 원격 CI 미배정 러너(#1251): GitHub 원문 "The job was not acquired by Runner of type hosted ..."는 어순이 반대라 환경 실패여야 한다(변경 파일명 미포함).
+  #   rel_ci_env_unacquired_once는 첫 관찰만 실패, rel_ci_env_unacquired_always는 계속 실패.
+  #   rel_ci_fail_then_pass는 $FAKE_LOG.ci-pass 표시가 생기기 전까지 코드 실패(still red), 표시 뒤 통과 — 사람이 멈춘 런을 이어 가는 경우다.
+  remote_ci:rel_ci_env_unacquired_once)
+    if [[ -f "$FAKE_LOG.ci_failed" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      touch "$FAKE_LOG.ci_failed"
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+        failures:["build (macos): The job was not acquired by Runner of type hosted even after multiple attempts."]}' >"$out"
+    fi ;;
+  remote_ci:rel_ci_env_unacquired_always) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed",
+    failures:["build (macos): The job was not acquired by Runner of type hosted even after multiple attempts."]}' >"$out" ;;
+  remote_ci:rel_ci_fail_then_pass)
+    if [[ -f "$FAKE_LOG.ci-pass" ]]; then
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out"
+    else
+      jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out"
+    fi ;;
   remote_ci:rel_ci_fail*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"failed", commit:$c, summary:"1 of 2 checks failed", failures:["test (macos): still red"]}' >"$out" ;;
   remote_ci:ci_unverified) jq -n '{status:"unverified", commit:"", summary:"no CI tool or token for this host", failures:[]}' >"$out" ;;
   remote_ci:ci_pending) jq -n --arg c "$(git rev-parse HEAD)" '{status:"pending", commit:$c, summary:"build still running", failures:[]}' >"$out" ;;

@@ -90,4 +90,60 @@ assert_eq "20:prepare_failed" "$DRIVER_RC:$(run_state '.history | last | .outcom
 assert_eq "" "$(remote_ref refs/heads/release/v1.3.0)" "the release branch is not pushed"
 pass "a failed release check stops before the push"
 
+# G7. 미배정 러너 원문(#1251): GitHub의 "The job was not acquired by Runner of type hosted ..."는 어순이 반대라도 환경 실패다.
+# 코드 실패로 보면 gh run rerun 없이 바로 사람에게 멈춘다. 한 번 실패하고 재실행 뒤 통과하면 병합·태그까지 끝난다.
+gate_repo rel_ci_env_unacquired_once merge
+rel_add_ci
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "1" "$(grep -c '^gh run rerun 4242 --failed' "$FAKE_LOG" || true)" "an unacquired-runner failure reruns the failed jobs once (rc=$DRIVER_RC outcomes: $(run_state '[.history[].outcome] | join(",")'))"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the release finishes after the rerun passes"
+assert_eq "1" "$(grep -c '^gh merge' "$FAKE_LOG" || true)" "the release PR is merged once"
+assert_eq "1" "$(remote_ref refs/tags/v1.3.0 | grep -c .)" "the release tag is created"
+[[ "$(run_state '[.history[].outcome] | join(",")')" != *remote_ci_failed* ]] || fail "an unacquired-runner failure does not take the remote_ci_failed edge"
+pass "an unacquired-runner failure is rerun as an environment failure"
+
+# G8. 미배정 러너가 재실행 뒤에도 계속되면 상한(2회)까지만 다시 돌리고 병합·태그 없이 사람에게 넘긴다.
+gate_repo rel_ci_env_unacquired_always merge
+rel_add_ci
+main_before="$(remote_ref refs/heads/main)"
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "2" "$(grep -c '^gh run rerun 4242 --failed' "$FAKE_LOG" || true)" "an unacquired-runner failure is rerun up to the limit (rc=$DRIVER_RC)"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a persistent unacquired-runner failure goes to a person"
+assert_eq "environment_failure" "$(run_state '.history | last | .outcome')" "the last transition is the environment failure"
+assert_eq "0" "$(grep -c '^gh merge\|^gh release' "$FAKE_LOG" || true)" "nothing is merged or released"
+assert_eq "" "$(remote_ref refs/tags/v1.3.0)" "no tag is created"
+assert_eq "$main_before" "$(remote_ref refs/heads/main)" "main does not move"
+pass "a persistent unacquired-runner failure stops before the merge"
+
+# G9. remote_ci 실패로 user_decision에 멈춘 release 런은 같은 head의 CI가 통과하면 resume이 remote_ci를 다시 보고 병합·태그까지 이어 간다.
+# 재판정만 하므로 gh run rerun은 부르지 않는다.
+gate_repo rel_ci_fail_then_pass merge
+rel_add_ci
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20:user_decision:remote_ci_failed" "$DRIVER_RC:$(run_state .status):$(run_state '.history | last | .outcome')" "the red release CI stops at the person first"
+REL_RESUME_ID="$(basename "$(rel_run_dir)")"
+touch "$FAKE_LOG.ci-pass"
+driver resume --runtime codex --workflow release --run "$REL_RESUME_ID"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "resume re-checks remote CI and finishes once it passes (out: ${DRIVER_OUT##*$'\n'})"
+assert_contains "$(run_state '[.history[] | "\(.from)>\(.to)"] | join(" ")')" "user_decision>remote_ci" "the run goes back from user_decision to remote_ci"
+assert_eq "1" "$(grep -c '^gh merge' "$FAKE_LOG" || true)" "the release PR is merged once"
+assert_eq "1" "$(remote_ref refs/tags/v1.3.0 | grep -c .)" "the release tag is created"
+assert_eq "0" "$(grep -c '^gh run rerun' "$FAKE_LOG" || true)" "a re-check does not rerun the CI"
+pass "resume of a remote_ci failure re-checks the same head and releases when it passes"
+
+# G10. 같은 상황에서 CI가 계속 실패하면 resume은 다시 사람에게 멈추고 병합·태그·재실행을 하지 않는다.
+gate_repo rel_ci_fail_resume_red merge
+rel_add_ci
+main_before="$(remote_ref refs/heads/main)"
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "the red release CI stops at the person first"
+REL_RESUME_ID="$(basename "$(rel_run_dir)")"
+driver resume --runtime codex --workflow release --run "$REL_RESUME_ID"
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a still-red CI keeps the run with the person"
+assert_eq "0" "$(grep -c '^gh merge\|^gh release' "$FAKE_LOG" || true)" "nothing is merged or released"
+assert_eq "" "$(remote_ref refs/tags/v1.3.0)" "no tag is created"
+assert_eq "$main_before" "$(remote_ref refs/heads/main)" "main does not move"
+assert_eq "0" "$(grep -c '^gh run rerun' "$FAKE_LOG" || true)" "a still-red re-check does not rerun the CI"
+pass "resume of a still-red remote_ci stops again without releasing"
+
 finish_tests

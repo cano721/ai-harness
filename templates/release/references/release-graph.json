@@ -56,6 +56,7 @@
     "No tag or release is created without notes: an empty or failing notes command ends at user_decision before any tag is pushed, and an existing tag is never created again.",
     "The release ships the source commit cut by prepare: when the source branch moves later, the release branch does not catch up and the checks do not run again; the report and the pull request body only state the snapshot commit and how many source commits it leaves to the next release.",
     "Neither an agent nor the driver force-pushes or pushes to the source or base branch: the sync node leaves the base to source fast-forward command to a person, or, when the source cannot fast-forward, a pull request or command that merges the base into the source with a merge commit, never a squash.",
-    "A failed prepare, check, remote CI, merge, notes, verify, or record step ends at user_decision; a release run never repairs code."
+    "A failed prepare, check, remote CI, merge, notes, verify, or record step ends at user_decision; a release run never repairs code.",
+    "A release run stopped at user_decision by remote_ci (remote_ci_failed or environment_failure) re-enters remote_ci on resume only while HEAD is still the head that remote_ci observed: it re-checks that same head's CI without repairing code or resetting the per-head rerun count, so a passing CI continues to merge and a failing one ends at user_decision again."
   ]
 }
