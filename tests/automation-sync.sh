@@ -243,4 +243,37 @@ assert_eq "usage_limit" "$(jq -sr '[.[] | select(.event=="finished")] | last | .
 assert_eq "failed|1|usage_limit" "$(jq -r '"\(.result)|\(.fails)|\(.reason)"' "$SYNC_LM_DATA/sync-auto/p-sync-svc.json")" "the sync marker keeps the usage_limit reason and does not count a failure"
 pass "a usage-limited sync records its reason in the marker without counting a failure"
 
+# 이벤트 파일 글롭이 ARG_MAX를 넘어도 repos가 저장소를 낸다(#1276) — 글롭 전체를 grep 인자 하나로 넘기면 E2BIG을 삼켜 빈 목록이 됐다.
+SYNC_AM_DATA="$TEST_TMP/sync-argmax-data"
+mkdir -p "$SYNC_AM_DATA/events"
+jq -cn --arg a "$SYNC_REPO" '{kind:"session",cwd:$a}' >"$SYNC_AM_DATA/events/a-session.jsonl"
+SYNC_AM_PAD="$(printf '%0190d' 0 | tr 0 x)"
+SYNC_AM_COUNT=$(( $(getconf ARG_MAX) / 200 + 500 ))
+seq 1 "$SYNC_AM_COUNT" | awk -v d="$SYNC_AM_DATA/events" -v p="$SYNC_AM_PAD" '{printf "%s/e%06d-%s.jsonl\n", d, $1, p}' \
+  | tr '\n' '\0' | xargs -0 touch
+SYNC_AM_DIRECT="$(grep -ho '"cwd":"[^"]*"' "$SYNC_AM_DATA"/events/*.jsonl 2>&1 >/dev/null || true)"
+assert_contains "$SYNC_AM_DIRECT" "Argument list too long" "the fixture glob exceeds ARG_MAX for a direct grep"
+SYNC_AM_OUT="$(HARNESS_METRICS_DIR="$SYNC_AM_DATA" "$ROOT/scripts/sync-auto.sh" repos)"
+assert_eq "sync-svc" "$(jq -r 'select(.project=="sync-svc") | .project' <<<"$SYNC_AM_OUT")" "repos finds the session repo when the event glob exceeds ARG_MAX"
+pass "sync repos discovers repos beyond ARG_MAX event files"
+
+# 이벤트 grep이 진짜로 실패하면 빈 목록으로 삼키지 않고 원인을 stderr에 남긴다(#1276). 일치 없음(grep 1)은 실패가 아니다.
+SYNC_GF_BIN="$TEST_TMP/sync-grepfail-bin"
+SYNC_GF_DATA="$TEST_TMP/sync-grepfail-data"
+mkdir -p "$SYNC_GF_BIN" "$SYNC_GF_DATA/events"
+jq -cn --arg a "$SYNC_REPO" '{kind:"session",cwd:$a}' >"$SYNC_GF_DATA/events/sync.jsonl"
+printf '#!/bin/bash\ncase "$*" in *'"'"'"cwd"'"'"'*) echo "grep: fake-grep-boom" >&2; exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v grep)" >"$SYNC_GF_BIN/grep"
+chmod +x "$SYNC_GF_BIN/grep"
+SYNC_GF_RC=0
+SYNC_GF_ERR="$(PATH="$SYNC_GF_BIN:$PATH" HARNESS_METRICS_DIR="$SYNC_GF_DATA" "$ROOT/scripts/sync-auto.sh" repos 2>&1 >/dev/null)" || SYNC_GF_RC=$?
+assert_contains "$SYNC_GF_ERR" "sync-auto:" "a failed event grep is reported with the sync-auto prefix"
+assert_contains "$SYNC_GF_ERR" "fake-grep-boom" "a failed event grep reports the command's own error"
+assert_eq "0" "$SYNC_GF_RC" "repos keeps its exit code when the event grep fails"
+SYNC_NM_DATA="$TEST_TMP/sync-nomatch-data"
+mkdir -p "$SYNC_NM_DATA/events"
+jq -cn '{kind:"other"}' >"$SYNC_NM_DATA/events/none.jsonl"
+SYNC_NM_ERR="$(HARNESS_METRICS_DIR="$SYNC_NM_DATA" "$ROOT/scripts/sync-auto.sh" repos 2>&1 >/dev/null)"
+assert_eq "" "$SYNC_NM_ERR" "no cwd match in events is not reported as a failure"
+pass "sync repos reports a failed event grep on stderr"
+
 finish_tests

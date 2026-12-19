@@ -24,6 +24,15 @@ Decide the mode in this order and say in the answer which source decided it:
 
 ## 1. Check the repository
 
+**Find `<product>`** — run `$ROOT/scripts/harness-manifest.sh product-root --root <session root>`. One line: that path is `<product>`. Several lines (a workspace with more than one planning member): ask the person which one fits the request. No output: `<product>` is the session root; continue with the checks below, where the `code` branch of check 1 points to a linked planning repository through `product-repo`. Exit 1: report the manifest message.
+
+**Workspace root** — applies when the session root (cwd) has `.ai-harness/workspace.json` with `kind` `"workspace"` and has no `.ai-harness/harness.json`, so `<product>` is a member, not the session root. A session opened inside the planning repository does not take this branch (its cwd has `.ai-harness/harness.json`, or there is no `workspace.json`); its behavior is unchanged. Continue in the workspace session — do not stop or send the person elsewhere:
+
+- First Read `<product>/AGENTS.md` (and `<product>/CLAUDE.md` when it exists). Run the checks below, "Repository rules" in §2, and every later step with `--root <product>`.
+- Follow the member's rule document from `$ROOT/scripts/harness-manifest.sh skill-rules --skill plan-start --root <product>` exactly as a session opened in that repository would — the same priority, limits, and source reporting.
+- Writes follow the member's Git rules (base branch, branch name): make a member worktree on a work branch and write only there; never change the member's main checkout.
+- Runner mode starts the runner from that member worktree (§3). When the member lacks the generated graph or the worktree cannot be made, offer conversation mode instead.
+
 1. **Kind** — run `$ROOT/scripts/harness-manifest.sh kind --root <product>`. Continue only when it prints `product`, or when the repository has no manifest but keeps a rule document for this skill ("Repository rules" in §2). When it prints `code`, say this skill runs in a planning repository: if the code repository has a planning repository linked, `$ROOT/scripts/harness-manifest.sh product-repo --root <repo>` prints its `path` (for example `../acme-product`), `policy_glob`, and `branch` — suggest opening a session there. Stop.
 2. **Generated graph** (runner mode only; conversation mode skips this check) — the repository needs `.ai-harness/workflows/product-plan-graph.json`, `.ai-harness/workflows/product-plan.md`, and `.ai-harness/workflows/workflow-driver.sh`. Do not start when any is missing: say which file is missing and offer `/harness-init` (a repository without a harness) or `/harness-init --sync` (a harness generated before the product-plan graph existed). Do not run the steps by hand instead. You may also offer conversation mode as a choice; continue in conversation mode only when the person picks it.
 3. **Project contract** — read `AGENTS.md`, and in runner mode `.ai-harness/workflows/product-plan.md` and the graph, before writing the request. AGENTS.md says where PRDs, prototypes, and policies are saved; do not choose locations yourself.
@@ -71,6 +80,8 @@ Save the request to a file outside the repository and start the runner detached 
 ```bash
 nohup bash .ai-harness/workflows/workflow-driver.sh start --workflow plan --request-file <request file> > <log outside the repository> 2>&1 &
 ```
+
+**From a workspace root** — the runner works on the checkout it starts in, so make a worktree of `<product>` on a work branch named by the member's Git rules and start the member's own driver with that worktree as the working directory (`cd <member worktree>` first, then `nohup bash .ai-harness/workflows/workflow-driver.sh start --workflow plan --request-file <request file> > <log outside the repository> 2>&1 &`). Never start it in the member's main checkout. When the member has no generated graph or the worktree cannot be made, do not start: offer conversation mode in the workspace session.
 
 When the log prints `run <id> · progress: …`, wait for it with the tool's background execution:
 

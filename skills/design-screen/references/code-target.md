@@ -32,6 +32,8 @@ Stop at the first failure with the fix in one line.
 
 Open each state at every viewport in the brief and every theme the token file defines. Capture after fonts load and motion settles. Measure overflow, alignment, and sizes with `getBoundingClientRect()` and computed styles instead of by eye. Keep captures outside the repository (the session's scratch directory).
 
+Drive every state, viewport, and theme from one script run, not one tool call per capture, and have it print only the measurements that fail. When you look at the captures yourself, join them into one contact sheet per viewport and read that sheet; the auditor still gets the separate files.
+
 ## For the auditor
 
 Source paths of the screen, its stories or fixtures, and any `제안 /` files; the address of each state; the capture paths with viewport and theme; sibling paths and the reference screen address. The auditor reads source and captures and may open the addresses itself, read-only. Items the captures show are judged from them; only states not driven (hover, focus, open menus) stay under "렌더 확인 필요".

@@ -165,7 +165,9 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   revise  --feedback "<바꿀 점>"                         승인 대기 중인 Brief를 피드백으로 다시 만든다. 그래프에 deliver → brief(brief_revised)가 있으면
                                                         deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
-  resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다
+  resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다. 원격 CI 실패(remote_ci_failed·environment_failure)로
+                                                        user_decision에 멈춘 release 런은 HEAD가 그때 본 head와 같으면 remote_ci부터 같은 head의 CI를
+                                                        다시 본다(코드 수리·재실행 횟수 초기화 없음). 통과면 병합·태그로, 그대로 실패면 다시 20
           [--accept-ui [--reason "<사유>"]]              ui_review가 화면을 검증하지 못해 user_decision(ui_unverified)에 멈춘 실행을 사람이 수용하고 publish부터
                                                         그래프대로 잇는다. 터미널 [y/N] 확인(승인 전 Bash 노드가 돌지 않은 실행이면 멈춘 뒤 대화에 친 "승인"도)만 받고
                                                         HM_APPROVAL=auto는 대신하지 않는다. 근거가 없으면 상태를 그대로 두고 20. 수용은 state .ui_review.accepted_by_user·
@@ -3654,6 +3656,25 @@ accept_ui_resume() {
   log "accepted unverified UI by $source (resume --accept-ui): $(jq -r 'if length == 0 then "(none recorded)" else map(split("\n") | first) | join("; ") end' <<<"$items"); reason: $reason"
 }
 
+# ---- release 원격 CI 재판정 resume(#1251) ----
+# 원격 CI 실패(remote_ci_failed·environment_failure)로 user_decision에 멈춘 release 런을, 로컬 HEAD가 그때 본 head와 같으면
+# remote_ci로 되돌려 같은 head의 CI를 다시 본다. 코드를 고치지 않고 재판정만 한다 — 통과면 merge로, 그대로 실패면 다시 user_decision이다.
+# 같은 head의 재실행 횟수(.remote_ci_reruns)는 그대로 두고, 같은 실패 반복 판정(.remote_ci_seen)·수리 바퀴(.remote_ci_repairs)만 지운다:
+# 사람이 이어 간 재판정은 같은 실패의 반복이 아니고, release는 수리하지 않는다. 조건이 맞지 않으면 1(기존 동작 그대로).
+release_ci_recheck() {
+  local node status last rci_head
+  [[ "$WORKFLOW" == release ]] || return 1
+  state_vars 'node=.node' 'status=(.status // "")' 'rci_head=(.remote_ci.head // "")' \
+    'last=((.history // [])[-1] // {} | "\(.from // "")>\(.outcome // "")>\(.to // "")")'
+  [[ "$node" == user_decision && "$status" == user_decision && -n "$rci_head" ]] || return 1
+  [[ "$last" == "remote_ci>remote_ci_failed>user_decision" || "$last" == "remote_ci>environment_failure>user_decision" ]] || return 1
+  [[ "$(git -C "$REPO" rev-parse HEAD 2>/dev/null)" == "$rci_head" ]] || return 1
+  state_set '.node = "remote_ci" | .needs_user_decision = false | .findings = []
+    | del(.message, .finished_at, .environment_failure, .remote_ci_seen, .remote_ci_repairs)
+    | .history += [{from: "user_decision", outcome: "resumed_for_remote_ci", to: "remote_ci", at: $t}]' --arg t "$(now_utc)"
+  log "user_decision --resumed_for_remote_ci--> remote_ci: re-checking remote CI for the same head ${rci_head:0:12} without changing code"
+}
+
 # Brief가 화면 시나리오를 놓쳤는데 화면 파일이 바뀌었으면 파일마다 시나리오를 넣는다.
 # 강제 실행 표시(.ui_scenarios_forced, #952)를 같이 남긴다 — ui_review 판정은 이 목록이 아니라 ui_review가 기록한 시나리오를 기준으로 삼는다.
 ui_backstop() { # findings-수 화면-시나리오-수 diff-base (route_review가 방금 읽은 값) → 시나리오를 넣었으면 0
@@ -4627,7 +4648,7 @@ release_tested_merge() { # head pr-url → stdout: {base, head, merge_ref, tree}
 # 패키지 저장소 형식 `403  Forbidden`·`Failed to fetch`·연결·이름 해석 실패(#1198))이고
 # 이번 변경 경로(이름 또는 basename)가 원문에 하나도 나오지 않으면 코드 실패가 아니다. 판정은 모델 없이 결정적으로 한다.
 # 변경 경로는 origin/<publish.base>와의 merge-base부터, 그 ref가 없으면 실행 기준(.diff_base // .start_head)부터 센다.
-RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|(403|429)[[:space:]]+(forbidden|too many requests)|failed to fetch|could not connect to|temporary failure resolving|unable to connect|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)'
+RCI_ENV_RE='(http|status|error|returned|code)[^0-9a-z]{0,20}(403|429)([^0-9]|$)|(403|429)[[:space:]]+(forbidden|too many requests)|failed to fetch|could not connect to|temporary failure resolving|unable to connect|too many requests|rate[ _-]?limit|could not resolve host|name resolution|temporary failure in name|getaddrinfo|enotfound|econnrefused|connection refused|connection reset|econnreset|failed to download|download failed|unable to download|error downloading|no runner|waiting for a runner|runner[^.]{0,40}(assign|acquir|available)|(acquir|assign)[^.]{0,40}runner'
 rci_environmental() { # remote-ci-output
   local text base from paths p
   text="$(jq -r '[.summary // ""] + (.failures // []) | map(tostring) | join("\n")' "$1" 2>/dev/null)" || return 1
@@ -9096,6 +9117,9 @@ case "$CMD" in
     if [[ -n "$ACCEPT_UI" ]]; then
       accept_ui_resume
       run_node="$GO_NODE"
+    # release 원격 CI 실패 멈춤(#1251): 같은 head면 remote_ci부터 다시 본다.
+    elif [[ ${#DECIDES[@]} -eq 0 ]] && release_ci_recheck; then
+      run_node=remote_ci
     fi
     ;;
   decline)

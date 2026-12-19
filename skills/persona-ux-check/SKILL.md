@@ -23,12 +23,13 @@ When `/qa` handed off, reuse its `<work>` folder for captures and its target and
 
 ### Repository rules
 
-Here `$ROOT` is the plugin root — two levels above the directory holding this SKILL.md. `<product>` is the current repository when `$ROOT/scripts/harness-manifest.sh kind --root <repo>` prints `product`; in a code repository it is the `path` that `$ROOT/scripts/harness-manifest.sh product-repo --root <repo>` prints. With neither, and no manifest-less planning repository as described below, skip this section and follow the steps as they are. Otherwise look for the rules that repository keeps for this skill:
+Here `$ROOT` is the plugin root — two levels above the directory holding this SKILL.md. `<product>` is what `$ROOT/scripts/harness-manifest.sh product-root --root <session root>` prints: one line is `<product>`. Several lines (a workspace with more than one planning member): ask the person which one fits. With no output, in a code repository it is the `path` that `$ROOT/scripts/harness-manifest.sh product-repo --root <repo>` prints. With neither, and no manifest-less planning repository as described below, skip this section and follow the steps as they are. Otherwise look for the rules that repository keeps for this skill:
 
 ```bash
 $ROOT/scripts/harness-manifest.sh skill-rules --skill persona-ux-check --root <product>
 ```
 
+- **Workspace member**: when `<product>` is not the session root (the session runs at a workspace root), first Read `<product>/AGENTS.md` (and `<product>/CLAUDE.md` when it exists), then follow that member's rule document from `skill-rules --skill persona-ux-check --root <product>` exactly as a session opened in that repository would. Writes follow the member's Git rules (base branch, branch name): only in a member worktree on a work branch; never change the member's main checkout.
 - A line `rules<TAB>repo<TAB><path>` means: read `<product>/<path>` from the working tree. No output means there is no rule document — follow the rest of this skill as written. Exit 1 means the manifest is invalid: report the message.
 - **Planning repository without a manifest**: this command works even where `kind` exits 2. Run it with `--root <current repository>`; if it prints a rule document, treat the current repository as `<product>`.
 - **Priority**, applied value by value: personal block > repository rules > team block > this skill's defaults. In `~/.ai-harness/skills/persona-ux-check.md` the personal block is everything outside the `ai-harness:team-rules` markers (the whole file when it has none) and the team block is what lies between the markers. Wherever this skill says "team rules" for a value listed under "May set", it means the value resolved this way.

@@ -9,6 +9,9 @@
 #   1. CLAUDE_CONFIG_DIR가 비어 있지 않고 ORCA_CLAUDE_INJECTED_CONFIG_DIR·HM_ACCOUNT_LOCAL_INJECTED(account-local shim이 넣은 값)와
 #      모두 다르면 사용자가 직접 준 값이다 — 그대로 실행한다. 단, 걸린 규칙이 묶음 규칙(groups.tsv)이고 그 값이 구성원 폴더가 아니면
 #      캐시의 계정 폴더로 바꾸고 stderr에 한 줄 남긴다(#1054). 묶음 규칙이 하나도 없으면 git을 부르지 않고 바로 실행한다.
+#      ORCA_CLAUDE_INJECTED_CONFIG_DIR와 같은 값(Orca가 넣은 값)은 걸린 규칙이 묶음 규칙이고 그 폴더가 있고 쓸 수 있으며 구성원이면
+#      그대로 실행한다(#1280 — 직접 전환 직후 낡은 캐시로 덮지 않게). 구성원이 아니면 캐시 계정 + 같은 안내 한 줄, 폴더가 없거나 쓸 수
+#      없으면 안내 없이 캐시 계정이다. 구성원 비교는 아래 HM_ACCOUNT_PIN_CASEFOLD를 따른다.
 #   2. 지금 폴더(pwd -P)와, git 저장소 안이면 원본 저장소 기준 경로(git-common-dir의 부모 + show-prefix)와, HM_ACCOUNT_PIN_PATH
 #      (무인 clone이 넘기는 원본 저장소 경로)가 캐시(homes.tsv·blocked.tsv)의 규칙 폴더 p와 같거나 p/ 아래면 걸린다. 가장 긴 p가 이긴다.
 #      비교는 HM_ACCOUNT_PIN_CASEFOLD(기본: 설치 때 macOS면 1)가 1이면 ASCII 대소문자를 접어서 한다(LC_ALL=C tr, 캐시에 규칙이 있을 때만).
@@ -101,7 +104,8 @@ if [ -z "$real" ]; then
   exit 127
 fi
 cfg=${CLAUDE_CONFIG_DIR:-}
-explicit=""
+explicit=""; orca=""
+[ -z "$cfg" ] || [ "$cfg" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ] || orca=1
 if [ -n "$cfg" ] && [ "$cfg" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ] && [ "$cfg" != "${HM_ACCOUNT_LOCAL_INJECTED:-}" ]; then
   explicit=1
   [ -s "$AP/groups.tsv" ] || exec "$real" "$@"
@@ -179,16 +183,25 @@ EOF
   fi
   if [ -n "$home" ] && [ -d "$home" ]; then
     grouped=""; member=""; given=""
-    [ -z "$explicit" ] || given=$(cd "$cfg" 2>/dev/null && pwd -P) || given=""
+    if [ -n "$explicit" ] || { [ -n "$orca" ] && [ -d "$cfg" ] && [ -w "$cfg" ]; }; then
+      given=$(cd "$cfg" 2>/dev/null && pwd -P) || given=""
+      [ -z "$given" ] || [ "$fold" != 1 ] || given=$(printf '%s' "$given" | LC_ALL=C "$trc" 'A-Z' 'a-z')
+    fi
     if [ -s "$AP/groups.tsv" ]; then
       while IFS=$tab read -r p h; do
         [ "$p" = "$best" ] || continue
         grouped=1
-        [ -z "$given" ] || [ "$h" != "$given" ] || member=1
+        [ -n "$given" ] || continue
+        [ "$fold" != 1 ] || h=$(printf '%s' "$h" | LC_ALL=C "$trc" 'A-Z' 'a-z')
+        [ "$h" != "$given" ] || member=1
       done <"$AP/groups.tsv"
     fi
     if [ -n "$explicit" ]; then
       [ -n "$grouped" ] && [ -z "$member" ] || exec "$real" "$@"
+    elif [ -n "$member" ]; then
+      exec "$real" "$@"
+    fi
+    if [ -n "$explicit" ] || { [ -n "$grouped" ] && [ -n "$given" ]; }; then
       echo "claude: CLAUDE_CONFIG_DIR($cfg)가 이 폴더의 계정 묶음 밖이라 묶음 계정($home)으로 실행합니다 (ai-harness account-pin)" >&2
     fi
     if [ -n "$grouped" ] && [ -s "$AP/fallback.tsv" ]; then

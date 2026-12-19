@@ -122,7 +122,7 @@ while IFS= read -r gitdir; do
   if [[ -n "$manifest_json" ]] && entry="$(jq -c --arg path "$rel" --arg pid "$project_id" --arg src "$id_source" \
       --arg mref "$manifest_ref" --arg bref "$base_ref" --argjson behind "$behind" '{
         path: $path, project_id: (.project_id // $pid), id_source: $src, harness: true,
-        level: (.level // null), test_policy: (.test_policy // null),
+        kind: (.kind // "code"), level: (.level // null), test_policy: (.test_policy // null),
         git_policy: (.git_policy // null), edit_guard: (.edit_guard // false),
         harness_version: (.harness_version // null), manifest_ref: $mref,
         base_ref: (if $bref == "" then null else $bref end), behind: $behind
@@ -164,7 +164,8 @@ done < <(jq -r '.[] | select(.harness) | .path' <<<"$members")
 
 scan="$(jq -cn --arg root "$root" --argjson depth "$depth" --argjson root_is_git "$root_is_git" \
   --argjson members "$members" --argjson existing "$existing" --argjson shadows "$shadows" --arg base "$base_branch" '
-  def key: {harness, level, test_policy, git_policy, edit_guard, project_id};
+  # kind가 없던 기존 entry는 code로 정규화한다 — 기존 workspace에서 product 멤버만 changed로 잡힌다.
+  def key: {harness, level, test_policy, git_policy, edit_guard, project_id, kind: (.kind // "code")};
   ($existing.members // []) as $old
   | ($members | map(.path)) as $now_paths
   | ($old | map(.path)) as $old_paths

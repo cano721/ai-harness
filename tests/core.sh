@@ -111,6 +111,26 @@ if "$ROOT/scripts/workspace-scan.sh" scan --root "$STALE_WS" --base 'bad..ref' >
 fi
 pass "workspace mode detection"
 
+# 멤버 저장소 종류(kind)가 scan·manifest에 남아야 workspace AGENTS.md가 기획 저장소 라우팅을 조건부로 쓸 수 있다(#1284).
+KIND_WS="$TEST_TMP/kind-ws"
+make_repo "$KIND_WS/plan"
+make_repo "$KIND_WS/svc"
+make_repo "$KIND_WS/raw"
+mkdir -p "$KIND_WS/plan/.ai-harness" "$KIND_WS/svc/.ai-harness"
+jq -n '{kind:"product", project_id:"acme-plan"}' > "$KIND_WS/plan/.ai-harness/harness.json"
+jq -n '{project_id:"acme-svc", test_policy:"tdd"}' > "$KIND_WS/svc/.ai-harness/harness.json"
+KIND_SCAN="$("$ROOT/scripts/workspace-scan.sh" scan --root "$KIND_WS")"
+assert_eq "plan:product raw:none svc:code" "$(jq -r '[.members[] | "\(.path):\(if has("kind") then .kind else "none" end)"] | join(" ")' <<<"$KIND_SCAN")" "members carry kind, defaulting to code; members without a harness have none"
+"$ROOT/scripts/workspace-scan.sh" write --root "$KIND_WS" --workspace-id kind >/dev/null
+assert_eq "plan:product svc:code" "$(jq -r '[.members[] | select(.harness) | "\(.path):\(.kind)"] | join(" ")' "$KIND_WS/.ai-harness/workspace.json")" "written workspace manifest keeps member kind"
+pass "workspace scan records member kind (#1284)"
+
+# kind가 없던 기존 workspace.json을 rescan하면 product 멤버만 changed로 잡혀 동기화 diff가 열린다. code 멤버는 소음이 없다(#1284).
+jq '.members |= map(del(.kind))' "$KIND_WS/.ai-harness/workspace.json" > "$KIND_WS/.ai-harness/workspace.json.tmp"
+mv "$KIND_WS/.ai-harness/workspace.json.tmp" "$KIND_WS/.ai-harness/workspace.json"
+assert_eq "plan" "$(jq -r '.diff.changed | join(",")' <<<"$("$ROOT/scripts/workspace-scan.sh" scan --root "$KIND_WS")")" "rescan of a manifest without kind flags only the product member"
+pass "workspace rescan flags only product members of a manifest without kind (#1284)"
+
 # 코드↔docs drift: 빌드 파일의 검증 태스크와 문서에 적힌 명령 호출을 대조한다.
 DRIFT="$TEST_TMP/drift"
 mkdir -p "$DRIFT/.ai-harness/docs" "$DRIFT/api"
@@ -550,6 +570,21 @@ assert_contains "$HARNESS_INIT_CONTENT" '사용자가 Orca 감독을 요청했�
 assert_contains "$HARNESS_INIT_CONTENT" 'Codex 멤버는 새 터미널 탭에서' "Codex members keep the interactive launch"
 assert_contains "$HARNESS_INIT_CONTENT" '로 띄우고 아래 완료 파일 방식으로 기다린다' "Codex members wait on a completion file"
 assert_contains "$HARNESS_INIT_CONTENT" 'heartbeat 만 든 batch 는 사용자에게 보고하지 않고 ack 한 뒤 다시 건다' "Orca supervision does not report heartbeat-only batches to the user"
+# 기획 저장소(kind product) 멤버가 있을 때만 기획·디자인 라우팅을 쓴다(#1284). 기획은 workspace 세션에서 대화로 진행하고(기획 멤버 규칙 적용)
+# 끝나면 dev-request로 코드 멤버에 인계한다. 백그라운드 인계는 범위가 정해진 비대화 작업에만 쓴다(#1288).
+assert_contains "$HARNESS_INIT_CONTENT" '**기획·디자인 라우팅**' "workspace AGENTS.md has a planning and design routing item"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+assert_contains "$HARNESS_INIT_CONTENT" 'scan 결과에 `kind: product` 멤버가 하나 이상 있을 때만 쓴다. 없으면 이 항목을 쓰지 않는다' "the routing item is written only when a product member exists"
+assert_contains "$HARNESS_INIT_CONTENT" 'workspace 세션에서 기획을 대화로 진행한다(기획 멤버 규칙 적용)' "planning runs as a conversation in the workspace session"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+assert_contains "$HARNESS_INIT_CONTENT" '기획이 끝나면 `dev-request`로 코드 멤버에 인계한다' "finished planning is handed to a code member with dev-request"
+assert_contains "$HARNESS_INIT_CONTENT" '범위가 정해진 비대화 작업에만 쓴다' "background handoff is only for scoped non-conversational work"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+case "$HARNESS_INIT_CONTENT" in *'`/cd <member>`로 들어간다(기본)'*) fail "the old /cd default route is gone" ;; esac
+assert_contains "$HARNESS_INIT_CONTENT" '"기획은 workspace 세션에서 대화로 진행(그 멤버 규칙 적용)"' "the member table notes product members"
+assert_contains "$HARNESS_INIT_CONTENT" 'product 멤버가 있는데 기획·디자인 라우팅 규칙이나 멤버 표 비고가 없음' "workspace sync proposes the routing rule for an existing AGENTS.md"
+assert_contains "$HARNESS_INIT_CONTENT" '라우팅 규칙이 기획 요청을 멤버 세션으로 보내는 옛 문구임' "workspace sync proposes replacing the old routing wording"
+assert_contains "$HARNESS_INIT_CONTENT" 'product 멤버가 없는 workspace에는 이 항목을 제안하지 않는다' "workspace sync skips the routing rule without a product member"
 HARVEST_CONTENT="$(<"$ROOT/skills/harvest/SKILL.md")"
 assert_contains "$HARVEST_CONTENT" "local:<path>" "harvest records a local artifact for non-git workspaces"
 assert_contains "$HARVEST_CONTENT" "### 6.5. 독립 검토" "harvest reviews proposals before applying them"

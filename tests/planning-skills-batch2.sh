@@ -4,6 +4,7 @@
 # 다루는 파일: skills/plan-start skills/policy-sync skills/testcase-write skills/decision-needed skills/meeting-notes
 # skills/catalog skills/prototype-kit skills/persona-ux-check skills/qa-board README.md docs/skills.md docs/configuration.md
 # scripts/board/guide.json changelog.d/767-planning-skills-batch2.md changelog.d/1229-plan-start-persona-modes.md
+# changelog.d/1288-workspace-planning-conversation.md
 # 실행: bash tests/run.sh planning-skills-batch2
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -65,6 +66,45 @@ for w in "harness-manifest.sh kind" "product" "/product-plan" "--workflow plan" 
   assert_contains "$PS2_PS" "$w" "plan-start says $w"
 done
 pass "plan-start enters the product-plan graph only in a planning repository that has it (#767)"
+
+# plan-start(#1284·#1288): workspace 루트에서 불리면 product-root로 기획 멤버를 찾고, 멈추지 않고 그 멤버 규칙대로 진행한다.
+# 러너는 멤버 worktree를 cwd로 두고 그 멤버의 드라이버로 시작하고, 그럴 수 없으면 대화 모드를 제안한다. 기획 저장소 안 세션은 그대로다.
+PS2_S1="$(awk '/^## 1\. Check the repository/{f=1;next} /^## /{f=0} f' "$ROOT/skills/plan-start/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱·$ROOT를 문자 그대로 쓴다
+for w in "**Workspace root**" ".ai-harness/workspace.json" 'has no `.ai-harness/harness.json`' \
+  'harness-manifest.sh product-root --root <session root>' "Several lines" 'Read `<product>/AGENTS.md`' '`<product>/CLAUDE.md`' \
+  "skill-rules --skill plan-start --root <product>" "exactly as a session opened in that repository would" \
+  "member worktree" "never change the member's main checkout" "offer conversation mode" \
+  "A session opened inside the planning repository does not take this branch" \
+  'run `$ROOT/scripts/harness-manifest.sh kind --root <product>`. Continue only when it prints `product`'; do
+  assert_contains "$PS2_S1" "$w" "plan-start section 1 says $w"
+done
+for w in "Stop. Do not continue without the rules" "/cd <member>"; do
+  case "$PS2_S1" in *"$w"*) fail "plan-start section 1 no longer says $w" ;; esac
+done
+PS2_S3="$(awk '/^## 3\. Start the graph/{f=1;next} /^## /{f=0} f' "$ROOT/skills/plan-start/SKILL.md")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for w in "**From a workspace root**" "worktree of \`<product>\`" "as the working directory" \
+  ".ai-harness/workflows/workflow-driver.sh start --workflow plan" "offer conversation mode"; do
+  assert_contains "$PS2_S3" "$w" "plan-start section 3 says $w"
+done
+pass "plan-start at a workspace root continues with the planning member's rules instead of stopping (#1288)"
+
+# 기획 스킬(#1288): <product>를 product-root로 정하고, workspace 루트에서 멤버로 진행하면 그 멤버의 AGENTS.md·규칙 문서를
+# 그 저장소 세션과 똑같이 따르며 쓰기는 멤버 worktree에서만 한다.
+for s in $PS2_SKILLS; do
+  body="$(<"$ROOT/skills/$s/SKILL.md")"
+  # shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+  for w in 'harness-manifest.sh product-root --root <session root>' "Several lines" 'Read `<product>/AGENTS.md`' \
+    "skill-rules --skill $s --root <product>" "exactly as a session opened in that repository would" \
+    "member worktree" "never change the member's main checkout"; do
+    assert_contains "$body" "$w" "$s finds <product> with product-root: $w"
+  done
+done
+pass "second-batch planning skills find <product> with product-root and follow a workspace member's rules (#1288)"
+assert_contains "$(<"$ROOT/docs/skills.md")" "harness-manifest.sh product-root" "docs/skills.md explains product-root"
+assert_contains "$(cat "$ROOT"/changelog.d/1288-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#1288)" "changelog entry for #1288"
+pass "docs and changelog describe finding <product> with product-root (#1288)"
 
 # policy-sync(#767): 코드에서 정책 초안·형식 이전·재대조. 변경안(diff)을 보이고 사용자 확인 뒤 작업 브랜치에만 쓴다.
 PS2_SY="$(<"$ROOT/skills/policy-sync/SKILL.md")"

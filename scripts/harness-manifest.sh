@@ -28,6 +28,11 @@ set -euo pipefail
 # 같은 규칙으로 해석하고, 이 PC에 git 저장소로 없으면 그 저장소는 stdout에 내지 않고 stderr 경고 한 줄 뒤 진행한다(exit 0).
 # skill-rules --skill <name>(#1224)은 <폴더>/<name>.md가 있으면 rules<TAB>repo<TAB><상대 경로> 한 줄, 없으면 무출력(exit 0)이다. 규칙
 # 문서만 둔 저장소에서도 쓰도록 이 명령만 manifest가 없어도 기본 폴더로 찾는다(잘못된 manifest는 다른 명령처럼 exit 1).
+# product-root(#1288)는 기획 저장소 루트를 절대 경로 한 줄씩 낸다 — 기획 스킬이 <product>를 정하는 한 곳이다. <root>에 harness.json이 있으면
+# 검증 뒤(잘못되면 exit 1) kind product일 때 <root>, manifest 없이 workspace.json(kind workspace)이면 members[] 중 kind product 멤버를
+# manifest 순서로(kind 없는 옛 멤버는 멤버 자신을 같은 기준으로 판정, workspace 판정은 재귀하지 않음, 이 PC에 없는 멤버는 stderr 경고 뒤
+# 건너뜀), 둘 다 없으면 기본 규칙 폴더(.ai-harness/docs/skill-rules/)에 *.md가 있을 때 <root>다. 그 밖(코드 저장소 등)은 무출력 exit 0이고
+# 코드 저장소의 기획 저장소 연결은 product-repo가 맡는다. 이 명령도 manifest가 없어도 동작한다.
 # product(#1224)는 product의 policy_glob·template·issue_key·branch_rule 중 있는 것만 이 순서로 <필드><TAB><값> 줄로 원문 그대로 낸다.
 # manifest는 고치지 않는다. init은 인터뷰 답으로 kind·code_paths·code_repos·product를 쓰고(#766), sync(harness-sync-state.sh plan)는
 # kind·code_paths로 카탈로그 kind 게이트를 계산할 뿐 이 필드를 바꾸지 않는다(design_system·ux_writing·related_repos·framework_traps·skill_rules는 init·sync 모두 쓰지 않고 보존, entrypoints는 init만 쓰고 sync는 보존). 가드 hook 등 소비처는 같은 명령으로 판정한다.
@@ -38,7 +43,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product> [--root <project-root> (default: git toplevel or current directory)] [--path <relative-path>] [--surface <id> (design-system only)] [--skill <name> (skill-rules only, required, a-z 0-9 -)]\n' "$0" >&2
+  printf 'usage: %s <validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product-root|product> [--root <project-root> (default: git toplevel or current directory)] [--path <relative-path>] [--surface <id> (design-system only)] [--skill <name> (skill-rules only, required, a-z 0-9 -)]\n' "$0" >&2
   exit 2
 }
 
@@ -312,10 +317,25 @@ print_skill_rules() { # dir
   [[ ! -f "$root/$file" ]] || printf 'rules\trepo\t%s\n' "$file"
 }
 
+# 한 디렉터리가 기획 저장소면(manifest kind product, 또는 manifest 없이 기본 규칙 폴더에 *.md) 절대 경로를 낸다. workspace는 보지 않는다.
+print_product_root_self() { # dir
+  local dir="$1" self_kind rule_doc
+  if [[ -e "$dir/.ai-harness/harness.json" ]]; then
+    self_kind="$(bash "$DIR/harness-manifest.sh" kind --root "$dir")" || return 1
+    [[ "$self_kind" == product ]] || return 0
+  else
+    for rule_doc in "$dir/$default_skill_rules_dir"/*.md; do
+      [[ -f "$rule_doc" ]] || return 0
+      break
+    done
+  fi
+  (cd "$dir" && pwd)
+}
+
 command_name="${1:-}"
 [[ -n "$command_name" ]] || usage
 shift
-case "$command_name" in validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product) ;; *) usage ;; esac
+case "$command_name" in validate|kind|classify|product-repo|design-system|design-surfaces|ux-writing|related-repos|skill-rules|product-root|product) ;; *) usage ;; esac
 
 root=""
 path=""
@@ -356,6 +376,40 @@ default_skill_rules_dir=".ai-harness/docs/skill-rules"
 manifest="$root/.ai-harness/harness.json"
 if [[ "$command_name" == skill-rules && ! -e "$manifest" ]]; then
   print_skill_rules "$default_skill_rules_dir"
+  exit 0
+fi
+if [[ "$command_name" == product-root && ! -e "$manifest" ]]; then
+  workspace_manifest="$root/.ai-harness/workspace.json"
+  workspace_kind=""
+  if [[ -f "$workspace_manifest" ]]; then
+    workspace_kind="$(jq -r 'if type == "object" then .kind // "" else "" end' "$workspace_manifest" 2>/dev/null)" || {
+      printf 'workspace.json: (root): not valid JSON\n' >&2
+      exit 1
+    }
+  fi
+  if [[ "$workspace_kind" != workspace ]]; then
+    print_product_root_self "$root"
+    exit 0
+  fi
+  members="$(jq -r '(.members // []) | if type == "array" then .[] else empty end | select(type == "object" and ((.path // "") | tostring) != "")
+    | [(.path // "" | tostring), (if has("kind") then (.kind | tostring) else "" end)] | @tsv' "$workspace_manifest")"
+  [[ -n "$members" ]] || exit 0
+  while IFS=$'\t' read -r member_path member_kind; do
+    [[ -n "$member_path" && "$member_kind" != code ]] || continue
+    [[ -z "$member_kind" || "$member_kind" == product ]] || continue
+    member_dir="$member_path"
+    [[ "$member_dir" == /* ]] || member_dir="$root/$member_dir"
+    if [[ ! -d "$member_dir" ]]; then
+      printf 'workspace.json: members.path: %s is not a directory on this machine (checked %s); continuing without it\n' \
+        "$member_path" "$member_dir" >&2
+      continue
+    fi
+    if [[ "$member_kind" == product ]]; then
+      (cd "$member_dir" && pwd)
+    else
+      print_product_root_self "$member_dir" || true
+    fi
+  done <<<"$members"
   exit 0
 fi
 [[ -f "$manifest" ]] || {
@@ -458,6 +512,9 @@ case "$command_name" in
     ;;
   skill-rules)
     print_skill_rules "$(jq -r --arg d "$default_skill_rules_dir" '.skill_rules.dir // $d' "$manifest")"
+    ;;
+  product-root)
+    [[ "$kind" != product ]] || (cd "$root" && pwd)
     ;;
   product)
     jq -r '.product // empty | ("policy_glob", "template", "issue_key", "branch_rule") as $f | select(has($f)) | "\($f)\t\(.[$f])"' "$manifest"

@@ -885,4 +885,83 @@ assert_contains "$(grep -F '저장소 종류 필드 검증' "$ROOT/skills/harnes
 assert_contains "$(<"$ROOT/skills/harness-init/SKILL.md")" "\`skill_rules\`(선택" "harness-init documents the skill_rules manifest field"
 pass "docs describe skill_rules and the skill-rules and product commands (#1224)"
 
+# #1288 product-root: 기획 저장소를 찾는 판단을 한 명령에 모은다. 기획 저장소 자신이면 그 경로, workspace 루트면 product 멤버의
+# 절대 경로(manifest 순서, 여럿이면 모두), 코드 저장소·아무것도 없는 폴더는 빈 출력(exit 0)이다.
+PR_PROD="$(hmf_project pr-prod '{"kind":"product"}')"
+PR_PROD_ABS="$(cd "$PR_PROD" && pwd)"
+PR_PROD_SUM="$(cksum <"$PR_PROD/.ai-harness/harness.json")"
+hmf_run product-root --root "$PR_PROD"
+assert_eq "0:$PR_PROD_ABS:" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root in a planning repository"
+assert_eq "$PR_PROD_SUM" "$(cksum <"$PR_PROD/.ai-harness/harness.json")" "product-root leaves harness.json unchanged"
+(cd "$PR_PROD" && "$HMF" product-root) >"$TEST_TMP/hmf.out" 2>/dev/null || fail "product-root without --root exits 0"
+assert_eq "$PR_PROD_ABS" "$(cat "$TEST_TMP/hmf.out")" "product-root defaults to the current directory outside git"
+PR_RULES="$TEST_TMP/pr-rules-only"
+mkdir -p "$PR_RULES/.ai-harness/docs/skill-rules"
+printf 'rule\n' >"$PR_RULES/.ai-harness/docs/skill-rules/plan-start.md"
+hmf_run product-root --root "$PR_RULES"
+assert_eq "0:$(cd "$PR_RULES" && pwd):" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root in a planning repository without a manifest"
+pass "product-root prints a planning repository's own absolute path (#1288)"
+
+pr_workspace() { # name members-json
+  local dir="$TEST_TMP/$1"
+  mkdir -p "$dir/.ai-harness"
+  jq -n --argjson m "$2" '{kind:"workspace", workspace_id:"acme", members:$m}' >"$dir/.ai-harness/workspace.json"
+  printf '%s' "$dir"
+}
+PR_WS1="$(pr_workspace pr-ws1 '[{"path":"app","kind":"code"},{"path":"prod","kind":"product"}]')"
+mkdir -p "$PR_WS1/app" "$PR_WS1/prod"
+PR_WS1_SUM="$(cksum <"$PR_WS1/.ai-harness/workspace.json")"
+hmf_run product-root --root "$PR_WS1"
+assert_eq "0:$(cd "$PR_WS1/prod" && pwd):" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root at a workspace root with one product member"
+assert_eq "$PR_WS1_SUM" "$(cksum <"$PR_WS1/.ai-harness/workspace.json")" "product-root leaves workspace.json unchanged"
+PR_WS2="$(pr_workspace pr-ws2 '[{"path":"p2","kind":"product"},{"path":"app","kind":"code"},{"path":"p1","kind":"product"}]')"
+mkdir -p "$PR_WS2/p1" "$PR_WS2/p2" "$PR_WS2/app"
+hmf_run product-root --root "$PR_WS2"
+assert_eq "0:$(cd "$PR_WS2/p2" && pwd)
+$(cd "$PR_WS2/p1" && pwd)" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product-root prints every product member in manifest order"
+PR_OLD="$(pr_workspace pr-old '[{"path":"app"},{"path":"p1","kind":"product"},{"path":"p2"},{"path":"rules"},{"path":"raw"}]')"
+mkdir -p "$PR_OLD/app/.ai-harness" "$PR_OLD/p1" "$PR_OLD/p2/.ai-harness" "$PR_OLD/rules/.ai-harness/docs/skill-rules" "$PR_OLD/raw"
+printf '%s\n' '{"product_repo":{"path":"../p2","policy_glob":"policies/**/*.md"}}' >"$PR_OLD/app/.ai-harness/harness.json"
+printf '%s\n' '{"kind":"product"}' >"$PR_OLD/p2/.ai-harness/harness.json"
+printf 'rule\n' >"$PR_OLD/rules/.ai-harness/docs/skill-rules/policy-sync.md"
+hmf_run product-root --root "$PR_OLD"
+assert_eq "0:$(cd "$PR_OLD/p1" && pwd)
+$(cd "$PR_OLD/p2" && pwd)
+$(cd "$PR_OLD/rules" && pwd):" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root judges members without kind by themselves"
+PR_NONE="$(pr_workspace pr-none '[{"path":"app","kind":"code"}]')"
+mkdir -p "$PR_NONE/app"
+hmf_run product-root --root "$PR_NONE"
+assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root at a workspace without a product member"
+PR_GONE="$(pr_workspace pr-gone '[{"path":"gone","kind":"product"},{"path":"prod","kind":"product"}]')"
+mkdir -p "$PR_GONE/prod"
+hmf_run product-root --root "$PR_GONE"
+assert_eq "0:$(cd "$PR_GONE/prod" && pwd)" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product-root skips a member missing on this machine"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "gone" "product-root warns about the missing member"
+pass "product-root at a workspace root prints its product members (#1288)"
+
+hmf_run product-root --root "$CODE_ROOT"
+assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root in a code repository with product_repo"
+hmf_run product-repo --root "$CODE_ROOT"
+assert_contains "$(cat "$TEST_TMP/hmf.out")" "policies/**/*.md" "product-repo output stays as before"
+hmf_run product-root --root "$LEGACY_ROOT"
+assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root in a code repository without kind"
+PR_EMPTY="$TEST_TMP/pr-empty"
+mkdir -p "$PR_EMPTY/.ai-harness/docs/skill-rules"
+hmf_run product-root --root "$PR_EMPTY"
+assert_eq "0::" "$hmf_code:$(cat "$TEST_TMP/hmf.out"):$(cat "$TEST_TMP/hmf.err")" "product-root without a manifest, rules, or workspace"
+hmf_run product-root --root "$(hmf_project pr-bad '{"kind":"planning"}')"
+assert_eq "1:" "$hmf_code:$(cat "$TEST_TMP/hmf.out")" "product-root on an invalid manifest"
+assert_contains "$(cat "$TEST_TMP/hmf.err")" "harness.json: kind" "product-root names the violation"
+for PR_ARG in "--skill plan-start" "--path a.md" "--surface web"; do
+  # shellcheck disable=SC2086  # 인자 두 개로 나눈다
+  hmf_usage "product-root with $PR_ARG" product-root --root "$PR_PROD" $PR_ARG
+  assert_contains "$(cat "$TEST_TMP/hmf.err")" "product-root" "usage lists product-root"
+done
+pass "product-root is silent outside planning repositories and rejects other options (#1288)"
+
+for PR_W in 'harness-manifest.sh product-root' 'product-root --root'; do
+  assert_contains "$(<"$ROOT/docs/configuration.md")" "$PR_W" "configuration.md documents $PR_W"
+done
+pass "docs describe the product-root command (#1288)"
+
 finish_tests

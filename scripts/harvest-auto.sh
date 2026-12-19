@@ -379,8 +379,9 @@ origin_index() {
     files=("$HM_DATA_DIR"/events/*.jsonl)
     shopt -u nullglob
     if (( ${#files[@]} > 0 )); then
-      jq -Rr 'fromjson? | objects | select(.kind == "session" and (.project // "") != "" and (.cwd // "") != "")
-        | [.project, .cwd, (.src // "claude"), input_filename] | @tsv' "${files[@]}" 2>/dev/null \
+      # 파일 목록은 xargs로 나눠 넘긴다(ARG_MAX, #1276). xargs는 순서를 지키므로 아래 중복 제거 결과가 같다.
+      printf '%s\0' "${files[@]}" | xargs -0 jq -Rr 'fromjson? | objects | select(.kind == "session" and (.project // "") != "" and (.cwd // "") != "")
+        | [.project, .cwd, (.src // "claude"), input_filename] | @tsv' 2>/dev/null \
         | awk -F'\t' '!seen[$4]++' >"$index.tmp"
     else
       : >"$index.tmp"
