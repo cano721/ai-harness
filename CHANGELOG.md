@@ -8,6 +8,37 @@
 
 ## Unreleased
 
+## v0.138.0 (2026-12-19)
+### 업데이트 후 해야 할 일
+
+- 기획 저장소 멤버가 있는 기존 workspace는 `/harness-init --sync --apply`로 manifest를 다시 기록하고, 제안되는 AGENTS.md 라우팅 규칙 diff를 확인해 수락하세요. 직접 고친 문구는 덮어쓰지 않습니다. (#1284)
+- 기획 저장소 멤버가 있는 기존 workspace는 `/harness-init --sync`를 실행하세요. 제안되는 AGENTS.md 라우팅 문구·멤버 표 비고 diff를 확인하고 수락하면 됩니다. 직접 고친 문구는 덮어쓰지 않습니다. (#1288)
+
+### 새 기능
+
+- workspace 모드가 기획 저장소(`kind: product`) 멤버를 알아봅니다. `workspace-scan.sh`가 멤버마다 `kind`를 기록하고, 그런 멤버가 있을 때만 workspace AGENTS.md에 기획·디자인 라우팅 규칙을 넣습니다. 기획·PRD·정책·스토리·테스트케이스·프로토타입·화면 시안·디자인 시스템·페르소나 검증 요청은 그 멤버 세션(새 세션 또는 `/cd <member>`)이나 멤버 worktree 백그라운드 세션 인계로 보내고, 읽기만 하는 질문은 workspace 세션에서 답합니다. 멤버 표의 product 멤버에는 "팀 규칙·팀 전용 스킬은 그 저장소 세션에서만 로드" 비고가 붙습니다.
+- `/plan-start`가 workspace 루트에서 불리면 대상 기획 저장소 멤버를 찾고, 그 멤버에 팀 규칙 문서가 있으면 두 방법을 안내하고 멈춥니다. 기획 저장소 안에서 연 세션은 그대로 동작합니다.
+- `scripts/harness-manifest.sh product-root --root <폴더>`가 기획 저장소 루트를 절대 경로로 냅니다. 기획 저장소면 그 폴더, manifest 없이 규칙 문서(`.ai-harness/docs/skill-rules/*.md`)만 둔 저장소도 그 폴더를 냅니다. workspace 루트면 `kind: product` 멤버를 모두 냅니다(`kind`가 없는 옛 멤버는 멤버 자신을 보고 판정). 코드 저장소에서는 아무것도 내지 않고, 연결된 기획 저장소는 기존처럼 `product-repo`로 찾습니다.
+
+### 동작 변경
+
+- design-audit가 브라우저 기본 부품(색만 바꾼 `accent-color` 체크박스·라디오, 기본 화살표와 OS 목록의 `<select>`)과 상태가 바뀔 때의 움직임을 축 C에서 잽니다. 디자인 시스템이 직접 그리는 부품을 기본 모양으로 두면 위반 후보이고, 펼친 OS 목록은 캡처 대신 소스로 판정합니다. design-screen 채점 사본도 같습니다. #1233
+- **`/design-screen` 독립 채점을 기본 1번으로 줄이고, 그리기 전 규칙 대조표와 채점 전 기계 검사를 더함** — 채점마다 새 에이전트가 규칙과 캡처를 다시 읽어 토큰이 많이 들었고, 위반 대부분이 미리 대조하면 막을 수 있는 것이었다. (#1272)
+  요약: 다시 채점할지는 사용자에게 묻고, "통과할 때까지"라고 하면 기존처럼 최대 3번 채점합니다. 코드 시안의 캡처는 스크립트 한 번으로 찍고 폭마다 한 장으로 합쳐 읽습니다.
+- 기획 스킬(`/plan-start`·`/policy-sync`·`/testcase-write`·`/decision-needed`·`/meeting-notes`·`/catalog`·`/persona-ux-check`·`/policy-lookup`·`/policy-code-check`·`/dev-request`·`/prototype-kit`·`/qa-board`·`/issue` story-sync)이 기획 저장소를 `product-root`로 찾습니다. 그래서 workspace 루트에서도 멈추지 않고 기획을 대화로 이어 갑니다. 이때 그 멤버의 `AGENTS.md`(있으면 `CLAUDE.md`)와 저장소 규칙 문서를 그 저장소에서 연 세션과 똑같이 따릅니다. 쓰기는 멤버 Git 규칙대로 멤버 worktree의 작업 브랜치에서만 하고, 멤버 본 체크아웃은 건드리지 않습니다. 기획 멤버가 여럿이면 어느 멤버로 할지 묻습니다.
+- `/plan-start` 러너 모드를 workspace 루트에서 시작하면 멤버 worktree를 작업 폴더로 두고 그 멤버의 러너를 띄웁니다. 그래프 생성물이 없거나 worktree를 만들 수 없으면 대화 모드를 제안합니다. 규칙 문서가 있는 멤버에서 "멤버 세션을 열거나 `/cd` 하라"고 안내하고 멈추던 동작은 없어졌습니다.
+- workspace AGENTS.md의 기획·디자인 라우팅 규칙이 바뀝니다. 기획은 workspace 세션에서 대화로 진행하고(기획 멤버 규칙 적용), 끝나면 `dev-request`로 코드 멤버에 인계합니다. 멤버 worktree 백그라운드 세션 인계는 범위가 정해진 비대화 작업에만 씁니다.
+
+### 버그 수정
+
+- release 런이 GitHub 러너 미배정(`not acquired by Runner`) 실패를 환경 실패로 보고 실패 job만 다시 돌린다. CI 실패로 멈춘 release 런은 같은 head의 CI가 통과한 뒤 `resume`하면 병합·태그까지 이어 간다. (#1251)
+- **계정 자동 전환 뒤 이전 계정 폴더로 쉬고 있던 대화형 세션을 같은 대화(`--resume`)로 새 활성 계정에서 다시 띄웁니다** — 계정 선택은 새로 띄우는 세션에만 적용되어, 떠 있던 세션이 전환 뒤에도 이전 계정 사용량을 계속 썼습니다. (#1274)
+  요약: 작업 중·입력 중인 세션은 쉬게 된 뒤 다시 띄우고, 관리 대상이 아닌 계정과 폴더에 고정된 세션은 건드리지 않습니다. 끄려면 `HM_ACCOUNT_SWITCH_RELAUNCH=0`
+- 이벤트 파일이 수천 개를 넘으면 `sync-auto.sh repos`가 인자 목록 초과로 빈 목록을 내 issue-auto 큐·자동 sync가 멈추던 문제를 고쳤습니다. 효과 측정·impact·stats·origin 인덱스도 파일 수와 상관없이 동작하고, `repos`는 이벤트 탐색이 실패하면 원인을 stderr에 남깁니다. #1276
+- 폴더별 계정 고정: Orca에서 계정을 직접 바꾼 직후 다시 띄운 묶음 규칙 폴더 세션이 낡은 캐시 때문에 직전 계정으로 돌던 문제를 고쳤습니다. Orca가 넣은 계정 폴더가 그 묶음의 구성원이면 그대로 씁니다. (#1280)
+- **`/qa`·`/design-system-builder`가 평소 말로도 불리도록 description 트리거 보강** — "버그 있는지 확인해 줘", "토큰이랑 간격 규칙 정리해 줘" 같은 말로는 두 Skill이 불리지 않았다. (#1283)
+  요약: qa는 "버그 있는지 확인해줘·이 버튼 안 눌리는지 봐줘"를, design-system-builder는 이미 있는 규칙 문서의 색·간격·타입 절 정리 요청을 알아듣습니다. 화면 그리기·채점 요청은 지금처럼 design-screen·design-audit로 갑니다.
+
 ## v0.137.0 (2026-12-17)
 ### 새 기능
 
@@ -363,31 +394,6 @@
 ### 버그 수정
 
 - **여러 줄 검사 명령을 줄마다 나눠 돌리지 않는다** — 그래프 러너가 `--check`·review·polish처럼 형식 검사를 거치지 않고 들어온 여러 줄 검사 명령(`if …; then … fi` 등)을 줄마다 따로 `bash -c`로 돌려 문법 오류(exit 2)로 실패하고 repair로 가던 것을 고쳐, 항목 하나를 통째로 한 번 실행하고 결과에 원래 명령 전체를 남깁니다. Brief·release plan의 여러 줄 항목은 지금처럼 승인 전에 거부합니다. (#549)
-
-## v0.120.0 (2026-12-08)
-### 새 기능
-
-- feature 러너: Brief가 새 화면으로 판단하면 시안 2~3개를 실행 디렉터리(`design-options/`)에 HTML·캡처로 그리고, 사람이 띄운 실행은 결정 대기(`resume --decide DESIGN=<KEY>`)로 시안을 고르며, 무인 실행은 추천 시안으로 진행하고 PR 본문에 이유와 고르지 않은 시안 캡처를 남긴다 (#882)
-- `stats.sh --export <file>`로 기간 집계를 경로·문구·세션 id 없이 JSON 한 파일로 내보내고, `stats.sh --import <file>...`로 여러 사람의 파일을 합쳐 팀 단위 리포트를 볼 수 있습니다. 형식이 다르거나 깨진 파일은 경고 후 건너뜁니다. (#883)
-- ga: 서비스 계정 키가 없으면 gcloud 개인 로그인(Application Default Credentials)으로 GA를 조회한다. `gcloud auth application-default login --scopes=https://www.googleapis.com/auth/analytics.readonly,https://www.googleapis.com/auth/cloud-platform`로 로그인하면 되고, 어느 인증도 없으면 두 방법을 안내하고 exit 2로 끝난다. #884
-- `scripts/framework-traps.sh --root <dir>`가 Spring 설정에서 기본 트랜잭션 매니저로 등록된 `ChainedTransactionManager`(`@Primary` 또는 빈 이름 `transactionManager`)를 찾아 함정 id와 설정 파일 경로를 JSON으로 낸다. 함정 정의는 `scripts/framework-traps/<id>.json` 한 파일씩이다 (#885)
-- **macOS에서 러너가 도는 동안 노트북을 덮어도 잠들지 않게 할 수 있다** — `/ai-harness:setup`의 keep-awake를 고르면 러너가 하나라도 도는 동안 `pmset -a disablesleep 1`을 걸고, 러너가 모두 끝나거나 배터리 20% 미만·과열이면 자동으로 되돌리며, 재부팅 뒤 로그인하면 남은 설정을 정리합니다. sudoers에는 `pmset -a disablesleep 0|1` 두 명령만 허용하고 제거는 `setup.sh keep-awake remove`입니다. 고르지 않으면 아무것도 설치되지 않으며 Linux·Windows는 지원하지 않습니다. (#888)
-- **도입 효과 비교에 대조군을 붙일 수 있습니다** — `impact.sh compare --control`이 같은 데이터 폴더에서 하네스(`.ai-harness/harness.json`·하네스 AGENTS.md)가 없는 다른 프로젝트의 세션을 대상 프로젝트의 "후" 기간과 같은 날짜 범위로 모아, 교정·작업 시간 지표를 모델별로 나눠 대조군과의 차이를 `control`에 냅니다. 대조군 세션이 20개 미만이면(전체 또는 모델별) `low_sample`을 적고 차이는 내지 않습니다. 대조군 프로젝트 경로는 출력에 넣지 않고 수만 냅니다. `--control`이 없으면 출력은 그대로입니다. (#871)
-- 러너 요약 상태 표시줄(`runner-statusline.sh on`)이 켜져 있으면 지금 세션의 Claude 계정 이메일을 한 칸으로 보입니다. `~/.ai-harness/config`의 `HM_STATUSLINE_ACCOUNT=0`으로 끕니다. 하네스 설정 > 개인에서 상태를 볼 수 있습니다. (#912)
-- 보드 하네스 설정 > 개인에서 폴더별로 Claude 계정을 고정할 수 있습니다. 규칙 폴더 아래와 그 저장소의 worktree에서 claude를 띄우면 고정한 계정으로 실행되고, 끄면 shim과 rc 블록이 지워집니다 (#913)
-- 보드 작업 현황 카드와 세션 상세 머리에 그 세션이 쓰는 Claude 계정(설정 폴더에 로그인한 이메일)을 표시합니다. 계정을 읽지 못하면 표시하지 않습니다. (#915)
-
-### 동작 변경
-
-- 그래프 러너: 승인 전에 Bash를 쓰는 노드(bug-fix 재현, review 검사, polish 측정 등)가 돈 실행은 대화의 "승인"을 받지 않고 터미널 `approve`로만 승인한다. 안내 문구가 이유를 알린다. #894
-- **워크플로 러너의 publish가 커밋 squash·push·PR 생성/조회를 모델 대신 직접 실행합니다** — 모델은 PR 제목·본문·커밋 메시지만 JSON으로 냅니다. `git worktree`에서 codex로 돌려도 PR까지 가고, 인증·git 메타데이터 쓰기 실패는 `publish_failed` 사유에 원인과 함께 남습니다. (#309)
-- 자동 병합의 독립 리뷰가 diff를 프롬프트에 넣지 않고 임시 파일로 넘겨 끝까지 나눠 읽게 한다. 2000줄을 넘는 PR도 리뷰 없이 탈락(`diff_too_large`)하지 않는다. 끝까지 읽었다는 증명으로 diff 파일에 약 1000줄마다와 끝에 넣은 확인 마커를 pass 판정 줄에 모두 적어야 하고, 판정 줄이 없거나 마커가 빠지면 지금처럼 사람에게 넘어간다(`no_verdict`). 리뷰 예산(`HM_AUTO_MERGE_REVIEW_BUDGET_USD`)은 숫자를 적었을 때만 걸고(기본 없음), 시간 제한(`HM_AUTO_MERGE_REVIEW_TIMEOUT_SEC`)을 적지 않으면 600초 + diff 100줄당 30초다 (#916)
-- 기준 브랜치가 움직여 PR이 뒤처지면 사람에게 넘기지 않고 GitHub에서 브랜치를 갱신해 새 head로 다시 판정한다. 대기열에 넣을 때(`head_not_on_base`)와, 대기 중 호스트가 뒤처졌다고 하거나(`BEHIND`) 병합이 그 이유로 거절될 때 모두 그렇다. 갱신은 보호 경로 등 내용 조건을 먼저 통과하고 호스트의 PR이 판정한 그 PR(같은 head·대상 브랜치)일 때만 한다. 새 head도 내용 조건과 CI를 다시 거치고, PR 변경분이 리뷰한 것과 바이트 같을 때만 독립 리뷰를 재사용한다. 충돌은 `head_not_on_base:conflict`, PR당 5회를 넘으면 `head_not_on_base:update_limit`으로 사람에게 넘기고, Bitbucket은 지금처럼 사람에게 넘긴다 (#916)
-- `HM_HARVEST_AUTO_BUDGET_USD=unlimited`면 자동 harvest·sync 실행에 비용 상한을 걸지 않는다. 기본값 5는 그대로다 (#916)
-
-### 버그 수정
-
-- 계정 자동 전환 뒤 재개가 Claude Code의 '다른 계정 세션' 확인 창에 막히던 문제를 고쳤습니다. 두 계정의 조직이 같으면 '복사 후 계속'을 골라 다시 보내고, 조직이 다르거나 모르면 창을 그대로 두고 이력에 이유를 남깁니다 (#919)
 
 ## 이전 버전
 
