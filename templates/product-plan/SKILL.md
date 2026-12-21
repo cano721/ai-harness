@@ -28,7 +28,7 @@ Follow the graph nodes in order:
 8. **policy_approval** — Stop. A person confirms the policy changes.
 9. **story** — Write the development requests with the `dev-request` skill.
 
-These are the default skills. A planning repository can name its own skills for `policy_apply` and `story` in `product.node_skills` of `.ai-harness/harness.json` (for example `{"policy_apply": "<skill>", "story": "<skill>"}`); the graph runner uses them when it runs.
+These are the default skills. A planning repository can name its own skills for `policy_apply` and `story` in `product.node_skills` of `.ai-harness/harness.json` (for example `{"policy_apply": "<skill>", "story": "<skill>"}`); the graph runner uses them when it runs. A value may add arguments after the skill name — `"issue story-sync"` tells the node to use the `issue` skill with the arguments `story-sync`.
 
 ## Graph runner
 
