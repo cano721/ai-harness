@@ -395,7 +395,7 @@ def processes():
             age = int(d.get("age") or 0)
             rows.append({"pid": int(d["pid"]), "ppid": int(d.get("ppid") or 0), "age": age,
                          "cpu_avg": float(d.get("cpu") or 0) * 100 / age if age else 100.0,
-                         "mem": int(d.get("mem") or 0), "cmd": d.get("cmd") or ""})
+                         "mem": int(d.get("mem") or 0), "cmd": d.get("cmd") or "", "start": time.time() - age})
     else:
         out = run(["ps", "-axo", "pid=,ppid=,etime=,time=,rss=,command="])
         for line in out.splitlines():
@@ -407,7 +407,7 @@ def processes():
                 cpu = _clock_seconds(parts[3])
                 rows.append({"pid": int(parts[0]), "ppid": int(parts[1]), "age": age,
                              "cpu_avg": cpu * 100 / age if age else 100.0,
-                             "mem": int(parts[4]) * 1024, "cmd": parts[5]})
+                             "mem": int(parts[4]) * 1024, "cmd": parts[5], "start": time.time() - age})
             except ValueError:
                 continue
     by_pid = dict((r["pid"], r) for r in rows)
@@ -824,7 +824,7 @@ def process_candidates(cfg, procs):
             cands.append({"id": "proc:%d" % p["pid"], "kind": "daemon", "level": "auto",
                           "label": "쉬는 빌드 데몬 %s (pid %d)" % (dm.group(0), p["pid"]),
                           "reason": "연결된 빌드 없음, 쉬는 중, %.1f일째" % (p["age"] / 86400.0),
-                          "bytes": p["mem"], "pid": p["pid"], "cmd": p["cmd"]})
+                          "bytes": p["mem"], "pid": p["pid"], "cmd": p["cmd"], "start": p.get("start")})
             continue
         if not p["orphan"] or p["cpu_avg"] >= 1.0:
             continue
@@ -854,7 +854,7 @@ def process_candidates(cfg, procs):
                       "label": "주인 없는 %s %s (pid %d)" % ("감시 도구" if wm else "개발 프로세스", name, p["pid"]),
                       "reason": ("파일 변경을 기다리는 도구라 쉬어 보여도 쓰는 중일 수 있음 — " if wm else "") +
                                 "부모 끝남, 자식 포함 포트 0개, 쉬는 중, %.1f일째" % (p["age"] / 86400.0),
-                      "bytes": p["mem"], "pid": p["pid"], "cmd": p["cmd"]})
+                      "bytes": p["mem"], "pid": p["pid"], "cmd": p["cmd"], "start": p.get("start")})
     return cands
 
 
@@ -1426,6 +1426,9 @@ def empty_dir(path):
             os.remove(p)
 
 
+START_DRIFT_SEC = 5
+
+
 def recheck(c, ctx):
     """스캔과 정리 사이에 상황이 바뀌었는지 정리 직전에 다시 본다. 바뀌었으면 건너뛸 이유를 돌려준다.
     ctx: 한 번의 정리 동안 같이 쓰는 조회 결과(세션 기록 읽기가 무거워서 한 번만)"""
@@ -1433,10 +1436,15 @@ def recheck(c, ctx):
         now = proc_cmd(c["pid"])
         if not now:
             return "이미 끝남"
-        if c.get("cmd") and now != c["cmd"]:
+        if c.get("cmd") and " ".join(now.split()) != " ".join(c["cmd"].split()):
             return "pid 가 다른 프로세스로 바뀜"
         if "procs" not in ctx:
             ctx["procs"] = processes()
+        row = next((r for r in ctx["procs"] if r["pid"] == c["pid"]), None)
+        # ps 경과 시간은 초 단위로 끊기고 스캔·재조회 시점도 달라 몇 초는 어긋난다
+        if row and row.get("start") is not None and c.get("start") is not None \
+                and abs(row["start"] - c["start"]) > START_DRIFT_SEC:
+            return "pid 가 다른 프로세스로 바뀜"
         tcp = tcp_pids(established_only=(c["kind"] == "daemon"))
         if tcp is None:
             return "포트 조회 실패 — 안전하게 건너뜀"

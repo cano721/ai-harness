@@ -438,6 +438,43 @@ class ProcessSelection(unittest.TestCase):
         with Stub(proc_cmd=lambda pid: "next-server", processes=lambda: [], tcp_pids=lambda established_only=False: {70}):
             self.assertEqual(C.recheck(c, {}), "다시 쓰는 중")
 
+    def recheck_with(self, c, row, cmd="next-router-worker"):
+        """같은 pid 행을 processes() 로 돌려주는 스텁 아래에서 recheck 한 결과."""
+        with Stub(proc_cmd=lambda pid: cmd, processes=lambda: [row] if row else [],
+                  tcp_pids=lambda established_only=False: set(), recent_cpu=lambda pid, s=2: 0.0):
+            return C.recheck(c, {})
+
+    def test_recheck_passes_when_only_trailing_space_differs(self):
+        # ps 줄을 split(None, 5) 로 나눠 cmd 끝에 공백이 남아도, strip 된 proc_cmd 와 같은 프로세스로 본다
+        ps_line = " 4242     1 3-00:00:00   0:00.01 204800 next-router-worker \n"
+        saved_os = C.OS
+        C.OS = "Darwin"
+        try:
+            with Stub(run=lambda args, timeout=60: ps_line if args[:2] == ["ps", "-axo"] else ""):
+                rows = C.processes()
+        finally:
+            C.OS = saved_os
+        got = self.pick(rows)
+        self.assertEqual(got[4242]["kind"], "orphan")
+        self.assertEqual(self.recheck_with(got[4242], rows[0]), "")  # 빈 문자열 = 건너뛸 이유 없음
+        # 재사용 판정에 쓸 시작 시각이 ps 행에서 후보까지 실린다(etime 3일 전)
+        self.assertAlmostEqual(rows[0]["start"], time.time() - 3 * 24 * 3600, delta=5)
+        self.assertEqual(got[4242]["start"], rows[0]["start"])
+
+    def test_recheck_skips_when_start_time_differs(self):
+        # 명령이 같아도 시작 시각이 크게 다르면 pid 가 재사용된 다른 프로세스다
+        t0 = time.time() - 2 * H
+        c = {"kind": "orphan", "pid": 4242, "cmd": "next-router-worker", "level": "auto", "start": t0}
+        row = dict(proc(4242, "next-router-worker"), start=t0 + 3600)
+        self.assertIn("다른 프로세스", self.recheck_with(c, row))
+
+    def test_recheck_tolerates_small_start_drift(self):
+        # ps 경과 시간 반올림 때문에 생기는 몇 초 차이는 같은 프로세스로 본다
+        t0 = time.time() - 2 * H
+        c = {"kind": "orphan", "pid": 4242, "cmd": "next-router-worker", "level": "auto", "start": t0}
+        row = dict(proc(4242, "next-router-worker"), start=t0 + 2)
+        self.assertEqual(self.recheck_with(c, row), "")
+
 
 class CacheCleaning(unittest.TestCase):
     def setUp(self):

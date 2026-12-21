@@ -56,6 +56,22 @@ assert_contains "$(cat "$BC_DIR"/run-realpath/base-compare/*.base-keys.txt 2>/de
 rm -rf "$DRIVER_REPO/node_modules"
 pass "base-compare: a realpath-resolved relative path to the symlinked node_modules counts as the same error"
 
+# #1299: TMPDIR 이 심볼릭 링크(macOS /var → /private/var)면 도구가 찍는 실제 경로는 "접두어 + 논리 경로"다.
+# 루트를 긴 것부터 지워야 논리 루트가 실제 경로 가운데에서 먼저 지워져 "/private" 조각이 남지 않는다.
+BC_PFX="$DRIVER_TMP/pfx"
+mkdir -p "$BC_PFX$DRIVER_TMP/tmplink"
+ln -s "$BC_PFX$DRIVER_TMP/tmplink" "$DRIVER_TMP/tmplink"
+cat >"$BC_DIR/physical.sh" <<'EOF'
+printf '%s/src/a.tsx\n' "$(pwd -P)"
+printf '  1:1  warning  Unexpected console statement  no-console\n'
+exit 0
+EOF
+BC_RC=0
+BC_OUT="$(cd "$DRIVER_REPO" && TMPDIR="$DRIVER_TMP/tmplink" bash "$DRIVER" base-compare --base HEAD -- "bash '$BC_DIR/physical.sh'" 2>&1 </dev/null)" || BC_RC=$?
+assert_eq "0" "$BC_RC" "a base path printed through the physical temp root is not new (out: $BC_OUT)"
+assert_contains "$BC_OUT" "0 new errors" "base-compare strips the physical temp root whole"
+pass "base-compare strips roots longest first so a symlinked TMPDIR leaves no path fragment (#1299)"
+
 # C2: head에만 있는 오류 한 줄은 새 오류다(exit 1, 그 줄만 출력). 줄·열만 다른 같은 오류는 새 오류가 아니다.
 cat >"$BC_DIR/new-error.sh" <<'EOF'
 printf "node_modules/lib/x.d.ts(1,2): error TS1005: ';' expected.\n"
