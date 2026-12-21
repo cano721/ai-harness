@@ -8798,7 +8798,7 @@ case "$CMD" in
     fi
     [[ -z "$ACCEPT_UI" ]] || accept_ui_target
     # skip-qa(#1317): qa_pending·qa_blocking으로 user_decision에 멈춘 런만 받는다. 아니면 아무것도 바꾸지 않고 2.
-    if [[ -n "$SKIP_QA" ]] && ! qa_waiting; then
+    if [[ -n "$SKIP_QA" ]] && { [[ "$run_node" != user_decision ]] || ! qa_waiting; }; then
       printf 'skip-qa refused: it continues only a run stopped at user_decision because post_merge_verify is waiting for /qa evidence (qa_pending or qa_blocking); run %s is at %s (status %s, qa %s). Nothing was changed\n' \
         "$RUN_ID" "$run_node" "${run_status:-unknown}" "$(state '.post_merge.qa.status // "none"')" >&2
       exit 2
@@ -9321,7 +9321,7 @@ case "$CMD" in
     elif [[ ${#DECIDES[@]} -eq 0 ]] && release_ci_recheck; then
       run_node=remote_ci
     # qa 대기(#1317): /qa 증거를 다시 읽는다. 보드가 없거나 blocking 이슈가 남았으면 다시 user_decision이다.
-    elif [[ ${#DECIDES[@]} -eq 0 ]] && qa_waiting; then
+    elif [[ ${#DECIDES[@]} -eq 0 && "$run_node" == user_decision ]] && qa_waiting; then
       qa_reopen resumed_for_qa .
       run_node=post_merge_verify
     fi

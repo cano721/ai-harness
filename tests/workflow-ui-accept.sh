@@ -47,7 +47,7 @@ pass "A1: a ui_unverified stop explains why a person decides and how to continue
 UIA_SUM="$(state_sum)"
 driver resume --reason "x"
 assert_eq "2" "$DRIVER_RC" "resume --reason without --accept-ui is a usage error"
-assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon, decline and resume --accept-ui" "the error names where --reason goes"
+assert_contains "$DRIVER_OUT" "--reason is an option of stop, abandon, decline, skip-qa and resume --accept-ui" "the error names where --reason goes"
 driver resume --accept-ui --accept-changes
 assert_eq "2" "$DRIVER_RC" "--accept-ui with --accept-changes is refused"
 driver resume --accept-ui --decide D1=A
