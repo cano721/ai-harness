@@ -515,7 +515,7 @@ assert_contains "$UIR_CONTENT" "포트가 비었다는 것만으로" "ui-review 
 DRIVER_SRC="$(<"$ROOT/templates/workflow-driver/workflow-driver.sh")"
 # 어느 노드 프롬프트가 어느 규칙을 쓰는지: 직전 "You are the <node> node" 기준으로 묶는다.
 rule_nodes() { awk -v rule="\$$1" 'match($0, /You are the [a-z_]+ node/) { node = substr($0, RSTART + 12, RLENGTH - 17) } $0 == rule { print node }' "$ROOT/templates/workflow-driver/workflow-driver.sh" | sort | paste -sd' ' -; }
-assert_eq "behavior_review design_options measure reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "behavior_review, design_options, measure, reproduce, and ui_review prompts carry the server lifecycle rule"
+assert_eq "behavior_review deliver design_options measure repair reproduce ui_review" "$(rule_nodes APP_SERVER_RULE)" "behavior_review, deliver, design_options, measure, repair, reproduce, and ui_review prompts carry the server lifecycle rule"
 assert_eq "behavior_review measure ui_review" "$(rule_nodes APP_BUILD_RULE)" "only the one-shot run prompts prefer a production build"
 # 규칙은 결과 조건(그룹이 남지 않음)·러너 확인·nohup/setsid 금지만 담고, 재사용·폴링·종료 절차는 에이전트에 맡긴다(#963).
 APP_SERVER_LINE="$(grep '^APP_SERVER_RULE=' "$ROOT/templates/workflow-driver/workflow-driver.sh")"
@@ -523,6 +523,9 @@ assert_contains "$APP_SERVER_LINE" "no process group of a server it started is l
 assert_contains "$APP_SERVER_LINE" "the driver checks the node's process group after the node ends" "the runner rule says the driver checks"
 assert_contains "$APP_SERVER_LINE" "Do not start a server with nohup or setsid" "the runner rule forbids nohup and setsid"
 assert_contains "$APP_SERVER_LINE" "a free port does not mean it stopped" "the runner rule does not trust a free port"
+# 그룹을 벗어난 프로세스(#1302): 에이전트는 노드가 끝나기 전에 띄운 서버를 직접 끄고, 러너는 cwd가 저장소 아래인 노드 중 시작 프로세스도 정리한다.
+assert_contains "$APP_SERVER_LINE" "Stop any server you started before the node ends" "the runner rule tells the agent to stop its own servers"
+assert_contains "$APP_SERVER_LINE" "processes started during the node whose working directory is under the repository" "the runner rule mentions the driver's working-directory sweep"
 case "$APP_SERVER_LINE" in *"Reuse a server"*|*"poll the port"*|*"then KILL"*) fail "the runner rule gives no reuse, polling, or stop procedure" ;; esac
 assert_contains "$DRIVER_SRC" "prefer the project's production build" "the runner rule prefers a production build"
 assert_contains "$DRIVER_SRC" "keep build output in ignored paths" "the runner keeps build output out of the change check"
