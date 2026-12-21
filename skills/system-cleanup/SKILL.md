@@ -54,7 +54,7 @@ description: 개발 PC(macOS·Linux·Windows)의 메모리·스왑·디스크를
 |---|---|---|
 | 변경 | `git status` 변경 0개 | 변경 N개 |
 | 원격 커밋 | 원격에 없는 커밋 0개. 있어도 그 내용이 이미 원격 브랜치에 들어갔으면 통과(squash 머지 판정: 같은 이름 원격 브랜치, 90일 안에 커밋된 main·master·develop·release/*·hotfix/* 에 HEAD 를 합쳐 봐 결과가 그대로면 들어간 것. git 2.38 이상에서만 — 그 전이면 경고 한 번 남기고 판정을 건너뛴다) | 원격에 없는 커밋 N개 / 원격 비교 실패 |
-| 로컬 파일 | git 이 무시하지만 다시 만들 수 없는 파일 0개(.env.local·로컬 설정·메모 등). 빌드 산출물(build·dist·target·.next 등)·점으로 시작하는 도구 캐시(.cache·.pytest_cache·.eslintcache 등)·node_modules·__ENV.js·next-env.d.ts 는 다시 만들 수 있어 제외. 직접 만든 파일이 들어 있기도 한 tmp·bin·out·logs·obj 와 .idea·.vscode 는 막는 쪽. 더 뺄 것은 설정 `regen_extra` | 무시된 로컬 파일 이름들 |
+| 로컬 파일 | git 이 무시하지만 다시 만들 수 없는 파일 0개(.env.local·로컬 설정·메모 등). 빌드 산출물(build·dist·target·.next 등)·점으로 시작하는 도구 캐시(.cache·.pytest_cache·.eslintcache 등)·node_modules·.yarn/cache(Yarn berry, `yarn install` 로 다시 받음)·__ENV.js·next-env.d.ts 는 다시 만들 수 있어 제외. 직접 만든 파일이 들어 있기도 한 tmp·bin·out·logs·obj 와 .idea·.vscode 는 막는 쪽. 더 뺄 것은 설정 `regen_extra` | 무시된 로컬 파일 이름들 |
 | 손 뗀 시간 | 마지막 git 작업 뒤 24시간(`worktree_idle_hours`) | 손댄 지 N시간 |
 | 쓰는 중 아님 | 그 폴더를 작업 폴더로 쓰는 프로세스 없음, 살아 있는 Claude 세션이 그 경로로 도구를 부른 적 없음, 잠기지 않음 | 건드리지 않음 묶음으로 |
 | 조회 성공 | git 상태·무시 파일·작업 폴더 조회가 모두 성공(실패를 "깨끗함"으로 보지 않는다). 새 파일은 git 설정과 무관하게 센다. 윈도우는 작업 폴더를 조회할 수 없어 워크트리를 자동으로 지우지 않는다 | git 상태 조회 실패 / 작업 폴더 조회 실패 |
