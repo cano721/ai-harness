@@ -723,7 +723,11 @@ fi
 # base는 merge-base를 별도 git worktree(작업 트리와 같은 상대 경로 구조)에서 돌리고, 비교 전에 오류 줄의 경로도 저장소 루트 기준으로 정규화한다.
 bc_keys() { # output-file roots(줄마다 하나, 긴 것 먼저) → stdout: 코드\t정규화 경로\t메시지\t원래 줄
   BC_ROOTS="$2" LC_ALL=C awk '
-    BEGIN { nr = split(ENVIRON["BC_ROOTS"], roots, "\n") }
+    BEGIN {
+      nr = split(ENVIRON["BC_ROOTS"], roots, "\n")
+      # 긴 루트부터 지운다(#1299): 실제 경로(/private/var/…)가 논리 경로(/var/…)를 품으면 짧은 쪽이 먼저 지워져 "/private" 조각이 남는다.
+      for (i = 2; i <= nr; i++) { r = roots[i]; for (k = i - 1; k >= 1 && length(roots[k]) < length(r); k--) roots[k + 1] = roots[k]; roots[k + 1] = r }
+    }
     function strip(s,   i, r, k, pre) {
       for (i = 1; i <= nr; i++) {
         if (roots[i] == "") continue
