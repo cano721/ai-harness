@@ -1089,8 +1089,9 @@ def git(path, *args):
 # 다시 만들 수 있는 무시 파일 — 이것만 남은 워크트리는 지워도 잃는 게 없다.
 # tmp·bin·out·logs·obj 처럼 직접 만든 파일이 들어 있기도 한 흔한 이름은 넣지 않는다(필요하면 설정 regen_extra).
 # 캐시는 도구가 만드는 점(.)으로 시작하는 이름만(.cache·.pytest_cache·.eslintcache 등).
+# .yarn/cache 는 yarn install 로 다시 받는다(zero-install 저장소는 커밋하므로 무시 파일에 오지 않는다).
 REGEN = re.compile(r"(^|/)(node_modules|build|dist|target|\.gradle|\.next|\.nuxt|\.turbo|coverage|"
-                   r"\.yarn/(install-state\.gz|unplugged|build-state\.yml)|\.pnp\.(c?js|loader\.mjs)|__pycache__|"
+                   r"\.yarn/(cache|install-state\.gz|unplugged|build-state\.yml)|\.pnp\.(c?js|loader\.mjs)|__pycache__|"
                    r"\.venv|venv|\.DS_Store|\.tsbuild|storybook-static|"
                    r"\.[^/]*cache[^/]*)(/|$)|\.(log|pyc|class|iml|tsbuildinfo)$|"
                    r"(^|/)(__ENV\.js|next-env\.d\.ts)$", re.I)  # react-env·next 가 실행 때 만드는 파일
@@ -1103,7 +1104,8 @@ def git_ok(path, *args):
 def precious_ignored(path):
     """git 이 무시하지만 다시 만들 수 없는 파일(.env.local, 로컬 설정, 메모 등). git worktree remove 는 이것도 지운다.
     조회가 실패하면 None — 있는지 모르니 자동으로 지우지 않는다."""
-    ok, out = git_ok(path, "status", "--porcelain", "--ignored", "--untracked-files=normal")
+    # --ignored=matching: 무시 파일만 든 새 폴더를 .yarn/ 처럼 접지 않고 무시 패턴에 맞는 경로(.yarn/cache/)로 보여 준다
+    ok, out = git_ok(path, "status", "--porcelain", "--ignored=matching", "--untracked-files=normal")
     if not ok:
         return None
     keep = []
