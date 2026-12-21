@@ -1,6 +1,6 @@
 ---
 name: explain-for
-description: Explain a concept, code, change, or error for a named audience — a work role, an experience level, a child, or family and friends — adjusting framing, vocabulary, depth, and length while keeping the facts fixed. Use when the request names who it is for ("to my manager", "for a junior", "to my mom"), asks for a simpler explanation ("ELI5", "쉽게 설명해줘"), or explicitly invokes /explain-for — an explicit invocation with no audience explains at a five-year-old level. Do not auto-trigger on a plain explanation request that names no audience and asks for no simplification.
+description: Explain a concept, code, change, or error for a named audience — a work role, an experience level, a child, or family and friends. Use when the request names who it is for ("to my manager", "for a junior", "to my mom"), asks for a simpler explanation ("ELI5", "쉽게 설명해줘"), or explicitly invokes /explain-for — an explicit invocation with no audience explains at a five-year-old level. It adjusts framing, vocabulary, depth, and length while keeping the facts fixed. Do not auto-trigger on a plain explanation request that names no audience and asks for no simplification.
 ---
 
 # Explain For

@@ -1,6 +1,6 @@
 ---
 name: decision-needed
-description: Collect the open questions and undecided markers (미정, TBD, TODO, 확인 필요, "?" notes) from PRDs, policy documents, and meeting notes in the planning (product) repository into one decision list — question, options, recommendation with its reason, owner, due date, and the source of each item — so a person can decide. Never makes the decision. Use when someone says "결정할 거 모아줘", "미정 사항 정리해줘", "열린 질문 뭐 남았어?", before a planning review, or explicitly invokes /decision-needed.
+description: Collect the open questions and undecided markers (미정, TBD, TODO, 확인 필요, "?" notes) from planning documents into one decision list. Use when someone says "결정할 거 모아줘", "미정 사항 정리해줘", "열린 질문 뭐 남았어?", before a planning review, or explicitly invokes /decision-needed. It reads PRDs, policy documents, and meeting notes in the planning (product) repository and lists question, options, recommendation with its reason, owner, due date, and the source of each item — so a person can decide. Never makes the decision.
 ---
 
 # Decision Needed

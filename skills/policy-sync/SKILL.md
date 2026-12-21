@@ -1,6 +1,6 @@
 ---
 name: policy-sync
-description: Propose policy document changes in the planning (product) repository as a diff — draft a policy from what the linked code does, migrate an existing policy to the team's policy format, turn a PRD or a PRD diff into the policy sections it changes (prd mode), or re-check a policy after code changes or after /policy-code-check reported 정책과 다름 — and write the change only to a work branch, only after the user confirms it. Use when someone says "코드 보고 정책 써줘", "이 정책 새 양식으로 옮겨줘", "코드 바뀐 거 정책에 반영해줘", "PRD 바뀐 거 정책에 반영해줘", "정책 다시 대조해서 고쳐줘", or explicitly invokes /policy-sync. Never writes to the operating branch, never commits or pushes, and never changes code.
+description: Propose policy document changes in the planning (product) repository as a diff. Use when someone says "코드 보고 정책 써줘", "이 정책 새 양식으로 옮겨줘", "코드 바뀐 거 정책에 반영해줘", "PRD 바뀐 거 정책에 반영해줘", "정책 다시 대조해서 고쳐줘", or explicitly invokes /policy-sync. It can draft a policy from what the linked code does, migrate an existing policy to the team's policy format, turn a PRD or a PRD diff into the policy sections it changes (prd mode), or re-check a policy after code changes or after /policy-code-check reported 정책과 다름 — and write the change only to a work branch, only after the user confirms it. Never writes to the operating branch, never commits or pushes, and never changes code.
 ---
 
 # Policy Sync
