@@ -142,7 +142,7 @@ node "$ROOT/scripts/qa-web-cdp.js" shot --work <work> --tab a --file B13_목록.
 
 1. `<work>/issues.json`에 이슈를 쓴다(형식·문장 규칙·심각도는 [references/issue-board.md](references/issue-board.md)). 사용자가 형식 예시를 주면 그 구성을 따르고, 빼라고 한 부분은 뺀다.
 2. 기대대로 동작한 것은 `passed`에, 못 해 본 것은 `untested`에 쓴다. 검증 범위를 보여 주는 근거다.
-3. `python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json` → `missing media: none`·`empty curl refs: none`인지 확인한다.
+3. `python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json` → `missing media: none`·`empty curl refs: none`인지 확인한다. 검증 대상 이슈 키가 있으면 `--issue-key <키>`를, 그래프 러너의 `qa-request.md`로 시작했으면 거기 적힌 `--run <RUN_ID>`를 붙여 보드를 이슈·런에 잇는다 — 이 증거가 없으면 러너의 병합 뒤 `qa` 단계와 이슈 완료 전환 hook(QA close guard)이 막는다. 고친 이슈는 issues.json `status`를 `fixed`로 바꿔 다시 만든다([references/issue-board.md](references/issue-board.md) 3·5장).
 4. **Artifact로 게시**한다: `<work>/out/index.html`, files = `out/files.json`, capabilities `{db, downloads}`. 링크를 메모리(reference)에 남긴다. Artifact 도구가 없으면 `out/index.html` 경로를 준다.
 5. 사용자에게: 링크, 건수 요약(버그/개선, P1/P2/P3), P1 목록 한 줄씩, 확인 못 한 것, 테스트로 만든 데이터.
 6. 보드를 보인 뒤 한 번 묻는다: **페르소나로도 볼까요?(기본 아니오)**. 예라고 하면 같은 대상·환경·`<work>` 폴더를 `/persona-ux-check`로 넘긴다(페르소나가 과제대로 화면을 지나가며 막히는 곳을 보는 읽기 전용 점검으로, 버그 증거를 모으는 이 스킬과 다른 일이다). 아니오이거나 답이 없으면 건너뛴다.
