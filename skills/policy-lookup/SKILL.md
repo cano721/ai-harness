@@ -1,6 +1,6 @@
 ---
 name: policy-lookup
-description: Answer a question about service policy from the planning (product) repository's policy documents, citing the source for every answer — file path, section heading, branch, and line when possible — and showing how the policy differs between the operating branch and the next release branch. Use when someone asks what a policy says ("정책상 ~는 어떻게 돼?", "환불 기준이 뭐야?"), where a rule is written, or whether the next release changes it, or explicitly invokes /policy-lookup. Read-only — never edits policy documents or code.
+description: Answer a question about service policy from the planning (product) repository's policy documents, citing the source for every answer. Use when someone asks what a policy says ("정책상 ~는 어떻게 돼?", "환불 기준이 뭐야?"), where a rule is written, or whether the next release changes it, or explicitly invokes /policy-lookup. Each source gives the file path, section heading, branch, and line when possible, and the answer shows how the policy differs between the operating branch and the next release branch. Read-only — never edits policy documents or code.
 ---
 
 # Policy Lookup

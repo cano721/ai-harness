@@ -730,4 +730,23 @@ done
 assert_eq "" "$CLEANUP_FAIL_LEFT" "a failing area leaves no process with its test temp in the arguments"
 pass "a failing area removes its test temp and background processes"
 
+# #1296: 스킬 목록은 설명을 앞 250자쯤에서 자른다. 호출 문구("Use for"·"Use when")가 그 안에서 시작해야 모델이 본다.
+desc_late="$(python3 - "$ROOT"/skills/*/SKILL.md <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    m = re.search(r"^description: (.*)$", open(path, encoding="utf-8").read(), re.M)
+    if not m:
+        continue
+    d = m.group(1)
+    hits = [i for i in (d.find("Use for"), d.find("Use when")) if i >= 0]
+    if hits and min(hits) > 200:
+        print(f"{path.rsplit('/skills/', 1)[1]}: trigger starts at {min(hits)}")
+PY
+)"
+assert_eq "" "$desc_late" "skill trigger sentences start within the first 200 characters of the description"
+qa_desc="$(sed -n 's/^description: //p' "$ROOT/skills/qa/SKILL.md")"
+qa_head="$(python3 -c 'import sys; print(sys.argv[1][:250])' "$qa_desc")"
+assert_contains "$qa_head" "버그 있는지 확인해줘" "the qa listing shows its plain bug-check trigger"
+pass "skill descriptions front-load their trigger phrases (#1296)"
+
 finish_tests

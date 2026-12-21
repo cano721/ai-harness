@@ -1,6 +1,6 @@
 ---
 name: meeting-notes
-description: Turn rough meeting memos or a transcript into planning meeting notes — decisions made, action items with owner and due date, policy sections that must change, and items left open — each tied to the line of the memo it came from. Hands open items to /decision-needed and policy changes to /policy-sync instead of editing policies itself. Use when someone says "회의록 정리해줘", "이 녹취록에서 결정사항 뽑아줘", "회의 메모 액션 아이템으로", or explicitly invokes /meeting-notes in or for a planning (product) repository.
+description: Turn rough meeting memos or a transcript into planning meeting notes. Use when someone says "회의록 정리해줘", "이 녹취록에서 결정사항 뽑아줘", "회의 메모 액션 아이템으로", or explicitly invokes /meeting-notes in or for a planning (product) repository. The notes list decisions made, action items with owner and due date, policy sections that must change, and items left open — each tied to the line of the memo it came from. Hands open items to /decision-needed and policy changes to /policy-sync instead of editing policies itself.
 ---
 
 # Meeting Notes

@@ -1,6 +1,6 @@
 ---
 name: testcase-write
-description: Write test cases from policy sections, a PRD, or screens in the planning (product) repository — a table with precondition, steps, and expected result per case, and a source line on every case citing the file path, section heading, and branch it came from. Covers normal flows, boundaries, permissions, errors, and states the material implies, and lists what the material leaves undecided instead of guessing. Use when someone says "이 정책으로 테스트 케이스 만들어줘", "PRD 보고 TC 뽑아줘", "이 화면 테스트 케이스", or explicitly invokes /testcase-write. Writes a file only when asked, where the team rules or AGENTS.md say test cases live.
+description: Write test cases from policy sections, a PRD, or screens in the planning (product) repository. Use when someone says "이 정책으로 테스트 케이스 만들어줘", "PRD 보고 TC 뽑아줘", "이 화면 테스트 케이스", or explicitly invokes /testcase-write. The result is a table with precondition, steps, and expected result per case, and a source line on every case citing the file path, section heading, and branch it came from. Covers normal flows, boundaries, permissions, errors, and states the material implies, and lists what the material leaves undecided instead of guessing. Writes a file only when asked, where the team rules or AGENTS.md say test cases live.
 ---
 
 # Testcase Write

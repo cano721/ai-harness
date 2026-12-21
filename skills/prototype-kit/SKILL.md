@@ -1,6 +1,6 @@
 ---
 name: prototype-kit
-description: Create an HTML prototype starter folder in a planning (product) repository from its design system — under a code_paths folder, with index.html, the design system tokens linked (never copied as raw values), one shared stylesheet, and a frame and menu for each product surface (for example an admin web, a customer web, a mobile web) so prototypes start from the same shell. Reads the manifest design_system (tokens, package, rules). Use when someone says "프로토타입 시작 폴더 만들어줘", "디자인 시스템으로 프로토타입 틀 잡아줘", before the first HTML prototype in a planning repository, or explicitly invokes /prototype-kit. Not for drawing a screen (use /design-screen) or for changing the design system (use design-system-builder).
+description: Create an HTML prototype starter folder in a planning (product) repository from its design system. Use when someone says "프로토타입 시작 폴더 만들어줘", "디자인 시스템으로 프로토타입 틀 잡아줘", before the first HTML prototype in a planning repository, or explicitly invokes /prototype-kit. The folder sits under a code_paths folder, with index.html, the design system tokens linked (never copied as raw values), one shared stylesheet, and a frame and menu for each product surface (for example an admin web, a customer web, a mobile web) so prototypes start from the same shell. Reads the manifest design_system (tokens, package, rules). Not for drawing a screen (use /design-screen) or for changing the design system (use design-system-builder).
 ---
 
 # Prototype Kit
