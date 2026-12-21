@@ -39,7 +39,8 @@ LaunchAgent(com.ai-harness.account-switch, 5분 주기, scripts/schedule.sh inst
 - 바쁜 세션: `claude agents --json`의 status=="busy"를 센다(기본 환경과 관리 대상 계정 폴더마다, busy_agents). 호스트와 무관하다.
   모든 호출이 실패하면 보드 세션 상태(close_level)로 판단한다.
 - 폴더별 계정 고정(#913, account_pin.py): 실행마다 이미 읽은 계정 목록으로 고정 캐시를 다시 쓰고, 세션 cwd(원본 저장소 기준 경로 포함)가
-  켜진 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
+  켜진 단일 계정 고정 규칙에 걸리고 그 세션의 config_dir가 그 규칙의 계정 폴더면 재개하지 않는다('폴더에 고정된 계정 세션').
+  묶음 규칙은 전환을 따라가므로 그 폴더 세션도 재개 대상이다(#1322).
   캐시에는 활성 계정을 넘겨 묶음 규칙(#1054)을 다시 풀고, 직접 전환으로 활성 계정이 켜진 묶음 밖이 되면 이력에 pin_outside를 남긴다.
 - 재개는 이 실행기가 선택한 전환(전환 id)에만, 선택 직전에 턴이 돌던 세션 — 전환으로 끊긴 세션 — 에만 보낸다.
   원래 쉬던 세션이나 전환 뒤 새로 연 세션에는 보내지 않는다. 전환 id 하나당 세션마다 많아야 한 번, 선택한 다음 실행부터 보낸다
@@ -723,12 +724,13 @@ def _pins(accounts, d):
 
 
 def pinned_reason(item, pins):
-    """세션 cwd가 고정 규칙에 걸리고 config_dir가 그 규칙의 계정 폴더면 재개하지 않을 이유, 아니면 None."""
+    """세션 cwd가 단일 계정 고정 규칙에 걸리고 config_dir가 그 규칙의 계정 폴더면 재개하지 않을 이유, 아니면 None.
+    묶음 규칙(#1054)의 home은 전환된 활성 계정이라 그 폴더 세션은 전환으로 끊긴 세션이므로 제외하지 않는다(#1322)."""
     if not pins or not item.get("config_dir"):
         return None
     import account_pin
     rule = account_pin.match(pins, account_pin.candidates(item.get("cwd")))
-    if rule and _real(item["config_dir"]) == rule["home"]:
+    if rule and "accounts" not in rule and _real(item["config_dir"]) == rule["home"]:
         return "폴더에 고정된 계정 세션"
     return None
 
