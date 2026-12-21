@@ -185,7 +185,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   decline [--run <id>] [--reason "<사유>"]              review 수리 동의를 기다리는 실행을 수리하지 않고 끝낸다. 그때까지의 finding을 unresolved.json에 남기고
                                                         사유(기본 "declined with the decline command")와 함께 user_decision(20)으로 끝난다. 터미널이 없어도 된다.
                                                         수리 동의 대기가 아닌 실행(Brief 승인 대기·실행 중·끝난 실행)은 상태를 바꾸지 않고 2
-  status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
+  skip-qa --run <id> --reason "<사유>"                   단계 deploy에서 병합 뒤 qa(ui_review·behavior_review가 돈 런의 /qa 증거)를 기다리며
+                                                        user_decision(qa_pending·qa_blocking)에 멈춘 실행을 qa 없이 잇는다. 사유는 state
+                                                        .post_merge.qa.skipped_by_user와 완료 보고("qa 미실행: <사유>")에 남는다. 빈 사유·다른 멈춤은 바꾸지 않고 2.
+                                                        qa 대기 런의 resume은 /qa 증거(qa.py board --run <id> --issue-key <키>가 남긴 qa/index.json)를 다시 읽는다
+  status                                               현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
   ps      [--all] [--line] [--json]                     모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
@@ -269,6 +273,9 @@ EOF
 CMD="${1:-}"
 [[ -n "$CMD" && "$CMD" != -h && "$CMD" != --help ]] || usage
 shift
+# skip-qa(#1317)는 qa 대기로 멈춘 런을 사유와 함께 건너뛰고 resume처럼 잇는다. 이어 가는 경로는 resume 그대로다.
+SKIP_QA=""
+if [[ "$CMD" == skip-qa ]]; then CMD=resume SKIP_QA=1; fi
 REPO="."
 RUN_ID=""
 RUNTIME=""
@@ -379,8 +386,14 @@ fi
 [[ -z "$ACCEPT_UI" || "$CMD" == resume ]] || { printf -- '--accept-ui is an option of resume\n' >&2; exit 2; }
 [[ -z "$ACCEPT_UI" || ( -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ) ]] \
   || { printf -- '--accept-ui does not go with --accept-changes or --decide; run them separately\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && -n "$ACCEPT_UI" ) ]] \
-  || { printf -- '--reason is an option of stop, abandon, decline and resume --accept-ui\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && ( -n "$ACCEPT_UI" || -n "$SKIP_QA" ) ) ]] \
+  || { printf -- '--reason is an option of stop, abandon, decline, skip-qa and resume --accept-ui\n' >&2; exit 2; }
+# skip-qa는 사유가 state·완료 보고에 남는 근거라 비거나 빠진 사유를 받지 않고, 다른 resume 선택지와 함께 받지 않는다.
+if [[ -n "$SKIP_QA" ]]; then
+  [[ "$REASON" =~ [^[:space:]] ]] || { printf 'skip-qa needs a non-empty --reason "<why /qa is not run for this change>"\n' >&2; exit 2; }
+  [[ -z "$ACCEPT_UI" && -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ]] \
+    || { printf -- 'skip-qa does not go with --accept-ui, --accept-changes or --decide\n' >&2; exit 2; }
+fi
 # abandon(#431)은 사유가 이력·지표의 근거라 명시한 빈 사유를 받지 않는다. 상태를 읽기 전에 본다. 빠지면 고정 토큰 manual을 남긴다(#1124).
 [[ "$CMD" != abandon || -z "$REASON_SET" || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs a non-empty --reason "<why this run is not continued>" (or no --reason for manual)\n' >&2; exit 2; }
 [[ "$CMD" != abandon || -n "$REASON_SET" ]] || REASON="manual"
@@ -5810,7 +5823,92 @@ release_same_tree() { # commit base
     --arg s "the merge commit has the same tree the passed release CI tested, so the CI on $base was not awaited"
   log "not waiting for the CI on $base: merge commit $commit (base $t_base, head $head) has the same tree $tree as the merge ref $t_ref the release CI passed"
 }
-# post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
+# ---- 병합 뒤 qa 단계(#1317) ----
+# 런 이슈의 /qa 인덱스 키: Jira는 대문자 KEY-N, GitHub은 소문자 owner/repo#N(qa.py board --issue-key와 같은 정규화). 이슈가 없으면 빈 값.
+QA_KEY_JQ='((.issue // .request_issue // {}) as $i
+  | if ($i.source // "") == "jira" then ($i.id // "" | tostring | ascii_upcase)
+    elif ($i.source // "") == "github" then ((($i.url // "") | tostring | capture("^https?://[^/]+/(?<r>[^/]+/[^/]+)/issues/(?<n>[0-9]+)")) // null
+      | if . == null then "" else (.r | ascii_downcase) + "#" + .n end)
+    else "" end)'
+# 사람이 /qa를 돌릴 요청 파일. Brief의 동작·화면 검증 범위와 배포 환경, 증거를 이 런에 잇는 명령과 다음 할 일을 담는다.
+qa_request_write() { # key
+  local qa_py driver
+  qa_py="$(plugin_root)"
+  qa_py="${qa_py:-<ai-harness plugin>}/scripts/qa.py"
+  driver="bash $(printf '%q' "$SCRIPT_DIR/$(basename "$0")") --repo $(printf '%q' "$REPO")"
+  jq -r --arg id "$RUN_ID" --arg key "$1" --arg qa "$qa_py" --arg drv "$driver" --arg run "$RUN" '
+    def items(f): if (f | length) == 0 then "- (없음)" else (f | map("- " + (tostring | gsub("\n"; " "))) | join("\n")) end;
+    def step(s): .post_merge[s] // null | if . == null then "- \(s): (이 런에 없음)" else "- \(s): `\(.command // "")` → \(.status)" + (if .exit != null then " (exit \(.exit))" else "" end) end;
+    "# /qa 요청 · run \($id)\n",
+    "배포된 변경을 /qa로 검증하고 보드를 이 런에 이어 주세요. 러너는 증거(보드·issues.json)만 읽고 QA를 직접 하지 않습니다.\n",
+    "## 배포",
+    "- 병합 커밋: \(.merge.commit // "")",
+    "- 기준 브랜치: \(.merge.base // .policy.merge.base // "")",
+    "- PR: \(.publish.pr_url // "")",
+    step("deploy"), step("smoke"),
+    "\n## 화면 시나리오 (ui_scenarios)", items(.ui_scenarios // []),
+    "\n## 화면 밖 동작 (behavior_checks)",
+    (if (.behavior_checks // [] | length) == 0 then "- (없음)"
+     else (.behavior_checks[] | "- \(.id) (\(.kind)): `\(.command)` → \(.expect) · 부수효과: \(.side_effect_check)") end),
+    "\n## 증거 연결",
+    "python3 \($qa) board --dir <work> --issues <work>/issues.json --run \($id)" + (if $key != "" then " --issue-key \($key)" else "" end),
+    "\n보드가 있고 열린 blocking 이슈(sev P1이고 status가 open이거나 없음)가 0개면 통과입니다.",
+    "\n## 다음 할 일",
+    "- 검증·연결 뒤: \($drv) resume --run \($id)",
+    "- 화면·동작 변경을 확인할 필요가 없으면: \($drv) skip-qa --run \($id) --reason \"<사유>\"",
+    "\n(state: \($run)/state.json)"' "$STATE" >"$RUN/qa-request.md"
+}
+# 이 런에서 ui_review·behavior_review가 돌지 않았으면 건너뛴다. 돌았으면 이 런(run → 없으면 이슈 키)에 이어진 /qa 증거를 읽는다.
+# 통과·건너뜀이면 0. 보드가 없거나(qa_pending) 열린 blocking 이슈가 있으면(qa_blocking) QA_FAIL을 두고 1.
+post_merge_qa() {
+  local ui bh key entry dir="" board="" issues="" at="" titles n index="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/qa/index.json" next
+  QA_FAIL=""
+  IFS=$'\037' read -r ui bh key <<<"$(state_fields '(.ui_review.status // ""), (.behavior_review.status // ""), '"$QA_KEY_JQ")"
+  if [[ ( -z "$ui" || "$ui" == skipped ) && ( -z "$bh" || "$bh" == skipped ) ]]; then
+    state_set '.post_merge.qa = {status: "skipped", note: "no ui_review or behavior_review ran in this run", at: $t}' --arg t "$(now_utc)"
+    return 0
+  fi
+  next="run /qa with $RUN/qa-request.md and link the board, then resume --run $RUN_ID; or skip-qa --run $RUN_ID --reason \"<사유>\""
+  if [[ -f "$index" ]]; then
+    entry="$(jq -r --arg run "$RUN_ID" --arg key "$key" '[(.entries // [])[]? | objects | select(.run == $run or ($key != "" and .key == $key))]
+      | sort_by(.at // "") | last // empty | [(.dir // ""), (.board // ""), (.issues // ""), (.at // "")] | join("\u001f")' "$index" 2>/dev/null || true)"
+    [[ -z "$entry" ]] || IFS=$'\037' read -r dir board issues at <<<"$entry"
+  fi
+  [[ -n "$issues" || -z "$dir" ]] || issues="$dir/issues.json"
+  if [[ -z "$board" || ! -f "$board" ]] \
+    || ! titles="$(jq -r '[(.issues // [])[]? | objects | select(.sev == "P1" and ((.status // "open") == "open")) | (.title // "(untitled)") | tostring | gsub("\n"; " ")] | .[]' "$issues" 2>/dev/null)"; then
+    qa_request_write "$key"
+    state_set '.post_merge.qa = {status: "pending", request: $r, at: $t}' --arg r "$RUN/qa-request.md" --arg t "$(now_utc)"
+    QA_FAIL="qa_pending: no /qa board$( [[ -z "$board" ]] || printf ' with a readable issues.json (%s)' "$issues") is linked to this run${key:+ or issue $key} — $next"
+    return 1
+  fi
+  if [[ -n "$titles" ]]; then
+    n="$(printf '%s\n' "$titles" | wc -l | tr -d ' ')"
+    qa_request_write "$key"
+    state_set '.post_merge.qa = {status: "blocking", dir: $d, board: $b, request: $r, blocking: ($ti | split("\n")), at: $t}' \
+      --arg d "$dir" --arg b "$board" --arg r "$RUN/qa-request.md" --arg ti "$titles" --arg t "$(now_utc)"
+    QA_FAIL="qa_blocking: $n open blocking issue(s) on the /qa board $board: $(printf '%s\n' "$titles" | paste -sd ';' - | sed 's/;/; /g') — fix them (or mark them fixed in issues.json and rebuild the board), then resume --run $RUN_ID; or skip-qa --run $RUN_ID --reason \"<사유>\""
+    return 1
+  fi
+  state_set '.post_merge.qa = {status: "passed", dir: $d, board: $b, at: $a}' --arg d "$dir" --arg b "$board" --arg a "${at:-$(now_utc)}"
+  log "qa: passed — /qa board $board has no open blocking issue"
+}
+# qa_pending·qa_blocking으로 user_decision에 멈춘 런인지 본다. resume·skip-qa가 post_merge_verify로 되돌린다.
+qa_waiting() {
+  local node status last qa
+  state_vars 'node=.node' 'status=(.status // "")' 'qa=(.post_merge.qa.status // "")' \
+    'last=((.history // [])[-1] // {} | "\(.from // "")>\(.to // "")")'
+  [[ "$node" == user_decision && "$status" == user_decision && "$last" == "post_merge_verify>user_decision" && ( "$qa" == pending || "$qa" == blocking ) ]]
+}
+qa_reopen() { # outcome jq-식 [jq args...] → node를 post_merge_verify로 되돌린다. 그 앞 단계는 끝난 기록이 있어 다시 돌지 않는다
+  local outcome="$1" extra="$2"
+  shift 2
+  state_set "$extra"' | .node = "post_merge_verify" | .findings = [] | del(.message, .finished_at, .post_merge.failed)
+    | .history += [{from: "user_decision", outcome: $qo, to: "post_merge_verify", at: $qt}]' --arg qo "$outcome" --arg qt "$(now_utc)" "$@"
+  log "user_decision --$outcome--> post_merge_verify"
+}
+
+# post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크 → qa) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
 # 실패해도 되돌리지 않는다. 되돌릴지는 사람이 정한다.
 post_merge_verify() {
   local commit base step label out status rc fail="" hint="" cmd waited timeout af project mode steps
@@ -5871,6 +5969,12 @@ post_merge_verify() {
           else
             fail="the smoke check failed twice after the merge (exit $rc): $cmd"
           fi
+        fi ;;
+      qa)
+        # 사용자에게 보이는 변경(ui_review·behavior_review가 돈 런)은 /qa 증거 없이 끝내지 않는다(#1317). 러너는 QA를 직접 하지 않는다.
+        if ! post_merge_qa; then
+          fail="$QA_FAIL"
+          hint="the merge was not reverted; $RUN/qa-request.md lists what to check"
         fi ;;
       monitor)
         # 재발은 배포 뒤 수 시간~14일을 지켜봐야 알 수 있다. /autofix의 정기 검증이 판정하도록 PR을 추적에 올리는 데까지가 이 단계다.
@@ -6997,6 +7101,8 @@ execute() {
           (if .merge.commit then "; merged: " + .merge.commit[:12] + " (" + .merge.method + ")"
             + (if (.post_merge // {} | length) > 0 then "; after merge: " + ([.post_merge | to_entries[] | select(.value | type == "object") | .key + " " + .value.status + (if .value.note then " (" + .value.note + ")" else "" end)] | join(", ")) else "" end)
           elif .merge.skipped then "; merge: not done — " + .merge.skipped else "" end),
+          (if .post_merge.qa.skipped_by_user then "; qa 미실행: " + .post_merge.qa.skipped_by_user.reason
+          elif .post_merge.qa.status == "passed" then "; qa board: " + .post_merge.qa.board else "" end),
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
           (if .behavior_review.status == "verified" then "; behavior: verified — " + .behavior_review.summary
           elif (.behavior_checks // [] | length) > 0 then "; behavior: unverified — " + (.behavior_review.summary // "the project graph has no behavior_review node; sync the harness (/harness-init --sync)") else "" end),
@@ -8710,7 +8816,7 @@ case "$CMD" in
         | (if ($r.verify | type) == "array" then $r.verify
            else [(if $deploy != "" then "deploy" else empty end), (if $smoke != "" then "smoke" else empty end)] end) as $avail
         | [$avail[] | select(IN("deploy", "smoke", "monitor")) | select((. != "deploy" or $deploy != "") and (. != "smoke" or $smoke != ""))] as $post
-        | {verify: (["target_ci"] + (if $lvl == "deploy" then $post else [] end)),
+        | {verify: (["target_ci"] + (if $lvl == "deploy" then $post + ["qa"] else [] end)),
            deploy_check_cmd: $deploy, deploy_timeout_minutes: ($r.deploy_timeout_minutes // 60), smoke_cmd: $smoke, base: ($r.base // ""),
            target_ci: $tci, target_ci_source: $tci_source}' --arg tci "$target_ci" --arg tci_source "$target_ci_source" \
         "$REPO/.ai-harness/harness.json")"
@@ -8728,8 +8834,8 @@ case "$CMD" in
         [[ -n "$RUN_BASE" ]] || { printf 'delivery level %s: set merge_policy.base in .ai-harness/harness.json, pass start --base, or fetch the origin branches so the runner knows which branch it may merge into\n' "$level" >&2; exit 2; }
         merge_policy="$(jq -c --arg b "$RUN_BASE" '.base = $b' <<<"$merge_policy")"
       fi
-      # 검증 순서는 고정이다: 병합 커밋의 CI → 배포 → 스모크 → 재발 추적 등록.
-      merge_policy="$(jq -c '.verify |= [("target_ci", "deploy", "smoke", "monitor") as $s | select(index($s)) | $s]' <<<"$merge_policy")"
+      # 검증 순서는 고정이다: 병합 커밋의 CI → 배포 → 스모크 → /qa 증거(단계 deploy면 늘, #1317) → 재발 추적 등록.
+      merge_policy="$(jq -c '.verify |= [("target_ci", "deploy", "smoke", "qa", "monitor") as $s | select(index($s)) | $s]' <<<"$merge_policy")"
       if jq -e '.verify | index("monitor")' <<<"$merge_policy" >/dev/null; then
         project="$(jq -r '.project_id // ""' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
         monitor="$(monitor_settings "$project")" || exit 2
@@ -8864,6 +8970,12 @@ case "$CMD" in
       exit 2
     fi
     [[ -z "$ACCEPT_UI" ]] || accept_ui_target
+    # skip-qa(#1317): qa_pending·qa_blocking으로 user_decision에 멈춘 런만 받는다. 아니면 아무것도 바꾸지 않고 2.
+    if [[ -n "$SKIP_QA" ]] && { [[ "$run_node" != user_decision ]] || ! qa_waiting; }; then
+      printf 'skip-qa refused: it continues only a run stopped at user_decision because post_merge_verify is waiting for /qa evidence (qa_pending or qa_blocking); run %s is at %s (status %s, qa %s). Nothing was changed\n' \
+        "$RUN_ID" "$run_node" "${run_status:-unknown}" "$(state '.post_merge.qa.status // "none"')" >&2
+      exit 2
+    fi
     ;;
   *) usage ;;
 esac
@@ -9372,9 +9484,19 @@ case "$CMD" in
     if [[ -n "$ACCEPT_UI" ]]; then
       accept_ui_resume
       run_node="$GO_NODE"
+    # skip-qa(#1317): 사유를 남기고 qa를 건너뛴 채 post_merge_verify의 남은 단계(monitor)를 잇는다.
+    elif [[ -n "$SKIP_QA" ]]; then
+      qa_reopen qa_skipped_by_user '.post_merge.qa = {status: "skipped", skipped_by_user: {reason: $qr, at: $qa_at, source: "skip-qa"}}' \
+        --arg qr "${REASON//$'\n'/ }" --arg qa_at "$(now_utc)"
+      log "qa: skipped by a person (skip-qa): $REASON"
+      run_node=post_merge_verify
     # release 원격 CI 실패 멈춤(#1251): 같은 head면 remote_ci부터 다시 본다.
     elif [[ ${#DECIDES[@]} -eq 0 ]] && release_ci_recheck; then
       run_node=remote_ci
+    # qa 대기(#1317): /qa 증거를 다시 읽는다. 보드가 없거나 blocking 이슈가 남았으면 다시 user_decision이다.
+    elif [[ ${#DECIDES[@]} -eq 0 && "$run_node" == user_decision ]] && qa_waiting; then
+      qa_reopen resumed_for_qa .
+      run_node=post_merge_verify
     fi
     ;;
   decline)

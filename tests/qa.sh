@@ -407,4 +407,26 @@ assert_contains "$WQ_DESCRIPTION" "이 버튼 안 눌리는지 봐줘" "qa descr
 assert_contains "$WQ_DESCRIPTION" "Not for writing unit tests or reviewing code." "qa description keeps its exclusion"
 pass "qa description carries everyday bug-check phrases and keeps its exclusion (#1283)"
 
+# Q1·Q2(#1317): board --issue-key·--run은 이슈 키 ↔ 작업 폴더 인덱스(qa/index.json)를 남기고 같은 (키, 런, 폴더)는 갈아끼운다.
+# 키는 Jira 대문자·GitHub 소문자 owner/repo#N으로 맞추고, 인자가 없으면 인덱스를 만들지 않는다.
+QI_DATA="$TEST_TMP/qa-index-data"
+QI_WORK="$TEST_TMP/qa-index-work"
+mkdir -p "$QI_WORK"
+printf '{"issues":[{"title":"t","sev":"P2"}]}\n' >"$QI_WORK/issues.json"
+HARNESS_METRICS_DIR="$QI_DATA" python3 "$WQ" board --dir "$QI_WORK" --issues "$QI_WORK/issues.json" >/dev/null || fail "board without index args exits 0"
+assert_not_file "$QI_DATA/qa/index.json"
+HARNESS_METRICS_DIR="$QI_DATA" python3 "$WQ" board --dir "$QI_WORK" --issues "$QI_WORK/issues.json" --issue-key acme-12 --run r1 >/dev/null || fail "board --issue-key exits 0"
+HARNESS_METRICS_DIR="$QI_DATA" python3 "$WQ" board --dir "$QI_WORK" --issues "$QI_WORK/issues.json" --issue-key ACME-12 --run r1 >/dev/null || fail "board again exits 0"
+assert_eq "1" "$(jq '.entries | length' "$QI_DATA/qa/index.json")" "the same key, run and folder is replaced"
+assert_eq "ACME-12:r1" "$(jq -r '.entries[0] | "\(.key):\(.run)"' "$QI_DATA/qa/index.json")" "the entry has the upper-case key and the run"
+QI_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$QI_WORK")"
+assert_eq "$QI_ABS|$QI_ABS/out/index.html|$QI_ABS/issues.json" "$(jq -r '.entries[0] | "\(.dir)|\(.board)|\(.issues)"' "$QI_DATA/qa/index.json")" "the entry has absolute paths"
+[[ -n "$(jq -r '.entries[0].at // ""' "$QI_DATA/qa/index.json")" ]] || fail "the entry has a time"
+HARNESS_METRICS_DIR="$QI_DATA" python3 "$WQ" board --dir "$QI_WORK" --issues "$QI_WORK/issues.json" --issue-key https://github.com/Acme/Web/issues/5 >/dev/null || fail "board with a GitHub URL key exits 0"
+assert_eq "acme/web#5" "$(jq -r '.entries[1].key' "$QI_DATA/qa/index.json")" "a GitHub issue URL becomes owner/repo#N"
+QI_RC=0
+HARNESS_METRICS_DIR="$QI_DATA" python3 "$WQ" board --dir "$QI_WORK" --issues "$QI_WORK/issues.json" --issue-key "not a key" >/dev/null 2>&1 || QI_RC=$?
+assert_eq "2" "$QI_RC" "an unreadable issue key is a usage error"
+pass "board --issue-key and --run keep the issue key to work folder index (#1317)"
+
 finish_tests

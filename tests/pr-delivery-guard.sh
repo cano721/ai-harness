@@ -44,7 +44,7 @@ PD_ENV=()
 assert_eq "3" "$(jq -r '.hooks[0].timeout' <<<"$PD_HOOK")" "PR delivery guard stays inside a short budget"
 assert_contains "$PD_CMD" "$LITERAL_PLUGIN_ROOT" "PR delivery guard runs from the quoted plugin root"
 assert_contains "$PD_CMD" "scripts/pr-delivery-guard.sh" "Bash PreToolUse hook runs the PR delivery guard"
-assert_eq "6" "$(jq '.hooks.PreToolUse | length' "$ROOT/hooks/hooks.json")" "PreToolUse has six hooks with the PR delivery guard"
+assert_eq "7" "$(jq '.hooks.PreToolUse | length' "$ROOT/hooks/hooks.json")" "PreToolUse has seven hooks with the PR delivery and QA close guards"
 assert_eq "pr-delivery-guard" "$(jq -r '.hooks.PreToolUse | map(.hooks[0].command) | (index(map(select(contains("stale-reset-guard")))[0]) + 1) as $i | .[$i] | capture("scripts/(?<n>[a-z-]+)\\.sh").n' "$ROOT/hooks/hooks.json")" "the PR delivery guard follows the stale reset guard"
 pass "PR delivery guard is registered as a plugin PreToolUse(Bash) hook"
 

@@ -13,6 +13,8 @@ api 대상의 구조 익히기는 api-map으로 로컬 스펙에서 엔드포인
   rv           --dir DIR --id ID --status 재현|수정됨|변경|"확인 불가" --note T [--basis code] [--date YYYY-MM-DD]
                [--media PATH]... [--request REQ --http-status N --response FILE]
   board        --dir DIR --issues FILE [--out DIR] [--media-dir DIR] [--template FILE] [--config CFG]
+               [--issue-key KEY]... [--run RUN_ID]   키·런을 주면 ${HARNESS_METRICS_DIR:-~/.ai-harness}/qa/index.json에
+                                                     {key, run, dir, board, issues, at}를 남긴다(러너 qa 단계·qa-close-guard.sh가 찾는다)
   next-bundles ORIGIN BUILD_ID OUTDIR                                Next.js 경로 목록·JS 청크 내려받기
   mask-image   --input PNG --output PNG --box x,y,w,h [--box ...] [--color RRGGBB]   PNG 캡처의 상자 칠하기(기본 검정)
   api-map      --spec FILE                                           OpenAPI 3·Swagger 2 JSON → 엔드포인트 표
@@ -244,6 +246,8 @@ def curl_view(x):
 
 
 def cmd_board(args):
+    for k in args.issue_key or []:
+        normalize_issue_key(k)
     cfg = load_config(args.config, args.dir)
     redactor = Redactor(cfg)
     src = load_json(args.issues, "이슈 초안")
@@ -356,6 +360,61 @@ def cmd_board(args):
     print("missing media: " + (", ".join(missing) if missing else "none"))
     print("empty curl refs: " + (", ".join(map(str, empty_refs)) if empty_refs else "none"))
     print("→ " + index + " | files map: " + os.path.join(out, "files.json"))
+    if args.issue_key or args.run:
+        n = record_index(args, index)
+        print("qa index: " + qa_index_path() + " (%d entries)" % n)
+
+
+GH_URL_RE = re.compile(r"^https?://[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/(?:issues|pull)/([0-9]+)/?$")
+GH_KEY_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)$")
+JIRA_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[0-9]+$")
+JIRA_URL_RE = re.compile(r"^https?://[^/\s]+/browse/([A-Za-z][A-Za-z0-9_]*-[0-9]+)/?$")
+
+
+def normalize_issue_key(raw):
+    """이슈 키를 hook·러너가 찾는 형태로 맞춘다: Jira는 대문자 KEY-N, GitHub은 소문자 owner/repo#N."""
+    k = str(raw).strip()
+    m = GH_URL_RE.match(k) or GH_KEY_RE.match(k)
+    if m:
+        return m.group(1).lower() + "#" + m.group(2)
+    m = JIRA_URL_RE.match(k)
+    if m:
+        return m.group(1).upper()
+    if JIRA_KEY_RE.match(k):
+        return k.upper()
+    raise UsageError(f"--issue-key는 Jira 키(ACME-12), owner/repo#N, 이슈 URL 중 하나입니다: {raw}")
+
+
+def qa_index_path():
+    data = os.environ.get("HARNESS_METRICS_DIR") or os.path.join(os.path.expanduser("~"), ".ai-harness")
+    return os.path.join(data, "qa", "index.json")
+
+
+def record_index(args, board):
+    """보드를 만든 작업 폴더를 이슈 키·런과 잇는다(#1317). 같은 (key, run, dir)는 새 값으로 갈아끼운다."""
+    keys = [normalize_issue_key(k) for k in (args.issue_key or [])] or [""]
+    path = qa_index_path()
+    entries = []
+    if os.path.isfile(path):
+        data = load_json(path, "qa 인덱스")
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise UsageError(f"qa 인덱스에 entries 배열이 없습니다: {path}")
+        entries = data["entries"]
+    work = os.path.abspath(args.dir)
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run = args.run or ""
+    for key in keys:
+        entries = [e for e in entries if not (isinstance(e, dict) and e.get("key", "") == key
+                                              and e.get("run", "") == run and e.get("dir") == work)]
+        entries.append({"key": key, "run": run, "dir": work, "board": os.path.abspath(board),
+                        "issues": os.path.abspath(args.issues), "at": at})
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"entries": entries}, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)
+    return len(entries)
 
 
 def fetch_text(url):
@@ -570,6 +629,8 @@ def build_parser():
     s.add_argument("--media-dir", action="append")
     s.add_argument("--template")
     s.add_argument("--config")
+    s.add_argument("--issue-key", action="append")
+    s.add_argument("--run")
     s.set_defaults(fn=cmd_board)
 
     s = sub.add_parser("next-bundles")
