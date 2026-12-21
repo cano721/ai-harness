@@ -59,6 +59,32 @@ if [[ -n "${FAKE_LEFTOVER_NODE:-}" && "$node" == "$FAKE_LEFTOVER_NODE" ]]; then
   bash -c 'sleep 120; :' "$FAKE_LOG" >/dev/null 2>&1 </dev/null &
   printf '%s\n' "$!" >>"$FAKE_LOG.leftover.pid"
 fi
+# 노드 그룹을 벗어나는 프로세스(#1302): FAKE_ESCAPED_NODE 노드는 perl setpgrp로 그룹을 벗어난 장수 프로세스를 남기고 먼저 끝난다(고아가 되어 pid 1에 붙는다).
+#   cwd는 이 가짜가 도는 저장소($dir). pid는 $FAKE_LOG.escaped.pid. FAKE_ESCAPED_IGNORE_TERM=1이면 TERM을 무시하는 하나를 더 두고 $FAKE_LOG.escaped-term.pid에 적는다.
+#   FAKE_ESCAPED_OUTSIDE_DIR이 있으면 그 폴더를 cwd로 한 같은 프로세스를 $FAKE_LOG.outside.pid에 적는다(저장소 밖이라 러너가 건드리면 안 된다).
+#   인자에 $FAKE_LOG(테스트 임시 폴더 아래)를 둬 러너가 못 끄더라도 영역 정리가 끈다. perl이 제 pid($$)를 적으므로 기록한 pid가 곧 장수 프로세스다.
+escaped_spawn() { # cwd pidfile ignore_term
+  (cd "$1" && exec perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE" if $ARGV[2]; open(my $f, ">>", $ARGV[1]) or die; print $f "$$\n"; close $f; for (1 .. 120) { sleep 1 }' \
+    "$FAKE_LOG" "$2" "$3" >/dev/null 2>&1 </dev/null) &
+}
+if [[ -n "${FAKE_ESCAPED_NODE:-}" && "$node" == "$FAKE_ESCAPED_NODE" ]]; then
+  escaped_spawn "$(pwd -P)" "$FAKE_LOG.escaped.pid" ""
+  want=("$FAKE_LOG.escaped.pid")
+  if [[ -n "${FAKE_ESCAPED_IGNORE_TERM:-}" ]]; then
+    escaped_spawn "$(pwd -P)" "$FAKE_LOG.escaped-term.pid" 1
+    want+=("$FAKE_LOG.escaped-term.pid")
+  fi
+  if [[ -n "${FAKE_ESCAPED_OUTSIDE_DIR:-}" ]]; then
+    escaped_spawn "$FAKE_ESCAPED_OUTSIDE_DIR" "$FAKE_LOG.outside.pid" ""
+    want+=("$FAKE_LOG.outside.pid")
+  fi
+  for _ in $(seq 1 100); do
+    ready=yes
+    for f in "${want[@]}"; do [[ -s "$f" ]] || ready=""; done
+    [[ -z "$ready" ]] || break
+    sleep 0.05
+  done
+fi
 scenario="${FAKE_SCENARIO:-ok}"
 check="${FAKE_CHECK:-true}"
 # FAKE_CHECK_REWRITE: 러너가 Brief를 다시 요청하면(Revise it with this feedback) 검증 명령을 이 값으로 고친다(#376).
