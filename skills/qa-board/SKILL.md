@@ -1,6 +1,6 @@
 ---
 name: qa-board
-description: Run a verification board for a release or a sprint, one row per registered ticket — take over the issue draft board /qa made (<work>/issues.json, one row per new defect), sort the drafts (register, already a ticket, not a bug, merge), register the chosen ones in the team's tracker only after the user confirms, then track each ticket's state through fix and re-verification until the release or sprint is verified. The tracker (GitHub, Jira, or a command) comes from scripts/issue-source.sh. Use when someone says "QA 보드로 넘겨줘", "이번 릴리즈 검증 보드 만들어줘", "스프린트 티켓 재검증 현황", "이슈 초안 등록 준비해줘", or explicitly invokes /qa-board.
+description: Run a verification board for a release or a sprint, one row per registered ticket. Use when someone says "QA 보드로 넘겨줘", "이번 릴리즈 검증 보드 만들어줘", "스프린트 티켓 재검증 현황", "이슈 초안 등록 준비해줘", or explicitly invokes /qa-board. It takes over the issue draft board /qa made (<work>/issues.json, one row per new defect), sorts the drafts (register, already a ticket, not a bug, merge), registers the chosen ones in the team's tracker only after the user confirms, then tracks each ticket's state through fix and re-verification until the release or sprint is verified. The tracker (GitHub, Jira, or a command) comes from scripts/issue-source.sh.
 ---
 
 # QA Board

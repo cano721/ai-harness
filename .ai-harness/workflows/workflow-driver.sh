@@ -1320,6 +1320,7 @@ while IFS=$'\037' read -r kind a b c d e f g h i j k; do
 done <<<"$graph_table"
 unset graph_table
 # plan(#798): 기획 저장소 manifest product.node_skills가 policy_apply·story 노드의 skill 칸을 덮어쓴다(role 칸은 그대로).
+# 값은 스킬 이름 하나이거나 "<스킬> <인자>"다(#1294, 예: "issue story-sync").
 # manifest가 없거나 형식이 틀린 값은 무시하고 그래프 기본값을 쓴다 — 형식 위반은 harness-manifest.sh validate가 알린다.
 if [[ "$WORKFLOW" == plan && -f "$REPO/.ai-harness/harness.json" ]]; then
   while IFS=$'\t' read -r ns_node ns_skill; do
@@ -6663,7 +6664,15 @@ plan_prompt() { # node instructions
   role="${skill%%$'\t'*}" skill="${skill#*$'\t'}"
   printf '%s\n\nYou are the %s node of the product-plan graph.' "$CONTEXT" "$node"
   [[ -z "$role" ]] || printf ' Act as the project'\''s %s role (.ai-harness/agents/%s.md).' "$role" "$role"
-  [[ -z "$skill" ]] || printf ' Use the %s skill for this step.' "$skill"
+  # #1294: node_skills 값 "<skill> <인자>"는 첫 단어가 스킬, 나머지가 인자다(예: "issue story-sync").
+  skill="${skill#"${skill%%[![:space:]]*}"}" skill="${skill%"${skill##*[![:space:]]}"}"
+  if [[ "$skill" == *[[:space:]]* ]]; then
+    local skill_args="${skill#*[[:space:]]}"
+    skill_args="${skill_args#"${skill_args%%[![:space:]]*}"}"
+    printf ' Use the %s skill with the arguments "%s" for this step.' "${skill%%[[:space:]]*}" "$skill_args"
+  elif [[ -n "$skill" ]]; then
+    printf ' Use the %s skill for this step.' "$skill"
+  fi
   printf '\n%s\n' "$2"
   printf 'Save every artifact where AGENTS.md says: follow its 저장 위치 결정 순서, 찾는 순서, and 이름 규칙 sections. When they do not settle where an artifact goes, do not guess; say so in your output. Do not commit, push, or open a pull request; the run leaves its changes in the working tree for a person.\n'
   [[ "$(state '.plan.persona_review // false')" != true || ! -f "$RUN/persona_review.out" || "$node" != policy_apply ]] \

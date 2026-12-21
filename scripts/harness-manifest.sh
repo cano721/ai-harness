@@ -3,7 +3,7 @@ set -euo pipefail
 # manifest(.ai-harness/harness.json)의 저장소 종류 필드를 검증하고 판정한다(#763).
 #   기획 저장소: kind:"product", code_paths(그 아래는 코드 규칙), code_repos("workspace" 또는 경로 목록)
 #   기획 저장소 설정(#766): product {policy_glob(필수), template, issue_key(ERE), branch_rule, doc_protection{branches,owners},
-#     guards(template-check·commit-issue-key·protected-push의 부분집합, 생략은 []), node_skills{policy_apply, story}(#798, plan 그래프 노드 스킬
+#     guards(template-check·commit-issue-key·protected-push의 부분집합, 생략은 []), node_skills{policy_apply, story}(#798, 값은 "<스킬>" 또는 "<스킬> <인자>"(#1294), plan 그래프 노드 스킬
 #     덮어쓰기, 둘 다 선택·비어 있지 않은 문자열)} — kind:"product"에서만, 켠 가드는 필요한 필드가 있어야 한다
 #   코드 저장소: product_repo {path, policy_glob, branch:"same-as-code"}
 #   두 종류 공통: design_system {rules, package, tokens, surfaces} — 디자인 규칙 문서·패키지·토큰 위치(#768),
@@ -124,6 +124,8 @@ def violations:
                 | if (.key | IN("policy_apply", "story") | not)
                     then "product.node_skills: unknown node \(.key | tojson) (allowed: policy_apply, story)"
                   elif (.value | nonempty | not) then "product.node_skills.\(.key): must be a non-empty string"
+                  elif (.value | test("^\\s*$") or test("[[:cntrl:]]"))
+                    then "product.node_skills.\(.key): must be a skill name, optionally followed by arguments (\"<skill> <arguments>\"), without control characters"
                   else empty end
               end)
          end)

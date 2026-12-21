@@ -1,6 +1,6 @@
 ---
 name: catalog
-description: Build or refresh the document index of a planning (product) repository — a catalog of its policies, PRDs, screens and prototypes, features, and meeting notes, with one row per document giving its title, kind, status, owner when stated, and location (path, section, branch). Reports documents that are new, moved, deleted, or missing from the index. Use when someone says "기획 문서 목록 만들어줘", "정책 색인 갱신해줘", "어떤 문서가 있는지 정리해줘", or explicitly invokes /catalog. This is not the plugin's catalog/ directory of installable team skills (jira, confluence, and so on; that is /setup).
+description: Build or refresh the document index of a planning (product) repository. Use when someone says "기획 문서 목록 만들어줘", "정책 색인 갱신해줘", "어떤 문서가 있는지 정리해줘", or explicitly invokes /catalog. The index is a catalog of its policies, PRDs, screens and prototypes, features, and meeting notes, with one row per document giving its title, kind, status, owner when stated, and location (path, section, branch). Reports documents that are new, moved, deleted, or missing from the index. This is not the plugin's catalog/ directory of installable team skills (jira, confluence, and so on; that is /setup).
 ---
 
 # Catalog

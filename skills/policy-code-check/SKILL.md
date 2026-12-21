@@ -1,6 +1,6 @@
 ---
 name: policy-code-check
-description: Compare service policy with the code that implements it. Takes a single policy file, or every policy changed in one release (the diff between the operating branch and a release branch), and checks each policy section against the linked code repositories (and their domain.md when needed), reporting mismatches in a table with a verdict per section and both policy and code locations as evidence. Use when someone asks whether code follows policy ("정책이랑 코드 맞는지 봐줘", "이번 릴리즈 정책 변경 코드에 반영됐어?"), or explicitly invokes /policy-code-check. Report only — never edits policy documents, the planning repository, or code.
+description: Compare service policy with the code that implements it. Use when someone asks whether code follows policy ("정책이랑 코드 맞는지 봐줘", "이번 릴리즈 정책 변경 코드에 반영됐어?"), or explicitly invokes /policy-code-check. Takes a single policy file, or every policy changed in one release (the diff between the operating branch and a release branch), and checks each policy section against the linked code repositories (and their domain.md when needed), reporting mismatches in a table with a verdict per section and both policy and code locations as evidence. Report only — never edits policy documents, the planning repository, or code.
 ---
 
 # Policy Code Check

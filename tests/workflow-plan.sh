@@ -125,6 +125,16 @@ assert_contains "$(<"$FAKE_LOG.story.prompt")" "Use the dev-request skill" "a no
 assert_contains "$(<"$FAKE_LOG.research.prompt")" "explorer" "unknown node keys are ignored"
 pass "malformed node_skills fall back to the graph defaults without failing the run (#798)"
 
+# #1294: "<skill> <arguments>" 값은 첫 단어가 스킬, 나머지가 인자로 프롬프트에 들어간다.
+plan_repo plan_node_skills_args
+plan_node_skills '{"story":"issue  story-sync"}'
+plan_to_done
+STORY_PROMPT="$(<"$FAKE_LOG.story.prompt")"
+assert_contains "$STORY_PROMPT" 'Use the issue skill with the arguments "story-sync" for this step.' "story names the skill and its arguments"
+[[ "$STORY_PROMPT" != *"Use the issue  story-sync skill"* ]] || fail "story prompt reads the whole value as one skill name"
+assert_contains "$(<"$FAKE_LOG.policy_apply.prompt")" "Use the policy-sync skill for this step." "a node without an override keeps the single-word form"
+pass "a node_skills value with arguments names the skill and passes the arguments (#1294)"
+
 # 모르는 워크플로는 여전히 사용법 오류다.
 driver start --workflow unknown --runtime codex --request "x"
 assert_eq "2" "$DRIVER_RC" "unknown workflow exits 2"

@@ -1,6 +1,6 @@
 ---
 name: diagram
-description: Draw a validated architecture, workflow, sequence, data-flow, or lifecycle/state diagram of a real codebase or a described system as a standalone interactive HTML file, using the Archify engine bundled with ai-harness. Use when the user asks to draw, visualize, or diagram system architecture, module structure, infrastructure, request flow, API call sequences, data pipelines, or state transitions, or to redraw a pasted Mermaid diagram. Do not use for charts of numeric data.
+description: Draw a validated architecture, workflow, sequence, data-flow, or lifecycle/state diagram of a real codebase or a described system as a standalone interactive HTML file. Use when the user asks to draw, visualize, or diagram system architecture, module structure, infrastructure, request flow, API call sequences, data pipelines, or state transitions, or to redraw a pasted Mermaid diagram. It uses the Archify engine bundled with ai-harness. Do not use for charts of numeric data.
 ---
 
 # Diagram

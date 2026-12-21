@@ -1,6 +1,6 @@
 ---
 name: design-polish
-description: Polish existing screens as a whole — hierarchy, spacing, color, consistency with sibling screens and the design rules — by measuring them in a real browser, listing what to fix with evidence, and (in a repository whose harness has the design-polish workflow) fixing the items the person picks and measuring again. Use when a working screen should look and read better ("이 화면 전반적으로 다듬어줘", "polish this page", "보드 화면 품질 좀 올려줘"). In a repository without that workflow it critiques and lists the fixes only. Do not use to draw a new screen or mockup (design-screen), to build a feature (implement-feature), to fix broken behavior (fix-bug), for a marketing page (landing-page), or to create design rules (design-system-builder).
+description: Polish existing screens as a whole — hierarchy, spacing, color, consistency with sibling screens and the design rules. Use when a working screen should look and read better ("이 화면 전반적으로 다듬어줘", "polish this page", "보드 화면 품질 좀 올려줘"). It measures them in a real browser, lists what to fix with evidence, and (in a repository whose harness has the design-polish workflow) fixes the items the person picks and measures again. In a repository without that workflow it critiques and lists the fixes only. Do not use to draw a new screen or mockup (design-screen), to build a feature (implement-feature), to fix broken behavior (fix-bug), for a marketing page (landing-page), or to create design rules (design-system-builder).
 ---
 
 # Design Polish

@@ -1,6 +1,6 @@
 ---
 name: dev-request
-description: Turn planning material — policy sections, a PRD, screens (Figma links or screenshots), and issues — into a ready-to-run /implement-feature handoff for a linked code repository, with the request, acceptance criteria, policy source locations, and target code repository. Use when a planner or PM wants to hand a feature to development ("개발 요청 만들어줘", "이 정책 개발 인계문 써줘"), or explicitly invokes /dev-request. Produces the handoff text only — does not start the runner, create issues, or edit any repository.
+description: Turn planning material — policy sections, a PRD, screens (Figma links or screenshots), and issues — into a ready-to-run /implement-feature handoff for a linked code repository. Use when a planner or PM wants to hand a feature to development ("개발 요청 만들어줘", "이 정책 개발 인계문 써줘"), or explicitly invokes /dev-request. The handoff carries the request, acceptance criteria, policy source locations, and target code repository. Produces the handoff text only — does not start the runner, create issues, or edit any repository.
 ---
 
 # Dev Request
