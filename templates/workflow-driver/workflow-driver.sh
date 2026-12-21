@@ -2526,6 +2526,8 @@ CHILD_PGID=""
 run_in_group() { # command... → 그 명령의 종료 코드
   local rc=0
   fp_invalidate
+  # 대기용 sleep은 아무것도 띄우지 않으므로 그룹 밖 sweep의 프로세스 목록을 잡지 않는다.
+  if [[ "$1" == sleep ]]; then CHILD_PRE_PS=""; else CHILD_PRE_PS="$(proc_table)"; fi
   set -m
   "$@" &
   CHILD_PGID=$!
@@ -2536,6 +2538,7 @@ run_in_group() { # command... → 그 명령의 종료 코드
   if kill -0 -- "-$CHILD_PGID" 2>/dev/null; then
     leftover_group "$CHILD_PGID"
   fi
+  sweep_escaped
   CHILD_PGID=""
   # 끝난 자식 그룹 기록은 다음 상태 쓰기와 함께 지운다. 그 사이에 stop·resume이 보아도 child_alive가 그룹이 없다고 판정한다.
   state_defer 'del(.process.child_pgid, .process.child_lstart)'
@@ -2553,8 +2556,72 @@ leftover_group() { # pgid
   state_defer '.leftover_processes = ((.leftover_processes // []) + [{node: $lg_n, label: $lg_l, pgid: ($lg_g | tonumber), at: $lg_t, cleaned: ($lg_c == "true")}])' \
     --arg lg_n "$lg_node" --arg lg_l "$lg_label" --arg lg_g "$pgid" --arg lg_t "$(now_utc)" --arg lg_c "$cleaned"
 }
+# 그룹을 벗어난 프로세스(#1302): 에이전트 도구가 따로 띄우거나 setsid·setpgrp·nohup으로 띄운 서버는 그룹 정리에 잡히지 않고 pid 1에 입양된다.
+# run_in_group이 노드 시작 때 프로세스 목록(pid·시작 시각)을 잡아 두고, 노드가 끝나면 다음을 모두 만족하는 것만 기록한 pid로 끈다(패턴 kill 없음, #495).
+# - 같은 사용자이고 노드 시작 뒤에 생겼다(같은 pid라도 시작 시각이 다르면 새 프로세스다).
+# - 고아다: 노드 뒤 생긴 조상을 따라 오르면 pid 1(Linux는 고아를 거두는 사용자 systemd도)에 닿는다. 노드 전부터 있던 프로세스(러너·에이전트 세션·터미널) 아래의 새 프로세스는 건드리지 않는다.
+# - 작업 폴더가 런의 저장소($REPO) 아래다. 작업 폴더를 읽지 못한 프로세스는 건드리지 않는다.
+CHILD_PRE_PS=""
+proc_table() { # 프로세스 전체: pid ppid uid lstart(다섯 칸) comm. ps가 없거나 실패하면 빈 출력이라 sweep을 건너뛴다.
+  LC_ALL=C TZ=UTC ps -A -o pid= -o ppid= -o uid= -o lstart= -o comm= 2>/dev/null || true
+}
+cwd_under() { # root pid... → 작업 폴더가 root 아래인 pid(줄마다 하나). Linux는 /proc, 그 밖(macOS)은 lsof.
+  local root="$1" p c
+  shift
+  if [[ -r /proc/self/cwd ]]; then
+    for p in "$@"; do
+      c="$(readlink "/proc/$p/cwd" 2>/dev/null)" || continue
+      c="${c% (deleted)}"
+      [[ "$c" != "$root" && "$c" != "$root"/* ]] || printf '%s\n' "$p"
+    done
+    return 0
+  fi
+  command -v lsof >/dev/null || return 0
+  lsof -a -d cwd -p "$(IFS=,; printf '%s' "$*")" -Fpn 2>/dev/null \
+    | awk -v root="$root" '/^p/ { p = substr($0, 2) } /^n/ { c = substr($0, 2); sub(/ \(deleted\)$/, "", c); if (c == root || index(c, root "/") == 1) print p }' || true
+}
+sweep_escaped() {
+  local pre="$CHILD_PRE_PS" root cand p sw_node="${node:-}" sw_label="${label:-}" pids=() recs=()
+  CHILD_PRE_PS=""
+  [[ -n "$pre" && -n "${REPO:-}" ]] || return 0
+  root="$(cd "$REPO" 2>/dev/null && pwd -P)" || return 0
+  # shellcheck disable=SC2016  # awk 프로그램이라 셸이 펼치지 않는다
+  cand="$({ printf '%s\n' "$pre"; printf -- '--\n'; proc_table; } | awk -v me="$(id -u)" '
+    !cur { if ($0 == "--") { cur = 1; next } pre[$1] = $4 " " $5 " " $6 " " $7 " " $8; next }
+    NF >= 9 {
+      p = $1; pp[p] = $2; uid[p] = $3; ls[p] = $4 " " $5 " " $6 " " $7 " " $8
+      c = $9; n = split(c, a, "/"); comm[p] = a[n]; ord[++k] = p
+    }
+    function old(q) { return (q in pre) && pre[q] == ls[q] }
+    END {
+      for (j = 1; j <= k; j++) {
+        p = ord[j]
+        if (uid[p] != me || old(p)) continue
+        q = p; ok = 0
+        for (h = 0; h < 64; h++) {
+          r = pp[q]
+          if (r == 1 || r == 0) { ok = 1; break }
+          if (!(r in pp)) break
+          if (old(r)) { ok = (comm[r] == "systemd"); break }
+          q = r
+        }
+        if (ok) print p
+      }
+    }')"
+  [[ -n "$cand" ]] || return 0
+  # shellcheck disable=SC2086  # 후보는 숫자 pid를 줄마다 하나씩 담는다
+  while read -r p; do [[ -z "$p" ]] || pids+=("$p"); done <<<"$(cwd_under "$root" $cand)"
+  ((${#pids[@]})) || return 0
+  log "${sw_label:-${sw_node:-node}} left processes outside its process group after it ended: ${pids[*]} (started during the node, working directory under $root); stopping them"
+  terminate "${pids[@]}"
+  for p in "${pids[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then recs+=("$p:false"); else recs+=("$p:true"); fi
+  done
+  state_defer '.leftover_processes = ((.leftover_processes // []) + $sw_e)' --argjson sw_e "$(jq -cn --arg n "$sw_node" --arg l "$sw_label" --arg t "$(now_utc)" \
+    '[$ARGS.positional[] | split(":") | {node: $n, label: $l, pid: (.[0] | tonumber), at: $t, cleaned: (.[1] == "true")}]' --args "${recs[@]}")"
+}
 on_stop_signal() {
-  [[ -z "$CHILD_PGID" ]] || terminate "-$CHILD_PGID"
+  [[ -z "$CHILD_PGID" ]] || { terminate "-$CHILD_PGID"; sweep_escaped; }
   [[ -z "$LIMIT_SLEEP_PID" ]] || kill "$LIMIT_SLEEP_PID" 2>/dev/null || true
   log "runner stopped by a signal at $(state .node); continue with resume"
   exit "$(status_exit_code stopped)"
@@ -5896,7 +5963,7 @@ review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
 REVIEW_EVIDENCE_RULE="Evidence: give every blocking finding its evidence — the command you ran to reproduce it and a summary of its output, or the file:line that shows it; when you could not run the reproduction, say why in the evidence. The driver rejects a blocking finding whose evidence is empty and asks for the review again. Contracts: compare the code item by item with every contract the issue, the request, or the pull request body states (priority, order, state names, output format); a mismatch is a finding. External scripts: when the diff newly calls an external script or tool, or newly reads its output, open or run that script and confirm its actual output contract (the fields and format the change reads); do not assume a field it does not emit. A concern you cannot prove with evidence is not blocking: do not drop it, list it in unproven_concerns."
 DESIGN_REVIEW_RULE="Design: Compare the diff with the approved brief's design section (## 디자인: 재사용할 컴포넌트·토큰 is design.reuse, 새로 만들 것 is design.new). A component or token the diff creates in place of one listed under design.reuse, or one it creates that design.new does not list, is a blocking finding; name the file and the list entry in each."
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
-APP_SERVER_RULE="App server: when this node ends, no process group of a server it started is left running; the driver checks the node's process group after the node ends, records what is left, and stops it; a free port does not mean it stopped, because dev workers close the port and survive TERM. Do not start a server with nohup or setsid: that moves it out of the node's process group and past the driver's check."
+APP_SERVER_RULE="App server: when this node ends, no process group of a server it started is left running; the driver checks the node's process group after the node ends, records what is left, and stops it; a free port does not mean it stopped, because dev workers close the port and survive TERM. Stop any server you started before the node ends. Do not start a server with nohup or setsid: that moves it out of the node's process group; the driver then also stops processes started during the node whose working directory is under the repository, but other escaped servers are left running."
 # 노드 테스트 규칙의 공통 문장(#962): NODE_TEST_RULE(deliver·repair)과 FULL_REGRESSION_RULE(fix)이 같은 정의를 쓴다.
 TEST_SCOPE_RULE="Run only the tests for the areas you changed (for example bash tests/run.sh <area> where the project has it)"
 NO_FULL_SUITE_RULE="Do not run the full regression suite yourself"
@@ -7518,6 +7585,7 @@ $dl_choice"
 
 You are the deliver node. Implement the approved $BRIEF_TITLE below in this repository. Follow the project workflow and test policy (Red -> Green -> Refactor only when TDD is required), delegating to the project's role agents when the workflow says so.
 $NODE_TEST_RULE
+$APP_SERVER_RULE
 Do not commit, push, create a PR, or change scope. $HEAD_RULE $CI_GUARD_RULE After you finish, the driver itself runs these checks: $dl_checks
 Beyond these checks, $FINAL_CHECKS_RULE$dl_design$GENERAL_WRITE_RULE
 Return JSON matching the schema: summary is a concise summary of changed areas and the commands you ran. Set already_resolved to true only when you finish without changing anything because the fix is already in the code, and only with evidence: resolution_evidence.refs lists the commit SHA(s) already on the base branch or the path:line where the fix lives, and resolution_evidence.checks lists the verification commands you ran and their results. Otherwise set it to false with empty arrays.
@@ -8175,6 +8243,7 @@ Fix the evidence record so every path names one of these files, or drive the che
 You are the repair node. Fix only these blocking findings. Follow the project test policy. Do not commit, push, create a PR, or change unrelated files; the driver commits checkpoints itself when git_policy allows. $HEAD_RULE
 $CI_GUARD_RULE
 $NODE_TEST_RULE
+$APP_SERVER_RULE
 After you finish, the driver itself runs these checks: $(state '.checks | join(" ; ")')$GENERAL_WRITE_RULE
 $REPAIR_BASE_FAILURE_RULE
 ${agreed_scope:+
