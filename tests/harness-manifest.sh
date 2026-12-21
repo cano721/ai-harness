@@ -262,7 +262,7 @@ hmf_invalid '{"kind":"product","product":{"template":"t.md"}}' 'product.policy_g
 pass "manifest product settings validate guards against their required fields"
 
 # #798 product.node_skills: policy_apply·story 노드 스킬 덮어쓰기(둘 다 선택, 비어 있지 않은 문자열).
-for skills in '{"policy_apply":"acme-policy-apply"}' '{"policy_apply":"acme-policy-apply","story":"acme-story"}'; do
+for skills in '{"policy_apply":"acme-policy-apply"}' '{"policy_apply":"acme-policy-apply","story":"acme-story"}' '{"story":"issue story-sync"}'; do
   NS_ROOT="$(hmf_project "node-skills-$RANDOM" "{\"kind\":\"product\",\"product\":{\"policy_glob\":\"p\",\"node_skills\":$skills}}")"
   NS_CODE=0
   "$HMF" validate --root "$NS_ROOT" >"$TEST_TMP/hmf.out" 2>"$TEST_TMP/hmf.err" || NS_CODE=$?
@@ -275,6 +275,9 @@ hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"stor
 hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"policy_apply":3}}}' 'product.node_skills.policy_apply: must be a non-empty string' "node_skills number value"
 hmf_invalid '{"product":{"policy_glob":"p","node_skills":{"story":"acme-story"}}}' 'product: allowed only with kind "product"' "node_skills on a code repository"
 pass "manifest product.node_skills validates node names and skill values (#798)"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"story":"   "}}}' 'product.node_skills.story: must be a skill name, optionally followed by arguments ("<skill> <arguments>"), without control characters' "node_skills blank value (#1294)"
+hmf_invalid '{"kind":"product","product":{"policy_glob":"p","node_skills":{"story":"issue\tstory-sync"}}}' 'product.node_skills.story: must be a skill name, optionally followed by arguments ("<skill> <arguments>"), without control characters' "node_skills control character (#1294)"
+pass "manifest product.node_skills rejects blank values and control characters (#1294)"
 
 # design-system을 돌려 exit·stdout·stderr를 남긴다(#768).
 hmf_design_system() { # root
