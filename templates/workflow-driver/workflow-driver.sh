@@ -196,6 +196,13 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
                                                         최대 HM_RUN_LINE_MAX(기본 3)개와 넘친 수 +K, HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빼고 +K 낡음만.
                                                         줄바꿈 없이 내고, 표시할 런이 없으면 빈 출력과 0. 읽지 못한 상태는 조용히 건너뛴다
           --json                                        화면용 JSON 하나(--all·--line과 함께 쓰지 않는다): {project, config_dir, runs[]}. --line과 같은 런·판정이고 낡은 런도 old로 표시해 싣는다
+  prune-runs [--dry-run] [--json]                       runs 루트(HM_FEATURE_RUNS_DIR) 전체의 run 보관 정리(#1304). 최근 활동(이력·state.json·progress.log 중 가장 늦은 시각)이
+                                                        HM_RUN_ARTIFACT_RETENTION_DAYS(기본 14)일 지난 run은 큰 산출물(코드 사본·node_modules·정적 빌드·영상·trace 등
+                                                        state.json·progress.log·json·log·out·md·txt·html·patch·diff·이미지 밖의 파일)만, HM_RUN_RETENTION_DAYS(기본 365)일
+                                                        지난 run은 폴더째 지운다. 0이면 그 정리를 끄고 정수가 아니면 기본값. 기록된 러너·노드 자식 그룹이 살아 있거나
+                                                        최근 활동이 보관 기간 안인 run은 건드리지 않는다. 지운 run의 progress.log에 "retention:" 한 줄을 남긴다.
+                                                        출력은 요약 한 줄, --json이면 {checked, pruned_artifacts, removed_runs, skipped_active, freed_bytes, dry_run}.
+                                                        --dry-run은 지우지 않고 대상만 센다. cwd·--repo와 무관하다. SessionStart가 하루 한 번 분리 실행한다
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
@@ -293,6 +300,7 @@ WATCH_LINES=""
 PS_ALL=""
 PS_LINE=""
 PS_JSON=""
+PRUNE_DRY=""
 SB_RUN_DIR=""
 while (($#)); do
   case "$1" in
@@ -332,6 +340,7 @@ while (($#)); do
     --all) PS_ALL=1; shift ;;
     --line) PS_LINE=1; shift ;;
     --json) PS_JSON=1; shift ;;
+    --dry-run) PRUNE_DRY=1; shift ;;
     --run-dir) [[ $# -ge 2 && -n "$2" ]] || usage; SB_RUN_DIR="$2"; shift 2 ;;
     # base-compare(#950): -- 뒤는 모두 검사 명령이다(여러 낱말이면 공백으로 잇는다).
     --) [[ "$CMD" == base-compare ]] || usage; shift; BC_COMMAND="$*"; BC_GIVEN=1; break ;;
@@ -392,7 +401,8 @@ unset decide_arg
 [[ -z "$WATCH_LINES" || "$WATCH_LINES" =~ ^[1-9][0-9]*$ ]] || { printf -- '--lines must be a positive whole number, not %s\n' "$WATCH_LINES" >&2; usage; }
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
-[[ -z "$PS_JSON" || "$CMD" == ps ]] || { printf -- '--json is an option of ps\n' >&2; usage; }
+[[ -z "$PS_JSON" || "$CMD" == ps || "$CMD" == prune-runs ]] || { printf -- '--json is an option of ps and prune-runs\n' >&2; usage; }
+[[ -z "$PRUNE_DRY" || "$CMD" == prune-runs ]] || { printf -- '--dry-run is an option of prune-runs\n' >&2; usage; }
 [[ -z "$PS_JSON" || -z "$PS_ALL$PS_LINE" ]] || { printf -- 'ps --json lists active runs as one JSON object; do not pass --all or --line with it\n' >&2; usage; }
 [[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
 # sync-base(#1151)는 다시 열 런을 이름으로만 받는다. 최근 런으로 짐작하지 않는다.
@@ -440,6 +450,66 @@ file_mtime() { # file → epoch 초(GNU stat -c %Y, BSD stat -f %m). 없으면 1
   m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null)" || return 1
   [[ "$m" =~ ^[0-9]+$ ]] || return 1
   printf '%s' "$m"
+}
+# 큰 산출물(#1304): dir 아래 코드 사본 루트(package.json·.git·lock 파일)·node_modules·빌드 루트(index.html과 assets·static·_next 또는 *.map·*.wasm)와
+# 그 밖의 *.js·*.map·*.wasm·*.onnx를 한 줄에 하나 낸다(서로 겹치지 않는다). mode retention이면 남길 목록(json·log·out·md·txt·html·patch·diff·이미지)
+# 밖의 파일도 더한다. keep(줄마다 절대 경로)에 든 파일은 내지 않고, 그 파일을 품은 디렉터리는 통째로 내지 않고 그 안의 다른 파일만 낸다.
+bulky_targets() { # dir build|retention [keep-file]
+  local dir="$1" mode="$2" keep="${3:-/dev/null}" p d q kind raw=""
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    d="${p%/*}"
+    case "${p##*/}" in
+      node_modules) raw+="$p"$'\n' ;;
+      .git|package.json|package-lock.json|yarn.lock|pnpm-lock.yaml)
+        if [[ "$d" != "$dir" ]]; then raw+="$d"$'\n'; elif [[ "${p##*/}" == .git ]]; then raw+="$p"$'\n'; fi ;;
+      index.html)
+        if [[ -d "$d/assets" || -d "$d/static" || -d "$d/_next" ]] || compgen -G "$d/*.map" >/dev/null || compgen -G "$d/*.wasm" >/dev/null; then
+          if [[ "$d" != "$dir" ]]; then raw+="$d"$'\n'
+          else for q in assets static _next; do [[ ! -d "$d/$q" ]] || raw+="$d/$q"$'\n'; done; fi
+        fi ;;
+      *) raw+="$p"$'\n' ;;
+    esac
+  done <<<"$(find "$dir" -mindepth 1 \( -type d -name node_modules -prune -print \) -o \( -name .git -prune -print \) \
+    -o \( -type f \( -name package.json -o -name package-lock.json -o -name yarn.lock -o -name pnpm-lock.yaml -o -name index.html \
+      -o -name '*.js' -o -name '*.map' -o -name '*.wasm' -o -name '*.onnx' \) -print \) 2>/dev/null)"
+  if [[ "$mode" == retention ]]; then
+    raw+="$(find "$dir" -mindepth 1 \( -name node_modules -o -name .git \) -prune -o \( -type f -o -type l \) ! \( -name '*.json' -o -name '*.log' \
+      -o -name '*.out' -o -name '*.md' -o -name '*.txt' -o -name '*.html' -o -name '*.patch' -o -name '*.diff' -o -name '*.png' -o -name '*.jpg' \
+      -o -name '*.jpeg' -o -name '*.webp' -o -name '*.gif' -o -name '*.svg' \) -print 2>/dev/null)"
+  fi
+  [[ -n "$raw" ]] || return 0
+  while IFS=$'\t' read -r kind p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$kind" == rm ]]; then printf '%s\n' "$p"; else find "$p" \( -type f -o -type l \) 2>/dev/null | grep -vxF -f "$keep" || true; fi
+  done <<<"$(printf '%s' "$raw" | LC_ALL=C sort -u | awk -v keepf="$keep" '
+    BEGIN { while ((getline k < keepf) > 0) if (k != "") { keep[k] = 1; n = split(k, part, "/"); a = ""; for (i = 2; i < n; i++) { a = a "/" part[i]; anc[a] = 1 } } }
+    $0 == "" || ($0 in keep) { next }
+    { q = $0; while (match(q, /\/[^\/]*$/) && RSTART > 1) { q = substr(q, 1, RSTART - 1); if (q in chosen) next }
+      chosen[$0] = 1; print (($0 in anc) ? "keep" : "rm") "\t" $0 }')"
+}
+paths_usage() { # 경로 목록(줄마다) → "<KB> <파일 수>"
+  local p k c kb=0 n=0
+  while IFS= read -r p; do
+    [[ -n "$p" ]] && [[ -e "$p" || -L "$p" ]] || continue
+    k="$(du -sk "$p" 2>/dev/null | awk '{ print $1 }')"
+    c="$(find "$p" \( -type f -o -type l \) 2>/dev/null | awk 'END { print NR }')"
+    kb=$((kb + ${k:-0})) n=$((n + ${c:-0}))
+  done <<<"$1"
+  printf '%s %s' "$kb" "$n"
+}
+remove_paths() { # dir 경로 목록 → dir 아래 경로만 지우고, 비게 된 디렉터리도 지운다
+  local p
+  while IFS= read -r p; do
+    case "$p" in "$1"/?*) rm -rf -- "$p" ;; esac
+  done <<<"$2"
+  find "$1" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+}
+fmt_kb() { # KB → "512K" · "3.4M" · "1.2G"
+  local k="$1"
+  if ((k < 1024)); then printf '%sK' "$k"
+  elif ((k < 1048576)); then printf '%s.%sM' $((k / 1024)) $((k % 1024 * 10 / 1024))
+  else printf '%s.%sG' $((k / 1048576)) $((k % 1048576 * 10 / 1048576)); fi
 }
 fmt_dur() { # seconds → "45s" · "3m 05s" · "2h 07m"
   local s="$1"
@@ -637,6 +707,77 @@ ps_json() {
 }
 if [[ "$CMD" == ps ]]; then
   if [[ -n "$PS_LINE" ]]; then ps_line; elif [[ -n "$PS_JSON" ]]; then ps_json; else ps_runs; fi
+  exit 0
+fi
+# run 보관 정리(#1304): runs 루트 전체의 run을 최근 활동 시각(이력 마지막·시작 시각, state.json·progress.log 수정 시각 중 가장 늦은 것)으로 잰다.
+# HM_RUN_RETENTION_DAYS(기본 365)일 지난 run은 폴더째, HM_RUN_ARTIFACT_RETENTION_DAYS(기본 14)일 지난 run은 큰 산출물(bulky_targets retention)만 지운다.
+# 0이면 그 정리를 끄고, 정수가 아니면 기본값을 쓴다(prune.sh retention_days와 같은 규칙). 기록된 러너·노드 자식 그룹이 살아 있거나
+# 최근 활동이 보관 기간 안인 run은 건드리지 않는다. 지운 run의 progress.log에 한 줄을 남기되 그 수정 시각은 되돌린다 — 정리가 run 나이를 늦추지 않게.
+retention_days() { # value fallback
+  if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$((10#$1))"; else printf '%s' "$2"; fi
+}
+prune_runs() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" art_days run_days now f dir fields pid lstart cpg cls act m age list usage kb n ref
+  local checked=0 pruned=0 removed=0 active=0 freed=0
+  art_days="$(retention_days "${HM_RUN_ARTIFACT_RETENTION_DAYS:-14}" 14)"
+  run_days="$(retention_days "${HM_RUN_RETENTION_DAYS:-365}" 365)"
+  now="$(date +%s)"
+  if [[ -d "$root" ]]; then
+    for f in "$root"/*/*/state.json; do
+      [[ -f "$f" ]] || continue
+      dir="${f%/state.json}"
+      if ! fields="$(jq -r "$JQ_DUR"' [(.process.pid // ""), (.process.lstart // ""), (.process.child_pgid // ""), (.process.child_lstart // ""),
+          ((.history // [])[-1].at // .started_at | epoch_of // "")] | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || [[ -z "$fields" ]]; then
+        printf 'skipping unreadable run state: %s\n' "$f" >&2
+        continue
+      fi
+      checked=$((checked + 1))
+      IFS=$'\037' read -r pid lstart cpg cls act <<<"$fields"
+      if { [[ -n "$pid" ]] && runner_alive "$pid" "$lstart"; } || { [[ -n "$cpg" ]] && child_alive "$cpg" "$cls"; }; then
+        active=$((active + 1)); continue
+      fi
+      [[ "$act" =~ ^[0-9]+$ ]] || act=0
+      for m in "$f" "$dir/progress.log"; do
+        m="$(file_mtime "$m")" || continue
+        ((m <= act)) || act="$m"
+      done
+      age=$((now - act))
+      if ((run_days > 0 && age > run_days * 86400)); then
+        list="$dir"
+      elif ((art_days > 0 && age > art_days * 86400)); then
+        list="$(bulky_targets "$dir" retention)"
+        [[ -n "$list" ]] || continue
+      else
+        ((art_days == 0 && run_days == 0)) || active=$((active + 1))
+        continue
+      fi
+      usage="$(paths_usage "$list")"
+      kb="${usage%% *}" n="${usage##* }"
+      freed=$((freed + kb * 1024))
+      if [[ "$list" == "$dir" ]]; then
+        removed=$((removed + 1))
+        [[ -n "$PRUNE_DRY" ]] || rm -rf -- "$dir"
+        continue
+      fi
+      pruned=$((pruned + 1))
+      [[ -z "$PRUNE_DRY" ]] || continue
+      remove_paths "$dir" "$list"
+      ref="$(mktemp "${TMPDIR:-/tmp}/ai-harness-prune.XXXXXX")"
+      touch -r "$dir/progress.log" "$ref" 2>/dev/null || ref=""
+      printf '%s retention: removed %s files (%s) older than %s days\n' "$(date +%H:%M:%S)" "$n" "$(fmt_kb "$kb")" "$art_days" >>"$dir/progress.log"
+      if [[ -n "$ref" ]]; then touch -r "$ref" "$dir/progress.log" 2>/dev/null || true; rm -f "$ref"; fi
+    done
+  fi
+  if [[ -n "$PS_JSON" ]]; then
+    jq -cn --argjson c "$checked" --argjson p "$pruned" --argjson r "$removed" --argjson a "$active" --argjson b "$freed" --argjson d "$([[ -n "$PRUNE_DRY" ]] && echo true || echo false)" \
+      '{checked: $c, pruned_artifacts: $p, removed_runs: $r, skipped_active: $a, freed_bytes: $b, dry_run: $d}'
+  else
+    printf 'prune-runs: checked %s runs under %s; artifacts pruned in %s (older than %s days); runs removed %s (older than %s days); active skipped %s; freed %s%s\n' \
+      "$checked" "$root" "$pruned" "$art_days" "$removed" "$run_days" "$active" "$(fmt_kb $((freed / 1024)))" "${PRUNE_DRY:+ (dry run: nothing was removed)}"
+  fi
+}
+if [[ "$CMD" == prune-runs ]]; then
+  prune_runs
   exit 0
 fi
 # 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.
@@ -1593,7 +1734,34 @@ issue_close() { # ref
   state_set '.issue.closed_at = $t' --arg t "$(now_utc)"
 }
 
+# ui_review 정리(#1304): 그 시도의 임시 폴더와 증거 폴더의 큰 산출물(bulky_targets build)을 지운다. 출력이 기록한 캡처 파일은 남긴다.
+# 판정(캡처 존재·gap)을 마친 뒤 전이 전에, 그리고 finish·러너 종료(EXIT trap)에서 부른다. 정리할 것이 없으면 아무것도 하지 않는다.
+UI_SCRATCH="" UI_EVIDENCE="" UI_OUT=""
+ui_review_cleanup() {
+  local ev="$UI_EVIDENCE" out="$UI_OUT" keep c p list usage names
+  [[ -z "$UI_SCRATCH" ]] || rm -rf -- "$UI_SCRATCH"
+  UI_SCRATCH="" UI_EVIDENCE="" UI_OUT=""
+  [[ -n "$ev" && -d "$ev" ]] || return 0
+  keep="$(mktemp "${TMPDIR:-/tmp}/ai-harness-ui-keep.XXXXXX")"
+  if [[ -s "$out" ]]; then
+    while IFS= read -r c; do
+      [[ -n "$c" && "$c" != *..* ]] || continue
+      p="$c"
+      [[ "$p" == /* ]] || p="$ev/$p"
+      if [[ -e "$p" ]]; then printf '%s\n' "$p"; else find "$ev" -type f -name "${c##*/}" 2>/dev/null || true; fi
+    done <<<"$(jq -r '.scenarios[]?.captures[]? | strings' "$out" 2>/dev/null || true)" >"$keep"
+  fi
+  list="$(bulky_targets "$ev" build "$keep")"
+  rm -f "$keep"
+  [[ -n "$list" ]] || return 0
+  usage="$(paths_usage "$list")"
+  remove_paths "$ev" "$list"
+  names="$(printf '%s\n' "$list" | P="$ev/" awk 'index($0, ENVIRON["P"]) == 1 { $0 = substr($0, length(ENVIRON["P"]) + 1) } { printf "%s%s", (NR > 1 ? ", " : ""), $0 }')"
+  log "ui_review: removed build/copy artifacts from $ev: $(clip_line "$names" 300) ($(fmt_kb "${usage%% *}"))"
+}
+
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
+  [[ -z "$UI_SCRATCH$UI_EVIDENCE" ]] || ui_review_cleanup
   local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed="" autoacc="" rscope=""
   local autoacc_jq='(.auto_accepted // []) | map("; auto-accepted: " + .rule + " (" + .node + ": " + ((.files // .scenarios // []) | join(", ")) + ")") | join("")'
   code="$(status_exit_code "$1")"
@@ -2728,6 +2896,8 @@ run_agent() {
       [[ -n "$schema" ]] && args+=(--output-schema "$schema")
       # push·PR·원격 CI 노드는 네트워크가 필요하다. workspace-write sandbox는 기본으로 네트워크를 막는다.
       [[ "$network" == true ]] && args+=(-c sandbox_workspace_write.network_access=true)
+      # ui_review의 임시 폴더(#1304)도 sandbox에서 쓸 수 있게 연다(claude는 Bash에 파일 시스템 sandbox가 없어 따로 열지 않는다).
+      [[ -n "$UI_SCRATCH" && -d "$UI_SCRATCH" ]] && args+=(--add-dir "$UI_SCRATCH")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
       # codex 출력은 원본(명령 출력·파일 내용)이다. 사람이 보는 터미널일 때만 함께 흘리고, 에이전트가 받는 stderr에는 넣지 않는다.
       if [[ -t 2 ]]; then
@@ -5733,7 +5903,7 @@ NO_FULL_SUITE_RULE="Do not run the full regression suite yourself"
 FINAL_CHECKS_RULE="the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
 NODE_TEST_RULE="Tests: the driver runs the broad regression itself after you finish (the checks it lists). $NO_FULL_SUITE_RULE. $TEST_SCOPE_RULE in the foreground and wait for them to finish. Never start tests or other long-running commands in the background and end your reply while they are still running."
 # 한 번 렌더링해 판정하는 노드(ui_review·measure)만 운영 빌드를 우선한다. 재현은 dev 전용 동작일 수 있어 붙이지 않는다.
-APP_BUILD_RULE="For a one-shot render prefer the project's production build and start/preview commands over a dev server: a dev server holds the compiler and grows with every page. Use a dev server only when the project documents no production start or you iterate on fixes. Do not build into an output folder a running dev server uses (for example .next), and keep build output in ignored paths; if git status shows a change after the build, restore it before you finish."
+APP_BUILD_RULE="For a one-shot render prefer the project's production build and start/preview commands over a dev server: a dev server holds the compiler and grows with every page. Use a dev server only when the project documents no production start or you iterate on fixes. Do not build into an output folder a running dev server uses (for example .next), and keep build output in ignored paths; if git status shows a change after the build, restore it before you finish. Never put a copy of the base code, its dependencies, or a static build under the run folder or the evidence folder: those are kept for months, so use a temporary directory outside them and delete it when you finish."
 # 렌더 대상(#678): 사용자가 보는 엔진으로 검증한다. 선언한 엔진을 못 쓰면 다른 엔진으로 대신하지 않고 미검증으로 드러낸다.
 RENDER_TARGET_RULE="Render target: .ai-harness/docs/ui.md declares per screen the engine users actually see it in (chromium, webkit, or firefox through Playwright; simulator:<device> or emulator:<device> for native screens). When ui.md declares none for a screen, use chromium and say so in the summary. With Playwright pick the engine (for example launchBrowser({ engine: \"webkit\" }) in scripts/landing-browser.mjs when the project has it, or playwright.webkit). If the declared engine is not installed or does not start, do not render in another engine instead: install it only with the user's approval (for example npx playwright install webkit), otherwise report the screen as unverified (unmeasured in a measure) with that reason."
 
@@ -7679,13 +7849,15 @@ $(brief_context)" "$REVIEW_SCHEMA"
         # resume이 같은 시도를 다시 돌 때 이전 캡처가 이번 근거로 섞이지 않게 한다.
         rm -rf "${RUN:?}/$ui_label"
         mkdir -p "$evidence"
+        # 코드 사본·의존성·정적 빌드는 run 폴더 밖 임시 폴더에 두게 하고, 노드가 어떻게 끝나든 ui_review_cleanup이 지운다(#1304).
+        UI_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-ui-review.XXXXXX")" UI_EVIDENCE="$evidence" UI_OUT="$RUN/$ui_label.out"
         run_node ui_review "$ui_label" "$CONTEXT
 
 You are the ui_review node. Do not edit, create, or delete any file in the repository. Follow the project ui-review skill (.agents/skills/ui-review/SKILL.md or .claude/skills/ui-review/SKILL.md, with its references/checklist.md) and .ai-harness/docs/ui.md when they exist; project design documents, semantic tokens, shared components, and reference screens come first.
 If the project has a native-ui skill (.agents/skills/native-ui/SKILL.md or .claude/skills/native-ui/SKILL.md) and the screens belong to a native app, follow it: render and operate them in a simulator or emulator instead of a browser, with the same evidence rules.
 $RENDER_TARGET_RULE
 A code review found no blocking findings. You review the rendered screens, not the code: start the app as the project documents say, open every scenario below in the render target .ai-harness/docs/ui.md declares for that screen (a simulator or emulator for native screens, as above), and operate it as a first-time user with mouse, keyboard, and a mobile-width viewport, in each supported theme. Look at the default and collapsed states before hovering or focusing anything.
-Save captures and notes only under $evidence. Run the app with the local or test configuration the project documents, never production credentials, and point anything it writes (database files, uploads, logs, browser profiles) at $evidence or a temporary directory: a new file in the repository stops the run.
+Save captures and notes only under $evidence. Put any copy of the base code, dependency install, and static build only under the scratch folder $UI_SCRATCH (outside the run folder; the runner deletes it when this node ends), and keep only captures, notes, and json under $evidence. Run the app with the local or test configuration the project documents, never production credentials, and point anything it writes (database files, uploads, logs, browser profiles) at $evidence or a temporary directory: a new file in the repository stops the run.
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 If the change added or changed a design-system example or reference screen, open and operate that example too.
@@ -7736,6 +7908,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
             | .[]' "$ui_out")"
           ui_gaps="$(printf '%s\n%s' "$ui_gaps" "$(captures_present "$ui_out" "$evidence" || true)" | grep . || true)"
         fi
+        ui_review_cleanup
         if [[ "$(state .ui_review.status)" == verified && -z "$ui_gaps" ]] \
           && jq -e '(.blocking_findings | length) == 0 and (.unverified | length) == 0' "$ui_out" >/dev/null; then
           # 대체 렌더로 받은 시나리오(#1010)는 gap 계산이 허용 종류·차이 0·캡처를 이미 확인했다. 수용 기록을 남기고 PR 본문이 "실제 앱 미검증 범위"로 적는다.
@@ -9180,7 +9353,7 @@ esac
 # 기준점으로 삼지 않는다 — 다음 resume이 에이전트를 부르기 전에 그 차이로 멈춘다.
 # 상태 판정은 기준점 쓰기와 같은 jq에서 한다(#640): 불변식 위반이면 상태를 그대로 다시 쓴다.
 # interrogate(#969)가 만든 관점 사본도 어떻게 끝나든 지운다(만든 것이 없으면 아무것도 하지 않는다).
-trap 'interrogate_cleanup || true; save_baseline --unless-violation || true' EXIT
+trap 'interrogate_cleanup || true; ui_review_cleanup || true; save_baseline --unless-violation || true' EXIT
 # stop은 러너 PID와 노드 자식 그룹을 끈다. 터미널이 닫혀도(HUP) 같은 정리를 한다. 러너는 자식 그룹을 정리하고 30(미완료·resume)으로 끝난다 — 상태는 stop이 남긴다.
 trap on_stop_signal TERM INT HUP
 if [[ "$CMD" == start ]]; then

@@ -577,6 +577,21 @@ case "$node:$scenario" in
       [[ "$scenario" == design_missing_capture && "$k" == B ]] || echo png >"$adddir/$k.png"
     done
     printf 'drew A B C\n' >"$out" ;;
+  # #1304: 증거 폴더에 base 코드 사본·정적 빌드를 남긴다. 프롬프트가 준 임시 폴더에도 쓰고 그 경로를 $FAKE_LOG.scratch에 적는다.
+  # ui_bulky_bad는 스키마에 맞지 않는 출력을 낸다.
+  ui_review:ui_bulky*)
+    scratch="$(printf '%s\n' "$prompt" | sed -n 's/.*under the scratch folder \([^ ]*\) (outside the run folder.*/\1/p' | head -n 1)"
+    printf '%s\n' "$scratch" >"$FAKE_LOG.scratch"
+    if [[ -n "$scratch" && -d "$scratch" ]]; then mkdir -p "$scratch/base"; echo '{}' >"$scratch/base/package.json"; fi
+    mkdir -p "$adddir/base/src" "$adddir/dist/assets" "$adddir/shots"
+    echo '{"name":"app"}' >"$adddir/base/package.json"; echo 'export {}' >"$adddir/base/src/app.js"
+    echo '<html></html>' >"$adddir/dist/index.html"; echo 'x()' >"$adddir/dist/assets/app.js"; echo '{}' >"$adddir/dist/app.js.map"
+    echo capture >"$adddir/shots/default.png"
+    if [[ "$scenario" == ui_bulky_bad ]]; then
+      jq -n '{summary:"no status"}' >"$out"
+    else
+      jq -n '{status:"verified", summary:"ok", scenarios:[{scenario:"반려", viewport:"1440", theme:"light", actions:"click", engine:"chromium", captures:["shots/default.png"], result:"ok"}], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out"
+    fi ;;
   ui_review:ui_writes) echo capture >capture.png; jq -n '{status:"verified", summary:"ok", scenarios:[], blocking_findings:[], non_blocking_findings:[], unverified:[]}' >"$out" ;;
   # ui_issues_once*·rvd_ui_issues*: 처음에는 blocking finding(issues), 수리 뒤에는 verified. resume --accept-ui 거부 회귀(#926)도 쓴다.
   ui_review:ui_issues_once*|ui_review:rvd_ui_issues*)

@@ -151,4 +151,38 @@ sr_run "{\"cwd\":\"$SR_MAIN\"}"
 assert_eq "0" "$SR_RC" "a broken state file does not fail the session start"
 pass "session start stays quiet for internal sessions, non-git dirs, and missing runs"
 
+# C9(#1304): 도장(.prune-runs.stamp)이 없거나 24시간 넘게 낡았으면 prune-runs를 분리 실행하고 도장을 새로 찍는다.
+# 도장이 최근이면 실행하지 않는다 — 실행할 때는 늘 도장을 먼저 찍으므로 도장 수정 시각이 그대로면 실행하지 않은 것이다.
+SR_PR="$TEST_TMP/prune-root"
+sr_old_run() { # 20일 전 활동한 done run 하나와 그 안의 큰 산출물(trace.zip)
+  local d="$SR_PR/svc-0000/r-old" at stamp
+  at="$(jq -rn '(now - 20 * 86400) | floor | todate')"
+  stamp="$(jq -rn '(now - 20 * 86400) | floor | strflocaltime("%Y%m%d%H%M")')"
+  mkdir -p "$d"
+  jq -n --arg at "$at" '{run_id:"r-old", status:"done", node:"done", started_at:$at, history:[{at:$at}]}' >"$d/state.json"
+  echo log >"$d/progress.log"
+  echo zip >"$d/trace.zip"
+  find "$d" -exec touch -t "$stamp" {} +
+}
+sr_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+sr_old_run
+sr_run "{\"cwd\":\"$TEST_TMP/plain\"}" HM_FEATURE_RUNS_DIR="$SR_PR"
+assert_eq "0" "$SR_RC" "session start exits 0 while prune-runs runs detached"
+assert_file "$SR_PR/.prune-runs.stamp"
+for _ in $(seq 1 100); do [[ -e "$SR_PR/svc-0000/r-old/trace.zip" ]] || break; sleep 0.1; done
+assert_not_file "$SR_PR/svc-0000/r-old/trace.zip"
+assert_file "$SR_PR/svc-0000/r-old/state.json"
+sr_old_run
+touch -t "$(jq -rn '(now - 3600) | floor | strflocaltime("%Y%m%d%H%M")')" "$SR_PR/.prune-runs.stamp"
+SR_STAMP="$(sr_mtime "$SR_PR/.prune-runs.stamp")"
+sr_run "{\"cwd\":\"$TEST_TMP/plain\"}" HM_FEATURE_RUNS_DIR="$SR_PR"
+assert_eq "$SR_STAMP" "$(sr_mtime "$SR_PR/.prune-runs.stamp")" "a recent stamp does not start prune-runs again"
+touch -t "$(jq -rn '(now - 2 * 86400) | floor | strflocaltime("%Y%m%d%H%M")')" "$SR_PR/.prune-runs.stamp"
+SR_STAMP="$(sr_mtime "$SR_PR/.prune-runs.stamp")"
+sr_run "{\"cwd\":\"$TEST_TMP/plain\"}" HM_FEATURE_RUNS_DIR="$SR_PR"
+[[ "$(sr_mtime "$SR_PR/.prune-runs.stamp")" -gt "$SR_STAMP" ]] || fail "a stale stamp is not refreshed"
+for _ in $(seq 1 100); do [[ -e "$SR_PR/svc-0000/r-old/trace.zip" ]] || break; sleep 0.1; done
+assert_not_file "$SR_PR/svc-0000/r-old/trace.zip"
+pass "C9: session start runs prune-runs detached at most once a day"
+
 finish_tests
