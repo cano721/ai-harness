@@ -246,4 +246,25 @@ ra configure --off --repo acme=off
 assert_eq "$(printf '# keep\nHM_DIGEST=0\nOTHER=x\nHM_RELEASE_AUTO_REPOS="other=release"')" "$(cat "$RA_DATA/config")" "off removes the settings"
 pass "release-auto configure changes only its own two keys"
 
+# 조각·CHANGELOG가 파이프 버퍼(64KB)보다 커도 스크립트 판정이 같다. 앞쪽에서 찾고 끝난 grep 때문에 앞 명령이 SIGPIPE로 죽으면 '없음'으로 읽혀 ship이 됐다.
+filler() { awk 'BEGIN { for (i = 0; i < 6000; i++) print "- 지난 항목 " i " 0123456789012345678901234567890123456789" }'; }
+ra_new big-changelog
+git -C "$RA_REPO" checkout -q --orphan plain develop
+git -C "$RA_REPO" rm -q -r -f changelog.d
+{ printf '# Changelog\n\n## Unreleased\n\n## v2.0.0\n\n'; filler; } >"$RA_REPO/CHANGELOG.md"
+git -C "$RA_REPO" add -A; git -C "$RA_REPO" commit -q -m "chore: release v2.0.0"; git -C "$RA_REPO" tag v2.0.0
+git -C "$RA_REPO" branch -q -M develop; git -C "$RA_REPO" push -q origin +develop v2.0.0
+push_change app.txt six "fix: no entry"
+assert_eq "" "$(git -C "$RA_REPO" log --format=%h develop -- changelog.d)" "the fixture never used changelog.d"
+ra run
+assert_eq "hold|no_fragments|1|0" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))|\(.commits)"')|$(models)" "a large CHANGELOG with an Unreleased section still holds without entries ($RA_OUT)"
+ra_new big-fragments
+push_change app.txt six "feat: migrate (#1)" 01-act.md "업데이트 후 해야 할 일"
+push_change app.txt seven "feat: more (#22)" 22-d.md "새 기능"
+filler >>"$RA_REPO/changelog.d/22-d.md"
+push_change app.txt eight "docs: long fragment (#22)"
+ra run
+assert_eq "needs_human|update_action|1" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))"')|$(models)" "a required user action is found in front of a large fragment ($RA_OUT)"
+pass "release-auto judges large changelogs and fragments the same way"
+
 finish_tests

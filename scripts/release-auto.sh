@@ -150,10 +150,12 @@ range_facts() { # tag sha → W/shas·W/fragments/ 와 위 전역값. merge-base
     FRAGMENTS=$((FRAGMENTS + n))
     tr '\037' '\t' <"$W/unrel.new" >"$W/in/fragments/CHANGELOG-Unreleased.txt"
   fi
+  # grep -q는 찾자마자 끝난다. 파이프로 받으면 큰 입력에서 앞 명령이 SIGPIPE로 죽어 pipefail이 '없음'으로 읽으므로 파일을 넘긴다.
+  git -C "$CLONE" show "$2:CHANGELOG.md" >"$W/changelog" 2>/dev/null || true
   if [[ -n "$(git -C "$CLONE" log -1 --format=%h "$2" -- changelog.d)" ]] \
-    || git -C "$CLONE" show "$2:CHANGELOG.md" 2>/dev/null | LC_ALL=C grep -qE '^## +\[?Unreleased'; then USES_FRAGMENTS=1; fi
+    || LC_ALL=C grep -qE '^## +\[?Unreleased' "$W/changelog"; then USES_FRAGMENTS=1; fi
   for f in "$W"/in/fragments/*.md; do [[ ! -f "$f" ]] || heading_pairs <"$f"; done >"$W/pairs"
-  ! cat "$W/pairs" "$W/unrel.new" | LC_ALL=C grep -q $'^업데이트 후 해야 할 일\037' || USER_ACTION=1
+  ! LC_ALL=C grep -q $'^업데이트 후 해야 할 일\037' "$W/pairs" "$W/unrel.new" || USER_ACTION=1
   return 0
 }
 
