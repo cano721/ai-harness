@@ -276,6 +276,7 @@ $ROOT/scripts/setup.sh team list
 1. 전체 기본 `HM_RUNTIME=claude|codex`. 값이 있으면 터미널·스케줄러·보드·자동 실행 등 어디서 러너를 불러도 그 CLI로 돈다(부른 세션보다 앞선다).
 2. 저장소마다 다르게 하고 싶으면 `HM_RUNTIME_REPOS="<project_id>=claude|codex,…"`로 덮어쓴다. 일치하는 저장소별 항목이 전체 설정보다 우선하고, 실행할 때 넘긴 `--runtime`이 가장 우선한다. 키는 manifest `project_id` 또는 origin 저장소 이름이며, 현재 저장소에서 고르는 중이면 그 값을 읽어 제안한다.
 3. 고른 CLI가 설치돼 있지 않으면 러너는 다른 런타임으로 바꾸지 않고 이유와 함께 멈춘다(exit 2)고 알린다. 설정 파일의 다른 줄·주석·권한을 보존한다.
+4. 리뷰 노드 모델(선택, 기본 비움): 러너의 리뷰 노드(feature·bug-fix·general의 `review`, review 그래프의 `inspect`·`re_review`)만 다른 모델·effort로 돌리고 싶으면 런타임별로 `HM_REVIEW_MODEL_CLAUDE`·`HM_REVIEW_EFFORT_CLAUDE`(claude `--model`·`--effort`, 예: `opus`·`high`), `HM_REVIEW_MODEL_CODEX`·`HM_REVIEW_EFFORT_CODEX`(codex `-m`·`-c model_reasoning_effort=`, 예: `gpt-5.6`·`high`)를 기록한다. 비우면 리뷰 노드도 기본 모델로 돌고, 다른 노드는 늘 기본값이다. 허용 문자(영문·숫자·`._:/[]-`, effort는 `._-`)가 아닌 값은 러너가 경고하고 무시한다.
 
 ### 8-1. 워크플로 자동화 단계 (선택)
 

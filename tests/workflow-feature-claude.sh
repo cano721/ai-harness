@@ -79,7 +79,30 @@ RV_DENY="$(jq -r '.args as $a | ($a | index("--disallowedTools")) as $i | if $i 
 for pat in "Bash(git stash*)" "Bash(git checkout*)" "Bash(git reset*)" "Bash(git commit*)" "Bash(git push*)" "Bash(gh pr merge*)" "Bash(gh pr comment*)" "Bash(gh api*-X*)" "Bash(gh api*--method*)"; do
   assert_contains "$RV_DENY" "$pat" "a claude review session refuses $pat"
 done
+# 리뷰 모델 설정이 없으면 어느 노드에도 모델·effort 인자를 붙이지 않는다. reviewer.md가 없는 저장소는 프롬프트에 그 경로가 없다(#1324).
+assert_eq "0" "$(jq -c 'select((.args | index("--model")) or (.args | index("--effort")))' "$FAKE_CLAUDE_ARGS_LOG" | grep -c . || true)" "without review model settings no node gets --model or --effort"
+case "$(<"$RV_RUN_DIR/review-0.prompt")" in *".ai-harness/agents/reviewer.md"*) fail "a repo without reviewer.md keeps the review prompt as before" ;; esac
 pass "claude review session: Bash tool and evidence directory"
+
+# 리뷰 노드 페르소나·모델(#1324): reviewer.md가 있으면 리뷰 프롬프트가 가리키고, HM_REVIEW_*_CLAUDE는 review 세션에만 넘어간다.
+new_driver_repo review_persona_model
+mkdir -p "$DRIVER_REPO/.ai-harness/agents"
+echo "# reviewer" >"$DRIVER_REPO/.ai-harness/agents/reviewer.md"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m reviewer
+printf 'HM_REVIEW_MODEL_CLAUDE=opus\nHM_REVIEW_EFFORT_CLAUDE=high\n' >"$DRIVER_TMP/data/config"
+: >"$FAKE_CLAUDE_ARGS_LOG"
+driver start --runtime claude --request "add feature"
+say_in_claude "승인"
+driver resume
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a claude run with review model settings finishes"
+PM_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+assert_contains "$(<"$PM_RUN_DIR/review-0.prompt")" ".ai-harness/agents/reviewer.md" "the review prompt points at the reviewer persona"
+PM_REVIEW="$(jq -c 'select(.node == "review")' "$FAKE_CLAUDE_ARGS_LOG" | head -n 1)"
+pm_after() { jq -r --arg f "$1" '.args as $a | ($a | index($f)) as $i | if $i == null then "" else $a[$i + 1] end' <<<"$PM_REVIEW"; }
+assert_eq "opus:high" "$(pm_after --model):$(pm_after --effort)" "the review session gets the review model and effort"
+assert_eq "0" "$(jq -c 'select(.node != "review") | select((.args | index("--model")) or (.args | index("--effort")))' "$FAKE_CLAUDE_ARGS_LOG" | grep -c . || true)" "other nodes keep the default model"
+assert_contains "$(jq -r '.node' "$FAKE_CLAUDE_ARGS_LOG" | paste -sd ' ' -)" "deliver" "the other nodes ran in the same run"
+pass "review node: reviewer persona and review model settings (claude)"
 
 # 리뷰 프롬프트: diff 직접 확인, 관련 테스트·재현 직접 실행, 못 돌린 것과 이유 기록, 바뀐 동작을 설명하는 skills·docs 갱신 확인(#834). 키워드: git diff / run the relevant tests / reproduction / could not run / skills or docs.
 RV_PROMPT="$(<"$RV_RUN_DIR/review-0.prompt")"

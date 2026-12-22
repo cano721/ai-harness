@@ -2951,10 +2951,37 @@ limit_handle() { # node label → 다시 돌릴 준비(계정 전환 또는 리�
   state_set 'del(.limit_wait, .message)'
   log "$label: usage limit wait is over; running $node again"
 }
+# 리뷰 모델(#1324): 리뷰 노드 세션에만 개인 설정 HM_REVIEW_MODEL_<런타임>·HM_REVIEW_EFFORT_<런타임>을 넘긴다.
+# codex -c 값은 TOML로 읽히므로 허용 문자만 쓰고, 어긋나면 경고하고 기본값으로 둔다.
+review_setting() { # KEY regex → 검증을 통과한 값(없거나 어긋나면 빈 값)
+  local value
+  value="$(user_config "$1")"
+  [[ -n "$value" ]] || return 0
+  if [[ "$value" =~ $2 ]]; then
+    printf '%s' "$value"
+  else
+    log "ignoring $1: the value has characters outside the allowed set; the review node uses the default"
+  fi
+}
+review_model_args() { # node runtime → 그 런타임 CLI에 붙일 인자(한 줄에 하나). 리뷰 노드가 아니면 아무것도 내지 않는다.
+  local key model effort
+  [[ "$WORKFLOW" != polish ]] || return 0
+  case "$1" in review | inspect | re_review) ;; *) return 0 ;; esac
+  case "$2" in claude) key=CLAUDE ;; codex) key=CODEX ;; *) return 0 ;; esac
+  model="$(review_setting "HM_REVIEW_MODEL_$key" '^[]A-Za-z0-9._:/[-]+$')"
+  effort="$(review_setting "HM_REVIEW_EFFORT_$key" '^[A-Za-z0-9._-]+$')"
+  if [[ "$2" == claude ]]; then
+    [[ -z "$model" ]] || printf '%s\n' --model "$model"
+    [[ -z "$effort" ]] || printf '%s\n' --effort "$effort"
+  else
+    [[ -z "$model" ]] || printf '%s\n' -m "$model"
+    [[ -z "$effort" ]] || printf '%s\n' -c "model_reasoning_effort=$effort"
+  fi
+}
 # run_agent <node> <label> <prompt> [schema] → $RUN/<label>.out. 쓰기 권한은 그래프의 nodes.<node>.write가 정한다.
 run_agent() {
   local node="$1" label="$2" prompt="$3" schema="${4:-}" rc=0 writable
-  local out="$RUN/$label.out" network browser commands reads_run runtime
+  local out="$RUN/$label.out" network browser commands reads_run runtime model_args=() arg
   fp_invalidate
   # 화면 검증(browser)은 앱 서버를 띄우고 브라우저를 조종해야 하므로 네트워크 노드처럼 명령과 로컬 네트워크를 연다.
   # 재현·리뷰(commands)는 테스트·명령을 실행해야 하므로 명령만 연다. 둘 다 쓰기는 지문 비교가 막는다.
@@ -2963,6 +2990,9 @@ run_agent() {
   [[ -z "$PUBLISH_READ_ONLY" ]] || writable=false browser=false network=false commands=false
   # 런타임은 start가 처음 쓴 뒤 바뀌지 않는다. 이 프로세스가 시작할 때 읽어 둔 값을 쓴다(#640).
   runtime="${RUN_RUNTIME:-$(state .runtime)}"
+  while IFS= read -r arg; do
+    [[ -z "$arg" ]] || model_args+=("$arg")
+  done <<<"$(review_model_args "$node" "$runtime")"
   # 같은 label을 다시 쓰는 노드(publish 재실행·resume)가 이전 결과를 이번 결과로 읽지 않게 한다.
   [[ ! -e "$out" && ! -L "$out" ]] || rm -f "$out"
   printf '%s\n' "$prompt" >"$RUN/$label.prompt"
@@ -2974,6 +3004,7 @@ run_agent() {
       # read-only sandbox는 명령의 쓰기·네트워크를 열 수 없다. 명령을 실행하는 읽기 노드는 workspace-write로 띄우고 run_node의 지문 비교로 쓰기를 막는다.
       local args=(exec -C "${AGENT_CWD:-$REPO}" -s "$([[ "$writable" == true || "$commands" == true ]] && echo workspace-write || echo read-only)" -o "$out")
       [[ -n "$schema" ]] && args+=(--output-schema "$schema")
+      ((${#model_args[@]} == 0)) || args+=("${model_args[@]}")
       # push·PR·원격 CI 노드는 네트워크가 필요하다. workspace-write sandbox는 기본으로 네트워크를 막는다.
       [[ "$network" == true ]] && args+=(-c sandbox_workspace_write.network_access=true)
       # ui_review의 임시 폴더(#1304)도 sandbox에서 쓸 수 있게 연다(claude는 Bash에 파일 시스템 sandbox가 없어 따로 열지 않는다).
@@ -3026,6 +3057,7 @@ run_agent() {
         fi
       fi
       [[ -n "$schema" ]] && args+=(--json-schema "$(<"$schema")")
+      ((${#model_args[@]} == 0)) || args+=("${model_args[@]}")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
       # 측정 증거(캡처·채점 보고)를 읽어 판정하는 읽기 노드(reads_run). 명령은 열지만 측정 디렉터리를 따로 열고,
       # 수정 쪽 요약(fix-N.out)·이전 판정·state.json은 판정 근거로 쓰지 않게 프롬프트가 막는다 — 그래야 독립 판정이다.
@@ -6061,6 +6093,11 @@ BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes serv
 review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
   printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
 }
+# 리뷰 노드 페르소나(#1324): 노드 세션 cwd에 reviewer.md가 있을 때만 앞 줄 끝에 한 줄을 더한다. 없으면 프롬프트는 바이트 단위로 그대로다.
+reviewer_persona_rule() {
+  [[ -f "${AGENT_CWD:-$REPO}/.ai-harness/agents/reviewer.md" ]] || return 0
+  printf '\n%s' "Act as the project's reviewer role: read .ai-harness/agents/reviewer.md and apply its checks and finding rules. Where its finding format differs from the JSON schema, the schema wins."
+}
 
 # review finding의 재현 증거·계약 대조(#968): 실행 증거 없이 통과한 review가 이슈 계약과 반대인 우선순위, 바깥 스크립트가 내지 않는 필드를 놓쳤다.
 # blocking finding마다 증거를 요구하고(러너가 빈 evidence를 거부한다), 증명하지 못한 우려는 unproven_concerns에 남긴다(#968).
@@ -7919,7 +7956,7 @@ else
   printf 'A blocking finding is incorrect or missing behavior, a regression, security or data risk, or a material scope violation.%s' "$GENERAL_REVIEW_RULE"
 fi) A completion condition of the original request or a quoted or linked issue that the change does not meet is blocking unless the approved brief put it out of scope with a reason, even when the brief left the condition out. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "$rv_label")${rv_design}
+$(review_run_rule "$rv_label")$(reviewer_persona_rule)${rv_design}
 $BULK_READ_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rv_label")
 Return only JSON matching the schema.
@@ -7975,7 +8012,7 @@ $(state .request)" "$SCOPE_SCHEMA"
 You are the inspect node of the change-review graph. Do not edit any file. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) against the review scope below.
 Check behavior, required checks, security and data, compatibility, scope, and generated files. A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation; give each with its file and line. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule inspect)
+$(review_run_rule inspect)$(reviewer_persona_rule)
 $BULK_READ_RULE
 $UI_SCENARIO_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback inspect)
@@ -7997,7 +8034,7 @@ $(brief_context)" "$INSPECT_SCHEMA"
 You are the re_review node of the change-review graph. Do not edit any file. The blocking findings below were repaired and the driver's required checks passed. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) again: confirm each previous blocking finding is resolved and look for new ones the repair introduced.
 A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "$rr_label")
+$(review_run_rule "$rr_label")$(reviewer_persona_rule)
 $BULK_READ_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rr_label")
 Return only JSON matching the schema.

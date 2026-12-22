@@ -58,6 +58,10 @@ HM_APPROVAL=human               # 승인 게이트: human|auto (기본 human). a
 HM_APPROVAL_REPOS=               # 저장소별 승인 모드(<project_id>=human|auto, 쉼표 구분). 전체 설정보다 우선
 HM_RUNTIME=                      # 러너 노드 세션의 기본 CLI: claude|codex. 비면 자동 선택(부른 CLI > integrations > 설치된 유일한 CLI). 고른 CLI가 없으면 러너가 멈춤
 HM_RUNTIME_REPOS=                # 저장소별 런타임(<project_id>=claude|codex, 쉼표 구분, 예: "acme-api=codex"). 전체 설정보다 우선, --runtime이 가장 우선
+HM_REVIEW_MODEL_CLAUDE=          # 러너 리뷰 노드(feature·bug-fix·general의 review, review 그래프의 inspect·re_review)만 쓸 claude 모델(--model, 예: opus). 비면 기본 모델
+HM_REVIEW_EFFORT_CLAUDE=         # 같은 리뷰 노드의 claude effort(--effort, 예: high). 비면 기본값
+HM_REVIEW_MODEL_CODEX=           # 같은 리뷰 노드의 codex 모델(-m, 예: gpt-5.6). 비면 기본 모델
+HM_REVIEW_EFFORT_CODEX=          # 같은 리뷰 노드의 codex effort(-c model_reasoning_effort=, 예: high). 비면 기본값. 네 값 모두 영문·숫자·._- 등 허용 문자가 아니면 경고하고 무시
 HM_DELIVERY_LEVEL=               # 워크플로 자동화 단계 pr|merge|deploy. 비어 있으면 PR까지
 HM_DELIVERY_LEVEL_REPOS=         # 저장소별 단계(<project_id>=<단계>, 쉼표 구분)
 HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림)
