@@ -1448,7 +1448,7 @@ GRAPH="$REPO/.ai-harness/workflows/$GRAPH_NAME"
 # GRAPH_EDGES "\n<from>\t<when>\t<to>", GRAPH_EDGE_WHEN "\n<from>\t<to>\t<when>", GRAPH_NODES "\n<node>\t<write>\t<browser>\t<network>\t<commands>\t<reads_run>",
 # GRAPH_TERMINALS "\n<terminal>" — 줄 순서는 그래프의 선언 순서라 first(...)와 같은 전이를 고른다.
 # GRAPH_AUDIT_PASS(limits.audit_pass_score // 90)와 GRAPH_COMMANDS_TRUE "\n<commands가 true로 적힌 노드>\n"도 같은 jq에서 얻는다(#640).
-# MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding으로 review를 다시 요청하는 한도(#968).
+# MAX_EVIDENCE_REWRITES(limits.max_evidence_rewrites // 2): 증거 없는 blocking finding(#968)이나 빈 attempts(#1325)로 review를 다시 요청하는 한도.
 # MAX_INTERROGATIONS(limits.max_interrogations // 2): interrogate 회차 한도(#969). 그 회차에도 재현된 finding이 남으면 사람에게 넘긴다.
 # MAX_REMOTE_CI_RERUNS(limits.max_remote_ci_reruns // 2): 원격 CI 환경 실패를 push한 head마다 다시 돌리는 한도(#1149).
 # MAX_BEHAVIOR_EVIDENCE_RETRIES(limits.max_behavior_evidence_retries // 1): behavior_review가 없는 증거 경로를 적었을 때 같은 시도에서 다시 묻는 한도(#1153).
@@ -4109,29 +4109,43 @@ route_review() { # node
 }
 
 # blocking finding마다 증거(재현 명령·출력 요약 또는 file:line)를 받는다(#968). 문자열 항목·빈 evidence는 증거 없음이다.
-# 형식과 증거를 jq 한 번에 본다: ok, 형식 오류 bad, 증거 없음은 "noev" + 그 finding들.
+# 깨기 시도 목록 attempts는 finding이 0개여도 attempt·result가 모두 채워진 항목이 하나는 있어야 한다(#1325).
+# 형식·증거·시도 목록을 jq 한 번에 본다: ok, 형식 오류 bad, 증거 없음은 "noev" + 그 finding들, 시도 목록 없음 "noat", 둘 다면 "both" + finding들.
 REVIEW_EVIDENCE_JQ='if (.blocking_findings | type) == "array" and (.needs_user_decision | type) == "boolean" then
     [.blocking_findings[] | select(type != "object" or (.finding | type) != "string" or (.evidence | type) != "string" or (.evidence | test("^\\s*$")))
-      | if type == "object" then (.finding // "" | tostring) else tostring end]
-    | if length == 0 then "ok" else "noev" + join("; ") end
+      | if type == "object" then (.finding // "" | tostring) else tostring end] as $noev
+    | ((.attempts | type) == "array" and any(.attempts[]; type == "object"
+        and (.attempt | type) == "string" and (.attempt | test("\\S")) and (.result | type) == "string" and (.result | test("\\S")))) as $tried
+    | if ($noev | length) == 0 then (if $tried then "ok" else "noat" end)
+      else (if $tried then "noev" else "both" end) + ($noev | join("; ")) end
   else "bad" end'
-review_evidence_feedback() { # label → 증거 없음으로 거부된 직전 출력의 피드백(없으면 빈 문자열). 깨끗한 경로는 파일 검사만 한다.
+review_evidence_feedback() { # label → 증거나 시도 목록이 없어 거부된 직전 출력의 피드백(없으면 빈 문자열). 깨끗한 경로는 파일 검사만 한다.
   [[ ! -f "$RUN/$1.evidence-feedback" ]] || printf '\n\n%s' "$(<"$RUN/$1.evidence-feedback")"
 }
-review_output() { # out-file → 상태의 findings·needs_user_decision·unproven_concerns(·ui_scenarios). 증거 없는 finding이면 1(같은 노드를 다시 돈다)
-  local res n base="${1%.out}"
+review_output() { # out-file → 상태의 findings·needs_user_decision·unproven_concerns(·ui_scenarios). 증거 없는 finding이나 빈 attempts면 1(같은 노드를 다시 돈다)
+  local res n kind why="" ask="" kept=no-evidence base="${1%.out}"
   res="$(jq -r "$REVIEW_EVIDENCE_JQ" "$1" 2>/dev/null)" || res=bad
   [[ "$res" != bad ]] || finish incomplete "review output does not match the schema; the change is not done ($1)"
   if [[ "$res" != ok ]]; then
-    res="${res#noev}"
+    kind="${res:0:4}"
+    res="${res:4}"
+    if [[ "$kind" != noat ]]; then
+      why="blocking findings without evidence"
+      ask="blocking findings without evidence: $res. Review again and give every blocking finding its evidence (the reproduction command and a summary of its output, or file:line); move a concern you cannot prove to unproven_concerns."
+    fi
+    if [[ "$kind" != noev ]]; then
+      why="${why:+$why and }no usable attempts"
+      ask="${ask:+$ask Also }no usable attempts: attempts is missing, empty, or has no entry with both attempt and result filled in. Review again, run the attacks the Attempts rule asks for, and record each one in attempts (the input or command, and what you observed), even when you find nothing; when a type does not apply, record the reason there."
+    fi
+    [[ "$kind" != noat ]] || kept=no-attempts
     n="$(state '.evidence_rewrites // 0')"
     [[ "$n" -lt "$MAX_EVIDENCE_REWRITES" ]] \
-      || finish incomplete "review returned blocking findings without evidence after $MAX_EVIDENCE_REWRITES rewrites ($res; see $1)"
+      || finish incomplete "review returned $why after $MAX_EVIDENCE_REWRITES rewrites (${res:+$res; }see $1)"
     n=$((n + 1))
-    cp "$1" "$base.no-evidence-$n.out"
-    printf '%s' "[runner] review rejected: blocking findings without evidence: $res. Review again and give every blocking finding its evidence (the reproduction command and a summary of its output, or file:line); move a concern you cannot prove to unproven_concerns." >"$base.evidence-feedback"
+    cp "$1" "$base.$kept-$n.out"
+    printf '%s' "[runner] review rejected: $ask" >"$base.evidence-feedback"
     state_set '.evidence_rewrites = $n' --argjson n "$n"
-    log "review returned blocking findings without evidence ($res); asking for it again ($n/$MAX_EVIDENCE_REWRITES, see $base.no-evidence-$n.out)"
+    log "review returned $why${res:+ ($res)}; asking for it again ($n/$MAX_EVIDENCE_REWRITES, see $base.$kept-$n.out)"
     return 1
   fi
   # 하류(repair 프롬프트·repaired_findings·unresolved.json·PR 본문)는 문자열 배열을 쓴다. 증거를 finding 문장 뒤에 붙인다.
@@ -6102,6 +6116,16 @@ reviewer_persona_rule() {
 # review finding의 재현 증거·계약 대조(#968): 실행 증거 없이 통과한 review가 이슈 계약과 반대인 우선순위, 바깥 스크립트가 내지 않는 필드를 놓쳤다.
 # blocking finding마다 증거를 요구하고(러너가 빈 evidence를 거부한다), 증명하지 못한 우려는 unproven_concerns에 남긴다(#968).
 REVIEW_EVIDENCE_RULE="Evidence: give every blocking finding its evidence — the command you ran to reproduce it and a summary of its output, or the file:line that shows it; when you could not run the reproduction, say why in the evidence. The driver rejects a blocking finding whose evidence is empty and asks for the review again. Contracts: compare the code item by item with every contract the issue, the request, or the pull request body states (priority, order, state names, output format); a mismatch is a finding. External scripts: when the diff newly calls an external script or tool, or newly reads its output, open or run that script and confirm its actual output contract (the fields and format the change reads); do not assume a field it does not emit. A concern you cannot prove with evidence is not blocking: do not drop it, list it in unproven_concerns."
+# 깨기 시도 유형 목록(#1325): 리뷰가 반복해서 놓친 결함 유형이다. review·inspect·re_review 프롬프트와 reviewer.md가 이 한 줄을 단일 출처로 쓴다.
+# reviewer.md가 grep '^REVIEW_ATTEMPTS_RULE='로 읽으므로 한 줄로 두고 다른 변수를 끼워 넣지 않는다. polish review는 쓰지 않는다.
+REVIEW_ATTEMPTS_RULE="Attempts: try to break the change before you judge it. For every changed function and branch, pick the attacks below that apply, actually run them, and record each in attempts as {attempt: the input or command you tried, result: what you observed}. (1) Edge input: non-ASCII text, spaces, and empty values; the next page of a list API; false matches from a substring or a wide glob; path normalization. (2) A status or enum value the code has not seen before. (3) Shell compatibility (the oldest shell the project supports, such as bash 3.2), fail-open paths, and user data, including the exit code when a write fails (permissions, full disk). (4) Contract: compare the change with every other place that states the same rule (templates, docs, skills). (5) Meaning: compare what the request means with what the change actually does. When a type does not apply, record it in attempts with the reason. attempts must not be empty even when you find nothing: the driver rejects a review without a filled entry and asks for it again. An attempt that only raises a concern you cannot prove is not a blocking finding; list the concern in unproven_concerns. Run destructive attempts, such as a failing write, only in a temporary directory outside the repository."
+# 원인 커밋 대조(#1325): 결함 수정이 같은 결함을 다른 입력 경로에 남기는 일을 막는다. <base>는 review_cause_rule이 리뷰 기준 커밋으로 바꾼다.
+REVIEW_CAUSE_RULE="for each line the fix changes, find the commit that introduced the defect with git blame <base> -- <file> (for a fix that only adds lines, blame the lines around them), read that commit's diff with git show <commit>, and check whether the same defect can still happen through another input path, including a path this fix adds. Record what you checked in attempts."
+review_cause_rule() { # 리뷰 기준 커밋 → 원인 커밋 대조 규칙. bug-fix 런은 늘 결함 수정이고, 다른 런은 결함 수정인지 알 수 없어 조건을 붙인다.
+  local when="only when the change under review fixes a defect, "
+  [[ "$WORKFLOW" != bug-fix ]] || when=""
+  printf 'Cause commit: %s%s' "$when" "${REVIEW_CAUSE_RULE//<base>/$1}"
+}
 DESIGN_REVIEW_RULE="Design: Compare the diff with the approved brief's design section (## 디자인: 재사용할 컴포넌트·토큰 is design.reuse, 새로 만들 것 is design.new). A component or token the diff creates in place of one listed under design.reuse, or one it creates that design.new does not list, is a blocking finding; name the file and the list entry in each."
 # 화면 검증·재현 세션의 앱 서버 수명. dev 서버를 명령 안에서 nohup &로 띄우고 포트로 끄면 워커가 고아로 남아 수 GB를 쥔다(#435).
 APP_SERVER_RULE="App server: when this node ends, no process group of a server it started is left running; the driver checks the node's process group after the node ends, records what is left, and stops it; a free port does not mean it stopped, because dev workers close the port and survive TERM. Stop any server you started before the node ends. Do not start a server with nohup or setsid: that moves it out of the node's process group; the driver then also stops processes started during the node whose working directory is under the repository, but other escaped servers are left running."
@@ -7958,14 +7982,16 @@ fi) A completion condition of the original request or a quoted or linked issue t
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
 $(review_run_rule "$rv_label")$(reviewer_persona_rule)${rv_design}
 $BULK_READ_RULE
-$REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rv_label")
+$REVIEW_EVIDENCE_RULE
+$REVIEW_ATTEMPTS_RULE
+$(review_cause_rule "$rv_start")$(review_evidence_feedback "$rv_label")
 Return only JSON matching the schema.
 
 Original request:
 $rv_request
 
 $(brief_context)" "$REVIEW_SCHEMA"
-          # 증거 없는 finding이면 같은 review를 다시 돈다. 검사는 이미 통과했으니 다시 돌리지 않는다(#968).
+          # 증거 없는 finding이나 빈 attempts면 같은 review를 다시 돈다. 검사는 이미 통과했으니 다시 돌리지 않는다(#968).
           review_output "$RUN/$rv_label.out" || { state_set '.checks_verified_attempt = .attempts'; continue; }
           # review가 화면 시나리오를 더했으면 문구는 ui_review 몫이라 점검 결과를 남기지 않는다.
           [[ -z "$UXW_JSON" ]] || state_set 'if (.ui_scenarios // [] | length) > 0 then del(.ux_writing)
@@ -8015,7 +8041,9 @@ Set needs_user_decision to true only when a blocking finding needs a product or 
 $(review_run_rule inspect)$(reviewer_persona_rule)
 $BULK_READ_RULE
 $UI_SCENARIO_RULE
-$REVIEW_EVIDENCE_RULE$(review_evidence_feedback inspect)
+$REVIEW_EVIDENCE_RULE
+$REVIEW_ATTEMPTS_RULE
+$(review_cause_rule "$(state .diff_base)")$(review_evidence_feedback inspect)
 Return only JSON matching the schema.
 
 $(brief_context)" "$INSPECT_SCHEMA"
@@ -8036,7 +8064,9 @@ A blocking finding is incorrect or missing behavior, a regression, security or d
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
 $(review_run_rule "$rr_label")$(reviewer_persona_rule)
 $BULK_READ_RULE
-$REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rr_label")
+$REVIEW_EVIDENCE_RULE
+$REVIEW_ATTEMPTS_RULE
+$(review_cause_rule "$(state .diff_base)")$(review_evidence_feedback "$rr_label")
 Return only JSON matching the schema.
 
 Previous blocking findings:
@@ -9133,21 +9163,25 @@ fi
 [[ "$WORKFLOW" == feature || "$WORKFLOW" == bug-fix ]] || { jq '.required -= ["behavior_checks"] | del(.properties.behavior_checks)' \
   "$BRIEF_SCHEMA" >"$BRIEF_SCHEMA.tmp" && mv "$BRIEF_SCHEMA.tmp" "$BRIEF_SCHEMA"; }
 cat >"$REVIEW_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns"],
+{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns","attempts"],
  "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding","evidence"],
    "properties":{"finding":{"type":"string"},"evidence":{"type":"string"}}}},
   "non_blocking_findings":{"type":"array","items":{"type":"string"}},"needs_user_decision":{"type":"boolean"},
-  "unproven_concerns":{"type":"array","items":{"type":"string"}}}}
+  "unproven_concerns":{"type":"array","items":{"type":"string"}},
+  "attempts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["attempt","result"],
+   "properties":{"attempt":{"type":"string"},"result":{"type":"string"}}}}}}
 EOF
 # 정책 변경 제안(#1004)은 finding과 섞지 않는다 — product_repo가 있는 런의 review만 policy_proposals를 더 낸다.
 [[ "$PRODUCT_JSON" == null ]] || { jq '.required += ["policy_proposals"] | .properties.policy_proposals = {type: "array", items: {type: "string"}}' \
   "$REVIEW_SCHEMA" >"$REVIEW_SCHEMA.tmp" && mv "$REVIEW_SCHEMA.tmp" "$REVIEW_SCHEMA"; }
 cat >"$INSPECT_SCHEMA" <<'EOF'
-{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","ui_scenarios","unproven_concerns"],
+{"type":"object","additionalProperties":false,"required":["summary","blocking_findings","non_blocking_findings","needs_user_decision","ui_scenarios","unproven_concerns","attempts"],
  "properties":{"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding","evidence"],
    "properties":{"finding":{"type":"string"},"evidence":{"type":"string"}}}},
   "non_blocking_findings":{"type":"array","items":{"type":"string"}},"needs_user_decision":{"type":"boolean"},
-  "ui_scenarios":{"type":"array","items":{"type":"string"}},"unproven_concerns":{"type":"array","items":{"type":"string"}}}}
+  "ui_scenarios":{"type":"array","items":{"type":"string"}},"unproven_concerns":{"type":"array","items":{"type":"string"}},
+  "attempts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["attempt","result"],
+   "properties":{"attempt":{"type":"string"},"result":{"type":"string"}}}}}}
 EOF
 cat >"$SCOPE_SCHEMA" <<'EOF'
 {"type":"object","additionalProperties":false,"required":["summary","base","files","checks","target"],

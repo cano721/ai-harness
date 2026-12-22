@@ -40,6 +40,9 @@ for PR_T in "file:line" "say why" "(priority, order, state names, output format)
   assert_contains "$PR_PROMPT" "$PR_T" "the polish review prompt has: $PR_T"
 done
 assert_eq '["hover contrast was not captured"]' "$(run_state '.polish_review.unproven_concerns | tojson')" "the polish review keeps its unproven concerns"
+# 깨기 시도 목록과 원인 커밋 대조(#1325)는 코드 리뷰 노드만 받는다.
+case "$PR_PROMPT" in *"Attempts:"*|*"Cause commit:"*) fail "the polish review prompt has no attempt list or cause commit rule" ;; esac
+assert_eq "false" "$(jq '.properties | has("attempts")' "$(dirname "$STATE_FILE")/polish-review-schema.json")" "the polish review schema has no attempts"
 pass "#968: the polish review asks for evidence and keeps unproven concerns"
 
 finish_tests

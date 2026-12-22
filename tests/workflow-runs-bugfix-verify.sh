@@ -28,6 +28,11 @@ assert_eq "fix;repair;review" "$(grep -E '^(fix|repair|review) ' "$FAKE_LOG" | c
 for BF_T in "file:line" "(priority, order, state names, output format)" "external script" "output contract" "unproven_concerns"; do
   assert_contains "$(<"$FAKE_LOG.review.prompt")" "$BF_T" "the bug-fix review prompt has: $BF_T"
 done
+# 결함 수정 리뷰는 조건 없이 원인 커밋의 diff와 다른 입력 경로의 재발을 본다(#1325).
+for BF_T in "Cause commit: for each line the fix changes" "git blame $(run_state .start_head) -- <file>" "git show <commit>" "another input path" "a path this fix adds"; do
+  assert_contains "$(<"$FAKE_LOG.review.prompt")" "$BF_T" "the bug-fix review prompt has: $BF_T"
+done
+case "$(<"$FAKE_LOG.review.prompt")" in *"only when the change under review fixes a defect"*) fail "the bug-fix review has no condition on the cause commit" ;; esac
 # verify 노드의 첫 실패(attempts 0)는 환경 오류로 확정되지 않으면 repair를 먼저 받는다. 같은 실패가 repair 뒤에도 반복될 때만 멈춘다.
 FAKE_CHECK="cat '$STALL_OUT/same.txt'; false" bug_run bug_verify_stall
 assert_eq "20:user_decision:2" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a non-environment verify failure is repaired before the repeat stops it"

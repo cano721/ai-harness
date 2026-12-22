@@ -30,6 +30,9 @@ assert_eq "10:1" "$DRIVER_RC:$(grep -c '^inspect ' "$FAKE_LOG")" "resume without
 driver_tty_approve
 assert_eq "0:done:1:terminal" "$DRIVER_RC:$(run_state .status):$(run_state .attempts):$(run_state .approval.source)" "a terminal-approved repair goes through verify and re-review to done"
 # 리뷰 노드는 데이터 조회가 있는 변경에서 대량 조회의 "건수 상한 × 행 크기"를 근거로 적는다. 조회가 없는 변경(프론트 등)에는 적용하지 않는다. (#499)
+RR_ATTEMPTS="$(grep '^REVIEW_ATTEMPTS_RULE=' "$DRIVER" || fail "the runner has the attempt list")"
+RR_ATTEMPTS="${RR_ATTEMPTS#*=\"}"
+RR_ATTEMPTS="${RR_ATTEMPTS%\"}"
 for node in inspect re_review; do
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "row-count bound × row size" "$node checks bulk reads by row-count bound × row size"
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "skip it for changes without such data access" "$node skips the bulk read check without data access"
@@ -40,6 +43,10 @@ for node in inspect re_review; do
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "could not run" "$node records what it could not run"
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "Do not change git state" "$node is told not to change git state"
   assert_contains "$(<"$FAKE_LOG.$node.prompt")" "git show" "$node compares with the base without touching the working tree"
+  # 깨기 시도 유형 목록과, 결함 수정일 때의 원인 커밋 대조(#1325)
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "$RR_ATTEMPTS" "$node gets the attempt list"
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "Cause commit: only when the change under review fixes a defect" "$node compares the cause commit conditionally"
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" "git blame $(run_state .diff_base) -- <file>" "$node blames at the review base"
 done
 assert_eq "repair;re_review" "$(tail -n 2 "$FAKE_LOG" | cut -d' ' -f1 | paste -sd ';' -)" "every repair is followed by checks and re-review"
 assert_eq "fixed:2" "$(<"$DRIVER_REPO/feature.txt"):$(git -C "$DRIVER_REPO" rev-list --count HEAD)" "the repair stays uncommitted in the working tree"
