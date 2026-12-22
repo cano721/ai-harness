@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# 가짜 claude: 인자(claude.log)·프롬프트(prompt.<n>)·입력 폴더 사본(input.<n>)·cwd(cwd.<n>)를 $RA_STUB_DIR에 남기고 판정을 낸다.
+#   claude.mode  ok(기본) | exit | sleep | notjson | missing | unknown | noevidence | limit
+#   answer.jq    ok 답(변경 배열)에 거는 jq 식. 기본은 "모두 사용자에게 보이고 문제없음"
+set -u
+stub="${RA_STUB_DIR:-${HARNESS_METRICS_DIR:?}/stub}"
+mkdir -p "$stub"
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >>"$stub/claude.log"
+n="$(grep -c '' "$stub/claude.log")"
+cat >"$stub/prompt.$n"
+pwd >"$stub/cwd.$n"
+ls -A >"$stub/tree.$n"
+input=""
+while (($#)); do [[ "$1" != --add-dir ]] || input="${2:-}"; shift; done
+cp -R "$input" "$stub/input.$n"
+mode="$(cat "$stub/claude.mode" 2>/dev/null || echo ok)"
+answer="$(cat "$stub/answer.jq" 2>/dev/null || echo .)"
+case "$mode" in
+  exit) echo "boom" >&2; exit 3 ;;
+  sleep) sleep 30; exit 0 ;;
+  notjson) echo "릴리스해도 됩니다."; exit 0 ;;
+  limit) jq -cn '{type:"result", is_error:true, api_error_status:429, result:"limit"}'; exit 1 ;;
+  missing) answer='.[1:]' ;;
+  unknown) answer='map(.reasons = ["looks_risky"])' ;;
+  noevidence) answer='map(.evidence = [])' ;;
+esac
+jq -c --argjson extra '{}' "[.[] | {id, title: .subject, user_visible: true, reasons: [], summary: \"문제를 찾지 못했습니다.\", evidence: [{kind: \"file\", ref: \"app.txt\", note: \"바뀐 파일\"}]}] | $answer
+  | {type: \"result\", subtype: \"success\", is_error: false, total_cost_usd: 0.25, structured_output: {changes: .}}" "$input/commits.json"

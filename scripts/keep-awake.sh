@@ -103,7 +103,7 @@ count_runners() {
 # 무인 자동화가 켜져 있고 정기 실행(backfill LaunchAgent)이 등록돼 있으면 참.
 # 플래그 목록은 backfill-due.sh의 LLM 단계 판정식과 같게 유지한다 — 한쪽을 바꾸면 다른 쪽도 바꾼다.
 scheduled_active() {
-  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" || "${HM_ISSUE_AUTO:-0}" == "1" ]] || return 1
+  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" || "${HM_ISSUE_AUTO:-0}" == "1" || "${HM_RELEASE_AUTO:-0}" == "1" ]] || return 1
   [[ -f "$AGENTS_DIR/com.ai-harness.backfill.plist" ]]
 }
 

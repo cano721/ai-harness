@@ -27,6 +27,8 @@ GET  /api/issue-auto?t=...       이슈 감시: issue-auto.sh status·runs(상�
 POST /api/issue-auto/decide {t, run, decides:[{id, answer|text}], all_recommended?}  결정 답 검증 → issue-auto.sh answer 또는 driver resume(detached)
 POST /api/issue-auto/retry {t, key}  모니터링 소스 기록 키 검증 → issue-auto.sh retry <key>(결정 질문 없이 멈춘·실패한 기록을 다시 큐에)
 POST /api/issue-auto/configure {t, on?, actions?, daily_max?, concurrency?, budget?, authors?, merge?}  issue-auto.sh configure·개인 설정(무인 병합)
+GET  /api/release-auto?t=...     릴리스 판정(#1327): release-auto.sh status의 설정·최근 판정과 고를 수 있는 저장소. gh·claude를 부르지 않음
+POST /api/release-auto/configure {t, on?, repos?: {<project>: "judge"|"off"}}  release-auto.sh configure로만 개인 설정을 씀
 GET  /guide/changes?t=...        버전 바뀜 안내(#439): 확인한 버전 이후 CHANGELOG 절을 묶어서. 확인 상태가 없으면 현재 버전으로 기록
 POST /guide/changes/seen {t, to} 확인한 버전을 to(화면이 보여 준 버전)로 기록
 GET  /references?t=...           레퍼런스 보드 실행 기록 목록(주제·상태·만든 시각·탭별 개수·폴더 없음·고르기 가능)
@@ -108,6 +110,7 @@ import impact as himpact  # noqa: E402
 import issue_auto as hissue  # noqa: E402
 import prstate  # noqa: E402
 import references as hrefs  # noqa: E402
+import release_auto as hrelease  # noqa: E402
 import settings as hsettings  # noqa: E402
 import skills as hskills  # noqa: E402
 import resident as hresident  # noqa: E402
@@ -1503,6 +1506,7 @@ def impact_refresh(repo):
 
 AUTOFIX = hautofix.Store(DATA)
 ISSUE_AUTO = hissue.Store(DATA, hsettings.user_config, hsettings.write_user_config)
+RELEASE_AUTO = hrelease.Store()
 REFS = hrefs.Store(DATA)
 AGENDA = hagenda.Store(DATA)
 SKILLS = hskills.Store(DATA)
@@ -2914,6 +2918,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, autofix_state())
         if u.path == "/api/issue-auto":
             return self._send(200, ISSUE_AUTO.view())
+        if u.path == "/api/release-auto":
+            return self._send(200, RELEASE_AUTO.view())
         if u.path == "/guide":
             return self._send(200, hguide.state(launch=launch_state()))
         if u.path == "/guide/changes":
@@ -3169,6 +3175,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/issue-auto/configure":
             code, res = ISSUE_AUTO.configure({k: v for k, v in req.items() if k != "t"})
             log({"action": "issue_auto_configure", "keys": sorted(k for k in req if k != "t"), "ok": res["ok"], "message": res["message"]})
+            return self._send(code, res)
+        if path == "/api/release-auto/configure":
+            code, res = RELEASE_AUTO.configure({k: v for k, v in req.items() if k != "t"})
+            log({"action": "release_auto_configure", "keys": sorted(k for k in req if k != "t"), "ok": res["ok"], "message": res["message"]})
             return self._send(code, res)
         if path == "/guide/changes/seen":
             res = hchanges.confirm(req.get("to"), data=DATA)

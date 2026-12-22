@@ -4,7 +4,7 @@
 # 마지막 회차가 HM_AUTO_INTERVAL_MINUTES(기본 10분)보다 오래됐으면 저우선순위 worker가
 # 수집 레인(backfill, HM_COLLECT_INTERVAL_MINUTES 기본 60분마다)을 별도 lock의 자식으로 띄우고 기다리지 않은 채
 # 이슈 감시 큐(LLM 단계) → 자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신을 돈다(#1252). 수집이 이미 도는 중이면 그 회차의 수집만 건너뛴다.
-# worker lock을 놓은 뒤 이번 회차의 수집이 끝나기를 기다렸다가 sweep 레인(LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정)을
+# worker lock을 놓은 뒤 이번 회차의 수집이 끝나기를 기다렸다가 sweep 레인(LLM 단계: 정리 → 자동 harvest·sync sweep → 자동 버그 수정 → 릴리스 판정)을
 # 별도 lock으로 돈다 — 새로 회수된 세션이 필요한 단계라 같은 회차의 수집 뒤에 돈다. 다른 회차의 수집이 돌고 있었으면 그 회차가 sweep을 돈다.
 # 느린 수집·sweep이 같은 회차·다음 회차의 이슈 감시 큐를 막지 않는다(#1050). 레인이 아직 돌고 있으면 다음 회차는 레인만 건너뛴다.
 # LLM 단계는 사용자 활동과 상관없이 돈다(사용량 한도 직후엔 휴지). HM_IDLE_MINUTES를 두면 쉬는 동안만 돈다.
@@ -31,7 +31,7 @@ INTERVAL_MINUTES="$(hm_auto_interval_minutes)"
 (( INTERVAL_MINUTES > 0 )) || exit 0
 COLLECT_MINUTES="$(hm_collect_interval_minutes)"
 LOCK_DIR="$HM_DATA_DIR/.backfill-due.lock"
-# 정기 sweep 레인(정리·harvest·sync·autofix) lock. worker lock과 따로 둬 sweep이 길어도 다음 회차가 막히지 않는다(#1050).
+# 정기 sweep 레인(정리·harvest·sync·autofix·릴리스 판정) lock. worker lock과 따로 둬 sweep이 길어도 다음 회차가 막히지 않는다(#1050).
 SWEEP_LOCK_DIR="$HM_DATA_DIR/.backfill-sweep.lock"
 # 회차 시작 시각(epoch). 없으면(이전 버전) 마지막 backfill 시각으로 판정한다.
 TICK_FILE="$HM_DATA_DIR/.auto-tick-at"
@@ -101,7 +101,7 @@ if [[ "${1:-}" == "--worker" ]]; then
     collect_pid=$!
   fi
   llm_ready=0
-  if [[ "${HM_DIGEST:-0}" != "1" && "${HM_HARVEST_AUTO:-0}" != "1" && "${HM_SYNC_AUTO:-0}" != "1" && "${HM_AUTOFIX_AUTO:-0}" != "1" && "${HM_ISSUE_AUTO:-0}" != "1" ]]; then
+  if [[ "${HM_DIGEST:-0}" != "1" && "${HM_HARVEST_AUTO:-0}" != "1" && "${HM_SYNC_AUTO:-0}" != "1" && "${HM_AUTOFIX_AUTO:-0}" != "1" && "${HM_ISSUE_AUTO:-0}" != "1" && "${HM_RELEASE_AUTO:-0}" != "1" ]]; then
     schedule_log off
   elif llm_steps_ready; then
     schedule_log ran
@@ -134,13 +134,15 @@ if [[ "${1:-}" == "--worker" ]]; then
   fi
   (( llm_ready == 1 )) || exit 0
   (( collect_rc == 0 )) || exit 0
-  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" ]] || exit 0
+  [[ "${HM_DIGEST:-0}" == "1" || "${HM_HARVEST_AUTO:-0}" == "1" || "${HM_SYNC_AUTO:-0}" == "1" || "${HM_AUTOFIX_AUTO:-0}" == "1" || "${HM_RELEASE_AUTO:-0}" == "1" ]] || exit 0
   hm_acquire_lock "$SWEEP_LOCK_DIR" 1 || exit 0
   trap 'hm_release_lock "$SWEEP_LOCK_DIR"' EXIT
   [[ "${HM_DIGEST:-0}" == "1" ]] && { nice -n 10 "$DIR/digest.sh" run >/dev/null 2>&1 || true; }
   "$DIR/harvest-auto.sh" sweep >/dev/null 2>&1 || true
   # 모니터링 기반 자동 수정의 병합 뒤 재발 판정(LLM 없음). 수정 실행은 위 이슈 감시 큐가 한다(#1197).
   "$DIR/autofix-auto.sh" sweep >/dev/null 2>&1 || true
+  # 릴리스 판정(#1327, 판정과 기록만). 모델 호출이 길어도 worker lock을 쥐지 않는 이 레인이라 이슈 감시 큐를 막지 않는다.
+  [[ "${HM_RELEASE_AUTO:-0}" != "1" ]] || "$DIR/release-auto.sh" run >/dev/null 2>&1 || true
   exit 0
 fi
 

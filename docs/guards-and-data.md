@@ -68,6 +68,7 @@
 | 통계 rollup | `~/.ai-harness/rollups/` | 상세 보관 기간 후 transcript 경로와 교정 문구를 제거해 전환 |
 | harvest 큐·검토 이력 | `~/.ai-harness/harvest-queue/` | pending, 현재 batch, 완료 marker, `review-history.jsonl` |
 | 자동 수정 상태 | `~/.ai-harness/autofix/` | 시그니처별 진행 상태(PR·배포·관찰·재발)와 판정 기록. 무인 실행 기록은 이슈 감시 상태(`~/.ai-harness/issue-auto/`)에 `<project>#monitor:<signature>` 키로 있고, 노드 세션 권한 경계(guard)의 정의는 `scripts/autofix-guard.sh`다 |
+| 릴리스 판정 기록 | `~/.ai-harness/release-auto/` | `runs.jsonl`은 판정마다 시각·저장소·커밋·최신 태그·CI·판정·사유·변경별 근거·비용 한 줄(비밀값과 홈 경로를 가린 뒤, 결과가 같으면 늘지 않음), `backtest.jsonl`은 과거 릴리스 대조 결과. 모델에 넘긴 diff·PR·이슈 본문은 임시 폴더에만 두고 끝나면 지웁니다 |
 | 상태 | `~/.ai-harness/health.json`, `update-check.json` | 수집 건강 상태와 릴리스 확인 캐시만 기록 |
 
 상세 이벤트 삭제가 중단되면 원 marker를 유지해 다음 실행에서 재시도합니다. 같은 세션이 실제로 갱신되면 rollup 뒤에도 새 revision을 수집합니다. 프로젝트 ID는 `.ai-harness/harness.json`을 우선하고, 없으면 git origin/common-dir로 정규화해 worktree를 하나의 프로젝트로 묶습니다. 이미 삭제된 worktree는 Codex가 기록한 저장소 URL, 그다음 경로 규칙(`<repo>/feature-NJ-1`, `<repo>/NJ-1-설명` → `<repo>`)으로 판정하고, 한글 등 비ASCII 이름은 NFC로 맞춥니다. 규칙이 바뀌어 재추출된 세션은 이전 프로젝트 큐의 검토 상태를 그대로 가져갑니다.

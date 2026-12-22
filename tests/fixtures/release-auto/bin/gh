@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# 가짜 gh: 받은 인자를 $RA_STUB_DIR(기본 $HARNESS_METRICS_DIR/stub)/gh.log에 한 줄로 남기고 고정 응답을 낸다. 네트워크를 쓰지 않는다.
+#   ci.json     gh run list 응답(없으면 통과한 실행 하나) · ci.fail이 있으면 조회 실패
+#   refs.json   {"<번호>": <issueOrPullRequest 노드>} · refs.fail이 있으면 조회 실패
+#   prs.json    [번호...] 커밋마다 돌려줄 연결 PR(없으면 빈 목록)
+set -u
+stub="${RA_STUB_DIR:-${HARNESS_METRICS_DIR:?}/stub}"
+mkdir -p "$stub"
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >>"$stub/gh.log"
+case "${1:-} ${2:-}" in
+  "run list")
+    [[ ! -f "$stub/ci.fail" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
+    if [[ -f "$stub/ci.json" ]]; then cat "$stub/ci.json"
+    else echo '[{"status":"completed","conclusion":"success","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:10:00Z"}]'; fi ;;
+  "api graphql")
+    [[ ! -f "$stub/refs.fail" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
+    [[ -f "$stub/refs.json" ]] || echo '{}' >"$stub/refs.json"
+    [[ -f "$stub/prs.json" ]] || echo '[]' >"$stub/prs.json"
+    jq -cn --arg q "$*" --slurpfile refs "$stub/refs.json" --slurpfile prs "$stub/prs.json" '
+      ([$q | scan("n([0-9]+): issueOrPullRequest") | .[0]] | map({key: ("n" + .), value: ($refs[0][.] // null)}) | from_entries) as $n
+      | ([$q | scan("c([0-9]+): object") | .[0]] | map({key: ("c" + .), value: {associatedPullRequests: {nodes: [$prs[0][] | {number: ., baseRefName: "develop"}]}}}) | from_entries) as $c
+      | {data: {repository: ({nameWithOwner: "acme/svc"} + $n + $c)}}
+        + (if any($n[]; . == null) then {errors: [{type: "NOT_FOUND"}]} else {} end)' | tee "$stub/last-response.json"
+    ! jq -e 'has("errors")' "$stub/last-response.json" >/dev/null || exit 1 ;;
+  *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
+esac

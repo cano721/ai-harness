@@ -10,7 +10,7 @@
 
 | 시점 | hook | 하는 일 | 하지 않는 일 |
 |---|---|---|---|
-| 응답이 끝날 때마다 | `Stop` → `scripts/tick.sh` → `scripts/backfill-due.sh` | 마지막 회차가 10분(`HM_AUTO_INTERVAL_MINUTES`) 넘었는지만 확인(수 ms). 넘었으면 세션과 분리된 저우선순위 작업으로 backfill(수집, `HM_COLLECT_INTERVAL_MINUTES` 기본 60분마다)을 별도 레인으로 띄우고, 수집을 기다리지 않고 이슈 감시·자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신, 같은 회차의 수집이 끝난 뒤 LLM 정리·자동 harvest sweep·자동 수정 | 세션을 막는 작업 |
+| 응답이 끝날 때마다 | `Stop` → `scripts/tick.sh` → `scripts/backfill-due.sh` | 마지막 회차가 10분(`HM_AUTO_INTERVAL_MINUTES`) 넘었는지만 확인(수 ms). 넘었으면 세션과 분리된 저우선순위 작업으로 backfill(수집, `HM_COLLECT_INTERVAL_MINUTES` 기본 60분마다)을 별도 레인으로 띄우고, 수집을 기다리지 않고 이슈 감시·자동 병합·이슈 PR 동기화 → 릴리스 정보 갱신, 같은 회차의 수집이 끝난 뒤 LLM 정리·자동 harvest sweep·자동 수정·릴리스 판정 | 세션을 막는 작업 |
 | 세션 시작 | `SessionStart` → `scripts/session-start.sh` | 캐시된 릴리스 정보로 analysis batch·새 버전·버전 스큐·저장소 하네스 버전 차이·자동 적용 내역·자동 수정 런의 승인·결정 대기를 알림 (네트워크 조회 없음). 같은 저장소의 미완료 러너 실행을 모델 컨텍스트에 한 줄로 알림. 같은 `backfill-due.sh` 확인 | `/harvest` 실행, 플러그인 설치·업데이트 |
 
 세션 시작 hook은 이어갈 러너 실행도 알립니다(#165). 세션의 cwd 저장소와 같은 저장소의 실행 — `state.json`의 `git_common_dir`이 같거나, `origin`이 비어 있지 않고 같거나, 두 값이 모두 없는 옛 실행이면 `repo`가 지금 체크아웃 경로와 같은 실행(식별자가 있는 실행은 `repo`를 보지 않습니다) — 중 끝나지 않았고 마지막 활동(`history`의 마지막 시각, 없으면 `started_at`)이 7일 안인 것을 고릅니다. 끝난 실행은 러너가 exit 0으로 끝내는 `done`·`fix_list`와 보드가 완료로 묶는 `abandoned`이고 알리지 않습니다. `waiting_approval`·`waiting_decision`·`stopped`·`incomplete`·`user_decision`·`invariant_violation` 등 사람이 확인하고 이어야 하는 멈춤은 알립니다. issue-auto 무인 실행(`policy.unattended`)은 같은 저장소여도 이슈 큐가 이어 가므로 알리지 않습니다. 현재 브랜치와 같은 `branch`의 실행이 먼저, 그다음 최근 활동 순으로 하나만 `ai-harness 미완료 러너 실행: run … · node … · status … · 남은 finding N개 · 이어가기: bash .ai-harness/workflows/workflow-driver.sh resume --run … --repo … --workflow …` 한 줄로 냅니다. `running`인데 기록된 러너 프로세스가 살아 있으면(`ps`와 같은 pid·시작 시각 판정) 이어가기 대신 `실행 중 — 끝날 때까지 기다리기: … wait --run …`을, 러너가 없으면 `status stale`로 바꿔 `resume`을 안내합니다. 이 줄은 사용자 알림(`systemMessage`)이 아니라 모델 컨텍스트(`hookSpecificOutput.additionalContext`)로 가서, 원본 체크아웃에서 연 새 세션이 다른 worktree에서 시작한 실행을 이어 갈 수 있습니다. 그 worktree가 지워졌으면 줄 끝에 `(worktree 경로 없음)`을 붙입니다. 실행 상태는 `HM_FEATURE_RUNS_DIR`(기본 `~/.ai-harness/runs`) 아래를 jq 한 번으로 훑고, 무인 세션(`HM_INTERNAL_SESSION=1`)·git 저장소 밖·실행이 없을 때는 아무것도 내지 않습니다.
@@ -323,6 +323,57 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 - **로그인 만료 인증 대기(#1131)**: 런이 로그인 만료(`auth_expired`)로 끝나고 유효한 다른 계정이 없으면 `state.json` 최상위에 `auth_wait`(`since`·`home`·`notified_session`·`checked_tick`)를 남기고 큐 전체가 인증 대기에 듭니다(`auth_wait_started` 기록, 칸이 여럿이어도 한 번). 대기 중인 회차는 LLM 없는 동기화·후보 판정·결정 답 코멘트 수집만 하고 LLM 런(새 실행·끊긴 런 이어 가기·결정 답 resume·이어 실행·보드 결정 답)은 띄우지 않으며 `skipped`(`reason:"auth_expired"`)를 회차당 한 번 남깁니다. 회차마다 대기 계정 폴더를 `CLAUDE_CONFIG_DIR`로 주고 `claude auth status`를 한 번 실행해(종료 코드 0이고 `loggedIn`이 false가 아니면 성공) 성공하면 대기를 지우고 `auth_recovered`를 남긴 뒤 그 회차부터 띄웁니다. 계정 자동 전환이 켜져 있으면(`account-switch.json`의 `enabled`) 만료 때 `account_switch.py homes`(묶음 고정 규칙이 있으면 `--pin-path <원본 저장소>`)에서 재로그인이 필요 없는 다른 계정을 골라 대기 없이 기록에 `account_home`을 남기고 다음 실행을 `CLAUDE_CONFIG_DIR=<그 계정>`으로 띄웁니다(호스트의 계정 선택은 바꾸지 않음). 대기 중 확인도 같은 목록에서 유효한 계정이 생기면 풉니다. 대기에 들어가면 보드의 로그인 만료 카드 "멈춘 대상"에 이슈 감시가 보이고(대기가 풀리면 내려감), 세션 시작 안내(`issue-auto.sh notify`)가 같은 대기에 한 번만 알립니다. `status`는 `auth_wait`를 냅니다
 - **상태 보기**: `/ai-harness:issue status|runs`, `scripts/issue-auto.sh status|runs|candidates`(candidates는 라벨·커서·코멘트를 쓰지 않는 미리보기). `status`는 저장소마다 적용 중인 라벨 설정(`sources[]`: 제외·우선순위·실효 상태 라벨 매핑 8개, 또는 `error`)과 대기열 항목의 `priority_label`·`waiting_on`·`wait_reason`(겹침 미루기면 `overlap:<run_id>`), 겹침 기아 카운터 `overlap_wait`, 관문의 독립 리뷰가 사용량 한도로 기다리는 PR의 `merging[].review_wait`(`reason:"usage_limit"`·`since`·`resets_at`, 리셋 시각을 모르면 null)를, `candidates`는 저장소마다 판정 줄 앞에 `{project, settings}` 한 줄을 냅니다. 보드 '이슈 감시' 구역도 같은 값을 읽기 전용으로 보입니다. 기록은 `~/.ai-harness/issue-auto/`(`state.json`, `runs.jsonl`, 실행 로그).
 
+
+<a id="release-auto"></a>
+
+## 릴리스 판정 (opt-in)
+
+태그 방식으로 릴리스하는 저장소의 미릴리스 변경을 **지금 내보내도 되는지** 판정해 근거와 함께 기록합니다. 판정과 기록까지만 합니다 — 릴리스 러너를 시작하지 않고 브랜치·PR·태그·이슈를 만들거나 고치지 않습니다.
+
+```bash
+scripts/release-auto.sh configure --on --repo <project_id>=judge   # 켜기 (끄기: --off, 저장소만 빼기: --repo <id>=off)
+scripts/release-auto.sh status                                     # 설정과 저장소별 최근 판정
+scripts/release-auto.sh judge --project <project_id> [--force]     # 지금 한 번 판정
+```
+
+`HM_RELEASE_AUTO=1`과 `HM_RELEASE_AUTO_REPOS="<project_id>=judge,…"`가 모두 있어야 돕니다. [Harness Board](board.md#board)의 하네스 설정이나 `/ai-harness:setup`에서도 켤 수 있습니다. manifest `release_policy.flow`가 `tag`가 아닌 저장소는 건너뜁니다. 단계 값 `release`(판정 뒤 릴리스 시작)는 아직 없어 안내를 남기고 `judge`로 다루고, 그 밖의 값은 안내를 남기고 건너뜁니다. 끄면 다음 회차부터 돌지 않습니다.
+
+**언제·어디서 읽나**: 정기 실행의 마지막 레인(정리 → 자동 harvest·sync → 자동 수정 다음)에서 돌아 이슈 감시 큐를 막지 않습니다. 사용자 저장소에는 `git fetch`도 하지 않고, 임시 clone에서만 `release_policy.source`(기본 `develop`)와 태그를 받은 뒤 지웁니다. 구간은 최신 버전 태그(pre-release 제외)와 `source`의 merge-base부터 `source`까지입니다. 그래서 릴리스 뒤 `main` → `develop` 동기화를 아직 하지 않아 이미 나간 조각이 남아 있어도 미릴리스로 세지 않습니다.
+
+**스크립트가 정하는 것** — 모델이 뒤집지 못합니다.
+
+| 관측 | 판정 | 모델 호출 |
+|---|---|---|
+| 태그 뒤 변경 없음 | 보류 | 안 함 |
+| `source` 커밋의 CI 실패·진행 중 | 보류 | 안 함(CI 상태가 바뀌면 다시 판정) |
+| CHANGELOG 조각을 쓰는 저장소인데 새 조각 없음 | 보류 | 안 함 |
+| CI를 읽지 못함(GitHub이 아닌 호스트 포함), 관련 PR·이슈를 읽지 못함, 릴리스 태그 없음 | 최소 사람 확인 | 안 함(다음 회차에 다시 읽음) |
+| CI 실행 기록 없음 | 최소 사람 확인 | 함 |
+| `### 업데이트 후 해야 할 일`이 있음 | 최소 사람 확인 | 함 |
+
+**모델이 보는 것**: 읽기 도구만 있는 `claude` 세션이 판정 대상 커밋의 파일과 변경별 diff, 새 조각, 관련 PR·이슈의 본문·댓글을 읽고 변경마다 사유와 근거(파일·PR·이슈)를 냅니다. PR·이슈 글은 데이터로만 다루고, 열림·닫힘 상태는 넘기지 않습니다.
+
+| 모델이 찾은 사유 | 판정 |
+|---|---|
+| 고쳐지지 않은 결함, 덜 끝난 채 드러난 기능 | 보류 |
+| 모든 변경이 사용자에게 보이지 않음 | 보류 |
+| 기존 흐름을 막음, 데이터 삭제 범위 확대, 주 버전 변경, 근거 모호 | 사람 확인 |
+| 모델 실패(시간 제한·오류·틀린 형식·빠진 변경·근거 없음) | 사람 확인과 실패 이유 |
+
+전체 판정은 스크립트가 보류(`hold`) > 사람 확인(`needs_human`) > 릴리스 가능(`ship`) 순으로 합칩니다. 조각에 `### 동작 변경`이 있다는 것만으로는 사유가 되지 않습니다.
+
+**다시 부르지 않는 규칙**: 같은 저장소에서 `source` 커밋과 CI 상태가 같으면 모델을 한 번만 부릅니다. 앞선 호출이 실패했어도, 그 사이 다른 CI 상태를 거쳤어도 앞선 답을 다시 씁니다. 결과가 같으면 기록도 늘지 않습니다. 다시 부르려면 `judge --force`를 쓰세요. 사용량 한도 휴지 중이면 부르지도 기록하지도 않고 다음 회차로 넘깁니다.
+
+**기록**: `~/.ai-harness/release-auto/runs.jsonl`([데이터 위치](guards-and-data.md)). 보드에서는 작업 현황 > 하네스 동작 탭의 "릴리스 판정" 구역에 보입니다.
+
+**지난 릴리스와 견주기**: `backtest`는 지난 릴리스 구간을 그 시점의 정보로 판정해 표 한 줄씩 내고 `backtest.jsonl`에 남깁니다. 위 설정과 무관하게 부를 때만 돌며, 릴리스마다 모델 비용이 듭니다.
+
+```bash
+scripts/release-auto.sh backtest --project <project_id> --last 8          # 최근 8개. 특정 버전은 --tag v1.2.0 (여러 번)
+scripts/release-auto.sh backtest --project <project_id> --tag v1.2.0 --source-sha <sha>
+```
+
+구간의 끝은 CHANGELOG 조각을 지운 릴리스 커밋의 부모이고, 기준 시각은 그 릴리스 커밋의 시각입니다. 그 뒤에 만들거나 고친 PR·이슈·댓글은 입력에서 빼고, 그때 끝나지 않은 CI는 진행 중으로 봅니다. 릴리스 커밋을 하나로 정하지 못하면 추측하지 않고 `--source-sha`를 요구합니다. 비교를 위해 CI가 실패·진행 중이어도 모델 판정을 함께 받지만 최종 판정 규칙은 같습니다. 이 저장소에 돌린 결과는 [릴리스 판정 과거 대조](design/release-readiness-backtest.md)에 있습니다.
 
 <a id="approval-auto-gates"></a>
 

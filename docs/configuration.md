@@ -107,6 +107,8 @@ HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 �
 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미배정 cancelled job(+그 때문에 실패한 집계 job)뿐일 때(환경 미배정) 코드 실패 상한과 따로 다시 돌리는 병합 커밋당 최대 횟수. 그 뒤에도 같으면 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체한다
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
+HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. 새 변경마다 LLM 비용
+HM_RELEASE_AUTO_REPOS=           # 릴리스 판정 대상(<project_id>=judge, 쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음. release는 아직 judge로 다루고, 모르는 값은 건너뜀. 태그 방식(release_policy.flow=tag) 저장소만
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365
@@ -158,7 +160,7 @@ bash <plugin>/scripts/setup.sh keep-awake remove    # 제거
 
 - **왜 pmset인가**: `caffeinate`는 열린 덮개에서의 유휴 잠자기만 막고, 덮개를 닫을 때의 잠자기(외부 모니터 없이)는 막지 못합니다. 이것은 root 권한이 필요한 `pmset -a disablesleep 1`로만 막을 수 있습니다.
 - **허용 범위**: `install`이 `/etc/sudoers.d/ai-harness-keep-awake`에 `/usr/bin/pmset -a disablesleep 0`과 `/usr/bin/pmset -a disablesleep 1` 두 명령만 비밀번호 없이 허용하는 규칙을 둡니다. `visudo -cf`로 먼저 검증하고 통과할 때만 0440 root:wheel로 설치합니다. 첫 줄 `# ai-harness:managed keep-awake`가 표식이며, 표식 없는 같은 이름 파일은 건드리지 않습니다.
-- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`을 겁니다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent `com.ai-harness.backfill`이 등록돼 있으면 유지합니다 — 자동화의 새 러너는 이 정기 실행이 띄우므로, 잠들면 덮개를 열 때까지 자동화가 멈추기 때문입니다. 둘 다 아니면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다. `status` JSON의 `runners`는 살아 있는 러너 수, `scheduled`는 자동화 유지 조건(설정 켬 + 정기 실행 등록)이 맞는지를 보입니다.
+- **동작**: LaunchAgent `com.ai-harness.keep-awake`가 60초마다(그리고 로그인 때) 살아 있는 러너(`~/.ai-harness/runs`의 `running` 상태이고 프로세스가 살아 있는 실행)를 셉니다. 하나라도 있으면 `disablesleep 1`을 겁니다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_RELEASE_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent `com.ai-harness.backfill`이 등록돼 있으면 유지합니다 — 자동화의 새 러너는 이 정기 실행이 띄우므로, 잠들면 덮개를 열 때까지 자동화가 멈추기 때문입니다. 둘 다 아니면 `0`으로 되돌립니다. 반영은 최대 60초 늦습니다. `status` JSON의 `runners`는 살아 있는 러너 수, `scheduled`는 자동화 유지 조건(설정 켬 + 정기 실행 등록)이 맞는지를 보입니다.
 - **안전장치**: 배터리가 `HM_KEEP_AWAKE_MIN_BATTERY`(기본 20) % 미만이거나(전원 연결 여부와 무관, 배터리가 없으면 검사하지 않음) `pmset -g therm`에 과열 경고가 기록되면 러너가 돌거나 자동화가 켜져 있어도 되돌리고 다시 켜지 않습니다. ai-harness가 켠 경우에만 `~/.ai-harness/keep-awake/owner.json`에 기록하고 그 기록이 있을 때만 끕니다 — 다른 도구(Amphetamine 등)가 켠 설정은 건드리지 않습니다. 재부팅이나 감시 중단 뒤 로그인하면 남은 기록과 설정을 정리하고, 그때도 러너나 자동화로 유지할 이유가 있으면 새 부팅 기준으로 다시 기록하고 겁니다.
 - **로그**: 되돌린 이유는 `~/.ai-harness/keep-awake/log`에 `<시각> release reason=idle|battery|thermal|orphan` 줄로 남습니다(`idle`은 러너도 자동화 유지 조건도 없을 때, `orphan`은 이전 부팅의 기록을 정리했을 때). sudo가 비밀번호를 요구해 실패하면 `sudo-denied` 줄을 남기고 넘어갑니다(러너를 방해하지 않음). LaunchAgent 출력은 `~/.ai-harness/logs/launchd-keep-awake.log`.
 - **제거**: `setup.sh keep-awake remove`가 켜 둔 설정을 되돌리고 LaunchAgent와 표식 있는 sudoers 조각을 지웁니다.
