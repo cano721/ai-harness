@@ -19,10 +19,10 @@ ra_new() { # 이름 — 새 저장소 사본과 빈 데이터 폴더. RA_REPO·R
   mkdir -p "$RA_DATA" "$RA_STUB" "$d/home" "$d/tmp"
   RA_ENV=(HM_RELEASE_AUTO=1 HM_RELEASE_AUTO_REPOS=acme=judge)
 }
-ra() { # 하위 명령... → RA_RC, RA_OUT(stdout+stderr)
+ra() { # 하위 명령... → RA_RC, RA_OUT(stdout+stderr). 모델 호출 간격은 RA_ENV로 주지 않으면 0(제한 없음)
   RA_RC=0
   RA_OUT="$(env HOME="$RA_DIR/home" TMPDIR="$RA_DIR/tmp" PATH="$RA_FX/bin:$PATH" HARNESS_METRICS_DIR="$RA_DATA" RA_STUB_DIR="$RA_STUB" \
-    HM_RELEASE_AUTO_REPOS_CMD="cat $RA_DIR/repos.jsonl" ${RA_ENV[@]+"${RA_ENV[@]}"} bash "$ROOT/scripts/release-auto.sh" "$@" 2>&1)" || RA_RC=$?
+    HM_RELEASE_AUTO_REPOS_CMD="cat $RA_DIR/repos.jsonl" HM_RELEASE_AUTO_INTERVAL_HOURS=0 ${RA_ENV[@]+"${RA_ENV[@]}"} bash "$ROOT/scripts/release-auto.sh" "$@" 2>&1)" || RA_RC=$?
 }
 lines() { if [[ -f "$1" ]]; then grep -c '' "$1" || true; else echo 0; fi; }
 last() { tail -n 1 "$RA_RUNS" | jq -r "$1"; } # jq 식 → 마지막 판정의 값

@@ -108,7 +108,9 @@ class Store:
         if not isinstance(st, dict):
             return {"ok": False, "message": "릴리스 판정 기록을 읽지 못했습니다. " + (_last_line(err) or "잠시 뒤 다시 불러오세요.")}
         available, loading = self._repos()
-        runs = [_record(r) for r in _dicts(st.get("runs"))][-RUNS_LIMIT:]
+        runs = [_record(r) for r in _dicts(st.get("runs"))]
+        last = {r["project"]: i for i, r in enumerate(runs)}  # 기록이 많은 저장소가 다른 저장소의 마지막 판정을 밀어내지 않게
+        runs = [r for i, r in enumerate(runs) if i >= len(runs) - RUNS_LIMIT or last[r["project"]] == i]
         runs.reverse()
         return {"ok": True, "on": st.get("on") is True, "repos": st.get("repos") if isinstance(st.get("repos"), dict) else {},
                 "available": available, "available_loading": loading, "runs": runs}

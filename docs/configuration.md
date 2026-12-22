@@ -109,6 +109,7 @@ HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미�
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
 HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. 새 변경마다 LLM 비용
 HM_RELEASE_AUTO_REPOS=           # 릴리스 판정 대상(<project_id>=judge, 쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음. release는 아직 judge로 다루고, 모르는 값은 건너뜀. 태그 방식(release_policy.flow=tag) 저장소만
+HM_RELEASE_AUTO_INTERVAL_HOURS=24  # 정기 판정이 저장소마다 모델을 다시 부르기까지 두는 시간. 그동안 새 커밋은 보류(검토 대기)로 남음. 0이면 제한 없음. 직접 부른 judge에는 적용하지 않음
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
 HM_EVENT_RETENTION_DAYS=180      # 0이면 일반 이벤트 자동 정리 비활성화
 HM_SIGNAL_EVENT_RETENTION_DAYS=365

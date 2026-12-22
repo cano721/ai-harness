@@ -254,6 +254,7 @@ $ROOT/scripts/setup.sh team list
 | `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
 | `HM_RELEASE_AUTO` | `0` | 정기 실행이 고른 저장소의 미릴리스 변경과 CI를 보고 지금 릴리스해도 되는지(보류·사람 확인·릴리스 가능) 판정해 근거와 함께 기록한다. 판정만 하고 릴리스를 시작하거나 PR·태그·이슈를 만들지 않는다 (LLM 비용 발생). `HM_RELEASE_AUTO_REPOS`와 함께 쓴다 |
 | `HM_RELEASE_AUTO_REPOS` | 없음 | 판정할 저장소 `<project_id>=judge`(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않는다. manifest `release_policy.flow`가 `tag`인 저장소만 대상이다 |
+| `HM_RELEASE_AUTO_INTERVAL_HOURS` | `24` | 정기 판정이 저장소마다 모델을 다시 부르기까지 두는 시간. 그동안 들어온 커밋은 보류로 남긴다. `0`이면 새 커밋마다 부른다 |
 | `HM_DB_SCAN_GUARD` | `0` | 스키마 조건 없는 information_schema 조회를 Bash 실행 전에 막는다 |
 
 자세한 동작은 해당 docs 문서(`docs/automation.md`의 자동 harvest·자동 sync·자동 병합 절, `docs/guards-and-data.md`의 DB 스캔 가드 절)를 가리킨다. 백그라운드 실행 옵션은 draft PR까지만 하고, 병합은 자동 병합 옵션을 켠 경우에만 한다는 점을 함께 알린다.

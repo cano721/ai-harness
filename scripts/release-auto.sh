@@ -9,6 +9,7 @@
 # - 스크립트 판정: 변경·CI·조각·'업데이트 후 해야 할 일'은 여기서 정하고 모델이 뒤집지 못한다. 결과가 이미 정해졌으면 모델을 부르지 않는다.
 # - 모델 판정: 읽기 전용 세션이 커밋마다 사유 코드와 근거만 낸다. 전체 판정은 여기서 hold > needs_human > ship 순으로 계산한다.
 #   모델 실패·틀린 형식은 ship이 되지 않는다. 같은 source SHA·CI 상태로는 다시 부르지 않는다(judge --force만 예외).
+#   정기 실행(run)은 저장소마다 HM_RELEASE_AUTO_INTERVAL_HOURS(기본 24, 0은 제한 없음)에 한 번만 부르고, 그동안 새 커밋은 hold(model_deferred)로 남긴다.
 # - 기록: $HM_DATA_DIR/release-auto/runs.jsonl. 과거 대조(backtest)는 backtest.jsonl에 따로 둔다.
 # 테스트 이음매: HM_RELEASE_AUTO_REPOS_CMD(저장소 목록 명령, 기본 sync-auto.sh repos)·HM_RELEASE_AUTO_TIMEOUT_SEC(모델 시간 제한, 기본 1800).
 set -uo pipefail
@@ -23,6 +24,8 @@ LOCK_DIR="$RA_DIR/running.lock"
 ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 REFS_MAX=80   # 한 구간에서 읽는 PR·이슈 상한
 TIMEOUT_SEC="$(hm_dec "${HM_RELEASE_AUTO_TIMEOUT_SEC:-}")"; TIMEOUT_SEC="${TIMEOUT_SEC:-1800}"
+INTERVAL_HOURS="$(hm_dec "${HM_RELEASE_AUTO_INTERVAL_HOURS:-}")"; INTERVAL_HOURS="${INTERVAL_HOURS:-24}"
+SCHEDULED=0   # 1이면 정기 실행: 저장소마다 INTERVAL_HOURS에 한 번만 모델을 부른다
 export GH_PROMPT_DISABLED=1
 
 usage() {
@@ -124,7 +127,12 @@ W="" BASE="" COMMITS=0 FRAGMENTS=0 USES_FRAGMENTS=0 USER_ACTION=0
 range_facts() { # tag sha → W/shas·W/fragments/ 와 위 전역값. merge-base가 없으면 1
   local f="" n=0
   BASE="$(git -C "$CLONE" merge-base "$1^{commit}" "$2" 2>/dev/null)" || return 1
-  git -C "$CLONE" rev-list --no-merges --reverse "$BASE..$2" >"$W/shas" || return 1
+  # 병합 커밋은 어느 부모에도 없는 변경(충돌 해결 등)이 있을 때만 변경으로 센다.
+  git -C "$CLONE" rev-list --parents --reverse "$BASE..$2" >"$W/revs" || return 1
+  while read -r f n; do
+    [[ "$n" != *" "* ]] || [[ -n "$(git -C "$CLONE" show --cc --format= "$f")" ]] || continue
+    printf '%s\n' "$f"
+  done <"$W/revs" >"$W/shas"
   COMMITS="$(grep -c '' "$W/shas" || true)"
   FRAGMENTS=0 USES_FRAGMENTS=0 USER_ACTION=0
   mkdir -p "$W/in/fragments" "$W/in/diffs" "$W/in/refs"
@@ -201,16 +209,18 @@ collect_refs() { # source sha cutoff → W/in/refs/*.md, W/excluded.jsonl. GitHu
     out="$(gql "$GQL_HEAD$q}}")" || return 1
     jq -r --arg s "$1" '.data.repository[] | objects | .associatedPullRequests.nodes[]? | select(.baseRefName == $s) | "#\(.number)"' <<<"$out" >>"$W/nums"
   done <<<"$(xargs -n 30 <"$W/shas")"
-  tr -d '#' <"$W/nums" | grep -E '^[1-9][0-9]{0,8}$' | sort -un | head -n "$REFS_MAX" >"$W/round1" || true
+  tr -d '#' <"$W/nums" | grep -E '^[1-9][0-9]{0,8}$' | sort -un >"$W/round1.all" || true
+  head -n "$REFS_MAX" "$W/round1.all" >"$W/round1"
   fetch_refs "$W/round1" || return 1
   # 한 번 더: PR이 닫는 이슈와, 읽은 글을 언급한 이슈(병합 뒤 보고된 결함이 여기 있다)
   jq -r --arg c "$3" '.own as $own | .node | (.closingIssuesReferences.nodes[]?.number),
       (.crossrefs.nodes[]? | select($c == "" or .createdAt <= $c) | .source | select(.__typename == "Issue" and .repository.nameWithOwner == $own) | .number)' \
-    "$W/nodes.jsonl" | sort -un | grep -vxF -f "$W/round1" >"$W/round2" || true
-  total=$(( $(grep -c '' "$W/round1" || true) + $(grep -c '' "$W/round2" || true) ))
+    "$W/nodes.jsonl" | sort -un | grep -vxF -f "$W/round1.all" >"$W/round2" || true
+  total=$(( $(grep -c '' "$W/round1.all" || true) + $(grep -c '' "$W/round2" || true) ))
   if (( total > REFS_MAX )); then
-    jq -cn --argjson n "$((total - REFS_MAX))" '{ref: "관련 이슈 \($n)건", what: "over_limit"}' >>"$W/excluded.jsonl"
-    head -n "$(( REFS_MAX - $(grep -c '' "$W/round1" || true) ))" "$W/round2" >"$W/round2.cut" && mv "$W/round2.cut" "$W/round2"
+    jq -cn --argjson n "$((total - REFS_MAX))" '{ref: "관련 PR·이슈 \($n)건", what: "over_limit"}' >>"$W/excluded.jsonl"
+    # 남은 자리가 0일 수 있다 — BSD head는 -n 0을 거부한다
+    awk -v n="$(( REFS_MAX - $(grep -c '' "$W/round1" || true) ))" 'NR <= n' "$W/round2" >"$W/round2.cut" && mv "$W/round2.cut" "$W/round2"
   fi
   fetch_refs "$W/round2" || return 1
   # 기준 시각 뒤에 만들거나 고친 글은 빼고, 뺐다고 적는다. 제목은 그 시각의 제목으로 되돌린다.
@@ -250,9 +260,14 @@ write_inputs() { # sha → W/in/commits.json·commits.md·diffs/, W/tree(판정 
   : >"$W/commits.jsonl"
   while IFS= read -r sha; do
     id="${sha:0:12}"
-    git -C "$CLONE" show --no-renames --stat=200 -p --format= "$sha" >"$W/in/diffs/$id.patch" || return 1
     git -C "$CLONE" show -s --format=%b "$sha" >"$W/body"
-    git -C "$CLONE" -c core.quotePath=false show --no-renames --name-only --format= "$sha" >"$W/files"
+    if git -C "$CLONE" rev-parse --verify --quiet "$sha^2" >/dev/null; then
+      git -C "$CLONE" -c core.quotePath=false show --cc --format= "$sha" >"$W/in/diffs/$id.patch" || return 1
+      sed -n 's/^diff --cc //p' "$W/in/diffs/$id.patch" >"$W/files"
+    else
+      git -C "$CLONE" show --no-renames --stat=200 -p --format= "$sha" >"$W/in/diffs/$id.patch" || return 1
+      git -C "$CLONE" -c core.quotePath=false show --no-renames --name-only --format= "$sha" >"$W/files"
+    fi
     jq -cn --arg id "$id" --arg s "$(git -C "$CLONE" show -s --format=%s "$sha")" --rawfile b "$W/body" --rawfile f "$W/files" \
       '{id: $id, subject: $s, body: $b, files: ($f | split("\n") | map(select(. != "")))}' >>"$W/commits.jsonl"
   done <"$W/shas"
@@ -267,7 +282,7 @@ prompt_text() { # tag sha
 
 현재 폴더는 판정 대상 커밋의 파일입니다. 입력 폴더는 $W/in 입니다.
 - commits.md: 변경 목록(id, 제목, 메시지, 바뀐 파일). 먼저 끝까지 읽으세요.
-- diffs/<id>.patch: 변경별 diff
+- diffs/<id>.patch: 변경별 diff. 병합 커밋이면 병합하면서 새로 생긴 변경만 있습니다.
 - fragments/: 이 구간에 추가된 CHANGELOG 조각
 - refs/: 관련 PR·이슈의 본문과 댓글
 
@@ -384,6 +399,11 @@ script_judge() { # tag sha source cutoff keep_going(0|1) → SCRIPT_REASONS·CI.
   (( USER_ACTION == 0 )) || reason update_action needs_human
   (( $5 == 0 )) || GATE=0
 }
+over_limit() { jq -se 'any(.[]; .what == "over_limit")' >/dev/null; } # stdin(뺀 입력 목록) → 상한을 넘어 못 읽은 PR·이슈가 있으면 0
+model_waits() { # project → 정기 실행이고 마지막 모델 호출에서 INTERVAL_HOURS가 지나지 않았으면 0
+  (( SCHEDULED == 1 && INTERVAL_HOURS > 0 )) || return 1
+  records_of "$1" | jq -se --argjson h "$INTERVAL_HOURS" 'any(.[]; .model.called == true and ((.at | fromdate? // 0) > now - $h * 3600))' >/dev/null
+}
 build_record() { # project source sha tag extra(JSON) → 기록 한 줄(비밀값·홈 경로를 가린 뒤)
   [[ -f "$W/excluded.jsonl" ]] || : >"$W/excluded.jsonl"
   printf '%s\n' "$CHANGES" >"$W/changes.json"  # 변경이 많으면 인자 길이 한도(Linux 128KB)를 넘으므로 파일로 넘긴다
@@ -418,12 +438,16 @@ judge_repo() { # project repo manifest force(0|1) → 0 판정함·바뀐 것 �
     prior="$(records_of "$project" | jq -c --arg s "$sha" --arg c "$CI" 'select(.source_sha == $s and .ci == $c and .model.called == true)' | tail -n 1)"
     if [[ -n "$prior" && "$4" == 0 ]]; then
       reuse_model "$prior"
+      ! jq -c '.excluded[]?' <<<"$prior" | over_limit || reason refs_over_limit needs_human
+    elif model_waits "$project"; then
+      reason model_deferred hold
     elif ! collect_refs "$source" "$sha" ""; then
       reason refs_unavailable needs_human
     elif hm_in_usage_backoff "${HM_LLM_BACKOFF_HOURS:-5}" || hm_auth_expired_since "${HM_LLM_TICK_STARTED_AT:-}"; then
       note "$project: 사용량 한도나 로그인 만료로 쉬는 중이라 다음 회차에 판정합니다."
       return 1
     else
+      ! over_limit <"$W/excluded.jsonl" || reason refs_over_limit needs_human
       ask_model "$repo" "$tag" "$sha"
       [[ "$(jq -r '.called' <<<"$MODEL")" != true ]] || fresh=1
     fi
@@ -471,6 +495,7 @@ judge_all() { # [project] [force]
 command_run() {
   [[ $# -eq 0 ]] || usage
   [[ "${HM_RELEASE_AUTO:-0}" == 1 ]] || return 0
+  SCHEDULED=1
   judge_all
 }
 command_judge() {
@@ -496,8 +521,9 @@ command_status() {
   done
   (( available == 0 || json == 1 )) || usage
   map="$(stage_map)"
-  out="$(json_lines "$RUNS_FILE" | tail -n 200 | jq -nc --argjson map "$map" --argjson notes "$(stage_notes "$map")" --arg on "${HM_RELEASE_AUTO:-0}" \
-    '{on: ($on == "1"), repos: $map, notes: $notes, runs: [inputs | objects | select(.project | type == "string")]}')"
+  out="$(json_lines "$RUNS_FILE" | jq -nc --argjson map "$map" --argjson notes "$(stage_notes "$map")" --arg on "${HM_RELEASE_AUTO:-0}" \
+    '{on: ($on == "1"), repos: $map, notes: $notes, runs: ([inputs | objects | select(.project | type == "string")] | to_entries
+      | (length - 200) as $from | (group_by(.value.project) | map(last.key)) as $last | map(select(.key >= $from or (.key | IN($last[]))) | .value))}')"
   if (( available == 1 )); then
     out="$( { printf '%s\n' "$out"; repos_rows; } | jq -sc '.[0] + {available: ([.[1:][] | {project, tag_release: ((.manifest.release_policy | objects | .flow) == "tag")}] | sort_by(.project))}')"
   fi
@@ -562,12 +588,13 @@ backtest_one() { # project repo source prefix tag source_sha
   MODEL='{"status":"skipped","called":false}' CHANGES='[]'
   if (( COMMITS > 0 )); then
     collect_refs "$source" "$sha" "$cutoff" || { note "$tag: 관련 PR·이슈를 읽지 못했습니다."; return 1; }
+    ! over_limit <"$W/excluded.jsonl" || reason refs_over_limit needs_human
     ask_model "$2" "$prev" "$sha"
   fi
   rec="$(build_record "$project" "$source" "$sha" "$prev" "$(jq -cn --arg r "$tag" --arg c "$cutoff" '{release: $r, cutoff: $c}')")"
   if [[ -z "$rec" ]] || ! append "$BACKTEST_FILE" "$rec"; then note "$tag: 결과를 기록하지 못했습니다."; return 1; fi
   jq -r '. as $r | {passed: "통과", failed: "실패", pending: "진행 중", none: "기록 없음", unknown: "확인 못 함", not_checked: "보지 않음"} as $ci
-    | {no_changes: "변경 없음", ci_failed: "CI 실패", ci_pending: "CI 진행 중", ci_unknown: "CI 확인 못 함", ci_none: "CI 기록 없음", no_fragments: "조각 없음", no_tag: "구간 없음",
+    | {no_changes: "변경 없음", ci_failed: "CI 실패", ci_pending: "CI 진행 중", ci_unknown: "CI 확인 못 함", ci_none: "CI 기록 없음", no_fragments: "조각 없음", no_tag: "구간 없음", refs_over_limit: "읽지 못한 PR·이슈 있음",
        update_action: "업데이트 후 해야 할 일", model_failed: "모델 판정 실패", no_user_visible: "사용자에게 보이는 변화 없음", known_defect: "알려진 결함", incomplete_feature: "덜 끝난 기능",
        blocks_existing_workflow: "기존 흐름을 막음", expands_data_deletion: "데이터 삭제 확대", major: "주 버전 변경", ambiguous: "근거 모호"} as $why
     | [.reasons[] | .code as $c | $why[$c] + (if $c == "model_failed" then "(\($r.model.reason))" elif .by == "model" and $c != "no_user_visible" then "(" + ([$r.changes[] | select(.reasons | index($c)) | .id[0:8]] | join(", ")) + ")" else "" end)] as $w

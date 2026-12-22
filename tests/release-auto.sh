@@ -127,6 +127,63 @@ n="$(lines "$RA_RUNS")"; ra run
 assert_eq "4|$n" "$(models)|$(lines "$RA_RUNS")" "a usage pause leaves no call and no record"
 pass "release-auto asks the model once per commit and CI state"
 
+# 정기 실행은 저장소마다 간격(기본 24시간)에 한 번만 모델을 부른다. 미룬 커밋은 보류로 남고, 직접 부른 judge는 기다리지 않는다.
+ra_new interval
+RA_ENV+=(HM_RELEASE_AUTO_INTERVAL_HOURS=)
+ra run
+push_change app.txt six "feat: more (#22)" 22-d.md "새 기능"
+ra run; ra run
+assert_eq "hold|model_deferred|1|2" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))"')|$(models)|$(lines "$RA_RUNS")" "a new commit within a day waits without a model call ($RA_OUT)"
+assert_eq "$(git -C "$RA_REPO" rev-parse develop)" "$(last .source_sha)" "the waiting record names the new commit"
+jq -c '.at = (now - 90000 | todate)' "$RA_RUNS" >"$RA_DIR/r2" && mv "$RA_DIR/r2" "$RA_RUNS"
+ra run
+assert_eq "ship|2" "$(last .verdict)|$(models)" "a day later the waiting commit is judged"
+push_change app.txt seven "feat: again (#23)" 23-e.md "새 기능"
+ra judge --project acme
+assert_eq "ship|3" "$(last .verdict)|$(models)" "a judge asked by hand does not wait"
+push_change app.txt eight "feat: last (#24)" 24-f.md "새 기능"
+RA_ENV+=(HM_RELEASE_AUTO_INTERVAL_HOURS=0); ra run
+assert_eq "ship|4" "$(last .verdict)|$(models)" "an interval of 0 lifts the limit"
+pass "release-auto limits scheduled model calls per repository"
+
+# 모델에 다 넘기지 못한 구간은 릴리스 가능이 되지 않는다. 앞선 답을 다시 쓸 때도 같다.
+ra_new over
+push_change app.txt six "feat: many $(seq -f '#%g' -s ' ' 100 185)" 22-d.md "새 기능"
+ra run
+assert_eq "needs_human|refs_over_limit|1" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))"')|$(models)" "dropped references need a human ($RA_OUT)"
+assert_eq "관련 PR·이슈 7건" "$(last '.excluded[] | select(.what == "over_limit") | .ref')" "the record says how many were dropped"
+ci "$CI_RUN"; ra run; rm "$RA_STUB/ci.json"; ra run
+assert_eq "needs_human|refs_over_limit|1" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))"')|$(models)" "a reused answer keeps the reason"
+# 첫 단계가 상한을 꽉 채우면 언급한 이슈를 하나도 더 읽지 않는다.
+ra_new full
+push_change app.txt six "feat: many $(seq -f '#%g' -s ' ' 100 178)" 22-d.md "새 기능"
+jq -n '{"21": {__typename: "Issue", number: 21, title: "t", body: "b", createdAt: "2026-11-11T00:00:00Z", lastEditedAt: null, comments: {pageInfo: {hasNextPage: false}, nodes: []}, renames: {nodes: []},
+  crossrefs: {nodes: [{createdAt: "2026-11-11T00:00:00Z", source: {__typename: "Issue", number: 900, repository: {nameWithOwner: "acme/svc"}}}]}}}' >"$RA_STUB/refs.json"
+ra run
+assert_eq "needs_human|refs_over_limit" "$(last '"\(.verdict)|\([.reasons[].code] | join(","))"')" "a mention past the limit needs a human"
+grep -q 'n900: ' "$RA_STUB/gh.log" && fail "a dropped mention is not read"
+pass "release-auto never ships on references it did not read"
+
+# 병합 커밋에서만 생긴 변경도 모델이 본다. 그대로 합친 병합은 세지 않는다.
+ra_new merge
+git -C "$RA_REPO" checkout -q -b side develop~1
+echo side >"$RA_REPO/side.txt"; git -C "$RA_REPO" add -A; git -C "$RA_REPO" commit -q -m "feat: side (#25)"
+git -C "$RA_REPO" checkout -q develop
+git -C "$RA_REPO" merge -q --no-ff -m "Merge side" side; git -C "$RA_REPO" push -q origin develop
+ra run
+assert_eq "2" "$(last .commits)" "a clean merge is not a change of its own"
+git -C "$RA_REPO" checkout -q -b side2 develop~1
+echo side2 >"$RA_REPO/side2.txt"; git -C "$RA_REPO" add -A; git -C "$RA_REPO" commit -q -m "feat: side2 (#26)"
+git -C "$RA_REPO" checkout -q develop
+git -C "$RA_REPO" merge -q --no-ff --no-commit side2; echo evil >"$RA_REPO/evil.txt"; git -C "$RA_REPO" add -A
+git -C "$RA_REPO" commit -q -m "Merge side2"; git -C "$RA_REPO" push -q origin develop
+ra run
+id="$(git -C "$RA_REPO" rev-parse develop)"; id="${id:0:12}"
+assert_eq "4|true" "$(last "\"\(.commits)|\(any(.changes[]; .id == \"$id\"))\"")" "a merge with its own change is judged"
+assert_contains "$(cat "$RA_STUB/input.2/diffs/$id.patch")" "evil" "the merge's own change is handed over"
+assert_eq '["evil.txt"]' "$(jq -c --arg i "$id" '.[] | select(.id == $i) | .files' "$RA_STUB/input.2/commits.json")" "only the merge's own files are listed"
+pass "release-auto hands over changes made only in merge commits"
+
 # C9. 기록에 근거가 모두 있고, 사용자 저장소·원격·GitHub에 쓰지 않는다. 모델은 읽기 도구만 받고 데이터 파일을 따로 받는다.
 ra_new c9
 printf '%s\n' 'map(.summary = "token=abcdef1234567890 확인" | .evidence = [{kind: "file", ref: "app.txt", note: "x"}, {kind: "pr", ref: "#21", note: "y"}])' >"$RA_STUB/answer.jq"

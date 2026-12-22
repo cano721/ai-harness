@@ -60,6 +60,13 @@ assert_eq 0 "$(br_calls)" "viewing calls neither gh nor claude"
 assert_eq 3 "$(grep -c '' "$BR_RUNS")" "viewing leaves the records alone"
 pass "board release view reads settings and records only"
 
+# 한 저장소의 기록이 많아도 다른 저장소의 마지막 판정은 남는다.
+cp "$BR_RUNS" "$BR_T/runs.keep"
+jq -cn 'range(260) | {at:"2026-12-03T00:00:00Z", project:"busy", source_sha:("c" * 40), tag:"v1.0.0", ci:"passed", verdict:"ship", reasons:[], model:{status:"ok"}, changes:[]}' >>"$BR_RUNS"
+assert_eq "50|1|needs_human" "$(br_get | jq -r '"\([.runs[] | select(.project == "busy")] | length)|\([.runs[] | select(.project == "acme")] | length)|\(.runs[-1].verdict)"')" "a busy repository does not hide another's last verdict"
+mv "$BR_T/runs.keep" "$BR_RUNS"
+pass "board release view keeps the last verdict of every repository"
+
 # C11. 설정: 두 키만 바꾸고 바로 보인다. 토큰·Origin·값이 틀리면 거부하고 파일을 그대로 둔다.
 assert_eq 200 "$(br_post '{"on":false,"repos":{"acme":"off"}}')" "turning off is accepted ($(cat "$BR_T/resp"))"
 assert_eq "$(printf '# keep\nOTHER=x')" "$(cat "$BR_DATA/config")" "off removes only the two keys"
