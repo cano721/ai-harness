@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # workflow-driver 테스트용 가짜 codex. 프롬프트의 노드 이름과 FAKE_SCENARIO로 동작을 고른다.
+# FAKE_CODEX_ARGS_LOG가 있으면 호출마다 노드·인자를 JSON 한 줄로 남긴다(#1324 리뷰 노드 모델 검사).
 set -euo pipefail
 [[ "${1:-}" == exec ]] || exit 64
 shift
+all_args=("$@")
 dir="" sandbox="" out="" schema="" net="" adddir=""
 while (($#)); do
   case "$1" in
@@ -51,6 +53,10 @@ case "$prompt" in
   *"You are the story node"*) node=story ;;
   *) node=unknown ;;
 esac
+if [[ -n "${FAKE_CODEX_ARGS_LOG:-}" ]]; then
+  # 인자는 -로 시작하므로 jq --args 대신 NUL로 끊어 넘긴다.
+  printf '%s\0' "${all_args[@]}" | jq -Rsc --arg node "$node" '{node:$node, args:(split("\u0000")[:-1])}' >>"$FAKE_CODEX_ARGS_LOG"
+fi
 printf '%s %s schema=%s%s%s\n' "$node" "$sandbox" "${schema:+yes}" "${net:+ net=yes}" "${adddir:+ add-dir=yes}" >>"$FAKE_LOG"
 cd "$dir"
 # 노드 그룹 안에 남는 프로세스(#963): FAKE_LEFTOVER_NODE 노드는 출력을 닫은 셸을 같은 그룹에 남기고 끝난다. pid를 $FAKE_LOG.leftover.pid에 적는다.

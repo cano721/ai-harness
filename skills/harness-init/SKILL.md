@@ -141,7 +141,7 @@ AGENTS.md                    # 진입점 (아래 구성)
     explorer.md              # 탐색 전담 (read-only)
     developer.md             # 구현 전담 (write scope: 소스+빌드 설정)
     test-engineer.md         # 테스트 전담 (write scope: 테스트 디렉토리만. 테스트 정책 '없음'이면 생략)
-    reviewer.md              # 리뷰 전담 (read-only)
+    reviewer.md              # 리뷰 전담 (read-only). 러너 리뷰 노드(review·inspect·re_review)가 이 파일을 Read해 체크 항목을 적용하고, 모델·effort는 개인 설정 HM_REVIEW_MODEL_*·HM_REVIEW_EFFORT_*를 따른다(#1324)
     maintainer.md            # 규칙 문서·저장소 구조·도구 설정 전담 (write scope: 아래 §4 maintainer 규칙으로 실측해 채운다). 기획 저장소에도 만든다
     docs-updater.md          # docs 영향 분석·갱신 전담 (Mode A read-only / Mode B write scope: .ai-harness/docs/). `product_repo`가 있으면 사용자에게 보이는 규칙이 바뀔 때 정책 쪽 변경을 제안만 한다(§4 기획 저장소 연결)
   hooks/
