@@ -22,6 +22,8 @@ workspace 세션(조율 세션)이 멤버 코드 변경을 멤버 세션에 인�
 ## 인계 프롬프트
 
 - 이슈·범위·base 브랜치·이미 정한 결정·진행 방식을 담는다.
+- 화면 작업은 상태별 동선 표(상태, 보이는 것, 다음 행동)를 먼저 쓴다. 표가 없으면 빈 상태·실패·완료 뒤의 화면을 멤버 세션이 추측한다.
+- 공유 enum·계약에 값을 더하는 인계는 최신 base에서 소비처를 점검하는 일을 범위에 넣는다. 새 값을 모르는 소비처는 제공자 쪽 테스트에 드러나지 않는다.
 - 진행 방식의 **첫 지시**는 멤버 워크플로 파일(`.ai-harness/workflows/<name>.md`)을 Read 하고 그 그래프대로 진행하라는 것이다(예: "먼저 `.ai-harness/workflows/implement-feature.md` 를 Read 하고 그 그래프대로 진행한다"). 워크플로 이름만 적으면 범위·결정이 다 주어진 인계를 받은 멤버 세션이 할 일이 정해졌다고 보고 Preflight 의 워크플로 선택을 건너뛴다 — 본문·그래프를 읽지 않아 게이트·리뷰 루프가 빠진다.
 - 멤버에 러너가 있으면 러너 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start --workflow feature|bug-fix|review|investigate --request "<요청>"`)도 함께 적는다.
 - 실행 중인 러너를 멈추거나 기다리거나 이어 갈 때는 멤버의 `.ai-harness/workflows/runner-control.md`를 따르라고 적는다 — stop·wait 전에 그 파일을 Read한다.
@@ -102,6 +104,8 @@ workspace 세션(조율 세션)이 멤버 코드 변경을 멤버 세션에 인�
 ## 완료 판정
 
 인계 세션의 완료는 PR을 연 시점이 아니라 원격 PR CI 결과까지다(멤버 워크플로의 publish 이후 단계). 완료 신호·파일의 CI 상태가 미확인이면 사용자에게도 미확인으로 전한다.
+
+완료 보고를 받으면 PR 호스트 API로 대상 브랜치를 조회해 인계한 base와 대조한다(GitHub는 `gh pr view <PR> --json baseRefName`). 다르면 완료로 전하지 않고 멤버 세션에 대상 브랜치를 고치라고 보낸다. 조회할 수 없으면 대상 브랜치를 미확인으로 전한다.
 
 ## 병합된 worktree 정리
 
