@@ -458,9 +458,9 @@ $ROOT/scripts/workflow-contract.sh scan --root .
 
 ## 7. Workspace 모드 — 여러 독립 저장소가 한 폴더에 있을 때
 
-cwd가 git 저장소가 아니고 하위에 독립 git 저장소가 둘 이상이면 workspace다. 이 모드는 **라우팅 층만** 만든다 — 워크플로·페르소나·hook·settings는 만들지 않고, 멤버 저장소의 하네스는 한 바이트도 바꾸지 않는다. 모노레포(git 루트 하나)는 workspace가 아니라 단일 프로젝트다.
+cwd가 git 저장소가 아니고 하위에 독립 git 저장소가 둘 이상이면 workspace다. 이 모드는 **라우팅 층만** 만든다 — 워크플로·페르소나·hook·settings는 만들지 않고, 멤버 저장소의 하네스는 한 바이트도 바꾸지 않는다. 기획 멤버의 팀 스킬·명령을 가리키는 링크는 사용자가 고를 때만 더한다(7-3). 모노레포(git 루트 하나)는 workspace가 아니라 단일 프로젝트다.
 
-Claude Code는 시작 디렉토리의 `.claude/`를 로드하므로 workspace 세션은 그대로는 멤버의 슬래시 커맨드·페르소나·편집 가드를 쓰지 못한다. 멤버로 들어가는 방법은 셋이다(Claude Code 공식 문서 기준).
+Claude Code는 시작 디렉토리의 `.claude/`를 로드하므로 workspace 세션은 그대로는 멤버의 슬래시 커맨드·페르소나·편집 가드를 쓰지 못한다(연결한 기획 멤버의 스킬·명령은 예외 — 7-3). 멤버로 들어가는 방법은 셋이다(Claude Code 공식 문서 기준).
 
 | 방법 | 멤버 커맨드·스킬·페르소나 | 멤버 settings의 hook·권한 | 비고 |
 |---|---|---|---|
@@ -486,7 +486,7 @@ $ROOT/scripts/workspace-scan.sh scan --root . --fetch --depth 3  # 그룹 폴더
 
 멤버 표(경로·project_id·하네스 유무·테스트 정책·git 정책·also_paths)를 보이고, `persona_shadows`가 비어 있지 않으면 **멤버 페르소나와 같은 이름의 사용자 전역 페르소나(`~/.claude/agents/`)** 목록을 경고로 함께 보인다 — workspace 세션의 `subagent_type` 위임은 멤버 쓰기 범위가 아니라 전역 페르소나로 간다. 해소는 사용자 선택이다(전역 이름 변경, 또는 멤버 코드 위임은 멤버 세션·`/cd`에서만).
 
-그다음 AskUserQuestion으로 `workspace로 셋업` / `취소`를 받는다. workspace 수준 인터뷰는 **도구 통합**(Claude / Codex / 둘 다)과 **팀 규칙 원본**(2번 인터뷰 10번과 같은 질문 — `있음`이면 아래 write에 `--team-rules <source> [--team-rules-ref <ref>]`) 둘만 묻는다. 규모·테스트 정책·편집 가드는 멤버 각자의 것이므로 여기서 묻지 않는다.
+그다음 AskUserQuestion으로 `workspace로 셋업` / `취소`를 받는다. workspace 수준 인터뷰는 **도구 통합**(Claude / Codex / 둘 다)과 **팀 규칙 원본**(2번 인터뷰 10번과 같은 질문 — `있음`이면 아래 write에 `--team-rules <source> [--team-rules-ref <ref>]`) 둘만 묻는다. 규모·테스트 정책·편집 가드는 멤버 각자의 것이므로 여기서 묻지 않는다. 기획 멤버(`kind: product`)가 있고 Claude를 쓰는 workspace만 그 멤버의 팀 스킬·명령을 연결할지 7-3에서 더 묻는다.
 
 ### 7-3. 생성물
 
@@ -511,11 +511,28 @@ $ROOT/scripts/workspace-scan.sh write --root . --fetch --workspace-id <폴더명
 
 `managed_files`는 없다. AGENTS.md·CLAUDE.md·`delegation.md`는 보호 파일이고 관리 생성물이 없으므로 `harness-sync-state.sh`를 거치지 않는다. 계측은 workspace 세션을 `workspace_id`로 귀속한다(`project_id_for_cwd`가 `workspace.json`을 git 판정보다 먼저 본다). 멤버별 편집 귀속은 후속 버전에서 다룬다.
 
+#### 기획 멤버 연결
+
+기획 멤버의 팀 스킬·명령은 workspace 루트에서 연 Claude 세션에 보이지 않는다. 위 `write`로 매니페스트를 기록한 직후 계획을 본다. `plan`은 아무것도 쓰지 않는다.
+
+```bash
+$ROOT/scripts/workspace-link.sh plan --root .
+$ROOT/scripts/workspace-link.sh apply --root . --member <기획 멤버 경로> [--member <경로>]...
+```
+
+- `members`가 비면 이 소절을 건너뛰고 아무 말도 하지 않는다.
+- **링크** (Claude 또는 둘 다를 선택했을 때만): `items`를 스킬·명령 목록으로 보이고 AskUserQuestion으로 연결할지 묻는다. 기획 멤버가 여럿이면 연결할 멤버를 고르게 한다(multiSelect). 고른 멤버로만 `apply`한다. 고르지 않으면 `apply`를 돌리지 않는다.
+- 스크립트는 항목마다 상대 경로 심볼릭 링크를 만들고 이미 있는 파일·폴더·링크는 덮어쓰지 않는다. 링크를 손으로 만들거나 `ln -f`로 바꾸지 않는다.
+- `skipped`는 이유와 함께 알린다: `exists`(workspace에 같은 이름이 이미 있음), `name_conflict`(앞에 적은 멤버가 같은 이름을 씀), `parent_not_dir`(`.claude`나 그 아래 폴더가 링크이거나 폴더가 아님).
+- `failed`가 있으면(Windows 권한 등) 멈추지 않는다. `fallback`의 `claude --add-dir <기획 멤버>` 명령으로 workspace 루트에서 세션을 열라고 안내하고 다음 단계로 간다.
+- 링크는 멤버의 원본 체크아웃을 가리킨다. 스킬을 고치는 일은 그 저장소에서 한다. 멤버에 나중에 추가된 항목은 7-6 동기화가 제안한다.
+- **공통 규칙 문서**: `rules`는 `.ai-harness/docs/workspace-rules.md`를 둔 기획 멤버만 담는다. `claude_md`가 `present`가 아니면 workspace `CLAUDE.md`에 `import_line`(`@<기획 멤버>/.ai-harness/docs/workspace-rules.md`) 한 줄을, `agents_md`가 `present`가 아니면 `AGENTS.md`에 "작업 전 `<기획 멤버>/.ai-harness/docs/workspace-rules.md`를 Read한다"는 포인터를 제안한다. 포인터는 import를 지원하지 않는 도구를 위한 것이다. Codex 전용 workspace는 `CLAUDE.md`가 없으므로 포인터만 제안한다. 승인받은 것만 쓰고, 문서 본문은 복사하지 않는다. `rules`가 비면 제안하지 않는다.
+
 ### 7-4. AGENTS.md 구성
 
 - **첫 줄 안내**: 위 진입 방법 표와 쓰임새(훑어보기·교차 조율·인계용. workspace 세션은 멤버 코드를 구현하지 않고, 구현은 멤버 세션 또는 `/cd <member>`에서만 한다).
 - **Preflight**: ① 작업 대상 파일에서 위로 올라가 `.ai-harness/harness.json`이 있는 git root(`git -C <dir> rev-parse --show-toplevel`)로 멤버를 정한다 — 경로 첫 세그먼트는 `worktrees/<이슈>/<member>` 같은 worktree 배치에서 틀린다. ② 그 멤버의 `AGENTS.md`를 Read한다. ③ 멤버 코드를 바꾸는 작업이면 **인계**한다. workspace 세션은 이슈 상태 전환·브랜치/worktree 준비·인계 프롬프트 작성까지만 한다. 인계하거나, 띄운 세션을 기다리거나 정리하기 전에 workspace 루트의 `.ai-harness/docs/delegation.md`를 Read한다. 핵심 금지: (a) workspace 세션은 대리 구현하지 않는다(멤버 워크플로를 읽었어도 같다). 멤버 세션을 열 수 없으면 사용자에게 `/cd`나 새 세션을 요청하고 멈춘다. `worker-start`는 사용자가 Orca 감독을 요청한 경우가 아니면 쓰지 않는다. (b) 완료를 알 장치 없이 띄우지 않는다. (c) 완료는 원격 PR CI 통과까지다. (d) 인계 문구로 멤버 워크플로의 게이트(승인·리뷰)를 덮지 않는다. ④ workspace 세션에서 `subagent_type: developer` 같은 위임은 멤버 페르소나가 아니라 **같은 이름의 사용자 전역 페르소나(`~/.claude/agents/`)로 갈 수 있다** — 멤버 쓰기 범위가 적용되지 않는다. 서브에이전트(`general-purpose` 포함)도 workspace 세션과 같은 판정이므로 멤버 코드를 바꾸는 위임은 하지 않고 ③대로 인계한다. 조사·읽기 위임은 그대로 할 수 있다. ⑤ 병합된 worktree를 정리한다 — 정리 전에 workspace 루트 `.ai-harness/docs/delegation.md`의 "병합된 worktree 정리" 절을 Read한다. 멤버 원본 체크아웃과 사용 중인 worktree는 지우지 않고 `-f`·`-D`를 쓰지 않는다. ⑥ 멤버 코드로 "현재 상태"(버전·설계·존재 여부)를 판정하기 전 `git -C <member> fetch origin` 후 `git -C <member> rev-list --count HEAD..origin/<base>`로 비교하고, 뒤처져 있으면 기본으로 `git -C <member> show origin/<base>:<path>`로 읽는다(워킹트리를 건드리지 않는다). 체크아웃 자체를 최신화(`pull --ff-only`)하는 건 `git -C <member> status --porcelain`이 비어 있고 로컬 브랜치가 origin과 diverge하지 않았을 때만 한다 — 사용자가 작업 중인 체크아웃일 수 있다. `<base>`는 멤버 AGENTS.md의 기준 브랜치 규칙을 따르고, AGENTS.md가 없으면 `git -C <member> symbolic-ref --short refs/remotes/origin/HEAD`의 기본 브랜치를 쓴다. 멤버 체크아웃은 각자 따로 pull 되어 자주 stale이고, workspace 세션은 여러 멤버를 한꺼번에 훑으므로 삭제된 브랜치·옛 코드를 현재로 오판하기 쉽다.
-- **기획·디자인 라우팅** (scan 결과에 `kind: product` 멤버가 하나 이상 있을 때만 쓴다. 없으면 이 항목을 쓰지 않는다): 기획 시작·PRD·정책·스토리·테스트케이스·프로토타입·화면 시안·디자인 시스템·페르소나 검증 요청은 workspace 세션에서 기획을 대화로 진행한다(기획 멤버 규칙 적용). 기획 스킬이 `harness-manifest.sh product-root`로 기획 멤버를 찾고(여럿이면 사람에게 고르게 한다), 그 멤버의 `AGENTS.md`(있으면 `CLAUDE.md`)와 규칙 문서(`.ai-harness/docs/skill-rules/<스킬>.md`)를 그 저장소 세션과 똑같이 따른다. 쓰기는 그 멤버 Git 규칙(기준 브랜치·브랜치 이름)대로 멤버 worktree의 작업 브랜치에서 하고 멤버 본 체크아웃은 바꾸지 않는다. 기획이 끝나면 `dev-request`로 코드 멤버에 인계한다 — 인계는 Preflight ③을 따른다. 멤버 worktree에 백그라운드 세션을 띄워 인계하는 방식은 범위가 정해진 비대화 작업에만 쓴다. 팀 전용 스킬(`.claude/skills/`)과 멤버의 훅·settings는 그 저장소 세션에서만 로드된다.
+- **기획·디자인 라우팅** (scan 결과에 `kind: product` 멤버가 하나 이상 있을 때만 쓴다. 없으면 이 항목을 쓰지 않는다): 기획 시작·PRD·정책·스토리·테스트케이스·프로토타입·화면 시안·디자인 시스템·페르소나 검증 요청은 workspace 세션에서 기획을 대화로 진행한다(기획 멤버 규칙 적용). 기획 스킬이 `harness-manifest.sh product-root`로 기획 멤버를 찾고(여럿이면 사람에게 고르게 한다), 그 멤버의 `AGENTS.md`(있으면 `CLAUDE.md`)와 규칙 문서(`.ai-harness/docs/skill-rules/<스킬>.md`)를 그 저장소 세션과 똑같이 따른다. 쓰기는 그 멤버 Git 규칙(기준 브랜치·브랜치 이름)대로 멤버 worktree의 작업 브랜치에서 하고 멤버 본 체크아웃은 바꾸지 않는다. 기획이 끝나면 `dev-request`로 코드 멤버에 인계한다 — 인계는 Preflight ③을 따른다. 멤버 worktree에 백그라운드 세션을 띄워 인계하는 방식은 범위가 정해진 비대화 작업에만 쓴다. 연결된 팀 스킬의 명령은 기획 멤버 루트에서 실행한다 — 스킬이 저장소 상대 경로로 스크립트를 부른다. 연결하지 않은 팀 스킬·명령은 그 저장소 세션이나 `claude --add-dir <기획 멤버>`로 연 세션에서만 로드되고, 멤버의 훅·settings는 연결해도 그 저장소 세션에서만 로드된다.
 - **멤버 표**: 경로 · project_id · 하네스 유무 · 테스트 정책 · git 정책. `harness:false` 멤버는 "해당 저장소에서 `/harness-init` 권장"으로, `kind: product` 멤버는 "기획은 workspace 세션에서 대화로 진행(그 멤버 규칙 적용)"으로 비고를 붙인다.
 - **교차 작업 규칙**: 멤버 둘 이상을 건드릴 때 멤버별 별도 브랜치·PR, 컨벤션은 각 멤버 것만 적용(섞지 않음), 공유 계약(API 스키마·이벤트 포맷) 변경은 제공자 → 소비자 순서, 완료 보고는 멤버별 검증 결과를 분리.
 - **Hard constraints**: 틀만 비워 둔다. 단일 하네스와 같이 `/harvest`가 채운다.
@@ -545,5 +562,11 @@ $ROOT/scripts/workspace-scan.sh write --root . --fetch --workspace-id <폴더명
   - 사용자가 ③·⑤ 본문에서 손으로 고친 문구는 버리지 않고 `delegation.md`로 옮긴다. 옮긴 문구를 diff에서 따로 짚어 보이고, 옛 생성 문구인지 사용자 수정인지 가를 수 없으면 묻는다.
   - 인계 상세가 낡았는지는 `delegation.md`에서 점검한다. 원본(7-3)과 비교해 다음이 있으면 diff를 제안하고 승인 후 반영한다: 새 세션을 띄우기만 하고 완료 신호(백그라운드 세션 알림·감독 디스패치·완료 파일)를 기다리지 않음, `claude --bg` 백그라운드 세션 없이 Orca 감독 디스패치를 기본 경로로 둠, 인계 프롬프트에 멤버 워크플로 파일 Read 지시가 없음, 러너 제어(`runner-control.md`)·런 종료(`workflow-driver.sh abandon`) 안내가 없음, 승인 대기를 조율 세션에 보내 사용자가 workspace 대화에서 `승인 <멤버>`로 답하는 안내가 없음, 완료 파일 방식이 `wait-delegation.sh` 없이 파일만 기다림, 끝난 멤버 탭을 닫지 않음(`wait-delegation.sh`에 `--close`가 없음), 병합된 worktree 정리 조건이 빠짐.
   - 포인터만 있고 `delegation.md`가 없으면 원본으로 신설을 제안한다.
+  - `delegation.md`에 다음 규칙이 없으면 원본 문구를 diff로 제안한다(#1356): 인계 프롬프트의 화면 작업 상태별 동선 표, 공유 enum·계약에 값을 더할 때의 소비처 점검, 완료 판정의 PR 대상 브랜치 대조.
+- **기획 멤버 연결** (#1356): `$ROOT/scripts/workspace-link.sh plan --root .`으로 점검한다. `--sync`만 있으면 `plan`만 돌리고 쓰지 않는다. `--apply`여도 링크와 보호 파일은 승인 뒤에만 쓴다.
+  - `status`가 `new`인 항목은 7-3처럼 보이고 연결할지 묻는다(Claude를 쓰는 workspace만). `skipped`는 이유와 함께 알린다.
+  - `rules`의 `claude_md`·`agents_md`가 `present`가 아니면 7-3처럼 import 줄과 포인터를 diff로 제안한다.
+  - 기획·디자인 라우팅에 "연결된 팀 스킬의 명령은 기획 멤버 루트에서 실행한다"가 없거나 마지막 문장이 옛 문구(팀 전용 스킬은 그 저장소 세션에서만 로드됨)면 7-4 문구를 diff로 제안한다.
+  - 기획 멤버가 없으면 링크·규칙 문서·라우팅은 제안하지 않는다.
 - `persona_shadows`는 7-2와 같이 경고로 보인다.
 - 멤버 저장소 자체의 동기화는 여기서 하지 않는다. 각 멤버에서 `/harness-init --sync`를 안내한다.
