@@ -44,6 +44,11 @@ has_transition review publish no_blocking_findings
 has_transition review repair blocking_findings
 has_transition repair review required_checks_pass
 has_transition repair user_decision repair_limit_reached_or_product_decision
+# user_decision에서 나가는 전이는 선택이다(#1301). 있으면 brief로 가는 brief_revised 하나뿐이다 — 새 승인 없이 쓰기 노드로 가는 길이 없다.
+jq -e '[.transitions[] | select(.from == "user_decision") | [.to, .when]] | . == [] or . == [["brief", "brief_revised"]]' "$graph_path" >/dev/null || {
+  printf 'invalid user_decision exit: only user_decision -> brief on brief_revised is allowed\n' >&2
+  exit 1
+}
 has_transition publish remote_ci published_or_not_required
 has_transition publish user_decision publish_failed
 has_transition remote_ci "done" remote_ci_passed_or_not_required
