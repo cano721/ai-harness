@@ -4627,7 +4627,43 @@ pub_squash_point() { # start_head upstream → 합칠 기준점(없으면 빈 �
     printf '%s' "$up"
   fi
 }
-pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검·리뷰에서 남은 항목·미증명 우려)
+pub_strip_id() { # text id → 기록 키 id를 모두 지운 한 줄(#1310). id에 붙은 괄호·구분자·공백만 정리하고, 타입(fix:)만 남으면 빈 값
+  local text="$1" id="$2" pre post glued
+  while [[ "$text" == *"$id"* ]]; do
+    pre="${text%%"$id"*}" post="${text#*"$id"}" glued=""
+    case "${pre: -1}${post:0:1}" in
+      '()'|'[]'|'<>'|'``'|'""'|"''")
+        pre="${pre%?}" post="${post#?}"
+        [[ -z "$pre" || "$pre" == *[[:space:]] ]] || glued=1 ;;
+    esac
+    pre="${pre%"${pre##*[![:space:]]}"}" post="${post#"${post%%[![:space:]]*}"}"
+    # 앞이 비었거나 구분자로 끝나면 id 뒤 구분자가, 뒤가 비면 id 앞 구분자가 남은 것이다.
+    if [[ -z "$pre" || "$pre" == *: ]]; then
+      while :; do
+        case "$post" in
+          [,:\|-]*|[[:space:]]*) post="${post#?}" ;;
+          —*) post="${post#—}" ;;
+          –*) post="${post#–}" ;;
+          *) break ;;
+        esac
+      done
+    fi
+    if [[ -z "$post" ]]; then
+      [[ ! "$pre" =~ ^[A-Za-z]+(\([^\)]*\))?!?:$ ]] || pre=""
+      while :; do
+        case "$pre" in
+          *[,:\|-]|*[[:space:]]) pre="${pre%?}" ;;
+          *—) pre="${pre%—}" ;;
+          *–) pre="${pre%–}" ;;
+          *) break ;;
+        esac
+      done
+    fi
+    if [[ -z "$pre" || -z "$post" || -n "$glued" || "$post" == :* ]]; then text="$pre$post"; else text="$pre $post"; fi
+  done
+  printf '%s' "$text"
+}
+pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈) 첫 줄 Closes #N + 모델 본문(같은 줄은 뺌) + (모니터링 이슈, 본문에 없으면) '이슈: <id>' 줄 + brief의 원문 근거 재진술·근거 정책·결정 사항·결정 기록·디자인 시안·검증하지 못한 증거 원문 (+ 정책 변경 제안·UX 라이팅 점검·리뷰에서 남은 항목·미증명 우려)
   local sec
   {
     if [[ "$2" == github ]]; then
@@ -4635,6 +4671,7 @@ pub_pr_body() { # body issue-source issue-id → $RUN/pr-body.md: (GitHub 이슈
       grep -vE "^[[:space:]]*Closes #$3[[:space:]]*\$" <<<"$1" || true
     else
       printf '%s\n' "$1"
+      [[ "$2" != monitor || "$1" == *"$3"* ]] || printf '\n이슈: %s\n' "$3"
     fi
     for sec in "원문 근거 재진술" "근거 정책" "결정 사항" "결정 기록" "디자인 시안" "검증하지 못한 증거"; do
       sec="$(brief_section "$sec")"
@@ -4877,6 +4914,16 @@ publish_runner() { # policy issue-source issue-id → 0이면 사후 판정으�
   [[ -n "$pv" ]] || { pub_fail "publish output does not match the schema ($RUN/publish.out)"; return 1; }
   eval "$pv"
   [[ -n "${pub_msg//[[:space:]]/}" ]] || { pub_fail "publish returned an empty commit_message"; return 1; }
+  # 모니터링 이슈의 기록 키는 PR 제목에 두지 않는다(#1310). 제목이 그것뿐이면 커밋 제목을 쓰고, 그것도 비면 push하기 전에 멈춘다.
+  if [[ "$2" == monitor && "$policy" != direct ]]; then
+    pub_title="$(pub_strip_id "$pub_title" "$3")"
+    if [[ -z "${pub_title//[[:space:]]/}" ]]; then
+      pub_title="${pub_msg#"${pub_msg%%[![:space:]]*}"}"
+      pub_title="$(pub_strip_id "${pub_title%%$'\n'*}" "$3")"
+    fi
+    [[ -n "${pub_title//[[:space:]]/}" ]] \
+      || { pub_fail "publish returned no readable title: title and commit_message subject hold only the issue id $3"; return 1; }
+  fi
   [[ "$GUARD_JSON" == null ]] || prefix="$(jq -r '.branch_prefix' <<<"$GUARD_JSON")"
   # (b) 브랜치: detached·base 위·아직 push하지 않은 다른 이름의 브랜치면 같은 커밋에서 모델이 준 이름으로 만든다(트리 불변, 옛 브랜치는 남는다).
   # upstream이 있는 작업 브랜치(재publish·이미 push한 브랜치)는 그대로 둔다. direct는 base로 push해도 되므로 detached일 때만 만든다.
@@ -5041,6 +5088,12 @@ publish() {
   if [[ "$is_src" == github ]]; then
     is_line="
 - This run works on issue #$is_id: the runner puts \"Closes #$is_id\" on the first line of the PR body, so body need not include it; end commit_message's subject line and title with \"(#$is_id)\"."
+  elif [[ "$is_src" == monitor ]]; then
+    # 기록 키는 사람이 읽을 이름이 아니고 ':'는 git ref에 쓸 수 없다(#1310).
+    local is_slug="${is_id#monitor:}"
+    is_slug="${is_slug//:/-}"
+    is_line="
+- This run works on monitoring issue $is_id, an internal record key: write title and the commit_message subject as a readable sentence in the project's commit convention that says what was fixed, and leave $is_id and its signature out of title and commit_message; put the line \"이슈: $is_id\" in body, and use $is_slug in branch."
   elif [[ -n "$is_src" ]]; then
     is_line="
 - This run works on issue $is_id: put $is_id in title, body, and commit_message, and use $is_id in branch."
@@ -5118,7 +5171,8 @@ $(brief_context)" "$PUBLISH_TEXT_SCHEMA"
     rv_args=("${RV_ARGS[@]}")
   fi
   # 이슈 참조가 런의 커밋에 없으면 기록만 한다(#714). 이미 push한 작업을 이것만으로 막지 않는다.
-  if [[ -n "$is_src" ]]; then
+  # 모니터링 이슈는 커밋에 기록 키를 넣지 않으므로 보지 않는다(#1310).
+  if [[ -n "$is_src" && "$is_src" != monitor ]]; then
     local is_pat="$is_id" is_msgs
     [[ "$is_src" != github ]] || is_pat="#$is_id"
     if [[ "$start_head" == none ]]; then is_msgs="$(git -C "$REPO" log --format=%B HEAD 2>/dev/null || true)"
