@@ -376,3 +376,48 @@ ia_ev_count() { # $1=event [$2=reason] — issue-auto runs.jsonl의 이벤트 �
   [[ -f "$IA_DATA/issue-auto/runs.jsonl" ]] || { echo 0; return; }
   jq -Rn --arg e "$1" --arg r "${2:-}" '[inputs | fromjson? | objects | select(.event == $e and ($r == "" or .reason == $r))] | length' "$IA_DATA/issue-auto/runs.jsonl"
 }
+
+# ── 동기화 경쟁(#1335): sync가 목록을 읽거나 판정하는 동안 다른 쪽이 기록을 바꾸는 상황을 gh-hook으로 만든다 ──
+IA_RACE_PR="https://github.com/acme/svc/pull/7"
+IA_RACE_MC=abcdef1234567890abcdef1234567890abcdef12
+IA_RACE_FRONT='pr view */pull/500 *' # ia_race_front 기록의 PR 조회 — 뒤 기록의 목록을 읽은 뒤, 처리하기 전이다
+ia_race_record() { # $1=번호 $2=기록 JSON
+  local st="$IA_DATA/issue-auto/state.json"
+  jq --arg n "$1" --argjson r "$2" '.issues["acme#" + $n] = ({project:"acme", id:$n} + $r)' "$st" >"$st.x" && mv "$st.x" "$st"
+}
+ia_race_front() { # 시험 대상보다 먼저 처리되는 needs-review 기록(#500). 대상 기록을 넣기 전에 부른다.
+  ia_issue 500 alice harness:needs-review "$ACC"
+  ia_race_record 500 '{"status":"needs-review","pr":"https://github.com/acme/svc/pull/500"}'
+}
+ia_race_done() { # 다른 쪽이 병합·검증까지 끝낸 기록
+  jq -cn --arg pr "$IA_RACE_PR" --arg mc "$IA_RACE_MC" '{status:"done", result:"merged", pr:$pr, clone:null, merge_commit:$mc, merged_epoch:1,
+    post_merge:{target_ci:{status:"passed", reported:"success"}}}'
+}
+ia_race_hook() { # $1=gh 인자 glob $2=번호 $3=그 기록에 덮어 합칠 JSON — 처음 맞는 gh 호출에서 한 번만 바꾸고 바꾼 기록을 남긴다
+  rm -f "$IA_STUB"/{race-fired,race-record.json}
+  printf '%s\n' "$3" >"$IA_STUB/race-patch.json"
+  {
+    printf 'PAT=%q\nKEY=%q\nST=%q\n' "$1" "acme#$2" "$IA_DATA/issue-auto/state.json"
+    cat <<'EOF'
+[[ "$*" == $PAT && ! -f "$IA_STUB/race-fired" ]] || exit 0
+jq --arg k "$KEY" --slurpfile p "$IA_STUB/race-patch.json" '.issues[$k] += $p[0]' "$ST" >"$ST.race" && mv "$ST.race" "$ST" || exit 1
+jq -cS --arg k "$KEY" '.issues[$k]' "$ST" >"$IA_STUB/race-record.json"
+touch "$IA_STUB/race-fired"
+EOF
+  } >"$IA_STUB/gh-hook"
+}
+ia_race_fired() { [[ -f "$IA_STUB/race-fired" ]] && echo yes || echo no; }
+ia_issue_events() { # $1=번호 → 그 이슈의 runs.jsonl 이벤트 이름(쉼표, 없으면 빈 줄)
+  [[ -f "$IA_DATA/issue-auto/runs.jsonl" ]] || { echo; return; }
+  jq -Rrn --arg k "acme#$1" '[inputs | fromjson? | objects | select(.issue == $k) | .event] | join(",")' "$IA_DATA/issue-auto/runs.jsonl"
+}
+ia_issue_comments() { grep -c "^$1"$'\t' "$IA_STUB/comments.log" || true; }
+ia_race_unchanged() { # $1=번호 $2=다른 쪽이 만든 status $3=라벨 JSON $4=설명 — 경쟁이 실제로 일어났고 sync가 그 기록·이슈에 아무것도 쓰지 않았다
+  assert_eq yes "$(ia_race_fired)" "$4: the race hook ran"
+  assert_eq "$2" "$(ia_rec "$1" .status)" "$4: status is kept"
+  assert_eq 0 "$(ia_issue_comments "$1")" "$4: no comment"
+  assert_eq "" "$(ia_issue_events "$1")" "$4: no event"
+  assert_eq "$3" "$(ia_labels "$1")" "$4: labels are kept"
+  assert_eq 0 "$(grep -c "^issue close $1 " "$IA_STUB/gh.log" || true)" "$4: the issue is not closed again"
+  assert_eq "$(cat "$IA_STUB/race-record.json")" "$(jq -cS --arg k "acme#$1" '.issues[$k]' "$IA_DATA/issue-auto/state.json")" "$4: record is kept"
+}
