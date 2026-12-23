@@ -492,7 +492,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ "$branch" == unmerged ]]; then printf '[]\n';
-else printf '[{"state":"MERGED","headRefName":"%s","headRefOid":"%s"}]\n' "$branch" "$(git rev-parse HEAD)"; fi
+else printf '[{"state":"MERGED","headRefName":"%s","headRefOid":"%s"}]\n' "$branch" "$(git rev-parse "origin/$branch")"; fi
 EOF
 cat >"$BWT_BIN/orca" <<EOF
 #!/usr/bin/env bash
@@ -500,7 +500,7 @@ printf '%s\\n' "\$*" >>"$BWT_SAFE/orca.log"
 if [[ "\$*" == *' worktree list '* ]]; then printf '{"ok":true,"result":{"worktrees":[]}}\\n'; else printf '{"ok":true,"message":"removed"}\\n'; fi
 EOF
 chmod +x "$BWT_BIN/gh" "$BWT_BIN/orca"
-PATH="$BWT_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWT_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, log = sys.argv[2:]
@@ -511,7 +511,7 @@ bs._board_live_agent_cwds = lambda: ([], "")
 rows = {os.path.basename(r["path"]): r for r in bs.worktree_candidates([])}
 assert rows["safe"]["removable"], rows
 assert "커밋 안 한 변경" in rows["dirty"]["reason"], rows["dirty"]
-assert "원격에 올리지 않은 커밋" in rows["unpushed"]["reason"], rows["unpushed"]
+assert "병합된 PR에 없는 커밋" in rows["unpushed"]["reason"], rows["unpushed"]
 assert "중첩 clone" in rows["nested"]["reason"], rows["nested"]
 assert rows["unmerged"]["reason"] == "PR이 병합되지 않음", rows["unmerged"]
 safe = rows["safe"]
@@ -569,7 +569,7 @@ for BWS_BRANCH in orcalive hiddenlive idle fb1 fb2 race; do
   git -C "$BWT_SAFE/repo" worktree add -q -b "$BWS_BRANCH" "$BWT_SAFE/$BWS_BRANCH"
   git -C "$BWT_SAFE/$BWS_BRANCH" push -q -u origin "$BWS_BRANCH"
 done
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, base, log = sys.argv[2:]
@@ -601,7 +601,7 @@ state.update({"orca": ([], ""), "board": ([], "")})
 pass "independent worktree candidates keep worktrees that a live session still uses"
 
 # 실제 orca worktree ps가 실패하면(가짜 orca가 1을 돌려줌) 보드 쪽 조회가 멀쩡해도 보존한다 — Orca 조회 지점은 목킹하지 않는다.
-FAKE_ORCA_PS_FAIL=1 PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+FAKE_ORCA_PS_FAIL=1 PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root = sys.argv[2]
@@ -615,7 +615,7 @@ pass "an unknown Orca session lookup keeps worktrees"
 
 # orca worktree ps 응답 해석: 터미널·PTY·확인 못 한 터미널·에이전트 중 하나라도 있으면 쓰는 중이다. 목록이 잘렸거나 응답 안 한 호스트가 있으면
 # 빠진 행의 세션을 볼 수 없으니 조회 실패로 보존한다. Orca 안(ORCA_WORKSPACE_ID)인데 CLI가 없어도 확인 못 한 것으로 본다.
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 log = sys.argv[2]
@@ -643,7 +643,7 @@ pass "board reads busy Orca worktrees and keeps worktrees when the Orca list is 
 
 # Orca가 있어도 Orca 삭제가 실패하면(그 worktree를 모름 등) 강제 없이 git worktree remove로 넘어간다 — 세션 카드 경로(_finish_cleanup)와 독립 후보 경로 둘 다.
 # 재판정 때 새로 생긴 세션은 삭제 전에 잡아 보존한다.
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, base, log = sys.argv[2:]

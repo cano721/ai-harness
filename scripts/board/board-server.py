@@ -85,14 +85,15 @@ POST /settings/skills/session {t, kind, name, action}  카탈로그·디자인 �
 127.0.0.1에만 묶고, 실행마다 새 URL 토큰·Origin·Host(DNS rebinding)를 검사한다. 권한 훅 엔드포인트는 별도 토큰을 쓴다.
 상태 파일은 플러그인 경로가 아니라 $HARNESS_METRICS_DIR/board/에 둔다 — 플러그인이 업데이트돼도 그대로 이어 쓴다.
 """
-import atexit, base64, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, socketserver, struct, subprocess, sys, threading, time, unicodedata, webbrowser
+import atexit, errno, glob, hashlib, json, os, re, secrets, select, shlex, shutil, signal, socketserver, struct, subprocess, sys, threading, time, unicodedata, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, urlparse, parse_qs
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse, parse_qs
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import worktree_safety as hsafety  # noqa: E402  워크트리 삭제 판정·삭제. system-cleanup과 같이 쓴다(#1314)
 import platform_compat as hplatform  # noqa: E402  fcntl·pty·termios는 Windows에 없어 쓰는 곳(_attach_send)에서 import한다(#618)
 import groups
 import asks as hasks  # noqa: E402
@@ -119,20 +120,10 @@ import resident_host as hhost  # noqa: E402
 
 def _fill_env_from_claude_settings(keys=("ATLASSIAN_USER", "BITBUCKET_API_TOKEN")):
     """창 앱·launchd로 띄운 보드는 세션 환경을 물려받지 않는다(#756). 프로세스 환경에 없거나 빈 키만
-    HARNESS_CLAUDE_SETTINGS(기본 ~/.claude/settings.json)의 env 값으로 채운다. 이미 있는 환경변수가 우선한다.
-    파일이 없거나 형식이 맞지 않으면 설정이 없는 것으로 보고 넘어간다. 값은 출력하지 않는다."""
-    path = os.environ.get("HARNESS_CLAUDE_SETTINGS") or os.path.expanduser("~/.claude/settings.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return
-    env = data.get("env") if isinstance(data, dict) else None
-    if not isinstance(env, dict):
-        return
+    Claude 설정의 env 값으로 채운다(찾는 순서는 worktree_safety.claude_env 한 곳). 값은 출력하지 않는다."""
     for key in keys:
-        value = env.get(key)
-        if not os.environ.get(key) and isinstance(value, str) and value:
+        value = hsafety.claude_env(key)
+        if value:
             os.environ[key] = value
 
 
@@ -779,80 +770,32 @@ def end_session(item):
     return wait_stopped(item, 15)
 
 
-def _nested_clone(top):
-    """worktree 안 중첩 저장소를 찾는다. 검사가 끝나지 않으면 삭제를 막는다."""
-    visited, errors = 0, []
-    def walk_error(error):
-        errors.append(error)
-    for base, dirs, files in os.walk(top, onerror=walk_error):
-        visited += 1
-        if visited > 20000:
-            return None, "중첩 clone을 끝까지 확인하지 못해 보존함"
-        if base == top:
-            dirs[:] = [d for d in dirs if d != ".git"]
-            continue
-        if ".git" in dirs or ".git" in files:
-            return os.path.join(base, ".git"), None
-    if errors:
-        return None, "중첩 clone을 확인하지 못해 보존함"
-    return None, None
+def _worktree_info(path, in_use=""):
+    """공통 판정(worktree_safety.judge)을 보드가 쓰는 키로 옮긴다. reason은 reasons를 이은 한 줄이다."""
+    res = hsafety.judge(path, in_use=in_use)
+    linked, dirty = res["checks"]["linked"], res["checks"]["clean"].get("lines")
+    info = {"path": linked["path"], "branch": linked["branch"], "removable": res["deletable"],
+            "reasons": res["reasons"], "reason": " · ".join(res["reasons"])}
+    if dirty:
+        info["dirty"] = dirty[:10]
+    return info
 
 
 def worktree_check(item):
-    """정리해도 되는 worktree인지. 메인 체크아웃·변경 있음·원격에 없는 커밋·다른 살아 있는 세션이 쓰는 경우는 지우지 않는다."""
-    cwd = item.get("cwd")
-    if not cwd or not os.path.isdir(cwd):
-        return {"path": cwd, "removable": False, "reason": "폴더가 이미 없음"}
-    rc, top = _git(cwd, "rev-parse", "--show-toplevel")
-    if rc != 0:
-        return {"path": cwd, "removable": False, "reason": "git 저장소가 아님"}
-    _, gdir = _git(top, "rev-parse", "--absolute-git-dir")
-    _, common = _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    info = {"path": top, "removable": False}
-    _, info["branch"] = _git(top, "rev-parse", "--abbrev-ref", "HEAD")
-    if os.path.realpath(gdir) == os.path.realpath(common):
-        info["reason"] = "worktree가 아니라 원본 저장소라 지우지 않음"
-        return info
-    nested, scan_error = _nested_clone(top)
-    if nested:
-        info["reason"] = "중첩 clone이 있어 보존함: " + os.path.relpath(nested, top)
-        return info
-    if scan_error:
-        info["reason"] = scan_error
-        return info
-    rc, dirty = _git(top, "status", "--porcelain")
-    if rc != 0:
-        info["reason"] = "작업 트리 상태를 확인하지 못함"
-        return info
-    if dirty:
-        info["dirty"] = dirty.splitlines()[:10]
-        info["reason"] = f"커밋 안 한 변경 {len(dirty.splitlines())}개"
-        return info
-    rc, ahead = _git(top, "log", "--oneline", "HEAD", "--not", "--remotes")
-    if rc != 0:
-        info["reason"] = "원격에 올리지 않은 커밋을 확인하지 못함"
-        return info
-    if ahead:
-        info["unpushed"] = len(ahead.splitlines())
-        info["reason"] = f"원격에 올리지 않은 커밋 {info['unpushed']}개"
-        return info
-    others = [i.get("title") for i in (_cache["data"] or {}).get("items", [])
-              if i.get("section") == "work" and i.get("live") and i.get("sid") != item.get("sid")
-              and (i.get("cwd", "") + "/").startswith(top + "/")]
-    others += [o.get("title") for o in item.get("_live_others") or []  # 정리 직전에 새로 확인한 살아 있는 세션
-               if (str(o.get("cwd") or "") + "/").startswith(top + "/") and o.get("title") not in others]
-    if others:
-        info["reason"] = "아직 이 폴더에서 돌고 있는 세션: " + ", ".join(others[:3])
-        return info
-    if item.get("_others_unchecked"):
-        info["reason"] = "다른 설정 폴더의 세션을 확인하지 못함(" + ", ".join(item["_others_unchecked"][:3]) + ")"
-        return info
-    merged, reason = _merged_pr_state(top, info.get("branch"))
-    if not merged:
-        info["reason"] = reason
-        return info
-    info["removable"] = True
-    return info
+    """세션 카드의 worktree를 정리해도 되는지. 다른 살아 있는 세션이 쓰거나 확인하지 못했으면 지우지 않는다."""
+    def in_use(top):
+        others = [i.get("title") for i in (_cache["data"] or {}).get("items", [])
+                  if i.get("section") == "work" and i.get("live") and i.get("sid") != item.get("sid")
+                  and (i.get("cwd", "") + "/").startswith(top + "/")]
+        others += [o.get("title") for o in item.get("_live_others") or []  # 정리 직전에 새로 확인한 살아 있는 세션
+                   if (str(o.get("cwd") or "") + "/").startswith(top + "/") and o.get("title") not in others]
+        if others:
+            return "아직 이 폴더에서 돌고 있는 세션: " + ", ".join(str(t) for t in others[:3])
+        if item.get("_others_unchecked"):
+            return "다른 설정 폴더의 세션을 확인하지 못함(" + ", ".join(item["_others_unchecked"][:3]) + ")"
+        return ""
+
+    return _worktree_info(item.get("cwd"), in_use)
 
 
 _cleanup_failed = []  # 뒤에서 하던 정리가 실패한 기록 [{id, title, message, at, t}] — status.json으로 화면에 알린다
@@ -925,7 +868,7 @@ def cleanup(item, with_worktree, background=False, confirm=None):
 
 
 def _finish_cleanup(item, wt):
-    msg, kept = [], None
+    msg, kept, branch_kept = [], None, None
     if item.get("live"):
         hide_items([item])  # 닫는 동안 목록에 되살아나지 않게 먼저 숨긴다
         if not end_session(item):
@@ -946,12 +889,15 @@ def _finish_cleanup(item, wt):
                 return {"ok": False, "message": "worktree 삭제 실패: " + (detail or "삭제 도구가 실패함")}
             msg.append(detail or "worktree는 삭제했지만 후속 확인에 실패함")
         else:
-            msg.append(f"worktree 삭제({wt.get('branch')})")
+            branch_kept = wt.get("branch") if detail else None
+            msg.append("worktree 삭제" + (f"({wt['branch']})" if wt.get("branch") else "") + (f" — {detail}" if detail else ""))
     hide_items([item])
     _cache["data"] = None
     res = {"ok": True, "message": "정리함" + (" — " + ", ".join(msg) if msg else " — 보드에서 숨김(대화 기록은 남음)")}
     if kept:
         res["worktree_kept"] = kept
+    if branch_kept:
+        res["branch_kept"] = branch_kept
     return res
 
 
@@ -1059,58 +1005,6 @@ def _worktree_roots(items):
     return sorted(roots)
 
 
-def _merged_pr_state(path, branch):
-    """PR 호스트에서 병합 상태를 확인한다. 상태를 읽을 수 없으면 삭제 후보로 만들지 않는다."""
-    if not branch:
-        return False, "PR 병합 여부를 확인할 수 없음"
-    try:
-        _, remote = _git(path, "config", "--get", "remote.origin.url")
-        is_bitbucket = "bitbucket.org" in remote
-        prs = []
-        if is_bitbucket:
-            user, token = os.environ.get("ATLASSIAN_USER"), os.environ.get("BITBUCKET_API_TOKEN")
-            match = re.search(r"bitbucket\.org[:/]([^/]+)/([^/?]+?)(?:\.git)?$", remote)
-            if not user or not token or not match:
-                return False, "PR 병합 여부를 확인할 수 없음"
-            workspace, repository = match.group(1), match.group(2)
-            query = quote('source.branch.name="' + branch + '"', safe="")
-            url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repository}/pullrequests?q={query}&state=MERGED&pagelen=100"
-            auth = base64.b64encode((user + ":" + token).encode("utf-8")).decode("ascii")
-            request = Request(url, headers={"Authorization": "Basic " + auth, "Accept": "application/json"})
-            with urlopen(request, timeout=15) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-                prs = payload.get("values", []) if isinstance(payload, dict) else None
-        else:
-            if not shutil.which("gh"):
-                return False, "PR 병합 여부를 확인할 수 없음"
-            out = subprocess.run(["gh", "pr", "list", "--state", "merged", "--head", branch,
-                                  "--json", "state,headRefName,headRefOid", "--limit", "100"],
-                                 cwd=path, capture_output=True, text=True, timeout=15)
-            if out.returncode != 0:
-                return False, "PR 병합 여부를 확인할 수 없음"
-            prs = json.loads(out.stdout or "[]")
-        if not isinstance(prs, list):
-            return False, "PR 병합 여부를 확인할 수 없음"
-        _, head = _git(path, "rev-parse", "HEAD")
-        for pr in prs:
-            if not isinstance(pr, dict):
-                continue
-            if is_bitbucket:
-                merged = pr.get("state") == "MERGED" and pr.get("source", {}).get("branch", {}).get("name") == branch
-                pr_head = pr.get("source", {}).get("commit", {}).get("hash")
-            else:
-                merged = pr.get("state") == "MERGED" and pr.get("headRefName") == branch
-                pr_head = pr.get("headRefOid")
-            if not merged or not pr_head:
-                continue
-            rc, _ = _git(path, "merge-base", "--is-ancestor", head, pr_head)
-            if rc == 0:
-                return True, ""
-        return False, "PR이 병합되지 않음"
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, AttributeError, TypeError):
-        return False, "PR 병합 여부를 확인할 수 없음"
-
-
 def _orca_live_worktree_paths():
     """Orca가 살아 있는 터미널·에이전트를 보고한 worktree 경로 → (경로 목록, 오류). 조회 실패는 오류로 돌려줘 삭제를 막는다.
     `orca worktree ps --json`의 result.worktrees[]에서 liveTerminalCount·hasAttachedPty·unverifiableTerminalCount·agents 중 하나라도 있으면 쓰는 중으로 본다."""
@@ -1195,48 +1089,9 @@ def _live_session_reason(top):
 
 
 def worktree_check_path(path, branch=None):
-    """PR 병합·깨끗함·원격에 존재하는 커밋을 모두 확인해 독립 worktree 후보를 판정한다."""
-    info = {"path": path, "branch": branch or "", "removable": False}
-    if not path or not os.path.isdir(path):
-        info["reason"] = "폴더가 이미 없음"
-        return info
-    rc, top = _git(path, "rev-parse", "--show-toplevel")
-    if rc != 0:
-        info["reason"] = "git 저장소가 아님"
-        return info
-    info["path"] = top
-    rc, gdir = _git(top, "rev-parse", "--path-format=absolute", "--git-dir")
-    _, common = _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if rc != 0 or not common or os.path.realpath(gdir) == os.path.realpath(common):
-        info["reason"] = "worktree가 아니라 원본 저장소라 지우지 않음"
-        return info
-    _, current_branch = _git(top, "symbolic-ref", "--quiet", "--short", "HEAD")
-    info["branch"] = current_branch or info["branch"]
-    nested, scan_error = _nested_clone(top)
-    if nested:
-        info["reason"] = "중첩 clone이 있어 보존함: " + os.path.relpath(nested, top)
-        return info
-    if scan_error:
-        info["reason"] = scan_error
-        return info
-    rc, dirty = _git(top, "status", "--porcelain")
-    if rc != 0 or dirty:
-        info["reason"] = f"커밋 안 한 변경 {len(dirty.splitlines()) if dirty else 0}개" if rc == 0 else "변경 사항을 확인할 수 없음"
-        return info
-    # Brief의 안전 조건인 `git log HEAD --not --remotes` 결과가 비어 있어야 한다.
-    rc, ahead = _git(top, "log", "HEAD", "--not", "--remotes")
-    if rc != 0 or ahead:
-        info["reason"] = f"원격에 올리지 않은 커밋 {len(ahead.splitlines()) if ahead else 0}개" if rc == 0 else "원격에 없는 커밋을 확인할 수 없음"
-        return info
-    session_reason = _live_session_reason(top)
-    if session_reason:
-        info["reason"] = session_reason
-        return info
-    merged, reason = _merged_pr_state(top, info["branch"])
-    if not merged:
-        info["reason"] = reason
-        return info
-    info["removable"] = True
+    """세션 카드가 없는 독립 worktree 후보를 판정한다."""
+    info = _worktree_info(path, _live_session_reason)
+    info["branch"] = info["branch"] or branch or ""
     return info
 
 
@@ -1326,33 +1181,11 @@ def _orca_worktree_paths():
 
 
 def remove_worktree_candidate(path, branch):
-    """일반 삭제만 수행한다(강제 옵션 없음). Orca가 있으면 먼저 부르고, Orca가 모르거나 실패하면 git worktree remove로 넘어간다."""
-    executable = _orca_executable()
-    if executable:
-        # Orca가 관리하면 `orca worktree rm --delete-branch --worktree path:<path> --json`으로 제거한다.
-        try:
-            out = subprocess.run([executable, "worktree", "rm", "--delete-branch", "--worktree", "path:" + path,
-                                  "--json"], capture_output=True, text=True, timeout=60)
-            result = json.loads(out.stdout or "{}")
-            if out.returncode == 0 and isinstance(result, dict) and result.get("ok"):
-                return True, ""
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            pass
-    _, common = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common:
-        return False, "저장소 경로를 확인할 수 없음"
-    repo = os.path.dirname(common) if os.path.basename(common) == ".git" else common
-    try:
-        out = subprocess.run(["git", "-C", repo, "worktree", "remove", path], capture_output=True, text=True, timeout=60)
-        if out.returncode != 0:
-            return False, (out.stderr or out.stdout)[-240:]
-        if branch:
-            out = subprocess.run(["git", "-C", repo, "branch", "-d", branch], capture_output=True, text=True, timeout=30)
-            if out.returncode != 0:
-                return False, "worktree는 삭제했지만 로컬 브랜치를 지우지 못함: " + (out.stderr or out.stdout)[-200:]
-        return True, ""
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)
+    """일반 삭제만 수행한다(강제 옵션 없음) → (성공, 설명). 성공인데 설명이 있으면 로컬 브랜치를 남긴 것이다."""
+    res = hsafety.remove(path, branch, delete_branch=True, orca=_orca_executable())
+    if not res["ok"]:
+        return False, res["error"]
+    return True, "로컬 브랜치는 남김" if res["branch_kept"] else ""
 
 
 def _is_session(i):
@@ -1366,7 +1199,8 @@ def bulk_plan(items, older_days=0):
                "session": _is_session(i), "close": bool(_is_session(i) and i.get("live"))}
         if _is_session(i):
             wt = worktree_check(i)
-            row["worktree"] = {"removable": bool(wt.get("removable")), "reason": wt.get("reason"), "branch": wt.get("branch")}
+            row["worktree"] = {"removable": bool(wt.get("removable")), "reason": wt.get("reason"),
+                               "reasons": wt.get("reasons") or [], "branch": wt.get("branch")}
         rows.append(row)
     rows.extend(worktree_candidates(items))
     return rows
@@ -1436,13 +1270,15 @@ def bulk_cleanup(req, items=None):
                 r["worktree_kept"] = (wt or {}).get("reason") or "지울 수 없는 worktree"
             elif res.get("worktree_kept"):
                 r["worktree_kept"] = res["worktree_kept"]
+            if res.get("branch_kept"):
+                r["branch_kept"] = res["branch_kept"]
             results.append(r)
         for candidate in selected_worktrees:
             if candidate.get("lookup_error"):
                 results.append({"id": candidate["id"], "title": candidate["title"], "ok": False,
                                 "hidden": False, "worktree_kept": candidate.get("reason") or "조회 오류"})
                 continue
-            # 실행 직전에 PR 상태·작업 트리·미푸시 커밋·중첩 clone을 다시 확인한다.
+            # 실행 직전에 같은 판정을 다시 한다.
             again = worktree_check_path(candidate["path"], candidate.get("branch"))
             if not again.get("removable"):
                 results.append({"id": candidate["id"], "title": candidate["title"], "ok": False,
@@ -1453,7 +1289,7 @@ def bulk_cleanup(req, items=None):
             reason = None if ok else (message or "worktree 삭제에 실패함")
             results.append({"id": candidate["id"], "title": candidate["title"], "ok": bool(ok), "hidden": False,
                             "worktree_removed": removed, "worktree_kept": None if removed else reason,
-                            "reason": reason})
+                            "reason": reason, **({"branch_kept": again.get("branch")} if ok and message else {})})
         if others:
             hide_items(others)
         _cache["data"] = None
@@ -1465,6 +1301,9 @@ def bulk_cleanup(req, items=None):
             parts.append(f"세션 {n['closed']}개 닫음")
         if n["worktrees"]:
             parts.append(f"worktree {n['worktrees']}개 삭제")
+        branches_kept = sum(1 for r in results if r.get("branch_kept"))
+        if branches_kept:
+            parts.append(f"로컬 브랜치 {branches_kept}개는 남김")
         if n["skipped"]:
             parts.append(f"건너뜀 {n['skipped']}개")
         left = bulk_left(items, older)
