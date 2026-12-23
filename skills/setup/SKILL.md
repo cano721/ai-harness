@@ -259,7 +259,7 @@ $ROOT/scripts/setup.sh team list
 
 자세한 동작은 해당 docs 문서(`docs/automation.md`의 자동 harvest·자동 sync·자동 병합 절, `docs/guards-and-data.md`의 DB 스캔 가드 절)를 가리킨다. 백그라운드 실행 옵션은 draft PR까지만 하고, 병합은 자동 병합 옵션을 켠 경우에만 한다는 점을 함께 알린다.
 
-릴리스 판정을 고르면 두 키를 직접 적지 않고 아래 명령으로 켜고 끈다(값을 검사하고 다른 줄·주석·권한을 보존한다). 새 변경이나 CI 상태가 생길 때마다 모델을 한 번 부르므로 변경이 많은 저장소일수록 비용이 든다는 점과, 결과는 보드 작업 현황의 하네스 동작 탭에서 본다는 점을 함께 알린다(`docs/automation.md`의 릴리스 판정 절, `#release-auto`).
+릴리스 판정을 고르면 두 키를 직접 적지 않고 아래 명령으로 켜고 끈다(값을 검사하고 다른 줄·주석·권한을 보존한다). 정기 실행은 새로 판정할 변경이 있을 때 저장소마다 기본 24시간에 한 번까지만 모델을 부르고(`HM_RELEASE_AUTO_INTERVAL_HOURS`, 0이면 제한 없음) 고른 저장소가 많을수록 비용이 늘어난다는 점과, 결과는 보드 작업 현황의 하네스 동작 탭에서 본다는 점을 함께 알린다(`docs/automation.md`의 릴리스 판정 절, `#release-auto`).
 
 ```bash
 $ROOT/scripts/release-auto.sh configure --on --repo <project_id>=judge   # 켜기
