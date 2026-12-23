@@ -360,7 +360,10 @@ write_op() {
 }
 # 남은 쓰기 추가: $1=key $2=op $3=state|본문 $4=오류. 기록이 없는 키는 건너뛴다(이벤트만 남는다).
 # label은 기록당 하나(최신이 대체), clear_label은 state별, close는 하나, comment는 본문별로 둔다.
+# state를 쓰지 못하면 다시 쓸 근거가 사라진다 — stderr와 pending_write_lost 이벤트로 알린다(#1336). 백그라운드 worker의 stderr는 버려지고
+# 디스크가 가득 차면 이벤트도 못 쓸 수 있어 둘 다 남긴다. 알림 실패는 처리를 막지 않고, 코멘트 본문은 싣지 않는다.
 pending_add() {
+  local st=""
   [[ -n "$1" ]] || return 0
   state_update 'if (.issues[$k] | type) != "object" then . else
       .issues[$k].pending_writes = (((.issues[$k].pending_writes // []) | map(select(
@@ -368,7 +371,11 @@ pending_add() {
           elif $op == "comment" then (.op == "comment" and .body == $v) | not
           else (.op == $op and .state == $v) | not end)))
         + [{op:$op, at:$now, attempts:1, error:$e} + (if $op == "comment" then {body:$v} elif $op == "close" then {} else {state:$v} end)])
-    end' --arg k "$1" --arg op "$2" --arg v "$3" --arg e "$4" || true
+    end' --arg k "$1" --arg op "$2" --arg v "$3" --arg e "$4" && return 0
+  [[ "$2" == comment ]] || st="$3"
+  printf '남은 쓰기를 기록하지 못했습니다(다시 시도하지 않음): %s %s%s\n' "$1" "$2" "${st:+ $st}" >&2 || true
+  log_event "${1%%#*}" pending_write_lost "$1" "$(jq -cn --arg op "$2" --arg s "$st" --arg e "$4" \
+    '{op:$op, reason:"state_write_failed", error:$e} + (if $s == "" then {} else {state:$s} end)')" || true
 }
 set_label() { # $1=project $2=repo $3=key $4=id $5=state
   write_op "$2" label "$4" "$5" && return 0
@@ -897,6 +904,70 @@ sync_labeled() { # $1=허용 저장소 rows
       close_issue "$project" "$repo" "$key" "$n"
       log_event "$project" merged_untracked "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
     done <<<"$(printf '%s' "$list" | awk 'NF && !seen[$0]++')"
+  done <<<"$rows"
+}
+
+# 끝난 기록에 남은 working 라벨(#1336): 라벨 쓰기와 pending_add가 함께 실패하면 다시 쓸 근거가 없다. 열린 이슈의 working 라벨을 기록 status와
+# 직접 대조해 고친다. GitHub 출처만 본다(어댑터에 상태 라벨로 이슈를 찾는 공통 명령이 없다). 기록 없는 이슈(수동 실행), 아직 누가 돌리는 이슈,
+# label 재시도가 남은 기록(retry_pending_writes 몫)은 그대로 둔다. 코멘트는 다시 달지 않는다.
+RECONCILE_MAX=100
+RECONCILE_STATUSES='["failed","needs-info","needs-decision","needs-review"]'
+live_run_urls() { # runs 루트에서 러너가 살아 있는 running 런의 이슈 URL(줄)
+  local f="" rows="" url="" pid="" pg=""
+  local -a run_states=()
+  local q='select(type == "object" and .status == "running" and (.issue.url // "") != "")
+    | [.issue.url, (.process.pid // ""), (.process.child_pgid // "")] | map(tostring) | join("\u001f")'
+  for f in "$REAP_RUNS_ROOT"/*/*/state.json; do [[ ! -f "$f" ]] || run_states+=("$f"); done
+  (( ${#run_states[@]} > 0 )) || return 0
+  rows="$(jq -r "$q" "${run_states[@]}" 2>/dev/null)" \
+    || rows="$(for f in "${run_states[@]}"; do jq -r "$q" "$f" 2>/dev/null || true; done)"
+  while IFS=$'\037' read -r url pid pg; do
+    [[ -z "$url" ]] || runner_gone "$pid" "$pg" || printf '%s\n' "$url"
+  done <<<"$rows"
+}
+reconcile_working_labels() { # $1=허용 저장소 rows
+  local rows="$1" row="" project="" repo="" lab="" labs="" list="" n="" url="" key="" live="" status="" pid="" dir="" pending="" projects=""
+  local -a rflag=()
+  projects="$(state_q -c --argjson st "$RECONCILE_STATUSES" '[.issues // {} | .[] | objects | select(.status | IN($st[])) | .project // empty] | unique' 2>/dev/null)" || return 0
+  [[ -n "$projects" && "$projects" != "[]" ]] || return 0
+  while IFS= read -r row; do
+    [[ -n "$row" && "$row" != *'"ia_tracker":false'* ]] || continue
+    IFS=$'\037' read -r project repo <<<"$(jq -r --argjson ps "$projects" 'select(.project | IN($ps[])) | [(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
+    [[ -n "$project" ]] || continue
+    source_info "$repo" || continue
+    [[ "$SRC_KIND" == github ]] || continue
+    rflag=()
+    [[ -z "$SRC_SLUG" ]] || rflag=(--repo "$SRC_SLUG")
+    # state_labels로 이름을 바꾸기 전에 붙은 기본 이름도 본다.
+    labs="$(jq -r --arg d "${PREFIX}working" '[.state_labels.working // empty, $d] | unique[]' <<<"$SRC_SETTINGS" 2>/dev/null)" || continue
+    list=""
+    while IFS= read -r lab; do
+      [[ -n "$lab" ]] || continue
+      list+="$( (cd "$repo" && gh issue list ${rflag[@]+"${rflag[@]}"} --state open --label "$lab" --json number,url --limit "$RECONCILE_MAX") 2>/dev/null \
+        | jq -r '.[]? | "\(.number)\u001f\(.url // "")"' 2>/dev/null || true)"$'\n'
+    done <<<"$labs"
+    list="$(awk 'NF && !seen[$0]++' <<<"$list")"
+    [[ -n "$list" ]] || continue
+    # 라벨을 읽은 뒤에 훑는다 — 그 라벨을 붙인 런이 빠지지 않게.
+    live="$(live_run_urls)"
+    while IFS=$'\037' read -r n url; do
+      [[ "$n" =~ ^[0-9]+$ ]] || continue
+      [[ -z "$url" || $'\n'"$live"$'\n' != *$'\n'"$url"$'\n'* ]] || continue
+      key="$project#$n"
+      # 쓰기 직전에 다시 읽는다 — 그사이 worker가 가져갔으면(working) 건드리지 않는다.
+      IFS=$'\037' read -r status pid dir pending <<<"$(rec_get "$key" | jq -r '[(.status // ""), (.worker_pid // ""), (.runner_dir // ""),
+        any((.pending_writes // [])[]; .op == "label")] | map(tostring) | join("\u001f")' 2>/dev/null)"
+      case "$status" in failed|needs-info|needs-decision|needs-review) ;; *) continue ;; esac
+      [[ "$pending" == false ]] || continue
+      ! alive "$pid" || continue
+      [[ -z "$dir" ]] || ! run_busy "$dir/state.json" || continue
+      if write_op "$repo" label "$n" "$status"; then
+        log_event "$project" label_reconciled "$key" "$(jq -cn --arg s "$status" '{from:"working", state:$s}')"
+      else
+        log_event "$project" label_error "$key" "$(jq -cn --arg s "$status" --arg e "$WRITE_ERR" '{state:$s,error:$e}')"
+        pending_add "$key" label "$status" "$WRITE_ERR"
+      fi
+    done <<<"$list"
   done <<<"$rows"
 }
 
@@ -2058,6 +2129,7 @@ command_sync() {
   reap_runs
   retry_pending_writes "$TICK_ROWS"
   sync_records "$TICK_ROWS"
+  reconcile_working_labels "$TICK_ROWS"
   check_duplicates "$TICK_ROWS"
   sync_labeled "$TICK_ROWS"
 }
@@ -2071,6 +2143,7 @@ command_tick() {
   # 관문 충돌 해결 worker(#1151)는 LLM 런을 띄우는 이 회차의 동기화에서만 띄운다(sync 명령은 LLM 없음).
   LLM_TICK=1
   sync_records "$rows"
+  reconcile_working_labels "$rows"
   check_duplicates "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do
