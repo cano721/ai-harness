@@ -2558,7 +2558,7 @@ run_in_group() { # command... → 그 명령의 종료 코드
   return "$rc"
 }
 # 이끄는 프로세스가 막 끝난 그룹은 거둬지기 전 잠깐 살아 보일 수 있어 한 번 더 보고 판정한다.
-# 노드 이름·라벨은 부른 쪽(run_agent·verify_checks)의 지역 변수다. 기록은 다음 상태 쓰기와 함께 남는다.
+# 노드 이름·라벨은 부른 쪽(agent_session·verify_checks)의 지역 변수다. 기록은 다음 상태 쓰기와 함께 남는다.
 leftover_group() { # pgid
   local pgid="$1" lg_node="${node:-}" lg_label="${label:-}" cleaned=true
   sleep 0.2
@@ -2823,9 +2823,12 @@ go() { # from outcome [jq-filter [jq args...]] → 그래프에 선언된 전이
 # claude stream-json 이벤트에서 도구 호출 한 줄과 최종 result만 남긴다. 원본은 파일 내용이 담긴 도구 입출력이라 디스크에 쓰지 않는다.
 # Bash는 명령 대신 description(없으면 앞의 VAR=값을 건너뛴 실행어 이름)만 보인다. 명령 인자·환경 대입에 토큰이 들어갈 수 있다.
 # Write·Edit 본문, Agent 프롬프트는 보이지 않는다. Grep·Glob은 검색어를 60자까지 보인다.
+# jq -R(원문 읽기)은 긴 줄을 버퍼 경계에서 잘라 한글을 깨뜨리므로(#1282) JSON 파서로 읽는다. 파서는 JSON이 아닌 줄에서 멈추므로
+# 객체 꼴이 아닌 줄(잡음·잘린 줄)은 grep이 먼저 거른다.
 stream_progress() { # label → stdout: result 이벤트 한 줄
   local label="$1" kind line
-  jq --unbuffered -rR --arg repo "$REPO/" 'fromjson? |
+  { LC_ALL=C grep -a --line-buffered '^{.*}$' || [[ $? == 1 ]]; } |
+  jq --unbuffered -r --arg repo "$REPO/" '
     if .type == "assistant" then
       .message.content[]? | select(.type == "tool_use") | .input as $in
       | "P\t" + .name + (
@@ -2854,7 +2857,7 @@ stream_progress() { # label → stdout: result 이벤트 한 줄
 # result 오류 문구(hit your … limit · usage limit reached)다. 네트워크·5xx·overloaded 같은 다른 오류는 지금처럼 incomplete로 끝난다.
 # 설정(user_config): HM_RUNNER_LIMIT_RESUME(기본 1) · _FALLBACK_MINUTES(60) · _MAX_WAIT_HOURS(192) · _MAX_RETRIES(3) · _ACCOUNT_RETRY(0)
 # · 테스트 이음매 _MARGIN_SECONDS(120) · _POLL_SECONDS(30). codex 노드는 대상이 아니다.
-# 재대기 횟수·시도한 계정 폴더는 노드 세션(run_agent 한 번) 안에서 센다. 상태의 .limit_waits[node]·.limit_accounts[node]는 그 기록이다.
+# 재대기 횟수·시도한 계정 폴더는 노드 세션(agent_session 한 번) 안에서 센다. 상태의 .limit_waits[node]·.limit_accounts[node]는 그 기록이다.
 SESSION_CONFIG_DIR="" LIMIT_TRIED="" LIMIT_WAITS=0 LIMIT_SLEEP_PID="" LIMIT_RESET="" LIMIT_TYPE=""
 limit_int() { # KEY default → 0 이상의 정수 설정값(아니면 기본값)
   local v
@@ -2978,8 +2981,56 @@ review_model_args() { # node runtime → 그 런타임 CLI에 붙일 인자(한 
     [[ -z "$effort" ]] || printf '%s\n' -c "model_reasoning_effort=$effort"
   fi
 }
+# 노드 출력의 깨진 문자(U+FFFD, #1282) 위치를 "line N byte M, … (T in total)"로 낸다. 없으면 아무것도 내지 않는다.
+# 스키마가 있는 JSON 출력이면 이스케이프 \ufffd도 센다 — 다음 단계의 jq가 글자로 푼다. 역슬래시 자체가 이스케이프된 표기(\\ufffd)는 아니다.
+# 정상 출력은 grep만 거친다. 위치는 awk마다 다른 멀티바이트 처리를 피하려고 바이트를 ASCII 한 글자씩으로 바꿔 센다.
+broken_spots() { # file schema
+  local esc=""
+  if [[ -n "$2" ]] && LC_ALL=C grep -aqE '(^|[^\])(\\\\)*\\u[fF][fF][fF][dD]' "$1" && jq empty "$1" >/dev/null 2>&1; then
+    esc=1
+  elif ! LC_ALL=C grep -aqF $'\xef\xbf\xbd' "$1"; then
+    return 0
+  fi
+  LC_ALL=C tr '\001-\003\200-\274\276\300-\356\360-\377' '.' <"$1" | LC_ALL=C tr '\357\277\275' '\001\002\003' | LC_ALL=C awk -v esc="$esc" '
+    BEGIN { re = "\001\002\003"; if (esc != "") re = re "|\\\\+u[fF][fF][fF][dD]" }
+    {
+      s = $0; off = 0
+      while (match(s, re)) {
+        at = 0
+        if (substr(s, RSTART, 1) == "\001") at = RSTART
+        else if ((RLENGTH - 5) % 2) at = RSTART + RLENGTH - 6
+        if (at && ++n <= 3) out = out (n > 1 ? ", " : "") "line " NR " byte " (off + at)
+        off += RSTART + RLENGTH - 1
+        s = substr(s, RSTART + RLENGTH)
+      }
+    }
+    END { if (n) printf "%s%s (%d in total)", out, (n > 3 ? ", …" : ""), n }'
+}
 # run_agent <node> <label> <prompt> [schema] → $RUN/<label>.out. 쓰기 권한은 그래프의 nodes.<node>.write가 정한다.
+# 결과에 깨진 문자가 있으면(#1282) 다음 단계로 넘기지 않고 .out.broken-1로 옮긴 뒤 사유를 붙여 같은 세션을 한 번 더 띄운다. 그래도 깨지면
+# .out.broken-2로 옮기고 사람에게 넘긴다. 사용량 한도 재시도와 세션 실패는 agent_session이 따로 다룬다.
 run_agent() {
+  local ra_out="$RUN/$2.out" ra_spots ra_writable ra_note=""
+  agent_session "$@"
+  # watch-target-ci의 finish는 돌아온다. 실패한 세션은 .out이 없거나 비어 있어 여기서 끝난다.
+  [[ -s "$ra_out" ]] || return 0
+  ra_spots="$(broken_spots "$ra_out" "${4:-}")"
+  [[ -n "$ra_spots" ]] || return 0
+  mv -f "$ra_out" "$ra_out.broken-1"
+  log "$2: broken characters (U+FFFD) in the output at $ra_spots; kept as $ra_out.broken-1, running $1 once more"
+  read -r ra_writable _ <<<"$(node_attrs "$1")"
+  [[ "$ra_writable" != true || -n "$PUBLISH_READ_ONLY" ]] || ra_note="
+The changes your previous attempt made are already in the working tree. Do not revert or repeat them: check them, finish what is missing, and report the result again."
+  agent_session "$1" "$2" "$3
+
+[runner] output rejected: your previous result had broken characters (U+FFFD, the Unicode replacement character) at $ra_spots, so the driver did not pass it on. Read the original files again and copy the affected text from them. If you must refer to that character itself, write U+FFFD, never the character or its JSON escape.$ra_note" "${4:-}"
+  [[ -s "$ra_out" ]] || return 0
+  ra_spots="$(broken_spots "$ra_out" "${4:-}")"
+  [[ -n "$ra_spots" ]] || return 0
+  mv -f "$ra_out" "$ra_out.broken-2"
+  finish user_decision "$2 returned broken characters (U+FFFD) twice, so the result was not passed on: $ra_out.broken-2 at $ra_spots. Check that file, then run resume to run $1 again"
+}
+agent_session() { # node label prompt [schema] → 세션 한 번(사용량 한도 재시도 포함)의 결과를 $RUN/<label>.out에 둔다
   local node="$1" label="$2" prompt="$3" schema="${4:-}" rc=0 writable
   local out="$RUN/$label.out" network browser commands reads_run runtime model_args=() arg
   fp_invalidate

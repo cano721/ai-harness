@@ -117,6 +117,7 @@ workflow-polish-layout-sibling
 workflow-release-deploy
 workflow-merge-conditions
 workflow-merge-tci-watch
+workflow-node-encoding
 design-landing-refs
 workflow-publish-ui
 workflow-ui-accept

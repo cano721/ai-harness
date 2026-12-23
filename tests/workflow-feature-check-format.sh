@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 회귀 테스트 — 그래프 러너 — Brief checks 형식 검사(#376): 백틱·설명·목록 기호가 섞인 항목은 승인 전에 거부하고, exit 127이면 안내를 남긴다. 깨진 문자(U+FFFD)도 거부하고 한글 경로는 그대로 돌린다(#1020)
+# 회귀 테스트 — 그래프 러너 — Brief checks 형식 검사(#376): 백틱·설명·목록 기호가 섞인 항목은 승인 전에 거부하고, exit 127이면 안내를 남긴다. 깨진 문자(U+FFFD)도 승인으로 보내지 않고(#1282) 한글 경로는 그대로 돌린다(#1020)
 # 실행: bash tests/run.sh workflow-feature-check-format
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -132,28 +132,30 @@ CF_KO_RAN="$(jq -s -r '[.[][] | select((.reused | not) and (.skipped | not)) | "
 assert_eq "$(printf '0 %s' "$CF_KO_CHECK" | od -An -tx1)" "$(printf '%s' "$CF_KO_RAN" | od -An -tx1)" "checks.json keeps the Korean command byte for byte"
 pass "a check with a Korean path runs as written (#1020)"
 
-# 10. 깨진 문자(U+FFFD)가 든 checks·final_checks는 승인 전에 거부하고 원문 경로로 다시 쓰게 한다. 계속 깨져 있으면 승인 없이 끝난다.
-CF_BROKEN="grep -q 규칙 'design/ux/한"$'\xef\xbf\xbd\xef\xbf\xbd'"-규칙.md'"
-cf_broken_rejected() { # 설명 — 한 번 거부된 뒤 고친 Brief만 승인으로 간다
-  assert_eq "10:1" "$DRIVER_RC:$(run_state '.brief_rewrites // 0')" "$1 sends the brief back once before approval ($DRIVER_OUT)"
-  assert_contains "$(<"$(run_dir)/progress.log")" "깨진 문자(U+FFFD)" "$1: the log names the reason"
-  assert_contains "$(<"$(run_dir)/progress.log")" "$CF_BROKEN" "$1: the log names the item"
-  CF_BP="$(<"$FAKE_LOG.brief.prompt")"
-  assert_contains "${CF_BP#*Revise it with this feedback}" "$CF_BROKEN" "$1: the feedback quotes the item"
-  assert_contains "${CF_BP#*Revise it with this feedback}" "look up the real path in the repository" "$1: the feedback asks for the original path"
-  assert_eq "1" "$(run_state '[.history[] | select(.to == "approval")] | length')" "$1: only the rewritten brief reaches approval"
+# 10. Brief 출력의 checks·final_checks에 깨진 문자(U+FFFD)가 있으면 노드 출력의 깨짐 검사(#1282)가 형식 검사보다 먼저 같은 노드를 다시 돌린다.
+#     한 번만 깨지면 고친 Brief가 재작성 횟수 없이 승인으로 가고, 계속 깨지면 승인 없이 사람에게 넘긴다. 노드 출력이 아닌 릴리스 정책 checks는 형식 검사가 거부한다(#1020).
+export CF_BROKEN="grep -q 규칙 'design/ux/한"$'\xef\xbf\xbd\xef\xbf\xbd'"-규칙.md'"
+cf_broken_brief() { # scenario key times
+  new_driver_repo "$1"
+  FAKE_BROKEN_NODE=brief FAKE_BROKEN_TIMES="$3" FAKE_BROKEN_SH="jq '.$2 = [env.CF_BROKEN]' \"\$OUT\" >\"\$OUT.tmp\" && mv \"\$OUT.tmp\" \"\$OUT\"" \
+    FAKE_FINAL_CHECK="echo final" driver start --runtime codex --request "add feature"
 }
-new_driver_repo cf_broken
-FAKE_CHECK="$CF_BROKEN" FAKE_CHECK_REWRITE=true driver start --runtime codex --request "add feature"
-cf_broken_rejected "a check with U+FFFD"
-new_driver_repo cf_broken_final
-FAKE_FINAL_CHECK="$CF_BROKEN" FAKE_FINAL_CHECK_REWRITE="echo final" driver start --runtime codex --request "add feature"
-cf_broken_rejected "a final check with U+FFFD"
-new_driver_repo cf_broken_keep
-FAKE_CHECK="$CF_BROKEN" driver start --runtime codex --request "add feature"
-assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "a check that stays broken ends incomplete ($DRIVER_OUT)"
-assert_eq "0" "$(run_state '[.history[] | select(.to == "approval")] | length')" "the broken brief never reached approval"
-pass "checks and final_checks with a broken character are rejected before approval (#1020)"
+for key in checks final_checks; do
+  cf_broken_brief "cf_broken_$key" "$key" 1
+  assert_eq "10:0:2" "$DRIVER_RC:$(run_state '.brief_rewrites // 0'):$(grep -c '^brief ' "$FAKE_LOG")" "broken $key run the brief node again without a rewrite ($DRIVER_OUT)"
+  assert_contains "$(<"$(run_dir)/progress.log")" "broken characters (U+FFFD)" "$key: the log names the reason"
+  assert_eq '["true"]:["echo final"]' "$(run_state '(.checks | tojson) + ":" + (.final_checks | tojson)')" "$key: the approved commands are the intact ones"
+  assert_eq "1" "$(run_state '[.history[] | select(.to == "approval")] | length')" "$key: only the intact brief reaches approval"
+  cf_broken_brief "cf_broken_keep_$key" "$key" 9
+  assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "$key that stay broken go to a person ($DRIVER_OUT)"
+  assert_eq "0" "$(run_state '[.history[] | select(.to == "approval")] | length')" "$key: the broken brief never reached approval"
+done
+rel_repo cf_rel_broken ".release_policy.checks = [$(jq -n 'env.CF_BROKEN')]"
+: >"$DRIVER_TMP/data/config"
+driver start --runtime codex --workflow release --version 1.3.0
+assert_eq "20:user_decision" "$DRIVER_RC:$(run_state .status)" "a release policy check with U+FFFD goes to a person ($DRIVER_OUT)"
+assert_contains "$(run_state .release.blocked)" "깨진 문자(U+FFFD)" "release.blocked names the reason"
+pass "checks and final_checks with a broken character never reach approval (#1020, #1282)"
 
 # 11. Brief 프롬프트는 경로를 원문 그대로, 문서의 명령은 필수 인자까지 문서의 형태 그대로 쓰라고 지시한다.
 new_driver_repo cf_path_rule
