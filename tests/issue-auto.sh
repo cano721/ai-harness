@@ -1942,4 +1942,52 @@ assert_eq "sweep" "$(paste -sd' ' "$e1243_am" 2>/dev/null)" "a leftover empty wo
 assert_file "$e1243_data/.auto-tick-at"
 pass "backfill-due worker reclaims an abandoned empty worker lock"
 
+# A1~A3(#1335) sync가 목록을 읽은 뒤 worker가 결과를 남기고 끝나면, 낡은 working·죽은 pid로 worker_lost 실패를 덮어쓰지 않는다.
+ia_race_working() { # worker pid가 죽은 working 기록(#501) 앞에 #500을 둔다. $1=라벨(worker가 끝내며 붙인 것)
+  ia_reset
+  ia_race_front
+  ia_issue 501 alice "$1" "$ACC"
+  ia_race_record 501 "$(jq -cn --argjson pid "$(ia_dead_pid)" '{status:"working", worker_pid:$pid, pid_seen:$pid, action:"pr"}')"
+}
+ia_race_working harness:pr-open
+ia_race_hook "$IA_RACE_FRONT" 501 "$(jq -cn --arg pr "$IA_RACE_PR" --arg mc "$IA_RACE_MC" --argjson e "$(date +%s)" \
+  '{status:"verifying", pr:$pr, clone:null, merge_commit:$mc, merged_epoch:$e, post_merge:{}}')"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 verifying '["harness:pr-open"]' "A1 working to verifying during sync"
+pass "issue-auto sync does not fail a record that moved to verifying after the list was read"
+
+ia_race_working harness:done
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "A2 working to done during sync"
+pass "issue-auto sync does not fail a record that finished after the list was read"
+
+ia_race_working harness:needs-review
+ia_race_hook "$IA_RACE_FRONT" 501 "$(jq -cn --arg pr "$IA_RACE_PR" '{status:"needs-review", pr:$pr, clone:null}')"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 needs-review '["harness:needs-review"]' "A3 working to needs-review during sync"
+pass "issue-auto sync does not fail a record that went to review after the list was read"
+
+# A4(#1335) 대조군: 앞 기록 조회 중에도 기록이 그대로면 정말 사라진 worker라 예전처럼 worker_lost 실패다.
+ia_race_working harness:working
+ia_race_hook "$IA_RACE_FRONT" 501 '{}'
+ia sync >/dev/null 2>&1
+assert_eq yes "$(ia_race_fired)" "A4 the hook ran"
+assert_eq 'failed|failed|worker_lost' "$(ia_rec 501 '| "\(.status)|\(.result)|\(.reason)"')" "A4 a truly lost worker fails"
+assert_eq '["harness:failed"]' "$(ia_labels 501)" "A4 failed label"
+assert_eq 1 "$(ia_issue_comments 501)" "A4 one failure comment"
+assert_eq finished "$(ia_issue_events 501)" "A4 one finished event"
+assert_eq 'failed|worker_lost' "$(jq -r 'select(.issue == "acme#501") | "\(.outcome)|\(.reason)"' "$IA_DATA/issue-auto/runs.jsonl")" "A4 the event says worker_lost"
+pass "issue-auto sync still fails a truly lost worker"
+
+# D1(#1335) needs-review 기록의 PR 상태를 묻는 동안 다른 쪽이 done으로 끝내면, 조회 결과(CLOSED)로 failed를 덮어쓰지 않는다.
+ia_reset
+ia_issue 502 alice harness:done "$ACC"
+ia_race_record 502 "$(jq -cn --arg pr "$IA_RACE_PR" '{status:"needs-review", pr:$pr}')"
+ia_pr "$IA_RACE_PR" CLOSED
+ia_race_hook 'pr view */pull/7 *' 502 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 502 "done" '["harness:done"]' "D1 needs-review to done during the PR query"
+pass "issue-auto sync keeps a record that finished while its PR state was read"
+
 finish_tests
