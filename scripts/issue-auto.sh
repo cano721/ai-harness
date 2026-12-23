@@ -1047,6 +1047,7 @@ gate_reason_hint() { # $1=reason → 사람이 볼 것 한 줄
   case "$1" in
     ci_failed:rerun_*) echo "원격 CI 실패 job을 자동으로 다시 실행했지만 통과를 확인하지 못했습니다(${1#ci_failed:rerun_}: limit 상한 도달·failed 다시 실패·timeout 대기 초과·unavailable 다시 실행 불가). CI 로그를 확인하세요."; return 0 ;;
     independent_review_error:usage_limit) echo "독립 리뷰가 사용량 한도에 막혀 판정을 내지 못했습니다(사용량 한도 대기 상한 초과). PR diff를 직접 리뷰하세요."; return 0 ;;
+    no_ci) echo "CI가 없는 저장소입니다. PR을 리뷰한 뒤 수동으로 병합하거나, CI 없이도 자동 병합하려면 \`~/.ai-harness/config\`에 \`HM_AUTO_MERGE_REQUIRE_CI=0\`(또는 기준 브랜치 \`.ai-harness/harness.json\`에 \`auto_merge.require_ci: false\`)을 설정하세요. 둘 중 한쪽이라도 true면 CI를 요구합니다."; return 0 ;;
   esac
   case "$(gate_reason_class "$1")" in
     protected_path) echo "보호 경로(${1#protected_path:}) 변경은 자동으로 병합하지 않습니다. 그 변경이 의도된 것인지 확인하세요." ;;
