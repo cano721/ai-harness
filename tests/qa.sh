@@ -337,6 +337,11 @@ for WQ_T in "## web" "## mobile-native" "## api" "## desktop"; do
 $WQ_T
 " "checklist has the $WQ_T section"
 done
+# 입력 중 끊김(#1334): 사용성 축에서 바깥 클릭·Esc·뒤로 가기·새로 고침 뒤 입력값이 남는지 본다.
+WQ_UX="$(awk '/^## 7\. /{f=1;next} /^## /{f=0} f' "$WQ_CHK")"
+for WQ_T in "바깥(딤) 클릭" "새로 고침" "경고 없이 입력이 사라지면"; do
+  assert_contains "$WQ_UX" "$WQ_T" "usability section checks input loss on interruption: $WQ_T"
+done
 WQ_SEC() { awk -v h="$1" '/^## /{on = ($0 == h)} on' "$WQ_CHK"; }
 WQ_NATIVE="$(WQ_SEC "## mobile-native")"
 for WQ_T in 권한 거부 "백그라운드 복귀" 딥링크 푸시 오프라인 "OS 버전" "기기 크기" "접근성 글자 크기"; do

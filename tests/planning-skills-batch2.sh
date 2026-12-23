@@ -268,6 +268,22 @@ for w in "relative path inside \`<product>\`" "after the user confirms" "read-on
 done
 pass "persona-ux-check records reports where the repository rules say, only after confirmation (#1229)"
 
+# 사용성 질문(#1334): 코드만 읽고 결론 내지 않는다. 화면을 따라가고, 못 띄우면 "화면 미확인"을 밝힌다.
+# 따라갈 때 입력 중 끊김(바깥 클릭·Esc·뒤로·새로 고침)에 입력값이 남는지 본다.
+PS2_PXDESC="$(awk '/^---$/{n++; next} n==1 && /^description:/{print; exit}' "$ROOT/skills/persona-ux-check/SKILL.md")"
+assert_contains "$PS2_PXDESC" "쓰기 편해?" "persona-ux-check triggers on a usability question"
+assert_contains "$PS2_PXDESC" "never answered from code alone" "persona-ux-check description says usability is not answered from code"
+PS2_PXUQ="$(awk '/^## Usability questions/{f=1;next} /^## /{f=0} f' "$ROOT/skills/persona-ux-check/SKILL.md")"
+[ -n "$PS2_PXUQ" ] || fail "persona-ux-check has a Usability questions section"
+for w in "do not conclude from reading the code" "from start to finish" "화면 미확인"; do
+  assert_contains "$PS2_PXUQ" "$w" "persona-ux-check usability rule says $w"
+done
+PS2_PXWALK="$(awk '/^## 2\. Walk through/{f=1;next} /^## /{f=0} f' "$ROOT/skills/persona-ux-check/SKILL.md")"
+for w in "click outside a dialog" "reload" "whether the input survives"; do
+  assert_contains "$PS2_PXWALK" "$w" "persona-ux-check walk breaks the flow mid-input: $w"
+done
+pass "persona-ux-check answers usability from the screen, not code, and checks input loss on interruption (#1334)"
+
 # 문서·CHANGELOG(#1229)
 assert_contains "$(<"$ROOT/docs/configuration.md")" "기본 모드" "configuration.md documents the plan-start default mode"
 assert_contains "$(<"$ROOT/docs/configuration.md")" "리포트 기록 위치" "configuration.md documents the persona report location"
