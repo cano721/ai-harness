@@ -166,6 +166,12 @@ def links_of(sig):
     return {"duplicate_of": dup, "duplicates": dups}
 
 
+def pr_hosts_of(rows):
+    """닿지 않는 PR 호스트(#1311). status의 kind=pr_host 줄에서 {host, since} 문자열만 최대 10개 싣는다."""
+    return [{"host": r["host"][:200], "since": str(r.get("since") or "")[:40]}
+            for r in rows if r.get("kind") == "pr_host" and isinstance(r.get("host"), str) and r["host"]][:10]
+
+
 def followups_of(sig):
     """자동 수정이 남긴 후속 항목(#729). 상태 파일 값을 믿지 않고 {title, location, reason} 문자열만 최대 10개 싣는다."""
     rows = sig.get("followups")
@@ -188,11 +194,11 @@ class Store:
         self._out = {}  # 명령 -> (파일 지문, 출력)
 
     def _fingerprint(self):
-        """status·runs 출력이 기대는 파일(실행 기록·상태 파일)의 크기·수정 시각. 바뀌지 않았으면 다시 돌리지 않는다 —
+        """status·runs 출력이 기대는 파일(실행 기록·상태 파일·PR 호스트 상태·대상 저장소를 정하는 config)의 크기·수정 시각. 바뀌지 않았으면 다시 돌리지 않는다 —
         sweep마다 건너뜀 기록이 쌓여 runs.jsonl이 커져도 보드가 몇 초마다 전체를 다시 훑지 않게."""
         af = os.path.join(self.data, "autofix")
         parts = []
-        for p in [os.path.join(af, "runs.jsonl")] + sorted(glob.glob(os.path.join(af, "*", "state.json"))):
+        for p in [os.path.join(af, "runs.jsonl"), os.path.join(af, "pr-hosts.json"), os.path.join(self.data, "config")] + sorted(glob.glob(os.path.join(af, "*", "state.json"))):
             try:
                 st = os.stat(p)
                 parts.append((p, st.st_size, st.st_mtime_ns))
@@ -263,7 +269,8 @@ class Store:
         cfg = self.config()
         targets = set(cfg.get("repos") or [])
         out = self._cached(["status"])
-        sigs = _lines(out)
+        status = _lines(out)
+        sigs = [s for s in status if s.get("kind") != "pr_host"]
         out = self._cached(["runs", "--limit", str(RUNS_WINDOW)])
         events = _lines(out)
         last_run = {}
@@ -302,7 +309,8 @@ class Store:
             if log and os.path.isfile(os.path.join(self.logs, log)):
                 r["log"] = log
             recent.append(r)
-        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4)}
+        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4),
+                "pr_hosts": pr_hosts_of(status)}
 
     def forget_items(self):
         """items() 캐시를 버린다 — 큐 기록을 바꾼 직후 다음 목록이 새 상태를 읽게."""

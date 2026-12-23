@@ -45,6 +45,8 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 
 관찰 창은 `quiet_hours`와 "수정 전 빈도로 3건이 나왔을 시간" 중 긴 쪽(최대 14일)이다 — 드문 에러를 짧게 보고 해결로 판정하지 않는다. `gave_up`·`regressed`가 있으면 재발 근거(`regressions`)를 함께 보여 준다. 무인 실행이 남긴 원인 분석 요약(`summary`, 비밀값 가림)이 있으면 함께 보여 준다.
 
+`kind: "pr_host"` 줄은 시그니처가 아니라 닿지 않는 PR 호스트다(`host`·`since`·`reason`·`message`). 있으면 표 위에 `message`와 호스트 이름을 한 줄로 알린다. 네트워크 오류(VPN 끊김·DNS·timeout)면 그 호스트의, HTTP 403이면 그 저장소의 PR 확인이 멈춘 상태이고, 다시 닿으면 다음 검증이 저절로 이어 간다. 403이 이어지면 IP 허용 목록과 토큰 권한을 함께 확인하게 한다. 그동안 시그니처의 `verify_fail_*`는 바뀌지 않는다.
+
 상태 파일을 통째로 잃은 프로젝트는 다음 검증이 실행 기록(`runs.jsonl`)에서 시그니처를 되살리고(`recovered`), 그 전까지도 `status`는 `recovered: "runs"`로 보여 준다. 상태 파일 안에서 일부러 지운 시그니처는 되살리지 않는다. `sweep`은 이제 검증만 한다(호환 이름).
 
 ## 수동 수정 (`/autofix [<프로젝트>]`)

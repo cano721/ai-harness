@@ -17,6 +17,7 @@ source "$DIR/lib.sh"
 
 AF_DIR="$HM_DATA_DIR/autofix"
 RUNS_FILE="$AF_DIR/runs.jsonl"
+PR_HOSTS_FILE="$AF_DIR/pr-hosts.json"
 SWEEP_LOCK="$AF_DIR/.sweep.lock"
 IA_STATE_FILE="$HM_DATA_DIR/issue-auto/state.json"
 # 0으로 시작하는 수(08·01000)는 bash 산술이 8진수로 읽으므로 받지 않는다.
@@ -34,7 +35,7 @@ usage:
   autofix-auto.sh sweep                         # verify의 호환 이름(HM_AUTOFIX_AUTO=1일 때). 수정 실행은 이슈 감시 큐가 한다
   autofix-auto.sh candidates --project <id> [--root <repo>]
                                                 # 지금 수정 대상이 될 에러(JSON lines). 수동 조회라 HM_AUTOFIX_REPOS와 무관
-  autofix-auto.sh status [--project <id>]       # 시그니처별 상태
+  autofix-auto.sh status [--project <id>]       # 시그니처별 상태 + 닿지 않는 PR 호스트(kind: pr_host)
   autofix-auto.sh track --project <id> --candidate <json> --pr <url>   # 수동으로 연 PR도 판정 대상에 올린다
   autofix-auto.sh runs [--limit N]
   autofix-auto.sh migrate [--project <id>] [--apply]
@@ -141,6 +142,84 @@ pr_status_failure() { # $1=종료 코드 $2=stderr 파일
   fi
   printf '%s' "$out"
 }
+
+# ── PR 호스트 불통(#1311) ─────────────────────────────────────────────────────
+# 네트워크 오류와 403은 시그니처가 아니라 호스트의 문제다. 호스트마다 상태 하나만 두고 막히기 시작할 때 한 줄만 기록한다.
+# network는 호스트 전체, forbidden은 그 저장소만 막힌 것으로 본다(open-pr.sh가 응답 본문을 버려 IP 허용 목록과 권한 403을 가르지 못한다).
+PR_NET_CODES='5|6|7|28|35|52|55|56|60'
+pr_failure_kind() { # $1=종료 코드 $2=stderr 파일 → network | forbidden | reached(호스트가 응답함) | other
+  if grep -qE 'HTTP[ /]?403|IP allow list' "$2" 2>/dev/null; then echo forbidden
+  elif [[ "$1" == 0 ]] || grep -qE 'HTTP[ /]?[0-9]{3}|^GraphQL: ' "$2" 2>/dev/null; then echo reached
+  elif [[ "$1" =~ ^($PR_NET_CODES)$ ]] || grep -qE "^curl: \(($PR_NET_CODES)\)" "$2" 2>/dev/null \
+    || grep -qiE 'error connecting to|no such host|could not resolve host|i/o timeout|connection (refused|reset by peer|timed out)|TLS handshake timeout|context deadline exceeded|network is unreachable|no route to host|dial tcp' "$2" 2>/dev/null; then echo network
+  else echo other; fi
+}
+
+# PR URL → {host, repo}(소문자), 모양이 다르면 null
+PR_REF_DEF='def pr_ref: (tostring | capture("^https?://(?:[^/@]*@)?(?<host>[A-Za-z0-9.:-]+)/(?<repo>[^/?#[:space:]]+/[^/?#[:space:]]+)/") | map_values(ascii_downcase)) // null;'
+
+# HM_AUTOFIX_REPOS에 든 프로젝트의 pr_open이 가리키는 {host, repo} 배열. $1=project면 그 프로젝트만
+pr_refs() {
+  local p="" file=""
+  while IFS= read -r p; do
+    [[ -n "$p" && ( -z "${1:-}" || "$p" == "$1" ) ]] || continue
+    file="$(state_file "$p")"
+    [[ ! -s "$file" ]] || jq -c "$PR_REF_DEF"' .signatures[]? | select(.status == "pr_open") | .pr | pr_ref | values' "$file" 2>/dev/null
+  done <<<"$(tr -s ',[:space:]' '\n' <<<"${HM_AUTOFIX_REPOS:-}")" | jq -sc 'unique'
+}
+
+pr_hosts_get() { # 모양이 깨진 파일은 빈 상태로 읽는다
+  local v=""
+  v="$(jq -c '{hosts: ((.hosts? // {}) | if type == "object" then . else {} end
+    | with_entries(select(.value | type == "object") | .value.repos |= (if type == "array" then map(strings) else [] end)))}' "$PR_HOSTS_FILE" 2>/dev/null)"
+  [[ -n "$v" ]] || v='{"hosts":{}}'
+  printf '%s\n' "$v"
+}
+
+# 열린 PR이 더는 가리키지 않는 저장소·호스트를 뺀다. $refs=pr_refs 결과
+PR_HOSTS_PRUNE='.hosts |= with_entries(.key as $h | select(any($refs[]; .host == $h))
+  | .value.repos |= map(. as $r | select(any($refs[]; .host == $h and .repo == $r)))
+  | select(.value.network == true or (.value.repos | length) > 0))'
+
+pr_hosts_update() { # $1=network|forbidden|reached|prune [$2=host] [$3=owner/repo] [$4=이유]
+  local op="$1" host="${2:-}" repo="${3:-}" why="${4:-}" lock="$AF_DIR/.pr-hosts.lock" cur="" next="" refs='[]' rc=0
+  cur="$(pr_hosts_get)"
+  # 지울 표시가 없으면 lock도 잡지 않는다 — 대부분의 조회가 여기서 끝난다.
+  case "$op" in
+    reached) jq -e --arg h "$host" '.hosts | has($h)' <<<"$cur" >/dev/null || return 0 ;;
+    prune) jq -e '.hosts | length > 0' <<<"$cur" >/dev/null || return 0 ;;
+  esac
+  mkdir -p "$AF_DIR" || return 1
+  hm_acquire_lock "$lock" 250 || { printf 'PR 호스트 상태 lock 실패\n' >&2; return 1; }
+  cur="$(pr_hosts_get)"
+  if [[ "$op" == prune ]]; then
+    refs="$(pr_refs)"
+    next="$(jq -c --argjson refs "${refs:-[]}" "$PR_HOSTS_PRUNE" <<<"$cur")"
+  else
+    next="$(jq -c --arg op "$op" --arg h "$host" --arg r "$repo" --arg w "$why" --arg now "$(now_iso)" '
+      .hosts[$h] as $old
+      | (if $op == "reached" then ($old // {network:false, repos:[]}) + {network:false} | .repos -= [$r]
+         else ($old // {since:$now, network:false, repos:[]}) + {network:($op == "network"), reason:$w}
+           | if $op == "forbidden" then .repos = (.repos + [$r] | unique) else . end end) as $new
+      | if $new.network or ($new.repos | length) > 0 then .hosts[$h] = $new else del(.hosts[$h]) end' <<<"$cur")"
+  fi
+  if [[ -n "$next" && "$next" != "$cur" ]]; then
+    if printf '%s\n' "$next" >"$PR_HOSTS_FILE.tmp" && mv "$PR_HOSTS_FILE.tmp" "$PR_HOSTS_FILE"; then
+      # 새 항목 판정과 기록을 같은 lock 안에서 해 겹친 verify도 한 줄만 남긴다.
+      if [[ "$op" != prune ]] && jq -en --arg h "$host" --argjson a "$cur" --argjson b "$next" '($a.hosts | has($h) | not) and ($b.hosts | has($h))' >/dev/null; then
+        append_run "$(jq -cn --arg at "$(now_iso)" --arg h "$host" --arg w "$why" '{at:$at,event:"pr_host_unreachable",host:$h,reason:$w}')"
+      fi
+    else
+      rc=1
+    fi
+  fi
+  hm_release_lock "$lock"
+  return "$rc"
+}
+
+# 이번 실행에서 막힌 것으로 확인한 "<host>"·"<host> <owner/repo>" 줄 목록. 프로젝트를 넘어 이어진다(bash 3.2라 연관 배열을 쓰지 않는다).
+PR_BLOCKED=$'\n'
+pr_blocked() { [[ "$PR_BLOCKED" == *$'\n'"$1"$'\n'* || "$PR_BLOCKED" == *$'\n'"$1 $2"$'\n'* ]]; }
 
 # 실행 기록에 PR까지 남았는데 상태가 attempting에 머문 시그니처를 PR 상태로 되돌린다(상태 기록 실패 복구).
 # 실행 기록의 finished 한 줄을 시그니처 상태로 옮기는 규칙(예전 실행 기반의 결과 분기와 같다 — 이전 전 기록 복구용). 입력: finished 이벤트.
@@ -283,13 +362,30 @@ verify_repo() { # $1=repo json
     status="$(jq -r '.status' <<<"$rec")"
     case "$status" in
       pr_open)
-        local st="" state="" merged_at="" commit="" pr_rc=0 pr_err="" why="" clear_fail=""
+        local st="" state="" merged_at="" commit="" pr_rc=0 pr_err="" why="" clear_fail="" host="" slug="" kind="reached"
+        IFS=$'\t' read -r host slug <<<"$(jq -r "$PR_REF_DEF"' .pr | pr_ref | values | [.host, .repo] | @tsv' <<<"$rec")"
+        [[ -z "$host" ]] || ! pr_blocked "$host" "$slug" || continue
         pr_err="$(mktemp "${TMPDIR:-/tmp}/hm-af-pr-status.XXXXXX")" || pr_err=/dev/null
         st="$(pr_status "$(jq -r '.pr' <<<"$rec")" 2>"$pr_err")" || pr_rc=$?
         if (( pr_rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
-          # 같은 이유로 이어지는 실패는 실행 기록에 다시 쌓지 않고 횟수·시작 시각만 시그니처 상태에 둔다(#1194).
+          kind="$(pr_failure_kind "$pr_rc" "$pr_err")"
           why="$(pr_status_failure "$pr_rc" "$pr_err")"
           [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+          case "$host:$kind" in
+            :*|*:other) ;;
+            *:reached) pr_hosts_update reached "$host" "$slug" ;;
+            *)
+              # 호스트 불통: 이 시그니처의 기록은 건드리지 않고 이번 실행의 나머지 조회를 건너뛴다(#1311).
+              if [[ "$kind" == network ]]; then PR_BLOCKED="$PR_BLOCKED$host"$'\n'; else PR_BLOCKED="$PR_BLOCKED$host $slug"$'\n'; fi
+              case "$why" in
+                *HTTP*|*curl:*) ;;
+                *) if [[ "$kind" == network ]]; then why="$why · 네트워크 오류"; else why="$why · IP 허용 목록 거부"; fi ;;
+              esac
+              pr_hosts_update "$kind" "$host" "$slug" "$why"
+              continue
+              ;;
+          esac
+          # 같은 이유로 이어지는 실패는 실행 기록에 다시 쌓지 않고 횟수·시작 시각만 시그니처 상태에 둔다(#1194).
           set_sig "$project" "$sig" '{verify_fail_count:(($cur.verify_fail_count // 0) + 1),
             verify_failed_since:($cur.verify_failed_since // $now), verify_fail_reason:$w}' --arg w "$why"
           [[ "$(jq -r '.verify_fail_reason // empty' <<<"$rec")" == "$why" ]] \
@@ -297,6 +393,7 @@ verify_repo() { # $1=repo json
           continue
         fi
         [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+        [[ -z "$host" ]] || pr_hosts_update reached "$host" "$slug"
         # 조회가 다시 성공하면 실패 표시를 지운다. 값이 남아 있을 때만 쓴다 — 복구 때 null로 남긴 키로는 다시 쓰지 않는다.
         clear_fail='{}'
         jq -e '(.verify_fail_count // .verify_failed_since // .verify_fail_reason) != null' <<<"$rec" >/dev/null 2>&1 \
@@ -397,6 +494,7 @@ command_verify() {
   local project="" row=""
   [[ "${1:-}" == "--project" ]] && project="${2:-}"
   while IFS= read -r row; do verify_repo "$row"; done < <(monitored_repos "$project")
+  pr_hosts_update prune
 }
 
 # ── 후보 선정 ─────────────────────────────────────────────────────────────────
@@ -765,6 +863,12 @@ command_status() {
     | {project:$p, signature:.key} + (.value | '"$SIG_VIEW"')
     + {duplicates: [$all | to_entries[] | select((.value.duplicate_of.signature? // "") == $k) | .key]}' \
     "${files[@]}" 2>/dev/null
+  if [[ -s "$PR_HOSTS_FILE" ]]; then
+    # 표시 여부는 verify의 정리와 같은 규칙이고, --project면 그 프로젝트의 열린 PR이 쓰는 호스트만 낸다.
+    pr_hosts_get | jq -c --argjson refs "$(pr_refs)" --argjson mine "$(pr_refs "$project")" "$PR_HOSTS_PRUNE"'
+      | .hosts | to_entries[] | select(.key as $h | any($mine[]; .host == $h))
+      | {kind:"pr_host", host:.key, since:.value.since, reason:.value.reason, message:"PR 호스트에 닿지 않음 (since \(.value.since))"}'
+  fi
   [[ -f "$RUNS_FILE" ]] || return 0
   while IFS= read -r p; do
     [[ -n "$p" && ! -s "$(state_file "$p")" ]] || continue

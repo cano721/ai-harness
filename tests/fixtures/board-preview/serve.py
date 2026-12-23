@@ -368,7 +368,8 @@ def autofix():
             {"at": ago(100), "event": "verify_error", "project": "search", "signature": "sentry:4409000"}]
     cfg = {"auto": True, "repos": ["shop", "billing-api"], "interval_minutes": 30, "daily_max": 3, "daily_unlimited": False,
            "max_attempts": 2, "budget_usd": 10}
-    return {"ok": True, "config": cfg, "repos": repos, "runs": runs, "cost_usd": 12.4, "today": {"started": 1, "daily_max": 3}}
+    return {"ok": True, "config": cfg, "repos": repos, "runs": runs, "cost_usd": 12.4,
+            "pr_hosts": [{"host": "bitbucket.org", "since": ago(95)}], "today": {"started": 1, "daily_max": 3}}
 
 
 def transcript(item_id):
