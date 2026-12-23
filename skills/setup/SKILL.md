@@ -252,9 +252,20 @@ $ROOT/scripts/setup.sh team list
 | `HM_SYNC_AUTO_MERGE` | `0` | 자동 sync PR 중 기계적으로 검증되는 것(템플릿 그대로 복사한 생성물·`harness.json`만 바뀜, CI 통과, 사람 활동 없음)을 병합한다. `HM_SYNC_AUTO=1`과 함께 쓴다 |
 | `HM_HARVEST_AUTO_MERGE` | `0` | 자동 harvest PR 중 작은 문서 변경이고 worker가 띄운 독립 검토를 통과한 것을 병합한다(검토 1회 LLM 비용). `HM_HARVEST_AUTO=1`과 함께 쓴다 |
 | `HM_ISSUE_AUTO_MERGE` | `0` | 이슈 감시 큐 조치 단계 `merge`의 PR 중 수용 기준 대조·금지 경로(버전·CI·훅·하네스 정책·보안) 미변경·독립 리뷰를 통과한 것을 병합하고, 병합 뒤 검증 결과로 `harness:done`/`harness:failed`를 붙인다(리뷰 1회 LLM 비용). `HM_ISSUE_AUTO=1`·`HM_ISSUE_ACTION_REPOS=<id>=merge`와 함께 쓴다 |
+| `HM_RELEASE_AUTO` | `0` | 정기 실행이 고른 저장소의 미릴리스 변경과 CI를 보고 지금 릴리스해도 되는지(보류·사람 확인·릴리스 가능) 판정해 근거와 함께 기록한다. 판정만 하고 릴리스를 시작하거나 PR·태그·이슈를 만들지 않는다 (LLM 비용 발생). `HM_RELEASE_AUTO_REPOS`와 함께 쓴다 |
+| `HM_RELEASE_AUTO_REPOS` | 없음 | 판정할 저장소 `<project_id>=judge`(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않는다. manifest `release_policy.flow`가 `tag`인 저장소만 대상이다 |
+| `HM_RELEASE_AUTO_INTERVAL_HOURS` | `24` | 정기 판정이 저장소마다 모델을 다시 부르기까지 두는 시간. 그동안 들어온 커밋은 보류로 남긴다. `0`이면 새 커밋마다 부른다 |
 | `HM_DB_SCAN_GUARD` | `0` | 스키마 조건 없는 information_schema 조회를 Bash 실행 전에 막는다 |
 
 자세한 동작은 해당 docs 문서(`docs/automation.md`의 자동 harvest·자동 sync·자동 병합 절, `docs/guards-and-data.md`의 DB 스캔 가드 절)를 가리킨다. 백그라운드 실행 옵션은 draft PR까지만 하고, 병합은 자동 병합 옵션을 켠 경우에만 한다는 점을 함께 알린다.
+
+릴리스 판정을 고르면 두 키를 직접 적지 않고 아래 명령으로 켜고 끈다(값을 검사하고 다른 줄·주석·권한을 보존한다). 새 변경이나 CI 상태가 생길 때마다 모델을 한 번 부르므로 변경이 많은 저장소일수록 비용이 든다는 점과, 결과는 보드 작업 현황의 하네스 동작 탭에서 본다는 점을 함께 알린다(`docs/automation.md`의 릴리스 판정 절, `#release-auto`).
+
+```bash
+$ROOT/scripts/release-auto.sh configure --on --repo <project_id>=judge   # 켜기
+$ROOT/scripts/release-auto.sh configure --repo <project_id>=off          # 그 저장소만 빼기
+$ROOT/scripts/release-auto.sh configure --off                            # 전체 끄기
+```
 
 자동 병합 옵션을 고르면 세 가지를 더 알린다.
 - 이 설정만으로 동작한다. 저장소 `harness.json`에 허용 스위치를 넣는 팀 PR은 필요 없다(예전 `auto_merge.sync`·`harvest`는 읽지 않는다). 내용 조건과 병합 직전 호스트 조건(사람 활동 없음·CI 통과·head 고정)은 그대로 확인한다.
@@ -276,6 +287,7 @@ $ROOT/scripts/setup.sh team list
 1. 전체 기본 `HM_RUNTIME=claude|codex`. 값이 있으면 터미널·스케줄러·보드·자동 실행 등 어디서 러너를 불러도 그 CLI로 돈다(부른 세션보다 앞선다).
 2. 저장소마다 다르게 하고 싶으면 `HM_RUNTIME_REPOS="<project_id>=claude|codex,…"`로 덮어쓴다. 일치하는 저장소별 항목이 전체 설정보다 우선하고, 실행할 때 넘긴 `--runtime`이 가장 우선한다. 키는 manifest `project_id` 또는 origin 저장소 이름이며, 현재 저장소에서 고르는 중이면 그 값을 읽어 제안한다.
 3. 고른 CLI가 설치돼 있지 않으면 러너는 다른 런타임으로 바꾸지 않고 이유와 함께 멈춘다(exit 2)고 알린다. 설정 파일의 다른 줄·주석·권한을 보존한다.
+4. 리뷰 노드 모델(선택, 기본 비움): 러너의 리뷰 노드(feature·bug-fix·general의 `review`, review 그래프의 `inspect`·`re_review`)만 다른 모델·effort로 돌리고 싶으면 런타임별로 `HM_REVIEW_MODEL_CLAUDE`·`HM_REVIEW_EFFORT_CLAUDE`(claude `--model`·`--effort`, 예: `opus`·`high`), `HM_REVIEW_MODEL_CODEX`·`HM_REVIEW_EFFORT_CODEX`(codex `-m`·`-c model_reasoning_effort=`, 예: `gpt-5.6`·`high`)를 기록한다. 비우면 리뷰 노드도 기본 모델로 돌고, 다른 노드는 늘 기본값이다. 허용 문자(영문·숫자·`._:/[]-`, effort는 `._-`)가 아닌 값은 러너가 경고하고 무시한다.
 
 ### 8-1. 워크플로 자동화 단계 (선택)
 
@@ -431,7 +443,7 @@ $ROOT/scripts/setup.sh keep-awake status
 macOS가 아니면(`지원하지 않습니다` 안내) 이 항목을 건너뛴다 — Linux·Windows는 지원하지 않는다. `installed`가 true면 설치돼 있다고 알리고 지울지만 묻는다.
 
 물을 때 함께 알린다.
-- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`을 건다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent(`com.ai-harness.backfill`)가 등록돼 있으면 유지한다 — 자동화의 새 러너를 그 정기 실행이 띄우기 때문이다. 둘 다 아니면 `0`으로 되돌린다(최대 60초 늦다). `status`의 `scheduled`가 자동화 유지 조건을 보인다. `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
+- 동작: LaunchAgent가 60초마다 살아 있는 러너를 세어, 하나라도 돌면 `pmset -a disablesleep 1`을 건다. 러너가 없어도 무인 자동화 설정(`HM_ISSUE_AUTO`·`HM_HARVEST_AUTO`·`HM_SYNC_AUTO`·`HM_AUTOFIX_AUTO`·`HM_RELEASE_AUTO`·`HM_DIGEST` 중 하나가 `1`)이 켜져 있고 정기 실행 LaunchAgent(`com.ai-harness.backfill`)가 등록돼 있으면 유지한다 — 자동화의 새 러너를 그 정기 실행이 띄우기 때문이다. 둘 다 아니면 `0`으로 되돌린다(최대 60초 늦다). `status`의 `scheduled`가 자동화 유지 조건을 보인다. `caffeinate`는 덮개 닫기 잠자기를 막지 못해 root 권한이 필요한 `pmset`을 쓴다.
 - 허용 범위: `/etc/sudoers.d/ai-harness-keep-awake`에 아래 두 명령만 비밀번호 없이 허용한다(`visudo -cf` 검증 뒤 0440 root:wheel로 설치).
   - `/usr/bin/pmset -a disablesleep 0`
   - `/usr/bin/pmset -a disablesleep 1`

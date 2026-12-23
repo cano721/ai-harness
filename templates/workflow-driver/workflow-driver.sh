@@ -185,7 +185,11 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
   decline [--run <id>] [--reason "<사유>"]              review 수리 동의를 기다리는 실행을 수리하지 않고 끝낸다. 그때까지의 finding을 unresolved.json에 남기고
                                                         사유(기본 "declined with the decline command")와 함께 user_decision(20)으로 끝난다. 터미널이 없어도 된다.
                                                         수리 동의 대기가 아닌 실행(Brief 승인 대기·실행 중·끝난 실행)은 상태를 바꾸지 않고 2
-  status                                                현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
+  skip-qa --run <id> --reason "<사유>"                   단계 deploy에서 병합 뒤 qa(ui_review·behavior_review가 돈 런의 /qa 증거)를 기다리며
+                                                        user_decision(qa_pending·qa_blocking)에 멈춘 실행을 qa 없이 잇는다. 사유는 state
+                                                        .post_merge.qa.skipped_by_user와 완료 보고("qa 미실행: <사유>")에 남는다. 빈 사유·다른 멈춤은 바꾸지 않고 2.
+                                                        qa 대기 런의 resume은 /qa 증거(qa.py board --run <id> --issue-key <키>가 남긴 qa/index.json)를 다시 읽는다
+  status                                               현재 노드·이력·다음 행동을 보인다. 멈춘 런(stopped)과 밖에서 끊긴 런(stale)도 보이며 둘 다 resume으로 잇는다.
                                                         노드 진입 시각·경과, 마지막 활동(progress.log) 시각·경과와 그 줄, 이력 줄의 전이 시각도 보인다.
                                                         running인데 러너가 살아 있고 HM_RUN_QUIET_MINUTES(기본 10)분 넘게 진행 줄이 없으면 quiet 경고를 낸다
   ps      [--all] [--line] [--json]                     모든 저장소의 런(HM_FEATURE_RUNS_DIR 아래)을 최근 순으로 한 줄씩 낸다: 저장소 · run · workflow · node · status ·
@@ -196,6 +200,13 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
                                                         최대 HM_RUN_LINE_MAX(기본 3)개와 넘친 수 +K, HM_RUN_OLD_HOURS(기본 24)시간보다 오래된 런은 빼고 +K 낡음만.
                                                         줄바꿈 없이 내고, 표시할 런이 없으면 빈 출력과 0. 읽지 못한 상태는 조용히 건너뛴다
           --json                                        화면용 JSON 하나(--all·--line과 함께 쓰지 않는다): {project, config_dir, runs[]}. --line과 같은 런·판정이고 낡은 런도 old로 표시해 싣는다
+  prune-runs [--dry-run] [--json]                       runs 루트(HM_FEATURE_RUNS_DIR) 전체의 run 보관 정리(#1304). 최근 활동(이력·state.json·progress.log 중 가장 늦은 시각)이
+                                                        HM_RUN_ARTIFACT_RETENTION_DAYS(기본 14)일 지난 run은 큰 산출물(코드 사본·node_modules·정적 빌드·영상·trace 등
+                                                        state.json·progress.log·json·log·out·md·txt·html·patch·diff·이미지 밖의 파일)만, HM_RUN_RETENTION_DAYS(기본 365)일
+                                                        지난 run은 폴더째 지운다. 0이면 그 정리를 끄고 정수가 아니면 기본값. 기록된 러너·노드 자식 그룹이 살아 있거나
+                                                        최근 활동이 보관 기간 안인 run은 건드리지 않는다. 지운 run의 progress.log에 "retention:" 한 줄을 남긴다.
+                                                        출력은 요약 한 줄, --json이면 {checked, pruned_artifacts, removed_runs, skipped_active, freed_bytes, dry_run}.
+                                                        --dry-run은 지우지 않고 대상만 센다. cwd·--repo와 무관하다. SessionStart가 하루 한 번 분리 실행한다
   stop    [--reason "<사유>"]                            실행 중인 런을 멈춘다. 그 런이 기록한 러너 PID·노드 자식 프로세스 그룹만 TERM → 5초 → KILL로 끄고
                                                         stopped(노드·시각·사유)로 남긴다. 실행 중인 러너는 stop으로만 멈춘다 —
                                                         pkill·killall·pgrep -f 같은 패턴 kill은 다른 런·세션까지 끄므로 쓰지 않는다
@@ -262,6 +273,9 @@ EOF
 CMD="${1:-}"
 [[ -n "$CMD" && "$CMD" != -h && "$CMD" != --help ]] || usage
 shift
+# skip-qa(#1317)는 qa 대기로 멈춘 런을 사유와 함께 건너뛰고 resume처럼 잇는다. 이어 가는 경로는 resume 그대로다.
+SKIP_QA=""
+if [[ "$CMD" == skip-qa ]]; then CMD=resume SKIP_QA=1; fi
 REPO="."
 RUN_ID=""
 RUNTIME=""
@@ -293,6 +307,7 @@ WATCH_LINES=""
 PS_ALL=""
 PS_LINE=""
 PS_JSON=""
+PRUNE_DRY=""
 SB_RUN_DIR=""
 while (($#)); do
   case "$1" in
@@ -332,6 +347,7 @@ while (($#)); do
     --all) PS_ALL=1; shift ;;
     --line) PS_LINE=1; shift ;;
     --json) PS_JSON=1; shift ;;
+    --dry-run) PRUNE_DRY=1; shift ;;
     --run-dir) [[ $# -ge 2 && -n "$2" ]] || usage; SB_RUN_DIR="$2"; shift 2 ;;
     # base-compare(#950): -- 뒤는 모두 검사 명령이다(여러 낱말이면 공백으로 잇는다).
     --) [[ "$CMD" == base-compare ]] || usage; shift; BC_COMMAND="$*"; BC_GIVEN=1; break ;;
@@ -370,8 +386,14 @@ fi
 [[ -z "$ACCEPT_UI" || "$CMD" == resume ]] || { printf -- '--accept-ui is an option of resume\n' >&2; exit 2; }
 [[ -z "$ACCEPT_UI" || ( -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ) ]] \
   || { printf -- '--accept-ui does not go with --accept-changes or --decide; run them separately\n' >&2; exit 2; }
-[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && -n "$ACCEPT_UI" ) ]] \
-  || { printf -- '--reason is an option of stop, abandon, decline and resume --accept-ui\n' >&2; exit 2; }
+[[ -z "$REASON" || "$CMD" == stop || "$CMD" == abandon || "$CMD" == decline || ( "$CMD" == resume && ( -n "$ACCEPT_UI" || -n "$SKIP_QA" ) ) ]] \
+  || { printf -- '--reason is an option of stop, abandon, decline, skip-qa and resume --accept-ui\n' >&2; exit 2; }
+# skip-qa는 사유가 state·완료 보고에 남는 근거라 비거나 빠진 사유를 받지 않고, 다른 resume 선택지와 함께 받지 않는다.
+if [[ -n "$SKIP_QA" ]]; then
+  [[ "$REASON" =~ [^[:space:]] ]] || { printf 'skip-qa needs a non-empty --reason "<why /qa is not run for this change>"\n' >&2; exit 2; }
+  [[ -z "$ACCEPT_UI" && -z "$ACCEPT_CHANGES" && ${#DECIDES[@]} -eq 0 ]] \
+    || { printf -- 'skip-qa does not go with --accept-ui, --accept-changes or --decide\n' >&2; exit 2; }
+fi
 # abandon(#431)은 사유가 이력·지표의 근거라 명시한 빈 사유를 받지 않는다. 상태를 읽기 전에 본다. 빠지면 고정 토큰 manual을 남긴다(#1124).
 [[ "$CMD" != abandon || -z "$REASON_SET" || "$REASON" =~ [^[:space:]] ]] || { printf 'abandon needs a non-empty --reason "<why this run is not continued>" (or no --reason for manual)\n' >&2; exit 2; }
 [[ "$CMD" != abandon || -n "$REASON_SET" ]] || REASON="manual"
@@ -392,7 +414,8 @@ unset decide_arg
 [[ -z "$WATCH_LINES" || "$WATCH_LINES" =~ ^[1-9][0-9]*$ ]] || { printf -- '--lines must be a positive whole number, not %s\n' "$WATCH_LINES" >&2; usage; }
 [[ -z "$PS_ALL" || "$CMD" == ps ]] || { printf -- '--all is an option of ps\n' >&2; usage; }
 [[ -z "$PS_LINE" || "$CMD" == ps ]] || { printf -- '--line is an option of ps\n' >&2; usage; }
-[[ -z "$PS_JSON" || "$CMD" == ps ]] || { printf -- '--json is an option of ps\n' >&2; usage; }
+[[ -z "$PS_JSON" || "$CMD" == ps || "$CMD" == prune-runs ]] || { printf -- '--json is an option of ps and prune-runs\n' >&2; usage; }
+[[ -z "$PRUNE_DRY" || "$CMD" == prune-runs ]] || { printf -- '--dry-run is an option of prune-runs\n' >&2; usage; }
 [[ -z "$PS_JSON" || -z "$PS_ALL$PS_LINE" ]] || { printf -- 'ps --json lists active runs as one JSON object; do not pass --all or --line with it\n' >&2; usage; }
 [[ -z "$PS_LINE" || -z "$PS_ALL" ]] || { printf -- 'ps --line shows active runs only; do not pass --all with it\n' >&2; usage; }
 # sync-base(#1151)는 다시 열 런을 이름으로만 받는다. 최근 런으로 짐작하지 않는다.
@@ -440,6 +463,66 @@ file_mtime() { # file → epoch 초(GNU stat -c %Y, BSD stat -f %m). 없으면 1
   m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null)" || return 1
   [[ "$m" =~ ^[0-9]+$ ]] || return 1
   printf '%s' "$m"
+}
+# 큰 산출물(#1304): dir 아래 코드 사본 루트(package.json·.git·lock 파일)·node_modules·빌드 루트(index.html과 assets·static·_next 또는 *.map·*.wasm)와
+# 그 밖의 *.js·*.map·*.wasm·*.onnx를 한 줄에 하나 낸다(서로 겹치지 않는다). mode retention이면 남길 목록(json·log·out·md·txt·html·patch·diff·이미지)
+# 밖의 파일도 더한다. keep(줄마다 절대 경로)에 든 파일은 내지 않고, 그 파일을 품은 디렉터리는 통째로 내지 않고 그 안의 다른 파일만 낸다.
+bulky_targets() { # dir build|retention [keep-file]
+  local dir="$1" mode="$2" keep="${3:-/dev/null}" p d q kind raw=""
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    d="${p%/*}"
+    case "${p##*/}" in
+      node_modules) raw+="$p"$'\n' ;;
+      .git|package.json|package-lock.json|yarn.lock|pnpm-lock.yaml)
+        if [[ "$d" != "$dir" ]]; then raw+="$d"$'\n'; elif [[ "${p##*/}" == .git ]]; then raw+="$p"$'\n'; fi ;;
+      index.html)
+        if [[ -d "$d/assets" || -d "$d/static" || -d "$d/_next" ]] || compgen -G "$d/*.map" >/dev/null || compgen -G "$d/*.wasm" >/dev/null; then
+          if [[ "$d" != "$dir" ]]; then raw+="$d"$'\n'
+          else for q in assets static _next; do [[ ! -d "$d/$q" ]] || raw+="$d/$q"$'\n'; done; fi
+        fi ;;
+      *) raw+="$p"$'\n' ;;
+    esac
+  done <<<"$(find "$dir" -mindepth 1 \( -type d -name node_modules -prune -print \) -o \( -name .git -prune -print \) \
+    -o \( -type f \( -name package.json -o -name package-lock.json -o -name yarn.lock -o -name pnpm-lock.yaml -o -name index.html \
+      -o -name '*.js' -o -name '*.map' -o -name '*.wasm' -o -name '*.onnx' \) -print \) 2>/dev/null)"
+  if [[ "$mode" == retention ]]; then
+    raw+="$(find "$dir" -mindepth 1 \( -name node_modules -o -name .git \) -prune -o \( -type f -o -type l \) ! \( -name '*.json' -o -name '*.log' \
+      -o -name '*.out' -o -name '*.md' -o -name '*.txt' -o -name '*.html' -o -name '*.patch' -o -name '*.diff' -o -name '*.png' -o -name '*.jpg' \
+      -o -name '*.jpeg' -o -name '*.webp' -o -name '*.gif' -o -name '*.svg' \) -print 2>/dev/null)"
+  fi
+  [[ -n "$raw" ]] || return 0
+  while IFS=$'\t' read -r kind p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$kind" == rm ]]; then printf '%s\n' "$p"; else find "$p" \( -type f -o -type l \) 2>/dev/null | grep -vxF -f "$keep" || true; fi
+  done <<<"$(printf '%s' "$raw" | LC_ALL=C sort -u | awk -v keepf="$keep" '
+    BEGIN { while ((getline k < keepf) > 0) if (k != "") { keep[k] = 1; n = split(k, part, "/"); a = ""; for (i = 2; i < n; i++) { a = a "/" part[i]; anc[a] = 1 } } }
+    $0 == "" || ($0 in keep) { next }
+    { q = $0; while (match(q, /\/[^\/]*$/) && RSTART > 1) { q = substr(q, 1, RSTART - 1); if (q in chosen) next }
+      chosen[$0] = 1; print (($0 in anc) ? "keep" : "rm") "\t" $0 }')"
+}
+paths_usage() { # 경로 목록(줄마다) → "<KB> <파일 수>"
+  local p k c kb=0 n=0
+  while IFS= read -r p; do
+    [[ -n "$p" ]] && [[ -e "$p" || -L "$p" ]] || continue
+    k="$(du -sk "$p" 2>/dev/null | awk '{ print $1 }')"
+    c="$(find "$p" \( -type f -o -type l \) 2>/dev/null | awk 'END { print NR }')"
+    kb=$((kb + ${k:-0})) n=$((n + ${c:-0}))
+  done <<<"$1"
+  printf '%s %s' "$kb" "$n"
+}
+remove_paths() { # dir 경로 목록 → dir 아래 경로만 지우고, 비게 된 디렉터리도 지운다
+  local p
+  while IFS= read -r p; do
+    case "$p" in "$1"/?*) rm -rf -- "$p" ;; esac
+  done <<<"$2"
+  find "$1" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+}
+fmt_kb() { # KB → "512K" · "3.4M" · "1.2G"
+  local k="$1"
+  if ((k < 1024)); then printf '%sK' "$k"
+  elif ((k < 1048576)); then printf '%s.%sM' $((k / 1024)) $((k % 1024 * 10 / 1024))
+  else printf '%s.%sG' $((k / 1048576)) $((k % 1048576 * 10 / 1048576)); fi
 }
 fmt_dur() { # seconds → "45s" · "3m 05s" · "2h 07m"
   local s="$1"
@@ -637,6 +720,77 @@ ps_json() {
 }
 if [[ "$CMD" == ps ]]; then
   if [[ -n "$PS_LINE" ]]; then ps_line; elif [[ -n "$PS_JSON" ]]; then ps_json; else ps_runs; fi
+  exit 0
+fi
+# run 보관 정리(#1304): runs 루트 전체의 run을 최근 활동 시각(이력 마지막·시작 시각, state.json·progress.log 수정 시각 중 가장 늦은 것)으로 잰다.
+# HM_RUN_RETENTION_DAYS(기본 365)일 지난 run은 폴더째, HM_RUN_ARTIFACT_RETENTION_DAYS(기본 14)일 지난 run은 큰 산출물(bulky_targets retention)만 지운다.
+# 0이면 그 정리를 끄고, 정수가 아니면 기본값을 쓴다(prune.sh retention_days와 같은 규칙). 기록된 러너·노드 자식 그룹이 살아 있거나
+# 최근 활동이 보관 기간 안인 run은 건드리지 않는다. 지운 run의 progress.log에 한 줄을 남기되 그 수정 시각은 되돌린다 — 정리가 run 나이를 늦추지 않게.
+retention_days() { # value fallback
+  if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$((10#$1))"; else printf '%s' "$2"; fi
+}
+prune_runs() {
+  local root="${HM_FEATURE_RUNS_DIR:-$HOME/.ai-harness/runs}" art_days run_days now f dir fields pid lstart cpg cls act m age list usage kb n ref
+  local checked=0 pruned=0 removed=0 active=0 freed=0
+  art_days="$(retention_days "${HM_RUN_ARTIFACT_RETENTION_DAYS:-14}" 14)"
+  run_days="$(retention_days "${HM_RUN_RETENTION_DAYS:-365}" 365)"
+  now="$(date +%s)"
+  if [[ -d "$root" ]]; then
+    for f in "$root"/*/*/state.json; do
+      [[ -f "$f" ]] || continue
+      dir="${f%/state.json}"
+      if ! fields="$(jq -r "$JQ_DUR"' [(.process.pid // ""), (.process.lstart // ""), (.process.child_pgid // ""), (.process.child_lstart // ""),
+          ((.history // [])[-1].at // .started_at | epoch_of // "")] | map(tostring) | join("\u001f")' "$f" 2>/dev/null)" || [[ -z "$fields" ]]; then
+        printf 'skipping unreadable run state: %s\n' "$f" >&2
+        continue
+      fi
+      checked=$((checked + 1))
+      IFS=$'\037' read -r pid lstart cpg cls act <<<"$fields"
+      if { [[ -n "$pid" ]] && runner_alive "$pid" "$lstart"; } || { [[ -n "$cpg" ]] && child_alive "$cpg" "$cls"; }; then
+        active=$((active + 1)); continue
+      fi
+      [[ "$act" =~ ^[0-9]+$ ]] || act=0
+      for m in "$f" "$dir/progress.log"; do
+        m="$(file_mtime "$m")" || continue
+        ((m <= act)) || act="$m"
+      done
+      age=$((now - act))
+      if ((run_days > 0 && age > run_days * 86400)); then
+        list="$dir"
+      elif ((art_days > 0 && age > art_days * 86400)); then
+        list="$(bulky_targets "$dir" retention)"
+        [[ -n "$list" ]] || continue
+      else
+        ((art_days == 0 && run_days == 0)) || active=$((active + 1))
+        continue
+      fi
+      usage="$(paths_usage "$list")"
+      kb="${usage%% *}" n="${usage##* }"
+      freed=$((freed + kb * 1024))
+      if [[ "$list" == "$dir" ]]; then
+        removed=$((removed + 1))
+        [[ -n "$PRUNE_DRY" ]] || rm -rf -- "$dir"
+        continue
+      fi
+      pruned=$((pruned + 1))
+      [[ -z "$PRUNE_DRY" ]] || continue
+      remove_paths "$dir" "$list"
+      ref="$(mktemp "${TMPDIR:-/tmp}/ai-harness-prune.XXXXXX")"
+      touch -r "$dir/progress.log" "$ref" 2>/dev/null || ref=""
+      printf '%s retention: removed %s files (%s) older than %s days\n' "$(date +%H:%M:%S)" "$n" "$(fmt_kb "$kb")" "$art_days" >>"$dir/progress.log"
+      if [[ -n "$ref" ]]; then touch -r "$ref" "$dir/progress.log" 2>/dev/null || true; rm -f "$ref"; fi
+    done
+  fi
+  if [[ -n "$PS_JSON" ]]; then
+    jq -cn --argjson c "$checked" --argjson p "$pruned" --argjson r "$removed" --argjson a "$active" --argjson b "$freed" --argjson d "$([[ -n "$PRUNE_DRY" ]] && echo true || echo false)" \
+      '{checked: $c, pruned_artifacts: $p, removed_runs: $r, skipped_active: $a, freed_bytes: $b, dry_run: $d}'
+  else
+    printf 'prune-runs: checked %s runs under %s; artifacts pruned in %s (older than %s days); runs removed %s (older than %s days); active skipped %s; freed %s%s\n' \
+      "$checked" "$root" "$pruned" "$art_days" "$removed" "$run_days" "$active" "$(fmt_kb $((freed / 1024)))" "${PRUNE_DRY:+ (dry run: nothing was removed)}"
+  fi
+}
+if [[ "$CMD" == prune-runs ]]; then
+  prune_runs
   exit 0
 fi
 # 권한 경계(#710): 값마다 한 줄 문자열이어야 claude 인자·env -u로 그대로 넘길 수 있다. 틀리면 시작하지 않는다.
@@ -1593,7 +1747,34 @@ issue_close() { # ref
   state_set '.issue.closed_at = $t' --arg t "$(now_utc)"
 }
 
+# ui_review 정리(#1304): 그 시도의 임시 폴더와 증거 폴더의 큰 산출물(bulky_targets build)을 지운다. 출력이 기록한 캡처 파일은 남긴다.
+# 판정(캡처 존재·gap)을 마친 뒤 전이 전에, 그리고 finish·러너 종료(EXIT trap)에서 부른다. 정리할 것이 없으면 아무것도 하지 않는다.
+UI_SCRATCH="" UI_EVIDENCE="" UI_OUT=""
+ui_review_cleanup() {
+  local ev="$UI_EVIDENCE" out="$UI_OUT" keep c p list usage names
+  [[ -z "$UI_SCRATCH" ]] || rm -rf -- "$UI_SCRATCH"
+  UI_SCRATCH="" UI_EVIDENCE="" UI_OUT=""
+  [[ -n "$ev" && -d "$ev" ]] || return 0
+  keep="$(mktemp "${TMPDIR:-/tmp}/ai-harness-ui-keep.XXXXXX")"
+  if [[ -s "$out" ]]; then
+    while IFS= read -r c; do
+      [[ -n "$c" && "$c" != *..* ]] || continue
+      p="$c"
+      [[ "$p" == /* ]] || p="$ev/$p"
+      if [[ -e "$p" ]]; then printf '%s\n' "$p"; else find "$ev" -type f -name "${c##*/}" 2>/dev/null || true; fi
+    done <<<"$(jq -r '.scenarios[]?.captures[]? | strings' "$out" 2>/dev/null || true)" >"$keep"
+  fi
+  list="$(bulky_targets "$ev" build "$keep")"
+  rm -f "$keep"
+  [[ -n "$list" ]] || return 0
+  usage="$(paths_usage "$list")"
+  remove_paths "$ev" "$list"
+  names="$(printf '%s\n' "$list" | P="$ev/" awk 'index($0, ENVIRON["P"]) == 1 { $0 = substr($0, length(ENVIRON["P"]) + 1) } { printf "%s%s", (NR > 1 ? ", " : ""), $0 }')"
+  log "ui_review: removed build/copy artifacts from $ev: $(clip_line "$names" 300) ($(fmt_kb "${usage%% *}"))"
+}
+
 finish() { # status message — 종료 코드는 status_exit_code가 정한다
+  [[ -z "$UI_SCRATCH$UI_EVIDENCE" ]] || ui_review_cleanup
   local message="$2" code merged="" notes="" pnotes="" is_ref="" is_done="" flaky="" is_closed="" autoacc="" rscope=""
   local autoacc_jq='(.auto_accepted // []) | map("; auto-accepted: " + .rule + " (" + .node + ": " + ((.files // .scenarios // []) | join(", ")) + ")") | join("")'
   code="$(status_exit_code "$1")"
@@ -2770,10 +2951,37 @@ limit_handle() { # node label → 다시 돌릴 준비(계정 전환 또는 리�
   state_set 'del(.limit_wait, .message)'
   log "$label: usage limit wait is over; running $node again"
 }
+# 리뷰 모델(#1324): 리뷰 노드 세션에만 개인 설정 HM_REVIEW_MODEL_<런타임>·HM_REVIEW_EFFORT_<런타임>을 넘긴다.
+# codex -c 값은 TOML로 읽히므로 허용 문자만 쓰고, 어긋나면 경고하고 기본값으로 둔다.
+review_setting() { # KEY regex → 검증을 통과한 값(없거나 어긋나면 빈 값)
+  local value
+  value="$(user_config "$1")"
+  [[ -n "$value" ]] || return 0
+  if [[ "$value" =~ $2 ]]; then
+    printf '%s' "$value"
+  else
+    log "ignoring $1: the value has characters outside the allowed set; the review node uses the default"
+  fi
+}
+review_model_args() { # node runtime → 그 런타임 CLI에 붙일 인자(한 줄에 하나). 리뷰 노드가 아니면 아무것도 내지 않는다.
+  local key model effort
+  [[ "$WORKFLOW" != polish ]] || return 0
+  case "$1" in review | inspect | re_review) ;; *) return 0 ;; esac
+  case "$2" in claude) key=CLAUDE ;; codex) key=CODEX ;; *) return 0 ;; esac
+  model="$(review_setting "HM_REVIEW_MODEL_$key" '^[]A-Za-z0-9._:/[-]+$')"
+  effort="$(review_setting "HM_REVIEW_EFFORT_$key" '^[A-Za-z0-9._-]+$')"
+  if [[ "$2" == claude ]]; then
+    [[ -z "$model" ]] || printf '%s\n' --model "$model"
+    [[ -z "$effort" ]] || printf '%s\n' --effort "$effort"
+  else
+    [[ -z "$model" ]] || printf '%s\n' -m "$model"
+    [[ -z "$effort" ]] || printf '%s\n' -c "model_reasoning_effort=$effort"
+  fi
+}
 # run_agent <node> <label> <prompt> [schema] → $RUN/<label>.out. 쓰기 권한은 그래프의 nodes.<node>.write가 정한다.
 run_agent() {
   local node="$1" label="$2" prompt="$3" schema="${4:-}" rc=0 writable
-  local out="$RUN/$label.out" network browser commands reads_run runtime
+  local out="$RUN/$label.out" network browser commands reads_run runtime model_args=() arg
   fp_invalidate
   # 화면 검증(browser)은 앱 서버를 띄우고 브라우저를 조종해야 하므로 네트워크 노드처럼 명령과 로컬 네트워크를 연다.
   # 재현·리뷰(commands)는 테스트·명령을 실행해야 하므로 명령만 연다. 둘 다 쓰기는 지문 비교가 막는다.
@@ -2782,6 +2990,9 @@ run_agent() {
   [[ -z "$PUBLISH_READ_ONLY" ]] || writable=false browser=false network=false commands=false
   # 런타임은 start가 처음 쓴 뒤 바뀌지 않는다. 이 프로세스가 시작할 때 읽어 둔 값을 쓴다(#640).
   runtime="${RUN_RUNTIME:-$(state .runtime)}"
+  while IFS= read -r arg; do
+    [[ -z "$arg" ]] || model_args+=("$arg")
+  done <<<"$(review_model_args "$node" "$runtime")"
   # 같은 label을 다시 쓰는 노드(publish 재실행·resume)가 이전 결과를 이번 결과로 읽지 않게 한다.
   [[ ! -e "$out" && ! -L "$out" ]] || rm -f "$out"
   printf '%s\n' "$prompt" >"$RUN/$label.prompt"
@@ -2793,8 +3004,11 @@ run_agent() {
       # read-only sandbox는 명령의 쓰기·네트워크를 열 수 없다. 명령을 실행하는 읽기 노드는 workspace-write로 띄우고 run_node의 지문 비교로 쓰기를 막는다.
       local args=(exec -C "${AGENT_CWD:-$REPO}" -s "$([[ "$writable" == true || "$commands" == true ]] && echo workspace-write || echo read-only)" -o "$out")
       [[ -n "$schema" ]] && args+=(--output-schema "$schema")
+      ((${#model_args[@]} == 0)) || args+=("${model_args[@]}")
       # push·PR·원격 CI 노드는 네트워크가 필요하다. workspace-write sandbox는 기본으로 네트워크를 막는다.
       [[ "$network" == true ]] && args+=(-c sandbox_workspace_write.network_access=true)
+      # ui_review의 임시 폴더(#1304)도 sandbox에서 쓸 수 있게 연다(claude는 Bash에 파일 시스템 sandbox가 없어 따로 열지 않는다).
+      [[ -n "$UI_SCRATCH" && -d "$UI_SCRATCH" ]] && args+=(--add-dir "$UI_SCRATCH")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
       # codex 출력은 원본(명령 출력·파일 내용)이다. 사람이 보는 터미널일 때만 함께 흘리고, 에이전트가 받는 stderr에는 넣지 않는다.
       if [[ -t 2 ]]; then
@@ -2843,6 +3057,7 @@ run_agent() {
         fi
       fi
       [[ -n "$schema" ]] && args+=(--json-schema "$(<"$schema")")
+      ((${#model_args[@]} == 0)) || args+=("${model_args[@]}")
       [[ -d "$RUN/$label" ]] && args+=(--add-dir "$RUN/$label")
       # 측정 증거(캡처·채점 보고)를 읽어 판정하는 읽기 노드(reads_run). 명령은 열지만 측정 디렉터리를 따로 열고,
       # 수정 쪽 요약(fix-N.out)·이전 판정·state.json은 판정 근거로 쓰지 않게 프롬프트가 막는다 — 그래야 독립 판정이다.
@@ -5640,7 +5855,92 @@ release_same_tree() { # commit base
     --arg s "the merge commit has the same tree the passed release CI tested, so the CI on $base was not awaited"
   log "not waiting for the CI on $base: merge commit $commit (base $t_base, head $head) has the same tree $tree as the merge ref $t_ref the release CI passed"
 }
-# post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
+# ---- 병합 뒤 qa 단계(#1317) ----
+# 런 이슈의 /qa 인덱스 키: Jira는 대문자 KEY-N, GitHub은 소문자 owner/repo#N(qa.py board --issue-key와 같은 정규화). 이슈가 없으면 빈 값.
+QA_KEY_JQ='((.issue // .request_issue // {}) as $i
+  | if ($i.source // "") == "jira" then ($i.id // "" | tostring | ascii_upcase)
+    elif ($i.source // "") == "github" then ((($i.url // "") | tostring | capture("^https?://[^/]+/(?<r>[^/]+/[^/]+)/issues/(?<n>[0-9]+)")) // null
+      | if . == null then "" else (.r | ascii_downcase) + "#" + .n end)
+    else "" end)'
+# 사람이 /qa를 돌릴 요청 파일. Brief의 동작·화면 검증 범위와 배포 환경, 증거를 이 런에 잇는 명령과 다음 할 일을 담는다.
+qa_request_write() { # key
+  local qa_py driver
+  qa_py="$(plugin_root)"
+  qa_py="${qa_py:-<ai-harness plugin>}/scripts/qa.py"
+  driver="bash $(printf '%q' "$SCRIPT_DIR/$(basename "$0")") --repo $(printf '%q' "$REPO")"
+  jq -r --arg id "$RUN_ID" --arg key "$1" --arg qa "$qa_py" --arg drv "$driver" --arg run "$RUN" '
+    def items(f): if (f | length) == 0 then "- (없음)" else (f | map("- " + (tostring | gsub("\n"; " "))) | join("\n")) end;
+    def step(s): .post_merge[s] // null | if . == null then "- \(s): (이 런에 없음)" else "- \(s): `\(.command // "")` → \(.status)" + (if .exit != null then " (exit \(.exit))" else "" end) end;
+    "# /qa 요청 · run \($id)\n",
+    "배포된 변경을 /qa로 검증하고 보드를 이 런에 이어 주세요. 러너는 증거(보드·issues.json)만 읽고 QA를 직접 하지 않습니다.\n",
+    "## 배포",
+    "- 병합 커밋: \(.merge.commit // "")",
+    "- 기준 브랜치: \(.merge.base // .policy.merge.base // "")",
+    "- PR: \(.publish.pr_url // "")",
+    step("deploy"), step("smoke"),
+    "\n## 화면 시나리오 (ui_scenarios)", items(.ui_scenarios // []),
+    "\n## 화면 밖 동작 (behavior_checks)",
+    (if (.behavior_checks // [] | length) == 0 then "- (없음)"
+     else (.behavior_checks[] | "- \(.id) (\(.kind)): `\(.command)` → \(.expect) · 부수효과: \(.side_effect_check)") end),
+    "\n## 증거 연결",
+    "python3 \($qa) board --dir <work> --issues <work>/issues.json --run \($id)" + (if $key != "" then " --issue-key \($key)" else "" end),
+    "\n보드가 있고 열린 blocking 이슈(sev P1이고 status가 open이거나 없음)가 0개면 통과입니다.",
+    "\n## 다음 할 일",
+    "- 검증·연결 뒤: \($drv) resume --run \($id)",
+    "- 화면·동작 변경을 확인할 필요가 없으면: \($drv) skip-qa --run \($id) --reason \"<사유>\"",
+    "\n(state: \($run)/state.json)"' "$STATE" >"$RUN/qa-request.md"
+}
+# 이 런에서 ui_review·behavior_review가 돌지 않았으면 건너뛴다. 돌았으면 이 런(run → 없으면 이슈 키)에 이어진 /qa 증거를 읽는다.
+# 통과·건너뜀이면 0. 보드가 없거나(qa_pending) 열린 blocking 이슈가 있으면(qa_blocking) QA_FAIL을 두고 1.
+post_merge_qa() {
+  local ui bh key entry dir="" board="" issues="" at="" titles n index="${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/qa/index.json" next
+  QA_FAIL=""
+  IFS=$'\037' read -r ui bh key <<<"$(state_fields '(.ui_review.status // ""), (.behavior_review.status // ""), '"$QA_KEY_JQ")"
+  if [[ ( -z "$ui" || "$ui" == skipped ) && ( -z "$bh" || "$bh" == skipped ) ]]; then
+    state_set '.post_merge.qa = {status: "skipped", note: "no ui_review or behavior_review ran in this run", at: $t}' --arg t "$(now_utc)"
+    return 0
+  fi
+  next="run /qa with $RUN/qa-request.md and link the board, then resume --run $RUN_ID; or skip-qa --run $RUN_ID --reason \"<사유>\""
+  if [[ -f "$index" ]]; then
+    entry="$(jq -r --arg run "$RUN_ID" --arg key "$key" '[(.entries // [])[]? | objects | select(.run == $run or ($key != "" and .key == $key))]
+      | sort_by(.at // "") | last // empty | [(.dir // ""), (.board // ""), (.issues // ""), (.at // "")] | join("\u001f")' "$index" 2>/dev/null || true)"
+    [[ -z "$entry" ]] || IFS=$'\037' read -r dir board issues at <<<"$entry"
+  fi
+  [[ -n "$issues" || -z "$dir" ]] || issues="$dir/issues.json"
+  if [[ -z "$board" || ! -f "$board" ]] \
+    || ! titles="$(jq -r '[(.issues // [])[]? | objects | select(.sev == "P1" and ((.status // "open") == "open")) | (.title // "(untitled)") | tostring | gsub("\n"; " ")] | .[]' "$issues" 2>/dev/null)"; then
+    qa_request_write "$key"
+    state_set '.post_merge.qa = {status: "pending", request: $r, at: $t}' --arg r "$RUN/qa-request.md" --arg t "$(now_utc)"
+    QA_FAIL="qa_pending: no /qa board$( [[ -z "$board" ]] || printf ' with a readable issues.json (%s)' "$issues") is linked to this run${key:+ or issue $key} — $next"
+    return 1
+  fi
+  if [[ -n "$titles" ]]; then
+    n="$(printf '%s\n' "$titles" | wc -l | tr -d ' ')"
+    qa_request_write "$key"
+    state_set '.post_merge.qa = {status: "blocking", dir: $d, board: $b, request: $r, blocking: ($ti | split("\n")), at: $t}' \
+      --arg d "$dir" --arg b "$board" --arg r "$RUN/qa-request.md" --arg ti "$titles" --arg t "$(now_utc)"
+    QA_FAIL="qa_blocking: $n open blocking issue(s) on the /qa board $board: $(printf '%s\n' "$titles" | paste -sd ';' - | sed 's/;/; /g') — fix them (or mark them fixed in issues.json and rebuild the board), then resume --run $RUN_ID; or skip-qa --run $RUN_ID --reason \"<사유>\""
+    return 1
+  fi
+  state_set '.post_merge.qa = {status: "passed", dir: $d, board: $b, at: $a}' --arg d "$dir" --arg b "$board" --arg a "${at:-$(now_utc)}"
+  log "qa: passed — /qa board $board has no open blocking issue"
+}
+# qa_pending·qa_blocking으로 user_decision에 멈춘 런인지 본다. resume·skip-qa가 post_merge_verify로 되돌린다.
+qa_waiting() {
+  local node status last qa
+  state_vars 'node=.node' 'status=(.status // "")' 'qa=(.post_merge.qa.status // "")' \
+    'last=((.history // [])[-1] // {} | "\(.from // "")>\(.to // "")")'
+  [[ "$node" == user_decision && "$status" == user_decision && "$last" == "post_merge_verify>user_decision" && ( "$qa" == pending || "$qa" == blocking ) ]]
+}
+qa_reopen() { # outcome jq-식 [jq args...] → node를 post_merge_verify로 되돌린다. 그 앞 단계는 끝난 기록이 있어 다시 돌지 않는다
+  local outcome="$1" extra="$2"
+  shift 2
+  state_set "$extra"' | .node = "post_merge_verify" | .findings = [] | del(.message, .finished_at, .post_merge.failed)
+    | .history += [{from: "user_decision", outcome: $qo, to: "post_merge_verify", at: $qt}]' --arg qo "$outcome" --arg qt "$(now_utc)" "$@"
+  log "user_decision --$outcome--> post_merge_verify"
+}
+
+# post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크 → qa) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
 # 실패해도 되돌리지 않는다. 되돌릴지는 사람이 정한다.
 post_merge_verify() {
   local commit base step label out status rc fail="" hint="" cmd waited timeout af project mode steps
@@ -5701,6 +6001,12 @@ post_merge_verify() {
           else
             fail="the smoke check failed twice after the merge (exit $rc): $cmd"
           fi
+        fi ;;
+      qa)
+        # 사용자에게 보이는 변경(ui_review·behavior_review가 돈 런)은 /qa 증거 없이 끝내지 않는다(#1317). 러너는 QA를 직접 하지 않는다.
+        if ! post_merge_qa; then
+          fail="$QA_FAIL"
+          hint="the merge was not reverted; $RUN/qa-request.md lists what to check"
         fi ;;
       monitor)
         # 재발은 배포 뒤 수 시간~14일을 지켜봐야 알 수 있다. /autofix의 정기 검증이 판정하도록 PR을 추적에 올리는 데까지가 이 단계다.
@@ -5787,6 +6093,11 @@ BULK_READ_RULE="Bulk reads: apply this only when the change adds or changes serv
 review_run_rule() { # label → 리뷰 프롬프트에 넣을 규칙
   printf '%s' "Running: read the change yourself with git diff, and judge changed behavior by running it — run the relevant tests that cover it and, for a bug fix, its reproduction, instead of trusting a summary. Write what you could not run and why in the summary or as a non-blocking finding. Check that the skills or docs describing the changed behavior were updated with it; a stale one is a finding. Keep every output of what you run (logs, captures, scratch files) in $RUN/$1 or a temporary directory: a new or changed file in the repository stops the run. Do not change git state or anything remote: no git commit, checkout, switch, restore, reset, stash, clean, branch, tag, config, add, push, merge, or rebase, and no gh command that writes (pr merge, review, comment, create, edit; issue comment or edit; api writes) — the session refuses them, and a changed working tree stops the run. To compare with the base, read files with git show <base>:<path>, or check the base out with git worktree add into a temporary directory outside the repository and remove that worktree when done. Tests: do not run the full suite; the driver and the remote CI run the broad regression. Run only the tests for the changed areas, in the foreground, and wait for them to finish."
 }
+# 리뷰 노드 페르소나(#1324): 노드 세션 cwd에 reviewer.md가 있을 때만 앞 줄 끝에 한 줄을 더한다. 없으면 프롬프트는 바이트 단위로 그대로다.
+reviewer_persona_rule() {
+  [[ -f "${AGENT_CWD:-$REPO}/.ai-harness/agents/reviewer.md" ]] || return 0
+  printf '\n%s' "Act as the project's reviewer role: read .ai-harness/agents/reviewer.md and apply its checks and finding rules. Where its finding format differs from the JSON schema, the schema wins."
+}
 
 # review finding의 재현 증거·계약 대조(#968): 실행 증거 없이 통과한 review가 이슈 계약과 반대인 우선순위, 바깥 스크립트가 내지 않는 필드를 놓쳤다.
 # blocking finding마다 증거를 요구하고(러너가 빈 evidence를 거부한다), 증명하지 못한 우려는 unproven_concerns에 남긴다(#968).
@@ -5800,7 +6111,7 @@ NO_FULL_SUITE_RULE="Do not run the full regression suite yourself"
 FINAL_CHECKS_RULE="the driver runs the full regression (final_checks) once after the review finds nothing blocking, or leaves it to the remote CI: when the run pushes to a repository with remote CI, the remote CI is the final gate and the driver does not run final_checks locally."
 NODE_TEST_RULE="Tests: the driver runs the broad regression itself after you finish (the checks it lists). $NO_FULL_SUITE_RULE. $TEST_SCOPE_RULE in the foreground and wait for them to finish. Never start tests or other long-running commands in the background and end your reply while they are still running."
 # 한 번 렌더링해 판정하는 노드(ui_review·measure)만 운영 빌드를 우선한다. 재현은 dev 전용 동작일 수 있어 붙이지 않는다.
-APP_BUILD_RULE="For a one-shot render prefer the project's production build and start/preview commands over a dev server: a dev server holds the compiler and grows with every page. Use a dev server only when the project documents no production start or you iterate on fixes. Do not build into an output folder a running dev server uses (for example .next), and keep build output in ignored paths; if git status shows a change after the build, restore it before you finish."
+APP_BUILD_RULE="For a one-shot render prefer the project's production build and start/preview commands over a dev server: a dev server holds the compiler and grows with every page. Use a dev server only when the project documents no production start or you iterate on fixes. Do not build into an output folder a running dev server uses (for example .next), and keep build output in ignored paths; if git status shows a change after the build, restore it before you finish. Never put a copy of the base code, its dependencies, or a static build under the run folder or the evidence folder: those are kept for months, so use a temporary directory outside them and delete it when you finish."
 # 렌더 대상(#678): 사용자가 보는 엔진으로 검증한다. 선언한 엔진을 못 쓰면 다른 엔진으로 대신하지 않고 미검증으로 드러낸다.
 RENDER_TARGET_RULE="Render target: .ai-harness/docs/ui.md declares per screen the engine users actually see it in (chromium, webkit, or firefox through Playwright; simulator:<device> or emulator:<device> for native screens). When ui.md declares none for a screen, use chromium and say so in the summary. With Playwright pick the engine (for example launchBrowser({ engine: \"webkit\" }) in scripts/landing-browser.mjs when the project has it, or playwright.webkit). If the declared engine is not installed or does not start, do not render in another engine instead: install it only with the user's approval (for example npx playwright install webkit), otherwise report the screen as unverified (unmeasured in a measure) with that reason."
 
@@ -6827,6 +7138,8 @@ execute() {
           (if .merge.commit then "; merged: " + .merge.commit[:12] + " (" + .merge.method + ")"
             + (if (.post_merge // {} | length) > 0 then "; after merge: " + ([.post_merge | to_entries[] | select(.value | type == "object") | .key + " " + .value.status + (if .value.note then " (" + .value.note + ")" else "" end)] | join(", ")) else "" end)
           elif .merge.skipped then "; merge: not done — " + .merge.skipped else "" end),
+          (if .post_merge.qa.skipped_by_user then "; qa 미실행: " + .post_merge.qa.skipped_by_user.reason
+          elif .post_merge.qa.status == "passed" then "; qa board: " + .post_merge.qa.board else "" end),
           (if .policy.delivery.note then "; delivery level " + .policy.delivery.level + ": " + .policy.delivery.note else "" end),
           (if .behavior_review.status == "verified" then "; behavior: verified — " + .behavior_review.summary
           elif (.behavior_checks // [] | length) > 0 then "; behavior: unverified — " + (.behavior_review.summary // "the project graph has no behavior_review node; sync the harness (/harness-init --sync)") else "" end),
@@ -7643,7 +7956,7 @@ else
   printf 'A blocking finding is incorrect or missing behavior, a regression, security or data risk, or a material scope violation.%s' "$GENERAL_REVIEW_RULE"
 fi) A completion condition of the original request or a quoted or linked issue that the change does not meet is blocking unless the approved brief put it out of scope with a reason, even when the brief left the condition out. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "$rv_label")${rv_design}
+$(review_run_rule "$rv_label")$(reviewer_persona_rule)${rv_design}
 $BULK_READ_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rv_label")
 Return only JSON matching the schema.
@@ -7699,7 +8012,7 @@ $(state .request)" "$SCOPE_SCHEMA"
 You are the inspect node of the change-review graph. Do not edit any file. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) against the review scope below.
 Check behavior, required checks, security and data, compatibility, scope, and generated files. A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation; give each with its file and line. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule inspect)
+$(review_run_rule inspect)$(reviewer_persona_rule)
 $BULK_READ_RULE
 $UI_SCENARIO_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback inspect)
@@ -7721,7 +8034,7 @@ $(brief_context)" "$INSPECT_SCHEMA"
 You are the re_review node of the change-review graph. Do not edit any file. The blocking findings below were repaired and the driver's required checks passed. Review every change since $(state .diff_base) (git diff $(state .diff_base), including uncommitted changes and untracked files) again: confirm each previous blocking finding is resolved and look for new ones the repair introduced.
 A blocking finding is incorrect or missing behavior, a regression, security or data risk, a broken required check, or a material scope violation. Everything else is non-blocking.
 Set needs_user_decision to true only when a blocking finding needs a product or scope decision from a person.
-$(review_run_rule "$rr_label")
+$(review_run_rule "$rr_label")$(reviewer_persona_rule)
 $BULK_READ_RULE
 $REVIEW_EVIDENCE_RULE$(review_evidence_feedback "$rr_label")
 Return only JSON matching the schema.
@@ -7747,13 +8060,15 @@ $(brief_context)" "$REVIEW_SCHEMA"
         # resume이 같은 시도를 다시 돌 때 이전 캡처가 이번 근거로 섞이지 않게 한다.
         rm -rf "${RUN:?}/$ui_label"
         mkdir -p "$evidence"
+        # 코드 사본·의존성·정적 빌드는 run 폴더 밖 임시 폴더에 두게 하고, 노드가 어떻게 끝나든 ui_review_cleanup이 지운다(#1304).
+        UI_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/ai-harness-ui-review.XXXXXX")" UI_EVIDENCE="$evidence" UI_OUT="$RUN/$ui_label.out"
         run_node ui_review "$ui_label" "$CONTEXT
 
 You are the ui_review node. Do not edit, create, or delete any file in the repository. Follow the project ui-review skill (.agents/skills/ui-review/SKILL.md or .claude/skills/ui-review/SKILL.md, with its references/checklist.md) and .ai-harness/docs/ui.md when they exist; project design documents, semantic tokens, shared components, and reference screens come first.
 If the project has a native-ui skill (.agents/skills/native-ui/SKILL.md or .claude/skills/native-ui/SKILL.md) and the screens belong to a native app, follow it: render and operate them in a simulator or emulator instead of a browser, with the same evidence rules.
 $RENDER_TARGET_RULE
 A code review found no blocking findings. You review the rendered screens, not the code: start the app as the project documents say, open every scenario below in the render target .ai-harness/docs/ui.md declares for that screen (a simulator or emulator for native screens, as above), and operate it as a first-time user with mouse, keyboard, and a mobile-width viewport, in each supported theme. Look at the default and collapsed states before hovering or focusing anything.
-Save captures and notes only under $evidence. Run the app with the local or test configuration the project documents, never production credentials, and point anything it writes (database files, uploads, logs, browser profiles) at $evidence or a temporary directory: a new file in the repository stops the run.
+Save captures and notes only under $evidence. Put any copy of the base code, dependency install, and static build only under the scratch folder $UI_SCRATCH (outside the run folder; the runner deletes it when this node ends), and keep only captures, notes, and json under $evidence. Run the app with the local or test configuration the project documents, never production credentials, and point anything it writes (database files, uploads, logs, browser profiles) at $evidence or a temporary directory: a new file in the repository stops the run.
 $APP_SERVER_RULE
 $APP_BUILD_RULE
 If the change added or changed a design-system example or reference screen, open and operate that example too.
@@ -7804,6 +8119,7 @@ $(brief_context)" "$UI_REVIEW_SCHEMA"
             | .[]' "$ui_out")"
           ui_gaps="$(printf '%s\n%s' "$ui_gaps" "$(captures_present "$ui_out" "$evidence" || true)" | grep . || true)"
         fi
+        ui_review_cleanup
         if [[ "$(state .ui_review.status)" == verified && -z "$ui_gaps" ]] \
           && jq -e '(.blocking_findings | length) == 0 and (.unverified | length) == 0' "$ui_out" >/dev/null; then
           # 대체 렌더로 받은 시나리오(#1010)는 gap 계산이 허용 종류·차이 0·캡처를 이미 확인했다. 수용 기록을 남기고 PR 본문이 "실제 앱 미검증 범위"로 적는다.
@@ -8537,7 +8853,7 @@ case "$CMD" in
         | (if ($r.verify | type) == "array" then $r.verify
            else [(if $deploy != "" then "deploy" else empty end), (if $smoke != "" then "smoke" else empty end)] end) as $avail
         | [$avail[] | select(IN("deploy", "smoke", "monitor")) | select((. != "deploy" or $deploy != "") and (. != "smoke" or $smoke != ""))] as $post
-        | {verify: (["target_ci"] + (if $lvl == "deploy" then $post else [] end)),
+        | {verify: (["target_ci"] + (if $lvl == "deploy" then $post + ["qa"] else [] end)),
            deploy_check_cmd: $deploy, deploy_timeout_minutes: ($r.deploy_timeout_minutes // 60), smoke_cmd: $smoke, base: ($r.base // ""),
            target_ci: $tci, target_ci_source: $tci_source}' --arg tci "$target_ci" --arg tci_source "$target_ci_source" \
         "$REPO/.ai-harness/harness.json")"
@@ -8555,8 +8871,8 @@ case "$CMD" in
         [[ -n "$RUN_BASE" ]] || { printf 'delivery level %s: set merge_policy.base in .ai-harness/harness.json, pass start --base, or fetch the origin branches so the runner knows which branch it may merge into\n' "$level" >&2; exit 2; }
         merge_policy="$(jq -c --arg b "$RUN_BASE" '.base = $b' <<<"$merge_policy")"
       fi
-      # 검증 순서는 고정이다: 병합 커밋의 CI → 배포 → 스모크 → 재발 추적 등록.
-      merge_policy="$(jq -c '.verify |= [("target_ci", "deploy", "smoke", "monitor") as $s | select(index($s)) | $s]' <<<"$merge_policy")"
+      # 검증 순서는 고정이다: 병합 커밋의 CI → 배포 → 스모크 → /qa 증거(단계 deploy면 늘, #1317) → 재발 추적 등록.
+      merge_policy="$(jq -c '.verify |= [("target_ci", "deploy", "smoke", "qa", "monitor") as $s | select(index($s)) | $s]' <<<"$merge_policy")"
       if jq -e '.verify | index("monitor")' <<<"$merge_policy" >/dev/null; then
         project="$(jq -r '.project_id // ""' "$REPO/.ai-harness/harness.json" 2>/dev/null || true)"
         monitor="$(monitor_settings "$project")" || exit 2
@@ -8691,6 +9007,12 @@ case "$CMD" in
       exit 2
     fi
     [[ -z "$ACCEPT_UI" ]] || accept_ui_target
+    # skip-qa(#1317): qa_pending·qa_blocking으로 user_decision에 멈춘 런만 받는다. 아니면 아무것도 바꾸지 않고 2.
+    if [[ -n "$SKIP_QA" ]] && { [[ "$run_node" != user_decision ]] || ! qa_waiting; }; then
+      printf 'skip-qa refused: it continues only a run stopped at user_decision because post_merge_verify is waiting for /qa evidence (qa_pending or qa_blocking); run %s is at %s (status %s, qa %s). Nothing was changed\n' \
+        "$RUN_ID" "$run_node" "${run_status:-unknown}" "$(state '.post_merge.qa.status // "none"')" >&2
+      exit 2
+    fi
     ;;
   *) usage ;;
 esac
@@ -9199,9 +9521,19 @@ case "$CMD" in
     if [[ -n "$ACCEPT_UI" ]]; then
       accept_ui_resume
       run_node="$GO_NODE"
+    # skip-qa(#1317): 사유를 남기고 qa를 건너뛴 채 post_merge_verify의 남은 단계(monitor)를 잇는다.
+    elif [[ -n "$SKIP_QA" ]]; then
+      qa_reopen qa_skipped_by_user '.post_merge.qa = {status: "skipped", skipped_by_user: {reason: $qr, at: $qa_at, source: "skip-qa"}}' \
+        --arg qr "${REASON//$'\n'/ }" --arg qa_at "$(now_utc)"
+      log "qa: skipped by a person (skip-qa): $REASON"
+      run_node=post_merge_verify
     # release 원격 CI 실패 멈춤(#1251): 같은 head면 remote_ci부터 다시 본다.
     elif [[ ${#DECIDES[@]} -eq 0 ]] && release_ci_recheck; then
       run_node=remote_ci
+    # qa 대기(#1317): /qa 증거를 다시 읽는다. 보드가 없거나 blocking 이슈가 남았으면 다시 user_decision이다.
+    elif [[ ${#DECIDES[@]} -eq 0 && "$run_node" == user_decision ]] && qa_waiting; then
+      qa_reopen resumed_for_qa .
+      run_node=post_merge_verify
     fi
     ;;
   decline)
@@ -9249,7 +9581,7 @@ esac
 # 기준점으로 삼지 않는다 — 다음 resume이 에이전트를 부르기 전에 그 차이로 멈춘다.
 # 상태 판정은 기준점 쓰기와 같은 jq에서 한다(#640): 불변식 위반이면 상태를 그대로 다시 쓴다.
 # interrogate(#969)가 만든 관점 사본도 어떻게 끝나든 지운다(만든 것이 없으면 아무것도 하지 않는다).
-trap 'interrogate_cleanup || true; save_baseline --unless-violation || true' EXIT
+trap 'interrogate_cleanup || true; ui_review_cleanup || true; save_baseline --unless-violation || true' EXIT
 # stop은 러너 PID와 노드 자식 그룹을 끈다. 터미널이 닫혀도(HUP) 같은 정리를 한다. 러너는 자식 그룹을 정리하고 30(미완료·resume)으로 끝난다 — 상태는 stop이 남긴다.
 trap on_stop_signal TERM INT HUP
 if [[ "$CMD" == start ]]; then

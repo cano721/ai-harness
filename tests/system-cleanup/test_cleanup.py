@@ -80,7 +80,7 @@ class Repo(object):
         sh(TMP, "git", "init", "-q", "--bare", self.remote)
         sh(TMP, "git", "clone", "-q", self.remote, self.main)
         with open(os.path.join(self.main, ".gitignore"), "w") as f:
-            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\ntmp/\nbin/\nout/\nlogs/\nobj/\n.pytest_cache/\n")
+            f.write("node_modules/\n.env.local\n__ENV.js\nnotes/\ntmp/\nbin/\nout/\nlogs/\nobj/\n.pytest_cache/\n.yarn/cache/\n.yarn/install-state.gz\n")
         self.write(self.main, "a.txt", "1\n2\n3\n")
         sh(self.main, "git", "add", "-A")
         sh(self.main, "git", "commit", "-qm", "init")
@@ -137,6 +137,13 @@ class WorktreeJudgement(unittest.TestCase):
         r.write(cls.hidden, "new.txt", "not committed\n")
         cls.locked = r.worktree("locked")
         sh(r.main, "git", "worktree", "lock", cls.locked)
+        cls.yarn = r.worktree("yarn")
+        cls.yarn_precious = r.worktree("yarn-precious")
+        for w in (cls.yarn, cls.yarn_precious):
+            r.write(w, ".yarn/cache/pkg-npm-1.0.0.zip", "zip\n")
+            r.write(w, ".yarn/install-state.gz", "state\n")
+            r.write(w, "node_modules/x/index.js", "x\n")
+        r.write(cls.yarn_precious, ".env.local", "KEY=1\n")
         cls.cands = by_path(C.worktree_candidates(config()))
 
     def test_clean_worktree_is_auto(self):
@@ -152,6 +159,18 @@ class WorktreeJudgement(unittest.TestCase):
         reason = self.cands[self.precious]["reason"]
         self.assertIn("무시된 로컬 파일", reason)
         self.assertIn(".env.local", reason)
+
+    def test_yarn_berry_cache_is_regenerable(self):
+        # yarn berry 의 .yarn/cache 는 install 로 다시 생기므로 무시 파일로 막지 않는다
+        c = self.cands[self.yarn]
+        self.assertEqual(c["level"], "auto", c["reason"])
+
+    def test_yarn_cache_does_not_hide_precious_files(self):
+        # .yarn/cache 를 재생성 대상으로 봐도 같이 있는 .env.local 은 계속 막는다
+        c = self.cands[self.yarn_precious]
+        self.assertEqual(c["level"], "manual", c["reason"])
+        self.assertIn(".env.local", c["reason"])
+        self.assertNotIn(".yarn", c["reason"])  # git 이 .yarn/ 로 접어 보여 줄 때도 잡는다
 
     def test_untracked_files_count_even_when_git_config_hides_them(self):
         c = self.cands[self.hidden]

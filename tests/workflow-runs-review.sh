@@ -58,6 +58,54 @@ driver start --workflow review --runtime codex --request "review my uncommitted 
 assert_eq "0:done:auto-policy:0" "$DRIVER_RC:$(run_state .status):$(run_state .approval.source):$(run_state '.checkpoints | length')" "approval auto authorizes the repair, and review never commits"
 pass "bug-fix and review graphs run through the same runner (review approval and repair)"
 
+# 리뷰 노드 페르소나·모델(#1324): inspect·re_review 프롬프트가 reviewer.md를 가리키고, HM_REVIEW_*_CODEX는 그 세션에만 넘어간다.
+export FAKE_CODEX_ARGS_LOG="$DRIVER_TMP/codex-args.jsonl"
+codex_review_calls() { # jq 조건 → 해당 호출 수
+  jq -c "$1" "$FAKE_CODEX_ARGS_LOG" | grep -c . || true
+}
+new_driver_repo rv_persona_model
+with_policy pr-only auto
+mkdir -p "$DRIVER_REPO/.ai-harness/agents"
+echo "# reviewer" >"$DRIVER_REPO/.ai-harness/agents/reviewer.md"
+git -C "$DRIVER_REPO" add .ai-harness && git -C "$DRIVER_REPO" commit -q -m reviewer
+printf 'HM_REVIEW_MODEL_CODEX=gpt-x\nHM_REVIEW_EFFORT_CODEX=high\n' >>"$DRIVER_TMP/data/config"
+FAKE_SCENARIO=rv_blocks
+commit_review_doc
+echo change >"$DRIVER_REPO/feature.txt"
+: >"$FAKE_CODEX_ARGS_LOG"
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "0:done:1" "$DRIVER_RC:$(run_state .status):$(run_state .attempts)" "a review with review model settings repairs and re-reviews"
+for node in inspect re_review; do
+  assert_contains "$(<"$FAKE_LOG.$node.prompt")" ".ai-harness/agents/reviewer.md" "$node points at the reviewer persona"
+  assert_eq "1" "$(codex_review_calls "select(.node == \"$node\") | select((.args | join(\" \") | contains(\"-m gpt-x\")) and (.args | index(\"model_reasoning_effort=high\")))")" "$node gets the review model and effort"
+done
+assert_eq "0" "$(codex_review_calls 'select(.node != "inspect" and .node != "re_review") | select(.args | index("-m") or index("model_reasoning_effort=high"))')" "scope and repair keep the default model"
+pass "review graph: reviewer persona and review model settings (codex)"
+
+# 설정이 없거나 reviewer.md가 없으면 모델 인자도 경로도 없다. 허용 문자가 아닌 값은 경고하고 무시한다(#1324).
+new_driver_repo rv_model_invalid
+with_policy pr-only auto
+printf 'HM_REVIEW_MODEL_CODEX=gpt-x\nHM_REVIEW_EFFORT_CODEX=high"x\n' >>"$DRIVER_TMP/data/config"
+FAKE_SCENARIO=rv_clean
+commit_review_doc
+echo change >"$DRIVER_REPO/feature.txt"
+: >"$FAKE_CODEX_ARGS_LOG"
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "an invalid review effort does not stop the run"
+assert_contains "$DRIVER_OUT" "HM_REVIEW_EFFORT_CODEX" "the invalid review effort is reported"
+assert_eq "1:0" "$(codex_review_calls 'select(.node == "inspect") | select(.args | index("-m"))'):$(codex_review_calls 'select(.args | any(startswith("model_reasoning_effort")))')" "the valid model is kept and the invalid effort is ignored"
+case "$(<"$FAKE_LOG.inspect.prompt")" in *".ai-harness/agents/reviewer.md"*) fail "a repo without reviewer.md keeps the inspect prompt as before" ;; esac
+new_driver_repo rv_model_unset
+FAKE_SCENARIO=rv_clean
+commit_review_doc
+echo change >"$DRIVER_REPO/feature.txt"
+: >"$FAKE_CODEX_ARGS_LOG"
+driver start --workflow review --runtime codex --request "review my uncommitted change"
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a review without review model settings finishes"
+assert_eq "0" "$(codex_review_calls 'select(.args | index("-m") or any(startswith("model_reasoning_effort")))')" "without settings no node gets a model or effort"
+unset FAKE_CODEX_ARGS_LOG
+pass "review graph: review model settings absent or invalid (#1324)"
+
 # decline(#896): 수리 동의를 기다리는 실행을 수리하지 않고 끝낸다. 그때까지의 finding과 사유를 남기고 user_decision으로 끝난다.
 run_dir() { dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)"; }
 tree_print() { git -C "$DRIVER_REPO" status --porcelain; git -C "$DRIVER_REPO" diff HEAD; }

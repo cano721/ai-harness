@@ -18,6 +18,8 @@ automation-watchdog
 init-native-design
 workflow-investigate
 workflow-merge-monitor
+workflow-merge-qa
+workflow-merge-qa-graphs
 autofix-state
 automation
 board-resident

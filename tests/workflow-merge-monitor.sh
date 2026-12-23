@@ -40,7 +40,7 @@ assert_contains "$(<"$FAKE_LOG")" "autofix track --project acme-app --candidate 
 assert_contains "$(<"$FAKE_LOG")" "--pr https://github.com/acme/app/pull/7" "the tracked pull request is the merged one"
 # 이 실행을 띄운 autofix가 같은 시도를 다시 세지 않게 실행 ID를 넘긴다(#710).
 assert_eq "$(run_state .run_id)" "$(<"$FAKE_LOG.run-id")" "track gets the runner run id"
-assert_eq "target_ci,monitor" "$(run_state '.post_merge | keys_unsorted | join(",")')" "post-merge checks run in the fixed order whatever order the manifest lists"
+assert_eq "target_ci,qa,monitor" "$(run_state '.post_merge | keys_unsorted | join(",")')" "post-merge checks run in the fixed order whatever order the manifest lists"
 assert_contains "$DRIVER_OUT" "monitor tracked (recurrence of sig-42 is handed to /autofix" "done says the recurrence check continues in /autofix"
 monitor_run pm_monitor_none
 assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(grep -c '^autofix ' "$FAKE_LOG" || true)" "a run without a monitoring error has nothing to track"

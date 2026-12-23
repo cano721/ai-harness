@@ -76,7 +76,7 @@ ka_env() { # 격리 환경으로 명령을 부른다
   env PATH="$KA_BIN:$PATH" KA_T="$KA_T" KA_CALLS="$KA_CALLS" TMPDIR="$KA_T/tmp" \
     HARNESS_METRICS_DIR="$KA_DATA" HM_FEATURE_RUNS_DIR="$KA_RUNS" HM_LAUNCH_AGENTS_DIR="$KA_AGENTS" \
     HM_KEEP_AWAKE_SUDOERS="$KA_SUDOERS" HM_SETUP_PLATFORM="${KA_PLATFORM:-Darwin}" \
-    HM_ISSUE_AUTO= HM_HARVEST_AUTO= HM_SYNC_AUTO= HM_AUTOFIX_AUTO= HM_DIGEST= \
+    HM_ISSUE_AUTO= HM_HARVEST_AUTO= HM_SYNC_AUTO= HM_AUTOFIX_AUTO= HM_DIGEST= HM_RELEASE_AUTO= \
     "${KA_EXTRA[@]+"${KA_EXTRA[@]}"}" "$@"
 }
 ka() { ka_env bash "$ROOT/scripts/keep-awake.sh" "$@"; }
@@ -355,6 +355,8 @@ KA_EXTRA=(HM_DIGEST=1)
 ka tick >/dev/null
 assert_eq 1 "$(cat "$KA_T/pmset-state")" "HM_DIGEST counts as scheduled automation"
 assert_file "$KA_OWNER"
+KA_EXTRA=(HM_RELEASE_AUTO=1)
+assert_eq true "$(ka status | jq -r .scheduled)" "HM_RELEASE_AUTO counts as scheduled automation"
 pass "keep-awake tick releases when automation is off or the backfill agent is missing"
 
 # 15. 자동화 유지 중에도 배터리 하한·과열이면 되돌리고 다시 켜지 않는다.

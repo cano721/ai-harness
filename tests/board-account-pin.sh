@@ -166,6 +166,16 @@ print(json.dumps({"sent": sent, "skipped": st["resume"]["skipped"]}, ensure_asci
 assert_eq '{"sent": ["term_out"], "skipped": {"term_in": "폴더에 고정된 계정 세션"}}' "$AP_C9" "pinned sessions are not resumed"
 pass "C9 auto switching does not resume sessions pinned by folder"
 
+# C9b(#1322): 묶음 규칙의 home은 전환된 활성 계정이라, 그 폴더 세션은 전환으로 끊긴 세션이다 — 고정 제외 없이 재개 판정을 따른다.
+AP_C9B="$(AP_P="$AP_W/p" AP_H="$AP_A" ap_py 'import account_switch as S, os, json
+p = os.environ["AP_P"]; h = os.environ["AP_H"]
+item = {"cwd": p, "config_dir": h}
+single = [{"path": p, "account": "a@example.com", "status": "ok", "home": h}]
+group = [{"path": p, "accounts": "switch", "status": "ok", "home": h}]
+print(json.dumps([S.pinned_reason(item, single), S.pinned_reason(item, group)], ensure_ascii=False))')"
+assert_eq '["폴더에 고정된 계정 세션", null]' "$AP_C9B" "only single-account rules exclude sessions from resume"
+pass "C9b sessions under a group rule are still resumed"
+
 # C10: shim을 /bin/sh·/bin/bash로 직접 실행해도 C2·C4와 같고, sh -n을 통과하며 rc 블록은 bash --norc로 source된다.
 sh -n "$AP_SHIM" || fail "the shim passes sh -n"
 ap_rules true "$AP_W/p=a@example.com" "$AP_W/p/x=b@example.com"

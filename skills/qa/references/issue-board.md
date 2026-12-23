@@ -70,7 +70,8 @@ python3 "$ROOT/scripts/qa.py" record --dir <work> --name B13 --title "회원 목
 - `title`은 `<title>`과 h1. 2~4단어 이름. `footer`는 본문 맨 끝 출처 줄.
 - `idPrefix`: QA01, QA02 … (배열 순서). 보드 db가 ID로 필드를 저장하므로 새 이슈는 항상 맨 끝에 붙인다.
 - `tabs`: '작업 필요'·'전체' 탭은 자동으로 앞에 붙는다. 묶음이 생기면(예: 새 배포분 재검증) 탭을 추가하고 이슈에 `tab`을 준다.
-- 필드: `type` bug|imp, `sev` P1|P2|P3, `tab`(생략 시 첫 탭), `proto`/`protoRef`/`protoNote`(기준 문서 관련일 때), `media`(캡처 파일 이름), `curl`(curls.json의 이름, `:인덱스`로 일부만).
+- 필드: `type` bug|imp, `sev` P1|P2|P3, `tab`(생략 시 첫 탭), `proto`/`protoRef`/`protoNote`(기준 문서 관련일 때), `media`(캡처 파일 이름), `curl`(curls.json의 이름, `:인덱스`로 일부만), `status`(선택: `open` 기본·`fixed`·`closed`·`wontfix`).
+- **blocking 이슈**: `sev`가 `P1`이고 `status`가 `open`이거나 없는 이슈다. 러너의 병합 뒤 `qa` 단계는 보드가 있고 blocking 이슈가 0개여야 통과시킨다. 고친 이슈는 `status`를 `fixed`로 바꾸고 보드를 다시 만든다.
 
 심각도 기준:
 - P1: 개인정보 노출·동의 범위 위반, 데이터 정합성 붕괴(한 사람 두 소속, 이력 소실), 핵심 흐름 차단, 중복 생성.
@@ -90,6 +91,11 @@ python3 "$ROOT/scripts/qa.py" record --dir <work> --name B13 --title "회원 목
 python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json
 ```
 출력에서 `missing media: none`, `empty curl refs: none`인지 확인한다. 이슈 문장에 남은 실명·번호도 빌드 때 한 번 더 가린다. 저장소 템플릿 대신 다른 템플릿을 쓰려면 `--template`.
+
+이슈 트래커 키(`--issue-key ACME-12`·`owner/repo#N`·이슈 URL, 여러 번 가능)나 그래프 러너 런 ID(`--run <RUN_ID>`)를 주면 `${HARNESS_METRICS_DIR:-~/.ai-harness}/qa/index.json`에 `{key, run, dir, board, issues, at}`를 남긴다(같은 키·런·폴더는 갈아끼운다). 러너의 병합 뒤 `qa` 단계(`<run>/qa-request.md`가 이 명령을 준다)와 러너 밖 이슈 완료 전환을 막는 QA close guard가 이 인덱스로 보드를 찾는다. 키는 Jira 대문자, GitHub 소문자 `owner/repo#N`으로 맞춘다.
+```bash
+python3 "$ROOT/scripts/qa.py" board --dir <work> --issues <work>/issues.json --issue-key <키> [--run <RUN_ID>]
+```
 
 게시(Artifact 도구가 있을 때):
 - 처음: `file_path` = `<work>/out/index.html`, `files` = `out/files.json` 내용(경로 → 파일), `capabilities` = `{ "db": {}, "downloads": {} }`(capabilities를 넘기기 전에 artifact-capabilities 스킬이 있으면 로드한다), `icon` = "bug".

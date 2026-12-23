@@ -147,6 +147,15 @@ if [[ -d "$runs_root" ]] && git_ids="$(git -C "$cwd" rev-parse --path-format=abs
   fi
 fi
 
+# run 보관 정리(#1304): runs 루트의 도장이 없거나 24시간 넘게 낡았으면 러너 prune-runs를 분리 실행한다.
+# 도장을 먼저 찍어 겹쳐 띄우지 않고, SessionStart timeout(3초) 안에 기다리지 않는다.
+prune_stamp="$runs_root/.prune-runs.stamp"
+if [[ -d "$runs_root" ]] && [[ ! -e "$prune_stamp" || -z "$(find "$prune_stamp" -mmin -1440 2>/dev/null)" ]]; then
+  if touch "$prune_stamp" 2>/dev/null; then
+    (cd / && nohup bash "$ROOT/templates/workflow-driver/workflow-driver.sh" prune-runs >/dev/null 2>&1 </dev/null &) || true
+  fi
+fi
+
 if ((${#messages[@]} > 0)) || [[ -n "$run_context" ]]; then
   joined=""
   ((${#messages[@]} == 0)) || joined="$(IFS=$'\n'; printf '%s' "${messages[*]}")"

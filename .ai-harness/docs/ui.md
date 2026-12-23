@@ -6,7 +6,7 @@ ai-harness가 사용자에게 보여 주는 화면은 서버나 빌드 없이 �
 
 | 화면 | 원본 | 여는 법 | 렌더 대상 |
 |---|---|---|---|
-| Harness Board (작업 현황·내 일정·하네스 동작(이슈 감시 구역)·하네스 설정(하네스 동작의 이슈 감시 묶음)·하네스 효과·레퍼런스 보드·자동 수정·하네스 안내) | `scripts/board/template.html` (서버 `scripts/board/board-server.py`) | 아래 "보드를 격리해 띄우기" | `webkit` — 사용자는 macOS 창 앱 Harness Board.app(WKWebView)으로 본다 |
+| Harness Board (작업 현황·내 일정·하네스 동작(이슈 감시·릴리스 판정 구역)·하네스 설정(하네스 동작의 이슈 감시·릴리스 판정 묶음)·하네스 효과·레퍼런스 보드·자동 수정·하네스 안내) | `scripts/board/template.html` (서버 `scripts/board/board-server.py`) | 아래 "보드를 격리해 띄우기" | `webkit` — 사용자는 macOS 창 앱 Harness Board.app(WKWebView)으로 본다 |
 | 하네스 효과 리포트 | `skills/harness-impact/report-template.html` | `scripts/impact.sh`가 데이터를 넣어 만든 HTML 파일을 브라우저로 연다 | `chromium` — 일반 브라우저로 여는 HTML |
 | 기준 화면 (디자인 시스템 예시) | `docs/design-system/reference.html` | 파일을 바로 연다(`file://`). `?theme=light|dark`, `?drawer=1`로 상태를 고정한다 | `chromium` — 일반 브라우저로 여는 파일. 공용 부품은 보드(`webkit`)에서 따로 본다 |
 
@@ -44,6 +44,11 @@ bash scripts/board/board.sh stop      # 끝나면 반드시 끈다 (같은 환�
   - 답하기는 실제로 실행을 띄운다: 이슈 감시 실행은 `issue-auto.sh answer`를 거치며 `BOARD_ISSUE_AUTO_SH`로 경로를 바꿀 수 있다(인자를 기록하는 가짜 스크립트, `tests/board-issue.sh`와 같은 방식). 일반 이슈 실행은 `<repo>/.ai-harness/workflows/workflow-driver.sh resume`을 띄우므로 fixture 저장소에 가짜 driver를 둔다. 실제 실행에는 답하지 않는다.
   - 토스트: localStorage `hb-ia-seen`은 마지막으로 본 `runs.jsonl` 줄 번호다. 첫 로드는 기준선만 정하므로 토스트를 보려면 로드 전에 init script로 더 낮은 값(예: `1`)을 넣는다. 폴링은 하네스 동작 탭·설정에서 15초, 그 밖에서 60초다.
   - 설정 묶음은 격리 데이터 디렉터리의 `config`를 `issue-auto.sh configure`와 `HM_ISSUE_AUTO_MERGE`로 쓴다. 사용자 `~/.ai-harness/config`는 건드리지 않는다.
+- 릴리스 판정(#1327) 화면(하네스 동작 탭의 '릴리스 판정' 구역·설정 > 하네스 동작의 '릴리스 판정' 묶음)은 `GET /api/release-auto`·`POST /api/release-auto/configure`로 그려지며, 보드는 기록만 읽고 판정·릴리스를 시작하지 않는다.
+  - 저장소: `bash tests/fixtures/release-auto/make-repo.sh <임시 폴더>/fx`가 태그 방식 저장소 `<임시 폴더>/fx/acme`(project_id `acme`)를 만든다. 보드가 찾게 하려면 데이터 디렉터리 `events/a.jsonl`에 `{"kind":"session","cwd":"<경로>"}` 줄을 둔다. 고를 수 없는 저장소는 `<임시 폴더>/fx/origin.git`을 따로 clone해 `.ai-harness/harness.json`의 `project_id`와 `release_policy.flow`(`"branch"`)를 바꿔 커밋하고 `git update-ref refs/remotes/origin/develop HEAD`를 한 뒤 같은 방식으로 넣는다(`tests/board-release.sh` 앞부분). 저장소 목록은 뒤에서 읽어 10분 동안 두므로 fixture는 보드를 열기 전에 만들고, 바꾸면 보드를 다시 띄운다.
+  - 판정: 데이터 디렉터리 `release-auto/runs.jsonl`에 `{at, project, source_sha, tag, ci, verdict: hold|needs_human|ship, reasons:[{code}], commits, fragments, model:{status: ok|failed|skipped, reason, cost_usd}, web, changes:[{id, title, user_visible, reasons, summary, evidence:[{kind: file|pr|issue, ref, note}]}]}` 줄을 시간순으로 둔다. 모델 실패는 `reasons:[{"code":"model_failed"}]`와 `model:{"status":"failed","reason":"timeout"}`이다. `config`에 `HM_RELEASE_AUTO="1"`·`HM_RELEASE_AUTO_REPOS="acme=judge"`를 적으면 켜진 상태다.
+  - 상태: 꺼짐·기록 없음은 두 파일 없이, 켜졌지만 기록 없음은 `config`만, 꺼졌지만 지난 기록은 `runs.jsonl`만 둔다. 첫 읽기 실패는 요청을 가로채 `{"ok":false,"message":"…"}`를 돌려주고, 저장 실패 토스트는 보드 서버를 끈 채 눌러 본다. 폴링은 이 구역이 보일 때 15초다.
+  - 사용자의 GitHub·모델을 부르지 않게 `PATH` 앞에 `tests/fixtures/release-auto/bin`(가짜 `gh`·`claude`, 호출 기록은 `RA_STUB_DIR`)을 둔다.
 
 ## 렌더 대상
 

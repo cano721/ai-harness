@@ -39,6 +39,20 @@
 - 끄기: `HM_PR_DELIVERY_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
 - 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다(Codex 플러그인에는 hook이 없습니다). `gh pr create` 밖의 PR 생성 수단(`hub`·API 직접 호출·Bitbucket)은 보지 않습니다. `bash <<EOF`·`bash -c "…"`처럼 본문이 다른 셸에서 실행되는 형태, heredoc 본문 안의 `$(…)`, 큰따옴표 안 백틱 치환, 64KB를 넘는 명령은 보지 않습니다
 
+<a id="qa-close-guard"></a>
+
+## QA close guard
+
+러너 밖에서 에이전트가 트래커 이슈를 완료로 바꾸기 전에 [`/qa`](skills.md) 증거가 있는지 봅니다. Claude Code의 Bash 실행 전에 `PreToolUse` hook(`scripts/qa-close-guard.sh`)이 판정하고, 기본으로 켜져 있습니다. 러너 런의 같은 확인은 병합 뒤 [`qa` 단계](workflows.md#merge-policy)가 맡습니다(#1317).
+
+- 감지: [PR delivery guard](#pr-delivery-guard)와 같은 렉서로 명령을 나눠, [이슈 소스](configuration.md#issue-source)가 아는 트래커(github·jira)의 완료 전환만 봅니다. `gh issue close <번호|URL> [--repo o/r]`(키 `o/r#N`, `--repo`가 없으면 hook 입력 cwd의 origin에서 저장소를 읽고 네트워크는 쓰지 않음), `issue-source.sh close <ref>`, Jira `/rest/api/<v>/issue/<KEY>/transitions`로 가는 POST(`-X POST` 또는 `-d`·`--data*`·`--json`)입니다. Jira는 본문의 전환 id로 GET `.../transitions`를 한 번(`--max-time 2`, 인증 `ATLASSIAN_USER`·`ATLASSIAN_API_TOKEN` — 환경변수 → `~/.ai-harness/secrets.env`, curl 설정을 stdin으로 넘겨 argv에 싣지 않음) 불러 목표 `to.statusCategory.key`가 `done`일 때만 대상으로 삼습니다. 주소가 `$JIRA_URL/rest/...`처럼 환경변수로 시작하면 hook 프로세스 환경에서 읽습니다
+- 증거: `~/.ai-harness/qa/index.json`(`HARNESS_METRICS_DIR`, `qa.py board --issue-key`가 남김)에 그 키 항목이 있고 그 보드 파일이 있으면 통과합니다. 키는 Jira 대문자 `KEY-N`, GitHub 소문자 `owner/repo#N`입니다
+- 사유 표식: 명령에 `HM_QA_SKIP_REASON=<사유>`(공백이 아닌 글자가 있는 값)가 있으면 통과시키고 `~/.ai-harness/qa/skips.jsonl`에 `{at, key, reason, command_kind}` 한 줄을 덧붙입니다
+- 차단: 둘 다 없으면 stderr 첫 줄이 `[QA guard] `로 시작하는 안내("/qa로 검증하거나, 화면·동작 변경이 없는 이슈면 `HM_QA_SKIP_REASON="<사유>"`를 붙여 다시 시도")와 exit 2로 막습니다. 막을 때는 아무것도 쓰지 않습니다
+- 통과: 열기·진행 중 전환·코멘트·`gh issue view` 같은 완료가 아닌 명령, 따옴표·heredoc 안 문자열, 무인 세션(`AI_HARNESS_HEADLESS=1`·`HM_INTERNAL_SESSION=1`), Jira 조회 실패·판정 불가, 64KB를 넘는 명령은 통과합니다(fail-open)
+- 끄기: `HM_QA_CLOSE_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
+- 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다. Bash 명령만 보므로 MCP·웹 UI로 하는 완료 전환과 `issue-source.sh`가 모르는 트래커(Linear 등), `gh pr merge`의 `Closes #N`으로 이슈가 닫히는 경우는 보지 않습니다
+
 <a id="data-retention"></a>
 
 ## 수집 데이터와 보관
@@ -54,6 +68,7 @@
 | 통계 rollup | `~/.ai-harness/rollups/` | 상세 보관 기간 후 transcript 경로와 교정 문구를 제거해 전환 |
 | harvest 큐·검토 이력 | `~/.ai-harness/harvest-queue/` | pending, 현재 batch, 완료 marker, `review-history.jsonl` |
 | 자동 수정 상태 | `~/.ai-harness/autofix/` | 시그니처별 진행 상태(PR·배포·관찰·재발)와 판정 기록. 무인 실행 기록은 이슈 감시 상태(`~/.ai-harness/issue-auto/`)에 `<project>#monitor:<signature>` 키로 있고, 노드 세션 권한 경계(guard)의 정의는 `scripts/autofix-guard.sh`다 |
+| 릴리스 판정 기록 | `~/.ai-harness/release-auto/` | `runs.jsonl`은 판정마다 시각·저장소·커밋·최신 태그·CI·판정·사유·변경별 근거·비용 한 줄(비밀값과 홈 경로를 가린 뒤, 결과가 같으면 늘지 않음), `backtest.jsonl`은 과거 릴리스 대조 결과. 모델에 넘긴 diff·PR·이슈 본문은 임시 폴더에만 두고 끝나면 지웁니다 |
 | 상태 | `~/.ai-harness/health.json`, `update-check.json` | 수집 건강 상태와 릴리스 확인 캐시만 기록 |
 
 상세 이벤트 삭제가 중단되면 원 marker를 유지해 다음 실행에서 재시도합니다. 같은 세션이 실제로 갱신되면 rollup 뒤에도 새 revision을 수집합니다. 프로젝트 ID는 `.ai-harness/harness.json`을 우선하고, 없으면 git origin/common-dir로 정규화해 worktree를 하나의 프로젝트로 묶습니다. 이미 삭제된 worktree는 Codex가 기록한 저장소 URL, 그다음 경로 규칙(`<repo>/feature-NJ-1`, `<repo>/NJ-1-설명` → `<repo>`)으로 판정하고, 한글 등 비ASCII 이름은 NFC로 맞춥니다. 규칙이 바뀌어 재추출된 세션은 이전 프로젝트 큐의 검토 상태를 그대로 가져갑니다.
