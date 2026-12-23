@@ -107,7 +107,7 @@ HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 �
 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미배정 cancelled job(+그 때문에 실패한 집계 job)뿐일 때(환경 미배정) 코드 실패 상한과 따로 다시 돌리는 병합 커밋당 최대 횟수. 그 뒤에도 같으면 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체한다
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
-HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. 새 변경마다 LLM 비용
+HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. LLM 비용 발생(정기 실행은 저장소마다 기본 24시간에 한 번까지)
 HM_RELEASE_AUTO_REPOS=           # 릴리스 판정 대상(<project_id>=judge, 쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음. release는 아직 judge로 다루고, 모르는 값은 건너뜀. 태그 방식(release_policy.flow=tag) 저장소만
 HM_RELEASE_AUTO_INTERVAL_HOURS=24  # 정기 판정이 저장소마다 모델을 다시 부르기까지 두는 시간. 그동안 새 커밋은 보류(검토 대기)로 남음. 0이면 제한 없음. 직접 부른 judge에는 적용하지 않음
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
