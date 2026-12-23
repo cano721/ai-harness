@@ -59,4 +59,18 @@ assert_eq "https://github.com/acme/app/issues/91" "$(run_state '.alerts[1].issue
 assert_eq "" "$(cat "$NOTIFY_LOG")" "the repeated failure sends no desktop notification either"
 pass "watch-target-ci opens one issue for a failed merge CI instead of notifying a person"
 
+# B6(#1282): 감시 결과에 깨진 문자(U+FFFD)가 있으면 한 번 다시 돌린다. 계속 깨지면 unverified로 남기고 더 돌리지 않으며, 깨진 .out은 남기지 않는다.
+tci_run pm_tci_watch_broken
+TCI_RUN_ID="$(run_state .run_id)"
+TCI_BREAK="printf '{\"status\":\"passed\",\"commit\":\"1111111111111111111111111111111111111111\",\"summary\":\"\\357\\277\\275\",\"failures\":[]}' >\"\$OUT\""
+: >"$FAKE_LOG"
+FAKE_BROKEN_NODE=post_merge_verify FAKE_BROKEN_SH="$TCI_BREAK" PATH="$NOTIFY_BIN:$PATH" driver watch-target-ci --run "$TCI_RUN_ID"
+assert_eq "0:passed:2" "$DRIVER_RC:$(run_state .post_merge.target_ci.status):$(grep -c '^post_merge_verify ' "$FAKE_LOG")" "a watcher result broken once is read again ($DRIVER_OUT)"
+: >"$FAKE_LOG"
+FAKE_BROKEN_NODE=post_merge_verify FAKE_BROKEN_TIMES=9 FAKE_BROKEN_SH="$TCI_BREAK" HM_PLUGIN_ROOT="$TEST_TMP/no-plugin" PATH="$NOTIFY_BIN:$PATH" driver watch-target-ci --run "$TCI_RUN_ID"
+assert_eq "0:unverified:done:2" "$DRIVER_RC:$(run_state .post_merge.target_ci.status):$(run_state .status):$(grep -c '^post_merge_verify ' "$FAKE_LOG")" "a watcher result that stays broken is unverified after two sessions ($DRIVER_OUT)"
+assert_not_file "$(tci_dir)/post-merge-ci-watch.out"
+assert_file "$(tci_dir)/post-merge-ci-watch.out.broken-2"
+pass "watch-target-ci reads a broken result again once and records unverified when it stays broken"
+
 finish_tests
