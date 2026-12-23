@@ -1697,7 +1697,8 @@ decide_resume() {
 
 # 이슈 런(#714)의 종료 대조 코멘트: 결과·PR·수용 기준별 충족 여부·남은 항목을 $RUN/issue-comment.md에 쓰고 이슈에 한 번 단다.
 # 판정은 모델 없이 결정적으로 한다 — done이면 승인된 Brief acceptance_map에서 같은 기준(공백 정규화)의 covered_by가 있을 때만 충족,
-# done이 아니면 모두 미충족이다. scripts/issue-auto.sh issue_acceptance()와 같은 규칙이다. 기준마다 원문 행이 있는지는
+# done이 아니면 모두 미충족이다. 이슈 원문 맨 앞에 (병합 후)·(post-merge) 표시가 있는 기준은 Brief·런 상태와 상관없이 병합 후 확인 항목이고
+# 남은 항목 대신 별도 절에 적는다(#1337). scripts/issue-auto.sh issue_acceptance()와 같은 규칙이다(post_merge 정의 줄도 같다). 기준마다 원문 행이 있는지는
 # brief 노드의 issue_acceptance_gap()이 승인 전에 강제한다(#828). 실패해도 log만 남기고 종료 코드는 바꾸지 않는다.
 # 원격 CI 환경 실패(.remote_ci.environment_failure, #1149)로 멈춘 런은 실패 원문을 코드 블록으로 붙인다.
 issue_comment() { # ref status message
@@ -1705,10 +1706,12 @@ issue_comment() { # ref status message
   [[ -f "$bf" ]] || bf=/dev/null
   jq -r --arg st "$2" --arg msg "$3" --slurpfile b "$bf" '
     def norm: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+    def post_merge: norm | test("^\\((병합 후|post-merge)\\)"; "i");
     (($b[0] // {}).acceptance_map // []) as $map
     | [(.issue.acceptance // [])[] | . as $c | norm as $n
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
-        | if $st != "done" then {c: $c, met: false, why: "런이 \($st)로 끝남 — \($msg)"}
+        | if ($c | post_merge) then {c: $c, met: false, post: true, why: "이슈에 병합 후 표시가 있어 아직 확인하지 않았다"}
+          elif $st != "done" then {c: $c, met: false, why: "런이 \($st)로 끝남 — \($msg)"}
           elif $m == null then {c: $c, met: false, why: "대조 근거 없음"}
           elif ($m.covered_by // "" | test("\\S")) then {c: $c, met: true, why: $m.covered_by}
           elif ($m.out_of_scope_reason // "" | test("\\S")) then {c: $c, met: false, why: ("범위 밖: " + $m.out_of_scope_reason)}
@@ -1717,9 +1720,10 @@ issue_comment() { # ref status message
       + (if (.publish.pr_url // "") != "" then "- PR: \(.publish.pr_url)" + (if (.publish.destination // "") != "" then " → " + .publish.destination elif (.publish.base // "") != "" then " → " + .publish.base + " (destination not verified)" else "" end) + "\n" else "" end)
       + "\n### 수용 기준 대조\n\n"
       + (if ($rows | length) == 0 then "- 이슈에 수용 기준이 없어 대조하지 않았다"
-         else $rows | map("- \(.c) — \(if .met then "충족" else "미충족" end): \(.why)") | join("\n") end)
+         else $rows | map("- \(.c) — \(if .post then "병합 후 확인" elif .met then "충족" else "미충족" end): \(.why)") | join("\n") end)
       + "\n\n### 남은 항목\n\n"
-      + ([$rows[] | select(.met | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)
+      + ([$rows[] | select((.met or .post) | not) | "- " + .c] | if length == 0 then "- 없음" else join("\n") end)
+      + ([$rows[] | select(.post) | "- " + .c] | if length == 0 then "" else "\n\n### 병합 후 확인 항목\n\n" + join("\n") end)
       + (if .remote_ci.environment_failure then
            "\n\n### 원격 CI 실패 원문\n\n환경 실패로 보고 코드를 고치지 않았다" + (if .environment_failure then " (" + .environment_failure + ")" else "" end) + ".\n\n```\n"
            + ((if (.remote_ci.failures // [] | length) > 0 then .remote_ci.failures else [.remote_ci.summary // ""] end) | map(tostring) | join("\n")

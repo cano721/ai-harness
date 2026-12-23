@@ -1793,4 +1793,43 @@ rc=0; amp sweep --x >/dev/null 2>&1 || rc=$?
 assert_eq "2" "$rc" "AM-P4 sweep with an unknown argument"
 pass "AM-P4 sweep rejects bad arguments"
 
+# PM-1~4(#1337): 이슈 원문에 병합 후 표시가 있는 기준(post_merge:true)은 미충족으로 세지 않는다. 모두 병합 후면 사람이 판단한다.
+am_pm() { am_icheck "$AM_ISSUE_OK" "{\"status\":\"${2:-done}\",\"criteria\":[$1]}"; }
+PM_MET='{"c":"동작한다","met":true,"post_merge":false}'
+PM_UNMET='{"c":"문서","met":false,"post_merge":false}'
+PM_POST='{"c":"(병합 후) 1주 뒤 확인","met":false,"post_merge":true}'
+assert_eq "ok" "$(am_pm "$PM_MET,$PM_POST")" "PM-1 a post-merge criterion does not block the merge"
+assert_eq "acceptance_unmet:1" "$(am_pm "$PM_MET,$PM_UNMET,$PM_POST")" "PM-2 only the unmarked criterion counts as unmet"
+assert_eq "acceptance_unmet:1" "$(am_pm "$PM_UNMET,$PM_POST")" "PM-2 unmet comes before the all-post-merge check"
+rc=0; out="$(am_pm "$PM_POST")" || rc=$?
+assert_eq "acceptance_all_post_merge|1" "$out|$rc" "PM-3 a run with only post-merge criteria is not merged"
+assert_eq "acceptance_all_post_merge" "$(am_pm '{"c":"(post-merge) x","met":true,"post_merge":true}')" "PM-3 met:true does not rescue a post-merge criterion"
+assert_eq "acceptance_run_failed" "$(am_pm "$PM_MET,$PM_POST" failed)" "PM-4 the run status is checked first"
+assert_eq "ok" "$(am_pm '{"c":"x","met":true}')" "PM-4 a missing post_merge reads as false (met)"
+assert_eq "acceptance_unmet:1" "$(am_pm '{"c":"(병합 후) x","met":false}')" "PM-4 a missing post_merge reads as false (unmet)"
+for PM_BAD in '"true"' 1 null; do
+  PM_ROW='{"c":"y","met":false,"post_merge":'"$PM_BAD"'}'
+  assert_eq "acceptance_missing" "$(am_pm "$PM_MET,$PM_ROW")" "PM-4 a non-boolean post_merge ($PM_BAD) is malformed"
+done
+pass "issue scope leaves post-merge criteria out of the unmet count (#1337)"
+
+# PM-5(#1337): 독립 리뷰 프롬프트는 병합 전 기준과 병합 후 항목을 나눠 넣는다. 병합 후 항목이 없으면 별도 목록이 없다.
+PM_ACC_KEEP="$AM_ACC"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+AM_ACC="{\"status\":\"done\",\"criteria\":[$PM_MET,$PM_POST]}"
+assert_eq "auto_merge_queued" "$(AM_REVIEW_INPUT="$TEST_TMP/pm-review-input" am_ion https://github.com/acme/am/pull/1337)" "PM-5 a passing PR with a post-merge criterion is queued"
+PM_IN="$(<"$TEST_TMP/pm-review-input")"
+PM_PRE="${PM_IN#*----- 수용 기준 시작 -----}"; PM_PRE="${PM_PRE%%----- 수용 기준 끝 -----*}"
+assert_eq $'\n- 동작한다\n' "$PM_PRE" "PM-5 the criteria list holds only the pre-merge criteria"
+PM_LIST="${PM_IN#*----- 병합 후 확인 항목 시작 -----}"; PM_LIST="${PM_LIST%%----- 병합 후 확인 항목 끝 -----*}"
+assert_eq $'\n- (병합 후) 1주 뒤 확인\n' "$PM_LIST" "PM-5 the post-merge list holds the marked criterion"
+assert_contains "$PM_IN" "diff로 충족되지 않아도 1번 fail 사유가 아니다" "PM-5 the prompt says post-merge items are not a fail reason"
+assert_contains "$PM_IN" "2. 테스트를 지우거나" "PM-5 the other fail conditions stay"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+AM_ACC="$PM_ACC_KEEP"
+AM_REVIEW_INPUT="$TEST_TMP/pm-review-input" am_ion https://github.com/acme/am/pull/1338 >/dev/null
+[[ "$(<"$TEST_TMP/pm-review-input")" != *"병합 후"* ]] || fail "PM-5 no post-merge list without post-merge criteria"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+pass "the issue review prompt separates post-merge criteria (#1337)"
+
 finish_tests
