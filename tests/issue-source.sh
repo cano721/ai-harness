@@ -23,7 +23,7 @@ printf '%s\n' "$*" >>"$IS_STUB/gh.log"
 case "$1 $2" in
   "issue view")
     if [[ "$*" == *"--json comments"* ]]; then cat "$IS_FIX/gh-comments.json"; else cat "${IS_GH_VIEW:-$IS_FIX/gh-issue-42.json}"; fi ;;
-  "issue list") cat "$IS_FIX/gh-list.json" ;;
+  "issue list") cat "${IS_GH_LIST:-$IS_FIX/gh-list.json}" ;;
   "issue edit")
     # 실제 gh처럼 저장소에 없는 라벨은 붙이지 못한다
     prev=""
@@ -57,9 +57,19 @@ case "$1 $2" in
   "PUT "*/rest/api/2/issue/ABC-123 | "PUT "*/rest/api/3/issue/ABC-123/properties/ai-harness.story-sync) : ;;
   "POST "*/rest/api/3/issue/ABC-123/attachments) jq -cn --arg f "${3##*/}" '[{id: "5", filename: $f}]' ;;
   "GET "*/rest/api/2/issue/ABC-123*) cat "$IS_JIRA_ISSUE" ;;
-  "GET "*/rest/api/3/issue/ABC-123*) cat "${IS_JIRA_ISSUE:-$IS_FIX/jira-issue.json}" ;;
-  "POST "*/rest/api/3/search/jql)
-    if [[ "${3:-}" == *tok2* ]]; then cat "$IS_FIX/jira-search-2.json"; else cat "$IS_FIX/jira-search-1.json"; fi ;;
+  "GET "*/rest/api/3/issue/ABC-123*) # 실제 Jira처럼 expand=names를 요청해야 names(키 → 표시 이름)를 준다
+    if [[ "$2" == *expand=names* ]]; then cat "${IS_JIRA_ISSUE:-$IS_FIX/jira-issue.json}"
+    else jq -c 'del(.names)' "${IS_JIRA_ISSUE:-$IS_FIX/jira-issue.json}"; fi ;;
+  "GET "*/rest/api/3/field)
+    [[ -z "${IS_JIRA_FIELDS_FAIL:-}" ]] || { echo "jira: field list failed" >&2; exit 1; }
+    if [[ -n "${IS_JIRA_FIELDS:-}" ]]; then cat "$IS_JIRA_FIELDS"; else echo '[]'; fi ;;
+  "POST "*/rest/api/3/search/jql) # 실제 Jira처럼 요청 fields에 없는 customfield는 응답에 담지 않는다
+    page="${IS_JIRA_SEARCH:-}"
+    if [[ -z "$page" ]]; then
+      if [[ "${3:-}" == *tok2* ]]; then page="$IS_FIX/jira-search-2.json"; else page="$IS_FIX/jira-search-1.json"; fi
+    fi
+    jq -c --argjson f "$(jq -c '.fields // []' <<<"$3")" '.issues |= map(.fields |= with_entries(
+      select((.key | startswith("customfield_") | not) or (.key as $k | $f | index($k) != null))))' "$page" ;;
   *) echo "unexpected $1 $2" >&2; exit 9 ;;
 esac
 EOF
@@ -777,5 +787,129 @@ for ref in 7 monitor:sentry:abc; do
 done
 is_local_rm
 pass "issue-source story-sync actions are exit 5 for other sources (#1228)"
+
+# `완료 기준` 절도 수용 기준이다 — 감시 큐가 기준 없음으로 멈추지 않게 GitHub 본문에서 같은 규칙으로 읽는다 (#1338)
+is_manifest '{"project_id":"is-svc"}'
+gh_body() { jq --arg b "$1" '.body=$b' "$IS_FIX/gh-issue-42.json" >"$TEST_TMP/gh-criteria.json"; }
+gh_acc() { gh_body "$1"; IS_GH_VIEW="$TEST_TMP/gh-criteria.json" is_run fetch 42 | jq -c .acceptance; }
+DONE_BODY=$'## 완료 기준\n\n- A\n* B\n1. C\n2) D\n- [ ] E\n3. [x] F\n\n## 다음\n\n- after\n'
+assert_eq '["A","B","C","D","E","F"]' "$(gh_acc "$DONE_BODY")" "gh done-criteria list acceptance"
+assert_eq '["A"]' "$(gh_acc $'# 완료 기준:\n\n- A\n')" "gh done-criteria h1 with colon"
+assert_eq '["A"]' "$(gh_acc $'### 완료 기준 :\n\n- A\n')" "gh done-criteria h3 with colon"
+jq --arg b "$DONE_BODY" '[.[] | select(.number == 11) | .body=$b]' "$IS_FIX/gh-list.json" >"$TEST_TMP/gh-criteria-list.json"
+out="$(IS_GH_LIST="$TEST_TMP/gh-criteria-list.json" is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["A","B","C","D","E","F"]' "$(jq -c '.[0].acceptance' <<<"$out")" "gh candidates done-criteria acceptance"
+pass "issue-source github done-criteria heading (#1338)"
+
+# Jira 본문의 `완료 기준` heading 아래 일반 목록도 fetch·candidates가 똑같이 읽는다 (#1338)
+is_jira_creds
+is_local "$JIRA_CFG"
+jq '(.. | objects | select(.text? == "Acceptance Criteria") | .text) = "완료 기준"' "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-done.json"
+jq '{issues: [.], isLast: true}' "$TEST_TMP/jira-done.json" >"$TEST_TMP/jira-done-search.json"
+JIRA_ALL='["토큰 갱신","오류 메시지","세션 유지","필드 기준 A","필드 기준 B"]'
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-done.json" is_run fetch ABC-123)"
+assert_eq "$JIRA_ALL" "$(jq -c .acceptance <<<"$out")" "jira done-criteria heading acceptance"
+out="$(IS_JIRA_SEARCH="$TEST_TMP/jira-done-search.json" is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq "$JIRA_ALL" "$(jq -c '.[0].acceptance' <<<"$out")" "jira candidates done-criteria heading acceptance"
+pass "issue-source jira done-criteria heading (#1338)"
+
+# acceptance_field가 없으면 표시 이름이 `완료 기준`·`수용 기준`인 필드를 찾는다 — 감시 큐가 쓰는 candidates도 같아야 한다 (#1338)
+JIRA_NOAF='{"source":"jira","jql":"project = ABC"}'
+is_local "$JIRA_NOAF"
+printf '[{"id":"summary","name":"요약"},{"id":"customfield_10100","name":"완료 기준"}]\n' >"$TEST_TMP/jira-fields.json"
+jq '.fields.description=null | .names={summary:"요약", customfield_10100:"완료 기준"}' "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-named.json"
+jq '{issues: [.], isLast: true}' "$TEST_TMP/jira-named.json" >"$TEST_TMP/jira-named-search.json"
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-named.json" is_run fetch ABC-123)"
+assert_eq '["필드 기준 A","필드 기준 B"]' "$(jq -c .acceptance <<<"$out")" "jira fetch reads the field named done-criteria"
+is_reset_logs
+out="$(IS_JIRA_FIELDS="$TEST_TMP/jira-fields.json" IS_JIRA_SEARCH="$TEST_TMP/jira-named-search.json" is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["필드 기준 A","필드 기준 B"]' "$(jq -c '.[0].acceptance' <<<"$out")" "jira candidates reads the field named done-criteria"
+sent="$(grep '^POST .*/search/jql ' "$IS_STUB/http-args.log" | head -n 1 | sed 's/^POST [^ ]* //')"
+assert_eq true "$(jq -c '.fields | index("customfield_10100") != null' <<<"$sent")" "jira candidates request the named field key"
+is_reset_logs
+IS_JIRA_FIELDS="$TEST_TMP/jira-fields.json" is_run candidates --since 2026-11-01T00:00:00Z >/dev/null
+assert_eq 2 "$(grep -c '/search/jql' "$IS_STUB/http.log" || true)" "jira candidates read two pages"
+assert_eq 1 "$(grep -c '/rest/api/3/field$' "$IS_STUB/http.log" || true)" "jira field list is requested once for all pages"
+jq '.names={customfield_10100:"수용 기준"}' "$TEST_TMP/jira-named.json" >"$TEST_TMP/jira-named-acc.json"
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-named-acc.json" is_run fetch ABC-123)"
+assert_eq '["필드 기준 A","필드 기준 B"]' "$(jq -c .acceptance <<<"$out")" "jira fetch reads the field named acceptance-criteria in Korean"
+# 본문 항목과 이름으로 찾은 필드 항목은 지금처럼 합친다
+jq '.names={customfield_10100:"완료 기준"}' "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-named-body.json"
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-named-body.json" is_run fetch ABC-123)"
+assert_eq "$JIRA_ALL" "$(jq -c .acceptance <<<"$out")" "jira body and named field items are merged"
+pass "issue-source jira finds criteria fields by display name (#1338)"
+
+# acceptance_field를 설정했으면 그 필드만 읽고 이름 조회를 하지 않는다. 설정이 없을 때 필드 목록 조회 실패는 숨기지 않는다 (#1338)
+jq '.fields.description=null | .fields.customfield_10200="다른 수용" | .fields.customfield_10300="다른 완료"
+  | .names={customfield_10100:"기타", customfield_10200:"수용 기준", customfield_10300:"완료 기준"}' \
+  "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-others.json"
+jq '{issues: [.], isLast: true}' "$TEST_TMP/jira-others.json" >"$TEST_TMP/jira-others-search.json"
+printf '[{"id":"customfield_10200","name":"수용 기준"},{"id":"customfield_10300","name":"완료 기준"}]\n' >"$TEST_TMP/jira-other-fields.json"
+is_local "$JIRA_CFG"
+is_reset_logs
+out="$(IS_JIRA_ISSUE="$TEST_TMP/jira-others.json" is_run fetch ABC-123)"
+assert_eq '["필드 기준 A","필드 기준 B"]' "$(jq -c .acceptance <<<"$out")" "jira configured field only (fetch)"
+out="$(IS_JIRA_FIELDS="$TEST_TMP/jira-other-fields.json" IS_JIRA_SEARCH="$TEST_TMP/jira-others-search.json" is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq '["필드 기준 A","필드 기준 B"]' "$(jq -c '.[0].acceptance' <<<"$out")" "jira configured field only (candidates)"
+assert_eq 0 "$(grep -c -E '/rest/api/3/field$|expand=names' "$IS_STUB/http.log" || true)" "jira configured field skips the name lookup"
+is_local "$JIRA_NOAF"
+rc=0; err="$(IS_JIRA_FIELDS_FAIL=1 is_run candidates --since 2026-11-01T00:00:00Z 2>&1 >/dev/null)" || rc=$?
+assert_eq 3 "$rc" "jira field list failure is exit 3"
+assert_contains "$err" "acceptance_field" "jira field list failure names acceptance_field"
+printf '{"errorMessages":["no"]}\n' >"$TEST_TMP/jira-fields-object.json"
+rc=0; err="$(IS_JIRA_FIELDS="$TEST_TMP/jira-fields-object.json" is_run candidates --since 2026-11-01T00:00:00Z 2>&1 >/dev/null)" || rc=$?
+assert_eq 3 "$rc" "jira field list that is not an array is exit 3"
+assert_contains "$err" "acceptance_field" "jira non-array field list names acceptance_field"
+pass "issue-source jira configured field and field list failure (#1338)"
+
+# 두 절이 모두 있으면 순서와 상관없이 `수용 기준`(Acceptance 계열) 절만 쓴다. Jira는 `완료 기준` 아래 taskItem도 뺀다 (#1338)
+is_local_rm
+assert_eq '["A"]' "$(gh_acc $'## 완료 기준\n\n- D\n\n## 수용 기준\n\n- A\n')" "gh acceptance wins when done-criteria comes first"
+assert_eq '["A"]' "$(gh_acc $'## 수용 기준\n\n- A\n\n## 완료 기준\n\n- D\n')" "gh acceptance wins when it comes first"
+assert_eq '["A"]' "$(gh_acc $'## 완료 기준\n\n- D\n\n## Acceptance Criteria\n\n- A\n')" "gh Acceptance Criteria wins over done-criteria"
+assert_eq '[]' "$(gh_acc $'## 수용 기준\n\n## 완료 기준\n\n- D\n')" "gh empty acceptance section stays empty"
+is_local "$JIRA_CFG"
+adf_h() { jq -cn --arg t "$1" '{type:"heading", attrs:{level:2}, content:[{type:"text", text:$t}]}'; }
+adf_b() { jq -cn --arg t "$1" '{type:"bulletList", content:[{type:"listItem", content:[{type:"paragraph", content:[{type:"text", text:$t}]}]}]}'; }
+adf_t() { jq -cn --arg t "$1" '{type:"taskList", content:[{type:"taskItem", attrs:{state:"TODO"}, content:[{type:"text", text:$t}]}]}'; }
+jira_adf() { # $@=ADF 블록 → 본문만 있는 이슈 파일(필드 값 없음)
+  printf '%s\n' "$@" | jq -s --slurpfile i "$IS_FIX/jira-issue.json" \
+    '. as $c | $i[0] | .fields.description={type:"doc", version:1, content:$c} | del(.fields.customfield_10100)' >"$TEST_TMP/jira-adf.json"
+}
+jira_acc() { jira_adf "$@"; IS_JIRA_ISSUE="$TEST_TMP/jira-adf.json" is_run fetch ABC-123 | jq -c .acceptance; }
+DONE_SEC=("$(adf_h '완료 기준')" "$(adf_b '완료 목록')" "$(adf_t '완료 작업')")
+ACC_SEC=("$(adf_h '수용 기준')" "$(adf_b '수용 목록')" "$(adf_t '수용 작업')")
+OUT1="$(adf_t '절 밖 1')"; OUT2=("$(adf_h '메모')" "$(adf_t '절 밖 2')")
+want='["절 밖 1","수용 작업","절 밖 2","수용 목록"]'
+assert_eq "$want" "$(jira_acc "$OUT1" "${DONE_SEC[@]}" "${ACC_SEC[@]}" "${OUT2[@]}")" "jira acceptance wins when done-criteria comes first"
+jq '{issues: [.], isLast: true}' "$TEST_TMP/jira-adf.json" >"$TEST_TMP/jira-adf-search.json"
+out="$(IS_JIRA_SEARCH="$TEST_TMP/jira-adf-search.json" is_run candidates --since 2026-11-01T00:00:00Z)"
+assert_eq "$want" "$(jq -c '.[0].acceptance' <<<"$out")" "jira candidates acceptance wins over done-criteria"
+assert_eq "$want" "$(jira_acc "$OUT1" "${ACC_SEC[@]}" "${DONE_SEC[@]}" "${OUT2[@]}")" "jira acceptance wins when it comes first"
+assert_eq '["영문 목록"]' "$(jira_acc "${DONE_SEC[@]}" "$(adf_h 'Acceptance Criteria')" "$(adf_b '영문 목록')")" "jira Acceptance Criteria wins over done-criteria"
+assert_eq '[]' "$(jira_acc "$(adf_h '수용 기준')" "${DONE_SEC[@]}")" "jira empty acceptance section stays empty"
+assert_eq '["완료 작업","완료 목록"]' "$(jira_acc "${DONE_SEC[@]}")" "jira done-criteria alone keeps its task items"
+pass "issue-source acceptance heading wins over done-criteria (#1338)"
+
+# 이름이 맞는 필드가 둘이면 값이 있는 `수용 기준` 계열을 먼저, 거기서 항목이 없으면 `완료 기준` 필드를 쓴다 (#1338)
+is_local "$JIRA_NOAF"
+jq '.fields.description=null | .fields.customfield_10100="완료 필드" | .fields.customfield_10200="수용 필드"
+  | .names={customfield_10100:"완료 기준", customfield_10200:"수용 기준"}' "$IS_FIX/jira-issue.json" >"$TEST_TMP/jira-two.json"
+printf '[{"id":"customfield_10100","name":"완료 기준"},{"id":"customfield_10200","name":"수용 기준"}]\n' >"$TEST_TMP/jira-two-fields.json"
+two_fetch() { IS_JIRA_ISSUE="$1" is_run fetch ABC-123 | jq -c .acceptance; }
+two_cand() {
+  jq '{issues: [.], isLast: true}' "$1" >"$TEST_TMP/jira-two-search.json"
+  IS_JIRA_FIELDS="$TEST_TMP/jira-two-fields.json" IS_JIRA_SEARCH="$TEST_TMP/jira-two-search.json" \
+    is_run candidates --since 2026-11-01T00:00:00Z | jq -c '.[0].acceptance'
+}
+assert_eq '["수용 필드"]' "$(two_fetch "$TEST_TMP/jira-two.json")" "jira acceptance field wins (fetch)"
+assert_eq '["수용 필드"]' "$(two_cand "$TEST_TMP/jira-two.json")" "jira acceptance field wins (candidates)"
+jq '.fields.customfield_10200=null' "$TEST_TMP/jira-two.json" >"$TEST_TMP/jira-two-empty.json"
+assert_eq '["완료 필드"]' "$(two_fetch "$TEST_TMP/jira-two-empty.json")" "jira empty acceptance field falls back (fetch)"
+assert_eq '["완료 필드"]' "$(two_cand "$TEST_TMP/jira-two-empty.json")" "jira empty acceptance field falls back (candidates)"
+jq '.names.customfield_10200="Acceptance Criteria"' "$TEST_TMP/jira-two.json" >"$TEST_TMP/jira-two-en.json"
+assert_eq '["수용 필드"]' "$(two_fetch "$TEST_TMP/jira-two-en.json")" "jira Acceptance Criteria field wins over done-criteria"
+is_local_rm
+pass "issue-source jira criteria field priority (#1338)"
 
 finish_tests

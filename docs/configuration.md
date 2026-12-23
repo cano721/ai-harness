@@ -413,7 +413,7 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 | 출처 | 키 |
 |---|---|
 | github | `repo`(생략하면 origin), `labels`·`authors`(후보를 거르는 허용 라벨·작성자, 비우면 거르지 않음), `state_label_prefix`(기본 `harness:`) |
-| jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택), `state_label_prefix`(기본 `harness-`) |
+| jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택. 설정하면 그 필드만 읽고, 생략하면 표시 이름이 `수용 기준`·`Acceptance`·`Acceptance Criteria`·`완료 기준`인 필드를 자동으로 찾는다 — 수용 기준 계열 먼저, 값이 없으면 `완료 기준`), `state_label_prefix`(기본 `harness-`) |
 | command | `command`(저장소 루트 기준 상대 경로. `/`로 시작하거나 `..`가 들면 거부), `hosts`(이 호스트의 이슈 URL을 command로 보냄) |
 
 [이슈 감시 큐](automation.md#issue-auto)의 라벨 설정은 세 출처 모두에 둘 수 있습니다(선택, 키가 없으면 기본값으로 동작). 개인 `HM_ISSUE_AUTO_*` 설정에는 없습니다.
