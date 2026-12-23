@@ -39,17 +39,18 @@ finish() {
     --slurpfile qhidden "$h/queue_hidden.json" \
     '{generated_at: $gen, window_days: $days, quiet_runs: $quiet[0], queue_hidden: $qhidden[0], items: ((add | map(
        .section = (if .kind == "runner" then "work" else "harness" end)
-       | .id = (if .kind == "sync" and (.reason_key // "") != "" then "\(.kind)|\(.project)|\(.reason_key)" else "\(.kind)|\(.project)|\(.at)" end)
+       | .id = (if .kind == "sync" and (.reason_key // "") != "" then "\(.kind)|\(.project)|\(.reason_key)" elif .kind == "followup" then "followup|\(.project)|\(.run_id)" else "\(.kind)|\(.project)|\(.at)" end)
        | .actions = ([ (select(.state == "queued" and (.kind | startswith("harvest"))) | "harvest_now"),
-                       (select(.state == "needs_human" and .repo != null) | "open_agent") ])
+                       (select(.state == "needs_human" and .repo != null) | "open_agent"),
+                       (select(.kind == "followup") | "close_followups") ])
        | .cause = (if .state == "needs_human" and ((.detail // "") | test("whitelist|화이트리스트|HTTP 403|원격에 접근할 수 없|PR 생성 사전 점검 실패|PR을 열 수 없")) then "remote_blocked" else (.cause // null) end)))
        + $work[0] | sort_by(.at // "") | reverse)}' \
-    "$h/runs2.json" "$h/skips.json" "$h/sched.json" "$h/runner.json" "$h/applied.json" "$h/queue.json"
+    "$h/runs2.json" "$h/skips.json" "$h/sched.json" "$h/runner.json" "$h/applied.json" "$h/queue.json" "$h/followup.json"
 }
 
 # 입력 캐시(#380): 보드의 백그라운드 갱신은 BOARD_CACHE_SECONDS를 넘긴다. 하네스 기록 파일들의 크기·수정 시각이 그대로이고
 # 그 초보다 젊으면 지난 하네스 칸을 다시 쓴다(시각에 따라 바뀌는 판정 — 멈춤·기간 — 은 그 초 안에서만 늦는다). 없으면(기본) 늘 새로 모은다.
-PARTS="runs2 skips sched runner applied queue quiet queue_hidden"
+PARTS="runs2 skips sched runner applied queue quiet queue_hidden followup"
 CACHE_SECS="${BOARD_CACHE_SECONDS:-0}"
 case "$CACHE_SECS" in ''|*[!0-9]*) CACHE_SECS=0 ;; esac
 HCACHE="$DATA/board/status-cache"
@@ -59,7 +60,7 @@ if [ "$CACHE_SECS" -gt 0 ]; then
   else keys_of() { stat -f '%z:%m%t%N' "$@" 2>/dev/null; }; fi
   hkey=$({ printf '%s %s %s %s %s\n' "$DAYS" "$STALE_HOURS" "${BOARD_RUNNER_STALE_MIN:-}" "${BOARD_DECISION_STALE_DAYS:-}" "$SCRIPTS_DIR"
     keys_of "$DATA/harvest-auto/runs.jsonl" "$DATA/autofix/runs.jsonl" "$DATA/logs/schedule.jsonl" "$DATA/applied/applied.jsonl" \
-      "$DATA"/runs/*/*/* "$DATA"/harvest-queue/*/analysis-batch.json "$DATA"/harvest-queue/*/auto-attempted-batch || true
+      "$DATA"/runs/*/*/* "$DATA"/harvest-queue/*/analysis-batch.json "$DATA"/harvest-queue/*/auto-attempted-batch "$DATA"/followups/*/*.json || true
   } | cksum | tr -d ' \t')
   ckey="" cat_e=0
   [ ! -f "$HCACHE/key" ] || read -r ckey cat_e <"$HCACHE/key" || true
@@ -456,6 +457,20 @@ done | while IFS= read -r q; do
 done
 jq -s . "$tmp/queue.jsonl" > "$tmp/queue.json"
 jq -s 'group_by(.hidden) | map({reason: .[0].hidden, count: length})' "$tmp/queue_hidden.jsonl" > "$tmp/queue_hidden.json"
+
+# 6) 후속 후보(#1326): 그래프 러너가 done에서 남긴 followups/<project>/<run_id>.json. 무인 실행의 열린 항목 중 이슈가 없는 것만 런마다 카드 한 장으로 낸다
+# (사람이 띄운 실행은 종료 보고가 알린다). 닫을 때까지 남아야 하므로 보관 기간·나중 실행과 상관없이 낸다. 폴더·파일 이름이 project·run_id다 — 보드가 닫을 때 같은 이름으로 찾는다.
+: > "$tmp/followup.jsonl"
+for f in "$DATA"/followups/*/*.json; do
+  if [ ! -f "$f" ] || ! grep -qE '"unattended": *true' "$f" 2>/dev/null; then continue; fi
+  p="${f%/*}"
+  jq -c --arg project "${p##*/}" --arg run "$(basename "$f" .json)" '
+    [.items[]? | select(.status == "open" and (.issue_url // "") == "") | {id, kind, text, path, symbol, impact}] as $open
+    | select(.unattended == true and ($open | length) > 0)
+    | {kind: "followup", project: $project, run_id: $run, state: "needs_human", at: (.at // null), title: (.title // "" | if . == "" then "리뷰에서 남은 항목" else . end),
+       detail: null, link: (.pr_url // "" | if test("^https?://") then . else null end), log: null, cmd: null, followups: $open}' "$f" 2>/dev/null >> "$tmp/followup.jsonl" || true
+done
+jq -s . "$tmp/followup.jsonl" > "$tmp/followup.json"
 
 # 입력 캐시를 쓴다(0700 폴더·0600 파일). 칸 파일을 먼저 바꾸고 키는 마지막에 — 키가 맞으면 칸도 그 키의 것이다.
 if [ -n "$hkey" ] && mkdir -p "$HCACHE" 2>/dev/null && chmod 700 "$HCACHE" 2>/dev/null; then

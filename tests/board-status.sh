@@ -1277,4 +1277,65 @@ assert_eq "sync|stb|usage_limit" "$ST_STB_ID1" "a sync usage-limit failure card 
 assert_eq "sync|stb|usage_limit" "$ST_STB_ID2" "a later usage-limit failure of the same sync keeps the same card id"
 pass "board status keeps a sync failure card id stable across repeated failures of one reason"
 
+# 후속 후보 카드(#1326): 무인 실행이 남긴 열린 항목 중 이슈가 없는 것만 런마다 카드 한 장이다. 완료된 러너 카드는 그대로 완료다.
+# 보관 기간(BOARD_DAYS)·같은 폴더의 나중 실행·PR 병합으로 사라지지 않고, 캐시를 쓰는 갱신에도 저장 파일의 변경이 바로 보인다.
+FU_DATA="$ST_T/followup-data"
+mkdir -p "$FU_DATA/followups/svc" "$FU_DATA/repos/svc" "$FU_DATA/runs/svc-1/r-open" "$FU_DATA/runs/svc-1/r-zz"
+fu_seed() { # run-id unattended item-status issue-url
+  jq -n --arg r "$1" --argjson u "$2" --arg s "$3" --arg i "$4" '{version:1, run_id:$r, project:"svc", repo:"/tmp/svc", title:"CSV 내보내기 추가", pr_url:"https://github.com/acme/svc/pull/7", unattended:$u, at:"2020-01-01T00:00:00Z",
+    items:[{id:"F1", kind:"non_blocking", text:"빈 입력이 느리다", path:"src/a.sh", symbol:"main", impact:"behavior", status:$s, issue_url:$i, closed_by:"", closed_at:""},
+           {id:"F2", kind:"unproven", text:"큰 파일", path:"", symbol:"", impact:"data", status:$s, issue_url:$i, closed_by:"", closed_at:""}]}' >"$FU_DATA/followups/svc/$1.json"
+}
+fu_seed r-open true open ""
+fu_seed r-human false open ""
+fu_seed r-closed true closed ""
+fu_seed r-issue true open "https://github.com/acme/svc/issues/9"
+printf '{broken' >"$FU_DATA/followups/svc/r-broken.json"
+for FU_RUN in r-open r-zz; do
+  jq -n --arg r "$FU_RUN" --arg repo "$FU_DATA/repos/svc" --arg at "$(st_ago 5)" '{run_id:$r, workflow:"feature", status:"done", node:"done", repo:$repo, request:"CSV", started_at:$at, finished_at:$at, policy:{git:"pr-only"}}' >"$FU_DATA/runs/svc-1/$FU_RUN/state.json"
+done
+fu_status() { # [BOARD_CACHE_SECONDS]
+  env -u CLAUDE_CONFIG_DIR PATH="$ST_T/bin:$PATH" HARNESS_METRICS_DIR="$FU_DATA" HARNESS_CLAUDE_PROJECTS_DIR="$ST_T/projects" BOARD_CACHE_SECONDS="${1:-0}" \
+    BOARD_CLAUDE_PROFILE_GLOBS="$ST_T/none/*" BOARD_CLAUDE_CONFIG_DIRS= bash "$ROOT/scripts/board/status.sh"
+}
+FU_OUT="$(fu_status 600)"
+FU_CARD="$(jq -c '[.items[] | select(.kind == "followup")]' <<<"$FU_OUT")"
+assert_eq "1|svc|r-open|needs_human|harness" "$(jq -r '"\(length)|\(.[0].project)|\(.[0].run_id)|\(.[0].state)|\(.[0].section)"' <<<"$FU_CARD")" "only the open items of an unattended run without an issue become a card"
+assert_eq '2|F1|src/a.sh|main|behavior|https://github.com/acme/svc/pull/7|["close_followups"]' \
+  "$(jq -r '.[0] | "\(.followups | length)|\(.followups[0].id)|\(.followups[0].path)|\(.followups[0].symbol)|\(.followups[0].impact)|\(.link)|\(.actions | tojson)"' <<<"$FU_CARD")" "the card carries the items, the pull request, and one action"
+assert_eq "followup|svc|r-open" "$(jq -r '.[0].id' <<<"$FU_CARD")" "the card id names the run"
+assert_eq "done" "$(jq -r '[.items[] | select(.kind == "runner") | .state] | unique | join(",")' <<<"$FU_OUT")" "the finished runner cards stay done"
+jq '.items |= map(.status = "closed")' "$FU_DATA/followups/svc/r-open.json" >"$ST_T/fu.json" && cp "$ST_T/fu.json" "$FU_DATA/followups/svc/r-open.json"
+assert_eq 0 "$(fu_status 600 | jq '[.items[] | select(.kind == "followup")] | length')" "a cached refresh sees the closed items at once"
+fu_seed r-open true open ""
+HARNESS_METRICS_DIR="$FU_DATA" python3 -I -B -c '
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
+url = "https://github.com/acme/svc/pull/7"
+bs.prstate._cache[url] = {"state": "MERGED", "at": time.time(), "url": None}
+mk = lambda run: {"section": "harness", "kind": "followup", "id": "followup|svc|" + run, "project": "svc", "run_id": run, "state": "needs_human", "title": "t",
+                  "at": "2020-01-01T00:00:00Z", "link": url, "actions": ["close_followups"]}
+card, other = mk("r-open"), {**mk("x"), "kind": "sync"}
+bs.prstate.apply([card, other])
+assert card["state"] == "needs_human" and other["state"] == "done", (card, other)  # 병합된 PR은 후속 후보를 끝내지 않는다
+fp = bs.fingerprint()[0]
+path = os.path.join(bs.DATA, "followups", "svc", "r-open.json")
+load = lambda run: json.load(open(os.path.join(bs.DATA, "followups", "svc", run + ".json")))
+before = load("r-human")
+res = bs.run_action(card, "close_followups", {"project": "../..", "run_id": "r-human", "path": "/etc/passwd"})
+assert res["ok"] is True and res["message"], res
+got = load("r-open")
+assert [(i["status"], i["closed_by"]) for i in got["items"]] == [("closed", "board")] * 2 and all(i["closed_at"] for i in got["items"]), got
+assert got["title"] and load("r-human") == before, got  # 요청 본문의 경로·런은 쓰지 않는다
+assert os.stat(path).st_mode & 0o077 == 0, oct(os.stat(path).st_mode)
+assert bs.fingerprint()[0] != fp  # 저장 파일이 바뀌면 백그라운드 갱신이 다시 모은다
+assert bs.run_action({**card, "actions": []}, "close_followups", {})["ok"] is False  # 허용하지 않은 항목
+for bad in ({"project": "..", "run_id": "r-human"}, {"project": "svc", "run_id": "../svc/r-human"}, {"project": "svc", "run_id": "gone"}, {"project": None, "run_id": None}, {"project": "svc", "run_id": "r-broken"}):
+    r = bs.run_action({**card, **bad}, "close_followups", {})
+    assert r["ok"] is False and r["message"], (bad, r)
+assert load("r-human") == before
+' "$ROOT/scripts/board/board-server.py" || fail "close_followups closes only the cached card's run, refuses other items, and a merged pull request keeps the card"
+assert_eq 0 "$(fu_status | jq '[.items[] | select(.kind == "followup")] | length')" "the card is gone after the board closed its items"
+pass "board shows unattended follow-ups as needs-decision cards and closes them (#1326)"
+
 finish_tests

@@ -1126,7 +1126,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   // 저장소가 아닌 범위: 서버가 프로젝트 자리에 넣는 이름 → 화면에 보일 이름.
   const NON_REPO = { '스케줄': '정기 실행' };
   const scopeName = (p) => NON_REPO[p] || p || '';
-  const KIND = { references: '레퍼런스', harvest: '자동 개선', 'harvest-global': '자동 개선(전역)', sync: '동기화', runner: '워크플로', rule: '규칙', schedule: '정기 실행', agent: '대화형', bg: '백그라운드', autofix: '운영 에러' };
+  const KIND = { references: '레퍼런스', harvest: '자동 개선', 'harvest-global': '자동 개선(전역)', sync: '동기화', runner: '워크플로', rule: '규칙', schedule: '정기 실행', agent: '대화형', bg: '백그라운드', autofix: '운영 에러', followup: '후속 후보' };
   const ACTION_LABEL = { harvest_now: '지금 돌리기', open_agent: '세션으로 열기' };
   // 같은 원인으로 막힌 항목을 풀 방법. 키는 서버가 준 원인(cause)이나 건너뛴 이유(reason)다.
   const FIX = {
@@ -1357,6 +1357,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   function statusOf(i) {
     if (i.kind === 'autofix') return afStatus(i);
     if (i.kind === 'references') return ['attention', '고르기 대기'];
+    if (i.kind === 'followup') return ['attention', '결정 필요', 'soft'];
     if (i.stall) return ['waiting', STALL[i.stall] || '중단됨'];
     switch (i.state) {
       case 'needs_human':
@@ -1482,7 +1483,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const c = el('article', 'ds-card'); c.dataset.key = it.id;
     const meta = el('div', 'ds-card__meta');
     meta.append(badge(statusOf(it)));
-    if (tab === 'all') meta.append(chip(SRC[srcOf(it)] || srcOf(it)));
+    if (it.kind === 'followup') meta.append(chip(KIND.followup));
+    else if (tab === 'all') meta.append(chip(SRC[srcOf(it)] || srcOf(it)));
     else if (tab !== 'autofix' && KIND[it.kind] && KIND[it.kind] !== scopeName(it.project)) meta.append(chip(KIND[it.kind]));
     meta.append(el('span', null, scopeName(it.project)));
     if (typeof it.account === 'string' && it.account) { const acc = chip(it.account); acc.classList.add('b-account'); acc.title = it.account; meta.append(acc); }
@@ -1507,6 +1509,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (it.kind === 'autofix' && it.count != null) facts.push(`감지 ${it.count}건`);
     const qc = it.kind === 'autofix' ? queueChip(it) : null;
     if (it.kind === 'autofix' && (it.followups || []).length) facts.push(`후속 조치 ${it.followups.length}건`);
+    if (it.kind === 'followup') facts.push(`후속 후보 ${(it.followups || []).length}건`);
     if (it.kind === 'autofix' && it.duplicate_of) facts.push(`같은 원인 ${it.duplicate_of.signature}`);
     if (it.kind === 'autofix' && (it.duplicates || []).length) facts.push(`같은 원인 연결 ${it.duplicates.length}건`);
     if (it.worktree) facts.push(`worktree ${it.worktree}`);
@@ -1524,6 +1527,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const box = el('div', 'ds-card__actions');
     if (lane === 'todo') {
       if (it.kind === 'references') { if (SERVER) box.append(btn('열기', 'ds-btn--sm ds-btn--primary', () => openRefs(it.run_id))); }
+      else if (it.kind === 'followup') box.append(btn('후속 후보 보기', 'ds-btn--sm', () => openItem(it)));
       else if (SERVER && it.permission) box.append(...permActions(it).childNodes);
       else if (it.link && (it.kind === 'autofix' ? it.stage === 'pr' : srcOf(it) === 'harness' || it.kind === 'runner')) box.append(linkBtn('PR 검토하기', it.link, 'ds-btn--sm'));
       else if (it.session_id && itemsAll().some((x) => x.id === it.session_id) && SERVER) { const b = btn('세션 열기', 'ds-btn--sm', () => openItem(itemsAll().find((x) => x.id === it.session_id))); box.append(b); }
@@ -3206,6 +3210,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     else if (e.shiftKey && (a === first || a === $('dtitle'))) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && a === last) { e.preventDefault(); first.focus(); }
   });
+  const IMPACT = { behavior: '동작', data: '데이터', compatibility: '호환성' };
   const kvList = (pairs) => { const kv = el('dl', 'ds-kv'); for (const [k, v] of pairs) { if (v == null || v === '') continue; kv.append(el('dt', null, k)); const d = el('dd'); d.append(v); kv.append(d); } return kv; };
   const block = (label, ...children) => { const b = el('div', 'ds-stack'); b.append(el('h3', 'ds-label', label), ...children); return b; };
   function renderDrawer(fresh) {
@@ -3305,6 +3310,18 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const parts = [kvList([['상태', badge(statusOf(it))], ['저장소', it.project], ['종류', KIND[it.kind] || it.kind], ['시각', stamp(it.at)],
         ['비용', it.cost != null ? `${usd(it.cost)} · ${dur(it.duration_s)}` : '']])];
       if (it.detail) { const d = el('div', 'b-detailgrid'); d.append(md(it.detail)); parts.push(block('내용', d)); }
+      // 후속 후보(이슈 1326): 리뷰가 막지 않고 남긴 항목. 글은 모두 textContent로만 넣는다.
+      if (it.kind === 'followup') {
+        const rows = el('div', 'ds-rows');
+        for (const f of it.followups || []) {
+          const d = el('div', 'ds-row'), b = el('div', 'b-followup'), at = [f.path, f.symbol].filter(Boolean).join(' · ');
+          b.append(el('b', null, f.text));
+          if (at) b.append(el('code', null, at));
+          b.append(el('p', 'ds-caption', `영향: ${IMPACT[f.impact] || '확인 못 함'}`));
+          d.append(b); rows.append(d);
+        }
+        parts.push(block(`후속 후보 ${(it.followups || []).length}건`, rows));
+      }
       const fix = (it.cause && FIX[it.cause]) || (it.reason && FIX[it.reason]);
       if (fix) {
         const how = [el('p', null, fix.text)];
@@ -3316,7 +3333,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       else if (it.log_note) parts.push(block('로그', el('p', null, it.log_note)));
       if ((it.history || []).length) parts.push(runHistory(it));
       body.replaceChildren(...parts);
-      if (it.link) foot.append(linkBtn(it.state === 'needs_human' ? 'PR 검토하기' : prLabel(it.link) + ' 열기', it.link, it.state === 'needs_human' ? 'ds-btn--primary' : ''));
+      if (it.kind === 'followup') {
+        if (SERVER && (it.actions || []).includes('close_followups')) { const b = btn('확인 완료', 'ds-btn--primary'); b.onclick = async () => { await act(it, 'close_followups', b); if (!itemsAll().some((x) => x.id === it.id)) closeDrawer(); }; foot.append(b); }
+        if (it.link) foot.append(linkBtn(prLabel(it.link) + ' 열기', it.link));
+      } else if (it.link) foot.append(linkBtn(it.state === 'needs_human' ? 'PR 검토하기' : prLabel(it.link) + ' 열기', it.link, it.state === 'needs_human' ? 'ds-btn--primary' : ''));
       if (SERVER) (it.actions || []).filter((x) => ACTION_LABEL[x]).forEach((a, n) => { const b = btn(ACTION_LABEL[a], it.link || n ? '' : 'ds-btn--primary'); b.onclick = () => act(it, a, b); foot.append(b); });
       if (SERVER && (it.actions || []).includes('hide')) { const b = btn('숨기기'); b.onclick = async () => { await act(it, 'hide', b); if (!itemsAll().some((x) => x.id === it.id)) closeDrawer(); }; foot.append(b); }
     }

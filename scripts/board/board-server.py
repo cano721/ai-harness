@@ -410,7 +410,7 @@ def fingerprint():
                                              "applied/applied.jsonl", "config", "board/links.json", "board/hidden.json",
                                              "board/seen.json")]
     for pattern in ("runs/*/*/state.json", "harvest-queue/*/analysis-batch.json", "harvest-queue/*/auto-attempted-batch",
-                    "autofix/*/state.json"):
+                    "autofix/*/state.json", "followups/*/*.json"):
         state += glob.glob(os.path.join(DATA, pattern))
     state += REFS.watch_paths()
     for d in _claude_dirs():
@@ -2783,6 +2783,29 @@ def known_repos():
     return sorted(repos)
 
 
+def close_followups(item):
+    """후속 후보 카드(#1326)의 런에서 열린 항목을 모두 닫는다. 파일은 캐시된 카드의 project·run_id로만 찾는다 — 요청 본문의 값은 쓰지 않는다."""
+    names = [item.get("project"), item.get("run_id")]
+    if not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", n) for n in names):
+        return {"ok": False, "message": "후속 후보 파일을 찾지 못했습니다"}
+    path = os.path.join(DATA, "followups", names[0], names[1] + ".json")
+    doc = _load(path)
+    items = doc.get("items") if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        return {"ok": False, "message": "후속 후보 파일을 읽지 못했습니다"}
+    opened = [i for i in items if isinstance(i, dict) and i.get("status") == "open"]
+    for i in opened:
+        i.update(status="closed", closed_by="board", closed_at=utc())
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError as e:
+        return {"ok": False, "message": f"후속 후보를 저장하지 못했습니다: {e.strerror or e}"}
+    return {"ok": True, "message": f"후속 후보 {len(opened)}건을 확인 완료로 닫았습니다"}
+
+
 def run_action(item, action, req):
     if action not in item.get("actions", []):
         return {"ok": False, "message": "이 항목에서 허용하지 않는 작업"}
@@ -2796,6 +2819,8 @@ def run_action(item, action, req):
         hide_items([item])
         _cache["data"] = None
         return {"ok": True, "message": "숨김 — 새 일이 생기면 다시 보입니다. '숨긴 항목'에서 되돌릴 수 있습니다"}
+    if action == "close_followups":
+        return close_followups(item)
     if action == "open_agent":
         # 자동 수정 카드는 원문 로그 제목 대신 시그니처로 이름을 붙인다(원문이 세션 이름으로 새지 않고, 시그니처로 카드와 이어진다)
         name = (f"{item['project']} 에러 이어 보기 {item['signature']}" if item.get("kind") == "autofix" and item.get("signature")
