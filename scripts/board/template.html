@@ -763,7 +763,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   .b-agtask__status { max-width: 100%; }
 }
 .b-agwho { margin: var(--space-2) 0 0; color: var(--color-text-muted); font-size: var(--font-size-caption); line-height: var(--font-line-caption); font-weight: var(--font-weight-label); }
-.b-agsrc .ds-row__side, .b-iaqueue .ds-row__side { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.b-agsrc .ds-row__side, .b-iaqueue .ds-row__side, .b-cleanup .ds-row__side { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.b-cleanup .ds-row__head { flex-wrap: wrap; }  /* 서랍은 넓은 화면에서도 좁다 — 긴 판정 이유를 제목 아래로 내린다 */
+.b-cleanup .ds-row__side { overflow-wrap: anywhere; }
 .b-line { margin: 0; }
 .b-steps { margin: 0; padding-left: var(--space-5); display: grid; gap: var(--space-3); }
 .b-stephead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -3097,7 +3099,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const left = r.left || [];
       parts.push(notice(r.ok ? 'info' : 'danger', left.reduce((m, l) => m.replace(' · ' + l.label, ''), r.message || '정리하지 못했습니다.')));
       if (left.length) parts.push(leftNote(left));
-      if (skipped.length) { const rows = el('div', 'ds-rows'); for (const x of skipped) { const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); h.append(el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'), el('span', 'ds-row__side', x.reason || `worktree 유지: ${x.worktree_kept}`)); d.append(h); rows.append(d); } parts.push(block(`건너뛴 것 ${skipped.length}개와 이유`, rows)); }
+      if (skipped.length) { const rows = el('div', 'ds-rows b-cleanup'); for (const x of skipped) { const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); h.append(el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'), el('span', 'ds-row__side', x.reason || `worktree 유지: ${x.worktree_kept}`)); d.append(h); rows.append(d); } parts.push(block(`건너뛴 것 ${skipped.length}개와 이유`, rows)); }
       body.replaceChildren(...parts);
       foot.append(btn('닫기', '', closeDrawer));
       return;
@@ -3114,16 +3116,16 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       cb.onchange = () => { tool.worktree = cb.checked; toolDone(); };
       lab.append(cb, el('span', null, can ? `worktree도 삭제 — 조건을 통과한 ${can}개만${cannot ? `, 나머지 ${cannot}개는 이유와 함께 보존` : ''}` : 'worktree 삭제 — 조건을 통과한 worktree가 없습니다'));
       parts.push(lab);
-      const rows = el('div', 'ds-rows');
+      const rows = el('div', 'ds-rows b-cleanup');
       for (const x of plan) {
         if (x.worktree_candidate) {
           const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); const t = el('span', 'ds-row__title', shortTitle(x.title || '') || '(worktree 이름 없음)'); t.title = x.path || '';
-          const detail = tool.worktree ? (x.removable ? 'worktree 삭제' : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`) : (x.removable ? '삭제 조건 통과' : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`);
+          const detail = x.removable ? `${tool.worktree ? 'worktree 삭제' : '삭제 조건 통과'} — ${x.reason || '안전 조건 통과'}` : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`;
           h.append(t, el('span', 'ds-row__side', `${scopeName(x.project)} · ${x.branch || '브랜치 확인 불가'} · ${detail}`)); d.append(h); rows.append(d); continue;
         }
         const what = ['숨김'];
         if (x.close) what.push('세션 닫기');
-        if (tool.worktree && x.worktree) what.push(x.worktree.removable ? 'worktree 삭제' : `worktree 유지(${x.worktree.reason || '지울 수 없음'})`);
+        if (tool.worktree && x.worktree) what.push(x.worktree.removable ? `worktree 삭제(${x.worktree.reason || '안전 조건 통과'})` : `worktree 유지(${x.worktree.reason || '지울 수 없음'})`);
         const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); const t = el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'); t.title = x.title || '';
         h.append(t, el('span', 'ds-row__side', `${scopeName(x.project)} · ${ago(x.at)} · ${what.join(' · ')}`)); d.append(h); rows.append(d);
       }
@@ -3747,7 +3749,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       wt.textContent = [w.path || it.cwd || '경로 모름', w.branch ? `브랜치 ${w.branch}` : '', ...(w.dirty || [])].filter(Boolean).join('\n');
       if (res.level && heavier(res.level, cleanLevel) !== cleanLevel) showCleanLevel(res.level, Boolean(level));
       if (cleanLevel === 'busy') { /* showCleanLevel이 이미 worktree 삭제를 막고 이유를 적었다 */ }
-      else if (w.removable) { box.disabled = false; $('cwtlabel').textContent = 'worktree도 삭제 (변경·미푸시 커밋 없음 확인함)'; }
+      else if (w.removable) { box.disabled = false; $('cwtlabel').textContent = `worktree도 삭제 (${w.reason || '안전 조건 통과'})`; }
       else $('cwtlabel').textContent = 'worktree는 지우지 않음 — ' + (w.reason || '확인하지 못함');
     } catch (e) { wt.textContent = 'worktree를 확인하지 못했습니다. 세션만 정리할 수 있습니다.'; }
   }

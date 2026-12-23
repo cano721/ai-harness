@@ -210,6 +210,14 @@ rec_set() { # $1=key $2=jq 객체 식(현재 값은 $cur) [나머지 jq 인자]
   shift 2
   state_update '.issues[$key] as $cur | .issues[$key] = (($cur // {}) + ('"$expr"') + {at:$now})' --arg key "$key" "$@"
 }
+# 판정하는 사이 다른 쪽이 끝낸 기록을 낡은 값으로 덮지 않게 전이는 비교-교체로 쓴다(#1335). 0 씀, 그 밖 그대로 둠.
+rec_swap() { # $1=key $2=기대 status $3=비교 필드 $4=본 값 $5=jq 객체 식(현재 값은 $cur) [나머지 jq 인자]
+  local key="$1" want="$2" field="$3" seen="$4" expr="$5"
+  shift 5
+  state_update 'if (.issues[$key].status // "") != $sw_want or ((.issues[$key][$sw_field] // "") | tostring) != $sw_seen then error("changed")
+    else .issues[$key] as $cur | .issues[$key] = ($cur + ('"$expr"') + {at:$now}) end' \
+    --arg key "$key" --arg sw_want "$want" --arg sw_field "$field" --arg sw_seen "$seen" "$@" 2>/dev/null
+}
 rec_get() { jq -c --arg k "$1" '.issues[$k] // {}' "$STATE_FILE" 2>/dev/null || printf '{}\n'; } # jq 한 번(#1063)
 
 repo_rows() { # 하네스 저장소 목록(JSON lines: repo, project, base, manifest)
@@ -360,7 +368,10 @@ write_op() {
 }
 # 남은 쓰기 추가: $1=key $2=op $3=state|본문 $4=오류. 기록이 없는 키는 건너뛴다(이벤트만 남는다).
 # label은 기록당 하나(최신이 대체), clear_label은 state별, close는 하나, comment는 본문별로 둔다.
+# state를 쓰지 못하면 다시 쓸 근거가 사라진다 — stderr와 pending_write_lost 이벤트로 알린다(#1336). 백그라운드 worker의 stderr는 버려지고
+# 디스크가 가득 차면 이벤트도 못 쓸 수 있어 둘 다 남긴다. 알림 실패는 처리를 막지 않고, 코멘트 본문은 싣지 않는다.
 pending_add() {
+  local st=""
   [[ -n "$1" ]] || return 0
   state_update 'if (.issues[$k] | type) != "object" then . else
       .issues[$k].pending_writes = (((.issues[$k].pending_writes // []) | map(select(
@@ -368,7 +379,11 @@ pending_add() {
           elif $op == "comment" then (.op == "comment" and .body == $v) | not
           else (.op == $op and .state == $v) | not end)))
         + [{op:$op, at:$now, attempts:1, error:$e} + (if $op == "comment" then {body:$v} elif $op == "close" then {} else {state:$v} end)])
-    end' --arg k "$1" --arg op "$2" --arg v "$3" --arg e "$4" || true
+    end' --arg k "$1" --arg op "$2" --arg v "$3" --arg e "$4" && return 0
+  [[ "$2" == comment ]] || st="$3"
+  printf '남은 쓰기를 기록하지 못했습니다(다시 시도하지 않음): %s %s%s\n' "$1" "$2" "${st:+ $st}" >&2 || true
+  log_event "${1%%#*}" pending_write_lost "$1" "$(jq -cn --arg op "$2" --arg s "$st" --arg e "$4" \
+    '{op:$op, reason:"state_write_failed", error:$e} + (if $s == "" then {} else {state:$s} end)')" || true
 }
 set_label() { # $1=project $2=repo $3=key $4=id $5=state
   write_op "$2" label "$4" "$5" && return 0
@@ -825,15 +840,15 @@ sync_records() { # $1=허용 저장소 rows
         st="$(pr_state "$pr")"
         case "$st" in
           MERGED)
+            rec_swap "$key" needs-review pr "$pr" '{status:"done", result:"merged", finished_at:$now}' || continue
             set_label "$project" "$repo" "$key" "$id" 'done'
             close_issue "$project" "$repo" "$key" "$id"
-            rec_set "$key" '{status:"done", result:"merged", finished_at:$now}' || true
             log_event "$project" merged "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
             ;;
           CLOSED)
+            rec_swap "$key" needs-review pr "$pr" '{status:"failed", result:"failed", reason:"pr_closed"}' || continue
             set_label "$project" "$repo" "$key" "$id" failed
             post_comment "$project" "$repo" "$key" "$id" "$(failed_text "pr_closed" "" "" "")"
-            rec_set "$key" '{status:"failed", result:"failed", reason:"pr_closed"}' || true
             log_event "$project" pr_closed "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
             ;;
         esac
@@ -845,9 +860,9 @@ sync_records() { # $1=허용 저장소 rows
         # 같은 clone에서 한 번 잇는다. 이어 갈 수 없거나 이미 한 번 이었으면 자동 재시도하지 않고 실패로 알린다.
         if [[ -n "$pid" ]] && ! alive "$pid"; then
           ! lost_resumable "$(rec_get "$key")" || continue
+          rec_swap "$key" working worker_pid "$pid" '{status:"failed", result:"failed", reason:"worker_lost"}' || continue
           set_label "$project" "$repo" "$key" "$id" failed
           post_comment "$project" "$repo" "$key" "$id" "$(failed_text "worker_lost" "" "" "")"
-          rec_set "$key" '{status:"failed", result:"failed", reason:"worker_lost"}' || true
           log_event "$project" finished "$key" '{"outcome":"failed","reason":"worker_lost"}'
         fi
         ;;
@@ -897,6 +912,70 @@ sync_labeled() { # $1=허용 저장소 rows
       close_issue "$project" "$repo" "$key" "$n"
       log_event "$project" merged_untracked "$key" "$(jq -cn --arg u "$pr" '{pr:$u}')"
     done <<<"$(printf '%s' "$list" | awk 'NF && !seen[$0]++')"
+  done <<<"$rows"
+}
+
+# 끝난 기록에 남은 working 라벨(#1336): 라벨 쓰기와 pending_add가 함께 실패하면 다시 쓸 근거가 없다. 열린 이슈의 working 라벨을 기록 status와
+# 직접 대조해 고친다. GitHub 출처만 본다(어댑터에 상태 라벨로 이슈를 찾는 공통 명령이 없다). 기록 없는 이슈(수동 실행), 아직 누가 돌리는 이슈,
+# label 재시도가 남은 기록(retry_pending_writes 몫)은 그대로 둔다. 코멘트는 다시 달지 않는다.
+RECONCILE_MAX=100
+RECONCILE_STATUSES='["failed","needs-info","needs-decision","needs-review"]'
+live_run_urls() { # runs 루트에서 러너가 살아 있는 running 런의 이슈 URL(줄)
+  local f="" rows="" url="" pid="" pg=""
+  local -a run_states=()
+  local q='select(type == "object" and .status == "running" and (.issue.url // "") != "")
+    | [.issue.url, (.process.pid // ""), (.process.child_pgid // "")] | map(tostring) | join("\u001f")'
+  for f in "$REAP_RUNS_ROOT"/*/*/state.json; do [[ ! -f "$f" ]] || run_states+=("$f"); done
+  (( ${#run_states[@]} > 0 )) || return 0
+  rows="$(jq -r "$q" "${run_states[@]}" 2>/dev/null)" \
+    || rows="$(for f in "${run_states[@]}"; do jq -r "$q" "$f" 2>/dev/null || true; done)"
+  while IFS=$'\037' read -r url pid pg; do
+    [[ -z "$url" ]] || runner_gone "$pid" "$pg" || printf '%s\n' "$url"
+  done <<<"$rows"
+}
+reconcile_working_labels() { # $1=허용 저장소 rows
+  local rows="$1" row="" project="" repo="" lab="" labs="" list="" n="" url="" key="" live="" status="" pid="" dir="" pending="" projects=""
+  local -a rflag=()
+  projects="$(state_q -c --argjson st "$RECONCILE_STATUSES" '[.issues // {} | .[] | objects | select(.status | IN($st[])) | .project // empty] | unique' 2>/dev/null)" || return 0
+  [[ -n "$projects" && "$projects" != "[]" ]] || return 0
+  while IFS= read -r row; do
+    [[ -n "$row" && "$row" != *'"ia_tracker":false'* ]] || continue
+    IFS=$'\037' read -r project repo <<<"$(jq -r --argjson ps "$projects" 'select(.project | IN($ps[])) | [(.project | tostring), (.repo | tostring)] | join("\u001f")' <<<"$row")"
+    [[ -n "$project" ]] || continue
+    source_info "$repo" || continue
+    [[ "$SRC_KIND" == github ]] || continue
+    rflag=()
+    [[ -z "$SRC_SLUG" ]] || rflag=(--repo "$SRC_SLUG")
+    # state_labels로 이름을 바꾸기 전에 붙은 기본 이름도 본다.
+    labs="$(jq -r --arg d "${PREFIX}working" '[.state_labels.working // empty, $d] | unique[]' <<<"$SRC_SETTINGS" 2>/dev/null)" || continue
+    list=""
+    while IFS= read -r lab; do
+      [[ -n "$lab" ]] || continue
+      list+="$( (cd "$repo" && gh issue list ${rflag[@]+"${rflag[@]}"} --state open --label "$lab" --json number,url --limit "$RECONCILE_MAX") 2>/dev/null \
+        | jq -r '.[]? | "\(.number)\u001f\(.url // "")"' 2>/dev/null || true)"$'\n'
+    done <<<"$labs"
+    list="$(awk 'NF && !seen[$0]++' <<<"$list")"
+    [[ -n "$list" ]] || continue
+    # 라벨을 읽은 뒤에 훑는다 — 그 라벨을 붙인 런이 빠지지 않게.
+    live="$(live_run_urls)"
+    while IFS=$'\037' read -r n url; do
+      [[ "$n" =~ ^[0-9]+$ ]] || continue
+      [[ -z "$url" || $'\n'"$live"$'\n' != *$'\n'"$url"$'\n'* ]] || continue
+      key="$project#$n"
+      # 쓰기 직전에 다시 읽는다 — 그사이 worker가 가져갔으면(working) 건드리지 않는다.
+      IFS=$'\037' read -r status pid dir pending <<<"$(rec_get "$key" | jq -r '[(.status // ""), (.worker_pid // ""), (.runner_dir // ""),
+        any((.pending_writes // [])[]; .op == "label")] | map(tostring) | join("\u001f")' 2>/dev/null)"
+      case "$status" in failed|needs-info|needs-decision|needs-review) ;; *) continue ;; esac
+      [[ "$pending" == false ]] || continue
+      ! alive "$pid" || continue
+      [[ -z "$dir" ]] || ! run_busy "$dir/state.json" || continue
+      if write_op "$repo" label "$n" "$status"; then
+        log_event "$project" label_reconciled "$key" "$(jq -cn --arg s "$status" '{from:"working", state:$s}')"
+      else
+        log_event "$project" label_error "$key" "$(jq -cn --arg s "$status" --arg e "$WRITE_ERR" '{state:$s,error:$e}')"
+        pending_add "$key" label "$status" "$WRITE_ERR"
+      fi
+    done <<<"$list"
   done <<<"$rows"
 }
 
@@ -1028,14 +1107,14 @@ pr_merge_commit() { # $1=PR URL
 # conflict_unresolved(#1151)는 세부 사유(sync_failed·no_run·clone_failed·limit_reached)와 요약을 코멘트·이벤트에 붙인다.
 # merge-queued 동안 남겨 둔 clone은 기록이 needs-review로 바뀌면 지운다.
 gate_to_review() { # $1=key $2=project $3=id $4=repo $5=pr $6=reason [$7=세부 사유 $8=요약]
+  rec_swap "$1" merge-queued pr "$5" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r, merge_gate_class:$c, conflict_sync:null} + (if $d == "" then {} else {conflict_detail:$d} end)' \
+    --arg r "$6" --arg c "$(gate_reason_class "$6")" --arg d "${7:-}" || return 0
   set_label "$2" "$4" "$1" "$3" needs-review
   if [[ "$6" == conflict_unresolved ]]; then
     post_comment "$2" "$4" "$1" "$3" "$(conflict_text "${7:-}" "${8:-}")"
   else
     post_comment "$2" "$4" "$1" "$3" "$(merge_gate_text "$6" "$5")"
   fi
-  rec_set "$1" '{status:"needs-review", merge_gate:"skipped", merge_gate_reason:$r, merge_gate_class:$c, conflict_sync:null} + (if $d == "" then {} else {conflict_detail:$d} end)' \
-    --arg r "$6" --arg c "$(gate_reason_class "$6")" --arg d "${7:-}" || true
   log_event "$2" merge_gate_skipped "$1" "$(jq -cn --arg u "$5" --arg r "$6" --arg c "$(gate_reason_class "$6")" --arg d "${7:-}" '{pr:$u, reason:$r, merge_gate_class:$c} + (if $d == "" then {} else {detail:$d} end)')"
   drop_clone "$1"
 }
@@ -1172,7 +1251,7 @@ gate_poll() { # $1=key $2=project $3=id $4=repo $5=pr
     *) gate_to_review "$1" "$2" "$3" "$4" "$5" gate_lost; return 0 ;;
   esac
   [[ -n "$mc" ]] || mc="$(pr_merge_commit "$5")"
-  rec_set "$1" '{status:"verifying", merge_commit:(if $mc == "" then null else $mc end), merged_at:$now, merged_epoch:$e, post_merge:{}}' \
+  rec_swap "$1" merge-queued pr "$5" '{status:"verifying", merge_commit:(if $mc == "" then null else $mc end), merged_at:$now, merged_epoch:$e, post_merge:{}}' \
     --arg mc "$mc" --argjson e "$(date +%s)" || return 0
   drop_clone "$1"
   log_event "$2" auto_merged "$1" "$(jq -cn --arg u "$5" --arg mc "$mc" --arg r "$reason" '{pr:$u, merge_commit:$mc} + (if $r == "" then {} else {reason:$r} end)')"
@@ -1304,9 +1383,9 @@ verify_fail() { # $1=key $2=project $3=id $4=repo $5=pr $6=mc $7=step $8=reason 
   body="$(printf '%s\n' "- 실패 단계: $7" "- 사유: $8")"
   [[ -z "$9" ]] || body="$(printf '%s\n\n%s\n%s\n%s' "$body" '```' "$9" '```')"
   body="$(printf '%s\n\n%s' "$body" "자동으로 되돌리지 않습니다. 되돌리려면 \`git revert ${6:-<병합 커밋>}\`으로 되돌리는 PR을 여세요. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요.")"
+  rec_swap "$1" verifying pr "$5" '{status:"failed", result:"failed", reason:$r, verify_failed_step:$s, finished_at:$now}' --arg r "$8" --arg s "$7" || return 0
   set_label "$2" "$4" "$1" "$3" failed
   post_comment "$2" "$4" "$1" "$3" "$(verify_text 실패 "$5" "${6:-(없음)}" "$body")"
-  rec_set "$1" '{status:"failed", result:"failed", reason:$r, verify_failed_step:$s, finished_at:$now}' --arg r "$8" --arg s "$7" || true
   log_event "$2" post_merge_failed "$1" "$(jq -cn --arg u "$5" --arg mc "$6" --arg s "$7" --arg r "$8" '{pr:$u, merge_commit:$mc, step:$s, reason:$r}')"
 }
 run_verify_cmd() { # $1=dir $2=secs $3=cmd $4=mc $5=base $6=pr $7=log → 종료 코드
@@ -1437,11 +1516,16 @@ target_ci_substitute() { # $1=repo $2=merge commit $3=기준 브랜치(origin/ �
   done <<<"$cands"
   return 1
 }
+# 목록을 읽거나 CI를 묻는 사이 끝난 기록에는 재실행도 진행 표시도 남기지 않는다(#1335).
+still_verifying() { # $1=기록 JSON $2=pr
+  jq -e --arg pr "$2" '.status == "verifying" and (.pr // "") == $pr' >/dev/null 2>&1 <<<"$1"
+}
 # verifying: target_ci → (개인 단계 deploy면) deploy → smoke. 끝난 단계는 다음 tick에 다시 하지 않는다.
 verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
   local key="$1" project="$2" id="$3" repo="$4" pr="$5" rec="" mc="" merged_epoch=0 elapsed=0 ci="" ci_done="" base="" branch=""
   local level="" policy="" steps="" step="" vcmd="" tmo=0 dir="" log="" rc=0 lines="" st="" env_at=0 waited=0 sub="" sub_run="" sub_sha=""
   rec="$(rec_get "$key")"
+  still_verifying "$rec" "$pr" || return 0
   IFS=$'\037' read -r mc merged_epoch ci_done base env_at <<<"$(jq -r '[(.merge_commit // ""), (.merged_epoch // 0 | tostring),
     (.post_merge.target_ci.status // ""), (.merge_base // ""),
     ((.post_merge.target_ci // {}) as $t | if ($t.env_reruns // 0) > 0 and ($t.merge_commit // "") == (.merge_commit // "") then $t.env_at // 0 else 0 end | tostring)]
@@ -1459,6 +1543,7 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
   [[ -n "$base" ]] || base="$(hm_resolve_base "$repo" --no-fetch)"
   if [[ "$ci_done" != passed ]]; then
     ci="$(target_ci_status "$repo" "$mc")"
+    still_verifying "$(rec_get "$key")" "$pr" || return 0
     case "$ci" in
       passed) ;;
       failed)
@@ -1545,10 +1630,10 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
     done
     remove_clone "$dir"
   fi
+  rec_swap "$key" verifying pr "$pr" '{status:"done", result:"merged", finished_at:$now}' || return 0
   set_label "$project" "$repo" "$key" "$id" 'done'
   close_issue "$project" "$repo" "$key" "$id"
   post_comment "$project" "$repo" "$key" "$id" "$(verify_text 통과 "$pr" "$mc" "$lines")"
-  rec_set "$key" '{status:"done", result:"merged", finished_at:$now}' || true
   log_event "$project" post_merge_verified "$key" "$(jq -cn --arg u "$pr" --arg mc "$mc" --arg l "${level:-}" '{pr:$u, merge_commit:$mc, level:$l}')"
 }
 
@@ -2058,6 +2143,7 @@ command_sync() {
   reap_runs
   retry_pending_writes "$TICK_ROWS"
   sync_records "$TICK_ROWS"
+  reconcile_working_labels "$TICK_ROWS"
   check_duplicates "$TICK_ROWS"
   sync_labeled "$TICK_ROWS"
 }
@@ -2071,6 +2157,7 @@ command_tick() {
   # 관문 충돌 해결 worker(#1151)는 LLM 런을 띄우는 이 회차의 동기화에서만 띄운다(sync 명령은 LLM 없음).
   LLM_TICK=1
   sync_records "$rows"
+  reconcile_working_labels "$rows"
   check_duplicates "$rows"
   sync_labeled "$rows"
   while IFS= read -r row; do
