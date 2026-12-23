@@ -28,6 +28,15 @@ import time
 from xml.sax.saxutils import escape as xml_escape
 from concurrent.futures import ThreadPoolExecutor
 
+# 워크트리 판정·삭제는 보드와 같이 쓰는 모듈에 있다. 저장소에서는 scripts/lib, 예약 실행 사본에서는 바로 옆에 있다
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _dir in (_HERE, os.path.join(os.path.dirname(_HERE), "lib")):
+    if os.path.isfile(os.path.join(_dir, "worktree_safety.py")):
+        sys.path.insert(0, _dir)
+        break
+sys.dont_write_bytecode = True  # 예약 실행 사본 옆에 __pycache__ 를 남기지 않게
+import worktree_safety as safety  # noqa: E402
+
 OS = platform.system()  # Darwin | Linux | Windows
 HOME = os.path.expanduser("~")
 # 사용자 데이터는 하네스 공용 위치(~/.ai-harness) 아래에 둔다. 테스트는 HM_DATA_DIR 로 바꾼다.
@@ -43,6 +52,8 @@ WIN_TOAST_APP = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\
 SCRIPT = os.path.abspath(__file__)
 # 예약 실행은 이 사본을 부른다. 플러그인 설치 경로는 업데이트 때 바뀌고 옛 경로가 지워질 수 있어서다
 SCHEDULED = os.path.join(STATE_DIR, "bin", "cleanup.py")
+# (원본, 사본) 한 벌. cleanup.py 가 모듈을 import 하므로 모듈을 먼저 둔다
+SCHEDULED_FILES = [(os.path.abspath(safety.__file__), os.path.join(STATE_DIR, "bin", "worktree_safety.py")), (SCRIPT, SCHEDULED)]
 
 
 REFETCH = "다음 빌드·설치 때 다시 받음, 그때 느려짐"
@@ -96,11 +107,10 @@ DEFAULT_CONFIG = {
     "worktree_idle_hours": 24,
     # 디스크 여유가 이보다 적으면 시험 기간(dry-run)이어도 자동 대상 워크트리를 지운다
     "emergency_disk_free_gb": 10,
-    # 다시 만들 수 있는 무시 파일 패턴 추가(정규식, 경로 기준). 여기 맞는 파일은 "로컬 파일"로 치지 않는다
-    "regen_extra": [],
-    # 브랜치 커밋이 원격에 없어도 squash 머지로 내용이 이미 들어간 원격 브랜치를 찾을 때 볼 이름
-    "landed_branch_patterns": [r"^(main|master|develop)$", r"^(release|hotfix)/"],
-    "landed_branch_days": 90,
+    # 보드도 같은 값을 읽는다
+    "regen_extra": safety.DEFAULTS["regen_extra"],
+    "landed_branch_patterns": safety.DEFAULTS["landed_branch_patterns"],
+    "landed_branch_days": safety.DEFAULTS["landed_branch_days"],
     "scan_cache_hours": 24,     # 저장소 목록·캐시 크기를 다시 쓰는 시간
     "scan_workers": 6,
     "process_idle_hours": 1,
@@ -191,26 +201,11 @@ def load_config():
         until = cfg.get(k + "_dry_run_until")
         if cfg.get(k + "_mode") == "dry-run" and until and time.time() > until:
             cfg[k + "_mode"] = "auto"
-    global REGEN_EXTRA
-    REGEN_EXTRA = pattern(cfg.get("regen_extra"))
     return cfg
 
 
-REGEN_EXTRA = None
-
-
 def pattern(patterns):
-    """패턴 목록을 정규식 하나로. 비었거나 전부 잘못됐으면 None — 빈 정규식은 모든 프로세스와 일치하므로 쓰지 않는다."""
-    ok = []
-    for p in patterns or []:
-        if not p:
-            continue
-        try:
-            re.compile(p)
-            ok.append(p)
-        except re.error as e:
-            warn("잘못된 패턴은 건너뜁니다: %r (%s)" % (p, e))
-    return re.compile("|".join("(?:%s)" % p for p in ok)) if ok else None
+    return safety.pattern(patterns, warn)
 
 
 class Lock(object):
@@ -1086,56 +1081,6 @@ def git(path, *args):
     return run(["git", "--no-optional-locks", "-C", path] + list(args), timeout=120)
 
 
-# 다시 만들 수 있는 무시 파일 — 이것만 남은 워크트리는 지워도 잃는 게 없다.
-# tmp·bin·out·logs·obj 처럼 직접 만든 파일이 들어 있기도 한 흔한 이름은 넣지 않는다(필요하면 설정 regen_extra).
-# 캐시는 도구가 만드는 점(.)으로 시작하는 이름만(.cache·.pytest_cache·.eslintcache 등).
-# .yarn/cache 는 yarn install 로 다시 받는다(zero-install 저장소는 커밋하므로 무시 파일에 오지 않는다).
-REGEN = re.compile(r"(^|/)(node_modules|build|dist|target|\.gradle|\.next|\.nuxt|\.turbo|coverage|"
-                   r"\.yarn/(cache|install-state\.gz|unplugged|build-state\.yml)|\.pnp\.(c?js|loader\.mjs)|__pycache__|"
-                   r"\.venv|venv|\.DS_Store|\.tsbuild|storybook-static|"
-                   r"\.[^/]*cache[^/]*)(/|$)|\.(log|pyc|class|iml|tsbuildinfo)$|"
-                   r"(^|/)(__ENV\.js|next-env\.d\.ts)$", re.I)  # react-env·next 가 실행 때 만드는 파일
-
-
-def git_ok(path, *args):
-    return run_ok(["git", "--no-optional-locks", "-C", path] + list(args), timeout=120)
-
-
-def precious_ignored(path):
-    """git 이 무시하지만 다시 만들 수 없는 파일(.env.local, 로컬 설정, 메모 등). git worktree remove 는 이것도 지운다.
-    조회가 실패하면 None — 있는지 모르니 자동으로 지우지 않는다."""
-    # --ignored=matching: 무시 파일만 든 새 폴더를 .yarn/ 처럼 접지 않고 무시 패턴에 맞는 경로(.yarn/cache/)로 보여 준다
-    ok, out = git_ok(path, "status", "--porcelain", "--ignored=matching", "--untracked-files=normal")
-    if not ok:
-        return None
-    keep = []
-    for l in out.splitlines():
-        if l.startswith("!! "):
-            f = l[3:].strip().strip('"')
-            if not REGEN.search(f) and not (REGEN_EXTRA and REGEN_EXTRA.search(f)):
-                keep.append(f)
-    return keep
-
-
-def worktree_state(path):
-    """(변경 수(-1=모름), 원격에 없는 커밋 수(-1=모름), 그대로 둔 초)"""
-    # 사용자 설정(status.showUntrackedFiles=no 등)이 새 파일을 숨기면 worktree remove 가 그대로 지운다 — 옵션을 직접 준다
-    ok, out = git_ok(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
-    dirty = len([l for l in out.splitlines() if l.strip()]) if ok else -1
-    ok, up = git_ok(path, "rev-list", "--count", "HEAD", "--not", "--remotes")
-    unpushed = int(up.strip()) if ok and up.strip().isdigit() else -1
-    gitdir = git(path, "rev-parse", "--absolute-git-dir").strip()
-    stamps = []
-    if not gitdir:
-        return dirty, unpushed, 0  # git 폴더를 모르면 "방금 썼음"으로 보고 자동 정리하지 않는다
-    for f in ("index", "HEAD", os.path.join("logs", "HEAD")):
-        try:
-            stamps.append(os.path.getmtime(os.path.join(gitdir, f)))
-        except OSError:
-            pass
-    return dirty, unpushed, (time.time() - max(stamps)) if stamps else 0
-
-
 def in_use(path, cwds, lives):
     real = os.path.realpath(path)
     variants = set([path, real, path.replace("\\", "/"), real.replace("\\", "/")])
@@ -1151,86 +1096,24 @@ def in_use(path, cwds, lives):
     return ""
 
 
-_WRITE_TREE = None
-
-
-def write_tree_supported():
-    """git merge-tree --write-tree 는 2.38 부터다. 그 전 git 이면 squash 판정을 건너뛰고 한 번만 알린다."""
-    global _WRITE_TREE
-    if _WRITE_TREE is None:
-        m = re.search(r"(\d+)\.(\d+)", run(["git", "--version"]))
-        _WRITE_TREE = bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 38)
-        if not _WRITE_TREE:
-            warn("git 2.38 미만이라 squash 머지 판정을 건너뜁니다 — 원격에 없는 커밋이 있는 워크트리는 확인 후 정리로만 보입니다")
-    return _WRITE_TREE
-
-
-def landed_on(path, branch, cfg, pat=None):
-    """원격에 없는 커밋이 있어도 그 내용이 이미 원격 브랜치에 들어갔는지(squash 머지).
-    원격 브랜치에 이 HEAD 를 합쳐 봐서 결과가 원격 브랜치 그대로면 들어간 것이다. 들어간 원격 브랜치 이름, 없으면 ""."""
-    if not write_tree_supported():
-        return ""
-    if pat is None:
-        pat = pattern(cfg.get("landed_branch_patterns"))
-    since = time.time() - cfg["landed_branch_days"] * 86400
-    refs = []
-    out = git(path, "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/remotes")
-    for line in out.splitlines():
-        try:
-            ref, t = line.rsplit(" ", 1)
-        except ValueError:
-            continue
-        name = ref.split("/", 1)[1] if "/" in ref else ref
-        if name == "HEAD" or not t.isdigit():
-            continue
-        if name == branch or (pat and pat.search(name) and int(t) >= since):
-            refs.append((name != branch, -int(t), ref))  # 같은 이름 원격 브랜치 먼저, 그다음 최근 것
-    for _, _, ref in sorted(refs)[:20]:
-        tree = git(path, "merge-tree", "--write-tree", ref, "HEAD").split("\n", 1)[0].strip()
-        if tree and tree == git(path, "rev-parse", ref + "^{tree}").strip():
-            return ref
-    return ""
-
-
-def judge_worktree(path, repo, branch, cfg, cwds, lives, landed_pat=None):
-    """워크트리 하나를 판정한다. 조건마다 통과 여부를 남겨 왜 자동 대상이 아닌지 바로 보이게 한다."""
+def judge_worktree(path, repo, branch, cfg, cwds, lives, settings=None):
+    """공통 판정(worktree_safety.judge)을 정리 후보 한 줄로 옮긴다. 못 넘은 조건을 적어 왜 자동 대상이 아닌지 바로 보이게 한다."""
+    label = "워크트리 %s (%s)" % (path.replace(HOME, "~"), branch)
     who = in_use(path, cwds, lives)
     if who:
-        return {"id": "wt:" + path, "kind": "worktree", "level": "keep", "bytes": 0,
-                "label": "워크트리 %s (%s)" % (path.replace(HOME, "~"), branch), "reason": who, "path": path}
-    idle_sec = cfg["worktree_idle_hours"] * 3600
-    dirty, unpushed, idle = worktree_state(path)
-    landed = landed_on(path, branch, cfg, landed_pat) if unpushed > 0 and dirty == 0 else ""
-    precious = precious_ignored(path) if dirty == 0 and (unpushed == 0 or landed) else []
-    failed = []
-    if cwds is None:
-        failed.append("작업 폴더 조회 실패(쓰는 중인지 모름)")
-    if dirty < 0:
-        failed.append("git 상태 조회 실패")
-    elif dirty:
-        failed.append("변경 %d개" % dirty)
-    if unpushed < 0:
-        failed.append("원격 비교 실패")
-    elif unpushed and not landed:
-        failed.append("원격에 없는 커밋 %d개" % unpushed + (" — 브랜치 없음(detached), 지우면 커밋이 사라짐" if branch == "detached" else ""))
-    if precious is None:
-        failed.append("무시된 파일 조회 실패")
-    elif precious:
-        failed.append("무시된 로컬 파일 " + ", ".join(precious[:3]) + (" 외 %d개" % (len(precious) - 3) if len(precious) > 3 else ""))
-    if idle < idle_sec:
-        failed.append("손댄 지 %.0f시간(%d시간 필요)" % (idle / 3600, cfg["worktree_idle_hours"]))
-    if failed:
-        level, reason = "manual", "못 넘은 조건: " + " · ".join(failed)
-    else:
+        return {"id": "wt:" + path, "kind": "worktree", "level": "keep", "bytes": 0, "label": label, "reason": who, "path": path}
+    res = safety.judge(path, idle_hours=cfg["worktree_idle_hours"], settings=settings or safety.settings_from(cfg, warn), warn=warn,
+                       in_use="작업 폴더 조회 실패(쓰는 중인지 모름)" if cwds is None else "")
+    merge, notes = res["checks"]["merge"], safety.basis(res)
+    if res["deletable"]:
         level = "auto"
-        reason = "조건 모두 통과 — %.0f시간째 손대지 않음" % (idle / 3600)
-    if landed:
-        reason += " · 커밋 %d개는 squash 로 %s 에 들어감(브랜치는 남음)" % (unpushed, landed)
-    head_sha = git(path, "rev-parse", "--short", "HEAD").strip()
-    return {"id": "wt:" + path, "kind": "worktree", "level": level,
-            "label": "워크트리 %s (%s)" % (path.replace(HOME, "~"), branch), "reason": reason,
-            "bytes": dir_size(path), "path": path, "repo": repo, "branch": branch, "head": head_sha,
-            "landed": landed}
+        reason = " · ".join(["조건 모두 통과 — %.0f시간째 손대지 않음" % (res["checks"]["idle"]["seconds"] / 3600)] + notes)
+    else:
+        level = "manual"
+        reason = "못 넘은 조건: " + " · ".join(safety.blockers(res)) + (" (병합 판정: %s)" % " · ".join(notes) if notes else "")
+    return {"id": "wt:" + path, "kind": "worktree", "level": level, "label": label, "reason": reason, "reasons": res["reasons"],
+            "bytes": dir_size(path), "path": path, "repo": repo, "branch": branch, "head": git(path, "rev-parse", "--short", "HEAD").strip(),
+            "merge": merge.get("by") or "", "landed": merge.get("landed") or ""}
 
 
 def worktree_entries(cfg, only=None):
@@ -1285,11 +1168,12 @@ def worktree_candidates(cfg, only=None):
         else:
             todo.append((path, repo, branch))
     if todo:
-        write_tree_supported()  # 스레드 밖에서 한 번 — 경고가 스레드 수만큼 찍히지 않게
+        # 스레드 밖에서 한 번 — 경고가 스레드·워크트리 수만큼 찍히지 않게
+        safety.write_tree_supported(warn)
+    settings = safety.settings_from(cfg, warn)
     # 크기 재기(du)와 git 조회가 대부분 디스크 대기라 여러 개를 같이 돌린다
     with ThreadPoolExecutor(max_workers=max(1, int(cfg["scan_workers"]))) as ex:
-        landed_pat = pattern(cfg.get("landed_branch_patterns"))  # 스레드마다 다시 만들면 잘못된 패턴 경고가 워크트리 수만큼 찍힌다
-        cands += list(ex.map(lambda t: judge_worktree(t[0], t[1], t[2], cfg, cwds, lives, landed_pat), todo))
+        cands += list(ex.map(lambda t: judge_worktree(t[0], t[1], t[2], cfg, cwds, lives, settings), todo))
     return cands
 
 
@@ -1467,20 +1351,11 @@ def recheck(c, ctx):
         if who:
             return who
         if c["level"] == "auto":
-            dirty, unpushed, _ = worktree_state(c["path"])
             if git(c["path"], "rev-parse", "--short", "HEAD").strip() != c.get("head"):
                 return "그 사이 커밋이 생김"
-            if dirty:
-                return "그 사이 변경이 생김" if dirty > 0 else "git 상태 조회 실패"
-            if unpushed < 0:
-                return "원격 비교 실패"
-            if unpushed and not (c.get("landed") and landed_on(c["path"], c.get("branch"), ctx["cfg"])):
-                return "원격에 없는 커밋이 생김"
-            p = precious_ignored(c["path"])
-            if p is None:
-                return "무시된 파일 조회 실패"
-            if p:
-                return "그 사이 git 이 무시하는 로컬 파일이 생김"
+            res = safety.judge(c["path"], settings=safety.settings_from(ctx["cfg"], lambda m: None), warn=warn)
+            if not res["deletable"]:
+                return "다시 보니 조건을 못 넘음 — " + " · ".join(safety.blockers(res))
     elif c["kind"] == "cache":
         if unsafe_cache_path(c["path"]):
             return "루트·홈·홈의 상위 폴더는 비우지 않음"
@@ -1519,9 +1394,8 @@ def clean(cands, cfg, dry_run, scheduled=False, emergency=False):
         if c["kind"] in ("orphan", "daemon"):
             ok = kill_proc(c["pid"])
         elif c["kind"] == "worktree":
-            r = subprocess.run(["git", "-C", c["repo"], "worktree", "remove", c["path"]],
-                               capture_output=True, text=True, encoding="utf-8", errors="ignore")
-            ok, err = r.returncode == 0, r.stderr.strip()[:200]
+            r = safety.remove(c["path"], orca=safety.orca_executable())  # 로컬 브랜치는 되살릴 수 있게 남긴다
+            ok, err = r["ok"], r["error"]
         elif c["kind"] == "prune":
             r = subprocess.run(["git", "-C", c["repo"], "worktree", "prune"],
                                capture_output=True, text=True, encoding="utf-8", errors="ignore")
@@ -1538,7 +1412,7 @@ def clean(cands, cfg, dry_run, scheduled=False, emergency=False):
         entry = {"action": "clean", "id": c["id"], "label": c["label"], "bytes": c["bytes"], "ok": ok, "err": err}
         if c["kind"] == "worktree":  # 되살릴 때 쓰도록
             entry.update({"repo": c["repo"], "branch": c.get("branch"), "head": c.get("head"),
-                          "landed": c.get("landed") or None, "emergency": emergency or None})
+                          "merge": c.get("merge") or None, "landed": c.get("landed") or None, "emergency": emergency or None})
         log(entry)
         done.append(dict(c, result="ok" if ok else "fail: " + err))
     return done
@@ -1770,25 +1644,28 @@ def start_trial(user):
 
 
 def sync_scheduled(force=False):
-    """예약 실행용 사본을 지금 스크립트로 맞춘다. 설치한 적이 없으면(force 아님) 만들지 않는다 —
-    플러그인을 업데이트한 뒤 스킬을 한 번 쓰면 예약 실행도 새 판으로 돈다."""
+    """예약 실행용 사본(cleanup.py 와 판정 모듈)을 지금 스크립트로 맞춘다. 설치한 적이 없으면(force 아님) 만들지 않는다 —
+    플러그인을 업데이트한 뒤 스킬을 한 번 쓰면 예약 실행도 새 판으로 돈다.
+    두 파일의 판이 섞이지 않게 새것인지는 한 벌로 비교한다. 더 새 사본은 두고 빠진 파일만 채운다."""
     if os.path.realpath(SCRIPT) == os.path.realpath(SCHEDULED) or not (force or os.path.exists(SCHEDULED)):
         return
     try:
-        with open(SCRIPT, "rb") as f:
-            new = f.read()
-        old = b""
-        if os.path.exists(SCHEDULED):
-            with open(SCHEDULED, "rb") as f:
-                old = f.read()
-        newer = not old or os.path.getmtime(SCRIPT) >= os.path.getmtime(SCHEDULED)
-        if new != old and (force or newer):
-            os.makedirs(os.path.dirname(SCHEDULED), exist_ok=True)
-            tmp = SCHEDULED + ".tmp"
+        copies = [os.path.getmtime(dst) for _, dst in SCHEDULED_FILES if os.path.exists(dst)]
+        newer = not copies or max(os.path.getmtime(src) for src, _ in SCHEDULED_FILES) >= max(copies)
+        os.makedirs(os.path.dirname(SCHEDULED), exist_ok=True)
+        for src, dst in SCHEDULED_FILES:
+            with open(src, "rb") as f:
+                new = f.read()
+            if os.path.exists(dst):
+                with open(dst, "rb") as f:
+                    if f.read() == new or not (force or newer):
+                        continue
+            tmp = dst + ".tmp"
             with open(tmp, "wb") as f:
                 f.write(new)
-            os.replace(tmp, SCHEDULED)
-            os.utime(SCHEDULED, (os.path.getmtime(SCRIPT),) * 2)  # 사본 시각 = 원본 시각, 다음 비교 기준
+            os.replace(tmp, dst)
+            stamp = os.stat(src).st_mtime_ns
+            os.utime(dst, ns=(stamp, stamp))  # 사본 시각 = 원본 시각, 다음 비교 기준
     except OSError as e:
         warn("예약 실행 사본을 맞추지 못했습니다: %s" % e)
 
@@ -1812,8 +1689,9 @@ def uninstall():
         if ok and CRON_MARK in cur:
             lines = [l for l in cur.splitlines() if CRON_MARK not in l]
             subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True)
-    if os.path.exists(SCHEDULED):
-        os.remove(SCHEDULED)
+    for _, copy in reversed(SCHEDULED_FILES):
+        if os.path.exists(copy):
+            os.remove(copy)
     record_decline()
     print("예약 실행 해제")
 
