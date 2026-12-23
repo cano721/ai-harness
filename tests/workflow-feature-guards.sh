@@ -108,4 +108,61 @@ assert_contains "$(<"$FAKE_LOG.review.prompt")" "[runner] review rejected: block
 assert_eq "0" "$(grep -c '^repair ' "$FAKE_LOG")" "a string finding is not repaired"
 pass "#968: blocking findings without evidence stop after the rewrite limit"
 
+# 깨기 시도 목록(#1325): attempts가 없으면 finding이 0개여도 같은 review를 다시 요청한다.
+start_and_approve review_no_attempts_once
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "a review asked again for attempts finishes"
+assert_eq "2:0" "$(grep -c '^review ' "$FAKE_LOG"):$(grep -c '^repair ' "$FAKE_LOG")" "the review without attempts runs once more, without a repair"
+FG_PROMPT="$(<"$FAKE_LOG.review.prompt")"
+assert_contains "$FG_PROMPT" "[runner] review rejected: no usable attempts" "the rewrite prompt says attempts is missing"
+case "$FG_PROMPT" in *"blocking findings without evidence:"*) fail "a review that only lacks attempts is not told about evidence" ;; esac
+assert_file "$(fg_run_dir)/review-0.no-attempts-1.out"
+assert_not_file "$(fg_run_dir)/review-0.no-evidence-1.out"
+assert_eq "0:0" "$(run_state .evidence_rewrites):$(run_state .attempts)" "the rewrite counter resets and the repair count is untouched"
+assert_eq "empty input" "$(jq -r '.attempts[0].attempt' "$(fg_run_dir)/review-0.out")" "the accepted review output keeps its attempts"
+pass "AC-1(#1325): a review without attempts is asked again even with no findings"
+
+# 빈 배열과, 두 필드가 함께 채워진 항목이 하나도 없는 목록은 한도까지 다시 요청하고 incomplete로 끝난다.
+for FG_S in review_attempts_empty review_attempts_blank; do
+  start_and_approve "$FG_S"
+  assert_eq "30:incomplete" "$DRIVER_RC:$(run_state .status)" "$FG_S is never done"
+  assert_contains "$(run_state .message)" "attempts" "$FG_S: the stop names attempts"
+  assert_eq "3:0" "$(grep -c '^review ' "$FAKE_LOG"):$(grep -c '^repair ' "$FAKE_LOG")" "$FG_S: the review runs once plus two rewrites, without a repair"
+  assert_file "$(fg_run_dir)/review-0.no-attempts-2.out"
+done
+pass "AC-2(#1325): empty or blank attempts stop after the rewrite limit"
+
+# 증거와 시도 목록이 모두 없으면 재요청 한 번에 둘 다 알리고, 출력은 기존 no-evidence 이름으로 남긴다.
+start_and_approve review_no_attempts_both
+assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(grep -c '^review ' "$FAKE_LOG")" "one rewrite covers both reasons"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "[runner] review rejected: blocking findings without evidence: missing case" "the combined feedback names the finding"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "no usable attempts" "the combined feedback also asks for attempts"
+assert_file "$(fg_run_dir)/review-0.no-evidence-1.out"
+assert_not_file "$(fg_run_dir)/review-0.no-attempts-1.out"
+pass "#1325: missing evidence and missing attempts are asked for together"
+
+# 유형 목록은 러너 상수 한 줄이 단일 출처다. reviewer.md에 적힌 명령으로 읽은 줄이 프롬프트에 그대로 들어간다.
+FG_RV="$ROOT/.ai-harness/agents/reviewer.md"
+FG_CMD="grep '^REVIEW_ATTEMPTS_RULE=' .ai-harness/workflows/workflow-driver.sh"
+assert_contains "$(<"$FG_RV")" "$FG_CMD" "reviewer.md gives the command that prints the list"
+FG_LINE="$(cd "$ROOT" && bash -c "$FG_CMD")" || fail "the command in reviewer.md finds the list"
+assert_eq "1" "$(printf '%s\n' "$FG_LINE" | wc -l | tr -d ' ')" "the command prints exactly one line"
+FG_RULE="${FG_LINE#REVIEW_ATTEMPTS_RULE=\"}"
+FG_RULE="${FG_RULE%\"}"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "$FG_RULE" "the review prompt carries the same list"
+for FG_T in "non-ASCII" "next page" "substring" "path normalization" "status or enum" "bash 3.2" "fail-open" "exit code when a write fails" "same rule" "Meaning"; do
+  assert_contains "$FG_RULE" "$FG_T" "the list has: $FG_T"
+  case "$(<"$FG_RV")" in *"$FG_T"*) fail "reviewer.md does not copy the list: $FG_T" ;; esac
+done
+assert_contains "$FG_RULE" "does not apply" "the list asks for the reason a type does not apply"
+assert_contains "$FG_RULE" "unproven_concerns" "an unproven concern is not blocking"
+assert_contains "$FG_RULE" "outside the repository" "destructive attempts stay outside the repository"
+assert_eq "true" "$(jq '.required | index("attempts") != null' "$(fg_run_dir)/review-schema.json")" "the review schema requires attempts"
+assert_eq '["attempt","result"]' "$(jq -c '.properties.attempts.items.required' "$(fg_run_dir)/review-schema.json")" "each attempt requires both fields"
+pass "AC-4·AC-5(#1325): one list feeds the review prompt and reviewer.md"
+
+# feature review는 대상이 결함 수정일 때만 원인 커밋을 대조한다.
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "Cause commit: only when the change under review fixes a defect" "the feature review compares the cause commit conditionally"
+assert_contains "$(<"$FAKE_LOG.review.prompt")" "git blame $(run_state .start_head) -- <file>" "the blame command names the review base"
+pass "AC-6(#1325): the feature review checks the cause commit of a defect fix"
+
 finish_tests

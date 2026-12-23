@@ -233,6 +233,23 @@ case "$node:$scenario" in
   scope:rvd_*) jq -n --arg c "$check" '{summary:"review the work branch", base:"origin/main", files:["feature.txt"], checks:[{command:$c, source:"AGENTS.md"}], target:"local"}' >"$out" ;;
   scope:*) jq -n --arg c "$check" --argjson o "${FAKE_SCOPE_CHECKS:-null}" '{summary:"review the uncommitted change", base:"HEAD", files:["feature.txt"],
     checks:($o // [{command:$c, source:"AGENTS.md"}]), target:"local"}' >"$out" ;;
+  # 깨기 시도 목록(#1325). once: 첫 출력에 attempts가 없고 재요청에는 있다. empty는 늘 빈 배열, blank는 늘 공백 항목, both는 첫 출력에 증거도 attempts도 없다.
+  # 아래 ATTEMPTS_AS_IS가 이 출력에 기본 attempts를 채우지 않게 한다.
+  review:review_no_attempts_once|re_review:rv_re_no_attempts_once|inspect:rv_no_attempts_once|review:review_no_attempts_both)
+    case "$prompt" in
+      *"[runner] review rejected"*) ;;
+      *) ATTEMPTS_AS_IS=1 ;;
+    esac
+    if [[ -n "${ATTEMPTS_AS_IS:-}" && "$scenario" == review_no_attempts_both ]]; then
+      jq -n '{summary:"x", blocking_findings:[{finding:"missing case", evidence:""}], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}' >"$out"
+    else
+      jq -n --arg n "$node" '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[]}
+        + (if $n == "inspect" then {ui_scenarios:[]} else {} end)' >"$out"
+    fi ;;
+  review:review_attempts_empty) ATTEMPTS_AS_IS=1
+    jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[], attempts:[]}' >"$out" ;;
+  review:review_attempts_blank) ATTEMPTS_AS_IS=1
+    jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, unproven_concerns:[], attempts:[{attempt:"  ", result:"ok"}, {attempt:"run it", result:""}, "ran it"]}' >"$out" ;;
   inspect:rvd_repair*) jq -n '{summary:"x", blocking_findings:[{finding:"feature.txt: missing case", evidence:"feature.txt:1 has no case for empty input"}], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
   inspect:rvd_ui*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:["심사자: 목록 -> 반려 -> 반려됨 확인"]}' >"$out" ;;
   inspect:rvd_*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, ui_scenarios:[]}' >"$out" ;;
@@ -602,7 +619,9 @@ case "$node:$scenario" in
       touch "$FAKE_LOG.bl_reviewed"
       jq -n '{summary:"x", blocking_findings:[{finding:"empty input is not handled", evidence:"src/a.sh:3 returns before the check"}], non_blocking_findings:[], needs_user_decision:false}' >"$out"
     fi ;;
-  review:*) jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false}' >"$out" ;;
+  # 기본 리뷰는 attempts를 직접 적어 jq를 한 번만 부른다(workflow-jq-budget이 센다).
+  review:*) ATTEMPTS_AS_IS=1
+    jq -n '{summary:"ok", blocking_findings:[], non_blocking_findings:[], needs_user_decision:false, attempts:[{attempt:"empty input", result:"exit 0, no output"}]}' >"$out" ;;
   # 시안 그리기(#882): 저장소 밖 증거 디렉터리에 시안마다 HTML·캡처를 쓴다. design_missing_capture는 B.png를 빠뜨린다.
   design_options:*) for k in A B C; do
       echo "<main>$k</main>" >"$adddir/$k.html"
@@ -760,6 +779,13 @@ case "$node:$scenario" in
     esac ;;
   *) exit 1 ;;
 esac
+# 리뷰 출력(#1325): 시나리오가 attempts를 다루지 않으면 시도 한 건을 채운다. JSON이 아닌 출력과 polish review(다른 schema)는 그대로 둔다.
+if [[ "$node" == review || "$node" == inspect || "$node" == re_review ]] && [[ -z "${ATTEMPTS_AS_IS:-}" ]] \
+  && jq 'if type == "object" and has("blocking_findings") then {attempts:[{attempt:"empty input", result:"exit 0, no output"}]} + . else . end' "$out" >"$out.tmp" 2>/dev/null; then
+  mv "$out.tmp" "$out"
+elif [[ -f "$out.tmp" ]]; then
+  rm -f "$out.tmp"
+fi
 # bug-fix Brief(#729): 러너가 준 스키마에 impact가 있으면 영향·데이터 출처 필드를 채운다(기본은 방어 수정 아님).
 # FAKE_BUG_BRIEF(JSON 객체)가 그 위를 덮는다. FAKE_BUG_BRIEF_ONCE가 있으면 러너가 다시 요청한 Brief에는 덮지 않는다.
 if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema" >/dev/null 2>&1; then

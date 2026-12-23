@@ -147,4 +147,17 @@ for RV_T in "file:line" "(priority, order, state names, output format)" "externa
 done
 pass "#968: inspect and re_review ask again for blocking findings without evidence"
 
+# inspect·re_review도 attempts가 없으면 같은 노드를 다시 요청한다(#1325).
+rv_ev_run rv_no_attempts_once
+assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(grep -c '^inspect ' "$FAKE_LOG")" "inspect without attempts runs again and finishes"
+assert_contains "$(<"$FAKE_LOG.inspect.prompt")" "[runner] review rejected: no usable attempts" "the inspect rewrite asks for attempts"
+assert_file "$(rv_ev_dir)/inspect.no-attempts-1.out"
+assert_eq "true" "$(jq '.required | index("attempts") != null' "$(rv_ev_dir)/inspect-schema.json")" "the inspect schema requires attempts"
+rv_ev_run rv_re_no_attempts_once
+driver_tty_approve
+assert_eq "0:done:2" "$DRIVER_RC:$(run_state .status):$(grep -c '^re_review ' "$FAKE_LOG")" "re_review without attempts runs again and finishes"
+assert_contains "$(<"$FAKE_LOG.re_review.prompt")" "[runner] review rejected: no usable attempts" "the re_review rewrite asks for attempts"
+assert_file "$(rv_ev_dir)/re-review-1.no-attempts-1.out"
+pass "AC-3(#1325): inspect and re_review ask again for attempts"
+
 finish_tests
