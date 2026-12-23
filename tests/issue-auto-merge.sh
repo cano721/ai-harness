@@ -517,4 +517,52 @@ assert_eq 1 "$(grep -c 'def post_merge:' <<<"$PM_DEF_Q" || true)" "PM-10 issue-a
 assert_eq "$PM_DEF_Q" "$PM_DEF_D" "PM-10 both scripts share the same post_merge rule"
 pass "issue-auto and the driver share one post-merge rule (#1337)"
 
+# 동기화 경쟁(#1335): 병합 쪽 기록(#501)을 sync 도중 다른 쪽이 done으로 끝낸다. $1=기록 JSON
+ia_race_merge() {
+  ia_reset
+  ia_race_front
+  ia_issue 501 alice harness:done "$ACC"
+  ia_race_record 501 "$1"
+}
+IA_RACE_QUEUED="$(jq -cn --arg pr "$IA_RACE_PR" '{status:"merge-queued", pr:$pr}')"
+IA_RACE_VERIFYING="$(jq -cn --arg pr "$IA_RACE_PR" --arg mc "$IA_RACE_MC" --argjson e "$(date +%s)" \
+  '{status:"verifying", pr:$pr, merge_commit:$mc, merged_epoch:$e, post_merge:{}}')"
+
+# B1(#1335) 목록에서는 merge-queued였지만 이미 done인 기록을 auto_merged 기록으로 verifying에 되돌리지 않는다.
+ia_race_merge "$IA_RACE_QUEUED"
+ia_am_record auto_merged "" "$IA_RACE_MC"
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "B1 merge-queued to done during sync"
+assert_eq 0 "$(ia_ev_count auto_merged)" "B1 auto_merged is not logged again"
+pass "issue-auto sync does not move a finished record back to verifying"
+
+# (#1335) 같은 경쟁에서 관문 탈락 판정(gate_to_review)도 done을 needs-review로 덮지 않는다.
+ia_race_merge "$IA_RACE_QUEUED"
+ia_am_record auto_merge_skipped human_activity
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "gate verdict after done"
+pass "issue-auto sync does not send a finished record to review on a stale gate verdict"
+
+# C1(#1335) 목록에서는 verifying이었지만 이미 done인 기록은 다시 검증 완료 처리(코멘트·닫기·이벤트)하지 않는다.
+ia_race_merge "$IA_RACE_VERIFYING"
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "C1 verifying to done during sync"
+pass "issue-auto sync does not verify a record that finished after the list was read"
+
+# (#1335) 병합 커밋 CI를 묻는 동안 done이 되면, 통과 판정도 실패 판정도 그 기록에 쓰지 않는다.
+for IA_RACE_CI in success failure; do
+  ia_reset
+  ia_gate_conf 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0'
+  ia_issue 501 alice harness:done "$ACC"
+  ia_race_record 501 "$IA_RACE_VERIFYING"
+  printf '[{"status":"completed","conclusion":"%s"}]\n' "$IA_RACE_CI" >"$IA_STUB/ci-runs.json"
+  ia_race_hook 'run list --commit *' 501 "$(ia_race_done)"
+  ia sync >/dev/null 2>&1
+  ia_race_unchanged 501 "done" '["harness:done"]' "done during the CI query ($IA_RACE_CI verdict)"
+done
+pass "issue-auto sync keeps a record that finished while target CI was read"
+
 finish_tests
