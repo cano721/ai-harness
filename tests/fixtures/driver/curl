@@ -43,6 +43,8 @@ case "$method $url" in
     dest="${FAKE_BB_PR_BASE:-$(jq -r '.destination.branch.name // ""' <<<"$body")}"
     [[ -z "$dest" ]] || printf '%s\n' "$dest" >"$FAKE_LOG.pr-base"
     jq -cn --arg u "$url" --arg d "$dest" '{id:7, links:{html:{href:$u}}} + (if $d == "" then {} else {destination:{branch:{name:$d}}} end)' ;;
+  # PR 코멘트(#1326): 본문을 $FAKE_LOG.pr-comment에 남긴다.
+  "POST "*/pullrequests/*/comments) jq -r '.content.raw' <<<"$body" >"$FAKE_LOG.pr-comment"; echo '{"id":1}' ;;
   *"/pullrequests/"*)
     participated=2999-01-01T00:00:00Z
     [[ "$scenario" != bb_stale ]] || participated=2000-01-01T00:00:00Z

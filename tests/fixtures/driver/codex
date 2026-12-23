@@ -786,6 +786,14 @@ if [[ "$node" == review || "$node" == inspect || "$node" == re_review ]] && [[ -
 elif [[ -f "$out.tmp" ]]; then
   rm -f "$out.tmp"
 fi
+# 리뷰에서 남은 항목(#1326): FAKE_REVIEW_EXTRA(JSON 객체)가 리뷰 노드의 출력 위를 덮는다. FAKE_REVIEW_EXTRA_2가 있으면 두 번째 리뷰부터 그 값을 쓴다.
+if [[ -n "${FAKE_REVIEW_EXTRA:-}" ]] && [[ "$node" == review || "$node" == inspect || "$node" == re_review ]]; then
+  over="$FAKE_REVIEW_EXTRA"
+  [[ -z "${FAKE_REVIEW_EXTRA_2:-}" || ! -f "$FAKE_LOG.review-extra" ]] || over="$FAKE_REVIEW_EXTRA_2"
+  touch "$FAKE_LOG.review-extra"
+  cp "$schema" "$FAKE_LOG.$node.schema"
+  jq --argjson o "$over" '. + $o' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
 # bug-fix Brief(#729): 러너가 준 스키마에 impact가 있으면 영향·데이터 출처 필드를 채운다(기본은 방어 수정 아님).
 # FAKE_BUG_BRIEF(JSON 객체)가 그 위를 덮는다. FAKE_BUG_BRIEF_ONCE가 있으면 러너가 다시 요청한 Brief에는 덮지 않는다.
 if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema" >/dev/null 2>&1; then
