@@ -10,6 +10,9 @@ init
 automation-merge
 automation-merge-retry
 board-agenda
+workflow-review-notes-followups
+workflow-review-notes
+workflow-review-notes-comment
 design-landing-measure-bad
 board-autofix
 automation-guards
