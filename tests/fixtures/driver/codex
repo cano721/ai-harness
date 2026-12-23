@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # workflow-driver 테스트용 가짜 codex. 프롬프트의 노드 이름과 FAKE_SCENARIO로 동작을 고른다.
 # FAKE_CODEX_ARGS_LOG가 있으면 호출마다 노드·인자를 JSON 한 줄로 남긴다(#1324 리뷰 노드 모델 검사).
+# 깨진 출력(#1282): FAKE_BROKEN_NODE 노드는 처음 FAKE_BROKEN_TIMES번(기본 1) 결과를 깨뜨린다. FAKE_BROKEN_SH(셸, 결과 파일은 $OUT)가 있으면
+#   그 셸이 결과를 고치고, 없으면 깨진 문자(U+FFFD)가 든 한 줄을 덧붙인다.
 set -euo pipefail
 [[ "${1:-}" == exec ]] || exit 64
 shift
@@ -809,4 +811,7 @@ if [[ "$node" == brief && -n "${FAKE_BRIEF_EXTRA:-}" ]]; then
   over="$FAKE_BRIEF_EXTRA"
   [[ -n "${FAKE_BRIEF_EXTRA_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over="$FAKE_BRIEF_EXTRA_REWRITE"
   jq --argjson o "$over" '. + $o | with_entries(select(.value != null))' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
+if [[ -n "${FAKE_BROKEN_NODE:-}" && "$node" == "$FAKE_BROKEN_NODE" ]] && (($(grep -c "^$node " "$FAKE_LOG") <= ${FAKE_BROKEN_TIMES:-1})); then
+  if [[ -n "${FAKE_BROKEN_SH:-}" ]]; then OUT="$out" bash -c "$FAKE_BROKEN_SH"; else printf 'broken 한\xef\xbf\xbd\n' >>"$out"; fi
 fi
