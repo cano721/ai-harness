@@ -186,6 +186,14 @@ printf '{"type":"result","total_cost_usd":%s}\n' "${c:-0}" >"$run/deliver.json"
 [[ "$(mode auth)" != true ]] || echo '{"type":"result","is_error":true,"api_error_status":401,"result":"Failed to authenticate: this login reached its time limit. Run claude auth login","total_cost_usd":0}'
 [[ -z "$(mode hook)" ]] || bash -c "$(mode hook)"
 status="$(mode status)"; code="$(mode exit)"; pr="$(mode pr)"
+# hold(#1347): 실제 러너처럼 state.json(status running, .process{pid, pgid, lstart})을 먼저 쓰고 hold-<이슈 번호, resume은 런 id>에 "러너pid 부모pid"를
+# 남긴 뒤 release 또는 release-<같은 키> 파일이 생길 때까지 기다린다(최대 약 90초).
+if [[ "$(mode hold)" == true ]]; then
+  jq -n --arg id "$id" --argjson pid "$$" --arg g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(LC_ALL=C TZ=UTC ps -o lstart= -p $$)" \
+    '{run_id:$id, status:"running", process:{pid:$pid, pgid:($g | tonumber), lstart:$l}}' >"$run/state.json"
+  printf '%s %s\n' "$$" "$PPID" >"$IA_STUB/hold-${ref:-$id}.tmp" && mv "$IA_STUB/hold-${ref:-$id}.tmp" "$IA_STUB/hold-${ref:-$id}"
+  for _ in $(seq 1 1800); do [[ ! -f "$IA_STUB/release" && ! -f "$IA_STUB/release-${ref:-$id}" ]] || break; sleep 0.05; done
+fi
 if [[ "$(mode hang)" == true ]]; then
   for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
   status=stopped code=30

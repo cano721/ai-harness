@@ -3,6 +3,7 @@
 issue-auto
 issue-auto-concurrency
 issue-auto-monitor
+issue-auto-orphan
 issue-auto-overlap
 issue-auto-merge-conflict
 automation-chain-global
