@@ -47,6 +47,7 @@ def status(scenario):
              "detail": "결제 승인 호출에 재시도와 타임아웃을 넣었습니다. 재현 테스트가 들어 있습니다.",
              "stage": "pr", "stage_label": "PR 검토 대기", "count": 12, "attempts": 1, "regressions": 0,
              "link": "https://example.com/acme/billing-api/pull/132", "monitor_link": "https://example.com/monitor/4410293",
+             "reviewers": {"status": "none", "requested": [], "reason": "not_configured"}, "pr_reviewed": False, "review_wait_days": 4, "review_overdue": True,
              "repo": "/work/acme/billing-api", "actions": ["open_agent"]},
             {"id": "h1", "section": "harness", "kind": "harvest", "project": "docs", "state": "needs_human", "at": ago(120),
              "title": "개선 — draft PR 검토", "detail": "설치 안내에서 자주 틀리던 경로 규칙 2개를 AGENTS.md에 더했습니다.",
