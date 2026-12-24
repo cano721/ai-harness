@@ -147,6 +147,7 @@ POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
 PAGE_LIMIT=100
 # 시간 제한·신호로 멈춘 런을 자동으로 이어 가는 횟수(기록의 timeout_resumes, retry 때 비운다, #1230).
 TIMEOUT_RESUME_MAX=1
+# 로그 보관 수. 실행 로그와 verify-*.log를 따로 세어 한쪽이 다른 쪽을 밀어내지 않게 한다(#1348).
 LOG_KEEP=50
 ACTIONS="triage pr merge"
 
@@ -2377,10 +2378,20 @@ remove_clone() { # 작업 디렉토리(WORK_TREES_DIR/issue-*, autofix에서 옮
   return 0
 }
 prune_logs() {
-  local logs=() i
-  shopt -s nullglob; logs=("$LOG_DIR"/*.log); shopt -u nullglob
-  (( ${#logs[@]} > LOG_KEEP )) || return 0
-  for (( i = 0; i < ${#logs[@]} - LOG_KEEP; i++ )); do find "${logs[$i]}" -maxdepth 0 -type f -delete; done
+  local working path name n runs=0 verifies=0 fmt=(-f '%m %N')
+  # 어느 로그가 실행 중인지 모르면 아무것도 지우지 않는다.
+  working="$(state_q -r '.issues // {} | .[] | objects | select(.status == "working") | .log | strings | split("/") | last' 2>/dev/null)" || return 0
+  ! stat -c %Y / >/dev/null 2>&1 || fmt=(-c '%Y %n')
+  # 다른 worker가 먼저 지운 파일은 stat에서 빠지거나 삭제에 실패할 수 있어 무시한다.
+  while read -r _ path; do
+    name="${path##*/}"
+    [[ -n "$name" && $'\n'"$working"$'\n' != *$'\n'"$name"$'\n'* ]] || continue
+    case "$name" in
+      verify-*) n=$((++verifies)) ;;
+      *) n=$((++runs)) ;;
+    esac
+    (( n <= LOG_KEEP )) || find "$path" -maxdepth 0 -type f -delete 2>/dev/null || true
+  done <<<"$(find -H "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -exec stat "${fmt[@]}" {} + 2>/dev/null | LC_ALL=C sort -k1,1nr -k2r)"
 }
 
 # triage 요청문: 이슈 본문은 외부 입력이라 맨 앞에 그 사실을 적고, 본문은 데이터 블록에 넣는다.
