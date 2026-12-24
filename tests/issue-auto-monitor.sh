@@ -465,6 +465,31 @@ im run >/dev/null 2>&1
 assert_eq "alice|file unset|" "$(sort "$IA_STUB/reviewers-env.log" | paste -sd ' ' -)" "R8: with a setting only the monitor run gets the env"
 pass "#1309 R8: reviewer problems never change the run result"
 
+# #1347: worker가 죽어도 결과를 인수한 회차가 리뷰어 지정 결과를 시그니처에 남기고 결과 파일을 지운다.
+im_reset; rm -f "${IA_STUB:?}/reviewers-env.log" "${IA_STUB:?}"/hold-* "${IA_STUB:?}"/release*
+im_conf 'HM_AUTOFIX_REVIEWERS_REPOS="acme=alice"'
+im_rv_mode 36 '{"status":"requested","requested":["alice"],"reason":null}'
+ia_mode "$(jq -c '. + {hold:true}' "$IA_STUB/runner-mode.json")"
+IA_FOREGROUND=0 im run >/dev/null 2>&1
+im_wait() { local _; for _ in $(seq 1 900); do "$@" && return 0; sleep 0.1; done; touch "$IA_STUB/release"; fail "timed out waiting: $*"; }
+im_held() { [[ -f "$IA_STUB/hold-monitor:sentry:101" && "$(im_rec 101 .run_id)" != null ]]; }
+im_dead() { ! kill -0 "$1" 2>/dev/null; }
+im_wait im_held
+IM_W="$(im_rec 101 .worker_pid)"
+read -r IM_R IM_S <"$IA_STUB/hold-monitor:sentry:101"
+[[ "$(ps -o args= -p "$IM_W")" == *"$ROOT/scripts/issue-auto.sh worker acme#monitor:sentry:101"* ]] || { touch "$IA_STUB/release"; fail "pid $IM_W is not the monitor worker"; }
+kill -KILL "$IM_W"
+im_wait im_dead "$IM_W"
+touch "$IA_STUB/release"
+im_wait im_dead "$IM_R"
+im_wait im_dead "$IM_S"
+im run >/dev/null 2>&1
+assert_eq 'needs-review|requested|["alice"]|null' "$(im_rec 101 .status)|$(im_rv)" "the adopting worker records the reviewer result"
+assert_eq "1" "$(wc -l <"$IA_STUB/reviewers-env.log" | tr -d ' ')" "the adopting worker starts no second runner"
+assert_eq "0" "$(find "$IA_DATA/issue-auto/pending" -name 'reviewers-*' | wc -l | tr -d ' ')" "the adopted result file is removed"
+rm -f "${IA_STUB:?}"/hold-* "${IA_STUB:?}"/release*
+pass "#1347: an adopted monitor run keeps its reviewer result"
+
 # AC-guard·needs_runner: 러너가 --guard를 모르면 runner_no_guard로 failed(러너 호출 없음), 러너나 bug-fix 그래프가 없으면 needs_runner만 남긴다.
 im_commit_runner "$IM_OLD_RUNNER" 1
 im_reset
