@@ -129,4 +129,16 @@ assert_contains "$doc" "원격 CI 실패 job 재실행(#1170)" "AC6 docs section
 assert_contains "$doc" "needs-review"'`'"는 "'`'"harness:retry"'`'" 대상이 아닙니다" "AC6 docs say needs-review ignores retry"
 pass "docs describe the CI rerun and the needs-review retry rule (#1170)"
 
+# PM-11(#1337). 재실행 통과로 status를 done으로 보는 경로도 병합 후 표시를 같은 규칙으로 읽는다.
+ia_reset
+ia_ci_conf
+ia_mode "$(jq -c '.acceptance = ["동작한다", "(병합 후) 1주 뒤 확인한다"]' <<<"$IA_MODE_CI_FAILED")"
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_RUNS_PASSED" >"$IA_STUB/ci-runs-after.json"
+ia_issue 337 alice "" "$ACC"
+ia run >/dev/null 2>&1
+acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+assert_eq 'done|true:false,false:true' "$(jq -r '"\(.status)|\([.criteria[] | "\(.met):\(.post_merge)"] | join(","))"' <<<"$acc")" "PM-11 the done override keeps the post-merge rule"
+pass "the CI rerun path classifies post-merge criteria the same way (#1337)"
+
 finish_tests

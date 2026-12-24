@@ -1073,17 +1073,21 @@ SMOKE_TIMEOUT_MIN=15
 
 # 수용 기준 대조: 러너 state.json(.status, .issue.acceptance)과 Brief 대응표(acceptance_map)로 driver issue_comment와 같은
 # 결정적 규칙(공백 정규화 일치, covered_by가 비어 있지 않을 때만 충족, done이 아니면 모두 미충족)으로 계산한다.
+# 이슈 원문 맨 앞에 (병합 후)·(post-merge) 표시가 있는 기준은 병합 후 확인 항목(post_merge:true, 충족 아님)이다(#1337). 표시는 원문에서만
+# 읽는다 — Brief나 런 상태로는 바뀌지 않는다. post_merge 정의 줄은 driver와 같아야 한다(tests/issue-auto-merge.sh가 대조).
 # 기준마다 원문 행이 있는지는 driver brief 노드(issue_acceptance_gap)가 승인 전에 강제한다(#828). 판정 규칙을 바꾸면 양쪽을 함께 바꾼다.
 # $3(선택)는 러너 status 대신 쓸 값이다 — 원격 CI 실패 job 재실행이 통과하면(#1170) 러너는 그 앞 노드를 모두 통과했으므로 done으로 본다.
-issue_acceptance() { # $1=state.json $2=brief.json [$3=status override] → {status, criteria:[{c, met}]}
+issue_acceptance() { # $1=state.json $2=brief.json [$3=status override] → {status, criteria:[{c, met, post_merge}]}
   local bf="$2"
   [[ -n "$bf" && -f "$bf" ]] || bf=/dev/null
   jq -c --slurpfile b "$bf" --arg ov "${3:-}" '
     def norm: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+    def post_merge: norm | test("^\\((병합 후|post-merge)\\)"; "i");
     (($b[0] // {}).acceptance_map // []) as $map | (if $ov != "" then $ov else (.status // "" | tostring) end) as $st
     | {status: $st, criteria: [(.issue.acceptance // [])[] | . as $c | norm as $n
         | (first($map[] | select((.criterion // "" | norm) == $n)) // null) as $m
-        | {c: $c, met: ($st == "done" and $m != null and ($m.covered_by // "" | test("\\S")))}]}' "$1" 2>/dev/null
+        | ($c | post_merge) as $pm
+        | {c: $c, met: (($pm | not) and $st == "done" and $m != null and ($m.covered_by // "" | test("\\S"))), post_merge: $pm}]}' "$1" 2>/dev/null
 }
 auto_merge() { # auto-merge.sh(테스트는 HM_AUTO_MERGE_CMD)에 인자를 그대로 넘긴다
   local -a cmd=("$DIR/auto-merge.sh")
@@ -1092,6 +1096,7 @@ auto_merge() { # auto-merge.sh(테스트는 HM_AUTO_MERGE_CMD)에 인자를 그�
 }
 # 관문 호출. 결과는 auto-merge enqueue의 stdout 마지막 줄(auto_merge_queued | auto_merge_review_pending <reason> | auto_merge_skipped <reason> | auto_merge_off).
 # auto_merge_queued면 worker가 이어서 merge_sweep_now로 그 PR만 바로 sweep한다(#1061).
+# 병합 후 확인 항목은 부른 worker의 key 기록 post_merge_criteria에 덮어쓴다(#1337) — 병합 뒤 검증 코멘트는 clone·실행 폴더가 지워진 뒤에 쓴다.
 # 관문을 부른 프로세스(파이프 끝의 tail)를 run_ctx에 남긴다 — 독립 리뷰 중에 worker만 죽어도 그 호출이 끝날 때까지 인수하지 않는다(#1347).
 merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=state.json $9=brief.json $10=log [$11=수용 기준 대조의 status override]
   local head="" base="" result="improved" acc="" gpid=0
@@ -1099,8 +1104,10 @@ merge_gate() { # $1=project $2=repo $3=clone $4=pr $5=rc $6=since $7=base $8=sta
   base="$(git -C "$3" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || base="$7"
   [[ "$5" == 0 ]] || result="runner_exit_$5"
   acc="$(issue_acceptance "$8" "$9" "${11:-}")"
+  [[ -n "$acc" ]] || acc=null
+  rec_set "$key" '{post_merge_criteria:[$acc.criteria[]? | select(.post_merge) | .c]}' --argjson acc "$acc" >/dev/null || true
   auto_merge enqueue --project "$1" --scope issue --repo "$2" --objects "$3" --base "${base:-HEAD}" --head "$head" --pr "$4" \
-    --since "$6" --result "$result" --acceptance "${acc:-null}" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1 &
+    --since "$6" --result "$result" --acceptance "$acc" 2>>"${10}" </dev/null | awk 'NF' | tail -n 1 &
   gpid=$!
   rec_set "$WORKER_KEY" '{run_ctx:(($cur.run_ctx // {}) + {gate_pid:$p, gate_lstart:$l})}' --argjson p "$gpid" --arg l "$(proc_lstart "$gpid")" || true
   wait "$gpid"
@@ -1147,6 +1154,7 @@ gate_reason_hint() { # $1=reason → 사람이 볼 것 한 줄
   case "$1" in
     ci_failed:rerun_*) echo "원격 CI 실패 job을 자동으로 다시 실행했지만 통과를 확인하지 못했습니다(${1#ci_failed:rerun_}: limit 상한 도달·failed 다시 실패·timeout 대기 초과·unavailable 다시 실행 불가). CI 로그를 확인하세요."; return 0 ;;
     independent_review_error:usage_limit) echo "독립 리뷰가 사용량 한도에 막혀 판정을 내지 못했습니다(사용량 한도 대기 상한 초과). PR diff를 직접 리뷰하세요."; return 0 ;;
+    acceptance_all_post_merge) echo "모든 수용 기준에 병합 후 표시가 있어 병합 전에 확인된 기준이 없습니다. PR diff를 직접 리뷰한 뒤 병합하세요."; return 0 ;;
     no_ci) echo "CI가 없는 저장소입니다. PR을 리뷰한 뒤 수동으로 병합하거나, CI 없이도 자동 병합하려면 \`~/.ai-harness/config\`에 \`HM_AUTO_MERGE_REQUIRE_CI=0\`(또는 기준 브랜치 \`.ai-harness/harness.json\`에 \`auto_merge.require_ci: false\`)을 설정하세요. 둘 중 한쪽이라도 true면 CI를 요구합니다."; return 0 ;;
   esac
   case "$(gate_reason_class "$1")" in
@@ -1495,9 +1503,12 @@ base_ci_blocked() { # $1=project $2=repo $3=key → 기준 CI가 failed면 0(새
   log_event "$1" skipped "$3" "$(jq -cn --arg b "$base" --arg h "$head" '{reason:"base_ci_failed", base:$b, head_sha:$h}')"
   return 0
 }
-verify_text() { # $1=통과|실패 $2=pr $3=mc $4=본문 줄들
+verify_text() { # $1=통과|실패 $2=pr $3=mc $4=본문 줄들 $5=key
+  local items=""
   printf '%s\n' "ai-harness 이슈 감시 큐: 병합 뒤 검증 $1" "" "- PR: $2" "- 병합 커밋: $3"
   printf '%s\n' "$4"
+  items="$(state_q -r --arg k "$5" '.issues[$k].post_merge_criteria[]? | tostring | gsub("\\s+"; " ") | sub("^ "; "") | "- " + .' 2>/dev/null)" || items=""
+  [[ -z "$items" ]] || printf '%s\n' "" "### 병합 후 확인 항목" "" "이슈에 병합 후 표시가 있는 수용 기준입니다. 아직 확인하지 않았습니다." "" "$items"
 }
 verify_fail() { # $1=key $2=project $3=id $4=repo $5=pr $6=mc $7=step $8=reason $9=tail
   local body=""
@@ -1506,7 +1517,7 @@ verify_fail() { # $1=key $2=project $3=id $4=repo $5=pr $6=mc $7=step $8=reason 
   body="$(printf '%s\n\n%s' "$body" "자동으로 되돌리지 않습니다. 되돌리려면 \`git revert ${6:-<병합 커밋>}\`으로 되돌리는 PR을 여세요. 다시 처리하려면 \`${PREFIX}retry\` 라벨을 붙이세요.")"
   rec_swap "$1" verifying pr "$5" '{status:"failed", result:"failed", reason:$r, verify_failed_step:$s, finished_at:$now}' --arg r "$8" --arg s "$7" || return 0
   set_label "$2" "$4" "$1" "$3" failed
-  post_comment "$2" "$4" "$1" "$3" "$(verify_text 실패 "$5" "${6:-(없음)}" "$body")"
+  post_comment "$2" "$4" "$1" "$3" "$(verify_text 실패 "$5" "${6:-(없음)}" "$body" "$1")"
   log_event "$2" post_merge_failed "$1" "$(jq -cn --arg u "$5" --arg mc "$6" --arg s "$7" --arg r "$8" '{pr:$u, merge_commit:$mc, step:$s, reason:$r}')"
 }
 run_verify_cmd() { # $1=dir $2=secs $3=cmd $4=mc $5=base $6=pr $7=log → 종료 코드
@@ -1754,7 +1765,7 @@ verify_merged() { # $1=key $2=project $3=id $4=repo $5=pr
   rec_swap "$key" verifying pr "$pr" '{status:"done", result:"merged", finished_at:$now}' || return 0
   set_label "$project" "$repo" "$key" "$id" 'done'
   close_issue "$project" "$repo" "$key" "$id"
-  post_comment "$project" "$repo" "$key" "$id" "$(verify_text 통과 "$pr" "$mc" "$lines")"
+  post_comment "$project" "$repo" "$key" "$id" "$(verify_text 통과 "$pr" "$mc" "$lines" "$key")"
   log_event "$project" post_merge_verified "$key" "$(jq -cn --arg u "$pr" --arg mc "$mc" --arg l "${level:-}" '{pr:$u, merge_commit:$mc, level:$l}')"
 }
 
