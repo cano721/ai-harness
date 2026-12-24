@@ -102,13 +102,15 @@ HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow
 HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
-HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
+HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 실패가 실행기 미배정뿐이면 막지 않고 실패 job만 다시 돌림. 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
 HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=2 # 자동 병합 관문이 기준 브랜치 내용 충돌로 탈락시킨 PR을 러너 sync-base로 풀어 보는 PR당 최대 횟수. 넘거나 풀지 못하면 needs-review(conflict_unresolved). 0 = 시도 안 함
 HM_ISSUE_AUTO_CI_RERUN_MAX=1      # 관문이 켜진 merge 단계에서 PR을 연 런이 원격 CI 실패(exit 20)로 끝나면 실패 job을 gh run rerun --failed로 다시 돌리는 이슈당 누적 최대 횟수. 통과하면 관문으로, 넘거나 다시 실패하면 needs-review(ci_failed:rerun_<사유>). 0 = 시도 안 함
-HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다리는 시간(분). 넘으면 needs-review(ci_failed:rerun_timeout)
+HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다리는 시간(분). 넘으면 needs-review(ci_failed:rerun_timeout). 실행기 미배정 재실행은 마지막 재실행 시각부터 재고 넘으면 ci_env_unassigned:rerun_timeout
 HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조회하는 간격(초)
+HM_ISSUE_AUTO_CI_ENV_RERUN_MAX=2  # CI 실패가 실행기 미배정(runner를 못 받은 cancelled job과 그 때문에 실패한 집계 job)뿐일 때 코드 실패 상한과 따로 다시 돌리는 최대 횟수. 자동 병합 대기열·관문 전은 PR head당, 기준 브랜치는 head 커밋당. PR은 넘으면 needs-review(ci_env_unassigned:rerun_limit), 기준 브랜치는 넘어도 새 런을 막지 않음. 0 = 다시 돌리지 않음
+HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=15 # 위 재실행 사이 최소 간격(분). 첫 재실행은 바로 하고, 회차 단위로 기다린다(회차·worker를 막지 않음)
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
-HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
+HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout). 실패 job을 다시 돌린 뒤 넘겼으면 병합 커밋을 포함한 뒤이은 기준 브랜치 CI 통과를 먼저 찾는다
 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미배정 cancelled job(+그 때문에 실패한 집계 job)뿐일 때(환경 미배정) 코드 실패 상한과 따로 다시 돌리는 병합 커밋당 최대 횟수. 그 뒤에도 같으면 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체한다
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
