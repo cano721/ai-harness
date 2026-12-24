@@ -684,7 +684,7 @@ requeue_record() { # $1=project $2=repo $3=key $4=id $5=seen $6=reason $7=type $
 
 needs_info_text() {
   printf '%s\n' "ai-harness 이슈 감시 큐: 이 이슈에는 수용 기준이 없어 자동으로 처리하지 않았습니다." "" \
-    "본문에 \`## 수용 기준\`(또는 \`## Acceptance Criteria\`) 절과 목록 항목을 적은 뒤 \`${PREFIX}retry\` 라벨을 붙이면 다시 큐에 들어갑니다."
+    "본문에 \`## 수용 기준\`·\`## 완료 기준\`·\`## Acceptance\`·\`## Acceptance Criteria\` 중 한 절과 목록 항목을 적은 뒤 \`${PREFIX}retry\` 라벨을 붙이면 다시 큐에 들어갑니다."
 }
 
 # ── 동기화(LLM 없음) ─────────────────────────────────────────────────────────

@@ -8,10 +8,13 @@
 #   detect <ref>                   ref(번호·키·URL)의 출처 판별 {"source","id"}
 #   config                         해석된 설정(개인 로컬 > 기준 브랜치 manifest > origin GitHub 기본값)과 출처(from)
 #   fetch <ref>                    공통 이슈 객체 {id,source,url,title,body,type,labels,acceptance,author,author_id,created,updated,depends_on}(시각은 UTC Z)
+#                                  acceptance: 본문의 `수용 기준`·`Acceptance (Criteria)` 절(없을 때만 `완료 기준` 절). Jira는 acceptance_field 필드를 더하고,
+#                                  설정이 없으면 ?expand=names로 받은 표시 이름이 위 제목인 필드를 더한다(수용 기준 계열에 항목이 없으면 `완료 기준`)
 #                                  depends_on: 선행 이슈 참조 — GitHub 본문 `Depends on #N`·`Blocked by #N`(대소문자 무관) → "#N", Jira "is blocked by" 링크 키, command []
 #                                  author는 표시용, author_id는 바뀌지 않는 식별자(GitHub login·Jira accountId·command author_id) — 허용 판정은 author_id로
 #   candidates [--source monitor] --since <ISO8601> [--by created|updated]
 #                                  공통 이슈 객체 배열(--by 시각 오름차순, 기본 created). GitHub는 오름차순 앞 100건
+#                                  Jira는 acceptance_field가 없으면 GET /rest/api/3/field 한 번으로 수용 기준 필드를 찾는다(조회 실패는 exit 3)
 #                                  --source monitor는 저장소의 monitor 설정으로 autofix 후보를 읽는다(범위는 autofix 규칙이 정해 --since로 거르지 않는다)
 #   set_state <ref> <state>        상태 라벨 하나로 맞춘다(Jira working은 statusCategory 전환도). queued·needs-info는 <prefix>retry도 뗀다. 완료 이슈는 done 라벨 맞춤만 한다
 #                                  붙일 라벨은 issue_source.state_labels[상태] // <prefix><상태>, 뗄 라벨은 8개 상태의 매핑 이름과 <prefix><상태> 모두
@@ -85,7 +88,8 @@ IL_JQ="$(<"$DIR/issue-labels.jq")"
 # shellcheck disable=SC2016  # jq 변수($l·$s 등)를 문자 그대로 쓴다
 JQ_LIB='
 def strip: sub("^\\s+"; "") | sub("\\s+$"; "");
-def acc_title: test("^(수용 기준|acceptance( criteria)?)\\s*:?$"; "i");
+# 수용 기준 제목의 우선순위: "수용 기준"·"Acceptance (Criteria)" 1, "완료 기준" 2, 아니면 null. Markdown·ADF·필드 이름이 같이 쓴다.
+def acc_rank: if test("^(수용 기준|acceptance( criteria)?)\\s*:?$"; "i") then 1 elif test("^완료 기준\\s*:?$") then 2 else null end;
 # ISO8601(소수 초·Z·+0900·+09:00) → epoch. 못 읽으면 null.
 def iso_epoch:
   ((tostring | capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})?$")) // null) as $m
@@ -102,10 +106,12 @@ def since_ok($since; f): $since == null or ((f | iso_epoch) as $e | $e != null a
 def uniq_keep: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
 # 본문의 같은 저장소 선행 참조: `Depends on #N`·`Blocked by #N`(대소문자 무관, 여러 개) → ["#N", ...]
 def md_depends: [match("\\b(?:depends\\s+on|blocked\\s+by)\\s+#([0-9]+)\\b"; "gi") | "#" + .captures[0].string] | uniq_keep;
-# Markdown 본문의 "수용 기준"·"Acceptance (Criteria)" 절(# ~ ###) 글머리·번호 목록 항목. 체크박스 표시는 뗀다.
+# Markdown 본문의 수용 기준 절(# ~ ###) 글머리·번호 목록 항목. 체크박스 표시는 뗀다.
+# 1순위 제목의 첫 절을 읽고, 1순위 제목이 없을 때만 2순위("완료 기준")의 첫 절을 읽는다.
 def md_acceptance:
   (split("\n") | map(sub("\r$"; ""))) as $l
-  | ([range(0; $l | length) | select($l[.] | test("^#{1,3}\\s*(수용 기준|acceptance( criteria)?)\\s*:?\\s*$"; "i"))] | first) as $s
+  | ([$l | to_entries[] | {i: .key, r: ([.value | capture("^#{1,3}\\s*(?<t>.*?)\\s*$") | .t | acc_rank] | first)} | select(.r != null)]
+      | sort_by([.r, .i]) | first | .i) as $s
   | if $s == null then [] else
       reduce $l[($s + 1):][] as $x ({stop: false, items: []};
         if .stop then .
@@ -129,9 +135,17 @@ def adf_text:
 def adf_acceptance:
   if type == "string" then md_acceptance
   elif type == "object" then
-    [.. | objects | select(.type == "taskItem") | adf_text | strip]
-    + (reduce (.content // [])[] as $n ({on: false, items: []};
-        if $n.type == "heading" then .on = ($n | adf_text | strip | acc_title)
+    def rank: adf_text | strip | acc_rank;
+    (.content // []) as $all
+    # 1순위 제목이 있으면 "완료 기준" 절은 taskItem까지 통째로 뺀다.
+    | (if any($all[]; .type == "heading" and rank == 1) then
+        reduce $all[] as $n ({skip: false, keep: []};
+          (if $n.type == "heading" then .skip = ($n | rank == 2) else . end)
+          | if .skip then . else .keep += [$n] end) | .keep
+      else $all end) as $c
+    | [$c | .. | objects | select(.type == "taskItem") | adf_text | strip]
+    + (reduce $c[] as $n ({on: false, items: []};
+        if $n.type == "heading" then .on = ($n | rank != null)
         elif .on and ($n.type == "bulletList" or $n.type == "orderedList") then .items += [$n.content[]? | adf_text | strip]
         else . end) | .items)
   else [] end;
@@ -145,13 +159,18 @@ def gh_issue: {
   type: (if any((.labels // [])[]; .name == "bug") then "bug-fix" else "feature" end),
   labels: [(.labels // [])[] | .name], acceptance: ((.body // "") | md_acceptance), author: (.author.login // ""), author_id: (.author.login // ""),
   created: (.createdAt | zulu), updated: (.updatedAt | zulu), depends_on: ((.body // "") | md_depends)};
-def jira_issue($base; $af):
-  .fields as $f | ($f.description // null) as $d | {
+# $af(acceptance_field)가 있으면 그 필드만, 없으면 $names(키→표시 이름)의 이름이 수용 기준 제목인 필드를 읽는다(1순위에 항목이 없으면 2순위).
+def jira_issue($base; $af; $names):
+  .fields as $f | ($f.description // null) as $d
+  | def named($r): [$names | to_entries[] | select((.value | tostring | strip | acc_rank) == $r) | $f[.key] | field_items[] | select(length > 0)];
+  {
   id: .key, source: "jira", url: ($base + "/browse/" + .key), title: ($f.summary // ""),
   body: ($d | adf_text | sub("\\s+$"; "")),
   type: (if (($f.issuetype.name // "") | ascii_downcase) == "bug" then "bug-fix" else "feature" end),
   labels: ($f.labels // []),
-  acceptance: (($d | adf_acceptance) + (if $af == "" then [] else ($f[$af] | field_items) end) | map(select(length > 0)) | uniq_keep),
+  acceptance: (($d | adf_acceptance)
+    + (if $af != "" then ($f[$af] | field_items) else named(1) as $p | if ($p | length) > 0 then $p else named(2) end end)
+    | map(select(length > 0)) | uniq_keep),
   author: ($f.reporter.displayName // $f.reporter.accountId // ""), author_id: ($f.reporter.accountId // ""),
   created: ($f.created | zulu), updated: ($f.updated | zulu),
   depends_on: ([($f.issuelinks // [])[]? | select((.type.inward // "") == "is blocked by") | (.inwardIssue.key // empty) | tostring] | uniq_keep)};
@@ -638,9 +657,11 @@ jira_json() { # $1=METHOD $2=URL [$3=body] → JSON 객체 응답
 }
 
 jira_fetch() {
-  local raw=""
-  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID")"
-  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" "$JQ_LIB"' jira_issue($base; $af)' <<<"$raw" || die "Jira 응답을 읽지 못했습니다" 3
+  local raw="" expand=""
+  # acceptance_field가 없으면 필드를 표시 이름으로 찾으려고 names를 함께 받는다.
+  [[ -n "$JIRA_AF" ]] || expand="?expand=names"
+  raw="$(jira_json GET "$JIRA_BASE/rest/api/3/issue/$REF_ID$expand")"
+  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" "$JQ_LIB"' jira_issue($base; $af; .names // {})' <<<"$raw" || die "Jira 응답을 읽지 못했습니다" 3
 }
 
 jira_status() {
@@ -651,13 +672,23 @@ jira_status() {
 }
 
 jira_candidates() {
-  local jql="" from="" query="" fields="" body="" resp="" all="[]" token="" page=0
+  local jql="" from="" query="" fields="" body="" resp="" all="[]" token="" page=0 names="{}" failed=""
   jql="$(cfg jql)"
   [[ -n "$jql" ]] || die "Jira candidates에는 issue_source.jql(검색 범위)이 필요합니다" 4
   # JQL 날짜는 Jira 사용자 시간대로 읽힌다. 어느 시간대여도 놓치지 않게 12시간 앞당겨 검색하고, 정확한 경계는 created·updated로 다시 거른다.
   from="$(jq -rn --argjson e "$((SINCE_EPOCH - 43200))" '$e | strftime("%Y-%m-%d %H:%M")')"
   query="($jql) AND $BY >= \"$from\" ORDER BY $BY ASC"
-  fields="$(jq -cn --arg af "$JIRA_AF" '["summary","description","labels","issuetype","reporter","created","updated","status","issuelinks"] + (if $af == "" then [] else [$af] end)')"
+  # 검색 응답에는 names가 없어 필드 목록(배열)을 한 번 읽어 수용 기준 이름의 필드만 추린다.
+  if [[ -z "$JIRA_AF" ]]; then
+    failed="Jira 필드 목록을 읽지 못했습니다(issue_source.acceptance_field를 설정하면 이 조회를 건너뜁니다)"
+    resp="$(http GET "$JIRA_BASE/rest/api/3/field")" || die "$failed" 3
+    # shellcheck disable=SC2016  # jq 변수
+    names="$(jq -ce "$JQ_LIB"' if type == "array" then
+        [.[] | select((.name // "" | tostring | strip | acc_rank) != null) | {key: (.id | tostring), value: (.name | tostring)}] | from_entries
+      else empty end' <<<"$resp" 2>/dev/null)" || die "$failed" 3
+  fi
+  fields="$(jq -cn --arg af "$JIRA_AF" --argjson names "$names" '["summary","description","labels","issuetype","reporter","created","updated","status","issuelinks"]
+    + (if $af == "" then [] else [$af] end) + ($names | keys)')"
   while :; do
     # shellcheck disable=SC2016  # jq 변수
     body="$(jq -cn --arg q "$query" --argjson f "$fields" --arg t "$token" \
@@ -669,8 +700,8 @@ jira_candidates() {
     if [[ -z "$token" || "$page" -ge 50 ]]; then break; fi
   done
   # shellcheck disable=SC2016  # jq 변수
-  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" --argjson since "$SINCE_EPOCH" --arg by "$BY" "$JQ_LIB"'
-    [.[] | select(since_ok($since; .fields[$by] // ""))] | sort_by(.fields[$by] | iso_epoch) | map(jira_issue($base; $af))' <<<"$all"
+  jq -c --arg base "$JIRA_BASE" --arg af "$JIRA_AF" --argjson names "$names" --argjson since "$SINCE_EPOCH" --arg by "$BY" "$JQ_LIB"'
+    [.[] | select(since_ok($since; .fields[$by] // ""))] | sort_by(.fields[$by] | iso_epoch) | map(jira_issue($base; $af; $names))' <<<"$all"
 }
 
 jira_put_labels() { # $1=대상 라벨 $2=뗄 라벨 JSON 배열

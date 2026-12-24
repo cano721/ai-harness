@@ -140,6 +140,29 @@ assert_eq 2 "$(grep -c '^21	' "$IA_STUB/comments.log")" "comment-driven update d
 assert_eq 0 "$(ia_starts)" "still no runner without criteria"
 pass "issue-auto asks for acceptance criteria once"
 
+# A7b. 기준 요청 코멘트는 인식하는 제목 네 개를 모두 알려 준다 — 작성자가 어떤 제목을 쓸 수 있는지 알게 (#1338)
+ia_reset
+ia_issue 21 alice "" "본문만"
+ia run >/dev/null 2>&1
+assert_eq '["harness:needs-info"]' "$(ia_labels 21)" "needs-info label without either section"
+guide="$(cat "$IA_STUB/comments-full.log")"
+guide="${guide//수용 기준이 없/}" # 사유 문장이 아니라 제목 안내에 있어야 한다
+assert_contains "$guide" "완료 기준" "criteria request names the done-criteria heading"
+assert_contains "$guide" "수용 기준" "criteria request names the Korean acceptance heading"
+assert_contains "$guide" "Acceptance Criteria" "criteria request names Acceptance Criteria"
+assert_contains "${guide//Acceptance Criteria/}" "Acceptance" "criteria request names Acceptance on its own"
+pass "issue-auto criteria request lists every heading (#1338)"
+
+# A7c. `## 완료 기준` 이슈는 기준이 있는 것이므로 needs-info 없이 러너를 한 번 시작한다 (#1338)
+ia_reset
+ia_issue 21 alice "" $'## 완료 기준\n\n- 동작한다'
+ia run >/dev/null 2>&1
+ia run >/dev/null 2>&1
+assert_eq 1 "$(ia_starts)" "done-criteria issue starts the runner once"
+[[ "$(ia_labels 21)" != *needs-info* ]] || fail "done-criteria issue was marked needs-info"
+[[ "$(cat "$IA_STUB/comments-full.log" 2>/dev/null)" != *"수용 기준이 없"* ]] || fail "done-criteria issue got a criteria request"
+pass "issue-auto starts a done-criteria issue (#1338)"
+
 # A8. 전이 queued → working → pr-open → needs-review → (PR MERGED) done, 매 단계 harness: 상태 라벨은 정확히 하나.
 ia_reset
 ia_issue 31 alice "" "$ACC"
