@@ -21,11 +21,20 @@ TMP = os.path.realpath(tempfile.mkdtemp(prefix="sc-test-"))
 HOME = os.path.join(TMP, "home")
 DATA = os.path.join(TMP, "data")
 WORK = os.path.join(TMP, "work")
-for d in (HOME, DATA, WORK):
+BIN = os.path.join(TMP, "bin")
+for d in (HOME, DATA, WORK, BIN):
     os.makedirs(d)
+# 개발 PC 의 실제 gh·Orca 를 부르지 않게 늘 실패하는 가짜를 PATH 앞에 둔다(PR 확인 불가 → git 추정, git 으로 삭제)
+for tool in ("gh", "orca", "orca-ide"):
+    with open(os.path.join(BIN, tool), "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(os.path.join(BIN, tool), 0o755)
+for key in ("ORCA_CLI_COMMAND", "ORCA_DEV_REPO_ROOT", "ATLASSIAN_USER", "BITBUCKET_API_TOKEN"):
+    os.environ.pop(key, None)
 # 윈도우의 expanduser 는 HOME 이 아니라 USERPROFILE 을 본다
 os.environ.update({"HOME": HOME, "USERPROFILE": HOME, "HM_DATA_DIR": DATA, "GIT_CONFIG_GLOBAL": os.path.join(TMP, "gitconfig"),
-                   "GIT_CONFIG_NOSYSTEM": "1"})
+                   "GIT_CONFIG_NOSYSTEM": "1", "PATH": BIN + os.pathsep + os.environ["PATH"],
+                   "HARNESS_CLAUDE_SETTINGS": os.path.join(TMP, "claude-settings.json")})
 os.environ.pop("CLAUDE_CONFIG_DIR", None)
 with open(os.environ["GIT_CONFIG_GLOBAL"], "w") as f:
     f.write("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
@@ -154,7 +163,7 @@ class WorktreeJudgement(unittest.TestCase):
 
     def test_failed_conditions_are_named(self):
         self.assertEqual(self.cands[self.dirty]["level"], "manual")
-        self.assertIn("못 넘은 조건: 변경 1개", self.cands[self.dirty]["reason"])
+        self.assertIn("못 넘은 조건: 커밋 안 한 변경 1개", self.cands[self.dirty]["reason"])
         self.assertIn("원격에 없는 커밋 1개", self.cands[self.unpushed]["reason"])
         reason = self.cands[self.precious]["reason"]
         self.assertIn("무시된 로컬 파일", reason)
@@ -186,12 +195,12 @@ class WorktreeJudgement(unittest.TestCase):
             C.cwd_paths = saved
         self.assertEqual(c["level"], "manual")
         self.assertIn("작업 폴더 조회 실패", c["reason"])
-        saved = C.git_ok
-        C.git_ok = lambda path, *a: (False, "") if a[0] == "status" else saved(path, *a)
+        saved = C.safety.git
+        C.safety.git = lambda path, *a: (None, "") if a[0] == "status" else saved(path, *a)
         try:
             c = by_path(C.worktree_candidates(config()))[self.clean]
         finally:
-            C.git_ok = saved
+            C.safety.git = saved
         self.assertEqual(c["level"], "manual")
         self.assertIn("git 상태 조회 실패", c["reason"])
 
@@ -208,11 +217,9 @@ class WorktreeJudgement(unittest.TestCase):
             self.assertEqual(c["level"], "manual", (d, c["reason"]))
 
     def test_regen_extra_config(self):
-        C.REGEN_EXTRA = C.pattern([r"(^|/)notes/"])
-        try:
-            self.assertEqual(C.precious_ignored(self.precious), [".env.local"])
-        finally:
-            C.REGEN_EXTRA = None
+        c = by_path(C.worktree_candidates(config(regen_extra=[r"(^|/)notes/"])))[self.precious]
+        self.assertIn(".env.local", c["reason"])
+        self.assertNotIn("notes/", c["reason"])
 
     def test_locked_worktree_is_kept(self):
         c = self.cands[self.locked]
@@ -551,14 +558,15 @@ class CachePathGuard(unittest.TestCase):
 class GitTooOld(unittest.TestCase):
     def test_squash_check_is_skipped_with_one_warning(self):
         warned = []
-        C._WRITE_TREE = None
+        W = C.safety
+        settings, saved = W.settings_from(config()), W.run
+        W._WRITE_TREE = None
+        W.run = lambda args, **k: (0, "git version 2.30.1\n" if args[:2] == ["git", "--version"] else "", "")
         try:
-            with Stub(run=lambda args, timeout=60: "git version 2.30.1\n" if args[:2] == ["git", "--version"] else "",
-                      warn=warned.append):
-                self.assertEqual(C.landed_on(TMP, "feat/x", config()), "")
-                self.assertEqual(C.landed_on(TMP, "feat/y", config()), "")
+            self.assertEqual(W.landed_on(TMP, "feat/x", settings, warned.append), "")
+            self.assertEqual(W.landed_on(TMP, "feat/y", settings, warned.append), "")
         finally:
-            C._WRITE_TREE = None
+            W.run, W._WRITE_TREE = saved, None
         self.assertEqual(len(warned), 1)
         self.assertIn("2.38", warned[0])
 

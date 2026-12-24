@@ -420,6 +420,76 @@ assert_eq "1|$IM_SUM" "$rc|$(im_cksum)" "retry waits briefly for the tick lock a
 assert_contains "$(cat "$TEST_TMP/im-retry.err")" "회차가 도는 중" "the lock error says a tick is running"
 pass "#1223: retry rejects bad keys and respects the tick lock"
 
+# #1309 R7·R8: 모니터링 실행만 러너에 리뷰어 env를 넘기고, 실행이 PR을 남기면 시그니처에 지정 결과를 기록한다. 실제 러너처럼 hook이 PR을 시그니처에 연결한다.
+im_rv_mode() { # $1=PR 번호 [$2=PR 도구가 남길 결과 JSON]
+  local h='printf "%s|%s\n" "${HM_PR_REVIEWERS-unset}" "${HM_PR_REVIEWERS_RESULT:+file}" >>"$IA_STUB/reviewers-env.log"'
+  h+="; [[ -z \"\${HM_AUTOFIX_AUTO:-}\" ]] || bash \"\$HM_PLUGIN_ROOT/scripts/autofix-auto.sh\" queue link --project acme --signature sentry:101 --pr https://github.com/acme/svc/pull/$1 >/dev/null"
+  [[ -z "${2:-}" ]] || h+="; printf '%s' '$2' >\"\$HM_PR_REVIEWERS_RESULT\""
+  ia_mode "$(jq -cn --arg p "https://github.com/acme/svc/pull/$1" --arg h "$h" '{exit:0, status:"done", pr:$p, hook:$h}')"
+}
+im_rv() { HARNESS_METRICS_DIR="$IA_DATA" bash "$ROOT/scripts/autofix-auto.sh" status --project acme | jq -r 'select(.signature == "sentry:101") | .reviewers | "\(.status)|\(.requested | tojson)|\(.reason)"'; }
+jq '.autofix = {reviewers:["team-default"]}' "$IA_REPO/.ai-harness/harness.json" >"$TEST_TMP/im-m" && cp "$TEST_TMP/im-m" "$IA_REPO/.ai-harness/harness.json"
+im_commit_runner "$IA_RUNNER" 1
+im_reset; rm -f "$IA_STUB/reviewers-env.log"
+im_conf 'HM_AUTOFIX_REVIEWERS_REPOS="acme=alice|acme/core"'
+im_rv_mode 31 '{"status":"requested","requested":["alice","acme/core"],"reason":null}'
+im run >/dev/null 2>&1
+assert_eq "alice,acme/core|file" "$(cat "$IA_STUB/reviewers-env.log")" "R7: the runner gets the personal reviewers"
+assert_eq 'requested|["alice","acme/core"]|null' "$(im_rv)" "R7: status shows the requested reviewers"
+assert_eq "0" "$(find "$IA_DATA/issue-auto/pending" -name 'reviewers-*' | wc -l | tr -d ' ')" "R7: the result file is removed"
+im_reset; rm -f "$IA_STUB/reviewers-env.log"
+im_rv_mode 32
+im run >/dev/null 2>&1
+assert_eq "team-default|file" "$(cat "$IA_STUB/reviewers-env.log")" "R7: the manifest applies without a personal entry"
+assert_eq 'failed|[]|existing_pr' "$(im_rv)" "a reused PR has no reviewer request"
+pass "#1309 R7: a monitor run passes reviewers to the runner and records the result"
+
+im_reset; rm -f "$IA_STUB/reviewers-env.log"
+im_rv_mode 33 '{"status":"failed","requested":[],"reason":"HTTP 400: not a member"}'
+im run >/dev/null 2>&1
+assert_eq "needs-review|pr_open|failed|[]|HTTP 400: not a member" "$(im_rec 101 .status)|$(im_sig 101 .status)|$(im_rv)" "R8: a failed request keeps the PR and its reason"
+git -C "$IA_REPO" show HEAD~1:.ai-harness/harness.json >"$IA_REPO/.ai-harness/harness.json"
+im_commit_runner "$IA_RUNNER" 1
+im_reset; rm -f "$IA_STUB/reviewers-env.log"
+ia_issue 7 alice "" "$ACC"
+im_rv_mode 34
+im run >/dev/null 2>&1
+assert_eq "unset|" "$(sort -u "$IA_STUB/reviewers-env.log")" "R8: tracker runs and unconfigured repositories get no reviewer env"
+assert_eq "2" "$(wc -l <"$IA_STUB/reviewers-env.log" | tr -d ' ')" "both runs ran"
+assert_eq "pr_open|none|[]|not_configured" "$(im_sig 101 .status)|$(im_rv)" "R8: no setting is recorded as none"
+im_reset; rm -f "$IA_STUB/reviewers-env.log"
+im_conf 'HM_AUTOFIX_REVIEWERS_REPOS="acme=alice"'
+ia_issue 7 alice "" "$ACC"
+im_rv_mode 35
+im run >/dev/null 2>&1
+assert_eq "alice|file unset|" "$(sort "$IA_STUB/reviewers-env.log" | paste -sd ' ' -)" "R8: with a setting only the monitor run gets the env"
+pass "#1309 R8: reviewer problems never change the run result"
+
+# #1347: worker가 죽어도 결과를 인수한 회차가 리뷰어 지정 결과를 시그니처에 남기고 결과 파일을 지운다.
+im_reset; rm -f "${IA_STUB:?}/reviewers-env.log" "${IA_STUB:?}"/hold-* "${IA_STUB:?}"/release*
+im_conf 'HM_AUTOFIX_REVIEWERS_REPOS="acme=alice"'
+im_rv_mode 36 '{"status":"requested","requested":["alice"],"reason":null}'
+ia_mode "$(jq -c '. + {hold:true}' "$IA_STUB/runner-mode.json")"
+IA_FOREGROUND=0 im run >/dev/null 2>&1
+im_wait() { local _; for _ in $(seq 1 900); do "$@" && return 0; sleep 0.1; done; touch "$IA_STUB/release"; fail "timed out waiting: $*"; }
+im_held() { [[ -f "$IA_STUB/hold-monitor:sentry:101" && "$(im_rec 101 .run_id)" != null ]]; }
+im_dead() { ! kill -0 "$1" 2>/dev/null; }
+im_wait im_held
+IM_W="$(im_rec 101 .worker_pid)"
+read -r IM_R IM_S <"$IA_STUB/hold-monitor:sentry:101"
+[[ "$(ps -o args= -p "$IM_W")" == *"$ROOT/scripts/issue-auto.sh worker acme#monitor:sentry:101"* ]] || { touch "$IA_STUB/release"; fail "pid $IM_W is not the monitor worker"; }
+kill -KILL "$IM_W"
+im_wait im_dead "$IM_W"
+touch "$IA_STUB/release"
+im_wait im_dead "$IM_R"
+im_wait im_dead "$IM_S"
+im run >/dev/null 2>&1
+assert_eq 'needs-review|requested|["alice"]|null' "$(im_rec 101 .status)|$(im_rv)" "the adopting worker records the reviewer result"
+assert_eq "1" "$(wc -l <"$IA_STUB/reviewers-env.log" | tr -d ' ')" "the adopting worker starts no second runner"
+assert_eq "0" "$(find "$IA_DATA/issue-auto/pending" -name 'reviewers-*' | wc -l | tr -d ' ')" "the adopted result file is removed"
+rm -f "${IA_STUB:?}"/hold-* "${IA_STUB:?}"/release*
+pass "#1347: an adopted monitor run keeps its reviewer result"
+
 # AC-guard·needs_runner: 러너가 --guard를 모르면 runner_no_guard로 failed(러너 호출 없음), 러너나 bug-fix 그래프가 없으면 needs_runner만 남긴다.
 im_commit_runner "$IM_OLD_RUNNER" 1
 im_reset

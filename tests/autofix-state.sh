@@ -432,4 +432,45 @@ assert_eq "unlinked" "$(afc_reason)" "a duplicate of a declined fix becomes a ca
 printf '%s\n' "$AFC_SAVED" >"$AF_DATA/autofix/p-af-svc/state.json"
 pass "#1206 candidates hold a duplicate while its target is in progress and release it otherwise"
 
+# #1309 R10–R13: verify는 열린 PR의 리뷰 여부를 달라질 때만 남기고, status가 지연을 계산한다.
+af_state '.signatures = {"sentry:101": {status:"pr_open", title:"t", pr:"https://github.com/acme/svc/pull/1", attempts:1}}'
+rv_open() { af_state ".signatures[\"sentry:101\"].pr_opened_at = ((now - $1 * 86400 - 60) | todate)"; }
+rv_view() { af_sig '"\(.pr_reviewed)|\(.review_wait_days)|\(.review_overdue)"'; }
+rv_open 4
+jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
+af_auto verify --project af-svc
+assert_eq "null|null|false" "$(rv_view)" "R11: a PR nobody has checked yet is not overdue"
+assert_eq "false" "$(jq '.signatures["sentry:101"] | has("review")' "$AF_DATA/autofix/p-af-svc/state.json")" "a status without reviews writes nothing"
+jq -n '{state:"open", reviews:0}' >"$AF_STUB/pr-state.json"
+af_auto verify --project af-svc
+assert_eq "false|4|true" "$(rv_view)" "R10: four days without a review is overdue"
+RV_U="$(af_sig .updated_at)"
+sleep 1 # updated_at이 초 단위라 차이를 볼 수 있는 최소 대기
+af_auto verify --project af-svc
+assert_eq "$RV_U" "$(af_sig .updated_at)" "R12: the same answer keeps updated_at"
+rv_open 2; assert_eq "false|2|false" "$(rv_view)" "R11: two days is not overdue"
+rv_open 3; assert_eq "false|3|true" "$(rv_view)" "three full days reach the default limit"
+assert_eq "false" "$(HM_AUTOFIX_REVIEW_STALE_DAYS=0 af_sig .review_overdue)" "R11: 0 days turns it off"
+jq -n '{state:"open", reviews:1}' >"$AF_STUB/pr-state.json"
+af_auto verify --project af-svc
+assert_eq "true|null|false" "$(rv_view)" "R11: a reviewed PR is not overdue"
+# R13: 새 PR로 바뀌면 옛 PR의 기록은 보이지 않는다.
+af_state '.signatures["sentry:101"] += {reviewers:{pr:"https://github.com/acme/svc/pull/1", status:"none", requested:[], reason:"not_configured"}}'
+assert_eq "none" "$(af_sig .reviewers.status)" "the record of the current PR is shown"
+af_state '.signatures["sentry:101"].pr = "https://github.com/acme/svc/pull/2"'
+assert_eq "null|null" "$(af_sig '"\(.reviewers)|\(.pr_reviewed)"')" "R13: records of the previous PR are hidden"
+af_state '.signatures["sentry:101"] += {status:"verifying", review:{pr:"https://github.com/acme/svc/pull/2", reviewed:false}}'
+assert_eq "null|false" "$(af_sig '"\(.review_wait_days)|\(.review_overdue)"')" "R11: a merged PR is not overdue"
+pass "#1309 R10–R13: status reports overdue reviews of the current open PR only"
+
+# #1309 해석: 개인 설정이 manifest보다 앞서고, 틀린 항목은 빼고 알린다. 개인 항목이 비어 있으면 그 저장소는 지정하지 않는다.
+rv_resolve() { HM_AUTOFIX_REVIEWERS_REPOS="$1" af_auto queue reviewers --project af-svc --root "$AF_REPO" | jq -c .; }
+assert_eq '{"reviewers":[],"dropped":[],"source":"none"}' "$(rv_resolve '')" "no reviewers configured"
+jq '.autofix = {reviewers:["alice", "-x", 3]}' "$AF_REPO/.ai-harness/harness.json" >"$AF_STUB/m" && mv "$AF_STUB/m" "$AF_REPO/.ai-harness/harness.json"
+git -C "$AF_REPO" commit -qam reviewers && git -C "$AF_REPO" push -q origin HEAD:develop 2>/dev/null; git -C "$AF_REPO" fetch -q origin
+assert_eq '{"reviewers":["alice"],"dropped":["-x","3"],"source":"manifest"}' "$(rv_resolve 'other=bob')" "the base branch manifest is used without a personal entry"
+assert_eq '{"reviewers":["bob","{u-1}"],"dropped":["a b"],"source":"personal"}' "$(rv_resolve 'other=x,af-svc=bob|{u-1}|bob|a b')" "the personal entry wins"
+assert_eq '{"reviewers":[],"dropped":[],"source":"personal"}' "$(rv_resolve 'af-svc=')" "an empty personal entry turns reviewers off"
+pass "#1309: reviewers come from the personal setting first, then the base branch manifest"
+
 finish_tests

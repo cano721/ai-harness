@@ -11,6 +11,9 @@ init
 automation-merge
 automation-merge-retry
 board-agenda
+workflow-review-notes-followups
+workflow-review-notes
+workflow-review-notes-comment
 design-landing-measure-bad
 board-autofix
 automation-guards
@@ -118,6 +121,7 @@ workflow-polish-layout-sibling
 workflow-release-deploy
 workflow-merge-conditions
 workflow-merge-tci-watch
+workflow-node-encoding
 design-landing-refs
 workflow-publish-ui
 workflow-ui-accept

@@ -216,8 +216,8 @@ assert_contains "$(wait_delegation --done "$WD/final.md" --terminal "$WD_HANDLE"
 rm -f "$WD/close_noop" "$WD/closed"
 assert_contains "$(wait_delegation --done "$WD/final.md" --close)" "exit=2" "--close needs the member terminal"
 WD_INIT="$(<"$ROOT/skills/harness-init/SKILL.md")"
-assert_contains "$WD_INIT" 'wait-delegation.sh --done <완료 파일> --terminal <멤버 터미널 전체 handle> --close' "workspace delegation waits with --close"
-assert_contains "$WD_INIT" "③이 끝난 멤버 탭을 닫지 않음" "sync flags a workspace that does not close finished member tabs"
+assert_contains "$(<"$ROOT/skills/harness-init/references/delegation.md")" 'wait-delegation.sh --done <완료 파일> --terminal <멤버 터미널 전체 handle> --close' "workspace delegation waits with --close"
+assert_contains "$WD_INIT" "끝난 멤버 탭을 닫지 않음" "sync flags a workspace that does not close finished member tabs"
 pass "delegation wait closes a finished member tab"
 
 # 정기 작업은 OS 스케줄러 없이 에이전트 hook이 깨운다. LLM 단계는 사용자가 쉴 때만, 한도 직후엔 쉰다.
