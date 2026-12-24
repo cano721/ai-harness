@@ -22,6 +22,7 @@ import urllib.request
 API = "https://api.bitbucket.org/2.0/repositories"
 SLUG = re.compile(r"[\w-][\w.-]*", re.A)
 ITEM = re.compile(r"\s*(?:[-*]|(\d+)[.)])\s+(.+)")
+FENCE = re.compile(r"\s*(`{3,}|~{3,})(.*)")  # 코드 블록 울타리. 한 줄 안에서 닫히는 ```코드```는 울타리가 아니다
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -36,16 +37,22 @@ OPENER = urllib.request.build_opener(NoRedirect)
 
 def markdown(text):
     """입력한 줄바꿈이 그대로 보이는 Markdown으로 바꾼다. 코드 블록 안은 건드리지 않는다."""
-    out, code = [], False
+    out, code, closed = [], "", False  # code: 열린 코드 블록의 울타리, closed: 바로 앞 줄이 닫는 울타리
     for ln in text.strip().replace("\r\n", "\n").split("\n"):
-        fence = ln.lstrip().startswith("```")
-        if out and out[-1].strip() and ln.strip() and not code:
-            if fence or bool(ITEM.fullmatch(ln)) != bool(ITEM.fullmatch(out[-1])) or out[-1].lstrip().startswith("```"):
+        m = FENCE.fullmatch(ln)
+        if code:
+            closed = bool(m and m[1][0] == code[0] and len(m[1]) >= len(code) and not m[2].strip())
+            code = "" if closed else code
+            out.append(ln)
+            continue
+        code = m[1] if m and not (m[1][0] == "`" and "`" in m[2]) else ""
+        if out and out[-1].strip() and ln.strip():
+            if code or closed or bool(ITEM.fullmatch(ln)) != bool(ITEM.fullmatch(out[-1])):
                 out.append("")
             elif not ITEM.fullmatch(ln):
                 out[-1] = out[-1].rstrip() + "  "
+        closed = False
         out.append(ln)
-        code ^= fence
     return "\n".join(out)
 
 

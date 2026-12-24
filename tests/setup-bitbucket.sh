@@ -16,7 +16,8 @@ conf="$(cat)"
 printf '%s\n' "$*" >>"${0%/*}/argv.log"
 case "$conf" in *bad-token*) printf 'HTTP 401\n' >&2; exit 1 ;; esac
 case "$1" in
-  */repositories/acme\?*) printf '{"values":[{"slug":"web","mainbranch":{"name":"develop"},"workspace":{"slug":"acme","name":"Acme"}},{"slug":"empty","mainbranch":null,"workspace":{"slug":"acme"}}]}' ;;
+  */repositories/acme\?*role=member*) printf '{"values":[{"slug":"web","mainbranch":{"name":"develop"},"workspace":{"slug":"acme","name":"Acme"}},{"slug":"empty","mainbranch":null,"workspace":{"slug":"acme"}}]}' ;;
+  */repositories/noscope\?*) printf 'HTTP 403\n' >&2; exit 1 ;;
   */repositories/hidden\?*) printf '{"values":[]}' ;;
   *) printf 'HTTP 404\n' >&2; exit 1 ;;
 esac
@@ -35,6 +36,8 @@ if grep -q 'good-token' "$SETUP_T/argv.log"; then fail "bitbucket token leaked i
 assert_eq "web:develop empty:null" "$(setup_cmd detect bitbucket | jq -r '[.repos[] | "\(.slug):\(.main)"] | join(" ")')" "bitbucket detect lists repositories with the main branch"
 setup_cmd set --tool claude BITBUCKET_WORKSPACE hidden >/dev/null
 assert_eq "false no repositories" "$(bb_check '"\(.ok) \(.error)"')" "an empty 200 list is not a working connection"
+setup_cmd set --tool claude BITBUCKET_WORKSPACE noscope >/dev/null
+assert_contains "$(bb_check .hint)" "read:repository:bitbucket" "bitbucket 403 names the scopes"
 setup_cmd set --tool claude BITBUCKET_WORKSPACE nope >/dev/null
 assert_contains "$(bb_check .hint)" "BITBUCKET_WORKSPACE" "bitbucket 404 points at the workspace"
 setup_cmd set --tool claude BITBUCKET_WORKSPACE acme >/dev/null
@@ -54,7 +57,7 @@ assert_contains "$(cat "$SETUP_T/data/skills/bitbucket.md")" "- 내 규칙" "per
 pass "setup bitbucket: connection check, repository detection, team rules (#1362)"
 
 python3 -I -B - "$ROOT/catalog/bitbucket/scripts/comment.py" <<'PY' || fail "bitbucket comment.py"
-import contextlib, http.client, importlib.util, io, json, os, sys, urllib.error
+import base64, contextlib, http.client, importlib.util, io, json, os, sys, urllib.error
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location("comment", sys.argv[1])
@@ -84,6 +87,9 @@ def eq(want, got):
 eq("부탁\n\n- 하나\n- 둘\n\n감사합니다", c.markdown("부탁\n- 하나\n- 둘\n감사합니다"))
 eq("첫 줄  \n둘째 줄", c.markdown("첫 줄\n둘째 줄"))
 eq("보기\n\n```\na\n- b\n```\n\n끝", c.markdown("보기\n```\na\n- b\n```\n끝"))
+eq("```npm test``` 실행\n\n- 가\n- 나", c.markdown("```npm test``` 실행\n- 가\n- 나"))
+eq("~~~\na\n- b\nc\n~~~\n\n끝", c.markdown("~~~\na\n- b\nc\n~~~\n끝"))
+eq("````\na\n```\n- b\n````\n\n끝\n\n- z", c.markdown("````\na\n```\n- b\n````\n끝\n- z"))
 eq("가\n\n1. 나", c.markdown("가\r\n\r\n1. 나"))
 
 rc, sent, out = run("web", "7")
@@ -91,6 +97,12 @@ req = sent.call_args[0][0]
 eq((0, 1, "POST", "https://api.bitbucket.org/2.0/repositories/acme/web/pullrequests/7/comments"), (rc, sent.call_count, req.method, req.full_url))
 eq({"content": {"raw": "부탁드립니다.\n\n- 하나\n- 둘"}}, json.loads(req.data))
 assert "https://example.com/1" in out
+eq("Basic " + base64.b64encode(b"me@acme.test:tok-secret").decode(), req.get_header("Authorization"))
+assert sent.call_args.kwargs["timeout"] > 0
+# redirect를 따라가면 인증 헤더가 다른 주소로 간다
+handler = [h for h in c.OPENER.handlers if isinstance(h, c.urllib.request.HTTPRedirectHandler)]
+eq([c.NoRedirect], [type(h) for h in handler])
+eq(None, handler[0].redirect_request(req, None, 302, "x", {}, "https://example.com/"))
 _, sent, _ = run("web", "7", "--path", "a.py", "--line", "3")
 eq({"path": "a.py", "to": 3}, json.loads(sent.call_args[0][0].data)["inline"])
 
@@ -110,5 +122,20 @@ for want, kw in ((1, {"err": http_error(403)}), (1, {"err": http_error(302)}), (
     rc, sent, _ = run("web", "7", **kw)
     eq((want, 1), (rc, sent.call_count))
 PY
+# SKILL.md의 bb 함수: 문서 그대로 bash와 zsh에서 돈다(zsh의 path는 PATH에 묶여 있다). 자격 증명은 인자가 아니라 stdin으로만 간다.
+BB_BIN="$SETUP_T/bin"
+mkdir -p "$BB_BIN"
+cat >"$BB_BIN/curl" <<'STUB'
+#!/usr/bin/env bash
+printf 'args=%s|stdin=%s' "$*" "$(cat)"
+STUB
+chmod +x "$BB_BIN/curl"
+awk '/^```bash$/ {on = 1; next} /^```$/ {if (on) exit} on' "$ROOT/catalog/bitbucket/SKILL.md" >"$SETUP_T/bb.sh"
+printf '\nbb GET "/web/pullrequests/7" -L\n' >>"$SETUP_T/bb.sh"
+for sh in bash zsh; do
+  command -v "$sh" >/dev/null || continue
+  assert_eq 'args=-sS --fail-with-body -K - -X GET https://api.bitbucket.org/2.0/repositories/acme/web/pullrequests/7 -L|stdin=user = "me@acme.test:tok"' \
+    "$(PATH="$BB_BIN:$PATH" BITBUCKET_WORKSPACE=acme ATLASSIAN_USER=me@acme.test BITBUCKET_API_TOKEN=tok "$sh" "$SETUP_T/bb.sh")" "SKILL.md bb() works in $sh"
+done
 pass "bitbucket comment.py: keeps lists and line breaks, sends once, separates rejected from unknown (#1362)"
 finish_tests

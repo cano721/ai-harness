@@ -222,7 +222,7 @@ $ROOT/scripts/setup.sh team list
    ```bash
    $ROOT/scripts/setup.sh detect <name>
    ```
-   Jira는 스프린트·에픽 링크 필드 ID(이름이 아니라 타입으로 찾으므로 언어 설정과 무관)와 최근 프로젝트, 기본 프로젝트의 생성 가능한 이슈 타입과 계층(`issue_types`), 그 프로젝트 최근 이슈의 전환 목록(`transitions`)을 준다. 기본 프로젝트를 이미 정했으면 `detect jira --project <KEY>`로 그 프로젝트를 본다. Confluence는 스페이스, Datadog은 최근 24시간 에러가 많은 서비스, Sentry는 프로젝트 목록을 준다.
+   Jira는 스프린트·에픽 링크 필드 ID(이름이 아니라 타입으로 찾으므로 언어 설정과 무관)와 최근 프로젝트, 기본 프로젝트의 생성 가능한 이슈 타입과 계층(`issue_types`), 그 프로젝트 최근 이슈의 전환 목록(`transitions`)을 준다. 기본 프로젝트를 이미 정했으면 `detect jira --project <KEY>`로 그 프로젝트를 본다. Confluence는 스페이스, Bitbucket은 최근 저장소와 기본 브랜치(`repos`), Datadog은 최근 24시간 에러가 많은 서비스, Sentry는 프로젝트 목록을 준다.
 2. `profile.questions`를 순서대로 묻는다. `detect` 결과가 있는 질문은 선택지로 보여 준다(Jira 이슈 타입은 `issue_types`, 쓰지 않는 상태는 `transitions.list`에서 여러 개 고르게 한다). 필드 ID처럼 자동으로 확정되는 값은 묻지 않고 적는다. 모르는 항목은 비워 둔다.
 3. 같은 이름의 개인 스킬이 `foreign`으로 남아 있으면, 그 SKILL.md를 Read해 회사 전용 값(사이트 주소·필수 필드·커스텀 필드 ID·팀 관례)을 뽑아 초안으로 제안한다. 뽑은 필드 ID가 `detect` 결과와 다르면 `detect` 값을 쓰고 차이를 알린다.
 4. 사용자가 확인한 내용만 Write로 저장한다. 이미 파일이 있으면 Read해 바뀐 줄만 고친다 — 팀 블록(마커 사이)은 고치지 않는다(팀 규칙과 다르게 하고 싶은 값은 개인 블록에 적는다). 형식:

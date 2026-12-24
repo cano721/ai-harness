@@ -27,9 +27,9 @@ Bash 호출마다 상태가 이어지지 않으므로 아래 함수를 매 호�
 
 ```bash
 bb() { # bb <METHOD> </저장소 slug/...> [curl 인자...]
-  local method="$1" path="$2"; shift 2
+  local method="$1" api_path="$2"; shift 2 # zsh에서 path는 PATH라 쓰지 않는다
   printf 'user = "%s:%s"\n' "${ATLASSIAN_USER:-}" "${BITBUCKET_API_TOKEN:-}" \
-    | curl -sS --fail-with-body -K - -X "$method" "https://api.bitbucket.org/2.0/repositories/${BITBUCKET_WORKSPACE:?}$path" "$@"
+    | curl -sS --fail-with-body -K - -X "$method" "https://api.bitbucket.org/2.0/repositories/${BITBUCKET_WORKSPACE:?}$api_path" "$@"
 }
 ```
 
@@ -57,9 +57,18 @@ bb() { # bb <METHOD> </저장소 slug/...> [curl 인자...]
 
 4. **PR 생성** — 먼저 2번으로 같은 브랜치의 열린 PR이 있는지 본다. **있으면 만들지 않는다**: Bitbucket은 새 PR을 만드는 대신 기존 PR의 제목과 본문을 바꿀 수 있다.
    ```bash
-   bb POST /web/pullrequests -H 'Content-Type: application/json' --data-binary "$(jq -cn --arg t '제목' --arg d '본문' --arg s 'feat/login' --arg b 'develop' \
-     '{title:$t, description:$d, source:{branch:{name:$s}}, destination:{branch:{name:$b}}, reviewers:[]}')" | jq '{id, destination:.destination.branch.name, url:.links.html.href}'
+   pr="$(mktemp -d)"
+   cat >"$pr/title" <<'EOT'
+   제목
+   EOT
+   cat >"$pr/body" <<'EOT'
+   본문
+   EOT
+   jq -n --rawfile t "$pr/title" --rawfile d "$pr/body" --arg s 'feat/login' --arg b 'develop' \
+     '{title:($t | rtrimstr("\n")), description:$d, source:{branch:{name:$s}}, destination:{branch:{name:$b}}, reviewers:[]}' >"$pr/pr.json"
+   bb POST /web/pullrequests -H 'Content-Type: application/json' --data-binary "@$pr/pr.json" | jq '{id, destination:.destination.branch.name, url:.links.html.href}'
    ```
+   - 위 블록은 들여쓰기 없이 실행한다(heredoc의 `EOT`가 줄 맨 앞에 와야 한다).
    - 대상 브랜치는 저장소 문서나 사용자 규칙을 따르고, 없으면 묻는다. 검토자는 `reviewers:[{uuid:"{...}"}]`로 넣고, 작성자 본인은 넣지 않는다.
 
 5. **댓글** — 아래 [PR 댓글](#pr-댓글)
@@ -72,18 +81,18 @@ bb() { # bb <METHOD> </저장소 slug/...> [curl 인자...]
 
 7. **브랜치·커밋**
    ```bash
-   bb GET "/web/refs/branches?sort=-target.date&pagelen=20" | jq '[.values[]? | {name, hash:.target.hash[0:8], date:.target.date}]'
-   bb GET "/web/commits/develop?pagelen=10" | jq '[.values[]? | {hash:.hash[0:8], message:(.message | split("\n")[0]), date}]'
+   bb GET "/web/refs/branches?sort=-target.date&pagelen=20" | jq '{next, branches:[.values[]? | {name, hash:.target.hash[0:8], date:.target.date}]}'
+   bb GET "/web/commits/develop?pagelen=10" | jq '{next, commits:[.values[]? | {hash:.hash[0:8], message:(.message | split("\n")[0]), date}]}'
    ```
 
 8. **파이프라인**
    ```bash
-   bb GET "/web/pipelines/?sort=-created_on&pagelen=10" | jq '[.values[]? | {number:.build_number, state:.state.name, result:.state.result.name, branch:.target.ref_name, created:.created_on}]'
+   bb GET "/web/pipelines/?sort=-created_on&pagelen=10" | jq '{page, size, pipelines:[.values[]? | {number:.build_number, state:.state.name, result:.state.result.name, branch:.target.ref_name, created:.created_on}]}'
    ```
 
 9. **저장소 찾기**
    ```bash
-   bb GET "" -G --data-urlencode 'q=name~"web"' --data-urlencode 'sort=-updated_on' | jq '[.values[]? | {slug, name, updated:.updated_on}]'
+   bb GET "" -G --data-urlencode 'q=name~"web"' --data-urlencode 'sort=-updated_on' --data-urlencode 'pagelen=50' | jq '{next, repos:[.values[]? | {slug, name, updated:.updated_on}]}'
    ```
 
 ## PR 댓글
