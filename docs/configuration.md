@@ -81,6 +81,8 @@ HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이�
 HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
 HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 이슈 감시 큐로 넘겨 고치고(PR) 해결 검증. 이슈 감시(HM_ISSUE_AUTO)가 꺼져 있어도 이 저장소의 monitor 행만 돎
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
+HM_AUTOFIX_REVIEWERS_REPOS=      # 자동 수정 PR의 리뷰어. "<project_id>=<id>|<id>,<project_id>=<id>"(저장소는 쉼표, 리뷰어는 |). GitHub는 login·org/team, Bitbucket은 {uuid}·account ID. 저장소 항목이 없으면 기준 브랜치 harness.json의 autofix.reviewers, 항목이 비어 있으면(<project_id>=) 지정 안 함
+HM_AUTOFIX_REVIEW_STALE_DAYS=3   # 리뷰 없는 자동 수정 PR을 지연으로 알리는 기준(일). 0이면 알리지 않음
 HM_AUTOFIX_BASH_ALLOW=           # 무인 에이전트에 더 허용할 검증 명령 패턴(세미콜론 구분, 예: "./scripts/ci.sh*")
 HM_AUTOFIX_DEPLOY_WAIT_DAYS=14   # 병합 커밋이 deploy_branch에 보이기를 기다리는 상한. 넘으면 gave_up
 HM_AUTOFIX_MAX_ATTEMPTS=2        # 시그니처당 PR 상한. 넘어서 재발하면 gave_up

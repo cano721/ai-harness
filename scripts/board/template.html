@@ -1354,6 +1354,22 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (st === 'skipped') return ['info', `건너뜀 · ${AF_OUTCOME[i.outcome] || '이유 없음'}`];
     return ['info', i.stage_label || '확인 못 함'];
   }
+  // 열린 수정 PR의 리뷰어·리뷰 지연(이슈 1309). 지연 여부와 일수는 서버가 준 값만 쓰고, 기록이 없으면 단정하지 않는다.
+  const AF_REVIEWER_REASON = { not_configured: '리뷰어를 정해 두지 않았습니다', existing_pr: '이미 열려 있던 PR을 이어 써서 새로 지정하지 않았습니다', resolve_failed: '리뷰어 설정을 읽지 못했습니다' };
+  function afReviewFacts(i) {
+    if (i.status !== 'pr_open') return [];
+    const who = { none: '리뷰어 미지정', failed: '리뷰어 지정 실패' }[i.reviewers && i.reviewers.status];
+    return [who, i.review_overdue ? `리뷰 없이 ${i.review_wait_days}일째` : ''].filter(Boolean);
+  }
+  function afReviewRows(i) {
+    if (i.status !== 'pr_open') return [];
+    const r = i.reviewers, code = String((r && r.reason) || '');
+    const why = AF_REVIEWER_REASON[code] || (!code || /^[a-z]+(_[a-z]+)*$/.test(code) ? '이유를 확인하지 못했습니다' : code);
+    const who = !r ? '확인 못 함' : r.status === 'requested' ? (r.requested || []).join(', ') + (code ? ` (${why})` : '') : `${r.status === 'none' ? '미지정' : '지정 실패'} — ${why}`;
+    const seen = i.pr_reviewed === true ? '리뷰 있음' : i.pr_reviewed === false ? (i.review_wait_days ? `리뷰 없이 ${i.review_wait_days}일째` : '아직 리뷰 없음') : '확인 못 함';
+    return [['리뷰어', who], ['리뷰', seen]];
+  }
+  // end: review helpers
   // 멈춘 작업(서버의 stall): 작업 중으로 보이지 않게 따로 이름 붙인다.
   const STALL = { api_error: '멈춤 · 다시 시작 필요', no_process: '중단됨', no_activity: '중단됨', incomplete: '중단됨' };
   function statusOf(i) {
@@ -1514,6 +1530,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (it.kind === 'followup') facts.push(`후속 후보 ${(it.followups || []).length}건`);
     if (it.kind === 'autofix' && it.duplicate_of) facts.push(`같은 원인 ${it.duplicate_of.signature}`);
     if (it.kind === 'autofix' && (it.duplicates || []).length) facts.push(`같은 원인 연결 ${it.duplicates.length}건`);
+    if (it.kind === 'autofix') facts.push(...afReviewFacts(it));
     if (it.worktree) facts.push(`worktree ${it.worktree}`);
     if (s) facts.push(`이어 보는 세션 ${statusOf(s)[1]}${s.live === false ? ' · 끝난 세션' : ''}`);
     if (facts.length || qc) { const fp = el('p', 'ds-caption b-line ds-num', facts.join(' · ')); if (qc) fp.append(...(facts.length ? [' · '] : []), qc); c.append(fp); }
@@ -2925,6 +2942,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     out.push(follow);
     out.push(...prHostNotice(adata.pr_hosts));
     if ((adata.repos || []).some((r) => (filter === 'all' || r.name === filter || r.project === filter) && (r.signatures || []).some((x) => x.needs_migrate))) out.push(migrateNotice());
+    const overdue = itemsAll().filter((i) => i.kind === 'autofix' && i.review_overdue && (filter === 'all' || i.project === filter)).length;
+    if (overdue) out.push(notice('info', `리뷰 없이 기준 기간을 넘긴 수정 PR ${overdue}건`));
     if (C.error) out.push(notice('danger', `자동 수정 설정을 읽지 못했습니다: ${C.error}`));
     return out;
   }
@@ -3239,6 +3258,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
         ['상태', badge(afStatus(it))], ['저장소', it.project],
         ['단계', at == null ? `${afStatus(it)[1]} (수정 흐름 밖)` : steps.map((s, i) => (i === at ? `[${s}]` : s)).join(' → ')],
         ['감지', it.count != null ? `${it.count}건` : ''], ['시도', it.attempts ? `${it.attempts}회` : ''], ['재발', it.regressions ? `${it.regressions}회` : ''],
+        ...afReviewRows(it),
         ['관찰 끝', it.stage === 'observing' && it.verify_until ? stamp(it.verify_until) : ''],
         ['이슈 감시 큐', it.queue ? `${iaStateLabel(it.queue.status)} (${it.queue.key})${it.queue.reason ? ` · ${it.queue.reason}` : ''}` : it.needs_migrate ? '이전 전 — 큐 기록 없음' : ''],
         ['시그니처', el('code', null, it.signature)],

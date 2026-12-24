@@ -147,6 +147,7 @@ POLL_SECONDS="${HM_ISSUE_AUTO_POLL_SECONDS:-5}"
 PAGE_LIMIT=100
 # 시간 제한·신호로 멈춘 런을 자동으로 이어 가는 횟수(기록의 timeout_resumes, retry 때 비운다, #1230).
 TIMEOUT_RESUME_MAX=1
+# 로그 보관 수. 실행 로그와 verify-*.log를 따로 세어 한쪽이 다른 쪽을 밀어내지 않게 한다(#1348).
 LOG_KEEP=50
 ACTIONS="triage pr merge"
 
@@ -2377,10 +2378,20 @@ remove_clone() { # 작업 디렉토리(WORK_TREES_DIR/issue-*, autofix에서 옮
   return 0
 }
 prune_logs() {
-  local logs=() i
-  shopt -s nullglob; logs=("$LOG_DIR"/*.log); shopt -u nullglob
-  (( ${#logs[@]} > LOG_KEEP )) || return 0
-  for (( i = 0; i < ${#logs[@]} - LOG_KEEP; i++ )); do find "${logs[$i]}" -maxdepth 0 -type f -delete; done
+  local working path name n runs=0 verifies=0 fmt=(-f '%m %N')
+  # 어느 로그가 실행 중인지 모르면 아무것도 지우지 않는다.
+  working="$(state_q -r '.issues // {} | .[] | objects | select(.status == "working") | .log | strings | split("/") | last' 2>/dev/null)" || return 0
+  ! stat -c %Y / >/dev/null 2>&1 || fmt=(-c '%Y %n')
+  # 다른 worker가 먼저 지운 파일은 stat에서 빠지거나 삭제에 실패할 수 있어 무시한다.
+  while read -r _ path; do
+    name="${path##*/}"
+    [[ -n "$name" && $'\n'"$working"$'\n' != *$'\n'"$name"$'\n'* ]] || continue
+    case "$name" in
+      verify-*) n=$((++verifies)) ;;
+      *) n=$((++runs)) ;;
+    esac
+    (( n <= LOG_KEEP )) || find "$path" -maxdepth 0 -type f -delete 2>/dev/null || true
+  done <<<"$(find -H "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -exec stat "${fmt[@]}" {} + 2>/dev/null | LC_ALL=C sort -k1,1nr -k2r)"
 }
 
 # triage 요청문: 이슈 본문은 외부 입력이라 맨 앞에 그 사실을 적고, 본문은 데이터 블록에 넣는다.
@@ -2536,10 +2547,11 @@ command_worker() {
   local slot=0 n=0 slot_json='{}' lost="" resuming="" net_prev=0 net_cause="" net_n=0 retry_after="" revert_err="" pub_transient=""
   local requeue="" requeued="" stale_clone="" prev_open="" cont_pr="" cont_head="" p_url="" p_head=""
   local account_home="" auth_tried="" expired_home="" switch_home="" mon="" classified="" sname="" dup_sig="" dup_pr="" dup_json=""
+  local rev_plan="" rev_csv="" rev_file=""
   local -a dup_args=()
   local -a unset_env=()
   local remote_ci="" gate_rc="" gate_st="" ci_reruns=""
-  local -a args=() acct_env=()
+  local -a args=() acct_env=() rev_env=()
   local run_start_sec=0 halt="" halt_mode="" halt_node="" halt_resumes=""
   rec="$(rec_get "$key")"
   # 기록 필드를 jq 한 번으로 읽는다(#1063). 결정 답 resume(#716): 남겨 둔 clone에서 같은 런을 resume --decide로 잇는다.
@@ -2723,10 +2735,20 @@ command_worker() {
     jobs_env=()
     ((CONCURRENCY < 2)) || jobs_env=("HM_TEST_JOBS=$(slot_test_jobs)")
     [[ -z "$account_home" ]] || acct_env=("CLAUDE_CONFIG_DIR=$account_home")
+    # 수정 PR의 리뷰어(#1309): 모니터링 실행만 PR 도구(open-pr.sh)가 읽을 env를 넘긴다. 결과 파일은 clone 밖(pending)에 둔다.
+    if [[ -n "$mon" ]]; then
+      rev_plan="$("$DIR/autofix-auto.sh" queue reviewers --project "$project" --root "$repo" 2>>"$log_file")" || rev_plan=""
+      rev_csv="$(jq -r '.reviewers | join(",")' <<<"$rev_plan" 2>/dev/null)" || rev_csv=""
+      if [[ -n "$rev_csv" ]]; then
+        rev_file="$PENDING_DIR/reviewers-$(hm_short_key "$project")-$$.json"
+        mkdir -p "$PENDING_DIR"
+        rev_env=("HM_PR_REVIEWERS=$rev_csv" "HM_PR_REVIEWERS_RESULT=$rev_file")
+      fi
+    fi
     # 시간 제한 판정은 타이머가 시작하는 이 시점부터 잰다(clone 시간을 세지 않는다).
     run_start_sec="$SECONDS"
     (cd "$work_dir" && hm_account_pin_env "$repo" && hm_run_with_timeout "$TIMEOUT_SECONDS" env ${unset_env[@]+"${unset_env[@]}"} HM_INTERNAL_SESSION=1 HM_HARVEST_RUNNING=1 AI_HARNESS_HEADLESS=1 \
-      ${jobs_env[@]+"${jobs_env[@]}"} ${acct_env[@]+"${acct_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
+      ${jobs_env[@]+"${jobs_env[@]}"} ${acct_env[@]+"${acct_env[@]}"} ${rev_env[@]+"${rev_env[@]}"} HM_PLUGIN_ROOT="$ROOT" bash "$work_dir/$RUNNER_REL" "${args[@]}") </dev/null >>"$log_file" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
       if [[ -z "$RUNNER_ID" ]]; then
@@ -2970,6 +2992,12 @@ command_worker() {
       outcome=triaged
       ;;
   esac
+  # 리뷰어 지정 결과(#1309)를 시그니처에 남긴다. 실패해도 실행 결과는 바뀌지 않는다.
+  if [[ -n "$mon" && -n "$pr" && -z "$csmode" ]]; then
+    "$DIR/autofix-auto.sh" queue record-reviewers --project "$project" --signature "${id#monitor:}" --pr "$pr" --plan "$rev_plan" --file "$rev_file" >>"$log_file" 2>&1 \
+      || log_event "$project" label_error "$key" '{"state":"reviewers","error":"autofix record-reviewers failed"}'
+  fi
+  [[ -z "$rev_file" ]] || rm -f "$rev_file"
   # 러너가 이어 갈 수 있게 멈췄으면(승인 대기·사람 판단·미완료·멈춤) clone을 남긴다(resume용).
   if [[ -n "$RUNNER_ID" && "$next" == needs-decision ]]; then keep=1; fi
   # 관문 대기(merge-queued) 동안은 clone을 남긴다 — sweep이 내용 충돌을 내면 같은 clone에서 러너 sync-base를 돌린다(#1151).
@@ -3048,7 +3076,7 @@ chain_next() {
     HM_ISSUE_AUTO_TIMEOUT_MIN HM_ISSUE_ACTION_REPOS HM_ISSUE_AUTO_MERGE HM_IDLE_MINUTES HM_ISSUE_AUTO_NET_RETRY_MAX HM_ISSUE_AUTO_NET_RETRY_MINUTES \
     HM_ISSUE_AUTO_BASE_CI_GATE HM_ISSUE_AUTO_OVERLAP_MAX_TICKS HM_ISSUE_AUTO_CI_RERUN_MAX HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES \
     HM_ISSUE_AUTO_CI_RERUN_POLL_SEC HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX \
-    HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN HM_AUTOFIX_AUTO HM_AUTOFIX_REPOS; do
+    HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN HM_AUTOFIX_AUTO HM_AUTOFIX_REPOS HM_AUTOFIX_REVIEWERS_REPOS; do
     unset "$key"
   done
   hm_load_config "$HM_DATA_DIR/config"

@@ -114,7 +114,7 @@ guard 없이 외부 입력을 노드 세션에 넘기는 경로는 어느 경우
 - `awaiting_approval` → `needs-decision`(`run_id`·러너 디렉토리·clone 유지)
 - `verifying` → `done`(재발 판정은 `verify`가 이어 감)
 
-이미 기록이 있는 키는 건너뛰어 다시 돌려도 같다. 예전 전용 run lock(죽은 pid)과 pending 파일은 `--apply` 때 지운다. `sweep`은 검증만 하고(`HM_AUTOFIX_AUTO=1`일 때), `notify`는 아무것도 내지 않는다. `configure`의 `--interval-minutes`·`--daily-max`·`--budget-usd`는 호출이 깨지지 않게 받기만 하고 쓰지 않는다 — 주기·상한·예산은 이슈 감시 설정을 따른다.
+이미 기록이 있는 키는 건너뛰어 다시 돌려도 같다. 예전 전용 run lock(죽은 pid)과 pending 파일은 `--apply` 때 지운다. `sweep`은 검증만 하고(`HM_AUTOFIX_AUTO=1`일 때), `notify`는 승인·결정 대기를 알리지 않는다(이슈 감시가 알린다. 리뷰 지연 알림은 #1309에서 더했다). `configure`의 `--interval-minutes`·`--daily-max`·`--budget-usd`는 호출이 깨지지 않게 받기만 하고 쓰지 않는다 — 주기·상한·예산은 이슈 감시 설정을 따른다.
 
 ## 거부한 대안
 
