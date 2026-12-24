@@ -553,6 +553,10 @@ case "$node:$scenario" in
       # FAKE_TCI_WATCH_GATE: 기다리는 읽기는 이 파일이 생길 때까지(최대 30초) 결과를 내지 않는다 — 분리 감시가 tracked 단언보다 먼저 끝나는 경합을 막는다.
       *) for _ in $(seq 1 150); do [[ -z "${FAKE_TCI_WATCH_GATE:-}" || -e "$FAKE_TCI_WATCH_GATE" ]] && break; sleep 0.2; done ;;
     esac
+    # FAKE_TCI_JOBS(#1368): 기다리는 읽기는 가짜 gh의 run 결과를 그대로 읽는다(재실행이 아직 안 보이면 옛 실패를 다시 읽는다).
+    if [[ -n "${FAKE_TCI_JOBS:-}" && "$prompt" != *"Do not wait"* ]]; then
+      tci="$(gh run list --commit 1111111111111111111111111111111111111111 | jq -r 'if all(.[]; .conclusion == "success") then "passed" else "failed" end')"
+    fi
     jq -n --arg s "$tci" '{status:$s, commit:"1111111111111111111111111111111111111111", summary:("main is " + $s), failures:(if $s == "failed" then ["integration: db migration timed out"] else [] end)}' >"$out" ;;
   post_merge_verify:pm_ci_fail) jq -n '{status:"failed", commit:"1111111111111111111111111111111111111111", summary:"build on main failed", failures:["integration: db migration timed out"]}' >"$out" ;;
   post_merge_verify:pm_ci_other) jq -n '{status:"passed", commit:"3333333", summary:"green", failures:[]}' >"$out" ;;

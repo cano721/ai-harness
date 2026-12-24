@@ -73,4 +73,80 @@ assert_not_file "$(tci_dir)/post-merge-ci-watch.out"
 assert_file "$(tci_dir)/post-merge-ci-watch.out.broken-2"
 pass "watch-target-ci reads a broken result again once and records unverified when it stays broken"
 
+# B7(#1368): 병합 커밋 CI가 GitHub 러너 미배정으로만 실패했으면 코드 실패가 아니다. 실패 job만 상한까지 다시 돌리고, 끝내 못 받으면
+# 고칠 이슈 대신 미확인 알림을 남긴다. 런은 하나만 만들고 케이스마다 처음 상태로 되돌려 감시를 돌린다.
+tci_run pm_tci_unassigned
+TCI_RUN_ID="$(run_state .run_id)"
+TCI_STATE="$(tci_dir)/state.json"
+TCI_STATE_CLEAN="$TEST_TMP/tci-state-clean.json"
+cp "$TCI_STATE" "$TCI_STATE_CLEAN"
+printf '{"source":"github","repo":"acme/app"}\n' >"$DRIVER_TMP/data/issues/$(jq -r .project_id "$DRIVER_REPO/.ai-harness/harness.json").json"
+tci_watch() { # jobs-per-attempt → 이어서 감시한다
+  FAKE_TCI_JOBS="$1" HM_TARGET_CI_RERUN_POLL_SECONDS=0 HM_TARGET_CI_RERUN_POLL_RETRIES=4 HM_DESKTOP_NOTIFY=1 HM_PLUGIN_ROOT="$ROOT" \
+    FAKE_ISSUE_LOG="$TCI_GH_LOG" PATH="$NOTIFY_BIN:$PATH" driver watch-target-ci --run "$TCI_RUN_ID"
+}
+tci_watch_fresh() { # jobs-per-attempt → 처음 상태에서 감시한다
+  cp "$TCI_STATE_CLEAN" "$TCI_STATE"
+  : >"$FAKE_LOG"
+  : >"$TCI_GH_LOG"
+  : >"$NOTIFY_LOG"
+  : >"$(tci_dir)/progress.log"
+  tci_watch "$1"
+}
+tci_count() { grep -c "$1" "$2" || true; } # pattern file
+tci_result() { # → 종료 코드:런 status:target_ci status:env_reruns:alerts 수:재실행 수:연 이슈 수:데스크톱 알림 수
+  printf '%s:%s:%s:%s:%s' "$DRIVER_RC" "$(run_state '[.status, .post_merge.target_ci.status, (.post_merge.target_ci.env_reruns // 0), (.alerts // [] | length)] | map(tostring) | join(":")')" \
+    "$(tci_count '^gh run rerun ' "$FAKE_LOG")" "$(tci_count '^issue create' "$TCI_GH_LOG")" "$(tci_count . "$NOTIFY_LOG")"
+}
+
+# A1: 미배정 → 실패 job만 한 번 다시 돌려 통과.
+tci_watch_fresh unassigned,passed
+assert_eq "0:done:passed:1:0:1:0:0" "$(tci_result)" "an unassigned runner is rerun once and the passing result is recorded without an alert ($DRIVER_OUT)"
+assert_contains "$(cat "$FAKE_LOG")" "gh run rerun 5151 --failed" "only the failed jobs of the failed run are rerun"
+assert_contains "$(<"$(tci_dir)/progress.log")" "(1/2)" "the rerun and its limit are logged"
+assert_eq "failed:passed" "$(jq -r .status "$(tci_dir)/post-merge-ci-watch.out"):$(jq -r .status "$(tci_dir)/post-merge-ci-watch-rerun-1.out")" "the second wait keeps the first result file"
+pass "watch-target-ci reruns jobs that got no runner and records the pass"
+
+# A7: 재실행 직후 옛 attempt가 잠시 보여도 새 결과로 세지 않는다. 끝내 안 보이면 재실행 실패로 다룬다.
+FAKE_TCI_RERUN_LAG=2 tci_watch_fresh unassigned,passed
+assert_eq "0:done:passed:1:0:1:0:0" "$(tci_result)" "the old attempt shown right after a rerun is not counted as a new result ($DRIVER_OUT)"
+FAKE_TCI_RERUN_LAG=99 tci_watch_fresh unassigned,passed
+assert_eq "0:done:unverified:1:1:1:0:1" "$(tci_result)" "a rerun that never shows up is unverified ($DRIVER_OUT)"
+pass "watch-target-ci waits for the new attempt after a rerun"
+
+# A2: 계속 미배정이면 상한(2)까지만 다시 돌리고, 감시를 다시 띄워도 횟수를 이어 센다.
+tci_watch_fresh unassigned
+assert_eq "0:done:unverified:2:1:2:0:1" "$(tci_result)" "a runner that never comes is unverified after two reruns and opens no issue ($DRIVER_OUT)"
+assert_contains "$(run_state '.alerts[0].message')" "환경 미배정, 재실행 2회" "the alert names the cause and the rerun count"
+assert_contains "$(<"$(tci_dir)/progress.log")" "환경 미배정, 재실행 2회" "the ALERT line names the cause and the rerun count"
+assert_contains "$(cat "$NOTIFY_LOG")" "환경 미배정, 재실행 2회" "the desktop notification names the cause and the rerun count"
+tci_watch unassigned
+assert_eq "0:done:unverified:2:2:2:0:2" "$(tci_result)" "a watcher started again does not rerun past the limit ($DRIVER_OUT)"
+pass "watch-target-ci stops at the rerun limit without opening an issue"
+
+# A3·A4: 실제 실패가 섞였거나, 러너를 받은 뒤 취소됐거나, 판단할 수 없으면 예전처럼 코드 실패다.
+for tci_kind in mixed assigned denied truncated; do
+  tci_watch_fresh "$tci_kind"
+  assert_eq "0:done:failed:0:1:0:1:0" "$(tci_result)" "$tci_kind jobs stay a code failure with one issue ($DRIVER_OUT)"
+done
+jq '.publish.pr_url = "https://bitbucket.org/acme/app/pull-requests/7"' "$TCI_STATE_CLEAN" >"$TCI_STATE_CLEAN.bb"
+cp "$TCI_STATE_CLEAN" "$TCI_STATE_CLEAN.gh"
+mv "$TCI_STATE_CLEAN.bb" "$TCI_STATE_CLEAN"
+git -C "$DRIVER_REPO" config remote.origin.url "https://bitbucket.org/acme/app.git"
+tci_watch_fresh unassigned
+assert_eq "0:done:failed:0:1:0:1:0" "$(tci_result)" "a repository outside GitHub keeps the code failure path ($DRIVER_OUT)"
+assert_eq "0" "$(tci_count '/jobs' "$FAKE_LOG")" "no GitHub jobs are read for a repository outside GitHub"
+mv "$TCI_STATE_CLEAN.gh" "$TCI_STATE_CLEAN"
+git -C "$DRIVER_REPO" config remote.origin.url "https://github.com/acme/app.git"
+pass "watch-target-ci keeps real and undecidable failures as code failures"
+
+# A5: 재실행 요청이 실패하면 미확인으로 알린다.
+FAKE_RERUN_FAIL=1 tci_watch_fresh unassigned
+assert_eq "0:done:unverified:0:1:1:0:1" "$(tci_result)" "a refused rerun is unverified and opens no issue ($DRIVER_OUT)"
+assert_contains "$(run_state '.alerts[0].message')" "환경 미배정, 재실행 0회" "the alert says nothing was rerun"
+# A6: 재실행 뒤 드러난 실제 실패는 고칠 이슈를 연다.
+tci_watch_fresh unassigned,real
+assert_eq "0:done:failed:1:1:1:1:0" "$(tci_result)" "a real failure after a rerun opens one issue ($DRIVER_OUT)"
+pass "watch-target-ci alerts on a refused rerun and opens an issue for a real failure after one"
+
 finish_tests

@@ -79,7 +79,8 @@
 #     release는 병합 커밋이 릴리스 PR CI가 검사한 병합 결과와 같은 트리면(부모·트리 SHA 비교) 타깃 CI를 기다리지 않는다(#1025).
 #     개인 설정 HM_TARGET_CI=notify(저장소별 HM_TARGET_CI_REPOS)면 타깃 CI를 기다리지 않고 한 번만 읽는다. 진행 중이면 분리 감시
 #     (watch-target-ci)를 띄우고 다음 단계로 가며, 감시가 실패를 progress.log ALERT·상태 alerts에 남기고 고칠 이슈를 감시 큐에 연다
-#     (#1070, 이슈를 열지 못하면 데스크톱 알림).
+#     (#1070, 이슈를 열지 못하면 데스크톱 알림). GitHub 러너 미배정뿐인 실패는 실패 job만 다시 돌리고, 상한 뒤에도 못 받으면
+#     이슈 없이 미확인 알림으로 남긴다(#1368).
 #     모니터링 재발 확인(monitor)은 관찰 창이 길어 실행 안에서 끝나지 않는다 — start --monitor-error로 받은 에러를 /autofix 추적에 올리는 데까지다.
 #   - 자동화 단계: 병합 여부는 사용자 설정(~/.ai-harness/config)의 HM_DELIVERY_LEVEL(pr|merge|deploy, 저장소별은 HM_DELIVERY_LEVEL_REPOS)만
 #     정하고, 없으면 PR까지다. git_policy는 커밋·PR 범위만 정한다 — 예전 값 merge는 pr-only로 읽고 안내를 남긴다. 기준 브랜치·배포·스모크
@@ -229,7 +230,10 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
                                                         merge·sync_base는 기다리는 동안 "<node> · waiting: <무엇>"을 남긴다(같은 내용은 HM_WAIT_LOG_SECONDS, 기본 60초마다)
   watch-target-ci                                       병합된 런의 병합 커밋 CI를 기다려 .post_merge.target_ci에 남긴다(HM_TARGET_CI=notify가 띄우는 분리 감시).
                                                         실패·미확인은 progress.log ALERT·상태 alerts. 실패는 이슈 소스에 고칠 이슈(감시 큐 auto·우선 라벨, 병합 커밋당 하나)를
-                                                        열고, 열지 못했거나 미확인이면 데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다
+                                                        열고, 열지 못했거나 미확인이면 데스크톱 알림(HM_DESKTOP_NOTIFY=0이면 끔). 런의 status는 바꾸지 않는다.
+                                                        GitHub 러너 미배정뿐인 실패는 실패 job만 병합 커밋당 limits.max_remote_ci_reruns번까지 다시 돌리고,
+                                                        그래도 못 받으면 이슈 없이 미확인이다. 재실행이 보이는지 HM_TARGET_CI_RERUN_POLL_SECONDS(기본 5)
+                                                        간격으로 HM_TARGET_CI_RERUN_POLL_RETRIES(기본 24)번까지 본다
   sync-base --run <id> [--run-dir <원래 실행 폴더>]       바깥 병합 게이트(이슈 감시 큐 auto-merge)가 이 런이 push한 PR의 기준 브랜치 충돌을 보고했을 때 끝난(done) 런을
                                                         그래프 전이 done → sync_base(gate_base_conflict)로 다시 연다(#1151). 이후는 sync_base 그대로다: 최신 origin/<base>를
                                                         일반 merge로 들이고 충돌은 에이전트가 풀고, 검사를 다시 통과해야 일반 push한 뒤 remote_ci를 다시 거친다(rebase·force push 없음,
@@ -6097,39 +6101,117 @@ desktop_notify() { # title message
   fi
 }
 
+# 분리 감시 세션 하나를 돌려 부른 쪽(watch_target_ci)의 status·summary를 정한다.
+watch_target_ci_read() { # commit base label
+  local commit="$1" base="$2" label="$3" out="$RUN/$3.out" before
+  if [[ ! -d "$REPO" ]]; then
+    status=unverified summary="the working tree $REPO is gone, so the watcher could not read the CI"
+    return 0
+  fi
+  before="$(fingerprint)"
+  ( run_agent post_merge_verify "$label" "$(target_ci_prompt "$commit" "$base" wait)" "$REMOTE_CI_SCHEMA" ) || true
+  if ! jq -e '(.status | IN("passed", "failed", "none", "pending", "unverified")) and (.commit | type) == "string" and (.summary | type) == "string"' "$out" >/dev/null 2>&1; then
+    status=unverified summary="the watcher session failed or its output does not match the schema (see $RUN/$label.log)"
+  elif [[ "$(fingerprint)" != "$before" ]]; then
+    status=unverified summary="the watcher session changed the working tree, so its result is not trusted"
+  else
+    status="$(target_ci_status "$out" "$commit")"
+    summary="$(jq -r '.summary + (if (.failures // []) | length > 0 then " — " + (.failures | join("; ")) else "" end)' "$out")"
+    [[ "$status" != pending ]] || { status=unverified; summary="checks were still running after about 60 minutes: $summary"; }
+    [[ "$status" != none ]] || status=passed
+  fi
+}
+
+# 병합 커밋 CI의 환경 미배정 판정(#1368). 기준은 이슈 감시 큐의 TCE_JOBS_JQ·target_ci_env_only(scripts/issue-auto.sh, #1218)와 같다 —
+# 이 파일은 다른 프로젝트에 단독으로 복사되므로 source하지 않고 같은 판정을 둔다. 한쪽을 고치면 다른 쪽도 맞춘다.
+# 성공이 아닌 job이 러너 없는 cancelled job과 그 job들이 끝난 뒤 시작한 집계 job 실패뿐이면 참이다. 잘린 목록은 거짓이다.
+# gh run view --json jobs에는 러너 필드가 없어 REST jobs를 본다.
+TARGET_CI_ENV_JOBS_JQ='(.jobs // []) as $j
+  | [$j[] | select((.conclusion // "") == "cancelled" and (.runner_name // "") == "")] as $u
+  | ([$u[] | .completed_at // ""] | max // "") as $uc
+  | ((.total_count // ($j | length)) <= ($j | length)) and ($u | length) > 0 and $uc != ""
+    and all($j[] | select((.conclusion // "") | IN("success", "skipped", "neutral") | not)
+        | select(((.conclusion // "") == "cancelled" and (.runner_name // "") == "") | not);
+      (.conclusion // "") == "failure" and (.runner_name // "") != "" and (.started_at // "") >= $uc)'
+target_ci_env_runs() { # commit pr-url → 실패 run이 모두 환경 미배정이면 0과 "<run id> <attempt>" 줄. 조회 실패·판단 불가는 1(코드 실패 경로)
+  local runs id attempt jobs
+  [[ -d "$REPO" ]] && rci_github "$2" || return 1
+  runs="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,attempt,status,conclusion 2>/dev/null </dev/null)" || return 1
+  runs="$(jq -r 'if type == "array" then .[] | select((.status // "") == "completed"
+      and ((.conclusion // "") | IN("failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale")))
+      | if (.conclusion | IN("failure", "cancelled")) and .databaseId then "\(.databaseId) \(.attempt // 1)" else "!" end else "!" end' <<<"$runs" 2>/dev/null)" || return 1
+  [[ -n "$runs" && "$runs" != *'!'* ]] || return 1
+  while read -r id attempt; do
+    jobs="$(cd "$REPO" && gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null </dev/null)" || return 1
+    [[ "$(jq -r "$TARGET_CI_ENV_JOBS_JQ" <<<"$jobs" 2>/dev/null)" == true ]] || return 1
+  done <<<"$runs"
+  printf '%s\n' "$runs"
+}
+# 실패 job만 다시 돌리고 새 attempt나 진행 중 상태가 보일 때까지 기다린다 — 옛 attempt의 실패를 새 결과로 읽지 않게 한다.
+# 요청이 받아들여지면 부른 쪽의 reruns를 올린다. 하나도 요청하지 못했거나 재실행이 끝내 보이지 않으면 1.
+target_ci_env_rerun() { # commit runs("<run id> <attempt>" 줄)
+  local id attempt started="" runs try=0 max="${HM_TARGET_CI_RERUN_POLL_RETRIES:-24}" wait="${HM_TARGET_CI_RERUN_POLL_SECONDS:-5}"
+  [[ "$max" =~ ^[0-9]+$ ]] || max=24
+  [[ "$wait" =~ ^[0-9]+$ ]] || wait=5
+  max=$((10#$max))
+  while read -r id attempt; do
+    if (cd "$REPO" && gh run rerun "$id" --failed) >>"$RUN/target-ci-rerun.log" 2>&1 </dev/null; then started+="$id $attempt"$'\n'; fi
+  done <<<"$2"
+  [[ -n "$started" ]] || return 1
+  reruns=$((reruns + 1))
+  log "CI for merge commit $1 failed only because GitHub assigned no runner; reran the failed jobs ($reruns/$MAX_REMOTE_CI_RERUNS) and waiting again"
+  # 러너가 살아 있으면 상태 파일을 함께 쓰지 않는다. 횟수는 감시가 끝날 때 남긴다.
+  runner_alive || state_set '.post_merge.target_ci.env_reruns = $n' --argjson n "$reruns"
+  while :; do
+    runs="$(cd "$REPO" && gh run list --commit "$1" --json databaseId,attempt,status,conclusion 2>/dev/null </dev/null)" || runs=""
+    if jq -e --arg s "$started" '. as $runs | all($s | split("\n")[] | select(. != "") | split(" ") | map(tonumber);
+        . as [$id, $old] | any($runs[]; .databaseId == $id and ((.attempt // 1) > $old or .status != "completed")))' <<<"$runs" >/dev/null 2>&1; then
+      return 0
+    fi
+    try=$((try + 1))
+    ((try < max)) || break
+    sleep "$wait"
+  done
+  printf 'the rerun did not show up after %s reads\n' "$try" >>"$RUN/target-ci-rerun.log"
+  return 1
+}
+
 # watch-target-ci: 끝난(또는 끝나 가는) 런의 병합 커밋 CI를 기다려 결과를 .post_merge.target_ci에 남긴다.
 # 런의 status·결과 코드·프로세스 기록은 바꾸지 않는다. 실패·미확인은 progress.log ALERT·상태 .alerts에 남기고, 실패는 고칠 이슈를 연다(#1070).
+# GitHub 러너를 배정받지 못한 실패뿐이면 실패 job만 다시 돌리고(limits.max_remote_ci_reruns), 그래도 못 받으면 이슈 없이 미확인으로 남긴다(#1368).
 # 이슈를 열지 못했거나 미확인이면 데스크톱 알림으로 알린다.
 watch_target_ci() {
-  local commit base label="post-merge-ci-watch" out before status="" summary="" waited=0 issue=""
-  commit="$(state '.merge.commit // ""')"
-  base="$(state '.merge.base // ""')"
+  local commit base label="post-merge-ci-watch" status="" summary="" waited=0 issue="" url reruns runs="" env_why=""
+  IFS=$'\037' read -r commit base url reruns <<<"$(state_fields '(.merge.commit // ""), (.merge.base // ""), (.publish.pr_url // ""), (.post_merge.target_ci.env_reruns // 0)')"
   [[ -n "$commit" ]] || { printf 'run %s has no merge commit to watch\n' "$RUN_ID" >&2; exit 2; }
-  out="$RUN/$label.out"
   # 감시 프로세스는 노드 자식 그룹을 상태에 기록하지 않고(stop이 런의 자식으로 보지 않게), 세션 실패를 런의 종료로 바꾸지 않는다.
   run_in_group() { "$@"; }
   finish() { status=unverified; summary="$2"; return 0; }
   log "watching CI on $base for merge commit $commit (HM_TARGET_CI=notify)"
-  if [[ -d "$REPO" ]]; then
-    before="$(fingerprint)"
-    ( run_agent post_merge_verify "$label" "$(target_ci_prompt "$commit" "$base" wait)" "$REMOTE_CI_SCHEMA" ) || true
-    if ! jq -e '(.status | IN("passed", "failed", "none", "pending", "unverified")) and (.commit | type) == "string" and (.summary | type) == "string"' "$out" >/dev/null 2>&1; then
-      status=unverified summary="the watcher session failed or its output does not match the schema (see $RUN/$label.log)"
-    elif [[ "$(fingerprint)" != "$before" ]]; then
-      status=unverified summary="the watcher session changed the working tree, so its result is not trusted"
-    else
-      status="$(target_ci_status "$out" "$commit")"
-      summary="$(jq -r '.summary + (if (.failures // []) | length > 0 then " — " + (.failures | join("; ")) else "" end)' "$out")"
-      [[ "$status" != pending ]] || { status=unverified; summary="checks were still running after about 60 minutes: $summary"; }
-      [[ "$status" != none ]] || status=passed
+  while :; do
+    watch_target_ci_read "$commit" "$base" "$label"
+    # 러너를 못 받아 실패한 것뿐이면 코드 실패가 아니다(#1368). 상한까지 실패 job만 다시 돌리고 다시 기다린다.
+    [[ "$status" == failed ]] || break
+    runs="$(target_ci_env_runs "$commit" "$url")" || break
+    status=unverified
+    if ((reruns >= MAX_REMOTE_CI_RERUNS)); then
+      env_why="the rerun limit is reached (limits.max_remote_ci_reruns $MAX_REMOTE_CI_RERUNS)"
+      break
     fi
-  else
-    status=unverified summary="the working tree $REPO is gone, so the watcher could not read the CI"
+    if ! target_ci_env_rerun "$commit" "$runs"; then
+      env_why="the failed jobs could not be rerun, or the rerun did not show up (see $RUN/target-ci-rerun.log)"
+      break
+    fi
+    label="post-merge-ci-watch-rerun-$reruns"
+  done
+  if [[ "$status" == unverified ]] && { [[ -n "$env_why" ]] || ((reruns > 0)); }; then
+    summary="환경 미배정, 재실행 ${reruns}회${env_why:+ — GitHub assigned no runner to the failed jobs; $env_why}: $summary"
   fi
   # 러너가 아직 뒤 단계(deploy·smoke)를 도는 중이면 상태 파일을 함께 쓰지 않게 끝나기를 잠시 기다린다.
   while runner_alive && ((waited < 600)); do sleep 1; waited=$((waited + 1)); done
-  state_set '.post_merge.target_ci = ((.post_merge.target_ci // {}) + {status: $s, summary: $m, watched_at: $t} | del(.note))' \
-    --arg s "$status" --arg m "$summary" --arg t "$(now_utc)"
+  state_set '.post_merge.target_ci = ((.post_merge.target_ci // {}) + {status: $s, summary: $m, watched_at: $t}
+      + (if $n > 0 then {env_reruns: $n} else {} end) | del(.note))' \
+    --arg s "$status" --arg m "$summary" --arg t "$(now_utc)" --argjson n "$reruns"
   if [[ "$status" == passed ]]; then
     log "CI on $base for merge commit $commit passed (watched after the run)"
     return 0

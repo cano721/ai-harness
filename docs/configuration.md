@@ -65,7 +65,7 @@ HM_REVIEW_MODEL_CODEX=           # 같은 리뷰 노드의 codex 모델(-m, 예:
 HM_REVIEW_EFFORT_CODEX=          # 같은 리뷰 노드의 codex effort(-c model_reasoning_effort=, 예: high). 비면 기본값. 네 값 모두 영문·숫자·._- 등 허용 문자가 아니면 경고하고 무시
 HM_DELIVERY_LEVEL=               # 워크플로 자동화 단계 pr|merge|deploy. 비어 있으면 PR까지
 HM_DELIVERY_LEVEL_REPOS=         # 저장소별 단계(<project_id>=<단계>, 쉼표 구분)
-HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림)
+HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림, GitHub 러너 미배정뿐이면 실패 job만 다시 돌림)
 HM_TARGET_CI_REPOS=              # 저장소별 값(<project_id>=wait|notify, 쉼표 구분). 전체 설정보다 우선
 HM_DESKTOP_NOTIFY=1              # 0이면 병합 커밋 CI 감시의 데스크톱 알림을 보내지 않음(progress.log ALERT·상태 alerts는 남김)
 HM_FOLLOWUP_ISSUES=off           # 러너가 done에서 남긴 후속 후보(리뷰가 막지 않은 항목 중 동작·데이터·호환성 영향)를 이슈로도 만들지: off(기본)|on(런마다 이슈 하나, GitHub만, 감시 큐 라벨 없음)

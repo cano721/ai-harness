@@ -57,6 +57,17 @@ if [[ "${1:-} ${2:-}" == "run list" ]]; then
     reruns="$(grep -c '^gh run rerun ' "$FAKE_LOG" 2>/dev/null || true)"
     jq -cn --argjson a "$((${reruns:-0} + 1))" '[{databaseId:4242, attempt:$a, status:"completed", conclusion:"failure"}]'; exit 0
   fi
+  # 병합 커밋 CI의 러너 미배정(#1368): FAKE_TCI_JOBS가 있으면 병합 커밋의 run 5151 하나를 답한다. attempt는 재실행 수만큼 오르고,
+  #   재실행 뒤 처음 FAKE_TCI_RERUN_LAG번의 조회는 GitHub가 아직 반영하지 않은 것처럼 옛 attempt의 실패를 답한다.
+  if [[ -n "${FAKE_TCI_JOBS:-}" && " $* " == *" --commit "* ]]; then
+    reruns="$(grep -c '^gh run rerun ' "$FAKE_LOG" || true)"
+    if ((reruns > 0)) && (("$(awk '/^gh run rerun /{n=0} /^gh run list /{n++} END{print n}' "$FAKE_LOG")" <= ${FAKE_TCI_RERUN_LAG:-0})); then reruns=$((reruns - 1)); fi
+    IFS=, read -r -a kinds <<<"$FAKE_TCI_JOBS"
+    kind="${kinds[$((reruns < ${#kinds[@]} ? reruns : ${#kinds[@]} - 1))]}"
+    jq -cn --argjson a "$((reruns + 1))" --arg k "$kind" '[{databaseId:5151, attempt:$a, status:"completed", conclusion:(if $k == "passed" then "success" else "failure" end)},
+      {databaseId:5152, attempt:1, status:"completed", conclusion:"success"}]'
+    exit 0
+  fi
   # FAKE_NO_PR_RUNS=1: pull_request 이벤트 run이 없는 저장소(push 이벤트 CI만 있음).
   if [[ -n "${FAKE_NO_PR_RUNS:-}" && " $* " == *" --event pull_request "* ]]; then echo '[]'; exit 0; fi
   status="${FAKE_RUN_STATUS:-completed:success}"
@@ -76,6 +87,27 @@ if [[ "${1:-}" == api && "$*" == *milestones* ]]; then
   printf 'gh api %s\n' "${*:2}" >>"$FAKE_LOG"
   [[ "${FAKE_GH_MILESTONES:-}" != fail ]] || { echo "HTTP 403" >&2; exit 1; }
   printf '%s\n' "${FAKE_GH_MILESTONES:-[]}"
+  exit 0
+fi
+# run의 job 목록(#1368): FAKE_TCI_JOBS는 attempt별 job 구성을 쉼표로 적는다(마지막 값이 되풀이된다).
+#   unassigned(러너 없는 cancelled + 뒤이은 집계 실패)|mixed(실제 실패가 섞임)|assigned(러너를 받은 뒤 취소)|real(실제 실패)|truncated(잘린 목록)|denied(HTTP 403)|passed
+if [[ "${1:-}" == api && "$2" == repos/*/actions/runs/*/jobs* ]]; then
+  printf 'gh api %s\n' "$2" >>"$FAKE_LOG"
+  reruns="$(grep -c '^gh run rerun ' "$FAKE_LOG" || true)"
+  IFS=, read -r -a kinds <<<"${FAKE_TCI_JOBS:-denied}"
+  kind="${kinds[$((reruns < ${#kinds[@]} ? reruns : ${#kinds[@]} - 1))]}"
+  [[ "$kind" != denied ]] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+  jq -cn --arg k "$kind" '
+    def job($n; $c; $r; $s; $e): {name:$n, status:"completed", conclusion:$c, runner_name:$r, started_at:$s, completed_at:$e};
+    [job("lint"; "success"; "GitHub Actions 1"; "2026-01-01T08:00:00Z"; "2026-01-01T08:03:00Z"),
+     job("macos-light"; "skipped"; null; "2026-01-01T08:00:00Z"; "2026-01-01T08:00:00Z")]
+    + (if $k == "real" then [job("shard (1)"; "failure"; "GitHub Actions 2"; "2026-01-01T08:00:00Z"; "2026-01-01T08:05:00Z")]
+       elif $k == "assigned" then [job("macos (2)"; "cancelled"; "GitHub Actions 3"; "2026-01-01T08:00:00Z"; "2026-01-01T08:15:00Z")]
+       elif $k == "passed" then []
+       else [job("macos (2)"; "cancelled"; ""; "2026-01-01T08:00:00Z"; "2026-01-01T08:15:00Z"), job("macos (3)"; "cancelled"; null; "2026-01-01T08:00:00Z"; "2026-01-01T08:15:00Z")] end)
+    + (if $k == "mixed" then [job("shard (1)"; "failure"; "GitHub Actions 2"; "2026-01-01T08:00:00Z"; "2026-01-01T08:05:00Z")] else [] end)
+    + (if $k == "passed" then [] else [job("test"; "failure"; "GitHub Actions 4"; "2026-01-01T08:30:00Z"; "2026-01-01T08:31:00Z")] end)
+    | {total_count:(length + (if $k == "truncated" then 100 else 0 end)), jobs:.}'
   exit 0
 fi
 if [[ "${1:-}" == api ]]; then
