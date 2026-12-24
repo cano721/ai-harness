@@ -175,6 +175,14 @@ assert got == [("running", "deploy_wait", []), ("done", "declined", []), ("needs
 assert_eq "true|shop,tool|true" "$(jq -r '"\(.config.auto)|\(.config.repos | join(","))|\(.config.follows_issue_auto)"' <<<"$BAF")" "autofix view shows the unattended settings and that execution follows the issue watch"
 assert_eq "working|shop#monitor:sentry:1" "$(jq -r '.[] | select(.signature == "sentry:1") | "\(.queue.status)|\(.queue.key)"' <<<"$BAF_ITEMS")" "a board card carries its queue status"
 assert_eq "true" "$(jq -r '[.[] | select(.signature == "sentry:2")][0].needs_migrate' <<<"$BAF_ITEMS")" "a board card without a queue record is flagged for migrate"
+# PR 호스트 불통(#1311): 호스트 줄은 시그니처·저장소와 섞지 않고 pr_hosts로 따로 싣고, 상태 파일만 바뀌어도 다음 응답에 반영한다.
+assert_eq "[]" "$(jq -c '.pr_hosts' <<<"$BAF")" "no PR host notice while every host answers"
+jq -n '{hosts:{"github.com":{since:"2026-11-05T00:00:00Z",network:true,repos:[],reason:"exit 1 · 네트워크 오류"}}}' >"$BAF_DATA/autofix/pr-hosts.json"
+BAF_PH="$(baf_get)"
+assert_eq '[{"host":"github.com","since":"2026-11-05T00:00:00Z"}]' "$(jq -c '.pr_hosts' <<<"$BAF_PH")" "the view carries the unreachable PR host"
+assert_eq "$(jq -c '[.repos[] | [.project, (.signatures | length)]]' <<<"$BAF")" "$(jq -c '[.repos[] | [.project, (.signatures | length)]]' <<<"$BAF_PH")" "the host line is not a repository or a signature"
+printf '{"hosts":{}}\n' >"$BAF_DATA/autofix/pr-hosts.json"
+assert_eq "[]" "$(baf_get | jq -c '.pr_hosts')" "clearing the host file clears the notice"
 assert_eq "null|null" "$(jq -r '[.repos[] | select(.project == "shop") | .check, .candidates] | map(tostring) | join("|")' <<<"$BAF")" \
   "the board does not call the monitoring tool on its own"
 [[ ! -e "$BAF_T/check.log" && ! -e "$BAF_T/candidates.log" ]] || fail "opening the autofix view makes no external call"
@@ -883,6 +891,32 @@ st.forget_items()
 assert q()["status"] == "queued" and q()["reason"] == "retry", q()
 ' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1223" || fail "forget_items makes the next items read the new queue state"
 pass "#1223 AC4: the autofix drawer offers retry only for stopped or failed queue records"
+
+# #1311: 호스트 줄은 카드가 되지 않고, 값은 길이를 제한한 문자열만 싣는다. 화면은 알림 하나로 그리고 비었으면 그리지 않는다.
+python3 -I -B -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+st = af.Store(sys.argv[2])
+rows = [{"kind": "pr_host", "host": "h" * 900, "since": "2026-11-05T00:00:00Z", "reason": "r", "message": "m"}, {"kind": "pr_host", "host": {"x": 1}, "since": None},
+        {"project": "acme", "signature": "sentry:1", "status": "pr_open", "title": "t"}]
+st._cached = lambda args: "\n".join(map(json.dumps, rows)) if args[0] == "status" else ""
+st.config = lambda: {"repos": []}
+v = st.view([], lambda r: r)
+assert [set(h) for h in v["pr_hosts"]] == [{"host", "since"}] and len(v["pr_hosts"][0]["host"]) <= 200, v["pr_hosts"]
+assert [r["project"] for r in v["repos"]] == ["acme"], v["repos"]
+assert [i["signature"] for i in st.items(lambda: [], lambda r: r)] == ["sentry:1"]
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1311" || fail "PR host lines stay out of cards and repositories"
+assert_contains "$(sed -n '/function autofixSummary() {/,/^  }$/p' "$ROOT/scripts/board/template.html")" "prHostNotice(adata.pr_hosts)" "the autofix summary draws the PR host notice"
+assert_contains "$(grep 'const AF_EVENT = ' "$ROOT/scripts/board/template.html")" "pr_host_unreachable: 'PR 호스트에 닿지 않음'" "the host event has a Korean name"
+if command -v node >/dev/null 2>&1; then
+  BAF1311_FN="$(sed -n '/function prHostNotice(/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+  [[ -n "$BAF1311_FN" ]] || fail "the template has prHostNotice"
+  BAF1311_OUT="$(BAF_JS="$BAF1311_FN" node -e 'const stamp = (x) => (x === "bad" ? "" : "T:" + x), notice = (s, t) => s + "|" + t;
+    const prHostNotice = eval("(" + process.env.BAF_JS + ")"), a = { host: "a.example", since: "1" }, b = { host: "b.example", since: "bad" };
+    console.log(JSON.stringify([[], undefined, [a], [a, b]].map(prHostNotice)));')"
+  assert_eq '[[],[],["info|PR 호스트에 닿지 않음 (since T:1): a.example"],["info|PR 호스트에 닿지 않음 (since T:1): a.example · (since bad): b.example"]]' "$BAF1311_OUT" "one info notice for any number of hosts, none when all answer"
+fi
+pass "#1311: the autofix board shows unreachable PR hosts in one notice"
 
 # #1309 R15: 카드·서랍·요약이 리뷰어 지정 결과와 리뷰 지연을 보인다. 값은 상태 명령이 계산하고 보드는 모양만 다시 검사한다.
 python3 -I -B -c '

@@ -48,10 +48,15 @@ jq -n '{message:"boom token=abcd1234secretvalue",entries:[{type:"exception",data
 printf '[]\n' >"$AF_STUB/sentry-events.json"
 export AF_STUB
 af_fetch() { HARNESS_METRICS_DIR="$AF_DATA" HM_MONITOR_HTTP="$AF_STUB/http" "$ROOT/scripts/monitor-fetch.sh" "$@"; }
-# $AF_STUB/pr-fail이 있으면 그 내용을 stderr로 내고 실패한다(PR 상태 조회 실패, #1194).
+# 받은 URL을 pr-calls.log에 남긴다. $AF_STUB/pr-fail이 있으면 그 내용을 stderr로 내고 실패한다(PR 상태 조회 실패, #1194).
+# 종료 코드는 pr-fail-rc(없으면 1). pr-fail-match가 있으면 URL에 그 문자열이 든 PR만 실패한다(#1311).
 cat >"$AF_STUB/pr" <<'EOF'
 #!/usr/bin/env bash
-if [[ -f "$AF_STUB/pr-fail" ]]; then cat "$AF_STUB/pr-fail" >&2; exit 1; fi
+printf '%s\n' "$1" >>"$AF_STUB/pr-calls.log"
+match="" rc=1
+[[ ! -f "$AF_STUB/pr-fail-match" ]] || match="$(<"$AF_STUB/pr-fail-match")"
+[[ ! -f "$AF_STUB/pr-fail-rc" ]] || rc="$(<"$AF_STUB/pr-fail-rc")"
+if [[ -f "$AF_STUB/pr-fail" && "$1" == *"$match"* ]]; then cat "$AF_STUB/pr-fail" >&2; exit "$rc"; fi
 cat "$AF_STUB/pr-state.json"
 EOF
 chmod +x "$AF_STUB/pr"
