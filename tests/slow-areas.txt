@@ -3,6 +3,7 @@
 issue-auto
 issue-auto-concurrency
 issue-auto-monitor
+issue-auto-orphan
 issue-auto-overlap
 issue-auto-merge-conflict
 automation-chain-global
@@ -76,6 +77,7 @@ workflow-runs-bugfix-graph
 workflow-feature-final-checks
 board-status-refresh
 workflow-feature-revise
+workflow-feature-revise-limit
 workflow-publish-ui-unverified
 workflow-behavior-review
 workflow-general

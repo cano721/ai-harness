@@ -56,6 +56,7 @@
     {"from": "repair", "to": "repair", "when": "required_checks_fail"},
     {"from": "repair", "to": "user_decision", "when": "repair_limit_reached_or_product_decision"},
     {"from": "repair", "to": "brief", "when": "check_command_error"},
+    {"from": "user_decision", "to": "brief", "when": "brief_revised"},
     {"from": "publish", "to": "remote_ci", "when": "published_or_not_required"},
     {"from": "publish", "to": "user_decision", "when": "publish_failed"},
     {"from": "remote_ci", "to": "done", "when": "remote_ci_passed_or_not_required"},
@@ -77,7 +78,7 @@
   "limits": {"max_repair_attempts": 10, "max_identical_repair_failures": 2, "max_brief_rewrites": 2, "max_base_syncs": 3, "max_interrogations": 2, "max_remote_ci_reruns": 2},
   "invariants": [
     "A remote CI failure whose text is only an infrastructure signal (HTTP 403 or 429, rate limit, DNS, refused or reset connection, failed download, runner assignment) and names none of the paths this run changed is not repaired with code: the driver reruns only the failed jobs (gh run rerun --failed) and observes remote_ci again, at most limits.max_remote_ci_reruns times per pushed head; past that limit, on a host it cannot rerun, or when the rerun fails, it goes to user_decision as environment_failure with the original failure text kept. Any other failure follows the usual remote_ci failure edge.",
-    "No write-capable node is reachable before the current brief is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the brief records its choices as decisions with nothing left in needs_human or open_questions. Auto approval also needs every acceptance_map criterion covered or out of scope with a reason; deliver returns to brief only through revise, and repair returns to brief only through check_command_error: a required check failed because its command is wrong (usage error, missing file, missing command, shell syntax), which uses limits.max_brief_rewrites and not a repair attempt; either way the new brief needs approval again.",
+    "No write-capable node is reachable before the current brief is approved: user_explicitly_approved, or auto_approved_by_policy when the user setting HM_APPROVAL or HM_APPROVAL_REPOS resolves to auto and the brief records its choices as decisions with nothing left in needs_human or open_questions. Auto approval also needs every acceptance_map criterion covered or out of scope with a reason; deliver returns to brief only through revise, user_decision returns to brief only through revise and only when repair handed the run to a person (attempts stay cumulative and the repair limit counts from there), and repair returns to brief only through check_command_error: a required check failed because its command is wrong (usage error, missing file, missing command, shell syntax), which uses limits.max_brief_rewrites and not a repair attempt; in every case the new brief needs approval again.",
     "A blocking finding cannot transition directly to done.",
     "Every repair is followed by required checks and re-review.",
     "publish commits, pushes, and opens a PR only as .ai-harness/harness.json git_policy allows; it never merges, force-pushes, or pushes to the base branch.",

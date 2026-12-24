@@ -416,6 +416,18 @@ for f in "$ROOT/docs/workflows.md" "$ROOT/skills/harness-init/SKILL.md" "$ROOT/t
 done
 pass "completion-condition map: graphs, validators, and docs"
 
+# 수리 한도 멈춤의 revise(#1301): user_decision에서 나가는 전이는 brief로 가는 brief_revised 하나만 받는다. 없는 예전 그래프도 유효하다.
+assert_eq "brief:brief_revised" "$(jq -r '[.transitions[] | select(.from == "user_decision") | "\(.to):\(.when)"] | join(",")' "$FEATURE_GRAPH")" "user_decision leads only back to the brief"
+assert_contains "$(jq -r 'first(.invariants[] | select(startswith("No write-capable node is reachable before the current brief is approved")))' "$FEATURE_GRAPH")" "user_decision returns to brief only through revise" "the approval invariant covers revise at user_decision"
+REVISE_GRAPH="$TEST_TMP/revise-graph.json"
+jq 'del(.transitions[] | select(.from == "user_decision"))' "$FEATURE_GRAPH" >"$REVISE_GRAPH"
+"$ROOT/scripts/validate-feature-graph.sh" "$REVISE_GRAPH" >/dev/null || fail "a graph without the user_decision edge stays valid"
+for bad in '{"from": "user_decision", "to": "deliver", "when": "brief_revised"}' '{"from": "user_decision", "to": "brief", "when": "anything"}' '{"from": "user_decision", "to": "brief"}'; do
+  jq --argjson bad "$bad" '.transitions += [$bad]' "$REVISE_GRAPH" >"$REVISE_GRAPH.bad"
+  if "$ROOT/scripts/validate-feature-graph.sh" "$REVISE_GRAPH.bad" >/dev/null 2>&1; then fail "user_decision may leave only to brief on brief_revised: $bad"; fi
+done
+pass "the feature graph validator accepts only user_decision -> brief on brief_revised (#1301)"
+
 # base 충돌 동기화(#508): feature·bug-fix 그래프는 merge가 충돌로만 막히면 쓰기 노드 sync_base로 가고, sync_base는 remote_ci나 사람에게만 간다.
 for pair in "validate-feature-graph.sh:$FEATURE_GRAPH" "validate-bug-fix-graph.sh:$BUG_FIX_GRAPH"; do
   validator="$ROOT/scripts/${pair%%:*}"
