@@ -1349,6 +1349,9 @@ ci_rerun_flaky() { # file project scope pr
 # 호스트가 준 head(Bitbucket은 12자리)가 판정한 40자리 커밋의 접두인지. 짧거나 비면 다른 커밋으로 본다.
 same_head() { [[ ${#2} -ge 12 && "$1" == "$2"* ]]; }
 
+# CI가 하나도 없는 PR(ci: none)을 no_ci로 넘기기 전에 기다리는 초(#1291). PR을 연 직후 CI가 아직 등록되지 않은 경우를 지킨다.
+NO_CI_GRACE_S=900
+
 sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출력, 기다리면 아무것도 출력하지 않는다
   local item="" project="" scope="" pr="" head="" method="" repo="" base="" since="" at="" st="" rc=0 age=0 now_head="" created=""
   local wait_s=0 require_ci=true ci="" review_pending=false limited=false reset_left="" tried_s=0 tried_at="" limit_s=0
@@ -1411,6 +1414,8 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   if [[ "$s_behind" == true ]]; then sweep_revalidate "$1"; return; fi
   # CI가 없는 저장소는 require_ci가 false일 때만 병합한다(사용자 설정·기준 브랜치 manifest 어느 쪽도 true가 아닐 때). 실패는 어느 설정에서도 막는다.
   [[ "$ci" == none && "$require_ci" == false ]] && ci=success
+  # CI가 없는 상태는 기다려도 바뀌지 않으므로 유예만 지나면 wait_hours를 기다리지 않고 넘긴다(#1291).
+  if [[ "$ci" == none ]] && (( age > NO_CI_GRACE_S )); then echo "no_ci"; return; fi
   case "$ci" in
     failure) ci_rerun_flaky "$1" "$project" "$scope" "$pr"; return ;;
     success) ;;
@@ -1513,6 +1518,9 @@ command_notify() {
           "ai-harness 자동 병합: " + ([.[] | select(.event == "auto_merged")] | length | tostring) + "건 병합, "
           + ([.[] | select(.event == "auto_merge_skipped")] | length | tostring) + "건은 사람 확인 필요 — "
           + ([.[] | "\(.artifact) (\(if .event == "auto_merged" then "병합" + (if .reason then ", " + (.reason | tostring) else "" end) else (.reason | tostring) end))"] | .[-5:] | join(", "))
+          + (if any(.[]; .reason == "no_ci") then
+              "\nno_ci는 CI가 없는 저장소의 PR입니다 — 수동으로 병합하거나, CI 없이도 자동 병합하려면 ~/.ai-harness/config에 HM_AUTO_MERGE_REQUIRE_CI=0(또는 기준 브랜치 .ai-harness/harness.json에 auto_merge.require_ci: false)을 설정하세요. 둘 중 한쪽이라도 true면 CI를 요구합니다."
+            else "" end)
         end' 2>/dev/null)" && { mkdir -p "$AM_DIR" && printf '%s\n' "$total" >"$marker"; } || msg=""
     # 예전 저장소 허용 스위치(auto_merge.sync·harvest)가 남은 저장소를 봤으면 더는 쓰지 않는다고 한 번만 알린다.
     if [[ ! -f "$AM_DIR/legacy_switch_noticed" ]]; then
