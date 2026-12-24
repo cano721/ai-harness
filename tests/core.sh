@@ -641,6 +641,39 @@ for phrase in '한 묶음 diff' '`delegation.md`를 먼저 쓰고 `AGENTS.md`를
 done
 pass "workspace init and sync split the handoff detail into delegation.md (#1287)"
 
+# 기획 멤버의 팀 스킬·명령 연결(#1356)은 묻고 승인받아야 하고, 기획 멤버가 없는 workspace에서는 나오지 않아야 한다.
+# 구간별로 본다 — 다른 절에 같은 문구가 있어도 통과하면 안 된다.
+HARNESS_INIT_WS_CONFIRM="$(sed -n '/^### 7-2\. /,/^### 7-3\. /p' <<<"$HARNESS_INIT_CONTENT")"
+assert_contains "$HARNESS_INIT_WS_CONFIRM" '연결할지 7-3에서 더 묻는다' "workspace confirmation points to the link question"
+HARNESS_INIT_WS_LINK="$(sed -n '/^#### 기획 멤버 연결/,/^### 7-4\. /p' <<<"$HARNESS_INIT_WS_OUTPUT")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'workspace-link.sh plan --root .' 'workspace-link.sh apply --root . --member' '`members`가 비면 이 소절을 건너뛰고' \
+  '연결할지 묻는다' '여럿이면' '고르게 한다' '고른 멤버로만 `apply`' '`skipped`' '`fallback`' 'claude --add-dir' \
+  '`@<기획 멤버>/.ai-harness/docs/workspace-rules.md`' '포인터' '본문은 복사하지 않는다' '`rules`가 비면 제안하지 않는다' '그 저장소에서 한다'; do
+  assert_contains "$HARNESS_INIT_WS_LINK" "$phrase" "workspace init link step says: $phrase"
+done
+HARNESS_INIT_WS_AGENTS="$(sed -n '/^### 7-4\. /,/^### 7-5\. /p' <<<"$HARNESS_INIT_CONTENT")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in '연결된 팀 스킬의 명령은 기획 멤버 루트에서 실행한다' '`claude --add-dir <기획 멤버>`로 연 세션에서만 로드되고' \
+  '멤버의 훅·settings는 연결해도 그 저장소 세션에서만 로드된다'; do
+  assert_contains "$HARNESS_INIT_WS_AGENTS" "$phrase" "workspace planning routing says: $phrase"
+done
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'workspace-link.sh plan --root .' '`--sync`만 있으면 `plan`만 돌리고 쓰지 않는다' '`--apply`여도 링크와 보호 파일은 승인 뒤에만' \
+  '상태별 동선 표' '소비처 점검' '대상 브랜치 대조' '기획 멤버가 없으면 링크·규칙 문서·라우팅은 제안하지 않는다'; do
+  assert_contains "$HARNESS_INIT_WS_SYNC" "$phrase" "workspace sync link check says: $phrase"
+done
+pass "workspace init and sync offer the planning member link (#1356)"
+
+# 인계 규칙은 읽는 시점의 절에 있어야 쓰인다(#1356).
+DELEGATION_PROMPT="$(sed -n '/^## 인계 프롬프트/,/^## 승인 중계/p' <<<"$DELEGATION_DOC_CONTENT")"
+DELEGATION_DONE="$(sed -n '/^## 완료 판정/,/^## 병합된 worktree 정리/p' <<<"$DELEGATION_DOC_CONTENT")"
+assert_contains "$DELEGATION_PROMPT" '상태별 동선 표(상태, 보이는 것, 다음 행동)를 먼저 쓴다' "a screen handoff starts with a state flow table"
+assert_contains "$DELEGATION_PROMPT" '최신 base에서 소비처를 점검' "a shared enum handoff checks its consumers on the latest base"
+assert_contains "$DELEGATION_DONE" 'PR 호스트 API로 대상 브랜치를 조회해 인계한 base와 대조한다' "a completion report is checked against the handed-off base"
+assert_contains "$DELEGATION_DONE" '다르면 완료로 전하지 않' "a PR on another base is not reported as done"
+pass "delegation.md carries the screen, shared contract, and base check rules (#1356)"
+
 # harvest가 git 이력의 반복 실수를 검사로 승격한다(#971).
 assert_contains "$HARVEST_CONTENT" "대상 저장소 git 이력" "harvest reads the target repo git history as evidence"
 assert_contains "$HARVEST_CONTENT" "되돌린다·복원·누락·fix" "harvest looks at revert and fix-style commits"
