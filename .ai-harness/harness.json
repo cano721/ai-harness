@@ -40,7 +40,7 @@
       "template_version": "0.141.0"
     },
     ".agents/skills/implement-feature/SKILL.md": {
-      "content_sha256": "905fad00521061d437afda874201550bacca3d41ecd0f9d23a7b51ed90fc2302",
+      "content_sha256": "ba48c97b17eafb68efb91570a14e75344c18628f015ce8851ee8a1af170a43bd",
       "template_version": "0.141.0",
       "renderer": 1
     },
@@ -55,7 +55,7 @@
       "renderer": 1
     },
     ".claude/commands/implement-feature.md": {
-      "content_sha256": "2a60fd48ab53cb97e12b2d2b93c2bab24c5a3d44d77566613f220ef66cad8b84",
+      "content_sha256": "ec9be1f0fbd0811f30eed14b95e03be3f14e5f8b09766774ce958b35c5517a03",
       "template_version": "0.141.0",
       "renderer": 1
     },
