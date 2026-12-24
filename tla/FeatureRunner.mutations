@@ -86,3 +86,9 @@ cfg FeatureRunner.cfg
 detects WithinLimits
 - IF cmdErr /\ rewrites < MaxBriefRewrites
 + IF cmdErr
+
+mutation user_decision의 revise가 repair가 넘긴 멈춤인지 보지 않는다 (#1301 rv_repair_stop 검사 제거)
+cfg FeatureRunner.cfg
+detects ReviseOnlyAtRepairStop
+- /\ repairStop                                   \* rv_repair_stop
++ /\ TRUE

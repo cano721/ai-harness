@@ -13,7 +13,8 @@ The model is `tla/FeatureRunner.tla`. It checks every order of runner steps, age
 |---|---|---|
 | `WriteOnlyAfterApproval` | deliver, repair, publish and sync_base are reached only for a brief version that a person approved or the auto-policy approved. | Code is changed, pushed or merged for a brief nobody accepted. |
 | `AutoApprovalSound` | Auto-policy approves only a brief with empty needs_human, no open_questions, and every completion condition mapped. | An unattended run ships a choice only a person may make. |
-| `WithinLimits` | attempts ≤ limits.max_repair_attempts, brief_rewrites ≤ max_brief_rewrites, base_syncs ≤ max_base_syncs. | A limit is exceeded silently. |
+| `ReviseOnlyAtRepairStop` (#1301) | revise reopens `user_decision` only when repair handed the run over. | A run stopped by an unverified UI, a failed publish or a blocked merge restarts from the brief. |
+| `WithinLimits` | attempts since the last revise at a repair stop ≤ limits.max_repair_attempts, brief_rewrites ≤ max_brief_rewrites, base_syncs ≤ max_base_syncs. | A limit is exceeded silently. |
 | `RunnerStops` (liveness) | Every stretch in which the runner process runs ends: in a terminal node or by exiting to wait for a person. | The runner loops forever, burning model calls. |
 | `AcceptedReviseHonored` | A revise the CLI answered with exit 0 sends the run back to the brief. | The person's change is dropped and the old brief is published. |
 

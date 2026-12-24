@@ -48,6 +48,8 @@
 #     원인 위치 cause_location(production|tests, #699)도 필수다. tests로 적었고 regression 노드의 변경이 모두 tests/** 안이면
 #     fix 노드가 아무것도 바꾸지 않아도 incomplete로 끝내지 않고 verify로 간다(state .fix_skipped·progress.log에 사유).
 #   - revise: 승인 대기(approval)와 그래프에 <노드> → brief brief_revised 엣지가 있는 노드(feature의 deliver)에서 받는다.
+#     feature의 user_decision은 repair가 넘긴 멈춤(수리 한도·제품 판단·명령 재작성 한도)만 받는다(#1301). 다른 노드에서 온 멈춤은 2로 거부한다.
+#     attempts는 누적으로 두고 그때 값을 .repair_base에 남겨, 수리 한도는 그 뒤의 횟수로 센다. 새 Brief는 승인 게이트를 다시 거친다.
 #     러너가 그 노드를 실행 중이면 상태를 건드리지 않고 $RUN/revise-request.json만 남기고, 러너가 세션이 끝난 뒤 Brief로 돌아간다.
 #     요청을 쓰는 사이 러너가 그 노드를 지났으면 요청을 회수하고 "already past deliver"와 exit 2로 알린다. 러너는 deliver 끝에
 #     요청 수령 마감 표식($RUN/revise-closed)을 만든 뒤 요청을 마지막으로 확인하고, 표식을 본 revise는 요청을 회수한다. 가져가기·회수는
@@ -163,7 +165,9 @@ usage: workflow-driver.sh <command> [--workflow feature|bug-fix|general|review|p
                                                         --base → 출처가 맞는 규칙의 대상 → merge_policy.base → 폴백 순이다. 기준이 main·master인데 작업 브랜치가 다른 통합 브랜치에서 갈라졌으면
                                                         publish가 push 전에 멈춘다. PR의 실제 대상은 호스트 응답으로 다시 읽어 다르면 사람에게 넘긴다
   revise  --feedback "<바꿀 점>"                         승인 대기 중인 Brief를 피드백으로 다시 만든다. 그래프에 deliver → brief(brief_revised)가 있으면
-                                                        deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0)
+                                                        deliver에서도 받는다 — 실행 중이면 러너를 멈추지 않고 그 세션이 끝난 뒤 Brief로 돌아간다(0).
+                                                        user_decision → brief(brief_revised)가 있으면 repair가 넘긴 user_decision(수리 한도 등)에서도 받는다 —
+                                                        지금 작업 트리를 두고 Brief(검사 명령 포함)를 고쳐 다시 승인받는다. 다른 노드에서 온 user_decision은 2로 거부한다
           --select "<ID,ID...>"                         polish만: 고칠 목록에서 고칠 항목을 바꾼다(모델을 부르지 않는다). 다시 승인을 기다린다
   resume  [--accept-changes]                            승인을 확인하고 멈춘 노드부터 이어 간다. 원격 CI 실패(remote_ci_failed·environment_failure)로
                                                         user_decision에 멈춘 release 런은 HEAD가 그때 본 head와 같으면 remote_ci부터 같은 head의 CI를
@@ -2396,13 +2400,19 @@ general_route_away() { # brief.json
 revise_nodes() {
   local from when nodes=$'approval\n' out="" n
   while IFS=$'\t' read -r from when _; do
-    [[ "$when" != brief_revised ]] || nodes+="$from"$'\n'
+    [[ "$when" == brief_revised ]] || continue
+    [[ "$from" != user_decision ]] || from+=" (only when repair handed the run to a person)"
+    nodes+="$from"$'\n'
   done <<<"$GRAPH_EDGES"
   while IFS= read -r n; do
     out+="${out:+, }$n"
   done <<<"$(printf '%s' "$nodes" | LC_ALL=C sort -u)"
   printf '%s\n' "$out"
 }
+
+# repair가 사람에게 넘긴 멈춤인가(#1301). 이 멈춤만 user_decision → brief 전이로 돌아갈 수 있다.
+REPAIR_STOP_JQ='((.history // [] | last) as $h | $h.from == "repair" and $h.to == "user_decision")'
+revise_from_user_decision() { [[ "$(edge_to user_decision brief_revised)" == brief ]]; }
 
 # 실행 중에 다른 세션이 남긴 revise 요청을 받는다. 받았으면 0.
 # 요청은 mv로 먼저 가져온 뒤 읽는다(#966). revise CLI의 회수(mv)와 둘 중 하나만 이기므로, 회수에 진 CLI는 반영된다고 답해도 된다.
@@ -3730,12 +3740,15 @@ check_command_errors() { # checks.json → JSON 배열 [{command, exit, reason, 
        excerpt: (.excerpt // .tail // "" | split("\n") | .[:20] | join("\n"))} | select(.reason != ""))' "$1" --args "${reasons[@]}"
 }
 
+# 수리 한도로 세는 횟수. user_decision에서 revise한 런(#1301)은 그 뒤의 수리만 센다. attempts는 기록 라벨이라 누적으로 둔다.
+REPAIRS_USED_JQ='(.attempts - (.repair_base // 0))'
+
 # 검사 실패마다 부른다(findings를 기록한 뒤). 명령 자체의 오류(#1020)가 있으면 기록만 하고 repair 노드가 attempts를 쓰기 전에 본다 —
 # 진짜 실패가 섞여 있어도 명령부터 고친다. repair가 없는 그래프(polish)는 예전 그대로다.
 # 나머지 실패는 이렇게 센다. repair 뒤의 실패는 시그니처 연속 횟수를 센다.
 # 확정된 환경 오류이거나 같은 실패가 그래프 limit만큼 이어지면 사람의 판단을 요청한다 — 전이는 그래프의 repair 단계가 고른다.
 note_check_failure() { # checks.json
-  local checks="$1" signature streak=1 location command_errors
+  local checks="$1" signature streak=1 location command_errors repairs
   if has_node repair; then
     command_errors="$(check_command_errors "$checks")"
     if [[ "$command_errors" != "[]" ]]; then
@@ -3745,7 +3758,8 @@ note_check_failure() { # checks.json
     fi
   fi
   signature="$(check_signature "$checks")"
-  if [[ "$(state .attempts)" -gt 0 ]]; then
+  repairs="$(state "$REPAIRS_USED_JQ")"
+  if [[ "$repairs" -gt 0 ]]; then
     if [[ "$signature" == "$(state '.repair_failure_signature // ""')" ]]; then
       streak=$(( $(state '.repair_failure_streak // 0') + 1 ))
     fi
@@ -3754,7 +3768,7 @@ note_check_failure() { # checks.json
   location="$(dependency_failure_location "$checks")"
   if [[ -n "$location" ]]; then
     request_user_decision "a required check failed at a dependency outside the changed files ($location); fix the environment (install or rebuild dependencies), not the code"
-  elif [[ "$(state .attempts)" -gt 0 ]] && ((streak >= MAX_IDENTICAL_FAILURES)); then
+  elif [[ "$repairs" -gt 0 ]] && ((streak >= MAX_IDENTICAL_FAILURES)); then
     request_user_decision "the same required-check failure repeated in $streak consecutive repair rounds (limit $MAX_IDENTICAL_FAILURES): $(jq -r 'map(.command + ": " + (.error | gsub("\n"; " / "))) | join(" | ")' <<<"$signature")"
   fi
 }
@@ -3771,18 +3785,26 @@ check_command_feedback() {
     + "\nFix only the wrong commands in checks and final_checks (the form the project documents give, with every required argument and the real path), keep the other items as they are, and do not change the scope. When a missing file is one this change must create, keep the command and say clearly in the brief that this change creates that file."'
 }
 
-# 명령을 고친 뒤에는 attempts가 그대로라 다음 검사가 같은 라벨의 결과·로그를 덮는다. 잘못된 명령의 기록을 <라벨>.command-error-<n>으로 남긴다.
-keep_command_error_checks() {
-  local label kept n=1 file
-  label="$(state '.last_checks // ""')"
-  [[ -n "$label" && -f "$RUN/$label.checks.json" ]] || return 0
-  while [[ -e "$RUN/$label.command-error-$n.checks.json" ]]; do n=$((n + 1)); done
-  kept="$label.command-error-$n"
+# Brief로 돌아간 뒤에는 attempts가 그대로라 다음 리뷰·검사가 같은 라벨의 출력·결과·로그를 덮는다. 지금 기록을 <라벨>.<이유>-<n>으로 남긴다.
+keep_label_records() { # label 이유
+  local label="$1" kept n=1 file
+  [[ -f "$RUN/$label.checks.json" || -f "$RUN/$label.out" ]] || return 0
+  while [[ -e "$RUN/$label.$2-$n.checks.json" || -e "$RUN/$label.$2-$n.out" ]]; do n=$((n + 1)); done
+  kept="$label.$2-$n"
+  [[ ! -f "$RUN/$label.out" ]] || cp "$RUN/$label.out" "$RUN/$kept.out"
+  [[ -f "$RUN/$label.checks.json" ]] || return 0
   for file in "$RUN/$label".check[0-9]*.log; do
     [[ ! -f "$file" ]] || cp "$file" "$RUN/$kept${file#"$RUN/$label"}"
   done
   jq --arg from "$RUN/$label.check" --arg to "$RUN/$kept.check" 'def moved: if type == "string" and startswith($from) then $to + .[($from | length):] else . end;
     map(if .log then .log |= moved else . end | if .rerun then .rerun.log |= moved else . end)' "$RUN/$label.checks.json" >"$RUN/$kept.checks.json"
+}
+
+# 잘못된 명령(#1020)의 기록을 <라벨>.command-error-<n>으로 남긴다.
+keep_command_error_checks() {
+  local label
+  label="$(state '.last_checks // ""')"
+  [[ -z "$label" ]] || keep_label_records "$label" command-error
 }
 
 request_user_decision() { # reason → 다음 repair 단계가 그래프의 user_decision 전이로 넘긴다
@@ -7520,8 +7542,9 @@ execute() {
           | map(sub("\\n+\\z"; "")) | join("")')$(if [[ "$WORKFLOW" == review ]]; then review_checks_note '; '; fi)" ;;
         *) printf '%s\n' "$(state '.findings')" >"$RUN/unresolved.json"
            # UI 미검증 멈춤(#926)은 손으로 publish하라고 하지 않고 approval auto가 대신하지 않는 이유와 resume --accept-ui를 안내한다.
-           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" --arg why "$UI_STOP_WHY" --arg id "$RUN_ID" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
-             + (if .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not) then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published. " + $why + ": to publish with the UI unverified, resume --run " + $id + " --accept-ui [--reason \"<사유>\"]; or make verification possible, then start a new run)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
+           finish "$node" "a person must decide$(state 'if .repair_stall then " (" + .repair_stall + ")" else "" end')$(state 'if .release.blocked then " (release " + (.release.tag // "") + ": " + .release.blocked + ")" else "" end')$(state 'if .base_sync_failed then " (base sync: " + .base_sync_failed + ")" else "" end')$(state 'if .post_merge.failed then " (merged as " + .merge.commit[:12] + ", post-merge check failed: " + .post_merge.failed + "; not reverted)" elif .merge.blocked then " (merge blocked: " + (.merge.blocked | join("; ")) + ")" else "" end')$(state 'if .remote_ci.environment_failure then " (remote CI environment failure: " + (.environment_failure // "") + "; no code was changed for it" + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(state 'if .remote_ci.status == "unverified" then " (remote CI unverified: " + .remote_ci.summary + (if (.remote_ci.pr_url // "") != "" then "; PR: " + .remote_ci.pr_url else "" end) + ")" else "" end')$(jq -r --arg u "$UI_UNVERIFIED" --arg bu "$BEHAVIOR_UNVERIFIED" --arg why "$UI_STOP_WHY" --arg id "$RUN_ID" --arg rv "$(if revise_from_user_decision; then printf yes; fi)" '(if .behavior_review.status == "unverified" then " (" + $bu + ": " + .behavior_review.summary + "; evidence: " + .behavior_review.evidence_dir + "; nothing was published — make the entry points drivable, then start a new run or drive them and publish by hand)" else "" end)
+             + (if .ui_review.status == "unverified" and (.ui_review.accepted_by_user | not) then " (" + $u + ": " + .ui_review.summary + "; evidence: " + .ui_review.evidence_dir + "; nothing was published. " + $why + ": to publish with the UI unverified, resume --run " + $id + " --accept-ui [--reason \"<사유>\"]; or make verification possible, then start a new run)" else "" end)
+             + (if $rv == "yes" and '"$REPAIR_STOP_JQ"' then "; to change the brief or its checks and continue this run from the current tree: revise --feedback \"<바꿀 점>\" --run " + $id + " (the new brief needs approval again)" else "" end)' "$STATE"); $(state 'if (.design_options.missing // [] | length) > 0 then " (design options not drawn or captured: " + (.design_options.missing | join(", ")) + "; nothing was changed — draw them or start again with the screen described)" else "" end'); see $RUN/unresolved.json" ;;
       esac
     fi
     # review가 수리 동의를 기다리던 노드면 그 노드를 다시 실행하지 않고 동의만 확인한다.
@@ -8741,7 +8764,7 @@ Fix the evidence record so every path names one of these files, or drive the che
             else printf '; this graph cannot return to the brief to fix a command'; fi)"
         fi
         # 수리 한도·제품 판단으로 사람에게 넘기는 엣지는 그래프가 정한다(review는 re_review가 한도를 본다).
-        if [[ "$(state '.needs_user_decision // false')" == true || "$(state .attempts)" -ge "$MAX_REPAIR" ]]; then
+        if [[ "$(state '.needs_user_decision // false')" == true || "$(state "$REPAIRS_USED_JQ")" -ge "$MAX_REPAIR" ]]; then
           local escalate
           escalate="$(edge_when repair user_decision)"
           if [[ -z "$escalate" ]]; then
@@ -9827,14 +9850,26 @@ case "$CMD" in
     ;;
   revise)
     [[ -n "$FEEDBACK" || -n "$SELECT" ]] || usage
-    node="$(state .node)"
+    rv_status="" rv_attempts="" rv_repair_stop="" rv_filter='.feedback = $f | .brief_rewrites = 0'
+    state_vars 'node=.node' 'rv_status=.status' 'rv_attempts=.attempts' "rv_repair_stop=$REPAIR_STOP_JQ"
     if [[ "$node" == approval ]]; then
       revise_edge=brief_changed_or_not_approved
     elif [[ "$WORKFLOW" == plan && -z "$SELECT" && "$(state .status)" == waiting_approval ]] && [[ "$node" == prd_approval || "$node" == policy_approval ]]; then
       # plan 게이트의 거절: 피드백을 가지고 그 게이트가 확정하려던 초안 노드(prd·policy_apply)로 돌아간다.
       revise_edge="$(edge_when "$node" "$(plan_draft_node "$node")")"
       [[ -n "$revise_edge" ]] || { printf 'the project graph has no edge from %s back to %s; sync the harness (/harness-init --sync)\n' "$node" "$(plan_draft_node "$node")" >&2; exit 2; }
-    elif [[ -z "$SELECT" ]] && has_edge "$node" brief_revised; then
+    elif [[ "$node" == user_decision ]] && revise_from_user_decision; then
+      # repair가 넘긴 멈춤만 Brief로 돌아간다(#1301). 다른 노드에서 온 멈춤은 Brief를 고쳐 풀 수 없다.
+      if [[ "$rv_status" != user_decision || "$rv_repair_stop" != true ]]; then
+        printf 'revise works at user_decision only when repair handed the run to a person (repair limit, product decision, or a wrong check command); this run stopped another way (status: %s). Nothing was changed\n' "$rv_status" >&2
+        exit 2
+      fi
+      revise_edge=brief_revised
+      # 지난 멈춤의 수리 기록과 결과를 비운다. 검사 명령만 고친 Brief면 deliver가 더 바꿀 것이 없어도 review로 간다(.command_fix).
+      rv_filter+=' | .repair_base = .attempts | .command_fix = true | .check_command_error = null
+        | .findings = [] | .needs_user_decision = false | .repair_stall = null | .repair_checks = []
+        | .repair_failure_signature = "" | .repair_failure_streak = 0 | .checks_verified_attempt = null | del(.message, .finished_at)'
+    elif [[ -z "$SELECT" && "$node" != user_decision ]] && has_edge "$node" brief_revised; then
       revise_edge=brief_revised
     else
       printf 'revise works only while waiting for approval of a brief or at a node the graph returns to the brief from (accepts: %s; node: %s)\n' "$(revise_nodes)" "$node" >&2
@@ -9900,8 +9935,12 @@ case "$CMD" in
       fi
       rm -f "$RUN/revise-request.json"
     fi
-    state_set '.feedback = $f | .brief_rewrites = 0' --arg f "$FEEDBACK"
-    go "$node" "$revise_edge"
+    # 다음 review와 그 안의 final_checks는 같은 attempts 라벨을 다시 쓴다.
+    if [[ "$node" == user_decision ]]; then
+      keep_label_records "review-$rv_attempts" revised
+      keep_label_records "final-$rv_attempts" revised
+    fi
+    go "$node" "$revise_edge" "$rv_filter" --arg f "$FEEDBACK"
     ;;
   resume)
     # 결정 답(#716)은 결정 대기 런만 받는다. 답 없는 resume도 결정 대기를 바꾸지 않고 다시 10으로 끝난다.
