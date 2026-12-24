@@ -2,6 +2,7 @@
 # 이슈 감시 큐의 GitHub 쓰기 재시도(scripts/issue-auto.sh, #1221): 병합 검증 뒤 done 처리의 라벨·이슈 닫기·결과 코멘트 쓰기가 일시 오류로
 # 실패해도 기록의 pending_writes에 남겨 다음 tick이 다시 쓴다(성공하면 지움, 실패하면 attempts 증가, HM_ISSUE_AUTO_WRITE_RETRY_MAX 도달 시 포기·
 # pending_write_gave_up 이벤트). 재시도 라벨은 그 시점 기록 status를 따른다. 가짜 gh의 쓰기 실패 장치(gh-write-fail-edit·close·comment)를 쓴다.
+# 남은 쓰기 기록까지 잃어 working 라벨만 남은 이슈의 sync 대조와 그 유실 알림(#1336)도 다룬다.
 # 공용 준비는 tests/lib-issue-auto.sh. 실제 GitHub·러너·LLM은 부르지 않는다.
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -82,5 +83,83 @@ ia run >/dev/null 2>&1
 assert_eq '["harness:done"]' "$(ia_labels 803)" "W5 the retried label follows the record status, not the stored state"
 assert_eq 0 "$(ia_pending 803)" "W5 the label entry is cleared"
 pass "issue-auto retries the label by the current record status"
+
+# 기록을 직접 심는다(worker를 거치지 않는 기록 ↔ 라벨 불일치 재현).
+ia_plant() { # $1=번호 $2=status [$3=더할 jq 객체]
+  jq --arg k "acme#$1" --arg id "$1" --arg s "$2" --argjson x "${3:-null}" '.issues[$k] = ({project:"acme", id:$id, status:$s} + ($x // {}))' \
+    "$IA_DATA/issue-auto/state.json" >"$IA_DATA/issue-auto/state.plant" && mv "$IA_DATA/issue-auto/state.plant" "$IA_DATA/issue-auto/state.json"
+}
+ia_all_labels() { jq -c --argjson n "$1" '[.[] | select(.number == $n) | .labels[].name]' "$IA_STUB/issues.json"; }
+
+# W6. 쓰기 기록 없이 working 라벨만 남은 끝난·대기 기록은 sync가 기록 status 라벨로 맞춘다(state_labels로 바꾼 working 이름과 기본 이름 모두).
+ia_reset; ia_source '{"state_labels":{"working":"in-progress"}}'
+n=811
+for s in failed needs-info needs-decision needs-review; do
+  ia_issue "$n" alice harness:working "$ACC"; ia_plant "$n" "$s"; n=$((n + 1))
+done
+ia_issue 815 alice in-progress "$ACC"; ia_plant 815 failed
+ia sync >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 811)" "W6 a failed record replaces the leftover working label"
+assert_eq '["harness:needs-info"]' "$(ia_labels 812)" "W6 a needs-info record replaces the leftover working label"
+assert_eq '["harness:needs-decision"]' "$(ia_labels 813)" "W6 a needs-decision record replaces the leftover working label"
+assert_eq '["harness:needs-review"]' "$(ia_labels 814)" "W6 a needs-review record replaces the leftover working label"
+assert_eq '["harness:failed"]' "$(ia_all_labels 815)" "W6 the configured working label name is reconciled too"
+assert_eq 5 "$(ia_ev_count label_reconciled)" "W6 one label_reconciled event per reconciled issue"
+pass "issue-auto sync reconciles a leftover working label with the record status"
+
+# W7. 라벨 쓰기와 pending_add의 state 쓰기가 함께 실패하면 남은 쓰기가 없다 — 그래도 다음 sync가 라벨을 고친다.
+ia_reset; ia_mode '{"exit":1,"status":"failed"}'
+ia_issue 816 alice "" "$ACC"
+# worker의 실패 라벨 쓰기 시점에만 가짜 gh를 실패시키고 state.json.tmp를 디렉터리로 만든다(state_write 실패). 뒤따르는 코멘트에서 풀어 기록은 failed로 남는다.
+cat >"$IA_STUB/gh-hook" <<HOOK
+case "\$1 \$2 \$*" in
+  "issue edit "*"--add-label harness:failed"*) echo 1 >"$IA_STUB/gh-write-fail-edit"; mkdir "$IA_DATA/issue-auto/state.json.tmp" ;;
+  "issue comment "*) rmdir "$IA_DATA/issue-auto/state.json.tmp" 2>/dev/null || true ;;
+esac
+HOOK
+ia run >/dev/null 2>"$TEST_TMP/w7.err"
+rm -f "$IA_STUB/gh-hook" "$IA_STUB/gh-write-fail-edit"
+assert_eq failed "$(ia_rec 816 .status)" "W7 setup: the record is failed"
+assert_eq 0 "$(ia_pending 816)" "W7 setup: the pending label write was lost"
+assert_eq '["harness:working"]' "$(ia_labels 816)" "W7 setup: the issue keeps the working label"
+ia sync >/dev/null 2>&1
+assert_eq '["harness:failed"]' "$(ia_labels 816)" "W7 the next sync repairs the label without a pending write"
+pass "issue-auto sync repairs the label after both the write and its pending record failed"
+
+# W9. 남은 쓰기를 기록하지 못하면 조용히 넘기지 않는다(W7 실행의 stderr와 runs.jsonl).
+grep -F 'acme#816' "$TEST_TMP/w7.err" | grep -qw label || fail "W9 stderr names the issue key and op of the lost pending write (stderr: $(cat "$TEST_TMP/w7.err"))"
+assert_eq 1 "$(jq -Rn '[inputs | fromjson? | objects | select(.event == "pending_write_lost" and .issue == "acme#816" and .op == "label")] | length' "$IA_DATA/issue-auto/runs.jsonl")" "W9 one pending_write_lost event for the issue and op"
+pass "issue-auto reports a pending write it could not record"
+
+# W8. 아직 누가 쓰는 중이거나 기록이 없는 working 라벨은 대조하지 않는다. 같은 sync의 대조군(죽은 worker·러너)만 바뀐다.
+ia_reset
+sleep 60 >/dev/null 2>&1 & live=$!
+sleep 0 >/dev/null 2>&1 & gone=$!
+wait "$gone" || true
+for n in 821 822 823 824 825 826 827; do ia_issue "$n" alice harness:working "$ACC"; done
+mkdir -p "$TEST_TMP/w8-live" "$TEST_TMP/w8-gone" "$IA_RUNS/acme/w8-manual"
+jq -n --argjson p "$live" '{status:"running", process:{pid:$p}}' >"$TEST_TMP/w8-live/state.json"
+jq -n --argjson p "$gone" '{status:"running", process:{pid:$p}}' >"$TEST_TMP/w8-gone/state.json"
+jq -n --argjson p "$live" '{run_id:"w8-manual", status:"running", process:{pid:$p},
+  issue:{source:"github", ref:"825", url:"https://github.com/acme/svc/issues/825"}}' >"$IA_RUNS/acme/w8-manual/state.json"
+ia_plant 821 working "{\"worker_pid\":$live}"
+ia_plant 822 failed "{\"worker_pid\":$live}"
+ia_plant 824 needs-decision "{\"runner_dir\":\"$TEST_TMP/w8-live\"}"
+ia_plant 825 failed
+# 남은 label 쓰기는 retry_pending_writes 몫이다 — 이번 재시도는 실패시켜 항목이 대조 시점에도 남게 한다.
+ia_plant 826 failed '{"pending_writes":[{"op":"label","state":"failed","at":"2026-12-01T00:00:00Z","attempts":1,"error":"x"}]}'
+echo 1 >"$IA_STUB/gh-write-fail-edit"
+ia_plant 827 failed "{\"worker_pid\":$gone,\"runner_dir\":\"$TEST_TMP/w8-gone\"}"
+ia sync >/dev/null 2>&1
+kill "$live" 2>/dev/null || true
+wait "$live" 2>/dev/null || true
+assert_eq '["harness:working"]' "$(ia_labels 821)" "W8 a working record with a live worker keeps the label"
+assert_eq '["harness:working"]' "$(ia_labels 822)" "W8 a failed record whose worker is still alive keeps the label"
+assert_eq '["harness:working"]' "$(ia_labels 823)" "W8 an issue without a record keeps the label"
+assert_eq '["harness:working"]' "$(ia_labels 824)" "W8 a record whose runner is still busy keeps the label"
+assert_eq '["harness:working"]' "$(ia_labels 825)" "W8 a live manual run of the same issue keeps the label"
+assert_eq '["harness:working"]' "$(ia_labels 826)" "W8 a record with a pending label write is left to the retry"
+assert_eq '["harness:failed"]' "$(ia_labels 827)" "W8 control: the same sync reconciles a record with a dead worker and runner"
+pass "issue-auto sync leaves live, unrecorded and pending working labels alone"
 
 finish_tests

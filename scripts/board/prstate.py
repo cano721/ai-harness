@@ -146,6 +146,8 @@ def apply(items):
     """사람 확인을 기다리는 하네스 항목과 멈춘 러너 카드 중 PR이 이미 끝난 것은 done으로 내린다."""
     now, ask = time.time(), False
     for i in items:
+        if i.get("kind") == "followup":  # 후속 후보는 PR이 병합된 뒤에도 사람이 닫을 때까지 남는다(#1326)
+            continue
         url = i.get("link") or ""
         work = i.get("section") == "work"
         runner = work and i.get("kind") == "runner" and i.get("state") in ("needs_human", "blocked")

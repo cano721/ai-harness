@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # workflow-driver 테스트용 가짜 codex. 프롬프트의 노드 이름과 FAKE_SCENARIO로 동작을 고른다.
 # FAKE_CODEX_ARGS_LOG가 있으면 호출마다 노드·인자를 JSON 한 줄로 남긴다(#1324 리뷰 노드 모델 검사).
+# 깨진 출력(#1282): FAKE_BROKEN_NODE 노드는 처음 FAKE_BROKEN_TIMES번(기본 1) 결과를 깨뜨린다. FAKE_BROKEN_SH(셸, 결과 파일은 $OUT)가 있으면
+#   그 셸이 결과를 고치고, 없으면 깨진 문자(U+FFFD)가 든 한 줄을 덧붙인다.
 set -euo pipefail
 [[ "${1:-}" == exec ]] || exit 64
 shift
@@ -786,6 +788,14 @@ if [[ "$node" == review || "$node" == inspect || "$node" == re_review ]] && [[ -
 elif [[ -f "$out.tmp" ]]; then
   rm -f "$out.tmp"
 fi
+# 리뷰에서 남은 항목(#1326): FAKE_REVIEW_EXTRA(JSON 객체)가 리뷰 노드의 출력 위를 덮는다. FAKE_REVIEW_EXTRA_2가 있으면 두 번째 리뷰부터 그 값을 쓴다.
+if [[ -n "${FAKE_REVIEW_EXTRA:-}" ]] && [[ "$node" == review || "$node" == inspect || "$node" == re_review ]]; then
+  over="$FAKE_REVIEW_EXTRA"
+  [[ -z "${FAKE_REVIEW_EXTRA_2:-}" || ! -f "$FAKE_LOG.review-extra" ]] || over="$FAKE_REVIEW_EXTRA_2"
+  touch "$FAKE_LOG.review-extra"
+  cp "$schema" "$FAKE_LOG.$node.schema"
+  jq --argjson o "$over" '. + $o' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
 # bug-fix Brief(#729): 러너가 준 스키마에 impact가 있으면 영향·데이터 출처 필드를 채운다(기본은 방어 수정 아님).
 # FAKE_BUG_BRIEF(JSON 객체)가 그 위를 덮는다. FAKE_BUG_BRIEF_ONCE가 있으면 러너가 다시 요청한 Brief에는 덮지 않는다.
 if [[ "$node" == brief && -n "$schema" ]] && jq -e '.properties.impact' "$schema" >/dev/null 2>&1; then
@@ -801,4 +811,7 @@ if [[ "$node" == brief && -n "${FAKE_BRIEF_EXTRA:-}" ]]; then
   over="$FAKE_BRIEF_EXTRA"
   [[ -n "${FAKE_BRIEF_EXTRA_REWRITE:-}" && "$prompt" == *"Revise it with this feedback"* ]] && over="$FAKE_BRIEF_EXTRA_REWRITE"
   jq --argjson o "$over" '. + $o | with_entries(select(.value != null))' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+fi
+if [[ -n "${FAKE_BROKEN_NODE:-}" && "$node" == "$FAKE_BROKEN_NODE" ]] && (($(grep -c "^$node " "$FAKE_LOG") <= ${FAKE_BROKEN_TIMES:-1})); then
+  if [[ -n "${FAKE_BROKEN_SH:-}" ]]; then OUT="$out" bash -c "$FAKE_BROKEN_SH"; else printf 'broken 한\xef\xbf\xbd\n' >>"$out"; fi
 fi

@@ -67,6 +67,8 @@ HM_DELIVERY_LEVEL_REPOS=         # 저장소별 단계(<project_id>=<단계>, �
 HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림)
 HM_TARGET_CI_REPOS=              # 저장소별 값(<project_id>=wait|notify, 쉼표 구분). 전체 설정보다 우선
 HM_DESKTOP_NOTIFY=1              # 0이면 병합 커밋 CI 감시의 데스크톱 알림을 보내지 않음(progress.log ALERT·상태 alerts는 남김)
+HM_FOLLOWUP_ISSUES=off           # 러너가 done에서 남긴 후속 후보(리뷰가 막지 않은 항목 중 동작·데이터·호환성 영향)를 이슈로도 만들지: off(기본)|on(런마다 이슈 하나, GitHub만, 감시 큐 라벨 없음)
+HM_FOLLOWUP_ISSUES_REPOS=        # 저장소별 값(<project_id>=off|on, 쉼표 구분). 전체 설정보다 우선
 HM_RUNNER_LIMIT_RESUME=1         # 러너 claude 노드가 사용량 한도로 끝나면 리셋 시각까지 기다렸다 같은 노드부터 다시 돎. 0이면 기다리지 않고 incomplete(메시지에 리셋 시각)
 HM_RUNNER_LIMIT_FALLBACK_MINUTES=60  # 한도 이벤트·문구에 리셋 시각이 없을 때 기다릴 분
 HM_RUNNER_LIMIT_MAX_WAIT_HOURS=192   # 리셋이 이보다 멀면(기본 8일) 기다리지 않고 incomplete
@@ -79,6 +81,8 @@ HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이�
 HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
 HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 이슈 감시 큐로 넘겨 고치고(PR) 해결 검증. 이슈 감시(HM_ISSUE_AUTO)가 꺼져 있어도 이 저장소의 monitor 행만 돎
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
+HM_AUTOFIX_REVIEWERS_REPOS=      # 자동 수정 PR의 리뷰어. "<project_id>=<id>|<id>,<project_id>=<id>"(저장소는 쉼표, 리뷰어는 |). GitHub는 login·org/team, Bitbucket은 {uuid}·account ID. 저장소 항목이 없으면 기준 브랜치 harness.json의 autofix.reviewers, 항목이 비어 있으면(<project_id>=) 지정 안 함
+HM_AUTOFIX_REVIEW_STALE_DAYS=3   # 리뷰 없는 자동 수정 PR을 지연으로 알리는 기준(일). 0이면 알리지 않음
 HM_AUTOFIX_BASH_ALLOW=           # 무인 에이전트에 더 허용할 검증 명령 패턴(세미콜론 구분, 예: "./scripts/ci.sh*")
 HM_AUTOFIX_DEPLOY_WAIT_DAYS=14   # 병합 커밋이 deploy_branch에 보이기를 기다리는 상한. 넘으면 gave_up
 HM_AUTOFIX_MAX_ATTEMPTS=2        # 시그니처당 PR 상한. 넘어서 재발하면 gave_up

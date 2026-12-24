@@ -71,6 +71,7 @@ issue_repo() { # scenario [source] → pr-only 저장소와 이슈 소스 설정
 }
 runs_of_repo() { find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json 2>/dev/null | wc -l | tr -d ' '; }
 approve_and_resume() { say_in_claude "승인"; issue_driver resume; }
+pr_title() { sed -n 's/^gh pr create .*--title \(.*\) --body-file .*/\1/p' "$FAKE_LOG"; } # 가짜 gh가 받은 pr create --title
 
 # A1·A2·B2: 번호로 시작하면 이슈 제목·URL·#N·수용 기준·본문을 담은 요청문으로 런을 시작하고, 본문은 데이터 구분 블록 안에만 있다.
 # 라벨 없는 이슈는 feature로 간다.
@@ -249,7 +250,9 @@ issue_repo is_jira_done jira
 issue_driver start --runtime codex --workflow feature --issue ACME-7
 approve_and_resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the Jira issue run reaches done ($DRIVER_OUT)"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "ACME-7" "publish is told to reference the Jira key"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "put ACME-7 in title, body, and commit_message, and use ACME-7 in branch" "publish is told to reference the Jira key"
+assert_eq "feat: ACME-7 add feature" "$(pr_title)" "a Jira issue run's PR title keeps the key (#1310)"
+assert_eq false "$(run_state .issue.reference_missing)" "a Jira issue run still checks the commits for the key (#1310)"
 assert_contains "$(cat "$IS_HTTP_LOG")" "POST https://acme.atlassian.net/rest/api/3/issue/ACME-7/remotelink" "the PR is linked on the Jira issue"
 [[ -f "$FAKE_LOG.pr-body" ]] || fail "the Jira run writes a PR body"
 assert_eq "$(jq -r '.body' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")/publish.out" | head -n 1)" "$(head -n 1 "$FAKE_LOG.pr-body")" "a Jira run's PR body starts with the model body"
@@ -297,6 +300,8 @@ issue_repo is_acc_ok
 IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" issue_driver start --runtime codex --issue 42
 approve_and_resume
 assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(run_state '.brief_rewrites // 0')" "a brief with a verbatim row per criterion is not rewritten and ends done ($DRIVER_OUT)"
+assert_eq "feat: add feature (#42)" "$(pr_title)" "a GitHub issue run's PR title keeps the (#N) suffix (#1310)"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "end commit_message's subject line and title with \"(#42)\"" "the GitHub publish instruction is unchanged (#1310)"
 IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
 IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
 assert_eq 3 "$(grep -c -- '— 충족' <<<"$IS_COMMENT")" "all three multi-sentence criteria are met"

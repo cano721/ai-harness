@@ -561,6 +561,13 @@ is_local '{"source":"github","repo":"acme/svc","priority_labels":[]}'
 is_reset_logs
 is_run create "t" "$TEST_TMP/create-body.md" >/dev/null
 assert_eq 1 "$(grep -o -- '--label' "$IS_STUB/gh.log" | wc -l | tr -d ' ')" "create skips the priority label when none is configured"
+# --no-queue(#1326): 후속 후보 이슈는 감시 큐가 집지 않게 라벨 없이 만든다. 모르는 옵션은 사용법 오류다.
+is_local_rm
+is_reset_logs
+out="$(is_run create "t" "$TEST_TMP/create-body.md" --no-queue)"
+assert_eq "77:0" "$(jq -r .id <<<"$out"):$(grep -c -- 'label' "$IS_STUB/gh.log" || true)" "create --no-queue adds and creates no label"
+rc=0; is_run create "t" "$TEST_TMP/create-body.md" --queue >/dev/null 2>&1 || rc=$?
+assert_eq 2 "$rc" "create refuses an unknown option"
 is_local '{"source":"jira","project":"ABC"}'
 rc=0; is_run create "t" "$TEST_TMP/create-body.md" >/dev/null 2>&1 || rc=$?
 assert_eq 5 "$rc" "create is unsupported for Jira"
