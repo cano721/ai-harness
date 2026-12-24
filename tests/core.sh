@@ -533,43 +533,48 @@ assert_contains "$HARNESS_INIT_CONTENT" "harness:false" "harness init marks memb
 assert_contains "$HARNESS_INIT_CONTENT" "지금 init할 멤버" "member init is an opt-in follow-up"
 assert_contains "$HARNESS_INIT_CONTENT" "rev-list --count HEAD..origin/<base>" "workspace preflight checks member checkout freshness"
 # Preflight 번호는 ⑤ 병합된 worktree 정리, ⑥ 멤버 최신 여부 확인이다. 본문의 번호 참조가 실제 단계와 어긋나면 안 된다.
+# 인계·대기·정리 상세의 원본은 references/delegation.md다. AGENTS.md는 매 호출에 실리므로 Preflight에는 핵심 금지와 포인터만 둔다(#1287).
+DELEGATION_DOC="$ROOT/skills/harness-init/references/delegation.md"
+assert_file "$DELEGATION_DOC"
+DELEGATION_DOC_CONTENT="$(<"$DELEGATION_DOC")"
 HARNESS_INIT_PREFLIGHT="$(grep -F -- '- **Preflight**: ①' <<<"$HARNESS_INIT_CONTENT")"
-assert_contains "$HARNESS_INIT_PREFLIGHT" "⑤ 각 멤버의 \`git worktree list --porcelain\`" "workspace preflight step 5 is the merged-worktree cleanup"
+assert_contains "$DELEGATION_DOC_CONTENT" "각 멤버의 \`git worktree list --porcelain\`" "the worktree cleanup starts from each member's worktree list"
+assert_contains "$HARNESS_INIT_PREFLIGHT" "⑤ 병합된 worktree" "workspace preflight step 5 is the merged-worktree cleanup"
 assert_contains "$HARNESS_INIT_PREFLIGHT" "⑥ 멤버 코드로 \"현재 상태\"" "workspace preflight step 6 is the member freshness check"
 assert_contains "$HARNESS_INIT_CONTENT" "Preflight ⑥ 멤버 최신 여부 확인이 없음" "workspace sync proposes the freshness step (6) for an existing AGENTS.md"
 assert_contains "$HARNESS_INIT_CONTENT" "체크아웃 최신화는 Preflight ⑥ 조건에서만" "the scan note points to the freshness step by its current number"
 [[ "$HARNESS_INIT_CONTENT" != *"Preflight ⑤ 조건"* ]] || fail "no reference still calls the freshness step 5"
 assert_contains "$HARNESS_INIT_CONTENT" "병합된 worktree" "workspace preflight cleans a safely merged worktree"
-assert_contains "$HARNESS_INIT_CONTENT" "git log HEAD --not --remotes" "workspace preflight keeps worktrees with commits absent from every remote"
-assert_contains "$HARNESS_INIT_CONTENT" "git worktree remove" "workspace preflight has a non-Orca cleanup path"
-assert_contains "$HARNESS_INIT_CONTENT" "orca worktree rm --delete-branch" "workspace preflight removes a merged Orca worktree and its local branch"
-assert_contains "$HARNESS_INIT_CONTENT" "중첩 clone" "workspace preflight preserves a nested clone"
+assert_contains "$DELEGATION_DOC_CONTENT" "git log HEAD --not --remotes" "workspace preflight keeps worktrees with commits absent from every remote"
+assert_contains "$DELEGATION_DOC_CONTENT" "git worktree remove" "workspace preflight has a non-Orca cleanup path"
+assert_contains "$DELEGATION_DOC_CONTENT" "orca worktree rm --delete-branch" "workspace preflight removes a merged Orca worktree and its local branch"
+assert_contains "$DELEGATION_DOC_CONTENT" "중첩 clone" "workspace preflight preserves a nested clone"
 assert_contains "$HARNESS_INIT_CONTENT" "/cd <member>" "workspace routing moves implementation into the member with /cd or a member session"
 assert_contains "$HARNESS_INIT_CONTENT" "rev-parse --show-toplevel\`)로 멤버를 정한다" "workspace preflight resolves the member by git root, not the first path segment"
 assert_contains "$HARNESS_INIT_CONTENT" "같은 이름의 사용자 전역 페르소나" "workspace preflight warns that delegation can hit a same-named user persona"
-assert_contains "$HARNESS_INIT_CONTENT" 'check --wait --types worker_done,escalation,question' "workspace handoff waits for the supervised worker's completion signal"
-assert_contains "$HARNESS_INIT_CONTENT" '.ai-harness/handoffs/<인계 이름>.done.md' "workspace handoff without supervision waits for a completion file"
-assert_contains "$HARNESS_INIT_CONTENT" 'heartbeat 를 진행 신호로 보지 않는다' "workspace handoff does not treat heartbeats as progress"
-assert_contains "$HARNESS_INIT_CONTENT" '로 worker 터미널 출력이 바뀌었는지' "workspace handoff checks a stalled worker's terminal while waiting"
-assert_contains "$HARNESS_INIT_CONTENT" '이 장치 없이 사용자에게 "끝나면 알려 주겠다"고 하지 않는다' "the coordinator does not promise to report completion it cannot observe"
+assert_contains "$DELEGATION_DOC_CONTENT" 'check --wait --types worker_done,escalation,question' "workspace handoff waits for the supervised worker's completion signal"
+assert_contains "$DELEGATION_DOC_CONTENT" '.ai-harness/handoffs/<인계 이름>.done.md' "workspace handoff without supervision waits for a completion file"
+assert_contains "$DELEGATION_DOC_CONTENT" 'heartbeat 를 진행 신호로 보지 않는다' "workspace handoff does not treat heartbeats as progress"
+assert_contains "$DELEGATION_DOC_CONTENT" '로 worker 터미널 출력이 바뀌었는지' "workspace handoff checks a stalled worker's terminal while waiting"
+assert_contains "$DELEGATION_DOC_CONTENT" '이 장치 없이 사용자에게 "끝나면 알려 주겠다"고 하지 않는다' "the coordinator does not promise to report completion it cannot observe"
 assert_contains "$HARNESS_INIT_CONTENT" '완료 신호(백그라운드 세션 알림·감독 디스패치·완료 파일)를 기다리지 않음' "workspace sync flags a Preflight that hands off without waiting"
 assert_contains "$HARNESS_INIT_CONTENT" '백그라운드 세션 없이 Orca 감독 디스패치를 기본 경로로 둠' "workspace sync flags a Preflight that still defaults to Orca supervision"
-assert_contains "$HARNESS_INIT_CONTENT" 'claude --bg -n <인계 이름> "<인계>"' "workspace handoff defaults to a Claude Code background session in the member"
-assert_contains "$HARNESS_INIT_CONTENT" 'notify_when_idle: true' "workspace handoff subscribes to the worker's turn-end notice"
-assert_contains "$HARNESS_INIT_CONTENT" '알림은 worker 가 **턴을 끝낼 때마다** 한 번 오며 완료를 뜻하지 않는다' "a turn-end notice is not treated as completion"
-assert_contains "$HARNESS_INIT_CONTENT" '권한 모드는 조율 세션과 맞춘다' "the background worker matches the coordinator's permission mode so messages are not held"
-assert_contains "$HARNESS_INIT_CONTENT" 'claude respawn <id>' "a background session stuck without a transcript restarts only that session"
-assert_contains "$HARNESS_INIT_CONTENT" "진행 방식의 **첫 지시**는 멤버 워크플로 파일(\`.ai-harness/workflows/<name>.md\`)을 Read 하고 그 그래프대로 진행하라는 것이다" "workspace handoff opens with reading the member workflow file, not just its name"
-assert_contains "$HARNESS_INIT_CONTENT" '러너 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start' "workspace handoff names the runner start command when the member has one"
-assert_contains "$HARNESS_INIT_CONTENT" 'Preflight 의 워크플로 선택을 건너뛴다' "workspace handoff explains why a workflow name alone is not enough"
-assert_contains "$HARNESS_INIT_CONTENT" '③ 인계 프롬프트에 멤버 워크플로 파일 Read 지시가 없음' "workspace sync flags a Preflight whose handoff omits the workflow file read"
+assert_contains "$DELEGATION_DOC_CONTENT" 'claude --bg -n <인계 이름> "<인계>"' "workspace handoff defaults to a Claude Code background session in the member"
+assert_contains "$DELEGATION_DOC_CONTENT" 'notify_when_idle: true' "workspace handoff subscribes to the worker's turn-end notice"
+assert_contains "$DELEGATION_DOC_CONTENT" '알림은 worker 가 **턴을 끝낼 때마다** 한 번 오며 완료를 뜻하지 않는다' "a turn-end notice is not treated as completion"
+assert_contains "$DELEGATION_DOC_CONTENT" '권한 모드는 조율 세션과 맞춘다' "the background worker matches the coordinator's permission mode so messages are not held"
+assert_contains "$DELEGATION_DOC_CONTENT" 'claude respawn <id>' "a background session stuck without a transcript restarts only that session"
+assert_contains "$DELEGATION_DOC_CONTENT" "진행 방식의 **첫 지시**는 멤버 워크플로 파일(\`.ai-harness/workflows/<name>.md\`)을 Read 하고 그 그래프대로 진행하라는 것이다" "workspace handoff opens with reading the member workflow file, not just its name"
+assert_contains "$DELEGATION_DOC_CONTENT" '러너 시작 명령(`bash .ai-harness/workflows/workflow-driver.sh start' "workspace handoff names the runner start command when the member has one"
+assert_contains "$DELEGATION_DOC_CONTENT" 'Preflight 의 워크플로 선택을 건너뛴다' "workspace handoff explains why a workflow name alone is not enough"
+assert_contains "$HARNESS_INIT_CONTENT" '인계 프롬프트에 멤버 워크플로 파일 Read 지시가 없음' "workspace sync flags a Preflight whose handoff omits the workflow file read"
 assert_contains "$HARNESS_INIT_CONTENT" '병합된 worktree 정리 단계가 없음' "workspace sync recognizes an old preflight without merged worktree cleanup"
-[[ "$HARNESS_INIT_CONTENT" != *'respawn --all 후'* ]] || fail "handoff does not restart every background session"
-assert_contains "$HARNESS_INIT_CONTENT" '메시지 없이 — 구독만 하고 worker 를 방해하지 않는다' "the turn-end subscription sends no message to the worker"
-assert_contains "$HARNESS_INIT_CONTENT" '사용자가 Orca 감독을 요청했거나 재시도·의존 관계 관리가 필요하면' "Orca supervision is an opt-in path, not the default"
-assert_contains "$HARNESS_INIT_CONTENT" 'Codex 멤버는 새 터미널 탭에서' "Codex members keep the interactive launch"
-assert_contains "$HARNESS_INIT_CONTENT" '로 띄우고 아래 완료 파일 방식으로 기다린다' "Codex members wait on a completion file"
-assert_contains "$HARNESS_INIT_CONTENT" 'heartbeat 만 든 batch 는 사용자에게 보고하지 않고 ack 한 뒤 다시 건다' "Orca supervision does not report heartbeat-only batches to the user"
+[[ "$DELEGATION_DOC_CONTENT" != *'respawn --all 후'* ]] || fail "handoff does not restart every background session"
+assert_contains "$DELEGATION_DOC_CONTENT" '메시지 없이 — 구독만 하고 worker 를 방해하지 않는다' "the turn-end subscription sends no message to the worker"
+assert_contains "$DELEGATION_DOC_CONTENT" '사용자가 Orca 감독을 요청한 경우에만' "Orca supervision is an opt-in path, not the default"
+assert_contains "$DELEGATION_DOC_CONTENT" 'Codex 멤버는 새 터미널 탭에서' "Codex members keep the interactive launch"
+assert_contains "$DELEGATION_DOC_CONTENT" '로 띄우고 아래 완료 파일 방식으로 기다린다' "Codex members wait on a completion file"
+assert_contains "$DELEGATION_DOC_CONTENT" 'heartbeat 만 든 batch 는 사용자에게 보고하지 않고 ack 한 뒤 다시 건다' "Orca supervision does not report heartbeat-only batches to the user"
 # 기획 저장소(kind product) 멤버가 있을 때만 기획·디자인 라우팅을 쓴다(#1284). 기획은 workspace 세션에서 대화로 진행하고(기획 멤버 규칙 적용)
 # 끝나면 dev-request로 코드 멤버에 인계한다. 백그라운드 인계는 범위가 정해진 비대화 작업에만 쓴다(#1288).
 assert_contains "$HARNESS_INIT_CONTENT" '**기획·디자인 라우팅**' "workspace AGENTS.md has a planning and design routing item"
@@ -595,6 +600,79 @@ REVIEWER_AGENT="$ROOT/agents/harvest-reviewer.md"
 assert_file "$REVIEWER_AGENT"
 assert_eq "tools: Read, Grep, Glob" "$(grep '^tools:' "$REVIEWER_AGENT")" "harvest reviewer is read-only"
 pass "workspace mode scan, manifest, and routing"
+
+# 분리한 뒤 Preflight에 상세가 다시 쌓이면 인계하지 않는 세션도 비용을 낸다. 금지와 포인터는 문서를 읽기 전에도 보여야 한다(#1287).
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'workspace 루트의 `.ai-harness/docs/delegation.md`를 Read한다' '인계하거나, 띄운 세션을 기다리거나 정리하기 전에' \
+  '대리 구현하지 않는다' '`worker-start`는 사용자가 Orca 감독을 요청한 경우가 아니면 쓰지 않는다' '완료를 알 장치 없이 띄우지 않는다' \
+  '완료는 원격 PR CI 통과까지다' '게이트(승인·리뷰)를 덮지 않는다' '`/cd`나 새 세션을 요청하고 멈춘다' \
+  '사용 중인 worktree는 지우지 않고 `-f`·`-D`를 쓰지 않는다' '`.ai-harness/docs/delegation.md`의 "병합된 worktree 정리" 절을 Read한다'; do
+  assert_contains "$HARNESS_INIT_PREFLIGHT" "$phrase" "workspace preflight keeps: $phrase"
+done
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'claude --bg' 'notify_when_idle' 'worker_done' 'wait-delegation.sh' 'handoffs/' 'git worktree remove' 'orca worktree rm'; do
+  [[ "$HARNESS_INIT_PREFLIGHT" != *"$phrase"* ]] || fail "workspace preflight leaves the detail to delegation.md: $phrase"
+done
+pass "workspace preflight keeps only prohibitions and the delegation.md pointer (#1287)"
+
+# worktree 정리 조건은 하나라도 빠지면 사용자 작업을 지운다. 승인 중계도 옮기며 잃으면 조율 세션이 대신 승인한다(#1287).
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in '## 병합된 worktree 정리' '링크된 worktree' '--absolute-git-dir' '--git-common-dir' 'claude agents --json --all' 'orca worktree ps --json' \
+  '`MERGED`' 'status --porcelain`이 비어 있' '`git worktree remove <worktree>`' 'branch -d <branch>' '`-f`·`-D`를 쓰지 않는다' '그대로 두고 이유를 기록한다' \
+  '승인 <멤버 폴더 이름>' '조율 세션이 대신 승인하지 않는다' 'revise --feedback' '`awaiting_input`' 'closed=no' 'claude stop <id>' \
+  'runner-control.md' 'workflow-driver.sh abandon' 'terminal_handle_stale' '원격 PR CI 결과까지' '게이트(승인·리뷰)를 덮지 않는다'; do
+  assert_contains "$DELEGATION_DOC_CONTENT" "$phrase" "delegation.md keeps: $phrase"
+done
+pass "delegation.md keeps the handoff and cleanup safety conditions (#1287)"
+
+# 신규 workspace는 원본에서 문서를 만들고, 기존 workspace는 한 묶음 diff를 승인받아 옮긴다. 분리된 형태를 결함으로 보면 sync가 본문을 되돌린다(#1287).
+HARNESS_INIT_WS_OUTPUT="$(sed -n '/^### 7-3\. /,/^### 7-4\. /p' <<<"$HARNESS_INIT_CONTENT")"
+assert_contains "$HARNESS_INIT_WS_OUTPUT" '    delegation.md' "the workspace output tree lists delegation.md"
+assert_contains "$HARNESS_INIT_WS_OUTPUT" 'skills/harness-init/references/delegation.md' "delegation.md is created from the bundled source"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+assert_contains "$HARNESS_INIT_WS_OUTPUT" '`managed_files`에 기록하지 않는다' "delegation.md stays editable by the workspace"
+assert_eq "0" "$(jq '[.. | strings | select(contains("delegation.md"))] | length' "$ROOT/templates/managed-files.json")" "delegation.md is not a single-project managed file"
+HARNESS_INIT_WS_SYNC="$(sed -n '/^### 7-6\. /,$p' <<<"$HARNESS_INIT_CONTENT")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in '한 묶음 diff' '`delegation.md`를 먼저 쓰고 `AGENTS.md`를 나중에' '손으로 고친 문구는 버리지 않고 `delegation.md`로 옮긴다' \
+  '`--apply`여도 승인 뒤에만' '포인터와 핵심 금지가 있으면 정상이다' '본문을 다시 넣자고 제안하지 않는다' '인계 상세가 낡았는지는 `delegation.md`에서 점검한다' \
+  '포인터만 있고 `delegation.md`가 없으면'; do
+  assert_contains "$HARNESS_INIT_WS_SYNC" "$phrase" "workspace sync says: $phrase"
+done
+pass "workspace init and sync split the handoff detail into delegation.md (#1287)"
+
+# 기획 멤버의 팀 스킬·명령 연결(#1356)은 묻고 승인받아야 하고, 기획 멤버가 없는 workspace에서는 나오지 않아야 한다.
+# 구간별로 본다 — 다른 절에 같은 문구가 있어도 통과하면 안 된다.
+HARNESS_INIT_WS_CONFIRM="$(sed -n '/^### 7-2\. /,/^### 7-3\. /p' <<<"$HARNESS_INIT_CONTENT")"
+assert_contains "$HARNESS_INIT_WS_CONFIRM" '연결할지 7-3에서 더 묻는다' "workspace confirmation points to the link question"
+HARNESS_INIT_WS_LINK="$(sed -n '/^#### 기획 멤버 연결/,/^### 7-4\. /p' <<<"$HARNESS_INIT_WS_OUTPUT")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'workspace-link.sh plan --root .' 'workspace-link.sh apply --root . --member' '`members`가 비면 이 소절을 건너뛰고' \
+  '연결할지 묻는다' '여럿이면' '고르게 한다' '고른 멤버로만 `apply`' '`skipped`' '`fallback`' 'claude --add-dir' \
+  '`@<기획 멤버>/.ai-harness/docs/workspace-rules.md`' '포인터' '본문은 복사하지 않는다' '`rules`가 비면 제안하지 않는다' '그 저장소에서 한다'; do
+  assert_contains "$HARNESS_INIT_WS_LINK" "$phrase" "workspace init link step says: $phrase"
+done
+HARNESS_INIT_WS_AGENTS="$(sed -n '/^### 7-4\. /,/^### 7-5\. /p' <<<"$HARNESS_INIT_CONTENT")"
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in '연결된 팀 스킬의 명령은 기획 멤버 루트에서 실행한다' '`claude --add-dir <기획 멤버>`로 연 세션에서만 로드되고' \
+  '멤버의 훅·settings는 연결해도 그 저장소 세션에서만 로드된다'; do
+  assert_contains "$HARNESS_INIT_WS_AGENTS" "$phrase" "workspace planning routing says: $phrase"
+done
+# shellcheck disable=SC2016  # 백틱을 문자 그대로 쓴다
+for phrase in 'workspace-link.sh plan --root .' '`--sync`만 있으면 `plan`만 돌리고 쓰지 않는다' '`--apply`여도 링크와 보호 파일은 승인 뒤에만' \
+  '상태별 동선 표' '소비처 점검' '대상 브랜치 대조' '기획 멤버가 없으면 링크·규칙 문서·라우팅은 제안하지 않는다'; do
+  assert_contains "$HARNESS_INIT_WS_SYNC" "$phrase" "workspace sync link check says: $phrase"
+done
+pass "workspace init and sync offer the planning member link (#1356)"
+
+# 인계 규칙은 읽는 시점의 절에 있어야 쓰인다(#1356).
+DELEGATION_PROMPT="$(sed -n '/^## 인계 프롬프트/,/^## 승인 중계/p' <<<"$DELEGATION_DOC_CONTENT")"
+DELEGATION_DONE="$(sed -n '/^## 완료 판정/,/^## 병합된 worktree 정리/p' <<<"$DELEGATION_DOC_CONTENT")"
+assert_contains "$DELEGATION_PROMPT" '상태별 동선 표(상태, 보이는 것, 다음 행동)를 먼저 쓴다' "a screen handoff starts with a state flow table"
+assert_contains "$DELEGATION_PROMPT" '최신 base에서 소비처를 점검' "a shared enum handoff checks its consumers on the latest base"
+assert_contains "$DELEGATION_DONE" 'PR 호스트 API로 대상 브랜치를 조회해 인계한 base와 대조한다' "a completion report is checked against the handed-off base"
+assert_contains "$DELEGATION_DONE" '다르면 완료로 전하지 않' "a PR on another base is not reported as done"
+pass "delegation.md carries the screen, shared contract, and base check rules (#1356)"
 
 # harvest가 git 이력의 반복 실수를 검사로 승격한다(#971).
 assert_contains "$HARVEST_CONTENT" "대상 저장소 git 이력" "harvest reads the target repo git history as evidence"

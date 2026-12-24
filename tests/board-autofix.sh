@@ -492,7 +492,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ "$branch" == unmerged ]]; then printf '[]\n';
-else printf '[{"state":"MERGED","headRefName":"%s","headRefOid":"%s"}]\n' "$branch" "$(git rev-parse HEAD)"; fi
+else printf '[{"state":"MERGED","headRefName":"%s","headRefOid":"%s"}]\n' "$branch" "$(git rev-parse "origin/$branch")"; fi
 EOF
 cat >"$BWT_BIN/orca" <<EOF
 #!/usr/bin/env bash
@@ -500,7 +500,7 @@ printf '%s\\n' "\$*" >>"$BWT_SAFE/orca.log"
 if [[ "\$*" == *' worktree list '* ]]; then printf '{"ok":true,"result":{"worktrees":[]}}\\n'; else printf '{"ok":true,"message":"removed"}\\n'; fi
 EOF
 chmod +x "$BWT_BIN/gh" "$BWT_BIN/orca"
-PATH="$BWT_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWT_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, log = sys.argv[2:]
@@ -511,7 +511,7 @@ bs._board_live_agent_cwds = lambda: ([], "")
 rows = {os.path.basename(r["path"]): r for r in bs.worktree_candidates([])}
 assert rows["safe"]["removable"], rows
 assert "커밋 안 한 변경" in rows["dirty"]["reason"], rows["dirty"]
-assert "원격에 올리지 않은 커밋" in rows["unpushed"]["reason"], rows["unpushed"]
+assert "병합된 PR에 없는 커밋" in rows["unpushed"]["reason"], rows["unpushed"]
 assert "중첩 clone" in rows["nested"]["reason"], rows["nested"]
 assert rows["unmerged"]["reason"] == "PR이 병합되지 않음", rows["unmerged"]
 safe = rows["safe"]
@@ -569,7 +569,7 @@ for BWS_BRANCH in orcalive hiddenlive idle fb1 fb2 race; do
   git -C "$BWT_SAFE/repo" worktree add -q -b "$BWS_BRANCH" "$BWT_SAFE/$BWS_BRANCH"
   git -C "$BWT_SAFE/$BWS_BRANCH" push -q -u origin "$BWS_BRANCH"
 done
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, base, log = sys.argv[2:]
@@ -601,7 +601,7 @@ state.update({"orca": ([], ""), "board": ([], "")})
 pass "independent worktree candidates keep worktrees that a live session still uses"
 
 # 실제 orca worktree ps가 실패하면(가짜 orca가 1을 돌려줌) 보드 쪽 조회가 멀쩡해도 보존한다 — Orca 조회 지점은 목킹하지 않는다.
-FAKE_ORCA_PS_FAIL=1 PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+FAKE_ORCA_PS_FAIL=1 PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root = sys.argv[2]
@@ -615,7 +615,7 @@ pass "an unknown Orca session lookup keeps worktrees"
 
 # orca worktree ps 응답 해석: 터미널·PTY·확인 못 한 터미널·에이전트 중 하나라도 있으면 쓰는 중이다. 목록이 잘렸거나 응답 안 한 호스트가 있으면
 # 빠진 행의 세션을 볼 수 없으니 조회 실패로 보존한다. Orca 안(ORCA_WORKSPACE_ID)인데 CLI가 없어도 확인 못 한 것으로 본다.
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 log = sys.argv[2]
@@ -643,7 +643,7 @@ pass "board reads busy Orca worktrees and keeps worktrees when the Orca list is 
 
 # Orca가 있어도 Orca 삭제가 실패하면(그 worktree를 모름 등) 강제 없이 git worktree remove로 넘어간다 — 세션 카드 경로(_finish_cleanup)와 독립 후보 경로 둘 다.
 # 재판정 때 새로 생긴 세션은 삭제 전에 잡아 보존한다.
-PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" python3 -I -B -c '
+PATH="$BWS_BIN:$PATH" ORCA_CLI_COMMAND=orca HARNESS_METRICS_DIR="$BCL_DATA" HM_DATA_DIR="$BCL_DATA" python3 -I -B -c '
 import importlib.util, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("bs", sys.argv[1]); bs = importlib.util.module_from_spec(spec); spec.loader.exec_module(bs)
 root, base, log = sys.argv[2:]
@@ -883,5 +883,63 @@ st.forget_items()
 assert q()["status"] == "queued" and q()["reason"] == "retry", q()
 ' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1223" || fail "forget_items makes the next items read the new queue state"
 pass "#1223 AC4: the autofix drawer offers retry only for stopped or failed queue records"
+
+# #1309 R15: 카드·서랍·요약이 리뷰어 지정 결과와 리뷰 지연을 보인다. 값은 상태 명령이 계산하고 보드는 모양만 다시 검사한다.
+python3 -I -B -c '
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("af", sys.argv[1]); af = importlib.util.module_from_spec(spec); spec.loader.exec_module(af)
+base = {"project": "shop", "status": "pr_open", "title": "t", "updated_at": "2026-12-03T00:00:00Z"}
+sigs = [{**base, "signature": "s:1", "reviewers": {"status": "failed", "requested": ["a", 5, "b" * 300], "reason": "x" * 400, "extra": 1},
+         "pr_reviewed": False, "review_wait_days": 4, "review_overdue": True},
+        {**base, "signature": "s:2"},
+        {**base, "signature": "s:3", "reviewers": {"status": "weird"}, "pr_reviewed": "no", "review_wait_days": "4", "review_overdue": "yes"}]
+st = af.Store(sys.argv[2])
+st._cached = lambda args: "".join(json.dumps(s) + "\n" for s in sigs)
+st._load = lambda name: {}
+st.config = lambda: {"repos": ["shop"]}
+items = {i["signature"]: i for i in st.items(lambda: [], lambda r: r, ttl=0)}
+view = {s["signature"]: s for r in st.view([], lambda r: r)["repos"] for s in r["signatures"]}
+for got in (items, view):
+    one = got["s:1"]
+    assert set(one["reviewers"]) == {"status", "requested", "reason"} and len(one["reviewers"]["reason"]) == 200, one
+    assert one["reviewers"]["requested"] == ["a", "b" * 100], one
+    assert (one["pr_reviewed"], one["review_wait_days"], one["review_overdue"]) == (False, 4, True), one
+    for k in ("s:2", "s:3"):
+        assert (got[k]["reviewers"], got[k]["pr_reviewed"], got[k]["review_wait_days"], got[k]["review_overdue"]) == (None, None, None, False), got[k]
+# 상태 파일이 그대로여도 시간이 지나거나 개인 설정이 바뀌면 status를 다시 부른다.
+data = sys.argv[2]; os.makedirs(data, exist_ok=True)
+st = af.Store(data); clock = [7200.0]; af.time.time = lambda: clock[0]
+a = st._fingerprint(); clock[0] += 60
+assert st._fingerprint() == a, "the fingerprint is stable within the hour"
+clock[0] += 3600; b = st._fingerprint(); assert b != a, "an hour later status runs again"
+open(os.path.join(data, "config"), "w").write("HM_AUTOFIX_REVIEW_STALE_DAYS=1\n"); assert st._fingerprint() != b, "a config change runs status again"
+' "$ROOT/scripts/board/autofix.py" "$TEST_TMP/baf-1309" || fail "autofix items and view carry cleaned review fields"
+if command -v node >/dev/null 2>&1; then
+  sed -n '/ const AF_REVIEWER_REASON = /,/ end: review helpers/p' "$ROOT/scripts/board/template.html" >"$TEST_TMP/baf-1309.js"
+  [[ -s "$TEST_TMP/baf-1309.js" ]] || fail "the template has the review helpers"
+  cat >>"$TEST_TMP/baf-1309.js" <<'EOF'
+const pr = (o) => ({ kind: 'autofix', status: 'pr_open', link: 'https://github.com/acme/svc/pull/1', ...o });
+const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) { console.error(JSON.stringify(a), '!=', JSON.stringify(b)); process.exit(1); } };
+eq(afReviewFacts(pr({ reviewers: { status: 'none', requested: [], reason: 'not_configured' }, pr_reviewed: false, review_wait_days: 4, review_overdue: true })), ['리뷰어 미지정', '리뷰 없이 4일째']);
+eq(afReviewFacts(pr({ reviewers: { status: 'failed', requested: [], reason: 'x' }, pr_reviewed: false, review_wait_days: 1, review_overdue: false })), ['리뷰어 지정 실패']);
+eq(afReviewFacts(pr({ reviewers: { status: 'requested', requested: ['alice'] }, pr_reviewed: true })), []);
+eq(afReviewFacts(pr({ reviewers: null, pr_reviewed: null })), []);
+eq(afReviewFacts({ ...pr({ reviewers: { status: 'none' }, review_overdue: false }), status: 'verifying' }), []);
+eq(afReviewRows(pr({ reviewers: { status: 'requested', requested: ['alice', 'acme/core'] }, pr_reviewed: true })), [['리뷰어', 'alice, acme/core'], ['리뷰', '리뷰 있음']]);
+eq(afReviewRows(pr({ reviewers: null, pr_reviewed: null })), [['리뷰어', '확인 못 함'], ['리뷰', '확인 못 함']]);
+eq(afReviewRows(pr({ reviewers: { status: 'none', reason: 'not_configured' }, pr_reviewed: false, review_wait_days: 0 }))[1][1], '아직 리뷰 없음');
+for (const r of ['existing_pr', 'resolve_failed', 'some_new_code', '']) { const t = afReviewRows(pr({ reviewers: { status: 'failed', reason: r } }))[0][1]; if (/[a-z]+_[a-z]+/.test(t) || !t.startsWith('지정 실패')) { console.error(t); process.exit(1); } }
+if (!afReviewRows(pr({ reviewers: { status: 'failed', reason: 'HTTP 400: not a member' } }))[0][1].includes('HTTP 400: not a member')) process.exit(1);
+eq(afReviewRows({ kind: 'autofix', status: 'verifying' }), []);
+EOF
+  node "$TEST_TMP/baf-1309.js" || fail "the card and drawer texts follow the review state"
+fi
+BAF1309_TPL="$(<"$ROOT/scripts/board/template.html")"
+assert_contains "$BAF1309_TPL" "facts.push(...afReviewFacts(it));" "the card shows the review facts"
+assert_contains "$(sed -n "/if (mode === 'autofix') {/,/body.replaceChildren(...parts);/p" "$ROOT/scripts/board/template.html")" "...afReviewRows(it)," "the drawer shows the review rows"
+BAF1309_SUM="$(sed -n '/function autofixSummary() {/,/^  }$/p' "$ROOT/scripts/board/template.html")"
+assert_contains "$BAF1309_SUM" "리뷰 없이 기준 기간을 넘긴 수정 PR" "the summary counts overdue PRs"
+assert_contains "$BAF1309_SUM" "if (overdue)" "the summary line appears only when something is overdue"
+pass "#1309 R15: the board shows reviewer results and overdue reviews"
 
 finish_tests

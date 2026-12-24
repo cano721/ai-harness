@@ -57,7 +57,7 @@ issue_result="$("$ROOT/scripts/issue-auto.sh" notify 2>/dev/null || true)"
 issue_message="$(jq -r '.systemMessage // empty' <<<"$issue_result" 2>/dev/null || true)"
 [[ -n "$issue_message" ]] && messages+=("$issue_message")
 
-# 자동 수정 무인 실행이 승인·결정 대기로 멈춘 런이 있으면 이어 가는 명령과 함께 한 번 알린다.
+# 자동 수정이 연 PR이 기준 기간 넘게 리뷰를 받지 못했으면 모아서 알린다(새로 생겼거나 24시간이 지났을 때만).
 autofix_result="$("$ROOT/scripts/autofix-auto.sh" notify 2>/dev/null || true)"
 autofix_message="$(jq -r '.systemMessage // empty' <<<"$autofix_result" 2>/dev/null || true)"
 [[ -n "$autofix_message" ]] && messages+=("$autofix_message")

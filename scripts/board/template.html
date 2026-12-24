@@ -763,7 +763,9 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   .b-agtask__status { max-width: 100%; }
 }
 .b-agwho { margin: var(--space-2) 0 0; color: var(--color-text-muted); font-size: var(--font-size-caption); line-height: var(--font-line-caption); font-weight: var(--font-weight-label); }
-.b-agsrc .ds-row__side, .b-iaqueue .ds-row__side { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.b-agsrc .ds-row__side, .b-iaqueue .ds-row__side, .b-cleanup .ds-row__side { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.b-cleanup .ds-row__head { flex-wrap: wrap; }  /* 서랍은 넓은 화면에서도 좁다 — 긴 판정 이유를 제목 아래로 내린다 */
+.b-cleanup .ds-row__side { overflow-wrap: anywhere; }
 .b-line { margin: 0; }
 .b-steps { margin: 0; padding-left: var(--space-5); display: grid; gap: var(--space-3); }
 .b-stephead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -1126,7 +1128,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
   // 저장소가 아닌 범위: 서버가 프로젝트 자리에 넣는 이름 → 화면에 보일 이름.
   const NON_REPO = { '스케줄': '정기 실행' };
   const scopeName = (p) => NON_REPO[p] || p || '';
-  const KIND = { references: '레퍼런스', harvest: '자동 개선', 'harvest-global': '자동 개선(전역)', sync: '동기화', runner: '워크플로', rule: '규칙', schedule: '정기 실행', agent: '대화형', bg: '백그라운드', autofix: '운영 에러' };
+  const KIND = { references: '레퍼런스', harvest: '자동 개선', 'harvest-global': '자동 개선(전역)', sync: '동기화', runner: '워크플로', rule: '규칙', schedule: '정기 실행', agent: '대화형', bg: '백그라운드', autofix: '운영 에러', followup: '후속 후보' };
   const ACTION_LABEL = { harvest_now: '지금 돌리기', open_agent: '세션으로 열기' };
   // 같은 원인으로 막힌 항목을 풀 방법. 키는 서버가 준 원인(cause)이나 건너뛴 이유(reason)다.
   const FIX = {
@@ -1352,11 +1354,28 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (st === 'skipped') return ['info', `건너뜀 · ${AF_OUTCOME[i.outcome] || '이유 없음'}`];
     return ['info', i.stage_label || '확인 못 함'];
   }
+  // 열린 수정 PR의 리뷰어·리뷰 지연(이슈 1309). 지연 여부와 일수는 서버가 준 값만 쓰고, 기록이 없으면 단정하지 않는다.
+  const AF_REVIEWER_REASON = { not_configured: '리뷰어를 정해 두지 않았습니다', existing_pr: '이미 열려 있던 PR을 이어 써서 새로 지정하지 않았습니다', resolve_failed: '리뷰어 설정을 읽지 못했습니다' };
+  function afReviewFacts(i) {
+    if (i.status !== 'pr_open') return [];
+    const who = { none: '리뷰어 미지정', failed: '리뷰어 지정 실패' }[i.reviewers && i.reviewers.status];
+    return [who, i.review_overdue ? `리뷰 없이 ${i.review_wait_days}일째` : ''].filter(Boolean);
+  }
+  function afReviewRows(i) {
+    if (i.status !== 'pr_open') return [];
+    const r = i.reviewers, code = String((r && r.reason) || '');
+    const why = AF_REVIEWER_REASON[code] || (!code || /^[a-z]+(_[a-z]+)*$/.test(code) ? '이유를 확인하지 못했습니다' : code);
+    const who = !r ? '확인 못 함' : r.status === 'requested' ? (r.requested || []).join(', ') + (code ? ` (${why})` : '') : `${r.status === 'none' ? '미지정' : '지정 실패'} — ${why}`;
+    const seen = i.pr_reviewed === true ? '리뷰 있음' : i.pr_reviewed === false ? (i.review_wait_days ? `리뷰 없이 ${i.review_wait_days}일째` : '아직 리뷰 없음') : '확인 못 함';
+    return [['리뷰어', who], ['리뷰', seen]];
+  }
+  // end: review helpers
   // 멈춘 작업(서버의 stall): 작업 중으로 보이지 않게 따로 이름 붙인다.
   const STALL = { api_error: '멈춤 · 다시 시작 필요', no_process: '중단됨', no_activity: '중단됨', incomplete: '중단됨' };
   function statusOf(i) {
     if (i.kind === 'autofix') return afStatus(i);
     if (i.kind === 'references') return ['attention', '고르기 대기'];
+    if (i.kind === 'followup') return ['attention', '결정 필요', 'soft'];
     if (i.stall) return ['waiting', STALL[i.stall] || '중단됨'];
     switch (i.state) {
       case 'needs_human':
@@ -1482,7 +1501,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const c = el('article', 'ds-card'); c.dataset.key = it.id;
     const meta = el('div', 'ds-card__meta');
     meta.append(badge(statusOf(it)));
-    if (tab === 'all') meta.append(chip(SRC[srcOf(it)] || srcOf(it)));
+    if (it.kind === 'followup') meta.append(chip(KIND.followup));
+    else if (tab === 'all') meta.append(chip(SRC[srcOf(it)] || srcOf(it)));
     else if (tab !== 'autofix' && KIND[it.kind] && KIND[it.kind] !== scopeName(it.project)) meta.append(chip(KIND[it.kind]));
     meta.append(el('span', null, scopeName(it.project)));
     if (typeof it.account === 'string' && it.account) { const acc = chip(it.account); acc.classList.add('b-account'); acc.title = it.account; meta.append(acc); }
@@ -1507,8 +1527,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     if (it.kind === 'autofix' && it.count != null) facts.push(`감지 ${it.count}건`);
     const qc = it.kind === 'autofix' ? queueChip(it) : null;
     if (it.kind === 'autofix' && (it.followups || []).length) facts.push(`후속 조치 ${it.followups.length}건`);
+    if (it.kind === 'followup') facts.push(`후속 후보 ${(it.followups || []).length}건`);
     if (it.kind === 'autofix' && it.duplicate_of) facts.push(`같은 원인 ${it.duplicate_of.signature}`);
     if (it.kind === 'autofix' && (it.duplicates || []).length) facts.push(`같은 원인 연결 ${it.duplicates.length}건`);
+    if (it.kind === 'autofix') facts.push(...afReviewFacts(it));
     if (it.worktree) facts.push(`worktree ${it.worktree}`);
     if (s) facts.push(`이어 보는 세션 ${statusOf(s)[1]}${s.live === false ? ' · 끝난 세션' : ''}`);
     if (facts.length || qc) { const fp = el('p', 'ds-caption b-line ds-num', facts.join(' · ')); if (qc) fp.append(...(facts.length ? [' · '] : []), qc); c.append(fp); }
@@ -1524,6 +1546,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const box = el('div', 'ds-card__actions');
     if (lane === 'todo') {
       if (it.kind === 'references') { if (SERVER) box.append(btn('열기', 'ds-btn--sm ds-btn--primary', () => openRefs(it.run_id))); }
+      else if (it.kind === 'followup') box.append(btn('후속 후보 보기', 'ds-btn--sm', () => openItem(it)));
       else if (SERVER && it.permission) box.append(...permActions(it).childNodes);
       else if (it.link && (it.kind === 'autofix' ? it.stage === 'pr' : srcOf(it) === 'harness' || it.kind === 'runner')) box.append(linkBtn('PR 검토하기', it.link, 'ds-btn--sm'));
       else if (it.session_id && itemsAll().some((x) => x.id === it.session_id) && SERVER) { const b = btn('세션 열기', 'ds-btn--sm', () => openItem(itemsAll().find((x) => x.id === it.session_id))); box.append(b); }
@@ -2913,6 +2936,8 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     const follow = el('p', 'ds-caption b-line b-af-follow'); follow.append('실행·결정은 이슈 감시에서 진행합니다. ', goLink('이슈 감시 보기', 'list', null, 'harness'));
     out.push(follow);
     if ((adata.repos || []).some((r) => (filter === 'all' || r.name === filter || r.project === filter) && (r.signatures || []).some((x) => x.needs_migrate))) out.push(migrateNotice());
+    const overdue = itemsAll().filter((i) => i.kind === 'autofix' && i.review_overdue && (filter === 'all' || i.project === filter)).length;
+    if (overdue) out.push(notice('info', `리뷰 없이 기준 기간을 넘긴 수정 PR ${overdue}건`));
     if (C.error) out.push(notice('danger', `자동 수정 설정을 읽지 못했습니다: ${C.error}`));
     return out;
   }
@@ -3093,7 +3118,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const left = r.left || [];
       parts.push(notice(r.ok ? 'info' : 'danger', left.reduce((m, l) => m.replace(' · ' + l.label, ''), r.message || '정리하지 못했습니다.')));
       if (left.length) parts.push(leftNote(left));
-      if (skipped.length) { const rows = el('div', 'ds-rows'); for (const x of skipped) { const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); h.append(el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'), el('span', 'ds-row__side', x.reason || `worktree 유지: ${x.worktree_kept}`)); d.append(h); rows.append(d); } parts.push(block(`건너뛴 것 ${skipped.length}개와 이유`, rows)); }
+      if (skipped.length) { const rows = el('div', 'ds-rows b-cleanup'); for (const x of skipped) { const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); h.append(el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'), el('span', 'ds-row__side', x.reason || `worktree 유지: ${x.worktree_kept}`)); d.append(h); rows.append(d); } parts.push(block(`건너뛴 것 ${skipped.length}개와 이유`, rows)); }
       body.replaceChildren(...parts);
       foot.append(btn('닫기', '', closeDrawer));
       return;
@@ -3110,16 +3135,16 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       cb.onchange = () => { tool.worktree = cb.checked; toolDone(); };
       lab.append(cb, el('span', null, can ? `worktree도 삭제 — 조건을 통과한 ${can}개만${cannot ? `, 나머지 ${cannot}개는 이유와 함께 보존` : ''}` : 'worktree 삭제 — 조건을 통과한 worktree가 없습니다'));
       parts.push(lab);
-      const rows = el('div', 'ds-rows');
+      const rows = el('div', 'ds-rows b-cleanup');
       for (const x of plan) {
         if (x.worktree_candidate) {
           const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); const t = el('span', 'ds-row__title', shortTitle(x.title || '') || '(worktree 이름 없음)'); t.title = x.path || '';
-          const detail = tool.worktree ? (x.removable ? 'worktree 삭제' : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`) : (x.removable ? '삭제 조건 통과' : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`);
+          const detail = x.removable ? `${tool.worktree ? 'worktree 삭제' : '삭제 조건 통과'} — ${x.reason || '안전 조건 통과'}` : `보존 — ${x.reason || '안전 조건을 통과하지 못함'}`;
           h.append(t, el('span', 'ds-row__side', `${scopeName(x.project)} · ${x.branch || '브랜치 확인 불가'} · ${detail}`)); d.append(h); rows.append(d); continue;
         }
         const what = ['숨김'];
         if (x.close) what.push('세션 닫기');
-        if (tool.worktree && x.worktree) what.push(x.worktree.removable ? 'worktree 삭제' : `worktree 유지(${x.worktree.reason || '지울 수 없음'})`);
+        if (tool.worktree && x.worktree) what.push(x.worktree.removable ? `worktree 삭제(${x.worktree.reason || '안전 조건 통과'})` : `worktree 유지(${x.worktree.reason || '지울 수 없음'})`);
         const d = el('div', 'ds-row'), h = el('div', 'ds-row__head'); const t = el('span', 'ds-row__title', shortTitle(x.title || '') || '(제목 없음)'); t.title = x.title || '';
         h.append(t, el('span', 'ds-row__side', `${scopeName(x.project)} · ${ago(x.at)} · ${what.join(' · ')}`)); d.append(h); rows.append(d);
       }
@@ -3206,6 +3231,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
     else if (e.shiftKey && (a === first || a === $('dtitle'))) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && a === last) { e.preventDefault(); first.focus(); }
   });
+  const IMPACT = { behavior: '동작', data: '데이터', compatibility: '호환성' };
   const kvList = (pairs) => { const kv = el('dl', 'ds-kv'); for (const [k, v] of pairs) { if (v == null || v === '') continue; kv.append(el('dt', null, k)); const d = el('dd'); d.append(v); kv.append(d); } return kv; };
   const block = (label, ...children) => { const b = el('div', 'ds-stack'); b.append(el('h3', 'ds-label', label), ...children); return b; };
   function renderDrawer(fresh) {
@@ -3226,6 +3252,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
         ['상태', badge(afStatus(it))], ['저장소', it.project],
         ['단계', at == null ? `${afStatus(it)[1]} (수정 흐름 밖)` : steps.map((s, i) => (i === at ? `[${s}]` : s)).join(' → ')],
         ['감지', it.count != null ? `${it.count}건` : ''], ['시도', it.attempts ? `${it.attempts}회` : ''], ['재발', it.regressions ? `${it.regressions}회` : ''],
+        ...afReviewRows(it),
         ['관찰 끝', it.stage === 'observing' && it.verify_until ? stamp(it.verify_until) : ''],
         ['이슈 감시 큐', it.queue ? `${iaStateLabel(it.queue.status)} (${it.queue.key})${it.queue.reason ? ` · ${it.queue.reason}` : ''}` : it.needs_migrate ? '이전 전 — 큐 기록 없음' : ''],
         ['시그니처', el('code', null, it.signature)],
@@ -3305,6 +3332,18 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       const parts = [kvList([['상태', badge(statusOf(it))], ['저장소', it.project], ['종류', KIND[it.kind] || it.kind], ['시각', stamp(it.at)],
         ['비용', it.cost != null ? `${usd(it.cost)} · ${dur(it.duration_s)}` : '']])];
       if (it.detail) { const d = el('div', 'b-detailgrid'); d.append(md(it.detail)); parts.push(block('내용', d)); }
+      // 후속 후보(이슈 1326): 리뷰가 막지 않고 남긴 항목. 글은 모두 textContent로만 넣는다.
+      if (it.kind === 'followup') {
+        const rows = el('div', 'ds-rows');
+        for (const f of it.followups || []) {
+          const d = el('div', 'ds-row'), b = el('div', 'b-followup'), at = [f.path, f.symbol].filter(Boolean).join(' · ');
+          b.append(el('b', null, f.text));
+          if (at) b.append(el('code', null, at));
+          b.append(el('p', 'ds-caption', `영향: ${IMPACT[f.impact] || '확인 못 함'}`));
+          d.append(b); rows.append(d);
+        }
+        parts.push(block(`후속 후보 ${(it.followups || []).length}건`, rows));
+      }
       const fix = (it.cause && FIX[it.cause]) || (it.reason && FIX[it.reason]);
       if (fix) {
         const how = [el('p', null, fix.text)];
@@ -3316,7 +3355,10 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       else if (it.log_note) parts.push(block('로그', el('p', null, it.log_note)));
       if ((it.history || []).length) parts.push(runHistory(it));
       body.replaceChildren(...parts);
-      if (it.link) foot.append(linkBtn(it.state === 'needs_human' ? 'PR 검토하기' : prLabel(it.link) + ' 열기', it.link, it.state === 'needs_human' ? 'ds-btn--primary' : ''));
+      if (it.kind === 'followup') {
+        if (SERVER && (it.actions || []).includes('close_followups')) { const b = btn('확인 완료', 'ds-btn--primary'); b.onclick = async () => { await act(it, 'close_followups', b); if (!itemsAll().some((x) => x.id === it.id)) closeDrawer(); }; foot.append(b); }
+        if (it.link) foot.append(linkBtn(prLabel(it.link) + ' 열기', it.link));
+      } else if (it.link) foot.append(linkBtn(it.state === 'needs_human' ? 'PR 검토하기' : prLabel(it.link) + ' 열기', it.link, it.state === 'needs_human' ? 'ds-btn--primary' : ''));
       if (SERVER) (it.actions || []).filter((x) => ACTION_LABEL[x]).forEach((a, n) => { const b = btn(ACTION_LABEL[a], it.link || n ? '' : 'ds-btn--primary'); b.onclick = () => act(it, a, b); foot.append(b); });
       if (SERVER && (it.actions || []).includes('hide')) { const b = btn('숨기기'); b.onclick = async () => { await act(it, 'hide', b); if (!itemsAll().some((x) => x.id === it.id)) closeDrawer(); }; foot.append(b); }
     }
@@ -3727,7 +3769,7 @@ button.ds-row__head:focus-visible { outline: 2px solid var(--color-focus); outli
       wt.textContent = [w.path || it.cwd || '경로 모름', w.branch ? `브랜치 ${w.branch}` : '', ...(w.dirty || [])].filter(Boolean).join('\n');
       if (res.level && heavier(res.level, cleanLevel) !== cleanLevel) showCleanLevel(res.level, Boolean(level));
       if (cleanLevel === 'busy') { /* showCleanLevel이 이미 worktree 삭제를 막고 이유를 적었다 */ }
-      else if (w.removable) { box.disabled = false; $('cwtlabel').textContent = 'worktree도 삭제 (변경·미푸시 커밋 없음 확인함)'; }
+      else if (w.removable) { box.disabled = false; $('cwtlabel').textContent = `worktree도 삭제 (${w.reason || '안전 조건 통과'})`; }
       else $('cwtlabel').textContent = 'worktree는 지우지 않음 — ' + (w.reason || '확인하지 못함');
     } catch (e) { wt.textContent = 'worktree를 확인하지 못했습니다. 세션만 정리할 수 있습니다.'; }
   }

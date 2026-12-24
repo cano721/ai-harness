@@ -70,6 +70,7 @@
    | 시그니처당 PR 상한? | `--max-attempts N` | 2 |
 
    고른 값을 한 번에 쓴다: `$ROOT/scripts/autofix-auto.sh configure --auto 1 --add-repo <project_id> --max-attempts 2`. 이 명령은 해당 키만 바꾸고 다른 줄·주석·권한은 그대로 두며, 값이 하나라도 틀리면 아무것도 쓰지 않고 exit 2로 끝난다 — 메시지를 보여 주고 다시 묻는다. 출력 JSON(현재 값)을 사용자에게 보여 준다.
+   - 수정 PR의 리뷰어를 정할지 묻는다(건너뛰면 리뷰어 없이 열리고 보드·`status`에 미지정으로 나온다). `configure`는 이 값을 쓰지 않는다 — 나만 쓰면 `~/.ai-harness/config`에 `HM_AUTOFIX_REVIEWERS_REPOS="<project_id>=<id>|<id>"`(다른 저장소 항목은 쉼표로 잇고 기존 항목은 유지)를, 팀이 공유하면 `.ai-harness/harness.json`에 `"autofix": {"reviewers": ["<id>"]}`를 적는다(기준 브랜치에 커밋돼야 읽힌다). 개인 설정이 이긴다. id는 GitHub면 login이나 `org/team`, Bitbucket이면 `{uuid}`나 account ID다 — 사용자 이름을 지어내지 말고 사용자에게 받는다.
    - 실행 주기·하루 실행 상한·실행당 예산은 묻지 않는다. 무인 실행은 이슈 감시 큐(`issue-auto.sh`)가 하므로 그 설정(`issue-auto.sh configure`, 보드 '이슈 감시')을 따른다. `--interval-minutes`·`--daily-max`·`--budget-usd`는 안내만 하고 쓰지 않는다.
    - 이 저장소에 프로젝트 러너(`.ai-harness/workflows/workflow-driver.sh`와 `bug-fix-graph.json`)가 없으면 무인 실행 대상이 되지 못한다(`needs_runner`). 러너가 없다고 알리고 `/ai-harness:harness-init`을 안내한다.
    - 검증 명령이 기본 빌드 도구 목록(gradle·maven·npm/pnpm/yarn·go·pytest·make·cargo)에 없으면 `HM_AUTOFIX_BASH_ALLOW="./scripts/ci.sh*"`처럼 패턴을 더하게 한다(이 값은 `configure`가 쓰지 않는다 — config에 직접 쓴다).

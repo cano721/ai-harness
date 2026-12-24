@@ -28,7 +28,7 @@
 #   comment <ref> <file>           파일 본문을 코멘트로 단다
 #   comments <ref> [--since <ISO>] [{id,author,author_id,body,created}] — author_id는 fetch와 같은 식별자(허용 작성자 판정용)
 #   link_pr <ref> <url>            GitHub: PR 본문용 Closes 줄(쓰기 없음). Jira: 원격 링크 + 커밋·브랜치용 키
-#   create <title> <body-file>     GitHub: 설정 저장소에 이슈를 만들고 감시 큐 auto 라벨(<prefix>auto)과 priority_labels 첫 라벨을 붙인다
+#   create <title> <body-file> [--no-queue]  GitHub: 설정 저장소에 이슈를 만들고 감시 큐 auto 라벨(<prefix>auto)과 priority_labels 첫 라벨을 붙인다. --no-queue면 라벨을 붙이지 않는다(러너의 후속 후보, #1326)
 #                                  {source,id,url}. Jira·command 출처는 exit 5(#1070)
 # 아래 넷은 /issue story-sync(skills/issue/scripts/story_sync.py, #1228)가 쓴다. command·monitor 출처는 모두 exit 5.
 #   body <ref>                     원문 본문 {id,source,url,body,attachments:[파일 이름],record}. fetch와 달리 본문을 바꾸지 않는다 —
@@ -62,7 +62,7 @@ usage:
   issue-source.sh comment <ref> <file>
   issue-source.sh comments <ref> [--since <ISO8601>]
   issue-source.sh link_pr <ref> <url>
-  issue-source.sh create <title> <body-file>
+  issue-source.sh create <title> <body-file> [--no-queue]
   issue-source.sh body <ref>
   issue-source.sh set_body <ref> <file>
   issue-source.sh attach <ref> <file>
@@ -477,13 +477,16 @@ gh_ensure_label() {
 gh_create() {
   local auto prio url
   local -a args=()
-  auto="${GH_PREFIX}auto"
-  prio="$(cfg_json priority_labels '["priority:high"]' | jq -r 'if type == "array" then (.[0] // "") else "" end')"
-  gh_ensure_label "$auto"
-  args=(issue create --repo "$GH_REPO" --title "$TITLE" --body-file "$FILE" --label "$auto")
-  if [[ -n "$prio" ]]; then
-    gh_ensure_label "$prio"
-    args+=(--label "$prio")
+  args=(issue create --repo "$GH_REPO" --title "$TITLE" --body-file "$FILE")
+  if [[ -z "$NO_QUEUE" ]]; then
+    auto="${GH_PREFIX}auto"
+    prio="$(cfg_json priority_labels '["priority:high"]' | jq -r 'if type == "array" then (.[0] // "") else "" end')"
+    gh_ensure_label "$auto"
+    args+=(--label "$auto")
+    if [[ -n "$prio" ]]; then
+      gh_ensure_label "$prio"
+      args+=(--label "$prio")
+    fi
   fi
   url="$(gh "${args[@]}")" || die "gh issue create 실패: $GH_REPO" 3
   url="$(printf '%s\n' "$url" | grep -E '^https?://' | tail -n 1)"
@@ -880,7 +883,7 @@ mon_comments() {
 mon_link_pr() { mon_queue link --signature "$REF_ID" --pr "$PR_URL"; }
 
 # ── 진입 ───────────────────────────────────────────────────────────────────────
-SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"; TITLE=""
+SINCE=""; SINCE_EPOCH="null"; STATE=""; FILE=""; PR_URL=""; BY="created"; TITLE=""; NO_QUEUE=""
 
 parse_since() { # $1=ISO8601
   [[ -n "$1" ]] || usage
@@ -998,9 +1001,9 @@ case "$action" in
     ;;
   create)
     [[ $# -ge 1 && "$1" != monitor:* ]] || die "monitor 출처는 create를 지원하지 않습니다(트래커에 이슈를 만들지 않는다)" 5
-    [[ $# -eq 2 && -n "$1" ]] || usage
+    [[ -n "$1" && ( $# -eq 2 || ( $# -eq 3 && "$3" == --no-queue ) ) ]] || usage
     [[ -f "$2" && -r "$2" ]] || die "본문 파일을 읽을 수 없습니다: $2" 2
-    TITLE="$1" FILE="$2"
+    TITLE="$1" FILE="$2" NO_QUEUE="${3:-}"
     load_config
     [[ -n "$CONFIG" ]] || die "이슈 소스 설정 없음: create를 쓸 출처가 없습니다" 5
     REF_SOURCE="$(cfg_source)"
