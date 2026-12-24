@@ -91,4 +91,21 @@ for IA_CASE in 'independent_review_error:usage_limit|사용량 한도 대기 상
 done
 pass "IAC-3 a usage-limit wait that ran out says so; other review errors keep their hint"
 
+# IAC-4(#1291) CI가 없어 넘어온 PR(no_ci)은 분류 other를 유지하고, 안내에 수동 병합과 require_ci 설정 방법을 적는다.
+IA_N=$((IA_N + 1))
+ia_reset; ia_gate_conf
+ia_issue "$IA_N" alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "merge-queued" "$(ia_rec "$IA_N" .status)" "the PR is queued before the sweep hands it over"
+ia_am_skipped no_ci
+ia run >/dev/null 2>&1
+full="$(cat "$IA_STUB/comments-full.log")"
+assert_eq "needs-review|other" "$(ia_rec "$IA_N" '| "\(.status)|\(.merge_gate_class)"')" "no_ci keeps the other class"
+assert_contains "$full" "자동 병합 조건 미충족: no_ci" "the comment keeps the no_ci reason"
+assert_contains "$full" "수동으로 병합" "the no_ci hint offers a manual merge"
+assert_contains "$full" "HM_AUTO_MERGE_REQUIRE_CI=0" "the no_ci hint names the user setting"
+assert_contains "$full" "auto_merge.require_ci: false" "the no_ci hint names the manifest setting"
+assert_contains "$full" "한쪽이라도 true면" "the no_ci hint says either side can require CI"
+pass "IAC-4 a PR without CI is handed over with the require_ci guidance"
+
 finish_tests
