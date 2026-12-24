@@ -25,6 +25,7 @@ HM_HARVEST_MAX_BATCH_SESSIONS=50
 HM_HARVEST_REMIND_HOURS=24       # 0이면 batch당 한 번만 알림
 HM_HARVEST_AUTO=0                # 1이면 batch 생성 시 /harvest를 백그라운드 실행
 HM_MEMBER_GUARD=1                # 저장소 밖 세션의 다른 하네스 저장소 코드 편집: 1=사용자 확인, block=차단, 0=끔
+HM_WORKFLOW_HINT=1               # 0이면 코드 변경 요청을 워크플로로 시작하라는 안내(모델에게만 보임)를 끔
 HM_DIGEST=0                      # 1이면 일일 backfill 뒤 최근 세션을 LLM으로 정리
 HM_DIGEST_DAILY_MAX=20
 HM_DIGEST_BASELINE_MAX=50        # digest.sh baseline(설치 전 일괄 정리) 한 번에 정리할 세션 상한. 일일 상한과 별도
