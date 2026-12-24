@@ -247,4 +247,78 @@ for f in automation configuration; do
 done
 pass "docs describe the env rerun keys (#1218)"
 
+# ── 재실행 뒤 대기 초과의 대체 근거(#1366) ──
+ia_later_ci() { # $1=headSha $2=conclusion — 기준 브랜치의 뒤이은 CI 실행 하나
+  jq -cn --arg h "$1" --arg c "$2" '[{databaseId:99, headSha:$h, status:"completed", conclusion:$c}]' >"$IA_STUB/base-ci-runs.json"
+}
+ia_rerun_then_pending() { # $1=번호 $2=jobs JSON $3=기대 target_ci 상태 — 첫 tick에 재실행, 그 뒤 결과는 pending
+  ia_merged "$1" 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=0'
+  ia_env_ci "$IA_RUNS_FAILED" "$2"
+  printf '%s\n' "$IA_RUNS_PENDING" >"$IA_STUB/ci-runs-after.json"
+  ia run >/dev/null 2>&1
+  assert_eq "verifying|$3" "$(ia_rec "$1" '| "\(.status)|\(.post_merge.target_ci.status)"')" "#1366($1) first tick reruns"
+}
+ia_past_wait() { ia_gate_conf 'HM_ISSUE_VERIFY_WAIT_MINUTES=0'; ia run >/dev/null 2>&1; }
+
+# V12. 환경 미배정 재실행이 pending인 채 대기를 넘겨도 병합 커밋을 포함한 뒤이은 기준 브랜치 CI가 통과했으면 done이다.
+ia_rerun_then_pending 415 "$IA_JOBS_ENV" env_rerunning
+ia_later_ci "$IA_AFTER" success
+ia_past_wait
+assert_eq '["harness:done"]|done|passed' "$(ia_labels 415)|$(ia_rec 415 .status)|$(ia_rec 415 .post_merge.target_ci.status)" "V12 env rerun pending past the wait + later base CI passed → done"
+assert_eq "99|$IA_AFTER" "$(ia_rec 415 '.post_merge.target_ci | "\(.substitute_run)|\(.substitute_sha)"')" "V12 record carries the substitute run"
+full="$(ia_full_comment)"
+assert_contains "$full" "재실행 대기 초과" "V12 pass comment says the rerun wait ran out"
+[[ "$full" != *"환경 미배정"* ]] || fail "V12 the pass comment names the wait, not an unassigned runner"
+pass "issue-auto substitutes a later base CI pass when an env rerun stays pending past the wait (#1366)"
+
+# V13. 코드 실패 재실행(rerunning)도 같다. 통과 코멘트는 원인을 환경 미배정으로 적지 않는다.
+ia_rerun_then_pending 416 "$IA_JOBS_NOUNASSIGNED" rerunning
+ia_later_ci "$IA_AFTER" success
+ia_past_wait
+assert_eq '["harness:done"]|done|passed' "$(ia_labels 416)|$(ia_rec 416 .status)|$(ia_rec 416 .post_merge.target_ci.status)" "V13 code rerun pending past the wait + later base CI passed → done"
+full="$(ia_full_comment)"
+assert_contains "$full" "재실행 대기 초과" "V13 pass comment says the rerun wait ran out"
+[[ "$full" != *"환경 미배정"* ]] || fail "V13 the pass comment of a code rerun does not blame an unassigned runner"
+pass "issue-auto substitutes a later base CI pass when a code rerun stays pending past the wait (#1366)"
+
+# V14. 뒤이은 실행이 통과가 아니거나, 통과한 커밋이 병합 커밋의 후손이 아니면 그대로 target_ci_timeout이다.
+ia_rerun_then_pending 417 "$IA_JOBS_ENV" env_rerunning
+ia_later_ci "$IA_BEFORE" success
+ia_past_wait
+assert_eq '["harness:failed"]|target_ci_timeout' "$(ia_labels 417)|$(ia_fail_reason 417)" "V14 a pass on a commit without the merge → target_ci_timeout"
+ia_rerun_then_pending 418 "$IA_JOBS_NOUNASSIGNED" rerunning
+ia_later_ci "$IA_AFTER" failure
+ia_past_wait
+assert_eq '["harness:failed"]|target_ci_timeout' "$(ia_labels 418)|$(ia_fail_reason 418)" "V14 a failed later run → target_ci_timeout"
+pass "issue-auto keeps target_ci_timeout without a passing descendant run (#1366)"
+
+# V15. 재실행 기록이 없는 대기 초과는 뒤이은 통과가 있어도 target_ci_timeout이다.
+ia_merged 421
+printf '%s\n' "$IA_RUNS_PENDING" >"$IA_STUB/ci-runs.json"
+ia_later_ci "$IA_AFTER" success
+ia_past_wait
+assert_eq '["harness:failed"]|target_ci_timeout|0' "$(ia_labels 421)|$(ia_fail_reason 421)|$(ia_reruns)" "V15 pending without a rerun is target_ci_timeout despite a later pass"
+pass "issue-auto does not substitute when no rerun happened (#1366)"
+
+# V16. 환경 미배정에 실제 job 실패가 섞이면 코드 실패다 — 실제 실패가 미배정 job보다 먼저 시작했든, 끝난 뒤 시작해 집계 job까지 실패시켰든.
+IA_JOBS_MIX_EARLY='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_JOBS_MIX_LATE='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"lint","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:25Z","completed_at":"2026-12-01T00:10:35Z"}]}'
+n=422
+for jobs in "$IA_JOBS_MIX_EARLY" "$IA_JOBS_MIX_LATE"; do
+  ia_merged "$n" 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=0'
+  ia_env_ci "$IA_RUNS_FAILED" "$jobs"
+  ia run >/dev/null 2>&1
+  assert_eq "verifying|rerunning|0|1" "$(ia_envrec "$n")" "V16($n) a real failure mixed with unassigned jobs uses the code rerun path"
+  ia run >/dev/null 2>&1
+  assert_eq '["harness:failed"]|target_ci_failed' "$(ia_labels "$n")|$(ia_fail_reason "$n")" "V16($n) second failure → target_ci_failed"
+  n=$((n + 1))
+done
+pass "issue-auto treats real failures mixed with unassigned jobs as code failures (#1366)"
+
 finish_tests

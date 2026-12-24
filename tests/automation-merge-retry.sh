@@ -74,7 +74,8 @@ chmod +x "$AMX/bin/claude"
 export AMX_MODE="$AMX/mode" AMX_CALLS="$AMX/calls" AMX_DIFF="$AMX/diff" AMX_OOS="$AMX/oos" AMX_PROMPT="$AMX/prompt"
 
 # 가짜 PR 호스트(open-pr.sh 대역). --update-branch는 원격에서 기준 브랜치를 PR 브랜치로 병합(merge 커밋)하고 상태 head를 바꾼다.
-# --ci-jobs는 state/<id>.jobs(없으면 []), 종료 코드는 state/ci-jobs-rc. --rerun-failed는 rerun.log에 "<PR>|<run>"을 남긴다.
+# --ci-jobs는 state/<id>.jobs(없으면 []), 종료 코드는 state/ci-jobs-rc. --rerun-failed는 rerun.log에 "<PR>|<run>"을 남긴다(state/rerun-rc로 실패).
+# --ci-env는 state/<id>.env(없으면 code 판정), 종료 코드는 state/ci-env-rc, 부른 PR은 ci-env.log.
 cat >"$AMX/pr" <<'STUB'
 #!/usr/bin/env bash
 st="$AMX_STATE"
@@ -97,7 +98,14 @@ case "$1" in
     printf '%s\n' "$2" >>"$st/ci-jobs.log"
     rc=0; [[ ! -f "$st/ci-jobs-rc" ]] || rc="$(<"$st/ci-jobs-rc")"; [[ "$rc" == 0 ]] || exit "$rc"
     f="$st/${2##*/}.jobs"; if [[ -f "$f" ]]; then printf '%s\n' "$(<"$f")"; else echo '[]'; fi ;;
-  --rerun-failed) [[ "$3" == --run ]] || exit 2; printf '%s|%s\n' "$2" "$4" >>"$st/rerun.log" ;;
+  --ci-env)
+    printf '%s\n' "$2" >>"$st/ci-env.log"
+    rc=0; [[ ! -f "$st/ci-env-rc" ]] || rc="$(<"$st/ci-env-rc")"; [[ "$rc" == 0 ]] || exit "$rc"
+    f="$st/${2##*/}.env"; if [[ -f "$f" ]]; then printf '%s\n' "$(<"$f")"; else echo '{"verdict":"code","runs":[]}'; fi ;;
+  --rerun-failed)
+    [[ "$3" == --run ]] || exit 2
+    rc=0; [[ ! -f "$st/rerun-rc" ]] || rc="$(<"$st/rerun-rc")"; [[ "$rc" == 0 ]] || exit "$rc"
+    printf '%s|%s\n' "$2" "$4" >>"$st/rerun.log" ;;
   --merge) printf '%s|%s|%s\n' "$2" "$4" "$6" >>"$st/merged.log" ;;
   *) exit 2 ;;
 esac
@@ -137,8 +145,8 @@ amx_advance() { # 기준 브랜치에 다른 PR이 병합된 것처럼 커밋을
 }
 amx_start() { # data-name → 새 데이터 디렉토리·호출 기록
   AM_DATA="$AMX/data-$1"
-  : >"$AMX_CALLS"; : >"$AMX/state/merged.log"; : >"$AMX/state/update.log"; : >"$AMX/state/rerun.log"; : >"$AMX/state/ci-jobs.log"
-  rm -f "$AMX/state/update-rc" "$AMX/state/ci-jobs-rc" "$AMX_OOS"
+  : >"$AMX_CALLS"; : >"$AMX/state/merged.log"; : >"$AMX/state/update.log"; : >"$AMX/state/rerun.log"; : >"$AMX/state/ci-jobs.log"; : >"$AMX/state/ci-env.log"
+  rm -f "$AMX/state/update-rc" "$AMX/state/ci-jobs-rc" "$AMX/state/ci-env-rc" "$AMX/state/rerun-rc" "$AMX/state"/*.env "$AMX_OOS"
 }
 amx_mode() { printf '%s\n' "$1" >"$AMX_MODE"; }
 amx_calls() { wc -l <"$AMX_CALLS" | tr -d ' '; }
@@ -369,6 +377,149 @@ amx_mode pass
 assert_eq "auto_merge_skipped protected_path:.github/workflows/x.yml" "$(amx_enqueue 761 "$AMX_HP")" "a protected path is handed over at once"
 assert_eq "0|0|$AMX_HP" "$(amx_calls)|$(amx_lines "$AMX/state/update.log")|$(git -C "$AMX/remote" rev-parse pr-761)" "no review, update or push for a protected path"
 pass "AMX-P1 a protected path is not retried"
+
+# 실행기 미배정(#1366) 블록 공용: PR을 대기열에 넣고 CI를 실패로 바꾼 뒤 --ci-env 판정을 둔다.
+amx_env_pr() { # id data-name [env JSON]
+  local h=""
+  amx_start "$2"; amx_mode pass
+  h="$(amx_pr "$1" "src/env$1.js")"
+  amx_enqueue "$1" "$h" >/dev/null
+  amx_set "$1" '.ci = "failure"'
+  [[ -z "${3:-}" ]] || printf '%s\n' "$3" >"$AMX/state/$1.env"
+}
+amx_pv() { if [[ -f "$(amx_pfile "$1")" ]]; then amx_p "$1" "$2"; else echo dropped; fi; } # 대기열에서 빠졌으면 dropped
+amx_skips() { amx_runs '[.[] | select(.event == "auto_merge_skipped")] | length'; }
+
+# AMX-R1E(#1366) 실행기 미배정(env)은 코드 실패가 아니다: 판정이 준 run만 다시 돌리고 대기열에 남기며, 간격이 지나기 전에는 다시 돌리지 않는다.
+amx_env_pr 771 env1 '{"verdict":"env","runs":[501,502]}'
+# 불안정 CI로도 보이는 job 목록을 함께 둬, env 판정이 기존 재실행보다 먼저인지 본다.
+printf '%s\n' '[{"run":999,"name":"test","conclusion":"failure"},{"run":998,"name":"test","conclusion":"success"}]' >"$AMX/state/771.jobs"
+amx sweep >/dev/null
+assert_eq "1|0" "$(amx_pending)|$(amx_skips)" "an unassigned runner keeps the PR queued without a conclusion"
+assert_eq "$(printf '%s|501\n%s|502' "$(amx_url 771)" "$(amx_url 771)")" "$(<"$AMX/state/rerun.log")" "only the runs named by --ci-env are rerun"
+assert_eq "1|$(jq -r .head "$AMX/state/771.json")" "$(amx_pv 771 '"\(.ci_env_reruns)|\(.ci_env_head)"')" "the entry counts the env rerun for the PR head"
+assert_eq "true" "$(amx_pv 771 '(.ci_env_at // "" | tostring) != ""')" "the entry records when the env rerun started"
+assert_eq "0" "$(amx_pv 771 '.ci_reruns // 0')" "an env rerun does not spend the flaky rerun count"
+amx sweep >/dev/null
+assert_eq "2|1|0" "$(amx_lines "$AMX/state/rerun.log")|$(amx_pv 771 .ci_env_reruns)|$(amx_skips)" "no second rerun inside the default interval"
+HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0 amx sweep >/dev/null
+assert_eq "4|2|0" "$(amx_lines "$AMX/state/rerun.log")|$(amx_pv 771 .ci_env_reruns)|$(amx_skips)" "after the interval the env runs are rerun again"
+pass "AMX-R1E an unassigned runner reruns the env runs at intervals and stays queued"
+
+# AMX-R1W(#1366) 아직 끝나지 않은 run이 있으면(waiting) 재실행도 결론도 없이 기다리고, wait_hours를 넘기면 ci_not_finished다.
+amx_env_pr 772 envw '{"verdict":"waiting","runs":[]}'
+amx sweep >/dev/null
+assert_eq "1|0|0" "$(amx_pending)|$(amx_skips)|$(amx_lines "$AMX/state/rerun.log")" "a waiting verdict neither reruns nor concludes"
+if [[ -f "$(amx_pfile 772)" ]]; then
+  jq -c '.at = "2020-01-01T00:00:00Z"' "$(amx_pfile 772)" >"$AMX/state/tmp.json" && mv "$AMX/state/tmp.json" "$(amx_pfile 772)"
+fi
+amx sweep >/dev/null
+assert_eq "auto_merge_skipped|ci_not_finished" "$(amx_last 772)" "waiting past wait_hours is ci_not_finished"
+assert_eq "0|0" "$(amx_pending)|$(amx_lines "$AMX/state/rerun.log")" "the PR leaves the queue without a rerun"
+pass "AMX-R1W a waiting verdict is kept until wait_hours runs out"
+
+# AMX-R1C(#1366) 코드 실패(code)와 판정 명령 실패(지원하지 않는 호스트 3, 그 밖 1)는 기존 ci_failed·불안정 CI 재실행 그대로다.
+amx_env_pr 773 envc '{"verdict":"code","runs":[]}'
+amx sweep >/dev/null
+assert_eq "auto_merge_skipped|ci_failed" "$(amx_last 773)" "a code verdict keeps ci_failed"
+assert_eq "0" "$(amx_lines "$AMX/state/rerun.log")" "no rerun for a code failure"
+assert_eq "$(amx_url 773)" "$(<"$AMX/state/ci-env.log")" "a CI failure asks --ci-env first"
+amx_env_pr 774 envc2 '{"verdict":"code","runs":[]}'
+printf '%s\n' '[{"run":601,"name":"test","conclusion":"failure"},{"run":602,"name":"test","conclusion":"success"}]' >"$AMX/state/774.jobs"
+amx sweep >/dev/null
+assert_eq "$(amx_url 774)|601" "$(<"$AMX/state/rerun.log")" "a code verdict keeps the flaky rerun"
+assert_eq "1|0" "$(amx_pv 774 .ci_reruns)|$(amx_pv 774 '.ci_env_reruns // 0')" "the flaky rerun is counted as before"
+AMX_N=774
+for AMX_CASE in 3 1; do
+  AMX_N=$((AMX_N + 1))
+  amx_env_pr "$AMX_N" "envrc$AMX_CASE" '{"verdict":"env","runs":[611]}'
+  printf '%s\n' "$AMX_CASE" >"$AMX/state/ci-env-rc"
+  amx sweep >/dev/null
+  assert_eq "auto_merge_skipped|ci_failed" "$(amx_last "$AMX_N")" "a failing --ci-env (exit $AMX_CASE) keeps ci_failed"
+  assert_eq "0" "$(amx_lines "$AMX/state/rerun.log")" "no rerun when --ci-env exits $AMX_CASE"
+done
+pass "AMX-R1C a code failure or an unreadable env verdict keeps the previous handling"
+
+# AMX-R3E(#1366) 환경 미배정 재실행 상한(기본 2, HM_ISSUE_AUTO_CI_ENV_RERUN_MAX)을 쓰면 ci_env_unassigned:rerun_limit으로 넘긴다.
+amx_env_pr 781 envl '{"verdict":"env","runs":[511]}'
+for AMX_CASE in 1 2 3; do HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0 amx sweep >/dev/null; done
+assert_eq "auto_merge_skipped|ci_env_unassigned:rerun_limit" "$(amx_last 781)" "the env rerun limit hands the PR over"
+assert_eq "2" "$(amx_runs '[.[] | select(.event == "auto_merge_skipped")] | last | .ci_env_reruns // ""')" "the skip records how many env reruns ran"
+assert_eq "2|0" "$(amx_lines "$AMX/state/rerun.log")|$(amx_pending)" "two env reruns at most, then the PR leaves the queue"
+amx_env_pr 782 envl1 '{"verdict":"env","runs":[512]}'
+for AMX_CASE in 1 2; do HM_ISSUE_AUTO_CI_ENV_RERUN_MAX=1 HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0 amx sweep >/dev/null; done
+assert_eq "auto_merge_skipped|ci_env_unassigned:rerun_limit|1" "$(amx_last 782)|$(amx_lines "$AMX/state/rerun.log")" "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX sets the limit"
+pass "AMX-R3E the env rerun limit hands the PR over with the rerun count"
+
+# AMX-R3U(#1366) 재실행 명령이 실패하면 기다려도 풀리지 않으므로 ci_env_unassigned:rerun_unavailable로 넘긴다.
+amx_env_pr 783 envu '{"verdict":"env","runs":[513]}'
+printf '5\n' >"$AMX/state/rerun-rc"
+amx sweep >/dev/null
+assert_eq "auto_merge_skipped|ci_env_unassigned:rerun_unavailable" "$(amx_last 783)" "a failing rerun command hands the PR over"
+assert_eq "0" "$(amx_pending)" "the PR leaves the queue when the rerun is unavailable"
+pass "AMX-R3U an env rerun that cannot start is handed over"
+
+# AMX-R7(#1366) open-pr.sh --ci-env: 미배정 job과 그 뒤 집계 job뿐이면 env, 실제 실패가 섞이거나 조회에 실패하면 code, 안 끝난 run은 waiting.
+# 가짜 gh는 $AMX/ghenv의 runs.json·jobs-<run>.json을 내고(-q/--jq 적용), list-fail·jobs-fail이 있으면 그 조회가 실패한다.
+mkdir -p "$AMX/ghenv/bin"
+cat >"$AMX/ghenv/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+d="$AMX_GHENV"
+q="" path="" prev=""
+for a in "$@"; do
+  case "$prev" in -q|--jq) q="$a" ;; esac
+  case "$a" in *actions/runs/*/jobs*) path="$a" ;; esac
+  prev="$a"
+done
+out() { if [[ -n "$q" ]]; then jq -r "$q" <<<"$1"; else printf '%s\n' "$1"; fi; }
+sha=1111111111111111111111111111111111111111
+case "$1 $2" in
+  "pr view") out "{\"state\":\"OPEN\",\"headRefOid\":\"$sha\",\"headRefName\":\"feat/x\",\"baseRefName\":\"develop\"}" ;;
+  "run list") [[ ! -f "$d/list-fail" ]] || exit 1; out "$(<"$d/runs.json")" ;;
+  *)
+    [[ "$1" == api && -n "$path" && ! -f "$d/jobs-fail" ]] || exit 1
+    id="${path##*actions/runs/}"; id="${id%%/*}"
+    [[ -f "$d/jobs-$id.json" ]] || exit 1
+    out "$(<"$d/jobs-$id.json")" ;;
+esac
+STUB
+chmod +x "$AMX/ghenv/bin/gh"
+export AMX_GHENV="$AMX/ghenv"
+amx_job() { # name conclusion runner started completed
+  jq -cn --arg n "$1" --arg c "$2" --arg r "$3" --arg s "2026-11-03T$4Z" --arg e "2026-11-03T$5Z" \
+    '{name:$n, status:"completed", conclusion:$c, runner_name:(if $r == "" then null else $r end), started_at:$s, completed_at:$e}'
+}
+amx_jobs() { local id="$1"; shift; printf '%s\n' "$@" | jq -cs '{total_count: length, jobs: .}' >"$AMX/ghenv/jobs-$id.json"; }
+amx_cienv() { # → "<종료 코드>|<verdict>|<runs>"
+  local rc=0 out=""
+  out="$(PATH="$AMX/ghenv/bin:$PATH" "$ROOT/scripts/open-pr.sh" --ci-env https://github.com/acme/svc/pull/3 2>/dev/null)" || rc=$?
+  printf '%s|%s|%s\n' "$rc" "$(jq -r '.verdict // ""' <<<"$out" 2>/dev/null)" "$(jq -c '.runs // empty' <<<"$out" 2>/dev/null)"
+}
+amx_verdict() { local r=""; r="$(amx_cienv)"; printf '%s\n' "${r%|*}"; } # → "<종료 코드>|<verdict>"
+AMX_UNASSIGNED="$(amx_job build cancelled "" 10:00:00 10:05:00)"
+AMX_AGG="$(amx_job ci-ok failure runner-a 10:20:00 10:21:00)"
+AMX_OK="$(amx_job lint success runner-a 10:00:00 10:02:00)"
+printf '%s\n' '[{"databaseId":11,"status":"completed","conclusion":"failure","headSha":"1111111111111111111111111111111111111111"},{"databaseId":12,"status":"completed","conclusion":"success","headSha":"1111111111111111111111111111111111111111"}]' >"$AMX/ghenv/runs.json"
+amx_jobs 12 "$AMX_OK"
+amx_jobs 11 "$AMX_OK" "$AMX_UNASSIGNED" "$AMX_AGG"
+assert_eq "0|env|[11]" "$(amx_cienv)" "an unassigned job and the aggregate job are an env verdict for that run"
+amx_jobs 11 "$AMX_UNASSIGNED" "$(amx_job test failure runner-a 10:00:00 10:03:00)" "$AMX_AGG"
+assert_eq "0|code" "$(amx_verdict)" "a real failure that started first makes it a code failure"
+amx_jobs 11 "$AMX_UNASSIGNED" "$(amx_job test failure runner-a 10:06:00 10:10:00)" "$AMX_AGG"
+assert_eq "0|code" "$(amx_verdict)" "a late real failure next to the aggregate failure is a code failure"
+amx_jobs 11 "$AMX_UNASSIGNED" "$AMX_AGG"
+: >"$AMX/ghenv/jobs-fail"
+assert_eq "0|code" "$(amx_verdict)" "unreadable jobs are a code failure"
+rm -f "$AMX/ghenv/jobs-fail"
+: >"$AMX/ghenv/list-fail"
+assert_eq "0|code" "$(amx_verdict)" "an unreadable run list is a code failure"
+rm -f "$AMX/ghenv/list-fail"
+printf '%s\n' '[{"databaseId":11,"status":"completed","conclusion":"failure","headSha":"1111111111111111111111111111111111111111"},{"databaseId":13,"status":"in_progress","conclusion":"","headSha":"1111111111111111111111111111111111111111"}]' >"$AMX/ghenv/runs.json"
+assert_eq "0|waiting" "$(amx_verdict)" "a run that has not finished is waited for"
+AMX_RC=0; "$ROOT/scripts/open-pr.sh" --ci-env https://bitbucket.org/ws/r/pull-requests/4 >/dev/null 2>&1 || AMX_RC=$?
+assert_eq "3" "$AMX_RC" "Bitbucket CI env verdict is not supported"
+unset AMX_GHENV
+pass "AMX-R7 open-pr.sh --ci-env tells an unassigned runner from a code failure"
 
 assert_eq "" "$(ls -A "$AMX/tmp")" "temporary review and update directories are removed"
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
