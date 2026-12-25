@@ -64,11 +64,11 @@ jobs:
         timeout-minutes: 15
         run: bash tests/run.sh --shard ${{ matrix.shard }}/5
   # macOS 기본 bash(3.2)·BSD 도구로 전체 회귀를 돈다. 스텝 셸과 PATH의 bash를 모두 /bin/bash로 고정한다.
-  # develop·main push와 main 대상 PR(릴리스)에서만 돈다 — develop 대상 PR은 macos-light만 돈다(#1167).
+  # main 대상 PR(릴리스)과 main push에서만 돈다 — 그 밖의 PR(#1167)과 develop push(#1371)는 macos-light만 돈다.
   macos:
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -106,12 +106,12 @@ jobs:
           python3 --version
           python3 -c 'import socket, time; t = time.time(); socket.getfqdn("127.0.0.1"); print("getfqdn(127.0.0.1) %.1fs" % (time.time() - t))'
       - name: Regression tests
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: /bin/bash tests/run.sh --shard ${{ matrix.part }}/4
-  # develop 대상 PR: macOS 실행기 하나로 시스템 /bin/bash(3.2) 문법 검사만 한다. bash 3.2 실행에서만 드러나는 회귀는
-  # 병합 뒤 develop push의 macos 전체 회귀가 잡는다(#1167).
+  # main 대상이 아닌 PR과 develop push: macOS 실행기 하나로 시스템 /bin/bash(3.2) 문법 검사만 한다. bash 3.2 실행에서만 드러나는 회귀는
+  # 릴리스 PR(main 대상)의 macos 전체 회귀가 잡는다(#1167, #1371).
   macos-light:
-    if: github.event_name == 'pull_request' && github.base_ref != 'main'
+    if: github.base_ref != 'main' && github.ref != 'refs/heads/main'
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -206,7 +206,7 @@ jobs:
     if: always()
     timeout-minutes: 5
     steps:
-      # macos·macos-light는 이벤트에 따라 한쪽만 돈다(#1167). 설계상 건너뛴 그 한쪽만 skipped로 받아들인다.
+      # macos·macos-light는 이벤트와 대상 브랜치에 따라 한쪽만 돈다(#1167). 설계상 건너뛴 그 한쪽만 skipped로 받아들인다.
       - name: Require every needed job to succeed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}

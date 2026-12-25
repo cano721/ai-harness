@@ -30,6 +30,8 @@ DIR="$(cd "${_hm_src%/*}" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
+# shellcheck source=scripts/ci-env.sh
+source "$DIR/ci-env.sh"
 
 AM_DIR="$HM_DATA_DIR/auto-merge"
 PENDING_DIR="$AM_DIR/pending"
@@ -1333,6 +1335,7 @@ sweep_retry_review() { # file host_status_json wait_seconds
 # 대기열 항목의 ci_reruns를 올려 결론 없이 남긴다(아무것도 출력하지 않음). PR당 CI_RERUN_MAX회까지다.
 # 불안정이 아니거나 목록을 못 읽으면(지원하지 않는 호스트 exit 3 포함) ci_failed, 상한을 넘으면 ci_failed:flaky_limit을 출력한다.
 CI_RERUN_MAX=2
+ci_env_limits
 ci_rerun_flaky() { # file project scope pr
   local n=0 jobs="" runs="" run=""
   n="$(jq -r '.ci_reruns // 0' "$1" 2>/dev/null)"; [[ "$n" =~ ^[0-9]+$ ]] || n=0
@@ -1351,6 +1354,33 @@ ci_rerun_flaky() { # file project scope pr
   done <<<"$runs"
   jq -c --argjson n "$((n + 1))" '.ci_reruns = $n' "$1" >"$1.tmp" && mv "$1.tmp" "$1"
   record auto_merge_ci_rerun "$2" "$3" "$4" "" "" "$(jq -Rcn --argjson n "$((n + 1))" '{ci_reruns:$n, runs:[inputs | select(. != "")]}' <<<"$runs")"
+}
+
+# 실행기 미배정(#1366): CI 실패가 환경 미배정뿐이면(open-pr.sh --ci-env) 코드 실패·불안정 CI로 보지 않고, 판정이 준 run만 다시 돌린 뒤
+# 대기열에 남긴다. PR head당 CI_ENV_RERUN_MAX회, CI_ENV_RERUN_INTERVAL_MIN분 간격이며 항목의 ci_env_reruns·ci_env_at·ci_env_head로 센다.
+# 0 = 여기서 처리함(끝낼 사유가 있으면 출력), 1 = 환경 미배정이 아니거나 판정하지 못함(부른 쪽이 기존 판정을 탄다).
+ci_env_rerun() { # file project scope pr head age wait_s
+  local out="" verdict="" runs="" run="" n=0 at=0 now=0 started=0
+  out="$(pr_cmd --ci-env "$4" 2>/dev/null)" || return 1
+  IFS=$'\037' read -r verdict runs <<<"$(jq -r '[(.verdict // "" | tostring), ((.runs // []) | map(tostring) | join(" "))] | join("\u001f")' <<<"$out" 2>/dev/null)"
+  [[ "$verdict" == env || "$verdict" == waiting ]] || return 1
+  read -r n at <<<"$(jq -r --arg h "$5" 'if (.ci_env_head // "") == $h then "\(.ci_env_reruns // 0) \(.ci_env_at // 0)" else "0 0" end' "$1" 2>/dev/null)"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  [[ "$at" =~ ^[0-9]+$ ]] || at=0
+  now="$(date -u +%s)"
+  if [[ "$verdict" == waiting ]] || (( n > 0 && now - at < CI_ENV_RERUN_INTERVAL_MIN * 60 )); then
+    (( $6 <= $7 )) || echo "ci_not_finished"
+    return 0
+  fi
+  (( n < CI_ENV_RERUN_MAX )) || { echo "ci_env_unassigned:rerun_limit"; return 0; }
+  for run in $runs; do
+    [[ "$run" =~ ^[0-9]+$ ]] || break
+    if pr_cmd --rerun-failed "$4" --run "$run" >/dev/null 2>&1; then started=1; else break; fi
+  done
+  (( started == 1 )) || { echo "ci_env_unassigned:rerun_unavailable"; return 0; }
+  n=$((n + 1))
+  jq -c --argjson n "$n" --argjson at "$now" --arg h "$5" '.ci_env_reruns = $n | .ci_env_at = $at | .ci_env_head = $h' "$1" >"$1.tmp" && mv "$1.tmp" "$1"
+  record auto_merge_ci_env_rerun "$2" "$3" "$4" "" "" "$(jq -cn --argjson n "$n" --arg r "$runs" '{ci_env_reruns:$n, runs:($r | split(" "))}')"
 }
 
 # 호스트가 준 head(Bitbucket은 12자리)가 판정한 40자리 커밋의 접두인지. 짧거나 비면 다른 커밋으로 본다.
@@ -1424,7 +1454,9 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
   # CI가 없는 상태는 기다려도 바뀌지 않으므로 유예만 지나면 wait_hours를 기다리지 않고 넘긴다(#1291).
   if [[ "$ci" == none ]] && (( age > NO_CI_GRACE_S )); then echo "no_ci"; return; fi
   case "$ci" in
-    failure) ci_rerun_flaky "$1" "$project" "$scope" "$pr"; return ;;
+    failure)
+      ci_env_rerun "$1" "$project" "$scope" "$pr" "$head" "$age" "$wait_s" || ci_rerun_flaky "$1" "$project" "$scope" "$pr"
+      return ;;
     success) ;;
     *) (( age > wait_s )) && echo "ci_not_finished"; return ;;
   esac
@@ -1447,7 +1479,7 @@ sweep_one() { # file → 처리 끝이면 사유(병합이면 "merged")를 출�
 
 # 대기열 파일 하나를 처리한다. 정기 sweep과 단일 PR sweep(--pr)이 같은 병합 규칙·기록 흐름을 쓰게 한 곳에 둔다.
 sweep_file() { # $1=pending 파일 (sweep.lock을 쥔 채로 부른다)
-  local file="$1" outcome="" item="" mc="" i_pr="" i_project="" i_scope=""
+  local file="$1" outcome="" item="" mc="" i_pr="" i_project="" i_scope="" extra=""
   [[ -f "$file" ]] || return 0
   am_tmp_init
   outcome="$(sweep_one "$file")"
@@ -1464,7 +1496,10 @@ sweep_file() { # $1=pending 파일 (sweep.lock을 쥔 채로 부른다)
     # 병합됐지만 병합된 head가 판정한 커밋과 다르면 사유를 남겨 알림에 드러낸다.
     record auto_merged "$i_project" "$i_scope" "$i_pr" "$([[ "$outcome" == merged ]] || echo head_mismatch)" "$mc"
   else
-    record auto_merge_skipped "$i_project" "$i_scope" "$i_pr" "$outcome"
+    # 이슈 감시 큐의 코멘트가 다시 실행 횟수를 적도록 넘긴다(#1366).
+    [[ "$outcome" != ci_env_unassigned:* ]] \
+      || extra="$(jq -c '{ci_env_reruns: (if (.ci_env_head // "") == .head then (.ci_env_reruns // 0) else 0 end)}' <<<"$item")"
+    record auto_merge_skipped "$i_project" "$i_scope" "$i_pr" "$outcome" "" "$extra"
   fi
   rm -f "$file"
 }

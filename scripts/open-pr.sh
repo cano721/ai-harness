@@ -5,6 +5,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/ci-env.sh
+source "$SCRIPT_DIR/ci-env.sh"
 
 usage() {
   cat >&2 <<'EOF'
@@ -21,6 +23,7 @@ usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <
        open-pr.sh --update-branch <PR URL>   # 기준 브랜치를 PR 브랜치로 병합해 갱신한다(GitHub만)
          종료 코드: 9 충돌 · 3 지원하지 않는 호스트 · 5 그 밖의 실패
        open-pr.sh --ci-jobs <PR URL>   # head 커밋의 모든 CI 실행(run)의 job을 [{run, name, conclusion}] JSON으로(GitHub만, 그 밖은 3)
+       open-pr.sh --ci-env <PR URL>   # head 커밋의 CI 실패가 실행기 미배정뿐인지 {verdict:env|waiting|code, runs:[<다시 돌릴 run id>]}로(GitHub만, 그 밖은 3)
        open-pr.sh --rerun-failed <PR URL> --run <run id>   # 그 실행의 실패 job만 다시 돌린다(GitHub만, 그 밖은 3)
 env:   Bitbucket은 ATLASSIAN_USER + BITBUCKET_API_TOKEN (Basic Auth)
        HM_OPEN_PR_DRY_RUN=1 이면 요청만 출력하고 보내지 않는다
@@ -31,12 +34,12 @@ EOF
 }
 
 title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"; draft=true
-update_url=""; ci_jobs_url=""; rerun_url=""; run_id=""
+update_url=""; ci_jobs_url=""; ci_env_url=""; rerun_url=""; run_id=""
 while (( $# > 0 )); do
   case "$1" in
-    --ci-jobs|--rerun-failed|--run)
+    --ci-jobs|--ci-env|--rerun-failed|--run)
       [[ $# -ge 2 && -n "$2" ]] || usage
-      case "$1" in --ci-jobs) ci_jobs_url="$2" ;; --rerun-failed) rerun_url="$2" ;; *) run_id="$2" ;; esac
+      case "$1" in --ci-jobs) ci_jobs_url="$2" ;; --ci-env) ci_env_url="$2" ;; --rerun-failed) rerun_url="$2" ;; *) run_id="$2" ;; esac
       shift 2 ;;
     --check) check=1; shift ;;
     --list-open) list=1; shift; [[ "${1:-}" != https://* ]] || { list_url="$1"; shift; } ;;
@@ -54,7 +57,7 @@ while (( $# > 0 )); do
     *) usage ;;
   esac
 done
-(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" || -n "$ci_jobs_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
+(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" || -n "$ci_jobs_url" || -n "$ci_env_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
   || [[ -n "$rerun_url" && -n "$run_id" ]] || [[ -n "$title" && -f "$body_file" ]] || usage
 case "$method" in squash|merge|default) ;; *) usage ;; esac
 [[ -z "$rerun_url" || "$run_id" =~ ^[0-9]+$ ]] || usage
@@ -88,6 +91,23 @@ if [[ -n "$ci_jobs_url" ]]; then
       printf '%s\n' "$out"
       ;;
     *) echo "CI job 조회를 지원하지 않는 PR URL: $ci_jobs_url" >&2; exit 3 ;;
+  esac
+  exit 0
+fi
+# 자동 병합이 불안정 CI 판정보다 먼저 묻는다(#1366). 판정 규칙은 병합 뒤 검증과 같은 ci-env.sh다.
+if [[ -n "$ci_env_url" ]]; then
+  case "$ci_env_url" in
+    https://github.com/*/pull/[0-9]*)
+      if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
+        jq -cn --arg url "$ci_env_url" '{provider:"github",ci_env:$url}'
+        exit 0
+      fi
+      sha="$(gh pr view "$ci_env_url" --json headRefOid -q .headRefOid)" || exit 5
+      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "head 커밋을 읽지 못했습니다" >&2; exit 5; }
+      ci_env_judge . "$sha" "$(gh_slug_of "$ci_env_url")"
+      ci_env_json
+      ;;
+    *) echo "실행기 미배정 판정을 지원하지 않는 PR URL: $ci_env_url" >&2; exit 3 ;;
   esac
   exit 0
 fi

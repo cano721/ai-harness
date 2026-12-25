@@ -6124,6 +6124,27 @@ target_ci_status() { # out-file commit → stdout: passed|failed|none|pending|un
   printf '%s' "$status"
 }
 
+# 병합 커밋 CI 실패가 실행기 미배정뿐이면(#1366) 다시 돌릴 run id를 공백으로 이어 낸다. 판정은 플러그인의 scripts/ci-env.sh가 한다 —
+# 플러그인이나 스크립트가 없거나, 실패하거나, 그 밖의 판정이면 1이고 부른 쪽은 코드 실패로 다룬다.
+target_ci_unassigned_runs() { # commit
+  local script="" out=""
+  script="$(plugin_root)"
+  script="${script:+$script/scripts/ci-env.sh}"
+  [[ -n "$script" && -f "$script" ]] || return 1
+  out="$(cd "$REPO" && bash "$script" --commit "$1" 2>/dev/null)" || return 1
+  out="$(jq -r 'select(.verdict == "env") | (.runs // []) | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" || return 1
+  [[ -n "$out" ]] || return 1
+  printf '%s' "$out"
+}
+target_ci_record_unassigned() { # "run ids" → 결과에 재실행이 필요하다는 사실만 남긴다
+  state_set '.post_merge.target_ci += {environment: "runner_unassigned", rerun_needed: true, runs: ($r | split(" ") | map(tonumber))}' --arg r "$1"
+}
+unassigned_rerun_cmd() { # "run ids" → gh run rerun <id> --failed && …
+  local id out=""
+  for id in $1; do out+="${out:+ && }gh run rerun $id --failed"; done
+  printf '%s' "$out"
+}
+
 # 분리 감시: 러너가 끝나도 남도록 nohup으로 자기 프로세스 그룹에서 띄운다(러너 그룹을 끄는 stop에 휩쓸리지 않게). 같은 런에 살아 있는 감시가 있으면 다시 띄우지 않는다.
 start_target_ci_watcher() {
   local pid
@@ -6152,9 +6173,9 @@ desktop_notify() { # title message
 
 # watch-target-ci: 끝난(또는 끝나 가는) 런의 병합 커밋 CI를 기다려 결과를 .post_merge.target_ci에 남긴다.
 # 런의 status·결과 코드·프로세스 기록은 바꾸지 않는다. 실패·미확인은 progress.log ALERT·상태 .alerts에 남기고, 실패는 고칠 이슈를 연다(#1070).
-# 이슈를 열지 못했거나 미확인이면 데스크톱 알림으로 알린다.
+# 이슈를 열지 못했거나 미확인이면 데스크톱 알림으로 알린다. 실패가 실행기 미배정뿐이면 이슈·알림 없이 재실행 필요만 남긴다(#1366).
 watch_target_ci() {
-  local commit base label="post-merge-ci-watch" out before status="" summary="" waited=0 issue=""
+  local commit base label="post-merge-ci-watch" out before status="" summary="" waited=0 issue="" unassigned=""
   commit="$(state '.merge.commit // ""')"
   base="$(state '.merge.base // ""')"
   [[ -n "$commit" ]] || { printf 'run %s has no merge commit to watch\n' "$RUN_ID" >&2; exit 2; }
@@ -6181,10 +6202,15 @@ watch_target_ci() {
   fi
   # 러너가 아직 뒤 단계(deploy·smoke)를 도는 중이면 상태 파일을 함께 쓰지 않게 끝나기를 잠시 기다린다.
   while runner_alive && ((waited < 600)); do sleep 1; waited=$((waited + 1)); done
-  state_set '.post_merge.target_ci = ((.post_merge.target_ci // {}) + {status: $s, summary: $m, watched_at: $t} | del(.note))' \
+  state_set '.post_merge.target_ci = ((.post_merge.target_ci // {}) + {status: $s, summary: $m, watched_at: $t} | del(.note, .environment, .rerun_needed, .runs))' \
     --arg s "$status" --arg m "$summary" --arg t "$(now_utc)"
   if [[ "$status" == passed ]]; then
     log "CI on $base for merge commit $commit passed (watched after the run)"
+    return 0
+  fi
+  if [[ "$status" == failed ]] && unassigned="$(target_ci_unassigned_runs "$commit")"; then
+    target_ci_record_unassigned "$unassigned"
+    log "CI on $base for merge commit $commit failed only because no runner was assigned; rerun it: $(unassigned_rerun_cmd "$unassigned")"
     return 0
   fi
   local message hint
@@ -6381,7 +6407,7 @@ qa_reopen() { # outcome jq-식 [jq args...] → node를 post_merge_verify로 되
 # post_merge_verify: 시작 때 정한 검증(policy.merge.verify)을 순서대로(타깃 CI → 배포 확인 → 스모크 → qa) 확인한다. 끝난 단계는 resume에서 다시 하지 않는다.
 # 실패해도 되돌리지 않는다. 되돌릴지는 사람이 정한다.
 post_merge_verify() {
-  local commit base step label out status rc fail="" hint="" cmd waited timeout af project mode steps
+  local commit base step label out status rc fail="" hint="" cmd waited timeout af project mode steps unassigned=""
   IFS=$'\037' read -r commit base steps <<<"$(state_fields '(.merge.commit // ""), (.merge.base // ""), ((.policy.merge.verify // []) | join(" "))')"
   [[ -n "$commit" ]] || fail="the host did not report a merge commit, so nothing can be verified against it"
   for step in $steps; do
@@ -6410,7 +6436,12 @@ post_merge_verify() {
             state_set '.post_merge.target_ci.status = "tracked"
               | .post_merge.target_ci.note = "CI for the merge commit is still running; a detached watcher (pid \(.post_merge.target_ci.watcher.pid)) records the result and alerts on a failure (progress.log ALERT, state alerts, desktop notification)"'
             log "CI for the merge commit $commit is still running; not waiting (HM_TARGET_CI=notify) — watcher pid $(state .post_merge.target_ci.watcher.pid) alerts on a failure" ;;
-          *) fail="CI on $base for the merge commit $commit is $status: $(jq -r '.summary + (if (.failures // []) | length > 0 then " — " + (.failures | join("; ")) else "" end)' "$out")" ;;
+          *)
+            if [[ "$status" == failed ]] && unassigned="$(target_ci_unassigned_runs "$commit")"; then
+              target_ci_record_unassigned "$unassigned"
+              finish incomplete "CI on $base for the merge commit $commit failed only because no runner was assigned, not because of the code; rerun it ($(unassigned_rerun_cmd "$unassigned")), then run resume to check again"
+            fi
+            fail="CI on $base for the merge commit $commit is $status: $(jq -r '.summary + (if (.failures // []) | length > 0 then " — " + (.failures | join("; ")) else "" end)' "$out")" ;;
         esac ;;
       deploy|smoke)
         cmd="$(jq -r --arg s "$step" 'if $s == "deploy" then .policy.merge.deploy_check_cmd else .policy.merge.smoke_cmd end' "$STATE")"

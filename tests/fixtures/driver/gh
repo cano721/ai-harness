@@ -47,6 +47,17 @@ if [[ "${1:-}" == release ]]; then
   git push -q origin "HEAD:refs/tags/$3"
   exit 0
 fi
+# 환경 미배정 판별(#1366): FAKE_CI_JOBS(jobs JSON 파일)를 줄 때만, --commit 조회에 실패 run 987654321 하나를, 그 run의 job 조회에 파일 내용을 답한다.
+if [[ -n "${FAKE_CI_JOBS:-}" ]]; then
+  case "${1:-} ${2:-}" in
+    "run list")
+      if [[ " $* " == *" --commit "* ]]; then
+        printf 'gh run list %s\n' "${*:3}" >>"$FAKE_LOG"
+        echo '[{"databaseId":987654321,"status":"completed","conclusion":"failure"}]'; exit 0
+      fi ;;
+    "run view" | "api repos/"*/actions/runs/987654321/jobs*) printf 'gh %s\n' "$*" >>"$FAKE_LOG"; cat "$FAKE_CI_JOBS"; exit 0 ;;
+  esac
+fi
 if [[ "${1:-} ${2:-}" == "run list" ]]; then
   printf 'gh run list %s\n' "${*:3}" >>"$FAKE_LOG"
   # 환경 실패 재실행(#1149): ci_env_* 시나리오에서 --commit으로 물으면 실패한 run 하나를 답한다.

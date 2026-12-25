@@ -70,4 +70,94 @@ assert_eq 1 "$(ia_starts)" "a failed gh run list lets the run start"
 assert_eq 0 "$(ia_ev_count skipped base_ci_failed)" "a failed lookup records no skipped base_ci_failed"
 pass "issue-auto passes the gate when the base CI lookup fails"
 
+# ── 기준 브랜치 CI 환경 미배정(#1366): runner를 배정받지 못한 cancelled job과 그 뒤의 집계 실패뿐이면 게이트는 막지 않고 다시 돌린다. ──
+BC_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+BC_HEAD2=cccccccccccccccccccccccccccccccccccccccc
+BC_JOBS_ENV='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"success","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+bc_ci() { # $1=head [$2=jobs JSON] — 실패 run 11·통과 run 12. 가짜 gh의 --branch·--commit 조회가 같은 답을 하게 둘 다 채운다.
+  local runs=""
+  runs="$(jq -cn --arg h "$1" '[{databaseId:11, headSha:$h, status:"completed", conclusion:"failure"}, {databaseId:12, headSha:$h, status:"completed", conclusion:"success"}]')"
+  base_ci "$runs"
+  printf '%s\n' "$runs" >"$IA_STUB/ci-runs.json"
+  printf '%s\n' "${2:-$BC_JOBS_ENV}" >"$IA_STUB/ci-api-jobs.json"
+}
+# $1=10~59 — 새 후보를 넣어 게이트가 돌게 한다. 라벨을 고친 앞 이슈가 커서를 지금 시각까지 올리므로 갱신 시각은 그보다 뒤(2099년)로 둔다.
+bc_tick() { ia_issue "$1" alice "" "$ACC" "2099-01-01T00:00:$1Z"; ia run >/dev/null 2>&1; }
+bc_reruns() { grep -c '^run rerun' "$IA_STUB/gh.log" || true; }
+bc_env() { jq -r '.base_ci_env.acme // {} | "\(.head)|\(.reruns)"' "$IA_DATA/issue-auto/state.json"; }
+
+# 환경 미배정뿐이면 새 런을 시작하고 실패 run만 다시 돌리며, 최상위 상태에 head·횟수·시각을 남긴다.
+ia_reset
+bc_ci "$BC_HEAD"
+bc_tick 10
+assert_eq 1 "$(ia_starts)" "an unassigned-runner base CI failure does not block a new run"
+assert_eq 0 "$(ia_ev_count skipped base_ci_failed)" "no skipped base_ci_failed for an unassigned-runner failure"
+assert_eq "run rerun 11 --failed" "$(grep '^run rerun' "$IA_STUB/gh.log" || true)" "only the failed base run is rerun"
+assert_eq "$BC_HEAD|1" "$(bc_env)" "state records base_ci_env head and reruns"
+assert_eq true "$(jq '.base_ci_env.acme.at != null' "$IA_DATA/issue-auto/state.json")" "state records the base_ci_env rerun time"
+pass "issue-auto reruns an unassigned-runner base CI failure without holding the queue (#1366)"
+
+# 기본 간격(15분) 안의 다음 tick은 다시 돌리지 않고 새 런은 시작한다.
+bc_tick 11
+assert_eq "2|1|$BC_HEAD|1" "$(ia_starts)|$(bc_reruns)|$(bc_env)" "within the default interval the next tick starts a run without another rerun"
+pass "issue-auto waits the interval between base CI env reruns (#1366)"
+
+# 간격 0이면 다시 돌리고, 상한 뒤에는 재실행 없이도 새 런을 시작한다. head가 바뀌면 0부터 센다.
+ia_reset; ia_conf 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0' 'HM_ISSUE_AUTO_CI_ENV_RERUN_MAX=2'
+bc_ci "$BC_HEAD"
+bc_tick 10; bc_tick 11
+assert_eq "2|2|$BC_HEAD|2" "$(ia_starts)|$(bc_reruns)|$(bc_env)" "interval 0: the second tick reruns again"
+bc_tick 12
+assert_eq "3|2|0" "$(ia_starts)|$(bc_reruns)|$(ia_ev_count skipped base_ci_failed)" "past the rerun limit a run still starts without a rerun"
+pass "issue-auto limits base CI env reruns and keeps the queue moving afterwards (#1366)"
+
+bc_ci "$BC_HEAD2"
+bc_tick 13
+assert_eq "4|3|$BC_HEAD2|1" "$(ia_starts)|$(bc_reruns)|$(bc_env)" "a new base head restarts the rerun count"
+pass "issue-auto counts base CI env reruns per head (#1366)"
+
+# 재실행 호출이 실패해도 새 런을 막지 않고, 간격 안에서 반복해 부르지 않는다.
+ia_reset
+bc_ci "$BC_HEAD"
+: >"$IA_STUB/ci-rerun-fail"
+bc_tick 10
+assert_eq "1|1|0" "$(ia_starts)|$(bc_reruns)|$(ia_ev_count skipped base_ci_failed)" "a failed rerun call does not block the run"
+bc_tick 11
+assert_eq "2|1" "$(ia_starts)|$(bc_reruns)" "a failed rerun call is not repeated within the interval"
+pass "issue-auto does not block or retry at once when the base CI rerun call fails (#1366)"
+
+# 그 head가 verifying 기록의 병합 커밋이면 병합 뒤 검증이 재실행을 맡는다 — 게이트는 다시 돌리지 않는다.
+ia_reset
+bc_ci "$BC_HEAD"
+ia_issue 90 alice harness:pr-open "$ACC"
+# 병합 뒤 검증 쪽은 방금 다시 돌린 것으로 둬(간격 15분) 이 tick에 스스로 재실행하지 않게 한다.
+ia_conf 'HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15' 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+jq --arg mc "$BC_HEAD" --argjson now "$(date +%s)" '.issues["acme#90"] = {project:"acme", id:"90", status:"verifying",
+    pr:"https://github.com/acme/svc/pull/90", merge_commit:$mc, merged_epoch:$now,
+    post_merge:{target_ci:{status:"env_rerunning", merge_commit:$mc, env_reruns:1, env_at:$now}}}' \
+  "$IA_DATA/issue-auto/state.json" >"$IA_DATA/issue-auto/state.json.x" && mv "$IA_DATA/issue-auto/state.json.x" "$IA_DATA/issue-auto/state.json"
+bc_tick 10
+assert_eq "1|0|0|verifying" "$(ia_starts)|$(bc_reruns)|$(ia_ev_count skipped base_ci_failed)|$(ia_rec 90 .status)" "the gate leaves a head that a verifying record owns to the post-merge check"
+pass "issue-auto does not rerun a base head twice when a verifying record owns it (#1366)"
+
+# 실제 job 실패가 섞이면(미배정보다 먼저 시작, 또는 뒤에 시작해 집계 job까지 실패) 코드 실패로 막고 다시 돌리지 않는다.
+BC_JOBS_MIX_EARLY='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+BC_JOBS_MIX_LATE='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"lint","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:25Z","completed_at":"2026-12-01T00:10:35Z"}]}'
+for jobs in "$BC_JOBS_MIX_EARLY" "$BC_JOBS_MIX_LATE"; do
+  ia_reset; ia_conf 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+  bc_ci "$BC_HEAD" "$jobs"
+  bc_tick 10
+  assert_eq "0|0|1" "$(ia_starts)|$(bc_reruns)|$(ia_ev_count skipped base_ci_failed)" "a real job failure mixed with unassigned jobs still blocks the queue"
+done
+pass "issue-auto blocks on real base CI failures mixed with unassigned jobs (#1366)"
+
 finish_tests
