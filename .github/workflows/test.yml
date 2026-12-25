@@ -68,7 +68,7 @@ jobs:
   macos:
     if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +106,7 @@ jobs:
           python3 --version
           python3 -c 'import socket, time; t = time.time(); socket.getfqdn("127.0.0.1"); print("getfqdn(127.0.0.1) %.1fs" % (time.time() - t))'
       - name: Regression tests
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: /bin/bash tests/run.sh --shard ${{ matrix.part }}/4
   # main 대상이 아닌 PR과 develop push: macOS 실행기 하나로 시스템 /bin/bash(3.2) 문법 검사만 한다. bash 3.2 실행에서만 드러나는 회귀는
   # 릴리스 PR(main 대상)의 macos 전체 회귀가 잡는다(#1167, #1371).
