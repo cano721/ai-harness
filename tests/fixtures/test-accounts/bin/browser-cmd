@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""가짜 사용자 명령 어댑터. $FAKE_TA_DIR/browser.json 의 open·submit 응답을 그대로 낸다.
+
+받은 요청은 requests.log 에 남기되 비밀번호는 길이만 적는다.
+"""
+import json
+import sys
+
+sys.dont_write_bytecode = True
+import fake  # noqa: E402
+
+fake.start("browser-cmd")
+request = json.load(sys.stdin)
+seen = dict(request)
+if "password" in seen:
+    seen["password"] = len(seen["password"])
+with open(fake.HOME / "requests.log", "a", encoding="utf-8") as f:
+    f.write(json.dumps(seen, ensure_ascii=False) + "\n")
+answer = json.loads((fake.HOME / "browser.json").read_text(encoding="utf-8"))[request["action"]]
+print(answer if isinstance(answer, str) else json.dumps(answer))
