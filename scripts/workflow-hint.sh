@@ -36,7 +36,15 @@ if [[ -n "$root" ]]; then
   [[ ! -f "$root/.claude/commands/implement-feature.md" ]] || entries="기능 추가·동작 변경은 implement-feature"
   [[ ! -f "$root/.claude/commands/fix-bug.md" ]] || entries="${entries:+$entries, }잘못된 동작은 fix-bug"
   [[ -n "$entries" ]] || exit 0
-  emit "[ai-harness] 이번 요청이 이 저장소의 코드를 바꾸는 일이면, 대화 중간에 나온 요청이라도 코드를 더 보기 전에 맞는 워크플로를 Skill 도구로 먼저 부른다: ${entries}. 워크플로 문서를 Read 하는 것으로 대신하지 않는다. 이미 그 워크플로를 진행 중이면 다시 부르지 않고 이어 간다. 질문·조사, 문구나 오타 한두 줄 수정에는 부르지 않는다."
+  # 상위 폴더에서 연 세션은 Bash cd로 들어왔으면 이 저장소의 명령이 없고 /cd로 옮겼으면 있다. 둘 다 CLAUDE_PROJECT_DIR이
+  # 시작 폴더라 여기서는 가를 수 없으므로(#1372), 자기 Skill 목록을 아는 모델이 고르게 한다.
+  moved=""
+  start="${CLAUDE_PROJECT_DIR:-}"
+  start="${start%/}"
+  if [[ -n "$start" && "$start" != "$root" && "$start" != "$root"/* ]]; then
+    moved=" 이 세션은 다른 폴더에서 시작해 이 저장소의 명령이 없을 수 있다. 위 명령이 Skill 목록에 없으면 부르거나 여기서 바로 고치지 말고, 시작 폴더의 AGENTS.md에 인계 절차가 있으면 그대로 따르고, 없으면 사용자에게 \`/cd ${root}\`로 옮기거나 그 저장소에서 새 세션을 열어 같은 요청을 하라고 알린다."
+  fi
+  emit "[ai-harness] 이번 요청이 이 저장소의 코드를 바꾸는 일이면, 대화 중간에 나온 요청이라도 코드를 더 보기 전에 맞는 워크플로를 Skill 도구로 먼저 부른다: ${entries}. 워크플로 문서를 Read 하는 것으로 대신하지 않는다. 이미 그 워크플로를 진행 중이면 다시 부르지 않고 이어 간다. 질문·조사, 문구나 오타 한두 줄 수정에는 부르지 않는다.${moved}"
 fi
 
 members=""
