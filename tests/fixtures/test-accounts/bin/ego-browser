@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+// 가짜 ego-browser: 표준입력 스크립트를 작은 DOM 위에서 돌린다. evaluate 는 실물처럼 함수 글자와 JSON 인자만 넘긴다.
+// 화면 동작은 $FAKE_TA_DIR/page.json, 실행 사이의 상태는 ego-state.json(칸의 값은 길이만), 끝난 상태는 ego-final.json.
+const fs = require('node:fs');
+const vm = require('node:vm');
+const dir = process.env.FAKE_TA_DIR;
+fs.appendFileSync(`${dir}/calls.log`, JSON.stringify(['ego-browser', ...process.argv.slice(2)]) + '\n');
+console.log = console.error; // 실물(0.6.5)은 console.log 를 stderr 로 낸다
+console.error(`leak: ${process.env.FAKE_TA_LEAK || ''}`);
+const conf = JSON.parse(fs.readFileSync(`${dir}/page.json`, 'utf8'));
+const statePath = `${dir}/ego-state.json`;
+const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : { spaces: {} };
+const log = (event) => fs.appendFileSync(`${dir}/ego-events.log`, event + '\n');
+
+class HTMLInputElement {
+  constructor(attrs) { Object.assign(this, { id: '', name: '', autocomplete: '', type: 'text', hidden: false }, attrs); this.v = attrs.initial || ''; }
+  get value() { return this.v; }
+  set value(text) { this.v = conf.maxLength && this.type === 'password' ? text.slice(0, conf.maxLength) : text; }
+  focus() {}
+  dispatchEvent(event) { log(`event ${this.id} ${event.type} ${this.v.length}`); }
+  getBoundingClientRect() { return this.hidden ? { width: 0, height: 0, right: 0, bottom: 0 } : { width: 10, height: 10, right: 10, bottom: 10 }; }
+}
+const auto = conf.autofill || '';
+const user = new HTMLInputElement({ id: 'user', initial: auto });
+const pw = new HTMLInputElement({ id: 'pw', type: conf.pwType || 'password', initial: auto });
+const otp = new HTMLInputElement({ id: 'otp', autocomplete: 'one-time-code', hidden: true });
+const captcha = { src: 'https://www.google.com/recaptcha/api2/anchor?size=normal', getBoundingClientRect: () => ({ width: 10, height: 10, right: 10, bottom: 10 }) };
+const home = new HTMLInputElement({ id: 'home', hidden: true });
+let showCaptcha = false;
+const page = { loc: new URL('about:blank') };
+const land = (screen) => {
+  user.hidden = pw.hidden = screen !== 'login';
+  otp.hidden = screen !== 'mfa';
+  home.hidden = screen !== 'home';
+  showCaptcha = screen === 'captcha';
+  state.screen = screen;
+};
+const document = {
+  querySelectorAll(selector) {
+    if (selector === 'iframe') return showCaptcha ? [captcha] : [];
+    if (selector === 'input') return [user, pw, otp];
+    if (selector === '#broken[') throw new SyntaxError('bad selector');
+    return [user, pw, otp, home].filter((el) => `#${el.id}` === selector);
+  },
+};
+const context = vm.createContext({
+  document, HTMLInputElement, URL, Object,
+  getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+  Event: class { constructor(type) { this.type = type; } },
+  get location() { return page.loc; },
+});
+const makePage = () => ({
+  async goto(url) { page.loc = new URL(conf.landing || url); land(conf.screen || 'login'); log(`goto ${url}`); },
+  async evaluate(fn, arg) { return JSON.parse(JSON.stringify(vm.runInContext(`(${fn})(${JSON.stringify(arg)})`, context) ?? null)); },
+  async click(selector) {
+    log(`click ${selector} pw=${pw.v.length} user=${user.v}`);
+    if (conf.clickFails) throw new Error(`cannot click ${pw.v}`);
+    const next = conf.afterSubmit || 'home';
+    if (next === 'home') page.loc = new URL('/home', page.loc);
+    land(next);
+    return {};
+  },
+  async dismissDialog() {},
+});
+const handle = (name) => ({
+  page: () => makePage(),
+  async handOff() { log('handOff'); state.spaces[name] = 'agentDelegatedToUser'; },
+  async finish() { log('finish'); delete state.spaces[name]; },
+});
+const api = {
+  async listTaskSpaces() { return Object.entries(state.spaces).map(([name, ownership]) => ({ name, ownership })); },
+  async createTaskSpace(name) { if (state.spaces[name]) throw new Error('EGO_TASK_SPACE_NAME_IN_USE'); state.spaces[name] = 'agent'; return handle(name); },
+  async useTaskSpace(name) {
+    if (!state.spaces[name]) throw new Error('EGO_TASK_SPACE_NOT_FOUND');
+    page.loc = new URL(conf.originAtSubmit || state.url);
+    land(state.screen);
+    return handle(name);
+  },
+};
+const script = fs.readFileSync(0, 'utf8');
+const AsyncFunction = (async () => {}).constructor;
+new AsyncFunction(...Object.keys(api), script)(...Object.values(api)).then(() => {
+  state.url = page.loc.href;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  fs.writeFileSync(`${dir}/ego-final.json`, JSON.stringify({ pw: pw.v.length, spaces: state.spaces }));
+  console.log('[1 "space" ready: p1 "Login"]');
+}, () => { process.exitCode = 1; });

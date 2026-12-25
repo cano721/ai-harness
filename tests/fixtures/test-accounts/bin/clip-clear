@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+import sys
+
+sys.dont_write_bytecode = True
+import fake  # noqa: E402
+
+fake.start("clip-clear")
+(fake.HOME / "clip").write_text("", encoding="utf-8")

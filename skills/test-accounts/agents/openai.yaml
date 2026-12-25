@@ -1,0 +1,4 @@
+interface:
+  display_name: "Test Accounts"
+  short_description: "Share team test accounts in an encrypted repository file and log in to a browser without showing the password."
+  default_prompt: "Use $test-accounts to list, register or log in with a shared test account: $ARGUMENTS"
