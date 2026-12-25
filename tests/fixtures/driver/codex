@@ -534,6 +534,19 @@ case "$node:$scenario" in
     jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
   remote_ci:merge_ci_none) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
   remote_ci:ci_none*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"none", commit:$c, summary:"no CI configuration in the repository", failures:[]}' >"$out" ;;
+  # 충돌로 CI가 시작되지 않은 PR(#1367): head가 sync_base의 merge 커밋이고 원격 main을 담을 때만 passed다. 그 밖에는 FAKE_NOCI_STATUS(기본 unverified)를 답한다.
+  #   FAKE_ON_SYNCED_CI: sync 뒤 첫 관찰에서 한 번 실행하는 명령(그사이 기준 브랜치가 다시 움직인 상황).
+  remote_ci:noci_*)
+    ci="${FAKE_NOCI_STATUS:-unverified}"
+    if git rev-parse -q --verify HEAD^2 >/dev/null; then
+      if [[ -n "${FAKE_ON_SYNCED_CI:-}" && ! -f "$FAKE_LOG.on_synced_ci" ]]; then
+        touch "$FAKE_LOG.on_synced_ci"
+        bash -c "$FAKE_ON_SYNCED_CI" >/dev/null 2>&1
+      fi
+      main="$(git ls-remote origin refs/heads/main | cut -f1)"
+      ! git merge-base --is-ancestor "$main" HEAD 2>/dev/null || ci=passed
+    fi
+    jq -n --arg c "$(git rev-parse HEAD)" --arg s "$ci" '{status:$s, commit:$c, summary:"0 checks reported for the pull request", failures:[]}' >"$out" ;;
   remote_ci:*) jq -n --arg c "$(git rev-parse HEAD)" '{status:"passed", commit:$c, summary:"2 checks passed", failures:[]}' >"$out" ;;
   # sync_base: 충돌 파일을 양쪽 내용으로 풀고 git add한다. *_unresolved 시나리오(merge_conflict_unresolved 등)는 풀지 못했다고 보고한다.
   sync_base:*_unresolved)

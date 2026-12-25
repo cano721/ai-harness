@@ -261,7 +261,7 @@ HM_ISSUE_AUTO_MERGE=1      # 이슈 감시 큐 merge 단계 PR (#717)
 
 <a id="issue-auto-conflict-sync"></a>
 
-**관문 충돌 자동 해결(#1151)** — 큐 PR의 병합은 러너 merge 노드가 아니라 자동 병합 관문이 하므로, 러너의 기준 브랜치 충돌 해결(`sync_base`)을 큐 PR에도 쓰도록 관문의 내용 충돌을 러너로 되돌립니다.
+**관문 충돌 자동 해결(#1151)** — 큐 PR의 병합은 러너 merge 노드가 아니라 자동 병합 관문이 하므로, 러너의 기준 브랜치 충돌 해결(`sync_base`)을 큐 PR에도 쓰도록 관문의 내용 충돌을 러너로 되돌립니다. 관문에 오기 전, 러너가 도는 동안 PR이 충돌해 원격 CI가 시작되지 않은 경우는 그 런이 `remote_ci`에서 스스로 `sync_base`로 가서 풀고 정상 완료한 뒤 관문으로 옵니다(#1367, 아래 시도 횟수에는 세지 않음). 풀지 못하면 충돌 파일을 적은 `user_decision`(exit 20)이라 지금처럼 `needs-review`입니다.
 
 - **대상**: 관문 탈락 사유가 `head_not_on_base:conflict`(enqueue 때 호스트 브랜치 갱신이 충돌) 또는 `conflict`(sweep 때 호스트 `mergeable`이 conflicting)일 때만입니다. 다른 탈락 사유는 지금처럼 바로 `needs-review`입니다.
 - **시도**: PR당 시도 횟수(기록 `.conflict_syncs[<PR URL>]`)가 `HM_ISSUE_AUTO_CONFLICT_SYNC_MAX`(기본 2)보다 작으면 이벤트 `conflict_sync_started`를 남기고 그 PR을 만든 러너 런을 `workflow-driver.sh sync-base --run <id> --repo <clone>`로 다시 엽니다. enqueue 탈락은 같은 worker가 바로, sweep 탈락은 다음 `run` 회차가 기록을 `conflict_sync` 모드 worker로 띄워(칸·시간 제한은 일반 worker와 같음, 하루 시작 수에는 세지 않음, LLM 없는 `sync`·빈 칸 없음·인증 대기·사용량 한도 휴지 중에는 `merge-queued`로 기다림) 실행합니다. 러너는 같은 PR 브랜치에 최신 기준 브랜치를 일반 merge로 들이고 충돌은 에이전트가 양쪽 의도를 살려 풀며, 검사를 다시 통과해야 일반 push하고 원격 CI를 다시 봅니다(rebase·force push 없음, 런의 `limits.max_base_syncs`도 적용).
