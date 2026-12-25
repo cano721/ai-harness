@@ -167,7 +167,7 @@ if [[ "${1:-} ${2:-}" == "pr create" ]]; then
   [[ "$scenario" != pub_no_url ]] || exit 0
   case "$scenario" in
     dl_bb_*|bb_*) url="https://bitbucket.org/acme/app/pull-requests/7" ;;
-    merge_*|pm_*|dl_*|wtc_*|rvd_*|pub_*|rel_*) url="https://github.com/acme/app/pull/7" ;;
+    merge_*|pm_*|dl_*|wtc_*|rvd_*|pub_*|rel_*|noci_*) url="https://github.com/acme/app/pull/7" ;;
     *) url="https://example.test/pr/7" ;;
   esac
   url="${FAKE_PR_URL:-$url}"
@@ -245,6 +245,23 @@ case "$scenario" in
   merge_conflict_limit) mergeable=CONFLICTING ;;
   merge_conflict*) git rev-parse -q --verify HEAD^2 >/dev/null || mergeable=CONFLICTING ;;
 esac
+# noci_*(#1367): 호스트처럼 원격에 push된 head와 원격 main으로 충돌을 판정한다. 충돌하면 check가 0건이다.
+#   FAKE_HOST_DOWN=1 조회 실패, FAKE_HOST_MERGEABLE·FAKE_HOST_HEAD·FAKE_HOST_CHECKS=none|success는 호스트 응답을 그 값으로 바꾼다.
+noci_checks=""
+if [[ "$scenario" == noci_* ]]; then
+  [[ -z "${FAKE_HOST_DOWN:-}" ]] || { echo "HTTP 502" >&2; exit 1; }
+  bare="$(git ls-remote --get-url origin)"
+  head="$(git --git-dir="$bare" rev-parse "refs/heads/$(git rev-parse --abbrev-ref HEAD)")"
+  main="$(git --git-dir="$bare" rev-parse refs/heads/main)"
+  noci_checks=success
+  if ! git --git-dir="$bare" merge-base --is-ancestor "$main" "$head"; then
+    trial="$(git --git-dir="$bare" merge-tree "$(git --git-dir="$bare" merge-base "$main" "$head")" "$main" "$head")"
+    if grep -q '^+<<<<<<< ' <<<"$trial"; then mergeable=CONFLICTING noci_checks=none; fi
+  fi
+  mergeable="${FAKE_HOST_MERGEABLE:-$mergeable}"
+  head="${FAKE_HOST_HEAD:-$head}"
+  noci_checks="${FAKE_HOST_CHECKS:-$noci_checks}"
+fi
 # FAKE_UNKNOWN_N=n: 처음 n번의 pr view는 호스트가 아직 충돌 여부를 계산 중인 것처럼 UNKNOWN을 답한다(조회 횟수는 $FAKE_LOG.views).
 if [[ -n "${FAKE_UNKNOWN_N:-}" ]]; then
   views=0
@@ -259,6 +276,7 @@ base=main
 head_ref="$(git rev-parse --abbrev-ref HEAD)"
 checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]'
 [[ "$scenario" != merge_hostci_fail ]] || checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"StatusContext","state":"SUCCESS"}]'
+[[ "$noci_checks" != none ]] || checks='[]'
 draft=false
 [[ "$scenario" != merge_draft ]] || draft=true
 jq -n --arg s "$state" --argjson d "$draft" --arg m "$mergeable" --arg h "$head" --argjson r "$reviews" --argjson mc "$merge_commit" \

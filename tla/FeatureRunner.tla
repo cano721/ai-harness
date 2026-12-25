@@ -14,6 +14,8 @@
        1908-1933  run_node: write node needs approval of the current brief
        2756-2778  publish: approval guard
        2902-2990  remote_ci outcomes, base_merged_outside
+                  rci_base_conflict (#1367): a base conflict that kept remote CI from starting goes to sync_base
+                  at any delivery level (base_conflict_ci_not_started)
        3167-3290  merge outcomes
        3357-3368  sync_base: approval guard, max_base_syncs
                   sync-base command (#1151): a done run reopens at sync_base (done -> sync_base, gate_base_conflict)
@@ -271,8 +273,8 @@ Publish ==
 
 RemoteCI ==
   /\ Run /\ node = "remote_ci"
-  /\ \E to \in {"repair", "user_decision"} \cup
-               (IF MergeLevel THEN {"merge", "sync_base"} ELSE {"done"}) :     \* 2934, 2986-2988
+  /\ \E to \in {"repair", "user_decision", "sync_base"} \cup                    \* sync_base: 2934, rci_base_conflict (#1367)
+               (IF MergeLevel THEN {"merge"} ELSE {"done"}) :                  \* 2986-2988
        /\ Go(to)
        /\ needsUD' = IF to = "repair" THEN FALSE ELSE needsUD                    \* 2980
   /\ UNCHANGED <<status, dphase, briefVer, approval, nh, oq, gap, rewrites, attempts, baseSyncs, reqFile, human, History, Rev, iqRounds, Stop>>

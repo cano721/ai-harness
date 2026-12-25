@@ -214,7 +214,7 @@ jq 'del(.transitions[] | select(.from == "remote_ci" and .to == "repair"))' "$FE
 if "$ROOT/scripts/validate-feature-graph.sh" "$INVALID_GRAPH" >/dev/null 2>&1; then fail "a graph whose remote CI failure cannot be repaired is invalid"; fi
 for graph in "$FEATURE_GRAPH" "$ROOT/templates/fix-bug/references/bug-fix-graph.json"; do
   assert_eq "false:true:remote_ci" "$(jq -r '"\(.nodes.remote_ci.write):\(.nodes.remote_ci.network):\(first(.transitions[] | select(.from == "publish" and .when == "published_or_not_required") | .to))"' "$graph")" "$(basename "$graph") checks remote CI after publish without writing"
-  assert_eq "done repair user_decision remote_ci user_decision merge sync_base" "$(jq -r '[.transitions[] | select(.from == "remote_ci") | .to] | join(" ")' "$graph")" "$(basename "$graph") routes remote CI pass, failure, unverified, environment rerun or failure, and merge under git_policy merge"
+  assert_eq "done repair user_decision remote_ci user_decision merge sync_base sync_base" "$(jq -r '[.transitions[] | select(.from == "remote_ci") | .to] | join(" ")' "$graph")" "$(basename "$graph") routes remote CI pass, failure, unverified, environment rerun or failure, merge under git_policy merge, and a base conflict that kept CI from starting"
 done
 # 환경성 원격 CI 실패(#1149)는 repair 없이 remote_ci를 다시 보거나(재시도 한도 안), 한도를 넘으면 사람에게 간다.
 for graph in "$FEATURE_GRAPH" "$ROOT/templates/fix-bug/references/bug-fix-graph.json" "$ROOT/templates/review/references/review-graph.json" "$ROOT/templates/release/references/release-graph.json" "$ROOT/templates/design-polish/references/design-polish-graph.json"; do
@@ -298,7 +298,10 @@ pass "review graph adapters"
 cmp -s "$REVIEW_GRAPH" "$ROOT/.ai-harness/workflows/review-graph.json" || fail "the generated review graph is byte-identical to its template"
 "$ROOT/scripts/validate-review-graph.sh" "$ROOT/.ai-harness/workflows/review-graph.json" >/dev/null || fail "the generated review graph is valid"
 DELIVERY_EDGES='[.transitions[] | select(.from | IN("publish", "remote_ci", "merge", "sync_base", "post_merge_verify")) | "\(.from) \(.to) \(.when)"] | sort'
-assert_eq "$(jq -c "$DELIVERY_EDGES" "$FEATURE_GRAPH")" "$(jq -c "$DELIVERY_EDGES" "$REVIEW_GRAPH")" "review delivery transitions match the feature graph"
+# 충돌로 CI가 시작되지 않은 PR의 베이스 병합 전이는 feature·bug-fix에만 있고 review는 범위 밖이다. (#1367)
+CI_NOT_STARTED_EDGE="remote_ci sync_base base_conflict_ci_not_started"
+assert_eq "1" "$(jq -r --arg edge "$CI_NOT_STARTED_EDGE" "$DELIVERY_EDGES | map(select(. == \$edge)) | length" "$FEATURE_GRAPH")" "the feature graph merges the base when a conflict kept CI from starting"
+assert_eq "$(jq -c --arg edge "$CI_NOT_STARTED_EDGE" "$DELIVERY_EDGES | . - [\$edge]" "$FEATURE_GRAPH")" "$(jq -c "$DELIVERY_EDGES" "$REVIEW_GRAPH")" "review delivery transitions match the feature graph"
 assert_eq "$(jq -c '.nodes | {publish, remote_ci, merge, sync_base, post_merge_verify}' "$FEATURE_GRAPH")" \
   "$(jq -c '.nodes | {publish, remote_ci, merge, sync_base, post_merge_verify}' "$REVIEW_GRAPH")" "review delivery nodes match the feature graph"
 assert_eq "classify:publish re_review:publish ui_review:publish" \
