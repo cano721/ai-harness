@@ -55,6 +55,7 @@ const makePage = () => ({
   async click(selector) {
     log(`click ${selector} pw=${pw.v.length} user=${user.v}`);
     if (conf.clickFails) throw new Error(`cannot click ${pw.v}`);
+    if (conf.clickKills) process.kill(process.pid, 'SIGKILL'); // 상태 파일을 못 써 Space 가 남는다
     const next = conf.afterSubmit || 'home';
     if (next === 'home') page.loc = new URL('/home', page.loc);
     land(next);
@@ -65,7 +66,11 @@ const makePage = () => ({
 const handle = (name) => ({
   page: () => makePage(),
   async handOff() { log('handOff'); state.spaces[name] = 'agentDelegatedToUser'; },
-  async finish() { log('finish'); delete state.spaces[name]; },
+  async finish() {
+    if (conf.closeFails && input.action === 'close') throw new Error('cannot finish');
+    log('finish');
+    delete state.spaces[name];
+  },
 });
 const api = {
   async listTaskSpaces() { return Object.entries(state.spaces).map(([name, ownership]) => ({ name, ownership })); },
@@ -78,6 +83,8 @@ const api = {
   },
 };
 const script = fs.readFileSync(0, 'utf8');
+const input = JSON.parse(script.match(/^const INPUT = (.*);$/m)[1]);
+log(`request ${input.action} password=${'password' in input}`); // 값은 남기지 않는다
 const AsyncFunction = (async () => {}).constructor;
 new AsyncFunction(...Object.keys(api), script)(...Object.values(api)).then(() => {
   state.url = page.loc.href;

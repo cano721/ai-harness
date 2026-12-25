@@ -60,6 +60,7 @@ PUBLIC_KEY = re.compile("age1(%s{58}|pq1%s{1000,3000})" % (BECH32, BECH32))  # X
 PRIVATE_KEY = re.compile(r"^AGE-SECRET-KEY-[A-Z0-9-]+$", re.M)
 CIPHERTEXT = re.compile(r"ENC\[AES256_GCM,data:[^,]+,iv:[^,]+,tag:[^,]+,type:str\]")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+EMPTY_VAULT = {"allowed_environments": [], "services": {}, "accounts": {}}
 PRODUCTION = ("prod", "production", "live")
 SERVICE_FIELDS = ("login_url", "username_selector", "password_selector", "submit_selector", "success_url",
                   "success_selector")
@@ -482,25 +483,28 @@ def wanted_service(args, current):
     return check_service(dict(merged, **given))
 
 
-def cmd_set(args):
+def planned(args, doc):
+    """doc 에 args 를 적용하면 (추가할 환경인가, 지금 계정, 합친 서비스). 쓸 수 없는 요청이면 멈춘다."""
     env, service_name = split_name(args.name)
+    envs = doc["allowed_environments"]
+    adds_env = args.allow_env and env not in envs
+    check_environment({"allowed_environments": envs + [env] * adds_env}, env)
+    service = wanted_service(args, doc["services"].get(service_name, {}))
+    if any(CONTROL.search(v) for v in (args.username or "", args.note or "", *(service or {}).values())):
+        raise UsageError("값에 줄바꿈이나 제어 문자를 넣을 수 없다")
+    return adds_env, doc["accounts"].get(args.name), service
+
+
+def cmd_set(args):
+    _, service_name = split_name(args.name)
     if args.password and args.clipboard:
         raise UsageError("--password 와 --clipboard 는 하나만 쓴다")
     path = locate(args.file, create=True)
-    members = read_members(path)
+    require_members(read_members(path))
     exists = path.is_file()
-    doc = read_vault(path)[1] if exists else {"allowed_environments": [], "services": {}, "accounts": {}}
-    if not members:
-        raise Problem("등록된 팀원이 없음. 먼저 init 으로 만든 공개키를 member add 로 등록한다")
-    envs = list(doc["allowed_environments"])
-    if args.allow_env and env not in envs:
-        envs.append(env)
-    check_environment({"allowed_environments": envs}, env)
-    current = doc["accounts"].get(args.name)
-    service = wanted_service(args, doc["services"].get(service_name, {}))
+    # 여기의 판단은 비밀번호를 묻기 전에 거부하려는 것이다. 저장할 내용은 write_changes 가 잠근 뒤 다시 정한다.
+    _, current, service = planned(args, read_vault(path)[1] if exists else EMPTY_VAULT)
     plain = {k: getattr(args, k) for k in ("username", "note") if getattr(args, k) is not None}
-    if any(CONTROL.search(v) for v in [*plain.values(), *(service or {}).values()]):
-        raise UsageError("값에 줄바꿈이나 제어 문자를 넣을 수 없다")
     if (current is None and not plain.get("username")) or plain.get("username") == "":
         raise UsageError("새 계정에는 비어 있지 않은 --username 이 필요하다")
     if current is not None and not (plain or service or args.password or args.clipboard or args.allow_env):
@@ -510,44 +514,58 @@ def cmd_set(args):
         raise Problem("비밀번호는 숨김 입력으로만 받는다. 사용자가 자기 터미널에서 직접 실행하거나 --clipboard 를 쓴다")
     require_key()
 
-    changes = []
-    if envs != doc["allowed_environments"]:
-        changes.append((("allowed_environments", len(envs) - 1), env))  # sops set 은 목록을 통째로 받지 않는다
-    if service:
-        changes.append((("services", service_name), service))
+    secret = {}
     if needs_password:
         password = clipboard_password() if args.clipboard else ask_password()
         if not password or CONTROL.search(password) or "\ufffd" in password:
             raise Problem("비밀번호가 비었거나 줄바꿈·제어 문자가 들어 있음. 바꾼 것 없음")
-        if current is None:
-            changes.append((("accounts", args.name), {"username": plain["username"], "note": plain.get("note", ""),
-                                                      "password": password}))
-            plain = {}
+        secret = {"password": password}
+
+    def decide(doc):
+        adds_env, now, service = planned(args, doc)
+        if (now is None) != (current is None):
+            raise Problem("다른 실행이 같은 계정을 추가하거나 지움. 확인하고 다시 실행한다. 바꾼 것 없음")
+        changes = []
+        if adds_env:  # sops set 은 목록을 통째로 받지 않는다
+            changes.append((("allowed_environments", len(doc["allowed_environments"])), split_name(args.name)[0]))
+        if service:
+            changes.append((("services", service_name), service))
+        if now is None:
+            changes.append((("accounts", args.name), {"note": "", **plain, **secret}))
         else:
-            changes.append((("accounts", args.name, "password"), password))
-    changes += [(("accounts", args.name, field), value) for field, value in plain.items()]
-    write_changes(path, exists, members, changes)
+            changes += [(("accounts", args.name, field), value) for field, value in {**secret, **plain}.items()]
+        return changes
+
+    saved = write_changes(path, exists, decide)
     print("저장함: %s" % args.name)
-    if not service and service_name not in doc["services"]:
+    if service_name not in saved["services"]:
         print("로그인 방법이 아직 없음: %s. login 을 쓰려면 set 의 서비스 옵션으로 등록한다" % service_name)
     return 0
 
 
-def write_changes(path, exists, members, changes):
+def require_members(members):
+    if not members:
+        raise Problem("등록된 팀원이 없음. 먼저 init 으로 만든 공개키를 member add 로 등록한다")
+    return members
+
+
+def write_changes(path, existed, decide):
+    """잠근 뒤 읽은 금고로 decide 가 정한 변경을 쓰고, 저장한 내용을 돌려준다."""
     with staged(path) as copy:
         config = copy.with_name(".sops.yaml")
-        if copy.is_file() != exists:
-            raise Problem("다른 실행이 계정 파일을 바꿈. 다시 실행한다")
-        if not exists:
-            write_members(copy, members)
-            skeleton = json.dumps({"allowed_environments": [], "services": {}, "accounts": {}})
+        if copy.is_file():
+            raw, doc = read_vault(copy)
+            decrypted(raw, doc)  # 변조된 구조에 새 해시를 붙여 주지 않는다
+        elif existed:
+            raise Problem("다른 실행이 계정 파일을 지움. 확인하고 다시 실행한다")
+        else:
+            write_members(copy, require_members(read_members(path)))
             code, out = sops(["encrypt", "--filename-override", copy.name, "--input-type", "json",
-                              "--output-type", "json"], skeleton, config)
+                              "--output-type", "json"], json.dumps(EMPTY_VAULT), config)
             if code != 0:
                 raise Problem("sops 가 새 계정 파일을 만들지 못함. members.json 의 공개키를 확인한다. 바꾼 것 없음")
             copy.write_text(out, encoding="utf-8")
-        else:
-            decrypted(*read_vault(copy))  # 변조된 구조에 새 해시를 붙여 주지 않는다
+            doc = read_vault(copy)[1]
 
         def write(where, value):
             code, _ = sops(["set", "--value-stdin", str(copy), index(*where)], json.dumps(value), config)
@@ -555,11 +573,13 @@ def write_changes(path, exists, members, changes):
                 raise Problem("sops 가 값을 쓰지 못함. 내 키가 팀원으로 등록됐는지, 파일을 손으로 고치지 않았는지 check 로 "
                               "확인한다. 바꾼 것 없음")
 
-        for where, value in changes:
+        for where, value in decide(doc):
             write(where, value)
         write(("seal",), {"password": structure_hash(read_vault(copy)[1])})
-        if list(plaintext_passwords(read_vault(copy)[1])):
+        saved = read_vault(copy)[1]
+        if list(plaintext_passwords(saved)):
             raise Problem("결과에 암호화되지 않은 비밀번호가 있어 저장하지 않음. check 로 확인한다")
+    return saved
 
 
 def cmd_member_add(args):
@@ -576,11 +596,24 @@ def cmd_member_add(args):
     if path.is_file():
         require_key()
     with staged(path) as copy:
-        write_members(copy, dict(read_members(path), **{args.alias: args.public_key}))
+        members = dict(read_members(path), **{args.alias: args.public_key})
+        if copy.is_file():
+            require_kept(read_vault(copy)[1], members)
+        write_members(copy, members)
         if copy.is_file():
             rekey(copy, ["updatekeys", "--yes"])
     print("팀원 등록: %s" % args.alias)
     return 0
+
+
+def require_kept(doc, members):
+    """updatekeys 는 members 에 없는 수신자를 빼 버린다. 지금 파일을 풀 수 있는 키가 빠지면 멈춘다."""
+    now = recipients(doc)
+    if now is None:
+        raise Problem("파일을 풀 수 있는 키를 확인할 수 없음. check 로 확인한다. 바꾼 것 없음")
+    if now - set(members.values()):
+        raise Problem("지금 파일을 풀 수 있는 팀원이 members.json 에 없음. members.json 을 Git 에서 되돌린 뒤 다시 실행한다. "
+                      "바꾼 것 없음")
 
 
 def rekey(copy, command):
@@ -639,7 +672,8 @@ def cmd_check(args):
     if members is not None:
         config = path.with_name(".sops.yaml")
         if recipients(doc) != set(members.values()):
-            problems.append("파일을 풀 수 있는 키와 members.json 이 다름. member add 나 member remove 로 맞춘다")
+            problems.append("파일을 풀 수 있는 키와 members.json 이 다름. members.json 에서 팀원이 빠졌으면 "
+                            "Git 에서 되돌리고, 아니면 member add 나 member remove 로 맞춘다")
         if members and config.exists() and config.read_text("utf-8", "replace") != sops_config(members, path.name):
             problems.append(".sops.yaml 이 members.json 과 다름. member add 를 다시 실행하면 새로 만든다")
     for name in ("sops", "age-keygen"):
@@ -685,7 +719,8 @@ class EgoBrowser:
         return lines[-1] if lines else ""
 
     def abandon(self, request):
-        self.call({"action": "close", "account": request["account"]})
+        """탭을 닫고, 닫았다는 응답을 받았는지 돌려준다."""
+        return answer(self, {"action": "close", "account": request["account"]}, "closed", ())[0] == "closed"
 
 
 class CommandBrowser:
@@ -704,7 +739,7 @@ class CommandBrowser:
         return (out.strip().splitlines() or [""])[-1] if code == 0 else ""
 
     def abandon(self, request):
-        pass
+        return True  # 규약에 close 가 없어 명령이 스스로 정리한다
 
 
 def answer(browser, request, finished, reasons):
@@ -759,6 +794,13 @@ def login(args):
         raise
     status, reason, _ = answer(browser, dict(request, action="submit", username=account["username"], password=password),
                                "success", SUBMIT_REASONS)
+    if reason == "browser_failed":  # 브라우저 명령이 죽었으면 비밀번호를 채운 탭이 남아 있다
+        try:
+            closed = browser.abandon(request)
+        except Exception:
+            closed = False
+        if not closed:
+            print("주의: 비밀번호가 채워진 탭이 남아 있을 수 있음. 브라우저에서 확인하고 닫는다", file=sys.stderr)
     if status != "success":
         raise Problem("로그인하지 못함", reason, status)
 
