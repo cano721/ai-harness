@@ -104,9 +104,11 @@ export HM_TEST_ACCOUNTS_SOPS="$TA_FIX/bin/sops" HM_TEST_ACCOUNTS_SECURITY="$TA_F
 pass "list and show print public fields without a key"
 
 # Windows 에는 fcntl 이 없고 파이프 출력이 UTF-8 이 아닐 수 있다. 읽기 명령은 되고, 파일을 고치는 명령은 안내하고 멈춘다.
+# Ubuntu 의 python3 는 fcntl 이 내장 모듈이라 같은 이름의 가짜 파일로 가려지지 않는다. 시작할 때 import 를 막는다.
 ta_new windows
 mkdir -p "$TEST_TMP/no-fcntl"
-echo 'raise ModuleNotFoundError("No module named fcntl")' >"$TEST_TMP/no-fcntl/fcntl.py"
+echo 'import sys; sys.modules["fcntl"] = None' >"$TEST_TMP/no-fcntl/sitecustomize.py"
+PYTHONPATH="$TEST_TMP/no-fcntl" python3 -c 'import fcntl' 2>/dev/null && fail "fcntl must be hidden for the Windows cases"
 ta_win() { PYTHONPATH="$TEST_TMP/no-fcntl" PYTHONIOENCODING=cp1252 HM_TEST_ACCOUNTS_PLATFORM=win32 ta "$@"; }
 ta_win init
 assert_eq "1 " "$TA_RC $TA_OUT" "init stops on Windows"
