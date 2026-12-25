@@ -47,6 +47,7 @@
       "items": [
         { "id": "skills/autofix", "since": "0.50.0", "run": "repo", "title": "자동 수정", "summary": "모니터링 도구에 쌓인 운영 에러를 고쳐 PR을 만들고, 배포 뒤 다시 나오지 않는지 확인합니다.", "ask": "운영 에러 보고 고쳐줘", "view": "list:autofix" },
         { "id": "skills/qa", "since": "0.112.0", "run": "global", "title": "QA", "summary": "웹·앱·API·데스크톱 대상의 기능을 직접 조작해 검증하고, 캡처·curl·가린 응답을 붙인 이슈 초안 보드를 만듭니다.", "ask": "이 기능 QA 해줘" },
+        { "id": "skills/test-accounts", "since": "0.143.0", "run": "global", "title": "테스트 계정 금고", "summary": "팀 테스트 계정을 비밀번호만 암호화해 저장소에 두고, 비밀번호를 보이지 않고 브라우저에 로그인합니다.", "ask": "스테이징 매니저 계정으로 로그인해줘" },
         { "id": "skills/web-qa", "since": "0.110.0", "run": "global", "title": "웹 QA (옛 이름)", "summary": "/qa의 web 대상 별칭입니다. /qa로 안내하며 v0.115.0에서 제거됩니다.", "ask": "이 웹 기능 QA 해줘" }
       ]
     },

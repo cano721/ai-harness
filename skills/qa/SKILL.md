@@ -25,7 +25,9 @@ description: Hands-on QA of a feature across web systems, native mobile apps (iO
 - 기준 문서(프로토타입, 기획서, 이전 이슈 형식 예시)가 있는지.
 - Jira 등록은 사용자가 "지라 올려"처럼 명시적으로 요청할 때만 한다.
 
-**비밀번호는 세션 환경 변수로만** 받는다. 대화로 받았으면 그 세션의 환경 변수로만 넘겨 쓰고, 파일·메모리·보드·스크립트 어디에도 쓰지 않는다. 보드의 계정 칸은 "비밀번호는 별도 공유". 토큰도 curl에는 `$ADMIN_TOKEN` 같은 변수 이름으로만 남긴다.
+**비밀번호는 세션 환경 변수로만** 받는다. 대화로 받았으면 그 세션의 환경 변수로만 넘겨 쓰고, 파일·메모리·보드·스크립트 어디에도 쓰지 않는다. 보드의 계정 칸은 "비밀번호는 별도 공유". 토큰도 curl에는 `$ADMIN_TOKEN` 같은 변수 이름으로만 남긴다. 예외는 암호화된 테스트 계정 금고(`.ai-harness/test-accounts/accounts.json`) 하나다. 이 파일은 `/ai-harness:test-accounts`로만 쓰고, 비밀번호를 풀어 보거나 평문으로 옮기지 않는다.
+
+**로그인이 필요하면 금고부터 본다.** `python3 "$ROOT/scripts/test-accounts.py" list`가 계정을 내면 맞는 역할을 골라 `login <환경>/<서비스>/<역할>`로 로그인한다. 비밀번호 없이 결과 JSON만 돌아온다. `handoff`이거나 금고가 없거나 실패하면 아래 "web 대상 — 브라우저"의 로그인 절차로 간다. 자세한 사용법은 [test-accounts](../test-accounts/SKILL.md)를 따른다.
 
 ### 저장소 규칙
 

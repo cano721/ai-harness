@@ -1,0 +1,11 @@
+{
+  "allowed_environments": ["staging"],
+  "services": {},
+  "accounts": {
+    "staging/shop/manager": {
+      "username": "manager@example.com",
+      "note": "암호화하지 않은 잘못된 예시",
+      "password": "not-a-real-password"
+    }
+  }
+}

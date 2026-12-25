@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""가짜 sops: password 키만 뒤집은 base64 로 바꾸고, 평문 값까지 포함한 mac 을 검사한다.
+
+mac 은 실물처럼 값을 파일 순서로 이어 붙인 바이트만 본다. 키 이름과 값의 경계가 바뀌어도 통과한다.
+
+FAKE_TA_SOPS_FAIL=<하위 명령> 이면 그 명령이 실패한다. 복호화는 SOPS_AGE_KEY_CMD 가 준 키가 수신자일 때만 된다.
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+import fake  # noqa: E402
+
+args = fake.start("sops")
+config = ""
+if args[:1] == ["--config"]:
+    config, args = open(args[1], encoding="utf-8").read(), args[2:]
+command, args = args[0], args[1:]
+print("stdout noise: %s" % os.environ.get("FAKE_TA_LEAK", "")) if command in ("updatekeys", "set") else None
+
+
+def seal(text):
+    return "ENC[AES256_GCM,data:%s,iv:x,tag:x,type:str]" % base64.b64encode(text[::-1].encode()).decode()
+
+
+def unseal(text):
+    return base64.b64decode(re.match(r"ENC\[AES256_GCM,data:([^,]*),", text).group(1)).decode()[::-1]
+
+
+def walk(node, change):
+    if isinstance(node, dict):
+        return {k: change(v) if k == "password" and isinstance(v, str) else walk(v, change) for k, v in node.items()}
+    return [walk(v, change) for v in node] if isinstance(node, list) else node
+
+
+def leaves(node):
+    if isinstance(node, (dict, list)):
+        return "".join(leaves(v) for v in (node.values() if isinstance(node, dict) else node))
+    return str(node)
+
+
+def mac(plain):
+    return hashlib.sha256(leaves(plain).encode()).hexdigest()
+
+
+def recipients():
+    return [{"recipient": r, "enc": "x"} for r in re.findall(r"age1[a-z0-9]+", config)]
+
+
+def opened(raw):
+    doc = json.loads(raw)
+    meta = doc.pop("sops")
+    out = subprocess.run(shlex.split(os.environ.get("SOPS_AGE_KEY_CMD", "false")), capture_output=True, text=True)
+    if out.returncode != 0 or fake.public(out.stdout.strip()) not in [a["recipient"] for a in meta["age"]]:
+        sys.exit(128)
+    plain = walk(doc, unseal)
+    if mac(plain) != meta["mac"]:
+        sys.exit(51)
+    return plain, meta
+
+
+def closed(plain, meta):
+    return json.dumps(dict(walk(plain, seal), sops=dict(meta, mac=mac(plain))), ensure_ascii=False, indent=1)
+
+
+if os.environ.get("FAKE_TA_SOPS_FAIL") == command:
+    sys.exit(1)
+if command == "encrypt":
+    print(closed(json.load(sys.stdin), {"age": recipients(), "encrypted_regex": "^password$", "version": "fake"}))
+elif command == "decrypt":
+    plain, _ = opened(sys.stdin.read())
+    if "--extract" in args:
+        node = plain
+        for part in re.findall(r'\["([^"]*)"\]', args[args.index("--extract") + 1]):
+            node = node[part]
+        sys.stdout.write(node)
+    else:
+        print(json.dumps(plain))
+elif command == "set":
+    assert args[0] == "--value-stdin"
+    path, index, value = args[1], [json.loads(p)[0] for p in re.findall(r'\[[^]]*\]', args[2])], json.load(sys.stdin)
+    if isinstance(value, list):  # 실물 sops 3.13 은 목록 값을 거부한다
+        sys.exit(7)
+    plain, meta = opened(open(path, encoding="utf-8").read())
+    node = plain
+    for part in index[:-1]:
+        node = node[part]
+    if isinstance(node, list) and index[-1] == len(node):
+        node.append(value)
+    else:
+        node[index[-1]] = value
+    open(path, "w", encoding="utf-8").write(closed(plain, meta))
+elif command in ("updatekeys", "rotate"):
+    path = args[-1]
+    plain, meta = opened(open(path, encoding="utf-8").read())
+    if command == "updatekeys":
+        meta["age"] = recipients()
+    open(path, "w", encoding="utf-8").write(closed(plain, meta))
+else:
+    sys.exit(2)

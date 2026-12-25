@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""가짜 security. FAKE_TA_SECURITY: locked(조회 오류 36), savefail(저장 무시)."""
+import os
+import shlex
+import sys
+
+sys.dont_write_bytecode = True
+import fake  # noqa: E402
+
+args = fake.start("security")
+mode = os.environ.get("FAKE_TA_SECURITY", "")
+key = fake.HOME / "key"
+if args[:1] == ["-i"]:
+    words = shlex.split(sys.stdin.read())
+    if mode != "savefail":
+        key.write_text(words[words.index("-w") + 1])
+elif args[:1] == ["find-generic-password"]:
+    if mode == "locked":
+        sys.exit(36)
+    if not key.exists():
+        sys.exit(44)
+    print(key.read_text() if "-w" in args else "class: genp")
+else:
+    sys.exit(2)

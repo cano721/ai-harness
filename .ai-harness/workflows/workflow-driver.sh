@@ -73,7 +73,8 @@
 #     조건이 아직 안 맞으면 exit 30으로 멈추고 resume이 다시 본다. 무인 실행(HM_INTERNAL_SESSION=1)은 병합하지 않는다.
 #     막힘이 기준 브랜치 충돌뿐이고 그래프에 sync_base가 있으면(feature·bug-fix·review 전달) sync_base가 최신 origin/<base>를 일반 merge로 들이고
 #     (충돌은 에이전트 세션이 풀고 커밋·push는 이 스크립트가), 런의 검사를 다시 통과해야 일반 push한 뒤 remote_ci → merge를 다시 거친다.
-#     remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
+#     PR이 기준 브랜치와 충돌해 원격 CI가 시작되지 않은 것이 호스트 응답으로 확인되면 병합 단계가 아니어도 remote_ci가 sync_base로 넘긴다
+#     (feature·bug-fix, #1367). remote_ci 도중 바깥에서 들어온 base 병합 커밋 하나도 같은 경로로 받는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패와
 #     충돌이 아닌 막힘은 사람에게 넘긴다.
 #     병합 뒤 post_merge_verify가 단계에 맞는 검증(타깃 CI·배포 확인 명령·스모크 명령)을 확인한다. 실패는 되돌리지 않고 사람에게 넘긴다.
 #     release는 병합 커밋이 릴리스 PR CI가 검사한 병합 결과와 같은 트리면(부모·트리 SHA 비교) 타깃 CI를 기다리지 않는다(#1025).
@@ -5415,6 +5416,34 @@ rci_repair_limit() { # head pr-url
   state_set '.remote_ci_repairs = {head: $h, count: ($n | tonumber + 1)}' --arg h "$1" --arg n "$n"
 }
 
+# PR이 기준 브랜치와 충돌하면 호스트가 CI를 시작하지 않는다(#1367). 세션의 보고가 아니라 호스트 응답(열린 PR, 같은 head, check 0건, 충돌)과
+# 원격 기준 브랜치가 아직 HEAD에 없다는 git 사실로 확인한다. 이미 들어 있으면 호스트의 늦은 응답이다. 확인되면 0, 아니거나 알 수 없으면 1.
+rci_base_conflict() { # head pr-url
+  local head="$1" url="$2" base branch facts f_state f_base f_head f_ci f_mergeable
+  local pending_max="${HM_MERGE_PENDING_RETRIES:-8}" pending_wait="${HM_MERGE_PENDING_POLL_SECONDS:-15}" pending_try=0
+  has_edge remote_ci base_conflict_ci_not_started && [[ -n "$url" ]] || return 1
+  IFS=$'\037' read -r base branch <<<"$(state_fields '(.policy.merge.base // .publish.base // ""), (.publish.branch // "")')"
+  [[ -n "$base" && -n "$branch" ]] || return 1
+  [[ "$pending_max" =~ ^[0-9]+$ ]] || pending_max=8
+  [[ "$pending_wait" =~ ^[0-9]+$ ]] || pending_wait=15
+  pending_max=$((10#$pending_max))
+  while :; do
+    facts="$(pr_facts "$url" 2>/dev/null)" && [[ -n "$facts" ]] || return 1
+    IFS=$'\037' read -r f_state f_base f_head f_ci f_mergeable <<<"$(json_fields '.state, .base, .head, .ci, .mergeable' "$facts")"
+    [[ "$f_state" == OPEN && "$f_base" == "$base" && "$f_ci" == none ]] || return 1
+    [[ "$f_head" =~ ^[0-9a-f]{7,}$ && "$head" == "$f_head"* ]] || return 1
+    if ((pending_try >= pending_max)) || [[ "$f_mergeable" != pending ]]; then
+      break
+    fi
+    pending_try=$((pending_try + 1))
+    wait_note remote_ci "mergeable=pending ($pending_try/$pending_max) — no checks started and the host has not finished checking for conflicts on $url; asking again in ${pending_wait}s"
+    run_in_group sleep "$pending_wait"
+  done
+  [[ "$f_mergeable" == false ]] || return 1
+  sync_fetch "$base" "$branch" >/dev/null 2>&1 || return 1
+  ! git -C "$REPO" merge-base --is-ancestor "refs/remotes/origin/$base" HEAD 2>/dev/null
+}
+
 # remote_ci: push한 커밋의 원격 CI가 끝날 때까지 본다. 로컬과 원격 환경(OS·DB·시각 정밀도)이 달라 로컬 통과가 원격 통과를 보장하지 않는다.
 remote_ci() {
   local head branch pr_url label out status commit remote local_head moved skipped attempts hb git_pol unattended reruns
@@ -5470,6 +5499,13 @@ Return only JSON matching the schema; commit is the SHA the result belongs to." 
   # "원격 CI 없음"은 저장소에 CI 설정이 없을 때만 믿는다. 설정이 있는데 체크가 안 보이면 아직 등록 전이거나 볼 수단이 없는 것이다.
   if [[ "$status" == none ]] && repo_has_ci_config; then
     unverified_because "the session reported no remote CI, but the repository has CI configuration"
+  fi
+  # .remote_ci에 unverified를 남기면 sync_base가 멈출 때 사유가 "remote CI unverified"로 보이므로 저장하지 않는다.
+  if [[ "$status" == unverified || "$status" == pending ]] && rci_base_conflict "$head" "$pr_url"; then
+    log "the pull request conflicts with its base, so its remote CI never started; syncing the base"
+    go remote_ci base_conflict_ci_not_started 'del(.remote_ci)
+      | .findings = ["the pull request conflicts with its base origin/" + (.policy.merge.base // .publish.base) + ", so its remote CI never started"]'
+    return
   fi
   local rci_filter='.remote_ci = ($r[0] + {head: $h, pr_url: $u, at: $t})' rci_to
   local rci_args=(--slurpfile r "$out" --arg h "$head" --arg u "$pr_url" --arg t "$(now_utc)")
@@ -5897,7 +5933,19 @@ base_sync_fail() { # reason [findings-json]
   go sync_base "$(edge_when sync_base user_decision)"
 }
 
-# sync_base: merge가 base 충돌로만 막혔거나 remote_ci 도중 바깥 base 병합 커밋이 들어왔을 때 최신 origin/<base>를 일반 merge로 들이고,
+# 지금 HEAD에 origin/<base>를 들이면 충돌하는 파일(한 줄에 하나). 한도를 넘겨 더 풀지 않을 때 사유에 적으려고 시험 병합하고 바로 되돌린다(#1367).
+# 구하지 못하면 아무것도 내지 않는다. 추적 파일에 미커밋 변경이 있으면 되돌리다 잃을 수 있어 시험하지 않는다.
+sync_conflict_files() { # base branch
+  sync_fetch "$1" "$2" >/dev/null 2>&1 || return 0
+  [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null || printf unknown)" ]] || return 0
+  git -C "$REPO" -c rerere.enabled=false merge --no-commit --no-ff "refs/remotes/origin/$1" >/dev/null 2>&1 || true
+  git -c core.quotepath=false -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null || true
+  if git -C "$REPO" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    git -C "$REPO" merge --abort >/dev/null 2>&1 || true
+  fi
+}
+
+# sync_base: merge가 base 충돌로만 막혔거나, base 충돌로 원격 CI가 시작되지 않았거나, remote_ci 도중 바깥 base 병합 커밋이 들어왔을 때 최신 origin/<base>를 일반 merge로 들이고,
 # 런의 검사를 다시 통과해야 일반 push(fast-forward)한다. 충돌은 에이전트 세션이 풀고(commit·push 없이) 커밋·검사·push는 이 스크립트가 한다.
 # rebase·force push·base push는 하지 않는다. 한도(limits.max_base_syncs)·풀지 못한 충돌·검사 실패는 사람에게 넘긴다.
 sync_base() {
@@ -5910,18 +5958,23 @@ sync_base() {
   log="$RUN/$label.log"
   [[ "$(state '.approval.brief_hash // ""')" == "$(state .brief_hash)" ]] \
     || finish invariant_violation "write node 'sync_base' reached without approval of the current brief"
+  # 앞 시도가 끊겨 남은 병합은 버리고 처음부터 한다. 여기부터 러너가 작업 트리를 바꾸므로 지문 캐시를 비운다.
+  fp_invalidate
+  if git -C "$REPO" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    git -C "$REPO" merge --abort >/dev/null 2>&1 || true
+  fi
   if ((n >= MAX_BASE_SYNCS)); then
-    base_sync_fail "base sync limit ($MAX_BASE_SYNCS) reached: the pull request still cannot merge after syncing origin/${base:-base} $n time(s); merge the base by hand or start a new run"
+    files=""
+    if [[ -n "$base" && -n "$branch" && -z "$(state '.base_sync_outside // ""')" ]]; then
+      wait_note sync_base "fetch origin/$base to name the conflicting files"
+      files="$(sync_conflict_files "$base" "$branch" | jq -Rrn '[inputs | select(length > 0)] | join(", ")')"
+    fi
+    base_sync_fail "base sync limit ($MAX_BASE_SYNCS) reached: the pull request still cannot merge after syncing origin/${base:-base} $n time(s)${files:+; it conflicts with origin/$base in $files}; merge the base by hand or start a new run"
     return
   fi
   if [[ -z "$base" || -z "$branch" ]]; then
     base_sync_fail "no base branch (merge_policy.base) or pushed branch to sync"
     return
-  fi
-  # 앞 시도가 끊겨 남은 병합은 버리고 처음부터 한다. 여기부터 러너가 작업 트리를 바꾸므로 지문 캐시를 비운다.
-  fp_invalidate
-  if git -C "$REPO" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
-    git -C "$REPO" merge --abort >/dev/null 2>&1 || true
   fi
   from="$(state .head)"
   wait_note sync_base "fetch origin/$base and origin/$branch"

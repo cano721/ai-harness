@@ -135,6 +135,8 @@ HM_STALE_RESET_GUARD=1           # 0이면 stale reset 가드 끔(기본 켬)
 HM_PR_DELIVERY_GUARD=1           # 0이면 PR delivery guard 끔(기본 켬, 단계 merge·deploy 저장소의 직접 gh pr create 차단)
 HM_QA_CLOSE_GUARD=1              # 0이면 QA close guard 끔(기본 켬, /qa 증거 — ~/.ai-harness/qa/index.json — 없는 이슈 완료 전환 차단).
                                  # 증거 없이 닫을 때는 명령 앞에 HM_QA_SKIP_REASON="<사유>"를 붙인다(qa/skips.jsonl에 기록)
+HM_TEST_ACCOUNTS_FILE=           # /test-accounts 계정 파일의 절대 경로. 비우면 현재 폴더에서 위로 .ai-harness/test-accounts/accounts.json을 찾음(--file이 먼저)
+HM_TEST_ACCOUNTS_BROWSER_CMD=    # /test-accounts login이 쓸 브라우저 명령. 비우면 ego lite. 비밀번호가 든 JSON을 표준입력으로 받으므로 믿는 명령만 둔다
 HM_BACKGROUND_WATCHDOG=1         # 0이면 백그라운드 Bash 명령에 세션 종료 감시자를 붙이지 않음(Claude Code)
 HM_HEAVY_SLOTS=                  # 무거운 명령(빌드·dev 서버·전체 테스트·e2e)의 동시 실행 상한. 비우면 끔(Claude Code)
                                  # 남은 메모리 30% 미만이면 절반, 15% 미만이면 1개. 자리가 없으면 hook이 기다렸다 실행한다

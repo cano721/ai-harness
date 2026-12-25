@@ -173,6 +173,9 @@ pass "qa Jira registration rules"
 
 # A8: 비밀번호는 세션 환경 변수로만, 보드는 Artifact로 게시.
 assert_contains "$WQ_BODY" "비밀번호는 세션 환경 변수로만" "passwords only through session environment variables"
+assert_contains "$WQ_BODY" "예외는 암호화된 테스트 계정 금고" "the encrypted account vault is the only exception"
+assert_contains "$WQ_BODY" "로그인이 필요하면 금고부터 본다" "qa looks for the account vault before asking for a login"
+assert_contains "$WQ_BODY" 'scripts/test-accounts.py" list' "qa names the vault command"
 assert_contains "$WQ_BODY" "Artifact" "board is published as an Artifact"
 pass "qa password and publishing rules"
 
