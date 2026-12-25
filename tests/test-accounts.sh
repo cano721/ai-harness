@@ -427,6 +427,137 @@ assert_file "$TA_DIR/fresh/.ai-harness/test-accounts/members.json"
 assert_contains "$(<"$TA_DIR/fresh/.ai-harness/test-accounts/.sops.yaml")" "encrypted_regex: '^password\$'" "only passwords are encrypted"
 pass "the vault path follows --file, config, parent folders, then the repository root"
 
+# #1383: members.json 이 없거나 옛것인 채 member add 하면 updatekeys 가 기존 팀원을 수신자에서 뺀다.
+ta_seed lost-members
+cp -R "$TA_DIR/vault" "$TA_DIR/good"
+ta_restore() { rm -rf "${TA_DIR:?}/vault"; cp -R "$TA_DIR/good" "$TA_DIR/vault"; }
+ta_refused() { # key description expected-stderr...
+  local key="$1" what="$2" want
+  shift 2
+  ta_sum >"$TEST_TMP/before"
+  ta member add newcomer "$key" --file "$TA_FILE"
+  assert_eq 1 "$TA_RC" "$what: member add is refused"
+  for want in "$@"; do assert_contains "$TA_ERR" "$want" "$what: the refusal says what to do"; done
+  ta_same "$what"
+}
+rm "$TA_DIR/vault/members.json"
+ta_refused "$TA_BOB" "a deleted members.json" "members.json" "Git"
+ta_restore
+ta member add bob "$TA_BOB" --file "$TA_FILE"
+assert_eq 0 "$TA_RC" "bob joins"
+jq 'del(.members.bob)' "$TA_DIR/vault/members.json" >"$TEST_TMP/stale.json" && cp "$TEST_TMP/stale.json" "$TA_DIR/vault/members.json"
+TA_CAROL="age1$(printf 'p%.0s' {1..58})"
+ta_refused "$TA_CAROL" "a members.json without bob" "members.json" "Git"
+ta_restore
+jq '.sops.pgp = [{"fp": "x"}]' "$TA_FILE" >"$TEST_TMP/pgp.json" && cp "$TEST_TMP/pgp.json" "$TA_FILE"
+ta_refused "$TA_BOB" "unreadable recipients" "check"
+ta_restore
+jq --arg k "$TA_BOB" '.members.bob = $k' "$TA_DIR/good/members.json" >"$TA_DIR/vault/members.json"
+ta check --file "$TA_FILE"
+assert_contains "$(grep 'members.json 이 다름' <<<"$TA_OUT")" "Git" "the recipient mismatch says how to go back"
+ta_restore
+ta member add bob "$TA_BOB" --file "$TA_FILE"
+assert_eq "0 $(printf '%s\n' "$TA_PUB" "$TA_BOB" | sort | paste -sd' ' -)" "$TA_RC $(jq -r '.sops.age[].recipient' "$TA_FILE" | sort | paste -sd' ' -)" "with members.json back, the same add keeps the old member"
+pass "member add never drops a current recipient"
+
+# #1383: 비밀번호를 넣는 동안 다른 실행이 저장해도, 저장할 내용은 잠근 뒤 읽은 금고로 정한다.
+# 래퍼 clip-read 가 바깥 실행의 비밀번호를 낸 뒤 안쪽 실행을 끝까지 돌려 순서를 고정한다.
+TA_RACE="$TEST_TMP/clip-race"
+ta_race() { # inner-args... (바로 다음 --clipboard 실행의 입력 중에 돌 명령)
+  # shellcheck disable=SC2016 # $FAKE_TA_DIR 은 래퍼가 돌 때 펼친다
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '%q\n' "$TA_FIX/bin/clip-read"
+    printf '[[ ! -f "$FAKE_TA_DIR/clip.inner" ]] || cp "$FAKE_TA_DIR/clip.inner" "$FAKE_TA_DIR/clip"\n'
+    printf 'rc=0\nTMPDIR=%q HM_TEST_ACCOUNTS_CLIP_READ=%q python3 %q' "$TA_DIR/tmp" "$TA_FIX/bin/clip-read" "$TA_PY"
+    printf ' %q' "$@" --file "$TA_FILE"
+    printf ' >>%q 2>&1 </dev/null || rc=$?\n' "$TA_ALL"
+    printf 'echo "$rc" >"$FAKE_TA_DIR/inner-rc"\n'
+    printf 'cp -R %q "$FAKE_TA_DIR/after-inner"\n' "$TA_DIR/vault"
+  } >"$TA_RACE"
+  chmod +x "$TA_RACE"
+  export HM_TEST_ACCOUNTS_CLIP_READ="$TA_RACE"
+}
+ta_outer() { # outer-args...
+  ta_clip "$TA_PW"
+  ta set "$@" --clipboard --file "$TA_FILE"
+  export HM_TEST_ACCOUNTS_CLIP_READ="$TA_FIX/bin/clip-read" # 다음 seed 가 이 래퍼를 돌리지 않게
+  assert_eq 0 "$(cat "$FAKE_TA_DIR/inner-rc" 2>/dev/null)" "the inner run saved while the outer one waited for its password"
+}
+ta_envs() { jq -r '.allowed_environments | sort | join(" ")' "$TA_FILE"; }
+ta_accounts() { jq -r '.accounts | keys | join(" ")' "$TA_FILE"; }
+
+ta_seed race-envs
+ta_race set dev/shop/viewer --clipboard --allow-env --username inner
+ta_outer qa/shop/viewer --allow-env --username outer
+assert_eq "0 " "$TA_RC $TA_ERR" "two new environments: the outer run saves"
+assert_eq "dev qa staging" "$(ta_envs)" "two new environments are both allowed once"
+assert_eq "dev/shop/viewer qa/shop/viewer staging/shop/manager" "$(ta_accounts)" "two new environments: every account stays"
+ta check --file "$TA_FILE"
+assert_eq 0 "$TA_RC" "two new environments leave a good vault"
+
+ta_seed race-env-same
+ta_race set qa/shop/admin --clipboard --allow-env --username inner
+ta_outer qa/shop/viewer --allow-env --username outer
+assert_eq "0 " "$TA_RC $TA_ERR" "one new environment: the outer run saves"
+assert_eq "qa staging" "$(ta_envs)" "one new environment is listed once"
+assert_eq "qa/shop/admin qa/shop/viewer staging/shop/manager" "$(ta_accounts)" "one new environment: both accounts stay"
+
+ta_seed race-account
+ta_race set staging/shop/viewer --clipboard --username inner
+printf '%s' "$TA_NEWPW" >"$FAKE_TA_DIR/clip.inner"
+ta_outer staging/shop/viewer --username outer
+assert_eq 1 "$TA_RC" "an account that appeared during the password entry is not overwritten"
+assert_eq "" "$(diff -r "$FAKE_TA_DIR/after-inner" "$TA_DIR/vault" 2>&1)" "the inner account stays as it was saved"
+
+ta_seed race-fields
+ta_race set staging/shop/manager --submit-selector '#inner-go'
+ta_outer staging/shop/manager --password-selector '#outer-pw'
+assert_eq "0 " "$TA_RC $TA_ERR" "two service fields: the outer run saves"
+assert_eq "#inner-go #outer-pw" "$(jq -r '.services["staging/shop"] | "\(.submit_selector) \(.password_selector)"' "$TA_FILE")" "both service fields are kept"
+
+# 계정 파일이 아직 없을 때. 팀원 alice 만 있는 금고에서 시작한다.
+ta_first() { # name
+  ta_new "$1"
+  ta init
+  ta member add alice "$TA_OUT" --file "$TA_FILE"
+  assert_eq 0 "$TA_RC" "first set: seed member"
+  assert_not_file "$TA_FILE" "first set: no account file yet"
+}
+ta_first race-first
+ta_race set staging/shop/inner --clipboard --allow-env --username inner
+ta_outer staging/shop/outer --allow-env --username outer
+assert_eq "0 " "$TA_RC $TA_ERR" "two first sets: the outer run saves"
+assert_eq "staging/shop/inner staging/shop/outer" "$(ta_accounts)" "two first sets keep both accounts"
+
+ta_first race-first-member
+ta_race member add bob "$TA_BOB"
+ta_outer staging/shop/outer --allow-env --username outer
+assert_eq "0 " "$TA_RC $TA_ERR" "a member added during the first set: the set saves"
+assert_eq "alice bob" "$(jq -r '.members | keys | join(" ")' "$TA_DIR/vault/members.json")" "the added member stays in members.json"
+assert_eq "$(printf '%s\n' "$TA_PUB" "$TA_BOB" | sort | paste -sd' ' -)" "$(jq -r '.sops.age[].recipient' "$TA_FILE" | sort | paste -sd' ' -)" "the added member can open the new file"
+pass "set decides what to write from the vault it reads under the lock"
+
+# #1383: submit 도중 ego-browser 가 죽으면 비밀번호가 든 탭이 남는다. close 를 한 번 더 부른다.
+ta_seed ego-crash
+TA_CRASHED='1 {"status": "failed", "account": "staging/shop/manager", "reason": "browser_failed"}'
+TA_CALLS3="request open password=false,request submit password=true,request close password=false"
+ta_requests() { grep '^request ' "$FAKE_TA_DIR/ego-events.log" | paste -sd, -; }
+ta_page '{"clickKills":true}'
+ta_login
+assert_eq "$TA_CRASHED" "$TA_RC $TA_OUT" "a killed ego-browser is a fixed result"
+assert_eq "0 {}" "$(ta_final)" "the tab is closed after ego-browser died"
+assert_eq "$TA_CALLS3" "$(ta_requests)" "open, submit, then one close without the password"
+assert_eq 3 "$(ta_calls ego-browser | grep -c .)" "ego-browser runs three times"
+
+ta_page '{"clickKills":true,"closeFails":true}'
+ta_login
+assert_eq "$TA_CRASHED" "$TA_RC $TA_OUT" "a failed close does not change the result"
+assert_eq "$TA_CALLS3" "$(ta_requests)" "a failed close is tried once"
+assert_eq 3 "$(ta_calls ego-browser | grep -c .)" "a failed close: ego-browser runs three times"
+assert_contains "$TA_ERR" "탭" "a failed close warns that the tab may remain"
+pass "a submit that loses the browser closes the tab or says it may remain"
+
 # AC9: 위의 모든 성공·실패 경로가 끝난 뒤, 출력·인자 기록·남은 파일에 표식이 없다(가짜 도구는 stderr 로 흘렸다).
 for log in "$TA_ALL" "$TEST_TMP"/*/fake/calls.log "$TEST_TMP"/*/fake/requests.log "$TEST_TMP"/*/fake/ego-*; do
   [[ -s "$log" ]] || continue
@@ -463,6 +594,14 @@ if command -v sops >/dev/null && command -v age-keygen >/dev/null; then
   real_as "$TA_BOBKEY"
   ta check --file "$TA_FILE"
   assert_eq "0 정상: 계정 1개, 팀원 2명" "$TA_RC $TA_OUT" "bob can open the real file"
+  # #1383: members.json 을 잃은 채 추가해도 실물 updatekeys 가 alice 를 빼지 않는다.
+  cp -R "$TA_DIR/vault" "$TA_DIR/good"
+  rm "$TA_DIR/vault/members.json"
+  ta_sum >"$TEST_TMP/before"
+  ta member add bob "$TA_BOBPUB" --file "$TA_FILE"
+  assert_eq 1 "$TA_RC" "real sops: a deleted members.json refuses member add"
+  ta_same "real sops: a deleted members.json"
+  ta_restore
   export HM_TEST_ACCOUNTS_BROWSER_CMD="$TA_FIX/bin/browser-cmd"
   ta_browser "{$TA_READY,\"submit\":{\"status\":\"success\"}}"
   ta_login
