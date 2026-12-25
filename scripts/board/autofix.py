@@ -166,6 +166,12 @@ def links_of(sig):
     return {"duplicate_of": dup, "duplicates": dups}
 
 
+def pr_hosts_of(rows):
+    """닿지 않는 PR 호스트(#1311). status의 kind=pr_host 줄에서 {host, since} 문자열만 최대 10개 싣는다."""
+    return [{"host": r["host"][:200], "since": str(r.get("since") or "")[:40]}
+            for r in rows if r.get("kind") == "pr_host" and isinstance(r.get("host"), str) and r["host"]][:10]
+
+
 def followups_of(sig):
     """자동 수정이 남긴 후속 항목(#729). 상태 파일 값을 믿지 않고 {title, location, reason} 문자열만 최대 10개 싣는다."""
     rows = sig.get("followups")
@@ -178,6 +184,20 @@ def followups_of(sig):
     return out
 
 
+def review_of(sig):
+    """리뷰어 지정 결과와 리뷰 지연(#1309). 계산은 autofix-auto.sh status가 하고, 여기서는 모양만 다시 검사한다.
+    모르는 값은 None(화면은 '확인 못 함')이다."""
+    r, who = sig.get("reviewers"), None
+    if isinstance(r, dict) and r.get("status") in ("requested", "none", "failed"):
+        rows = r.get("requested")
+        who = {"status": r["status"], "reason": str(r.get("reason") or "")[:200],
+               "requested": [x[:100] for x in rows if isinstance(x, str) and x][:20] if isinstance(rows, list) else []}
+    seen, wait = sig.get("pr_reviewed"), sig.get("review_wait_days")
+    return {"reviewers": who, "pr_reviewed": seen if isinstance(seen, bool) else None,
+            "review_wait_days": wait if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 0 else None,
+            "review_overdue": sig.get("review_overdue") is True}
+
+
 class Store:
     def __init__(self, data):
         self.data = data
@@ -188,11 +208,12 @@ class Store:
         self._out = {}  # 명령 -> (파일 지문, 출력)
 
     def _fingerprint(self):
-        """status·runs 출력이 기대는 파일(실행 기록·상태 파일)의 크기·수정 시각. 바뀌지 않았으면 다시 돌리지 않는다 —
-        sweep마다 건너뜀 기록이 쌓여 runs.jsonl이 커져도 보드가 몇 초마다 전체를 다시 훑지 않게."""
+        """status·runs 출력이 기대는 파일(실행 기록·상태 파일·PR 호스트 상태)의 크기·수정 시각. 바뀌지 않았으면 다시 돌리지 않는다 —
+        sweep마다 건너뜀 기록이 쌓여 runs.jsonl이 커져도 보드가 몇 초마다 전체를 다시 훑지 않게.
+        리뷰 지연(#1309)은 시간이 지나거나 개인 설정이 바뀌면 생기므로 시간 단위 값과 config도 넣는다."""
         af = os.path.join(self.data, "autofix")
-        parts = []
-        for p in [os.path.join(af, "runs.jsonl")] + sorted(glob.glob(os.path.join(af, "*", "state.json"))):
+        parts = [int(time.time() // 3600)]
+        for p in [os.path.join(self.data, "config"), os.path.join(af, "runs.jsonl"), os.path.join(af, "pr-hosts.json")] + sorted(glob.glob(os.path.join(af, "*", "state.json"))):
             try:
                 st = os.stat(p)
                 parts.append((p, st.st_size, st.st_mtime_ns))
@@ -263,7 +284,8 @@ class Store:
         cfg = self.config()
         targets = set(cfg.get("repos") or [])
         out = self._cached(["status"])
-        sigs = _lines(out)
+        status = _lines(out)
+        sigs = [s for s in status if s.get("kind") != "pr_host"]
         out = self._cached(["runs", "--limit", str(RUNS_WINDOW)])
         events = _lines(out)
         last_run = {}
@@ -276,7 +298,7 @@ class Store:
         for s in sigs:
             q, migrate = queue_of(s, queue)
             s = {**s, "stage": stage(s), "last_run": last_run.get((s.get("project"), s.get("signature"))), "queue": q, "needs_migrate": migrate,
-                 **links_of(s)}
+                 **links_of(s), **review_of(s)}
             by_project.setdefault(s.get("project"), []).append(s)
         for lst in by_project.values():
             lst.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
@@ -302,7 +324,8 @@ class Store:
             if log and os.path.isfile(os.path.join(self.logs, log)):
                 r["log"] = log
             recent.append(r)
-        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4)}
+        return {"ok": True, "config": cfg, "repos": rows, "runs": recent, "cost_usd": round(cost, 4),
+                "pr_hosts": pr_hosts_of(status)}
 
     def forget_items(self):
         """items() 캐시를 버린다 — 큐 기록을 바꾼 직후 다음 목록이 새 상태를 읽게."""
@@ -348,7 +371,7 @@ class Store:
                     "count": s.get("count"), "attempts": s.get("attempts"), "regressions": s.get("regressions"),
                     "verify_until": s.get("verify_until"), "recovered": s.get("recovered"),
                     "runner_run_id": s.get("runner_run_id"), "key_rule": s.get("key_rule"),
-                    "followups": followups_of(s), "queue": q, "needs_migrate": migrate, **links_of(s),
+                    "followups": followups_of(s), "queue": q, "needs_migrate": migrate, **links_of(s), **review_of(s),
                     "monitor_link": s.get("link") if str(s.get("link") or "").startswith("https://") else None,
                     "log_name": log if log and self.log_path(log) else None,
                     "repo": repo_of.get(project), "actions": []}

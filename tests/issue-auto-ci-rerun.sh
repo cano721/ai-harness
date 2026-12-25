@@ -129,4 +129,218 @@ assert_contains "$doc" "원격 CI 실패 job 재실행(#1170)" "AC6 docs section
 assert_contains "$doc" "needs-review"'`'"는 "'`'"harness:retry"'`'" 대상이 아닙니다" "AC6 docs say needs-review ignores retry"
 pass "docs describe the CI rerun and the needs-review retry rule (#1170)"
 
+# PM-11(#1337). 재실행 통과로 status를 done으로 보는 경로도 병합 후 표시를 같은 규칙으로 읽는다.
+ia_reset
+ia_ci_conf
+ia_mode "$(jq -c '.acceptance = ["동작한다", "(병합 후) 1주 뒤 확인한다"]' <<<"$IA_MODE_CI_FAILED")"
+printf '%s\n' "$IA_RUNS_FAILED" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_RUNS_PASSED" >"$IA_STUB/ci-runs-after.json"
+ia_issue 337 alice "" "$ACC"
+ia run >/dev/null 2>&1
+acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+assert_eq 'done|true:false,false:true' "$(jq -r '"\(.status)|\([.criteria[] | "\(.met):\(.post_merge)"] | join(","))"' <<<"$acc")" "PM-11 the done override keeps the post-merge rule"
+pass "the CI rerun path classifies post-merge criteria the same way (#1337)"
+
+# ── 실행기 미배정(#1366): 실패가 환경 미배정뿐이면 코드 실패 상한(ci_reruns)을 쓰지 않고 merge-queued로 두고 tick마다 이어 간다. ──
+# 미배정 job(runner 없는 cancelled) 둘 + 그 뒤에 시작한 집계 job 실패 하나
+IA_JOBS_ENV='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"macos (2)","conclusion":"cancelled","runner_name":"","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"success","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"docs","conclusion":"skipped","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:00:01Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_JOBS_CODE='{"jobs":[{"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"}]}'
+IA_RUN_FAILURE='[{"databaseId":11,"status":"completed","conclusion":"failure"}]'
+IA_RUN_PASSED='[{"databaseId":11,"status":"completed","conclusion":"success"}]'
+IA_RUN_PENDING='[{"databaseId":11,"status":"in_progress","conclusion":""}]'
+ia_tick() { ia run >/dev/null 2>&1; }
+ia_am() { { cat "$IA_STUB/am.log" 2>/dev/null || true; } | grep '^enqueue' || true; }
+ia_enqueues() { ia_am | grep -c . || true; }
+ia_env_rec() { ia_rec "$1" '| "\(.status)|\(.ci_reruns // 0)|\(.ci_env.pr)|\(.ci_env.reruns)"'; }
+ia_gate_rec() { ia_rec "$1" '| "\(.status)|\(.merge_gate_reason)|\(.merge_gate_class)|\(.ci_reruns // 0)"'; }
+# $1=이슈 $2=run 목록 $3=jobs, 나머지는 설정 줄. 첫 회차(러너가 원격 CI 실패로 끝남)까지 돌린다.
+ia_env_start() {
+  local n="$1" runs="$2" jobs="$3"; shift 3
+  ia_reset
+  ia_ci_conf "$@"
+  ia_mode "$IA_MODE_CI_FAILED"
+  printf '%s\n' "$runs" >"$IA_STUB/ci-runs.json"
+  printf '%s\n' "$jobs" >"$IA_STUB/ci-api-jobs.json"
+  ia_issue "$n" alice "" "$ACC"
+  ia_tick
+}
+
+# R2. run 결론이 failure든 cancelled든 첫 재실행은 바로 걸고, 코드 실패 횟수는 늘리지 않은 채 merge-queued로 기다린다.
+n=510
+for c in failure cancelled; do
+  n=$((n + 1))
+  ia_env_start "$n" "[{\"databaseId\":11,\"status\":\"completed\",\"conclusion\":\"$c\"}]" "$IA_JOBS_ENV"
+  assert_contains "$(cat "$IA_STUB/gh.log")" "run rerun 11 --failed" "R2 $c: the unassigned run is rerun at once"
+  assert_eq 1 "$(ia_reruns)" "R2 $c: exactly one rerun"
+  assert_eq "merge-queued|0|$IA_PR|1" "$(ia_env_rec "$n")" "R2 $c: merge-queued with ci_env and no code-failure rerun counted"
+  clone="$(ia_rec "$n" '.clone // ""')"
+  assert_eq yes "$([[ -n "$clone" && -d "$clone" ]] && echo yes || echo no)" "R2 $c: the clone is kept"
+  assert_eq "$(git -C "${clone:-$IA_REPO}" rev-parse HEAD)" "$(ia_rec "$n" .ci_env.head)" "R2 $c: ci_env records the PR head"
+  assert_eq yes "$(ia_rec "$n" '| if .ci_env.at != null then "yes" else "no" end')" "R2 $c: ci_env records the rerun time"
+  assert_eq '["harness:pr-open"]' "$(ia_labels "$n")" "R2 $c: label stays pr-open"
+  assert_eq 0 "$(ia_issue_comments "$n")" "R2 $c: no needs-review comment"
+  assert_eq 0 "$(ia_enqueues)" "R2 $c: the gate is not called yet"
+done
+pass "issue-auto waits in merge-queued and reruns an unassigned-runner CI failure without counting a code rerun (#1366)"
+
+# R2. 기본 간격(15분) 안의 다음 회차는 다시 돌리지 않고, 간격 0이면 다시 돌린다. 재실행이 도는 중이면 그대로 기다리고, 통과하면 새 런 없이 관문에 넣는다.
+ia_env_start 513 "$IA_RUN_FAILURE" "$IA_JOBS_ENV"
+ia_tick
+assert_eq 1 "$(ia_reruns)" "R2 interval: no rerun within the default interval"
+assert_eq "merge-queued|0|$IA_PR|1" "$(ia_env_rec 513)" "R2 interval: the record keeps waiting"
+ia_ci_conf 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+ia_tick
+assert_eq 2 "$(ia_reruns)" "R2 interval: rerun again once the interval has passed"
+assert_eq "merge-queued|0|$IA_PR|2" "$(ia_env_rec 513)" "R2 interval: ci_env counts the second rerun"
+printf '%s\n' "$IA_RUN_PENDING" >"$IA_STUB/ci-runs.json"
+ia_tick
+assert_eq 2 "$(ia_reruns)" "R2 pending: no rerun while the rerun is still running"
+assert_eq "merge-queued|0|$IA_PR|2" "$(ia_env_rec 513)" "R2 pending: the record keeps waiting"
+assert_eq 0 "$(ia_enqueues)" "R2 pending: the gate is not called"
+printf '%s\n' "$IA_RUN_PASSED" >"$IA_STUB/ci-runs.json"
+ia_tick
+assert_eq 1 "$(ia_enqueues)" "R2 passed: the PR is enqueued"
+am="$(ia_am)"
+assert_contains "$am" "--result improved" "R2 passed: gate gets result improved"
+acc="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' <<<"$am")"
+assert_eq 'done|true' "$(jq -r '"\(.status)|\([.criteria[].met] | map(tostring) | join(","))"' <<<"$acc")" "R2 passed: acceptance is judged as done"
+assert_eq "merge-queued|queued|0" "$(ia_rec 513 '| "\(.status)|\(.merge_gate)|\(.ci_reruns // 0)"')" "R2 passed: queued without a code rerun"
+assert_eq 1 "$(ia_launches)" "R2 passed: no new runner run"
+ia_tick
+assert_eq 1 "$(ia_enqueues)" "R2 passed: the next tick does not enqueue again"
+pass "issue-auto spaces unassigned-runner reruns and gates the PR once CI passes (#1366)"
+
+# R2. 기다리던 CI가 코드 실패가 되면 기존 코드 실패 재실행(ci_reruns 1)을 탄다. 그 재실행이 통과하면 관문으로 간다.
+ia_env_start 514 "$IA_RUN_FAILURE" "$IA_JOBS_ENV" 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+printf '%s\n' "$IA_JOBS_CODE" >"$IA_STUB/ci-api-jobs.json"
+rm -f "$IA_STUB/ci-rerun-done"
+printf '%s\n' "$IA_RUN_PASSED" >"$IA_STUB/ci-runs-after.json"
+ia_tick
+assert_eq 2 "$(ia_reruns)" "R2 code: the code failure is rerun once after the env rerun"
+assert_eq "merge-queued|queued|1" "$(ia_rec 514 '| "\(.status)|\(.merge_gate)|\(.ci_reruns // 0)"')" "R2 code: the code-failure path counts ci_reruns 1"
+assert_contains "$(ia_am)" "--result improved" "R2 code: gate gets result improved"
+assert_eq 1 "$(ia_launches)" "R2 code: no new runner run"
+pass "issue-auto moves an unassigned-runner wait to the code-failure rerun when CI turns into a code failure (#1366)"
+
+# R2. 코드 실패 재실행의 결과가 환경 미배정뿐이면 needs-review가 아니라 같은 대기로 넘긴다.
+ia_reset
+ia_ci_conf 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+ia_mode "$IA_MODE_CI_FAILED"
+printf '%s\n' "$IA_RUN_FAILURE" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_JOBS_CODE" >"$IA_STUB/ci-api-jobs.json"
+printf '%s\n' "$IA_JOBS_ENV" >"$IA_STUB/jobs-after-rerun.json"
+cat >"$IA_STUB/gh-hook" <<'EOF'
+[[ "$1 $2" != "run rerun" ]] || cp "$IA_STUB/jobs-after-rerun.json" "$IA_STUB/ci-api-jobs.json"
+EOF
+ia_issue 515 alice "" "$ACC"
+ia_tick
+assert_eq "merge-queued|1|$IA_PR" "$(ia_rec 515 '| "\(.status)|\(.ci_reruns // 0)|\(.ci_env.pr)"')" "R2 after code rerun: env-only result waits in merge-queued"
+assert_eq '["harness:pr-open"]' "$(ia_labels 515)" "R2 after code rerun: label stays pr-open"
+assert_eq 0 "$(ia_issue_comments 515)" "R2 after code rerun: no needs-review comment"
+ia_tick
+assert_eq yes "$( (( $(ia_reruns) >= 2 )) && echo yes || echo no)" "R2 after code rerun: the unassigned run is rerun on the env budget"
+assert_eq "merge-queued|1" "$(ia_rec 515 '| "\(.status)|\(.ci_reruns // 0)"')" "R2 after code rerun: ci_reruns stays 1"
+pass "issue-auto keeps waiting when the code-failure rerun ends with only unassigned runners (#1366)"
+
+# R2. 아직 끝나지 않은 run이 있으면(waiting) 재실행 없이 기다리고, 모두 끝난 뒤에 다시 돌린다.
+ia_env_start 516 '[{"databaseId":11,"status":"completed","conclusion":"cancelled"},{"databaseId":12,"status":"in_progress","conclusion":""}]' "$IA_JOBS_ENV" 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+assert_eq 0 "$(ia_reruns)" "R2 waiting: no rerun while a run is unfinished"
+assert_eq "merge-queued|0|$IA_PR|0" "$(ia_env_rec 516)" "R2 waiting: merge-queued with zero reruns"
+ia_tick
+assert_eq 0 "$(ia_reruns)" "R2 waiting: the next tick does not rerun either"
+printf '%s\n' '[{"databaseId":11,"status":"completed","conclusion":"cancelled"},{"databaseId":12,"status":"completed","conclusion":"success"}]' >"$IA_STUB/ci-runs.json"
+ia_tick
+assert_eq 1 "$(ia_reruns)" "R2 waiting: rerun once every run finished"
+assert_eq "merge-queued|0|$IA_PR|1" "$(ia_env_rec 516)" "R2 waiting: ci_env counts the rerun"
+pass "issue-auto does not rerun while another CI run is still in progress (#1366)"
+
+# R3. 별도 상한 초과 → needs-review(ci_env_unassigned:rerun_limit, runner_unassigned), 코멘트에 실행기 미배정·횟수·상한·키. 기본 상한 2와 설정값 1.
+for max in default 1; do
+  if [[ "$max" == default ]]; then
+    want=2 n=520
+    ia_env_start "$n" "$IA_RUN_FAILURE" "$IA_JOBS_ENV" 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0'
+    ia_tick
+  else
+    want=1 n=521
+    ia_env_start "$n" "$IA_RUN_FAILURE" "$IA_JOBS_ENV" 'HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=0' "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX=$max"
+  fi
+  assert_eq "$want|merge-queued" "$(ia_reruns)|$(ia_rec "$n" .status)" "R3 limit $max: waits until the cap is used"
+  ia_tick
+  assert_eq "$want" "$(ia_reruns)" "R3 limit $max: no rerun past the cap"
+  assert_eq "needs-review|ci_env_unassigned:rerun_limit|runner_unassigned|0" "$(ia_gate_rec "$n")" "R3 limit $max: needs-review with the runner reason"
+  assert_eq '["harness:needs-review"]' "$(ia_labels "$n")" "R3 limit $max: label needs-review"
+  assert_eq 0 "$(ia_enqueues)" "R3 limit $max: the gate is not called"
+  body="$(ia_full_comment)"
+  for word in "실행기 미배정" "${want}회" "상한 ${want}" "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX"; do
+    assert_contains "$body" "$word" "R3 limit $max: comment says $word"
+  done
+done
+pass "issue-auto hands an unassigned-runner failure past its own rerun cap to a human (#1366)"
+
+# R3. 재실행 결과를 HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES보다 오래 기다리면 rerun_timeout.
+ia_env_start 522 "$IA_RUN_FAILURE" "$IA_JOBS_ENV" 'HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=0'
+printf '%s\n' "$IA_RUN_PENDING" >"$IA_STUB/ci-runs.json"
+ia_tick
+assert_eq "needs-review|ci_env_unassigned:rerun_timeout|runner_unassigned|0" "$(ia_gate_rec 522)" "R3 timeout: needs-review with the runner reason"
+assert_eq 1 "$(ia_reruns)" "R3 timeout: no further rerun"
+body="$(ia_full_comment)"
+for word in "실행기 미배정" "1회" "상한 2" "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX"; do
+  assert_contains "$body" "$word" "R3 timeout: comment says $word"
+done
+pass "issue-auto times out a stuck unassigned-runner rerun with the runner reason (#1366)"
+
+# R3. 재실행 명령이 실패하면 rerun_unavailable.
+ia_reset
+ia_ci_conf
+ia_mode "$IA_MODE_CI_FAILED"
+printf '%s\n' "$IA_RUN_FAILURE" >"$IA_STUB/ci-runs.json"
+printf '%s\n' "$IA_JOBS_ENV" >"$IA_STUB/ci-api-jobs.json"
+touch "$IA_STUB/ci-rerun-fail"
+ia_issue 523 alice "" "$ACC"
+ia_tick
+assert_eq "needs-review|ci_env_unassigned:rerun_unavailable|runner_unassigned|0" "$(ia_gate_rec 523)" "R3 unavailable: needs-review with the runner reason"
+assert_eq '["harness:needs-review"]' "$(ia_labels 523)" "R3 unavailable: label needs-review"
+body="$(ia_full_comment)"
+for word in "실행기 미배정" "0회" "상한 2" "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX"; do
+  assert_contains "$body" "$word" "R3 unavailable: comment says $word"
+done
+pass "issue-auto reports an unavailable unassigned-runner rerun with the runner reason (#1366)"
+
+# R7. 실제 실패가 섞이면 코드 실패 경로다 — 먼저 시작한 실패, 그리고 미배정 job이 끝난 뒤 시작한 실패 + 집계 job 실패.
+IA_JOBS_MIXED_EARLY='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:10:20Z"}]}'
+IA_JOBS_MIXED_LATE='{"jobs":[
+  {"name":"macos (1)","conclusion":"cancelled","runner_name":null,"started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:10:00Z"},
+  {"name":"linux (1)","conclusion":"failure","runner_name":"GitHub Actions 3","started_at":"2026-12-01T00:10:05Z","completed_at":"2026-12-01T00:20:00Z"},
+  {"name":"test","conclusion":"failure","runner_name":"GitHub Actions 5","started_at":"2026-12-01T00:20:05Z","completed_at":"2026-12-01T00:20:20Z"}]}'
+n=530
+for mix in early late; do
+  n=$((n + 1))
+  jobs="$IA_JOBS_MIXED_EARLY"
+  [[ "$mix" == early ]] || jobs="$IA_JOBS_MIXED_LATE"
+  ia_env_start "$n" "$IA_RUN_FAILURE" "$jobs"
+  assert_eq "needs-review|ci_failed:rerun_failed|ci_failed|1" "$(ia_gate_rec "$n")" "R7 $mix: mixed failure stays a code failure"
+  assert_eq 1 "$(ia_reruns)" "R7 $mix: one code-failure rerun"
+  assert_eq null "$(ia_rec "$n" .ci_env)" "R7 $mix: no unassigned-runner wait"
+done
+pass "issue-auto treats a real test failure mixed with unassigned runners as a code failure (#1366)"
+
+# R8. 문서: 새 설정 키와 사유·분류.
+doc="$(cat "$ROOT/docs/automation.md")"
+for word in HM_ISSUE_AUTO_CI_ENV_RERUN_MAX HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN ci_env_unassigned runner_unassigned; do
+  assert_contains "$doc" "$word" "R8 automation docs mention $word"
+done
+doc="$(cat "$ROOT/docs/configuration.md")"
+for word in HM_ISSUE_AUTO_CI_ENV_RERUN_MAX HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN; do
+  assert_contains "$doc" "$word" "R8 configuration docs mention $word"
+done
+pass "docs describe the unassigned-runner rerun settings and reason (#1366)"
+
 finish_tests

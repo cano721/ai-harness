@@ -186,6 +186,14 @@ printf '{"type":"result","total_cost_usd":%s}\n' "${c:-0}" >"$run/deliver.json"
 [[ "$(mode auth)" != true ]] || echo '{"type":"result","is_error":true,"api_error_status":401,"result":"Failed to authenticate: this login reached its time limit. Run claude auth login","total_cost_usd":0}'
 [[ -z "$(mode hook)" ]] || bash -c "$(mode hook)"
 status="$(mode status)"; code="$(mode exit)"; pr="$(mode pr)"
+# hold(#1347): 실제 러너처럼 state.json(status running, .process{pid, pgid, lstart})을 먼저 쓰고 hold-<이슈 번호, resume은 런 id>에 "러너pid 부모pid"를
+# 남긴 뒤 release 또는 release-<같은 키> 파일이 생길 때까지 기다린다(최대 약 90초).
+if [[ "$(mode hold)" == true ]]; then
+  jq -n --arg id "$id" --argjson pid "$$" --arg g "$(ps -o pgid= -p $$ | tr -d ' ')" --arg l "$(LC_ALL=C TZ=UTC ps -o lstart= -p $$)" \
+    '{run_id:$id, status:"running", process:{pid:$pid, pgid:($g | tonumber), lstart:$l}}' >"$run/state.json"
+  printf '%s %s\n' "$$" "$PPID" >"$IA_STUB/hold-${ref:-$id}.tmp" && mv "$IA_STUB/hold-${ref:-$id}.tmp" "$IA_STUB/hold-${ref:-$id}"
+  for _ in $(seq 1 1800); do [[ ! -f "$IA_STUB/release" && ! -f "$IA_STUB/release-${ref:-$id}" ]] || break; sleep 0.05; done
+fi
 if [[ "$(mode hang)" == true ]]; then
   for _ in $(seq 1 300); do [[ -f "$IA_STUB/stop-requested" ]] && break; sleep 0.05; done
   status=stopped code=30
@@ -254,6 +262,7 @@ ia() {
     -u HM_ISSUE_AUTO_MERGE -u HM_AUTO_MERGE_CMD -u HM_DELIVERY_LEVEL -u HM_DELIVERY_LEVEL_REPOS -u HM_ISSUE_VERIFY_WAIT_MINUTES -u HM_TEST_JOBS \
     -u HM_ISSUE_AUTO_NET_RETRY_MAX -u HM_ISSUE_AUTO_NET_RETRY_MINUTES -u HM_ISSUE_AUTO_OVERLAP_MAX_TICKS \
     -u HM_ISSUE_AUTO_CI_RERUN_MAX -u HM_ISSUE_AUTO_CI_RERUN_POLL_SEC -u HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES -u HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX \
+    -u HM_ISSUE_AUTO_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN \
     -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX -u HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN -u HM_ISSUE_AUTO_WRITE_RETRY_MAX \
     HOME="$IA_HOME" HARNESS_METRICS_DIR="$IA_DATA" HM_FEATURE_RUNS_DIR="$IA_RUNS" HARNESS_CLAUDE_SETTINGS="$IA_HOME/settings.json" PATH="$IA_STUB/cpu:$IA_STUB/bin:$PATH" \
     HM_ISSUE_AUTO_REPOS_CMD="$IA_STUB/repos" HM_ISSUE_AUTO_FOREGROUND="${IA_FOREGROUND:-1}" HM_ISSUE_AUTO_POLL_SECONDS="${IA_POLL_SECONDS:-0.05}" HM_ISSUE_AUTO_TIMEOUT_SECONDS="${IA_TIMEOUT_SECONDS:-}" \
@@ -375,4 +384,49 @@ ia_auth_calls() { # 가짜 로그인 확인이 불린 횟수
 ia_ev_count() { # $1=event [$2=reason] — issue-auto runs.jsonl의 이벤트 수
   [[ -f "$IA_DATA/issue-auto/runs.jsonl" ]] || { echo 0; return; }
   jq -Rn --arg e "$1" --arg r "${2:-}" '[inputs | fromjson? | objects | select(.event == $e and ($r == "" or .reason == $r))] | length' "$IA_DATA/issue-auto/runs.jsonl"
+}
+
+# ── 동기화 경쟁(#1335): sync가 목록을 읽거나 판정하는 동안 다른 쪽이 기록을 바꾸는 상황을 gh-hook으로 만든다 ──
+IA_RACE_PR="https://github.com/acme/svc/pull/7"
+IA_RACE_MC=abcdef1234567890abcdef1234567890abcdef12
+IA_RACE_FRONT='pr view */pull/500 *' # ia_race_front 기록의 PR 조회 — 뒤 기록의 목록을 읽은 뒤, 처리하기 전이다
+ia_race_record() { # $1=번호 $2=기록 JSON
+  local st="$IA_DATA/issue-auto/state.json"
+  jq --arg n "$1" --argjson r "$2" '.issues["acme#" + $n] = ({project:"acme", id:$n} + $r)' "$st" >"$st.x" && mv "$st.x" "$st"
+}
+ia_race_front() { # 시험 대상보다 먼저 처리되는 needs-review 기록(#500). 대상 기록을 넣기 전에 부른다.
+  ia_issue 500 alice harness:needs-review "$ACC"
+  ia_race_record 500 '{"status":"needs-review","pr":"https://github.com/acme/svc/pull/500"}'
+}
+ia_race_done() { # 다른 쪽이 병합·검증까지 끝낸 기록
+  jq -cn --arg pr "$IA_RACE_PR" --arg mc "$IA_RACE_MC" '{status:"done", result:"merged", pr:$pr, clone:null, merge_commit:$mc, merged_epoch:1,
+    post_merge:{target_ci:{status:"passed", reported:"success"}}}'
+}
+ia_race_hook() { # $1=gh 인자 glob $2=번호 $3=그 기록에 덮어 합칠 JSON — 처음 맞는 gh 호출에서 한 번만 바꾸고 바꾼 기록을 남긴다
+  rm -f "$IA_STUB"/{race-fired,race-record.json}
+  printf '%s\n' "$3" >"$IA_STUB/race-patch.json"
+  {
+    printf 'PAT=%q\nKEY=%q\nST=%q\n' "$1" "acme#$2" "$IA_DATA/issue-auto/state.json"
+    cat <<'EOF'
+[[ "$*" == $PAT && ! -f "$IA_STUB/race-fired" ]] || exit 0
+jq --arg k "$KEY" --slurpfile p "$IA_STUB/race-patch.json" '.issues[$k] += $p[0]' "$ST" >"$ST.race" && mv "$ST.race" "$ST" || exit 1
+jq -cS --arg k "$KEY" '.issues[$k]' "$ST" >"$IA_STUB/race-record.json"
+touch "$IA_STUB/race-fired"
+EOF
+  } >"$IA_STUB/gh-hook"
+}
+ia_race_fired() { [[ -f "$IA_STUB/race-fired" ]] && echo yes || echo no; }
+ia_issue_events() { # $1=번호 → 그 이슈의 runs.jsonl 이벤트 이름(쉼표, 없으면 빈 줄)
+  [[ -f "$IA_DATA/issue-auto/runs.jsonl" ]] || { echo; return; }
+  jq -Rrn --arg k "acme#$1" '[inputs | fromjson? | objects | select(.issue == $k) | .event] | join(",")' "$IA_DATA/issue-auto/runs.jsonl"
+}
+ia_issue_comments() { grep -c "^$1"$'\t' "$IA_STUB/comments.log" || true; }
+ia_race_unchanged() { # $1=번호 $2=다른 쪽이 만든 status $3=라벨 JSON $4=설명 — 경쟁이 실제로 일어났고 sync가 그 기록·이슈에 아무것도 쓰지 않았다
+  assert_eq yes "$(ia_race_fired)" "$4: the race hook ran"
+  assert_eq "$2" "$(ia_rec "$1" .status)" "$4: status is kept"
+  assert_eq 0 "$(ia_issue_comments "$1")" "$4: no comment"
+  assert_eq "" "$(ia_issue_events "$1")" "$4: no event"
+  assert_eq "$3" "$(ia_labels "$1")" "$4: labels are kept"
+  assert_eq 0 "$(grep -c "^issue close $1 " "$IA_STUB/gh.log" || true)" "$4: the issue is not closed again"
+  assert_eq "$(cat "$IA_STUB/race-record.json")" "$(jq -cS --arg k "acme#$1" '.issues[$k]' "$IA_DATA/issue-auto/state.json")" "$4: record is kept"
 }

@@ -17,10 +17,11 @@ ai-harness는 Claude Code·Codex CLI 공용 플러그인의 **원본 저장소**
 | `.codex-plugin/plugin.json` | Codex 플러그인 매니페스트(`skills: ./skills/`) | Codex 설치 |
 | `.agents/plugins/marketplace.json` | Codex 마켓플레이스 | Codex 설치 |
 | `release.json` | 배포 버전·릴리스 URL. `scripts/check-update.sh`가 `main`의 이 파일로 최신 버전을 판단 | 업데이트 확인 |
-| `hooks/hooks.json` | SessionStart(`session-start.sh`)·Stop(`tick.sh`)·PreToolUse(`member-edit-guard.sh`, `db-scan-guard.sh`, `stale-reset-guard.sh`, `pr-delivery-guard.sh`, `qa-close-guard.sh`, `background-watchdog-hook.sh`, `heavy-slot-hook.sh`)·StopFailure(`rate_limit` — `account-limit-hook.sh`, 한도 오류 때 계정 자동 전환을 바로 한 번 판단, #1239) | Claude Code |
+| `hooks/hooks.json` | SessionStart(`session-start.sh`)·UserPromptSubmit(`workflow-hint.sh`)·Stop(`tick.sh`)·PreToolUse(`member-edit-guard.sh`, `db-scan-guard.sh`, `stale-reset-guard.sh`, `pr-delivery-guard.sh`, `qa-close-guard.sh`, `background-watchdog-hook.sh`, `heavy-slot-hook.sh`)·StopFailure(`rate_limit` — `account-limit-hook.sh`, 한도 오류 때 계정 자동 전환을 바로 한 번 판단, #1239) | Claude Code |
 | `skills/<name>/SKILL.md` | 플러그인 전역 Skill. Claude·Codex가 같은 파일을 읽는다(`agents/openai.yaml`은 Codex 표시용, 일부 Skill만) | 두 도구 |
 | `agents/` | 플러그인 전역 에이전트(`harvest-reviewer`, `design-reviewer`) | Claude Code |
 | `scripts/` | 수집·집계·보관·업데이트·sync·그래프 검증. `scripts/lib.sh`가 공용 변수·함수(데이터 디렉토리 `~/.ai-harness`, 설정 로드, `project_id_for_cwd`) | hook·Skill |
+| `scripts/lib/` | 여러 기능이 같이 쓰는 Python 모듈. `worktree_safety.py`가 워크트리 삭제 판정·병합 판정·삭제를 맡고, 이유 문구도 여기서만 만든다. `system-cleanup` 예약 실행이 `cleanup.py`와 한 벌로 복사하므로 저장소의 다른 파일을 import하지 않는다 | `/board`, `/system-cleanup` |
 | `scripts/board/` | `/board` 로컬 서버(Python 표준 라이브러리 + 셸 진입점). Claude 계정 자동 전환(#738)은 실행기 `account_switch.py`(규칙·설정·이력)가 호스트 경계 `account_host.py`(계정 제공자·세션 제어기 인터페이스·등록부·`detect`)만 보고, 호스트 CLI 호출은 구현 모듈 `account_host_<이름>.py`(지금은 `account_host_orca.py` 하나)에만 둔다. 전환 뒤 확인 창 감시(#934) `account_owner_watch.py`는 실행기가 자동 전환 직후 또는 수동 전환 감지 뒤 분리해 띄우는 별도 프로세스다 | `/board` |
 | `templates/` | `/harness-init`이 **다른 프로젝트**에 생성하는 진입점·그래프·러너 원본. `templates/managed-files.json`이 관리 생성물 카탈로그의 단일 출처 | `/harness-init`, sync |
 | `catalog/` | `/setup`이 사용자 전역에 선택 설치하는 기본 스킬 원본(`catalog.json`, `design-skills.json`) | `/setup` |
@@ -50,4 +51,4 @@ ai-harness는 Claude Code·Codex CLI 공용 플러그인의 **원본 저장소**
 
 - `main` = 릴리스된 상태만(설치 경로가 그대로 읽는다). `develop` = 통합 브랜치. 작업 브랜치는 `develop`에서 따고 `develop`으로 PR.
 - 배포 단계는 없다: 릴리스 PR(`develop` → `main`, merge commit) 머지 뒤 태그·GitHub 릴리스 발행이 곧 배포다. 절차는 `CONTRIBUTING.md`의 "릴리스".
-- CI: `.github/workflows/test.yml`(push·PR마다 `lint` job이 bash 문법·shellcheck(파일별 `xargs -P` 병렬)·식별자 검사(`scripts/identifier-scan.sh`, secret `HM_IDENTIFIER_DENYLIST`가 없으면 건너뜀), `shard` job이 matrix 5샤드로 `tests/run.sh --shard <i>/5`(영역별 실측 소요 `tests/area-times.txt`로 균형), `macos` job이 `macos-latest`의 시스템 `/bin/bash`(3.2)로 matrix 4샤드(`macos (1)`~`macos (4)`) 전체 회귀, `windows` job이 보드 스모크, 집계 job `test`가 이 job들을 모두 `needs`로 묶어 하나라도 success가 아니면 실패 — 브랜치 보호 필수 체크는 `test` 하나), `.github/workflows/release.yml`(태그·릴리스 메타데이터 검증).
+- CI: `.github/workflows/test.yml`(push·PR마다 `lint` job이 bash 문법·shellcheck(파일별 `xargs -P` 병렬)·식별자 검사(`scripts/identifier-scan.sh`, secret `HM_IDENTIFIER_DENYLIST`가 없으면 건너뜀), `shard` job이 matrix 5샤드로 `tests/run.sh --shard <i>/5`(영역별 실측 소요 `tests/area-times.txt`로 균형), `macos` job이 `macos-latest`의 시스템 `/bin/bash`(3.2)로 matrix 4샤드(`macos (1)`~`macos (4)`) 전체 회귀(`main` 대상 PR과 `main` push만), `macos-light` job이 그 밖의 PR·push에서 bash 3.2 문법 검사, `windows` job이 보드 스모크, 집계 job `test`가 이 job들을 모두 `needs`로 묶어 하나라도 success가 아니면 실패(macOS 두 job 중 설계상 건너뛴 한쪽은 제외) — 브랜치 보호 필수 체크는 `test` 하나), `.github/workflows/release.yml`(태그·릴리스 메타데이터 검증).

@@ -201,14 +201,15 @@ pass "autofix tracks manual PRs and leaves runs to the issue-auto queue"
 
 
 # PR 상태 조회가 실패하면 이유를 비밀값을 가려 남기고, 같은 이유의 연속 실패는 실행 기록에 다시 쌓지 않는다(#1194).
+# 시그니처별 실패의 예는 404다 — 403은 #1311부터 시그니처가 아니라 호스트 단위 실패라 아래 블록이 본다.
 af_vcount() { jq -s '[.[] | select(.event == "verify_error" and .reason == "pr_status")] | length' "$AF_DATA/autofix/runs.jsonl"; }
 AF_VBEFORE="$(af_vcount)"
-printf 'HTTP 403 Forbidden token=FAKE_SECRET_TOKEN_ABCDEFGHIJKLMNOP\n' >"$AF_STUB/pr-fail"
+printf 'HTTP 404 Not Found token=FAKE_SECRET_TOKEN_ABCDEFGHIJKLMNOP\n' >"$AF_STUB/pr-fail"
 af_auto verify
 assert_eq "$(( AF_VBEFORE + 1 ))" "$(af_vcount)" "a failed PR status check is recorded"
 AF_VDETAIL="$(jq -sr '[.[] | select(.event == "verify_error")] | last | .detail' "$AF_DATA/autofix/runs.jsonl")"
 assert_contains "$AF_VDETAIL" "exit 1" "verify_error keeps the exit code"
-assert_contains "$AF_VDETAIL" "HTTP 403" "verify_error keeps the HTTP status"
+assert_contains "$AF_VDETAIL" "HTTP 404" "verify_error keeps the HTTP status"
 if grep -q FAKE_SECRET_TOKEN "$AF_DATA/autofix/runs.jsonl" "$AF_DATA/autofix/p-af-svc/state.json"; then fail "PR status stderr must not leak secrets"; fi
 AF_VSINCE="$(af_sig '.verify_failed_since')"
 [[ -n "$AF_VSINCE" && "$AF_VSINCE" != null ]] || fail "verify_failed_since is set on failure"
@@ -234,16 +235,137 @@ for AF_I in 1 2; do
   af_auto verify
   assert_eq "$AF_U1" "$(af_sig '.updated_at')" "successful sweep $AF_I after recovery keeps updated_at"
 done
-printf 'HTTP 403 Forbidden\n' >"$AF_STUB/pr-fail"
+printf 'HTTP 404 Not Found\n' >"$AF_STUB/pr-fail"
 af_auto verify
 rm -f "$AF_STUB/pr-fail"
 jq -n '{state:"merged",merged_at:"2026-12-01T00:00:00Z",merge_commit:null}' >"$AF_STUB/pr-state.json"
 af_auto verify
 assert_eq "verifying|null|null|merged" "$(af_sig '"\(.status)|\(.verify_fail_count)|\(.verify_fail_reason)"')|$(jq -sr '[.[] | select(.signature == "sentry:101")] | last | .event' "$AF_DATA/autofix/runs.jsonl")" "a merged PR after failures is verified as before"
-af_state '.signatures["sentry:101"] += {status:"pr_open",verify_fail_count:2,verify_failed_since:"2026-12-01T00:00:00Z",verify_fail_reason:"exit 1 · HTTP 403"}'
+af_state '.signatures["sentry:101"] += {status:"pr_open",verify_fail_count:2,verify_failed_since:"2026-12-01T00:00:00Z",verify_fail_reason:"exit 1 · HTTP 404"}'
 jq -n '{state:"closed",merged_at:null,merge_commit:null}' >"$AF_STUB/pr-state.json"
 af_auto verify
 assert_eq "declined|null|declined" "$(af_sig '"\(.status)|\(.verify_fail_count)"')|$(jq -sr '[.[] | select(.signature == "sentry:101")] | last | .event' "$AF_DATA/autofix/runs.jsonl")" "a closed PR after failures is declined as before"
 pass "autofix records PR status failures once per reason (#1194)"
+
+# PR 호스트에 닿지 않으면(네트워크 오류·403) 시그니처마다가 아니라 호스트 단위로 한 줄만 남기고 나머지 조회를 건너뛴다(#1311).
+AF_HOSTS="$AF_DATA/autofix/pr-hosts.json"
+AF_RUNS="$AF_DATA/autofix/runs.jsonl"
+AF_SVC=https://bitbucket.org/acme/svc/pull-requests
+af_lines() { wc -l <"$AF_RUNS" | tr -d ' '; }
+af_hcount() { jq -s '[.[] | select(.event == "pr_host_unreachable")] | length' "$AF_RUNS"; }
+af_calls() { if [[ -f "$AF_STUB/pr-calls.log" ]]; then wc -l <"$AF_STUB/pr-calls.log" | tr -d ' '; else echo 0; fi; }
+af_fail() { # $1=stderr [$2=종료 코드] [$3=실패할 URL 부분 문자열]
+  printf '%s\n' "$1" >"$AF_STUB/pr-fail"
+  printf '%s' "${2:-1}" >"$AF_STUB/pr-fail-rc"
+  printf '%s' "${3:-}" >"$AF_STUB/pr-fail-match"
+}
+af_ok() { rm -f "$AF_STUB/pr-fail" "$AF_STUB/pr-fail-rc" "$AF_STUB/pr-fail-match"; }
+af_hstatus() { # $1=HM_AUTOFIX_REPOS, 나머지는 status 인자
+  local allow="$1"
+  shift
+  HARNESS_METRICS_DIR="$AF_DATA" HM_AUTOFIX_REPOS="$allow" "$ROOT/scripts/autofix-auto.sh" status "$@" | jq -c 'select(.kind == "pr_host")'
+}
+af_sweep() { rm -f "$AF_STUB/pr-calls.log"; af_auto sweep; }
+af_open3() {
+  af_state '.signatures = ([1,2,3] | map({key:"sentry:h\(.)", value:{status:"pr_open", pr:"'"$AF_SVC"'/\(.)", updated_at:"2026-12-01T00:00:00Z"}}) | from_entries)'
+}
+jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
+af_open3
+AF_SIGS="$(jq -cS '.signatures' "$AF_DATA/autofix/p-af-svc/state.json")"
+AF_L0="$(af_lines)"
+af_fail 'curl: (28) Connection timed out' 28
+af_sweep
+assert_eq "$((AF_L0 + 1))|1" "$(af_lines)|$(af_calls)" "an unreachable host adds one line and stops after one PR lookup"
+assert_eq "pr_host_unreachable|bitbucket.org|false|false" "$(tail -n 1 "$AF_RUNS" | jq -r '[.event, .host, has("project"), has("signature")] | map(tostring) | join("|")')" "the line belongs to the host"
+assert_eq "$AF_SIGS" "$(jq -cS '.signatures' "$AF_DATA/autofix/p-af-svc/state.json")" "signatures are untouched while the host is down"
+AF_HSINCE="$(jq -r '.hosts["bitbucket.org"].since' "$AF_HOSTS")"
+sleep 1 # since가 초 단위라 유지되는지 볼 수 있는 최소 대기
+af_fail 'Bitbucket PR 조회 실패 (HTTP 403)' 5; af_sweep
+assert_eq "1" "$(af_calls)" "a 403 skips the other PRs of the same repository"
+af_fail 'curl: (28) Connection timed out' 28; af_sweep
+af_fail 'curl: (6) Could not resolve host: api.bitbucket.org' 6; af_sweep
+assert_contains "$(jq -r '.hosts["bitbucket.org"].reason' "$AF_HOSTS")" "curl: (6)" "the host keeps the latest reason"
+af_fail 'Bitbucket PR 조회 실패 (HTTP 403)' 5; af_sweep
+assert_eq "$((AF_L0 + 1))|$AF_HSINCE|exit 5 · HTTP 403" "$(af_lines)|$(jq -r '.hosts["bitbucket.org"] | "\(.since)|\(.reason)"' "$AF_HOSTS")" "alternating reasons are one outage"
+AF_HLINE="$(af_hstatus af-svc)"
+assert_eq "1|false" "$(grep -c . <<<"$AF_HLINE")|$(jq 'has("signature")' <<<"$AF_HLINE")" "status shows one host line"
+assert_contains "$AF_HLINE" "PR 호스트에 닿지 않음 (since $AF_HSINCE)" "status says since when"
+assert_eq "bitbucket.org" "$(af_hstatus af-svc --project af-svc | jq -r '.host')" "status --project shows the host its PRs use"
+assert_eq "" "$(af_hstatus 'af-svc other' --project other)" "status --project hides hosts the project does not use"
+pass "an unreachable PR host is recorded once, not per signature (#1311)"
+
+# 복구하면 표시가 풀리고 조회가 재개된다. 시그니처별 실패는 #1194 규칙 그대로이고, 다시 끊기면 새 한 줄이 남는다.
+af_ok; af_sweep
+assert_eq "$((AF_L0 + 1))|3|0|" "$(af_lines)|$(af_calls)|$(jq '.hosts | length' "$AF_HOSTS")|$(af_hstatus af-svc)" "recovery clears the mark and checks every PR again"
+af_fail 'Bitbucket PR 조회 실패 (HTTP 500)' 5; af_sweep; af_sweep
+assert_eq "$((AF_L0 + 4))|3|2" "$(af_lines)|$(af_calls)|$(af_sig '.verify_fail_count' sentry:h1)" "a reachable host still records failures per signature once per reason"
+af_fail 'curl: (7) Failed to connect' 7; af_sweep
+assert_eq "$((AF_L0 + 5))|2" "$(af_lines)|$(af_sig '.verify_fail_count' sentry:h1)" "a new outage adds one new line"
+pass "PR lookups resume when the host answers again (#1311)"
+
+# 403은 그 저장소만 막는다: 같은 호스트의 다른 저장소는 계속 판정하고, 반복해도 줄이 늘지 않는다. verifying 판정도 멈추지 않는다.
+af_ok; af_sweep
+af_open3
+af_state '.signatures["sentry:web1"] = {status:"pr_open", pr:"https://bitbucket.org/acme/web/pull-requests/9"}'
+jq -n '{state:"merged",merged_at:"2026-12-01T00:00:00Z",merge_commit:null}' >"$AF_STUB/pr-state.json"
+AF_H0="$(af_hcount)"
+af_fail 'Bitbucket PR 조회 실패 (HTTP 403)' 5 /acme/svc/
+af_sweep
+assert_eq "verifying|pr_open|2" "$(af_sig '.status' sentry:web1)|$(af_sig '.status' sentry:h1)|$(af_calls)" "another repository on the host is still judged"
+jq -n '{state:"open"}' >"$AF_STUB/pr-state.json"
+af_state '.signatures["sentry:web2"] = {status:"pr_open", pr:"https://bitbucket.org/acme/web/pull-requests/10"}'
+af_sweep; af_sweep
+assert_eq "$((AF_H0 + 1))|[\"acme/svc\"]" "$(af_hcount)|$(jq -c '.hosts["bitbucket.org"].repos' "$AF_HOSTS")" "a blocked repository adds no more lines"
+af_state '.signatures["sentry:v"] = {status:"verifying", merged_at:"2026-01-01T00:00:00Z", deployed_at:"2026-01-01T00:00:00Z", baseline:{count:0,window_hours:24}, meta:{id:"101"}}'
+af_fail 'curl: (28) Connection timed out' 28
+af_sweep
+assert_eq "resolved" "$(af_sig '.status' sentry:v)" "verification continues while the PR host is down"
+pass "a 403 blocks one repository and verification continues (#1311)"
+
+# PR이 더는 그 호스트를 가리키지 않으면 status가 바로 숨기고 verify가 상태 파일에서 지운다.
+assert_contains "$(af_hstatus af-svc)" '"host":"bitbucket.org"' "the host is shown while its PRs are open"
+assert_eq "" "$(af_hstatus '')" "a project taken off the target list no longer shows its host"
+af_state '.signatures = {}'
+assert_eq "" "$(af_hstatus af-svc)" "status hides a host no open PR uses"
+af_ok; af_sweep
+assert_eq "0" "$(jq '.hosts | length' "$AF_HOSTS")" "verify removes a host no open PR uses"
+
+# gh의 네트워크 문구와 IP allow list 거부도 호스트 불통이다. stderr 원문(토큰)은 어디에도 남지 않는다.
+af_state '.signatures = {"sentry:g1":{status:"pr_open",pr:"https://github.com/acme/svc/pull/1"},"sentry:g2":{status:"pr_open",pr:"https://github.com/acme/svc/pull/2"}}'
+AF_L0="$(af_lines)"
+af_fail 'error connecting to api.github.com token=FAKE_SECRET_TOKEN_ABCDEFGHIJKLMNOP'
+af_sweep
+assert_eq "$((AF_L0 + 1))|1|github.com|exit 1 · 네트워크 오류" "$(af_lines)|$(af_calls)|$(tail -n 1 "$AF_RUNS" | jq -r '"\(.host)|\(.reason)"')" "a gh network error is a host outage"
+AF_ALL="$(cat "$AF_RUNS" "$AF_HOSTS"; af_hstatus af-svc)"
+case "$AF_ALL" in *FAKE_SECRET_TOKEN*) fail "gh stderr must not leak secrets" ;; esac
+af_fail 'GraphQL: Although you appear to have the correct authorization credentials, the acme organization has an IP allow list enabled'
+af_sweep
+assert_eq "$((AF_L0 + 1))|false|[\"acme/svc\"]" "$(af_lines)|$(jq -r '.hosts["github.com"] | "\(.network)|\(.repos | tojson)"' "$AF_HOSTS")" "an IP allow list refusal blocks the repository in the same outage"
+af_ok; af_state '.signatures = {}'; af_sweep
+pass "gh network errors and stale hosts are handled (#1311)"
+
+# 이슈 감시 tick은 프로젝트마다 verify를 따로 부른다. 같은 호스트 불통은 겹쳐 불러도 한 줄이다.
+AF_TWO="$TEST_TMP/autofix-two"
+for AF_P in one two; do
+  AF_PD="$AF_TWO/autofix/$(hm_short_key "$AF_P")"
+  mkdir -p "$AF_PD"
+  jq -n --arg p "$AF_P" '{project:$p,signatures:{"sentry:1":{status:"pr_open",pr:"https://bitbucket.org/acme/\($p)/pull-requests/1"}}}' >"$AF_PD/state.json"
+  jq -cn --arg p "$AF_P" --arg r "$AF_TWO" '{repo:$r,project:$p,base:"develop",manifest:{monitor:{provider:"sentry",org:"acme",project:"api"}}}' >>"$AF_TWO/repos.json"
+done
+af_two() {
+  HARNESS_METRICS_DIR="$AF_TWO" HM_AUTOFIX_AUTO=1 HM_AUTOFIX_REPOS=one,two HM_AUTOFIX_PR_STATUS_CMD="$AF_STUB/pr" \
+    HM_AUTOFIX_REPOS_CMD="cat $AF_TWO/repos.json" "$ROOT/scripts/autofix-auto.sh" "$@"
+}
+af_fail 'curl: (28) Connection timed out' 28
+af_two verify --project one & AF_P1=$!
+af_two verify --project two & AF_P2=$!
+wait "$AF_P1" "$AF_P2"
+af_two verify --project one
+assert_eq "1|pr_host_unreachable" "$(wc -l <"$AF_TWO/autofix/runs.jsonl" | tr -d ' ')|$(jq -r '.event' "$AF_TWO/autofix/runs.jsonl")" "separate verify calls share one host record"
+rm -f "$AF_STUB/pr-calls.log"
+af_two verify
+assert_eq "1" "$(af_calls)" "one run skips the host across projects"
+af_ok
+pass "projects share one host outage record (#1311)"
 
 finish_tests

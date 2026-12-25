@@ -25,6 +25,7 @@ HM_HARVEST_MAX_BATCH_SESSIONS=50
 HM_HARVEST_REMIND_HOURS=24       # 0이면 batch당 한 번만 알림
 HM_HARVEST_AUTO=0                # 1이면 batch 생성 시 /harvest를 백그라운드 실행
 HM_MEMBER_GUARD=1                # 저장소 밖 세션의 다른 하네스 저장소 코드 편집: 1=사용자 확인, block=차단, 0=끔
+HM_WORKFLOW_HINT=1               # 0이면 코드 변경 요청을 워크플로로 시작하라는 안내(모델에게만 보임)를 끔
 HM_DIGEST=0                      # 1이면 일일 backfill 뒤 최근 세션을 LLM으로 정리
 HM_DIGEST_DAILY_MAX=20
 HM_DIGEST_BASELINE_MAX=50        # digest.sh baseline(설치 전 일괄 정리) 한 번에 정리할 세션 상한. 일일 상한과 별도
@@ -43,7 +44,7 @@ HM_ISSUE_AUTO_MERGE=0            # 1이면 이슈 감시 큐 merge 단계 PR 중
 HM_AUTO_MERGE_HINT=1             # 0이면 자동 sync 병합 켜기 안내(조건을 만족한 sync PR이 30일 3건 이상일 때)를 끔
 HM_AUTO_MERGE_METHOD=            # squash|merge|default. 비면 저장소 auto_merge.method, 그것도 없으면 호스트 기본
 HM_AUTO_MERGE_SYNC_PARTIAL=      # 1이면 일부 적용 sync PR도 병합(저장소 sync_partial:false면 끔)
-HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장소 require_ci:true면 요구). 실패한 CI는 항상 막음
+HM_AUTO_MERGE_REQUIRE_CI=        # 0이면 CI 없는 저장소도 병합(저장소 require_ci:true면 요구). 요구하면 CI 없는 PR은 15분 뒤 no_ci로 사람에게. 실패한 CI는 항상 막음
 HM_AUTO_MERGE_WAIT_HOURS=        # CI·상태 확인 대기(기본 72, 최대 336)
 HM_AUTO_MERGE_LIMIT_WAIT_DAYS=   # 독립 리뷰가 사용량 한도로 막혔을 때 기다리는 최대 일수(기본 7, 1 이상의 정수)
 HM_AUTO_MERGE_HARVEST_MAX_FILES= # harvest PR 파일 상한(기본 없음, 저장소 값이 있으면 작은 쪽)
@@ -67,6 +68,8 @@ HM_DELIVERY_LEVEL_REPOS=         # 저장소별 단계(<project_id>=<단계>, �
 HM_TARGET_CI=wait                # 병합 뒤 병합 커밋 CI: wait(끝까지 기다림, 기본)|notify(한 번만 읽고 진행 중이면 분리 감시가 실패를 알림)
 HM_TARGET_CI_REPOS=              # 저장소별 값(<project_id>=wait|notify, 쉼표 구분). 전체 설정보다 우선
 HM_DESKTOP_NOTIFY=1              # 0이면 병합 커밋 CI 감시의 데스크톱 알림을 보내지 않음(progress.log ALERT·상태 alerts는 남김)
+HM_FOLLOWUP_ISSUES=off           # 러너가 done에서 남긴 후속 후보(리뷰가 막지 않은 항목 중 동작·데이터·호환성 영향)를 이슈로도 만들지: off(기본)|on(런마다 이슈 하나, GitHub만, 감시 큐 라벨 없음)
+HM_FOLLOWUP_ISSUES_REPOS=        # 저장소별 값(<project_id>=off|on, 쉼표 구분). 전체 설정보다 우선
 HM_RUNNER_LIMIT_RESUME=1         # 러너 claude 노드가 사용량 한도로 끝나면 리셋 시각까지 기다렸다 같은 노드부터 다시 돎. 0이면 기다리지 않고 incomplete(메시지에 리셋 시각)
 HM_RUNNER_LIMIT_FALLBACK_MINUTES=60  # 한도 이벤트·문구에 리셋 시각이 없을 때 기다릴 분
 HM_RUNNER_LIMIT_MAX_WAIT_HOURS=192   # 리셋이 이보다 멀면(기본 8일) 기다리지 않고 incomplete
@@ -79,6 +82,8 @@ HM_RUNNER_LIMIT_MARGIN_SECONDS=120   # 리셋 뒤 여유(초). 테스트용 이�
 HM_RUNNER_LIMIT_POLL_SECONDS=30  # 대기를 나눠 자는 간격(초). 테스트용 이음매
 HM_AUTOFIX_AUTO=0                # 1이면 monitor 설정이 있는 저장소의 운영 에러를 이슈 감시 큐로 넘겨 고치고(PR) 해결 검증. 이슈 감시(HM_ISSUE_AUTO)가 꺼져 있어도 이 저장소의 monitor 행만 돎
 HM_AUTOFIX_REPOS=                # 자동 수정을 허용할 project_id 목록(쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음
+HM_AUTOFIX_REVIEWERS_REPOS=      # 자동 수정 PR의 리뷰어. "<project_id>=<id>|<id>,<project_id>=<id>"(저장소는 쉼표, 리뷰어는 |). GitHub는 login·org/team, Bitbucket은 {uuid}·account ID. 저장소 항목이 없으면 기준 브랜치 harness.json의 autofix.reviewers, 항목이 비어 있으면(<project_id>=) 지정 안 함
+HM_AUTOFIX_REVIEW_STALE_DAYS=3   # 리뷰 없는 자동 수정 PR을 지연으로 알리는 기준(일). 0이면 알리지 않음
 HM_AUTOFIX_BASH_ALLOW=           # 무인 에이전트에 더 허용할 검증 명령 패턴(세미콜론 구분, 예: "./scripts/ci.sh*")
 HM_AUTOFIX_DEPLOY_WAIT_DAYS=14   # 병합 커밋이 deploy_branch에 보이기를 기다리는 상한. 넘으면 gave_up
 HM_AUTOFIX_MAX_ATTEMPTS=2        # 시그니처당 PR 상한. 넘어서 재발하면 gave_up
@@ -97,17 +102,19 @@ HM_ISSUE_AUTO_TIMEOUT_MIN=120    # 실행 시간 상한(분). 넘으면 workflow
 HM_ISSUE_AUTO_NET_RETRY_MAX=3    # 연결 오류(어댑터 연결 실패·stale revert 확인 fetch 실패·publish GitHub 일시 오류·clone·이슈 fetch 실패)로 끝난 실행을 queued로 되돌리는 최대 횟수. 넘으면 failed(network_retry_exhausted). 0 = 재시도 안 함
 HM_ISSUE_AUTO_NET_RETRY_MINUTES=30 # 연결 오류 재시도까지 기다리는 시간(분)
 HM_ISSUE_AUTO_OVERLAP_MAX_TICKS=3 # 실행 중 런과 바꿀 파일이 겹치는 이슈는 시작을 미룬다. 모든 후보가 겹친 회차가 이만큼 이어지면 가장 오래된 이슈를 그대로 시작. 0 = 겹침 미루기 끔
-HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
+HM_ISSUE_AUTO_BASE_CI_GATE=1     # 기준 브랜치 최신 CI(gh run list --branch <base>의 최신 headSha)가 실패면 그 저장소의 새 런을 시작하지 않음(skipped base_ci_failed). 실패가 실행기 미배정뿐이면 막지 않고 실패 job만 다시 돌림. 0 = 끔. 진행 중 런·결정 답·병합 게이트는 그대로
 HM_ISSUE_AUTO_CONFLICT_SYNC_MAX=2 # 자동 병합 관문이 기준 브랜치 내용 충돌로 탈락시킨 PR을 러너 sync-base로 풀어 보는 PR당 최대 횟수. 넘거나 풀지 못하면 needs-review(conflict_unresolved). 0 = 시도 안 함
 HM_ISSUE_AUTO_CI_RERUN_MAX=1      # 관문이 켜진 merge 단계에서 PR을 연 런이 원격 CI 실패(exit 20)로 끝나면 실패 job을 gh run rerun --failed로 다시 돌리는 이슈당 누적 최대 횟수. 통과하면 관문으로, 넘거나 다시 실패하면 needs-review(ci_failed:rerun_<사유>). 0 = 시도 안 함
-HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다리는 시간(분). 넘으면 needs-review(ci_failed:rerun_timeout)
+HM_ISSUE_AUTO_CI_RERUN_WAIT_MINUTES=30 # 실패 job 재실행 결과를 기다리는 시간(분). 넘으면 needs-review(ci_failed:rerun_timeout). 실행기 미배정 재실행은 마지막 재실행 시각부터 재고 넘으면 ci_env_unassigned:rerun_timeout
 HM_ISSUE_AUTO_CI_RERUN_POLL_SEC=30 # 실패 job 재실행 결과를 다시 조회하는 간격(초)
+HM_ISSUE_AUTO_CI_ENV_RERUN_MAX=2  # CI 실패가 실행기 미배정(runner를 못 받은 cancelled job과 그 때문에 실패한 집계 job)뿐일 때 코드 실패 상한과 따로 다시 돌리는 최대 횟수. 자동 병합 대기열·관문 전은 PR head당, 기준 브랜치는 head 커밋당. PR은 넘으면 needs-review(ci_env_unassigned:rerun_limit), 기준 브랜치는 넘어도 새 런을 막지 않음. 0 = 다시 돌리지 않음
+HM_ISSUE_AUTO_CI_ENV_RERUN_INTERVAL_MIN=15 # 위 재실행 사이 최소 간격(분). 첫 재실행은 바로 하고, 회차 단위로 기다린다(회차·worker를 막지 않음)
 HM_ISSUE_VERIFY_CI_GRACE_MINUTES=10 # 자동 병합 뒤 병합 커밋에 CI 실행 기록이 없을 때 통과로 보기까지 기다리는 시간(분)
-HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout)
+HM_ISSUE_VERIFY_WAIT_MINUTES=60  # 자동 병합 뒤 target_ci가 끝나기를 기다리는 시간(분). 넘으면 harness:failed(target_ci_timeout). 실패 job을 다시 돌린 뒤 넘겼으면 병합 커밋을 포함한 뒤이은 기준 브랜치 CI 통과를 먼저 찾는다
 HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=1 # 자동 병합 뒤 target_ci가 실패하면 병합 커밋 CI 실패 job을 gh run rerun --failed로 다시 돌리는 병합 커밋당 최대 횟수. 결과는 다음 회차가 HM_ISSUE_VERIFY_WAIT_MINUTES 안에서 본다. 다시 실패하면 harness:failed(target_ci_failed). 0 = 시도 안 함
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_MAX=2 # 병합 커밋 CI 실패가 runner 미배정 cancelled job(+그 때문에 실패한 집계 job)뿐일 때(환경 미배정) 코드 실패 상한과 따로 다시 돌리는 병합 커밋당 최대 횟수. 그 뒤에도 같으면 병합 커밋을 포함한 기준 브랜치 CI 통과로 대체한다
 HM_ISSUE_AUTO_TARGET_CI_ENV_RERUN_INTERVAL_MIN=15 # 환경 미배정 다시 실행 사이 최소 간격(분). 회차 단위로 기다린다(회차를 막지 않음)
-HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. 새 변경마다 LLM 비용
+HM_RELEASE_AUTO=0                # 1이면 정기 실행이 고른 저장소의 미릴리스 변경을 판정해 기록(보류·사람 확인·릴리스 가능). 판정과 기록만 하고 릴리스는 시작하지 않음. LLM 비용 발생(정기 실행은 저장소마다 기본 24시간에 한 번까지)
 HM_RELEASE_AUTO_REPOS=           # 릴리스 판정 대상(<project_id>=judge, 쉼표 구분). 비어 있으면 아무 저장소도 돌지 않음. release는 아직 judge로 다루고, 모르는 값은 건너뜀. 태그 방식(release_policy.flow=tag) 저장소만
 HM_RELEASE_AUTO_INTERVAL_HOURS=24  # 정기 판정이 저장소마다 모델을 다시 부르기까지 두는 시간. 그동안 새 커밋은 보류(검토 대기)로 남음. 0이면 제한 없음. 직접 부른 judge에는 적용하지 않음
 HM_SENTRY_URL=                   # 자체 호스팅 Sentry 주소(저장소 설정의 base_url은 *.sentry.io만)
@@ -413,7 +420,7 @@ Jira는 1이나 2에 `"source": "jira"`가 있을 때만 씁니다. 키 형식(`
 | 출처 | 키 |
 |---|---|
 | github | `repo`(생략하면 origin), `labels`·`authors`(후보를 거르는 허용 라벨·작성자, 비우면 거르지 않음), `state_label_prefix`(기본 `harness:`) |
-| jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택), `state_label_prefix`(기본 `harness-`) |
+| jira | `base_url`(생략하면 `JIRA_BASE_URL`. manifest에 둘 때는 `*.atlassian.net`이나 `JIRA_BASE_URL`과 같은 호스트만), `jql`(후보 검색 범위, candidates에 필수), `acceptance_field`(체크리스트 커스텀 필드, 선택. 설정하면 그 필드만 읽고, 생략하면 표시 이름이 `수용 기준`·`Acceptance`·`Acceptance Criteria`·`완료 기준`인 필드를 자동으로 찾는다 — 수용 기준 계열 먼저, 값이 없으면 `완료 기준`), `state_label_prefix`(기본 `harness-`) |
 | command | `command`(저장소 루트 기준 상대 경로. `/`로 시작하거나 `..`가 들면 거부), `hosts`(이 호스트의 이슈 URL을 command로 보냄) |
 
 [이슈 감시 큐](automation.md#issue-auto)의 라벨 설정은 세 출처 모두에 둘 수 있습니다(선택, 키가 없으면 기본값으로 동작). 개인 `HM_ISSUE_AUTO_*` 설정에는 없습니다.

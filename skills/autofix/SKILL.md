@@ -45,6 +45,8 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 
 관찰 창은 `quiet_hours`와 "수정 전 빈도로 3건이 나왔을 시간" 중 긴 쪽(최대 14일)이다 — 드문 에러를 짧게 보고 해결로 판정하지 않는다. `gave_up`·`regressed`가 있으면 재발 근거(`regressions`)를 함께 보여 준다. 무인 실행이 남긴 원인 분석 요약(`summary`, 비밀값 가림)이 있으면 함께 보여 준다.
 
+`kind: "pr_host"` 줄은 시그니처가 아니라 닿지 않는 PR 호스트다(`host`·`since`·`reason`·`message`). 있으면 표 위에 `message`와 호스트 이름을 한 줄로 알린다. 네트워크 오류(VPN 끊김·DNS·timeout)면 그 호스트의, HTTP 403이면 그 저장소의 PR 확인이 멈춘 상태이고, 다시 닿으면 다음 검증이 저절로 이어 간다. 403이 이어지면 IP 허용 목록과 토큰 권한을 함께 확인하게 한다. 그동안 시그니처의 `verify_fail_*`는 바뀌지 않는다.
+
 상태 파일을 통째로 잃은 프로젝트는 다음 검증이 실행 기록(`runs.jsonl`)에서 시그니처를 되살리고(`recovered`), 그 전까지도 `status`는 `recovered: "runs"`로 보여 준다. 상태 파일 안에서 일부러 지운 시그니처는 되살리지 않는다. `sweep`은 이제 검증만 한다(호환 이름).
 
 ## 수동 수정 (`/autofix [<프로젝트>]`)
@@ -84,6 +86,8 @@ Datadog 시그니처(`monitor-fetch.sh`의 `DD_GROUP`)는 로그를 이렇게 �
 - **띄우지 못하는 경우**: guard를 만들지 못하면 `guard_unavailable`, 러너가 `--guard`·`--monitor-error`를 모르면(옛 생성물) `runner_no_guard`로 `failed`다. 어느 쪽도 guard 없이 띄우지 않는다.
 - **이슈와 같은 것**: 중복 감지(같은 기록 키의 PR 중복), 결정 대기·이어 가기, 동시 실행 슬롯, PR 호스트 연결 실패 처리. 결과 대응은 이슈 기록과 같고(`pr_opened`→`pr_open`, 결정 대기→`awaiting_approval`, 병합 완료→`verifying`) 아래 표처럼 시그니처 상태로 옮긴다.
 - **근본 원인이 같은 다른 시그니처(#1206)**: 러너 입력 `in_progress`와 본문 `## 진행 중인 다른 자동 수정` 절에 같은 프로젝트의 진행 중(`pr_open`·`verifying`·`awaiting_approval`) 시그니처를 최대 20개 싣는다. 진행 중 PR과 근본 원인이 같으면 새 PR을 열지 않고 duplicate로 보고한다 — Brief `duplicate_of`로 러너가 승인 전에 멈추고(exit 20), 대상이 아직 진행 중이면 시그니처는 `duplicate`(`duplicate_of:{signature, pr, at}`), 기록은 `ignored`(`duplicate_of`)가 된다. 대상이 진행 중이거나 `resolved`인 동안 후보로 다시 나오지 않고, 대상이 `resolved`가 되면 `verify`가 대상의 PR·배포 시각을 받아 `verifying`으로 옮겨 자기 재발을 본다. 대상이 해결 없이 끝나면 `unlinked`로 다시 후보가 된다. `status`는 `duplicate_of`와 역방향 `duplicates`를 낸다.
+- **리뷰어(#1309)**: 이슈 감시가 `autofix-auto.sh queue reviewers`로 리뷰어를 정해(개인 `HM_AUTOFIX_REVIEWERS_REPOS` > 기준 브랜치 manifest `autofix.reviewers`) 러너 환경 `HM_PR_REVIEWERS`로 넘기고, `open-pr.sh`가 PR 생성 요청에 넣는다. 지정에 실패해도 PR은 열리고 `status`의 `reviewers`(`requested`·`none`·`failed`와 `reason`)에 남는다. 수동으로 연 PR에는 지정하지 않는다.
+- **리뷰 지연(#1309)**: `verify`가 열린 PR의 리뷰 여부를 남기고, 리뷰 없이 `HM_AUTOFIX_REVIEW_STALE_DAYS`(3)일이 지나면 `status`가 `review_overdue: true`와 `review_wait_days`를 낸다. `/autofix status`를 답할 때 지연 PR이 있으면 URL·일수·리뷰어 미지정 여부를 먼저 보여 준다. `pr_reviewed: null`은 아직 확인하지 못한 것이므로 리뷰가 없다고 말하지 않는다.
 - **분류 결과**: 러너가 triage에서 사람 판단으로 멈추면 `not_code_bug`, reproduce에서 멈추면 `not_reproducible` — 기록은 `ignored`, 시그니처는 `skipped`(유예 뒤 다시 후보). 그 밖의 PR 없는 사람 판단은 결정 대기로 남는다.
 - **재발**: `regressed`는 같은 키의 끝난 기록을 다시 `queued`로 돌리고 본문에 지난 PR과 재발 근거를 싣는다. 시도 상한(`HM_AUTOFIX_MAX_ATTEMPTS`)을 넘으면 `gave_up`.
 - **러너 승인 대기·결과**: 러너 post_merge monitor가 `track`을 부르면(실행 ID를 넘긴다) 같은 시도를 다시 세지 않는다. 후속 항목은 러너 Brief의 `followups`가 시그니처 상태에 남고 보드가 보여 준다.

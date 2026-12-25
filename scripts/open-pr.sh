@@ -4,12 +4,17 @@
 # 성공 시 PR URL 한 줄을 출력한다.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/ci-env.sh
+source "$SCRIPT_DIR/ci-env.sh"
+
 usage() {
   cat >&2 <<'EOF'
 usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <branch>] [--ready]
          --ready: draft가 아닌 PR을 연다 — 무인 autofix의 러너 실행은 이것으로 열어 러너 merge 노드(draft는 병합하지 않음)가 병합할 수 있게 한다
        open-pr.sh --check     # push 전에 PR을 열 수 있는지(원격 종류·인증·접근)만 확인
-       open-pr.sh --status <PR URL>   # {state:open|merged|closed, merged_at, merge_commit, activity} — activity는 코멘트·리뷰·승인 수(GitHub는 봇 제외)
+       open-pr.sh --status <PR URL>   # {state:open|merged|closed, merged_at, merge_commit, activity, reviews} — activity는 코멘트·리뷰·승인 수(GitHub는 봇 제외),
+         reviews는 PR 작성자(GitHub는 봇도)를 뺀 사람이 낸 리뷰 수(GitHub에서 리뷰 작성자를 읽지 못하면 null)
        open-pr.sh --decline <PR URL> [--comment <text>]   # PR을 병합 없이 닫는다(GitHub close, Bitbucket decline)
        open-pr.sh --list-open [<저장소 URL>]   # 열린 PR을 {url, head(브랜치 이름)} 한 줄씩. URL이 없으면 현재 저장소 origin
        open-pr.sh --merge <PR URL> --head <sha> [--method squash|merge|default]   # draft를 풀고 head가 같을 때만 병합
@@ -18,20 +23,23 @@ usage: open-pr.sh --title <title> --body-file <file> [--base <branch>] [--head <
        open-pr.sh --update-branch <PR URL>   # 기준 브랜치를 PR 브랜치로 병합해 갱신한다(GitHub만)
          종료 코드: 9 충돌 · 3 지원하지 않는 호스트 · 5 그 밖의 실패
        open-pr.sh --ci-jobs <PR URL>   # head 커밋의 모든 CI 실행(run)의 job을 [{run, name, conclusion}] JSON으로(GitHub만, 그 밖은 3)
+       open-pr.sh --ci-env <PR URL>   # head 커밋의 CI 실패가 실행기 미배정뿐인지 {verdict:env|waiting|code, runs:[<다시 돌릴 run id>]}로(GitHub만, 그 밖은 3)
        open-pr.sh --rerun-failed <PR URL> --run <run id>   # 그 실행의 실패 job만 다시 돌린다(GitHub만, 그 밖은 3)
 env:   Bitbucket은 ATLASSIAN_USER + BITBUCKET_API_TOKEN (Basic Auth)
        HM_OPEN_PR_DRY_RUN=1 이면 요청만 출력하고 보내지 않는다
+       HM_PR_REVIEWERS=<id>,<id>   # 새 PR의 리뷰어. GitHub는 login·org/team, Bitbucket은 {uuid}·account ID. 지정에 실패하면 리뷰어 없이 연다
+       HM_PR_REVIEWERS_RESULT=<file>   # 지정 결과 {status:requested|failed, requested, reason}를 쓸 파일
 EOF
   exit 2
 }
 
 title=""; body_file=""; base=""; head=""; check=0; list=0; list_url=""; status_url=""; decline_url=""; comment=""; merge_url=""; method="default"; draft=true
-update_url=""; ci_jobs_url=""; rerun_url=""; run_id=""
+update_url=""; ci_jobs_url=""; ci_env_url=""; rerun_url=""; run_id=""
 while (( $# > 0 )); do
   case "$1" in
-    --ci-jobs|--rerun-failed|--run)
+    --ci-jobs|--ci-env|--rerun-failed|--run)
       [[ $# -ge 2 && -n "$2" ]] || usage
-      case "$1" in --ci-jobs) ci_jobs_url="$2" ;; --rerun-failed) rerun_url="$2" ;; *) run_id="$2" ;; esac
+      case "$1" in --ci-jobs) ci_jobs_url="$2" ;; --ci-env) ci_env_url="$2" ;; --rerun-failed) rerun_url="$2" ;; *) run_id="$2" ;; esac
       shift 2 ;;
     --check) check=1; shift ;;
     --list-open) list=1; shift; [[ "${1:-}" != https://* ]] || { list_url="$1"; shift; } ;;
@@ -49,7 +57,7 @@ while (( $# > 0 )); do
     *) usage ;;
   esac
 done
-(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" || -n "$ci_jobs_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
+(( check == 1 || list == 1 )) || [[ -n "$status_url" || -n "$decline_url" || -n "$update_url" || -n "$ci_jobs_url" || -n "$ci_env_url" ]] || [[ -n "$merge_url" && -n "$head" ]] \
   || [[ -n "$rerun_url" && -n "$run_id" ]] || [[ -n "$title" && -f "$body_file" ]] || usage
 case "$method" in squash|merge|default) ;; *) usage ;; esac
 [[ -z "$rerun_url" || "$run_id" =~ ^[0-9]+$ ]] || usage
@@ -83,6 +91,23 @@ if [[ -n "$ci_jobs_url" ]]; then
       printf '%s\n' "$out"
       ;;
     *) echo "CI job 조회를 지원하지 않는 PR URL: $ci_jobs_url" >&2; exit 3 ;;
+  esac
+  exit 0
+fi
+# 자동 병합이 불안정 CI 판정보다 먼저 묻는다(#1366). 판정 규칙은 병합 뒤 검증과 같은 ci-env.sh다.
+if [[ -n "$ci_env_url" ]]; then
+  case "$ci_env_url" in
+    https://github.com/*/pull/[0-9]*)
+      if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
+        jq -cn --arg url "$ci_env_url" '{provider:"github",ci_env:$url}'
+        exit 0
+      fi
+      sha="$(gh pr view "$ci_env_url" --json headRefOid -q .headRefOid)" || exit 5
+      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "head 커밋을 읽지 못했습니다" >&2; exit 5; }
+      ci_env_judge . "$sha" "$(gh_slug_of "$ci_env_url")"
+      ci_env_json
+      ;;
+    *) echo "실행기 미배정 판정을 지원하지 않는 PR URL: $ci_env_url" >&2; exit 3 ;;
   esac
   exit 0
 fi
@@ -248,9 +273,22 @@ fi
 if [[ -n "$status_url" ]]; then
   case "$status_url" in
     https://github.com/*/pull/[0-9]*)
-      gh pr view "$status_url" --json state,createdAt,mergedAt,mergeCommit,comments,reviews,headRefOid,headRefName,baseRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup \
-        | jq -c '{state: (.state | ascii_downcase), merged_at: (.mergedAt // null), merge_commit: (.mergeCommit.oid? // null),
+      pr_json="$(gh pr view "$status_url" --json state,author,createdAt,mergedAt,mergeCommit,comments,reviews,headRefOid,headRefName,baseRefName,isDraft,mergeable,mergeStateStatus,statusCheckRollup)"
+      # 리뷰 지연 판정(#1309): 작성자·봇이 낸 것과 아직 내지 않은(PENDING) 리뷰는 세지 않는다.
+      # gh pr view의 리뷰 작성자에는 봇 표시가 없어([bot] 접미사도 빠진다) REST 응답의 user.type으로 가린다.
+      # 읽지 못하면 null(모름)로 두고 나머지 상태는 그대로 낸다.
+      reviews=0
+      if jq -e '(.reviews // []) | length > 0' <<<"$pr_json" >/dev/null; then
+        number="${status_url##*/pull/}"
+        number="${number%%[!0-9]*}"
+        reviews="$(gh api --paginate "repos/$(gh_slug_of "$status_url")/pulls/$number/reviews?per_page=100" 2>/dev/null \
+          | jq -cs --arg me "$(jq -r '.author.login? // ""' <<<"$pr_json")" 'if length == 0 or any(.[]; type != "array") then null
+              else [.[][] | select((.state // "") != "PENDING") | .user // empty | select(.type != "Bot" and .login != $me)] | length end' 2>/dev/null)" \
+          || reviews=null
+      fi
+      jq -c --argjson reviews "$reviews" '{state: (.state | ascii_downcase), merged_at: (.mergedAt // null), merge_commit: (.mergeCommit.oid? // null),
             activity: ([(.comments // [])[], (.reviews // [])[] | .author.login? // "" | select(test("\\[bot\\]$|^github-actions$") | not)] | length),
+            reviews: $reviews,
             head: (.headRefOid // null), head_ref: (.headRefName // null), base: (.baseRefName // null), draft: (.isDraft // false), created: ((.createdAt // "")[0:19]),
             mergeable: ((.mergeable // "UNKNOWN") | ascii_downcase),
             # 브랜치 보호가 최신 브랜치를 요구하는데 기준 브랜치에 뒤처졌다 — 자동 병합이 --update-branch로 갱신한다.
@@ -262,7 +300,7 @@ if [[ -n "$status_url" ]]; then
                   or ((.state // "") | test("^(FAILURE|ERROR)$"))) then "failure"
                 elif any($c[]; ((.status // "COMPLETED") != "COMPLETED") or ((.state // "") | test("^(PENDING|EXPECTED)$"))) then "pending"
                 elif $ms == "BLOCKED" then "pending"
-                else "success" end)}'
+                else "success" end)}' <<<"$pr_json"
       ;;
     https://bitbucket.org/*/*/pull-requests/[0-9]*)
       [[ -n "${ATLASSIAN_USER:-}" && -n "${BITBUCKET_API_TOKEN:-}" ]] || { echo "Bitbucket 조회에는 ATLASSIAN_USER와 BITBUCKET_API_TOKEN이 필요합니다" >&2; exit 4; }
@@ -294,6 +332,8 @@ if [[ -n "$status_url" ]]; then
       jq -c --argjson ci "$ci_json" '{state: (if .state == "MERGED" then "merged" elif .state == "OPEN" then "open" else "closed" end),
         merged_at: (if .state == "MERGED" then .updated_on else null end), merge_commit: (.merge_commit.hash? // null),
         activity: ((.comment_count // 0) + ([.participants[]? | select(.approved == true or (.state // null) != null)] | length)),
+        reviews: ((.author // {}) as $me | [.participants[]? | select((.approved == true) or (.state // null) != null or (.participated_on // null) != null)
+          | (.user // {}) as $u | select((($u.uuid // null) != null and $u.uuid == $me.uuid) or (($u.account_id // null) != null and $u.account_id == $me.account_id) | not)] | length),
         head: (.source.commit.hash // null), head_ref: (.source.branch.name // null), base: (.destination.branch.name // null), draft: (.draft // false), mergeable: "unknown", behind: false,
         created: ((.created_on // "")[0:19]),
         ci: (($ci.values // []) as $c
@@ -376,22 +416,66 @@ if (( check == 1 )); then
   exit 0
 fi
 
+# 리뷰어(#1309): 지정에 문제가 있어도 PR은 연다. 형식이 틀린 항목(-로 시작 등)은 명령 인자로 가지 않게 뺀다.
+reviewers=() rejected=""
+while IFS= read -r reviewer; do
+  [[ -n "$reviewer" ]] || continue
+  if [[ "$reviewer" =~ ^[A-Za-z0-9._:/@{}][A-Za-z0-9._:/@{}-]*$ ]]; then reviewers+=("$reviewer"); else rejected+="${rejected:+, }$reviewer"; fi
+done <<<"$(printf '%s' "${HM_PR_REVIEWERS:-}" | tr ',' '\n')"
+[[ -z "$rejected" ]] || rejected="형식이 맞지 않아 뺀 리뷰어: $rejected"
+reviewers_json="$(jq -cn '$ARGS.positional' --args -- ${reviewers[@]+"${reviewers[@]}"})"
+
+reviewer_result() { # $1=requested|failed $2=이유 — 결과 파일을 쓰지 못해도 PR 생성은 성공이다
+  local why="${2:-}" token="${BITBUCKET_API_TOKEN:-}"
+  [[ -n "${HM_PR_REVIEWERS:-}" && -n "${HM_PR_REVIEWERS_RESULT:-}" ]] || return 0
+  (( ${#token} < 8 )) || why="${why//"$token"/***}"
+  { printf '%s' "$why" | jq -Rsc -L "$SCRIPT_DIR" --arg s "$1" --argjson r "$reviewers_json" 'include "redact";
+      {status:$s, requested:(if $s == "requested" then $r else [] end),
+       reason:(gsub("\\s+"; " ") | gsub("^ | $"; "") | redact_path("") | redact | .[0:200] | if . == "" then null else . end)}' \
+      >"$HM_PR_REVIEWERS_RESULT"; } 2>/dev/null || true
+}
+
 case "$host" in
   github.com)
     if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
-      jq -cn --arg slug "$slug" --arg base "$base" --arg head "$head" --arg title "$title" \
-        --argjson draft "$draft" '{provider:"github",slug:$slug,base:$base,head:$head,title:$title,draft:$draft}'
+      jq -cn --arg slug "$slug" --arg base "$base" --arg head "$head" --arg title "$title" --argjson draft "$draft" --argjson r "$reviewers_json" \
+        '{provider:"github",slug:$slug,base:$base,head:$head,title:$title,draft:$draft} + (if $r == [] then {} else {reviewers:$r} end)'
       exit 0
     fi
-    draft_flag=()
-    [[ "$draft" != true ]] || draft_flag=(--draft)
-    gh pr create ${draft_flag[@]+"${draft_flag[@]}"} --base "$base" --head "$head" --title "$title" --body-file "$body_file"
+    create=(gh pr create)
+    [[ "$draft" != true ]] || create+=(--draft)
+    create+=(--base "$base" --head "$head" --title "$title" --body-file "$body_file")
+    if (( ${#reviewers[@]} == 0 )); then
+      "${create[@]}"
+      reviewer_result failed "$rejected"
+      exit 0
+    fi
+    # gh는 PR을 만든 뒤 리뷰어 지정만 실패해도 exit 1일 수 있다. 만들어진 PR을 먼저 찾고, 없을 때만 리뷰어 없이 한 번 더 만든다.
+    err_file="$(mktemp "${TMPDIR:-/tmp}/hm-open-pr.XXXXXX")"
+    trap 'rm -f "$err_file"' EXIT
+    rc=0
+    out="$("${create[@]}" --reviewer "$(IFS=,; printf '%s' "${reviewers[*]}")" 2>"$err_file")" || rc=$?
+    url="$(grep -Eo 'https://[^[:space:]]+/pull/[0-9]+' <<<"$out" | tail -n 1 || true)"
+    if (( rc == 0 )); then
+      reviewer_result requested "$rejected"
+      printf '%s\n' "${url:-$out}"
+      exit 0
+    fi
+    # 같은 이름의 fork 브랜치나 다른 기준 브랜치의 PR은 이번에 만든 PR이 아니다.
+    [[ -n "$url" ]] || url="$(gh pr list --repo "$slug" --head "$head" --state open --json url,isCrossRepository,baseRefName 2>/dev/null \
+      | jq -r --arg b "$base" '[.[]? | select(.isCrossRepository != true and .baseRefName == $b) | .url] | first // empty' 2>/dev/null || true)"
+    [[ -n "$url" ]] || url="$("${create[@]}")"
+    reviewer_result failed "$(cat "$err_file")${rejected:+ · $rejected}"
+    printf '%s\n' "$url"
     ;;
   bitbucket.org)
     payload="$(jq -cn --arg title "$title" --rawfile body "$body_file" --arg base "$base" --arg head "$head" --argjson draft "$draft" '{
       title:$title, description:$body, draft:$draft,
       source:{branch:{name:$head}}, destination:{branch:{name:$base}}
     }')"
+    plain="$payload"
+    (( ${#reviewers[@]} == 0 )) || payload="$(jq -c --argjson r "$reviewers_json" \
+      '. + {reviewers: ($r | map(if startswith("{") then {uuid:.} else {account_id:.} end))}' <<<"$plain")"
     if [[ "${HM_OPEN_PR_DRY_RUN:-0}" == "1" ]]; then
       jq -c --arg slug "$slug" '{provider:"bitbucket",slug:$slug} + .' <<<"$payload"
       exit 0
@@ -400,14 +484,27 @@ case "$host" in
       echo "Bitbucket PR에는 ATLASSIAN_USER와 BITBUCKET_API_TOKEN이 필요합니다" >&2
       exit 4
     fi
-    response="$(bb_curl -X POST -H 'Content-Type: application/json' --data "$payload" \
-      "https://api.bitbucket.org/2.0/repositories/$slug/pullrequests")"
-    status="${response##*$'\n'}"
-    body="${response%$'\n'*}"
+    bb_create() { # $1=payload → status·body
+      response="$(bb_curl -X POST -H 'Content-Type: application/json' --data "$1" \
+        "https://api.bitbucket.org/2.0/repositories/$slug/pullrequests")"
+      status="${response##*$'\n'}"
+      body="${response%$'\n'*}"
+    }
+    bb_create "$payload"
+    outcome=requested why="$rejected"
+    # 거절된 요청(4xx)만 리뷰어 없이 다시 보낸다. 5xx·연결 실패는 PR이 이미 만들어졌을 수 있고, 401·429는 리뷰어 문제가 아니다.
+    if (( ${#reviewers[@]} == 0 )); then
+      outcome=failed
+    elif [[ "$status" == 4* && "$status" != 401 && "$status" != 429 ]]; then
+      outcome=failed
+      why="HTTP $status: $(jq -r '[(.error.message? // empty), (.error.fields? // empty | tojson)] | join(" ")' <<<"$body" 2>/dev/null || true)${rejected:+ · $rejected}"
+      bb_create "$plain"
+    fi
     if [[ "$status" != 2* ]]; then
       echo "Bitbucket PR 생성 실패 (HTTP $status): $(jq -r '.error.message // .' <<<"$body" 2>/dev/null | head -c 300)" >&2
       exit 5
     fi
+    reviewer_result "$outcome" "$why"
     jq -r '.links.html.href' <<<"$body"
     ;;
   *)

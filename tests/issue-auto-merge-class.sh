@@ -91,4 +91,41 @@ for IA_CASE in 'independent_review_error:usage_limit|사용량 한도 대기 상
 done
 pass "IAC-3 a usage-limit wait that ran out says so; other review errors keep their hint"
 
+# IAC-4(#1291) CI가 없어 넘어온 PR(no_ci)은 분류 other를 유지하고, 안내에 수동 병합과 require_ci 설정 방법을 적는다.
+IA_N=$((IA_N + 1))
+ia_reset; ia_gate_conf
+ia_issue "$IA_N" alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "merge-queued" "$(ia_rec "$IA_N" .status)" "the PR is queued before the sweep hands it over"
+ia_am_skipped no_ci
+ia run >/dev/null 2>&1
+full="$(cat "$IA_STUB/comments-full.log")"
+assert_eq "needs-review|other" "$(ia_rec "$IA_N" '| "\(.status)|\(.merge_gate_class)"')" "no_ci keeps the other class"
+assert_contains "$full" "자동 병합 조건 미충족: no_ci" "the comment keeps the no_ci reason"
+assert_contains "$full" "수동으로 병합" "the no_ci hint offers a manual merge"
+assert_contains "$full" "HM_AUTO_MERGE_REQUIRE_CI=0" "the no_ci hint names the user setting"
+assert_contains "$full" "auto_merge.require_ci: false" "the no_ci hint names the manifest setting"
+assert_contains "$full" "한쪽이라도 true면" "the no_ci hint says either side can require CI"
+pass "IAC-4 a PR without CI is handed over with the require_ci guidance"
+
+# IAC-5(#1366) 실행기 미배정 재실행 상한을 써서 넘어온 PR은 코드 실패(ci_failed)가 아니라 runner_unassigned이고, 안내에 횟수와 상한 키를 적는다.
+IA_N=$((IA_N + 1))
+ia_reset; ia_gate_conf
+ia_issue "$IA_N" alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_eq "merge-queued" "$(ia_rec "$IA_N" .status)" "the PR is queued before the runner hand-over"
+mkdir -p "$IA_DATA/harvest-auto"
+jq -cn --arg pr "$IA_PR" '{at:"2026-12-01T00:00:00Z", event:"auto_merge_skipped", project:"acme", scope:"issue", artifact:$pr,
+  reason:"ci_env_unassigned:rerun_limit", ci_env_reruns:2}' >>"$IA_DATA/harvest-auto/runs.jsonl"
+ia run >/dev/null 2>&1
+full="$(cat "$IA_STUB/comments-full.log")"
+assert_eq "needs-review|runner_unassigned" "$(ia_rec "$IA_N" '| "\(.status)|\(.merge_gate_class)"')" "an unassigned runner hand-over is classed runner_unassigned"
+assert_contains "$full" "자동 병합 조건 미충족: ci_env_unassigned:rerun_limit" "the comment keeps the rerun_limit reason"
+assert_contains "$full" "원인 분류: runner_unassigned — 사람이 볼 것: " "the comment classifies the runner hand-over"
+assert_contains "$full" "실행기 미배정" "the hint says no runner was assigned"
+assert_contains "$full" "2회" "the hint says how many reruns ran"
+assert_contains "$full" "HM_ISSUE_AUTO_CI_ENV_RERUN_MAX" "the hint names the limit setting"
+assert_contains "$(grep '"event":"merge_gate_skipped"' "$IA_DATA/issue-auto/runs.jsonl" | tail -n 1)" '"merge_gate_class":"runner_unassigned"' "merge_gate_skipped logs runner_unassigned"
+pass "IAC-5 an unassigned runner past the rerun limit is handed over with its own class"
+
 finish_tests

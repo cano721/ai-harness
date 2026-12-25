@@ -71,6 +71,7 @@ issue_repo() { # scenario [source] → pr-only 저장소와 이슈 소스 설정
 }
 runs_of_repo() { find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json 2>/dev/null | wc -l | tr -d ' '; }
 approve_and_resume() { say_in_claude "승인"; issue_driver resume; }
+pr_title() { sed -n 's/^gh pr create .*--title \(.*\) --body-file .*/\1/p' "$FAKE_LOG"; } # 가짜 gh가 받은 pr create --title
 
 # A1·A2·B2: 번호로 시작하면 이슈 제목·URL·#N·수용 기준·본문을 담은 요청문으로 런을 시작하고, 본문은 데이터 구분 블록 안에만 있다.
 # 라벨 없는 이슈는 feature로 간다.
@@ -249,7 +250,9 @@ issue_repo is_jira_done jira
 issue_driver start --runtime codex --workflow feature --issue ACME-7
 approve_and_resume
 assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "the Jira issue run reaches done ($DRIVER_OUT)"
-assert_contains "$(<"$FAKE_LOG.publish.prompt")" "ACME-7" "publish is told to reference the Jira key"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "put ACME-7 in title, body, and commit_message, and use ACME-7 in branch" "publish is told to reference the Jira key"
+assert_eq "feat: ACME-7 add feature" "$(pr_title)" "a Jira issue run's PR title keeps the key (#1310)"
+assert_eq false "$(run_state .issue.reference_missing)" "a Jira issue run still checks the commits for the key (#1310)"
 assert_contains "$(cat "$IS_HTTP_LOG")" "POST https://acme.atlassian.net/rest/api/3/issue/ACME-7/remotelink" "the PR is linked on the Jira issue"
 [[ -f "$FAKE_LOG.pr-body" ]] || fail "the Jira run writes a PR body"
 assert_eq "$(jq -r '.body' "$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")/publish.out" | head -n 1)" "$(head -n 1 "$FAKE_LOG.pr-body")" "a Jira run's PR body starts with the model body"
@@ -297,12 +300,15 @@ issue_repo is_acc_ok
 IS_GH_ISSUE="$IS_FIX/gh-issue-multi.json" issue_driver start --runtime codex --issue 42
 approve_and_resume
 assert_eq "0:done:0" "$DRIVER_RC:$(run_state .status):$(run_state '.brief_rewrites // 0')" "a brief with a verbatim row per criterion is not rewritten and ends done ($DRIVER_OUT)"
+assert_eq "feat: add feature (#42)" "$(pr_title)" "a GitHub issue run's PR title keeps the (#N) suffix (#1310)"
+assert_contains "$(<"$FAKE_LOG.publish.prompt")" "end commit_message's subject line and title with \"(#42)\"" "the GitHub publish instruction is unchanged (#1310)"
 IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
 IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
 assert_eq 3 "$(grep -c -- '— 충족' <<<"$IS_COMMENT")" "all three multi-sentence criteria are met"
 assert_eq 0 "$(grep -c -- '— 미충족' <<<"$IS_COMMENT" || true)" "no criterion is unmet"
 IS_LEFT="${IS_COMMENT#*남은 항목}"
 assert_contains "$IS_LEFT" "- 없음" "the remaining section is empty"
+[[ "$IS_COMMENT" != *"병합 후 확인"* ]] || fail "no post-merge section without marked criteria (#1337)"
 pass "issue run with verbatim acceptance rows: every criterion is met and nothing remains (#828)"
 
 # 수용 기준 원문 대응(#828) B-fix: 문장마다 쪼갠 Brief는 승인 전에 거부되고, 누락 기준을 원문으로 담은 피드백으로 다시 쓰게 한다.
@@ -482,5 +488,28 @@ assert_contains "$(skill_rules_section issue)" "story-sync" "the issue rules app
 assert_contains "$(skill_rules_section issue)" "manifest가 없는" "issue handles a planning repository without a manifest"
 assert_contains "$(skill_rules_section issue)" "사용자 확인 뒤" "issue runs repository scripts only after confirmation"
 pass "issue story-sync reads the planning repository's rule document with a fixed priority and limits (#1224)"
+
+# PM-9(#1337): 병합 후 표시가 있는 기준은 결과 코멘트에서 충족·미충족과 구별되고, 별도 절에 목록으로 남으며 남은 항목에는 없다.
+issue_repo is_post_merge
+jq '.body = "주문을 내보낸다.\n\n## 수용 기준\n\n- [ ] 내보낸다\n- [ ] 문서를 고친다\n- [ ] (병합 후) 1주 뒤 오류율을 확인한다\n- [ ] (post-merge) 대시보드를 본다\n"' "$IS_FIX/gh-issue-runner.json" >"$TEST_TMP/gh-issue-post-merge.json"
+export FAKE_BRIEF_EXTRA='{"acceptance_map":[{"criterion":"내보낸다","covered_by":"A1","out_of_scope_reason":""},{"criterion":"문서를 고친다","covered_by":"","out_of_scope_reason":"병합 후 확인"},{"criterion":"(병합 후) 1주 뒤 오류율을 확인한다","covered_by":"","out_of_scope_reason":"병합 뒤"},{"criterion":"(post-merge) 대시보드를 본다","covered_by":"B1","out_of_scope_reason":""}]}'
+IS_GH_ISSUE="$TEST_TMP/gh-issue-post-merge.json" issue_driver start --runtime codex --issue 42
+IS_GH_ISSUE="$TEST_TMP/gh-issue-post-merge.json" approve_and_resume
+unset FAKE_BRIEF_EXTRA
+assert_eq "0:done" "$DRIVER_RC:$(run_state .status)" "PM-9 the run reaches done ($DRIVER_OUT)"
+IS_RUN_DIR="$(dirname "$(find "$DRIVER_TMP/runs" -path "*/$(basename "$DRIVER_REPO")-*/*" -name state.json | head -n 1)")"
+IS_COMMENT="$(<"$IS_RUN_DIR/issue-comment.md")"
+IS_TABLE="${IS_COMMENT#*### 수용 기준 대조}"; IS_TABLE="${IS_TABLE%%###*}"
+assert_contains "$IS_TABLE" "- 내보낸다 — 충족: A1" "PM-9 the covered criterion is met"
+assert_contains "$IS_TABLE" "- 문서를 고친다 — 미충족: 범위 밖: 병합 후 확인" "PM-9 a brief-only post-merge note stays unmet"
+assert_contains "$IS_TABLE" "- (병합 후) 1주 뒤 오류율을 확인한다 — 병합 후 확인: " "PM-9 a marked criterion has its own state"
+assert_contains "$IS_TABLE" "- (post-merge) 대시보드를 본다 — 병합 후 확인: " "PM-9 covered_by does not make a marked criterion met"
+IS_LEFT="${IS_COMMENT#*### 남은 항목}"; IS_LEFT="${IS_LEFT%%###*}"
+assert_eq $'\n\n- 문서를 고친다\n\n' "$IS_LEFT" "PM-9 the remaining section lists only the unmet criterion"
+assert_contains "$IS_COMMENT" "### 병합 후 확인 항목" "PM-9 the post-merge section"
+IS_POST="${IS_COMMENT#*### 병합 후 확인 항목}"
+assert_contains "$IS_POST" $'- (병합 후) 1주 뒤 오류율을 확인한다\n- (post-merge) 대시보드를 본다' "PM-9 the section lists the marked criteria"
+[[ "$IS_POST" != *"내보낸다"* && "$IS_POST" != *"문서를"* ]] || fail "PM-9 only marked criteria are in the post-merge section"
+pass "issue run comments post-merge criteria apart from met and unmet (#1337)"
 
 finish_tests

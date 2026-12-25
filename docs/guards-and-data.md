@@ -53,6 +53,18 @@
 - 끄기: `HM_QA_CLOSE_GUARD=0`을 [설정](configuration.md#configuration)하거나 환경변수로 줍니다
 - 한계: Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다. Bash 명령만 보므로 MCP·웹 UI로 하는 완료 전환과 `issue-source.sh`가 모르는 트래커(Linear 등), `gh pr merge`의 `Closes #N`으로 이슈가 닫히는 경우는 보지 않습니다
 
+<a id="workflow-hint"></a>
+
+## 워크플로 안내
+
+슬래시 명령을 몰라도 "고쳐줘", "추가해줘" 같은 말로 시작한 코드 변경이 저장소 워크플로를 타게 합니다. Claude Code의 `UserPromptSubmit` hook(`scripts/workflow-hint.sh`)이 요청마다 짧은 안내를 모델에게만 붙입니다. 사용자 입력을 막거나 바꾸지 않습니다. 기본으로 켜져 있습니다.
+
+- 하네스 저장소(현재 위치에서 위로 올라가 `.ai-harness/harness.json`이 있는 폴더): 코드를 바꾸는 요청이면 맞는 워크플로를 Skill로 먼저 부르라고 안내합니다. `.claude/commands/`에 실제로 있는 `implement-feature`·`fix-bug`만 적습니다. 질문·조사, 한두 줄 문구 수정, 이미 진행 중인 워크플로는 빼라고 함께 적습니다. 세션을 이 저장소 밖에서 시작했으면(상위 폴더에서 `cd`나 `/cd`로 들어온 경우) 명령이 로드되지 않았을 수 있으므로, 명령이 없을 때 인계 절차나 `/cd <저장소>`·새 세션으로 옮기는 방법도 알립니다
+- 상위 폴더(바로 아래 폴더에 진입점이 있는 하네스 저장소가 하나라도 있음): 그 저장소의 명령이 보이지 않으므로, 그 폴더 `AGENTS.md`의 인계 절차를 따르거나 `/cd <저장소>`·새 세션으로 옮겨 시작하도록 안내합니다
+- 붙이지 않음: `/`로 시작한 입력, 작업 알림처럼 `<`로 시작한 입력, 러너·무인 세션(`AI_HARNESS_HEADLESS=1`·`HM_INTERNAL_SESSION=1`), 진입점이 없는 저장소, 하네스와 무관한 폴더, 판정할 수 없는 입력
+- 끄기: `HM_WORKFLOW_HINT=0`을 [설정](configuration.md#configuration)합니다. 환경변수로도 끌 수 있지만, 설정 파일에 같은 항목이 있으면 설정 파일 값이 우선합니다
+- 한계: 안내일 뿐 강제가 아니라서 모델이 따르지 않을 수 있습니다. Claude Code의 플러그인 hook이라 Codex 세션에는 적용되지 않습니다. 두 단계 이상 아래에 있는 저장소는 찾지 않습니다
+
 <a id="data-retention"></a>
 
 ## 수집 데이터와 보관

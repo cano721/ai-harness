@@ -107,7 +107,7 @@ assert_eq "false" "$(run_state 'has("ux_writing")')" "no ux_writing state withou
 case "$(<"$FAKE_LOG.review.prompt")" in *"$UXW_RULE"*|*"ux-writing"*) fail "a review prompt without rules is unchanged" ;; esac
 case "$(<"$(uxw_run_file pr-body.md)")" in *"UX 라이팅"*) fail "a PR body without rules has no UX writing section" ;; esac
 case "$(<"$FAKE_LOG.publish.prompt")" in *"UX 라이팅"*) fail "a publish prompt without rules is unchanged" ;; esac
-assert_eq '["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns"]' "$(jq -c .required "$(uxw_run_file review-schema.json)")" "the review schema is unchanged"
+assert_eq '["summary","blocking_findings","non_blocking_findings","needs_user_decision","unproven_concerns","attempts"]' "$(jq -c .required "$(uxw_run_file review-schema.json)")" "the review schema is unchanged"
 assert_contains "$(<"$(uxw_run_file progress.log)")" "ux-writing: no UX writing rules" "the runner logs that the check was skipped"
 pass "AC4: a repository without UX writing rules keeps the review and PR body unchanged"
 

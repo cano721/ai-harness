@@ -438,4 +438,131 @@ assert_eq "0|none" "$rc|$(jq -c --arg k "acme#190" '.merging[] | select(.key == 
 assert_eq "merge-queued" "$(ia_rec 190 .status)" "the record stays merge-queued with an unreadable queue file"
 pass "IA-W status shows the usage-limit wait of a merge-queued PR"
 
+# PM-6·7(#1337). 병합 후 분류는 이슈 원문 맨 앞의 표시만 본다. Brief가 무엇을 적어도 바뀌지 않는다. 넘긴 값은 실제 auto-merge.sh check로도 본다.
+ia_pm_run() { # $1=번호 $2=acceptance(JSON) $3=map(JSON) [$4=runner status] → PM_ACC(--acceptance 값)
+  ia_reset
+  ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+  ia_mode "$(jq -cn --arg pr "$IA_PR" --arg st "${4:-done}" --argjson acc "$2" --argjson m "$3" '{exit:0, status:$st, pr:$pr, acceptance:$acc, map:$m}')"
+  ia_issue "$1" alice "" "$ACC"
+  ia run >/dev/null 2>&1
+  PM_ACC="$(sed -n 's/.*--acceptance \({.*}\).*/\1/p' "$IA_STUB/am.log")"
+}
+ia_pm_flags() { jq -r '[.criteria[] | "\(.met):\(.post_merge)"] | join(",")' <<<"$PM_ACC"; }
+ia_pm_check() { # 실제 check_issue. base와 head가 같으므로 수용 기준을 지나면 empty_diff다
+  "$ROOT/scripts/auto-merge.sh" check --scope issue --repo "$IA_REPO" --base HEAD --head "$(git -C "$IA_REPO" rev-parse HEAD)" --acceptance "$PM_ACC" || true
+}
+PM_CRIT='["동작한다","(병합 후) 1주 뒤 오류율을 확인한다","  (Post-Merge)   대시보드를 본다"]'
+ia_pm_run 210 "$PM_CRIT" '[{"criterion":"동작한다","covered_by":"AM-I1"},{"criterion":"(병합 후) 1주 뒤 오류율을 확인한다","covered_by":"","out_of_scope_reason":"병합 뒤"},{"criterion":"(Post-Merge) 대시보드를 본다","covered_by":"X"}]'
+assert_eq "true:false,false:true,false:true" "$(ia_pm_flags)" "PM-6 both markers make a post-merge criterion, even with covered_by"
+assert_eq "empty_diff" "$(ia_pm_check)" "PM-6 the real check passes the acceptance conditions"
+ia_pm_run 211 "$PM_CRIT" '[]' failed
+assert_eq "false:false,false:true,false:true" "$(ia_pm_flags)" "PM-6 the run status does not change the classification"
+assert_eq "acceptance_run_failed" "$(ia_pm_check)" "PM-6 an unfinished run is still refused"
+ia_pm_run 212 '["동작한다","1주 뒤 확인한다","오류율 (병합 후) 확인","(병합 후 1주) 확인","병합 후 확인","post-merge 확인"]' \
+  '[{"criterion":"동작한다","covered_by":"AM-I1"},{"criterion":"1주 뒤 확인한다","covered_by":"","out_of_scope_reason":"(병합 후) 병합 후 확인"},{"criterion":"(병합 후) 1주 뒤 확인한다","covered_by":"(병합 후)"}]'
+assert_eq "true:false,false:false,false:false,false:false,false:false,false:false" "$(ia_pm_flags)" "PM-7 the brief and near-miss spellings cannot mark a criterion"
+assert_eq "acceptance_unmet:5" "$(ia_pm_check)" "PM-7 unmarked criteria still block"
+pass "issue-auto reads the post-merge marker from the issue text only (#1337)"
+
+# PM-8(#1337). 병합 뒤 검증 코멘트(통과·실패)에 병합 후 확인 항목을 목록으로 남긴다. clone·실행 폴더가 없어도 기록에서 읽는다.
+PM_MAP='[{"criterion":"동작한다","covered_by":"AM-I1"}]'
+PM_MC="abcdef1234567890abcdef1234567890abcdef12"
+ia_pm_verify() { # $1=번호 $2=acceptance $3=CI 결론 → PM_FULL(검증 코멘트)
+  ia_pm_run "$1" "$2" "$PM_MAP"
+  assert_eq merge-queued "$(ia_rec "$1" .status)" "PM-8 issue $1 is merge-queued"
+  rm -rf "$IA_STUB/runs"
+  ia_conf 'HM_ISSUE_ACTION_REPOS=acme=merge' "HM_AUTO_MERGE_CMD=\"$IA_STUB/auto-merge\"" 'HM_ISSUE_AUTO_MERGE=1' 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0'
+  ia_am_record auto_merged "" "$PM_MC"
+  printf '[{"status":"completed","conclusion":"%s"}]\n' "$3" >"$IA_STUB/ci-runs.json"
+  ia run >/dev/null 2>&1
+  PM_FULL="$(cat "$IA_STUB/comments-full.log")"
+}
+PM_WANT=$'- (병합 후) 1주 뒤 오류율을 확인한다\n- (Post-Merge) 대시보드를 본다'
+ia_pm_verify 213 "$PM_CRIT" success
+assert_contains "$PM_FULL" "병합 뒤 검증 통과" "PM-8 the pass comment"
+assert_contains "$PM_FULL" "### 병합 후 확인 항목" "PM-8 the pass comment has the post-merge section"
+assert_contains "$PM_FULL" "아직 확인하지 않았습니다" "PM-8 the section says the items are unchecked"
+assert_contains "$PM_FULL" "$PM_WANT" "PM-8 the pass comment lists the marked criteria"
+[[ "$PM_FULL" != *"- 동작한다"* ]] || fail "PM-8 a met criterion is not in the post-merge list"
+assert_eq '["harness:done"]|1' "$(ia_labels 213)|$(grep -c '^issue close 213 ' "$IA_STUB/gh.log" || true)" "PM-8 the issue is still closed after verification"
+ia_pm_verify 214 "$PM_CRIT" failure
+assert_contains "$PM_FULL" "병합 뒤 검증 실패" "PM-8 the failure comment"
+assert_contains "$PM_FULL" "### 병합 후 확인 항목" "PM-8 the failure comment has the post-merge section"
+assert_contains "$PM_FULL" "$PM_WANT" "PM-8 the failure comment lists the marked criteria"
+ia_pm_verify 215 '["동작한다"]' success
+assert_contains "$PM_FULL" "병합 뒤 검증 통과" "PM-8 the pass comment without post-merge criteria"
+[[ "$PM_FULL" != *"병합 후 확인 항목"* ]] || fail "PM-8 no section without post-merge criteria"
+# 같은 이슈를 다시 관문에 넣으면 이전 런의 목록을 덮어쓴다.
+ia_pm_run 216 "$PM_CRIT" "$PM_MAP"
+assert_eq 2 "$(ia_rec 216 '.post_merge_criteria | length')" "PM-8 the record keeps the marked criteria"
+ia_mode "$(jq -cn --arg pr "$IA_PR" --argjson m "$PM_MAP" '{exit:0, status:"done", pr:$pr, acceptance:["동작한다"], map:$m}')"
+state_tmp="$(jq '.issues["acme#216"].status = "queued"' "$IA_DATA/issue-auto/state.json")"
+printf '%s\n' "$state_tmp" >"$IA_DATA/issue-auto/state.json"
+ia run >/dev/null 2>&1
+assert_eq "2|0" "$(ia_starts)|$(ia_rec 216 '.post_merge_criteria | length')" "PM-8 the next gate call overwrites the list"
+# 모두 병합 후라 관문이 거부하면 사람이 볼 안내가 있다.
+ia_reset
+ia_gate_conf 'HM_ISSUE_AUTO_MERGE=1'
+ia_mode "$IA_MODE_OK"
+echo 'auto_merge_skipped acceptance_all_post_merge' >"$IA_STUB/am-reply"
+ia_issue 217 alice "" "$ACC"
+ia run >/dev/null 2>&1
+assert_contains "$(cat "$IA_STUB/comments-full.log")" "원인 분류: other — 사람이 볼 것: 모든 수용 기준에 병합 후 표시가 있어" "the refusal explains that every criterion is post-merge"
+pass "issue-auto lists post-merge criteria in the verification comment (#1337)"
+
+# PM-10(#1337). 두 스크립트의 표시 규칙은 같은 한 줄이다.
+PM_DEF_Q="$(grep 'def post_merge:' "$ROOT/scripts/issue-auto.sh" || true)"
+PM_DEF_D="$(grep 'def post_merge:' "$ROOT/templates/workflow-driver/workflow-driver.sh" || true)"
+assert_eq 1 "$(grep -c 'def post_merge:' <<<"$PM_DEF_Q" || true)" "PM-10 issue-auto.sh defines post_merge once"
+assert_eq "$PM_DEF_Q" "$PM_DEF_D" "PM-10 both scripts share the same post_merge rule"
+pass "issue-auto and the driver share one post-merge rule (#1337)"
+
+# 동기화 경쟁(#1335): 병합 쪽 기록(#501)을 sync 도중 다른 쪽이 done으로 끝낸다. $1=기록 JSON
+ia_race_merge() {
+  ia_reset
+  ia_race_front
+  ia_issue 501 alice harness:done "$ACC"
+  ia_race_record 501 "$1"
+}
+IA_RACE_QUEUED="$(jq -cn --arg pr "$IA_RACE_PR" '{status:"merge-queued", pr:$pr}')"
+IA_RACE_VERIFYING="$(jq -cn --arg pr "$IA_RACE_PR" --arg mc "$IA_RACE_MC" --argjson e "$(date +%s)" \
+  '{status:"verifying", pr:$pr, merge_commit:$mc, merged_epoch:$e, post_merge:{}}')"
+
+# B1(#1335) 목록에서는 merge-queued였지만 이미 done인 기록을 auto_merged 기록으로 verifying에 되돌리지 않는다.
+ia_race_merge "$IA_RACE_QUEUED"
+ia_am_record auto_merged "" "$IA_RACE_MC"
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "B1 merge-queued to done during sync"
+assert_eq 0 "$(ia_ev_count auto_merged)" "B1 auto_merged is not logged again"
+pass "issue-auto sync does not move a finished record back to verifying"
+
+# (#1335) 같은 경쟁에서 관문 탈락 판정(gate_to_review)도 done을 needs-review로 덮지 않는다.
+ia_race_merge "$IA_RACE_QUEUED"
+ia_am_record auto_merge_skipped human_activity
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "gate verdict after done"
+pass "issue-auto sync does not send a finished record to review on a stale gate verdict"
+
+# C1(#1335) 목록에서는 verifying이었지만 이미 done인 기록은 다시 검증 완료 처리(코멘트·닫기·이벤트)하지 않는다.
+ia_race_merge "$IA_RACE_VERIFYING"
+ia_race_hook "$IA_RACE_FRONT" 501 "$(ia_race_done)"
+ia sync >/dev/null 2>&1
+ia_race_unchanged 501 "done" '["harness:done"]' "C1 verifying to done during sync"
+pass "issue-auto sync does not verify a record that finished after the list was read"
+
+# (#1335) 병합 커밋 CI를 묻는 동안 done이 되면, 통과 판정도 실패 판정도 그 기록에 쓰지 않는다.
+for IA_RACE_CI in success failure; do
+  ia_reset
+  ia_gate_conf 'HM_ISSUE_AUTO_TARGET_CI_RERUN_MAX=0'
+  ia_issue 501 alice harness:done "$ACC"
+  ia_race_record 501 "$IA_RACE_VERIFYING"
+  printf '[{"status":"completed","conclusion":"%s"}]\n' "$IA_RACE_CI" >"$IA_STUB/ci-runs.json"
+  ia_race_hook 'run list --commit *' 501 "$(ia_race_done)"
+  ia sync >/dev/null 2>&1
+  ia_race_unchanged 501 "done" '["harness:done"]' "done during the CI query ($IA_RACE_CI verdict)"
+done
+pass "issue-auto sync keeps a record that finished while target CI was read"
+
 finish_tests

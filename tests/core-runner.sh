@@ -250,21 +250,21 @@ macos_agg="$(sed -n '/^  test:/,/^  [a-z]/p' "$CI_YML" | sed -nE 's/^    needs:[
 [[ ",$macos_agg," == *",macos,"* ]] || fail "the test job needs macos (needs=[$macos_agg])"
 pass "CI runs the full regression on macOS with system bash 3.2 in part shards (#1029)"
 
-# PR 경량화(#1167): develop 대상 PR에서는 macOS 전체 회귀(macos)를 건너뛰고 macOS 실행기 하나로 /bin/bash 3.2 문법 검사(macos-light)만 돈다.
-# develop·main push와 main 대상 PR(릴리스)은 macos 전체 회귀를 돈다. 두 job의 if는 서로의 반대다.
+# 경량화(#1167, #1371): main 대상이 아닌 PR과 develop push에서는 macOS 전체 회귀(macos)를 건너뛰고 macOS 실행기 하나로 /bin/bash 3.2 문법 검사(macos-light)만 돈다.
+# main 대상 PR(릴리스)과 main push는 macos 전체 회귀를 돈다. 두 job의 if는 서로의 반대다.
 macos_if="$(sed -nE 's/^    if:[[:space:]]*(.*)$/\1/p' <<<"$macos_job")"
-assert_eq "github.event_name != 'pull_request' || github.base_ref == 'main'" "$macos_if" "the macos job runs on push and on pull requests into main"
+assert_eq "github.base_ref == 'main' || github.ref == 'refs/heads/main'" "$macos_if" "the macos job runs only on pull requests into main and pushes to main"
 light_job="$(sed -n '/^  macos-light:/,/^  [a-z]/p' "$CI_YML")"
 [[ -n "$light_job" ]] || fail "test.yml has a macos-light job"
 light_if="$(sed -nE 's/^    if:[[:space:]]*(.*)$/\1/p' <<<"$light_job")"
-assert_eq "github.event_name == 'pull_request' && github.base_ref != 'main'" "$light_if" "the macos-light job runs only on pull requests outside main"
+assert_eq "github.base_ref != 'main' && github.ref != 'refs/heads/main'" "$light_if" "the macos-light job runs on every other pull request and push"
 assert_contains "$light_job" "runs-on: macos-latest" "the macos-light job runs on macos-latest"
 assert_contains "$light_job" "/bin/bash --noprofile --norc" "the macos-light job's step shell is /bin/bash"
 assert_contains "$light_job" 'BASH_VERSINFO' "the macos-light job fails unless bash is 3.x"
 assert_contains "$light_job" '/bin/bash -n scripts/*.sh scripts/board/*.sh tests/*.sh' "the macos-light job checks syntax with the system bash"
 assert_contains "$light_job" "timeout-minutes" "the macos-light job has a timeout"
 [[ "$light_job" != *"tests/run.sh"* ]] || fail "the macos-light job does not run the regression"
-pass "CI runs only a bash 3.2 syntax check on macOS for pull requests outside main (#1167)"
+pass "CI runs only a bash 3.2 syntax check on macOS outside main (#1167, #1371)"
 
 # 집계 job은 macos·macos-light 중 설계상 건너뛴 한쪽만 skipped로 받아들인다: 둘 다 건너뛰거나, 다른 job이 건너뛰거나,
 # 무엇이든 실패·취소면 실패다. (#1167)
@@ -275,8 +275,8 @@ agg_rc() { # $1=RESULTS $2=macos $3=macos-light
   RESULTS="$1" MACOS="$2" MACOS_LIGHT="$3" bash -c "$agg_run" >/dev/null 2>&1 || rc=$?
   printf '%s\n' "$rc"
 }
-assert_eq 0 "$(agg_rc 'success success success skipped success' skipped success)" "a pull request with macos skipped and macos-light passing passes"
-assert_eq 0 "$(agg_rc 'success success success success skipped' success skipped)" "a push with macos passing and macos-light skipped passes"
+assert_eq 0 "$(agg_rc 'success success success skipped success' skipped success)" "a run outside main with macos skipped and macos-light passing passes"
+assert_eq 0 "$(agg_rc 'success success success success skipped' success skipped)" "a run into main with macos passing and macos-light skipped passes"
 [[ "$(agg_rc 'success success success skipped skipped' skipped skipped)" != 0 ]] || fail "both macOS jobs skipped fails"
 [[ "$(agg_rc 'success success success failure skipped' failure skipped)" != 0 ]] || fail "a failing macos job fails"
 [[ "$(agg_rc 'skipped success success success skipped' success skipped)" != 0 ]] || fail "a skipped job other than the macOS pair fails"

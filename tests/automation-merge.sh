@@ -400,7 +400,7 @@ assert_contains "$SETUP_PICK" "\`current\`거나 \`foreign\`" "design question t
 assert_contains "$SETUP_PICK" "setup.sh design install --tool" "design choice reuses design install"
 assert_contains "$(sed -n '8p' "$ROOT/skills/setup/SKILL.md")" "디자인 스킬 상태 요약" "setup status includes design skill status"
 assert_contains "$(awk '/^description:/{print; exit}' "$ROOT/skills/setup/SKILL.md")" "대화형 셋업에서 함께 묻는다" "setup description says interactive setup asks about design"
-# CI가 없는 저장소: 기본은 기다리다 사람에게, require_ci:false면 병합. 실패한 CI는 어느 설정에서도 막는다.
+# CI가 없는 저장소: 기본은 유예(15분) 동안 기다리다 no_ci로 사람에게(#1291, 아래 NC 블록), require_ci:false면 병합. 실패한 CI는 어느 설정에서도 막는다.
 AM_DATA="$TEST_TMP/am-noci"
 : >"$AM_PR_LOG"
 am_base_with noci '.auto_merge.require_ci = false'
@@ -1792,5 +1792,117 @@ assert_eq "2" "$rc" "AM-P4 sweep --pr without a value"
 rc=0; amp sweep --x >/dev/null 2>&1 || rc=$?
 assert_eq "2" "$rc" "AM-P4 sweep with an unknown argument"
 pass "AM-P4 sweep rejects bad arguments"
+
+# PM-1~4(#1337): 이슈 원문에 병합 후 표시가 있는 기준(post_merge:true)은 미충족으로 세지 않는다. 모두 병합 후면 사람이 판단한다.
+am_pm() { am_icheck "$AM_ISSUE_OK" "{\"status\":\"${2:-done}\",\"criteria\":[$1]}"; }
+PM_MET='{"c":"동작한다","met":true,"post_merge":false}'
+PM_UNMET='{"c":"문서","met":false,"post_merge":false}'
+PM_POST='{"c":"(병합 후) 1주 뒤 확인","met":false,"post_merge":true}'
+assert_eq "ok" "$(am_pm "$PM_MET,$PM_POST")" "PM-1 a post-merge criterion does not block the merge"
+assert_eq "acceptance_unmet:1" "$(am_pm "$PM_MET,$PM_UNMET,$PM_POST")" "PM-2 only the unmarked criterion counts as unmet"
+assert_eq "acceptance_unmet:1" "$(am_pm "$PM_UNMET,$PM_POST")" "PM-2 unmet comes before the all-post-merge check"
+rc=0; out="$(am_pm "$PM_POST")" || rc=$?
+assert_eq "acceptance_all_post_merge|1" "$out|$rc" "PM-3 a run with only post-merge criteria is not merged"
+assert_eq "acceptance_all_post_merge" "$(am_pm '{"c":"(post-merge) x","met":true,"post_merge":true}')" "PM-3 met:true does not rescue a post-merge criterion"
+assert_eq "acceptance_run_failed" "$(am_pm "$PM_MET,$PM_POST" failed)" "PM-4 the run status is checked first"
+assert_eq "ok" "$(am_pm '{"c":"x","met":true}')" "PM-4 a missing post_merge reads as false (met)"
+assert_eq "acceptance_unmet:1" "$(am_pm '{"c":"(병합 후) x","met":false}')" "PM-4 a missing post_merge reads as false (unmet)"
+for PM_BAD in '"true"' 1 null; do
+  PM_ROW='{"c":"y","met":false,"post_merge":'"$PM_BAD"'}'
+  assert_eq "acceptance_missing" "$(am_pm "$PM_MET,$PM_ROW")" "PM-4 a non-boolean post_merge ($PM_BAD) is malformed"
+done
+pass "issue scope leaves post-merge criteria out of the unmet count (#1337)"
+
+# PM-5(#1337): 독립 리뷰 프롬프트는 병합 전 기준과 병합 후 항목을 나눠 넣는다. 병합 후 항목이 없으면 별도 목록이 없다.
+PM_ACC_KEEP="$AM_ACC"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+AM_ACC="{\"status\":\"done\",\"criteria\":[$PM_MET,$PM_POST]}"
+assert_eq "auto_merge_queued" "$(AM_REVIEW_INPUT="$TEST_TMP/pm-review-input" am_ion https://github.com/acme/am/pull/1337)" "PM-5 a passing PR with a post-merge criterion is queued"
+PM_IN="$(<"$TEST_TMP/pm-review-input")"
+PM_PRE="${PM_IN#*----- 수용 기준 시작 -----}"; PM_PRE="${PM_PRE%%----- 수용 기준 끝 -----*}"
+assert_eq $'\n- 동작한다\n' "$PM_PRE" "PM-5 the criteria list holds only the pre-merge criteria"
+PM_LIST="${PM_IN#*----- 병합 후 확인 항목 시작 -----}"; PM_LIST="${PM_LIST%%----- 병합 후 확인 항목 끝 -----*}"
+assert_eq $'\n- (병합 후) 1주 뒤 확인\n' "$PM_LIST" "PM-5 the post-merge list holds the marked criterion"
+assert_contains "$PM_IN" "diff로 충족되지 않아도 1번 fail 사유가 아니다" "PM-5 the prompt says post-merge items are not a fail reason"
+assert_contains "$PM_IN" "2. 테스트를 지우거나" "PM-5 the other fail conditions stay"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+AM_ACC="$PM_ACC_KEEP"
+AM_REVIEW_INPUT="$TEST_TMP/pm-review-input" am_ion https://github.com/acme/am/pull/1338 >/dev/null
+[[ "$(<"$TEST_TMP/pm-review-input")" != *"병합 후"* ]] || fail "PM-5 no post-merge list without post-merge criteria"
+rm -f "$AM_DATA"/auto-merge/pending/*.json
+pass "the issue review prompt separates post-merge criteria (#1337)"
+
+# NC(#1291) CI가 없는 PR(ci: none)은 기다려도 바뀌지 않는다 — 유예(15분)를 넘기면 no_ci로 바로 넘기고, 진행 중 CI(pending)의 72시간 대기는 그대로다.
+# 시간 경과는 대기열 항목의 .at을 과거로 돌려 만든다.
+export AM_PR_STATE_DIR="$TEST_TMP/am-nc-state" AM_PR_LOG="$TEST_TMP/am-nc-merged"
+mkdir -p "$AM_PR_STATE_DIR"
+nc_start() { AM_DATA="$TEST_TMP/am-nc-$1"; : >"$AM_PR_LOG"; }
+nc_queue() { # id base head ci 경과초 — 대기열에 넣고 호스트 상태와 경과 시간을 맞춘다
+  HM_SYNC_AUTO_MERGE=1 am enqueue --project am-svc --scope sync --repo "$AM_REPO" --base "origin/$2" --head "$3" --pr "$(amr_pr "$1")" --since "$AM_SINCE" >/dev/null
+  am_state "$1" "$3" ".ci = \"$4\" | .base = \"$2\""
+  amr_edit "$1" ".at = \"$(amr_ago "$5")\""
+}
+nc_ends() { am_runs '[.[] | select(.event == "auto_merged" or .event == "auto_merge_skipped") | "\(.artifact | split("/") | last)|\(.event)|\(.reason // "")"] | sort | join(" ")'; }
+nc_merged() { cut -d'|' -f1 "$AM_PR_LOG" | sed 's|.*/||' | sort | tr '\n' ' '; }
+
+nc_start ac1
+nc_queue 801 develop "$AM_SYNC_OK" none 1200
+assert_eq "" "$(HM_SYNC_AUTO_MERGE=1 HM_AUTO_MERGE_REQUIRE_CI=1 am sweep)" "AC1 the sweep prints nothing"
+assert_eq "801|auto_merge_skipped|no_ci" "$(nc_ends)" "AC1 a PR without CI is handed over as no_ci after the grace period"
+assert_eq "0|" "$(am_pending)|$(nc_merged)" "AC1 the entry leaves the queue without a merge call"
+pass "AC1 a PR without CI is handed over as no_ci after the grace period"
+
+nc_start ac2
+nc_queue 802 develop "$AM_SYNC_OK" none 600
+NC_LINES="$(wc -l <"$AM_DATA/harvest-auto/runs.jsonl")"
+assert_eq "" "$(HM_SYNC_AUTO_MERGE=1 HM_AUTO_MERGE_REQUIRE_CI=1 am sweep)" "AC2 the sweep prints nothing"
+assert_eq "$NC_LINES" "$(wc -l <"$AM_DATA/harvest-auto/runs.jsonl")" "AC2 no event is recorded within the grace period"
+assert_eq "1|" "$(am_pending)|$(nc_merged)" "AC2 the entry stays queued without a merge call"
+pass "AC2 a PR without CI waits silently within the grace period"
+
+nc_start ac3a
+nc_queue 803 develop "$AM_SYNC_OK" none 60
+nc_queue 804 develop "$AM_SYNC_OK" none 1200
+HM_SYNC_AUTO_MERGE=1 HM_AUTO_MERGE_REQUIRE_CI=0 am sweep
+assert_eq "803 804 |0" "$(nc_merged)|$(am_pending)" "AC3a the user setting merges without CI on both sides of the grace period"
+nc_start ac3b
+nc_queue 805 noci "$AM_NOCI" none 60
+nc_queue 806 noci "$AM_NOCI" none 1200
+HM_SYNC_AUTO_MERGE=1 am sweep
+assert_eq "805 806 |0" "$(nc_merged)|$(am_pending)" "AC3b the base manifest merges without CI on both sides of the grace period"
+nc_start ac3c
+nc_queue 807 ci-on "$AM_CION" none 1200
+HM_SYNC_AUTO_MERGE=1 HM_AUTO_MERGE_REQUIRE_CI=0 am sweep
+assert_eq "807|auto_merge_skipped|no_ci" "$(nc_ends)" "AC3c a manifest that requires CI wins over the user setting"
+assert_eq "0|" "$(am_pending)|$(nc_merged)" "AC3c the entry leaves the queue without a merge call"
+pass "AC3 require_ci decides whether a PR without CI merges or is handed over"
+
+nc_start ac4
+nc_queue 808 develop "$AM_SYNC_OK" pending $((71 * 3600))
+nc_queue 809 develop "$AM_SYNC_OK" pending $((73 * 3600))
+HM_SYNC_AUTO_MERGE=1 am sweep
+assert_eq "809|auto_merge_skipped|ci_not_finished" "$(nc_ends)" "AC4 only a running CI older than 72 hours is handed over"
+assert_file "$(am_pfile "$(amr_pr 808)")"
+assert_eq "1|" "$(am_pending)|$(nc_merged)" "AC4 a running CI within 72 hours stays queued"
+pass "AC4 a running CI keeps the 72 hour wait"
+
+# AC5a 안내는 목록(최근 5건)에서 no_ci PR이 밀려나도 한 번 나온다. no_ci가 없으면 나오지 않는다.
+nc_start ac5
+mkdir -p "$AM_DATA/harvest-auto"
+nc_skip() { jq -cn --arg pr "$(amr_pr "$1")" --arg r "$2" '{at:"2026-12-01T00:00:00Z",event:"auto_merge_skipped",project:"am-svc",scope:"sync",artifact:$pr,reason:$r}' >>"$AM_DATA/harvest-auto/runs.jsonl"; }
+nc_skip 810 ci_failed
+NC_NOTICE="$(am notify | jq -r .systemMessage)"
+assert_contains "$NC_NOTICE" "ci_failed" "AC5a other reasons are still reported"
+[[ "$NC_NOTICE" != *REQUIRE_CI* ]] || fail "AC5a the CI guidance appears only with no_ci"
+nc_skip 811 no_ci; nc_skip 812 no_ci
+for NC_N in 813 814 815 816 817; do nc_skip "$NC_N" ci_failed; done
+NC_NOTICE="$(am notify | jq -r .systemMessage)"
+assert_contains "$NC_NOTICE" "수동으로 병합" "AC5a the notice offers a manual merge"
+assert_contains "$NC_NOTICE" "HM_AUTO_MERGE_REQUIRE_CI=0" "AC5a the notice names the user setting"
+assert_contains "$NC_NOTICE" "auto_merge.require_ci: false" "AC5a the notice names the manifest setting"
+assert_contains "$NC_NOTICE" "한쪽이라도 true면" "AC5a the notice says either side can require CI"
+assert_eq "1" "$(grep -c 'HM_AUTO_MERGE_REQUIRE_CI=0' <<<"$NC_NOTICE")" "AC5a the guidance appears once"
+assert_eq "" "$(am notify)" "AC5a the notice is shown once"
+pass "AC5a the session notice explains how to handle a repo without CI"
 
 finish_tests

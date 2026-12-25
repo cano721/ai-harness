@@ -47,6 +47,7 @@ def status(scenario):
              "detail": "결제 승인 호출에 재시도와 타임아웃을 넣었습니다. 재현 테스트가 들어 있습니다.",
              "stage": "pr", "stage_label": "PR 검토 대기", "count": 12, "attempts": 1, "regressions": 0,
              "link": "https://example.com/acme/billing-api/pull/132", "monitor_link": "https://example.com/monitor/4410293",
+             "reviewers": {"status": "none", "requested": [], "reason": "not_configured"}, "pr_reviewed": False, "review_wait_days": 4, "review_overdue": True,
              "repo": "/work/acme/billing-api", "actions": ["open_agent"]},
             {"id": "h1", "section": "harness", "kind": "harvest", "project": "docs", "state": "needs_human", "at": ago(120),
              "title": "개선 — draft PR 검토", "detail": "설치 안내에서 자주 틀리던 경로 규칙 2개를 AGENTS.md에 더했습니다.",
@@ -210,6 +211,19 @@ def left_reasons(items, plan_ids, older):
     return [{"reason": r, "count": n, "label": label[r].format(n=n)} for r, n in count.items() if n]
 
 
+# 워크트리 판정 근거·막힌 이유(실제 문구는 scripts/lib/worktree_safety.py)
+WT_OK = ("PR 병합 확인", "PR을 확인할 수 없어 git으로 추정함(gh 조회 실패) · 커밋 3개는 squash로 origin/develop에 들어감")
+WT_KEPT = ("커밋 안 한 변경 2개 · 무시된 로컬 파일 .env.local, notes/, apps/admin/config/local.secrets.json 외 4개",
+           "원격에 없는 커밋 1개 · PR을 확인할 수 없어 git으로 추정함(gh 조회 실패)", "PR이 병합되지 않음")
+
+
+def worktree_rows():
+    """세션과 무관한 worktree 후보: 지울 수 있음(PR·git 추정)과 막힘(무시 파일·미푸시·미병합)."""
+    return [{"id": f"worktree:/work/acme/shop-wt/{n}", "title": f"issue-{n}", "path": f"/work/acme/shop-wt/{n}", "project": "shop",
+             "branch": f"feat/{n}-regional-shipping-fee", "worktree_candidate": True, "removable": ok, "reason": why}
+            for n, (ok, why) in enumerate([(True, w) for w in WT_OK] + [(False, w) for w in WT_KEPT], 101)]
+
+
 def bulk(scenario, req):
     """끝난 일 정리 흉내: 미리보기는 실제 서버처럼 끝난 일만, 실행은 아무것도 바꾸지 않고 결과만 돌려준다."""
     everything = status(scenario)["items"]
@@ -223,17 +237,21 @@ def bulk(scenario, req):
         row = {"id": i["id"], "title": i["title"], "project": i["project"], "at": i["at"], "session": i["section"] == "work",
                "close": i["section"] == "work" and bool(i.get("live"))}
         if row["session"]:
-            row["worktree"] = {"removable": n % 2 == 0, "reason": None if n % 2 == 0 else "커밋 안 한 변경 2개", "branch": f"feat/x-{n}"}
+            row["worktree"] = {"removable": n % 2 == 0, "reason": WT_OK[n // 2 % 2] if n % 2 == 0 else WT_KEPT[n // 2 % 3], "branch": f"feat/x-{n}"}
         plan.append(row)
     left = left_reasons(everything, {r["id"] for r in plan}, older)
+    candidates = worktree_rows() if plan else []
     if req.get("dry_run"):
-        return {"ok": True, "plan": plan, "left": left}
+        return {"ok": True, "plan": plan + candidates, "left": left}
     wt = bool(req.get("worktree"))
     results = [{"id": r["id"], "title": r["title"], "ok": True, "hidden": True, "closed": r["close"],
                 "worktree_removed": wt and bool(r.get("worktree") and r["worktree"]["removable"]),
                 **({"worktree_kept": r["worktree"]["reason"]} if wt and r.get("worktree") and not r["worktree"]["removable"] else {})} for r in plan]
-    n = len(results); c = sum(1 for r in results if r["closed"]); w = sum(1 for r in results if r["worktree_removed"]); s = sum(1 for r in results if r.get("worktree_kept"))
-    msg = " · ".join([f"{n}개 정리"] + ([f"세션 {c}개 닫음"] if c else []) + ([f"worktree {w}개 삭제"] if w else []) + ([f"건너뜀 {s}개"] if s else []))
+    if wt:
+        results += [{"id": r["id"], "title": r["title"], "ok": r["removable"], "hidden": False, "worktree_removed": r["removable"],
+                     **({} if r["removable"] else {"worktree_kept": r["reason"]})} for r in candidates]
+    n = sum(1 for r in results if r["ok"]); c = sum(1 for r in results if r.get("closed")); w = sum(1 for r in results if r["worktree_removed"]); s = sum(1 for r in results if r.get("worktree_kept"))
+    msg = " · ".join([f"{n}개 정리"] + ([f"세션 {c}개 닫음"] if c else []) + ([f"worktree {w}개 삭제", "로컬 브랜치 1개는 남김"] if w else []) + ([f"건너뜀 {s}개"] if s else []))
     msg = " · ".join([msg] + [l["label"] for l in left])
     return {"ok": True, "message": f"미리보기: {msg}(아무것도 바꾸지 않음)", "results": results, "left": left,
             "counts": {"done": n, "closed": c, "worktrees": w, "skipped": s}}
@@ -351,7 +369,8 @@ def autofix():
             {"at": ago(100), "event": "verify_error", "project": "search", "signature": "sentry:4409000"}]
     cfg = {"auto": True, "repos": ["shop", "billing-api"], "interval_minutes": 30, "daily_max": 3, "daily_unlimited": False,
            "max_attempts": 2, "budget_usd": 10}
-    return {"ok": True, "config": cfg, "repos": repos, "runs": runs, "cost_usd": 12.4, "today": {"started": 1, "daily_max": 3}}
+    return {"ok": True, "config": cfg, "repos": repos, "runs": runs, "cost_usd": 12.4,
+            "pr_hosts": [{"host": "bitbucket.org", "since": ago(95)}], "today": {"started": 1, "daily_max": 3}}
 
 
 def transcript(item_id):
@@ -411,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
             level = ("idle" if not it.get("live") else "busy" if it.get("status") == "busy" or it.get("state") == "running"
                      else "waiting" if it.get("status") != "idle" or it.get("permission") else "ask" if it.get("ask") else "idle")
             wt = ({"path": "/work/acme/shop", "removable": False, "reason": "작업 중인 세션은 파일이 바뀔 수 있어 지우지 않음"} if level == "busy"
-                  else {"path": "/work/acme/shop", "branch": "fix/cart-total", "removable": True})
+                  else {"path": "/work/acme/shop", "branch": "fix/cart-total", "removable": True, "reason": WT_OK[1 if it.get("kind") == "bg" else 0]})
             return self._json(200, {"ok": True, "level": level, "worktree": wt})
         return self._json(404, {"error": "not found"})
 

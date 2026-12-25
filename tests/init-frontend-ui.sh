@@ -129,7 +129,7 @@ UIR_CHECKLIST="$(<"$ROOT/templates/ui-review/references/checklist.md")"
 for CHECK_ITEM in "## 모션" "prefers-reduced-motion: reduce" "전환이 다음 조작을 막지 않는다" "반복 애니메이션을 멈춘다" "1초에 3번" \
   "4.5:1" "3:1" "색만으로 상태를 전하지 않는다" "200%" "320 CSS px" "24×24 CSS px" "44×44 CSS px" \
   "aria-live" "aria-describedby" "autocomplete" "inputmode" "blur" "첫 사용" "진행률·남은 시간을 지어내지 않는다" \
-  "401" "403" "429" "오프라인" "드래그에 대안이 있다" "합성 터치"; do
+  "401" "403" "429" "오프라인" "드래그에 대안이 있다" "합성 터치" "바깥(딤) 클릭" "경고 없이 사라지지 않는다"; do
   assert_contains "$UIR_CHECKLIST" "$CHECK_ITEM" "ui-review checklist covers: $CHECK_ITEM"
 done
 if grep -n '(약 44px)' "$ROOT/templates/ui-review/references/checklist.md"; then fail "the 44px touch target is a recommendation, not the floor"; fi

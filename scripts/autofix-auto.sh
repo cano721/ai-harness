@@ -12,11 +12,14 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 세션 시작마다 불리는 notify는 자동 수정 기록이 없으면 여기서 끝낸다 — lib.sh는 source만 해도 데이터 폴더를 만든다.
+[[ "${1:-}" != notify || -d "${HARNESS_METRICS_DIR:-$HOME/.ai-harness}/autofix" ]] || exit 0
 # shellcheck source=scripts/lib.sh
 source "$DIR/lib.sh"
 
 AF_DIR="$HM_DATA_DIR/autofix"
 RUNS_FILE="$AF_DIR/runs.jsonl"
+PR_HOSTS_FILE="$AF_DIR/pr-hosts.json"
 SWEEP_LOCK="$AF_DIR/.sweep.lock"
 IA_STATE_FILE="$HM_DATA_DIR/issue-auto/state.json"
 # 0으로 시작하는 수(08·01000)는 bash 산술이 8진수로 읽으므로 받지 않는다.
@@ -26,6 +29,7 @@ MAX_FAILS="$(int_env HM_AUTOFIX_MAX_FAILS 3)"
 SKIP_COOLDOWN_DAYS="$(int_env HM_AUTOFIX_SKIP_COOLDOWN_DAYS 7)"
 TIMEOUT_MIN="$(int_env HM_AUTOFIX_TIMEOUT_MIN 60)"
 DEPLOY_WAIT_DAYS="$(int_env HM_AUTOFIX_DEPLOY_WAIT_DAYS 14)"
+REVIEW_STALE_DAYS="$(int_env HM_AUTOFIX_REVIEW_STALE_DAYS 3)"
 
 usage() {
   cat >&2 <<'USAGE'
@@ -34,7 +38,7 @@ usage:
   autofix-auto.sh sweep                         # verify의 호환 이름(HM_AUTOFIX_AUTO=1일 때). 수정 실행은 이슈 감시 큐가 한다
   autofix-auto.sh candidates --project <id> [--root <repo>]
                                                 # 지금 수정 대상이 될 에러(JSON lines). 수동 조회라 HM_AUTOFIX_REPOS와 무관
-  autofix-auto.sh status [--project <id>]       # 시그니처별 상태
+  autofix-auto.sh status [--project <id>]       # 시그니처별 상태 + 닿지 않는 PR 호스트(kind: pr_host)
   autofix-auto.sh track --project <id> --candidate <json> --pr <url>   # 수동으로 연 PR도 판정 대상에 올린다
   autofix-auto.sh runs [--limit N]
   autofix-auto.sh migrate [--project <id>] [--apply]
@@ -42,8 +46,11 @@ usage:
   autofix-auto.sh configure [--auto 0|1] [--add-repo <project_id>] [--remove-repo <project_id>] [--max-attempts N]
                                                 # 설정을 ~/.ai-harness/config에 쓴다(인자 없으면 현재 값만 보여 준다).
                                                 # 실행 주기·하루 상한·실행당 예산은 이슈 감시 설정을 따른다
-  autofix-auto.sh queue <candidates|fetch|mark|link|run|comment|comments> --project <id> ...
-                                                # issue-source.sh monitor 소스 전용(직접 부르지 않는다)
+  autofix-auto.sh notify                        # 리뷰 없이 기준 기간을 넘긴 수정 PR 알림(세션 시작이 부른다)
+  autofix-auto.sh queue <candidates|fetch|mark|link|run|comment|comments|reviewers|record-reviewers> --project <id> ...
+                                                # issue-source.sh monitor 소스·이슈 감시 전용(직접 부르지 않는다)
+                                                # reviewers --root <repo>: 수정 PR의 리뷰어 {reviewers, dropped, source}(#1309)
+                                                # record-reviewers --signature <s> --pr <url> --plan <위 JSON> [--file <PR 도구 결과>]
                                                 # mark --state duplicate --duplicate-of <signature> [--pr <url>]: 진행 중인 다른 시그니처에 연결(#1206)
 USAGE
   exit 2
@@ -141,6 +148,84 @@ pr_status_failure() { # $1=종료 코드 $2=stderr 파일
   fi
   printf '%s' "$out"
 }
+
+# ── PR 호스트 불통(#1311) ─────────────────────────────────────────────────────
+# 네트워크 오류와 403은 시그니처가 아니라 호스트의 문제다. 호스트마다 상태 하나만 두고 막히기 시작할 때 한 줄만 기록한다.
+# network는 호스트 전체, forbidden은 그 저장소만 막힌 것으로 본다(open-pr.sh가 응답 본문을 버려 IP 허용 목록과 권한 403을 가르지 못한다).
+PR_NET_CODES='5|6|7|28|35|52|55|56|60'
+pr_failure_kind() { # $1=종료 코드 $2=stderr 파일 → network | forbidden | reached(호스트가 응답함) | other
+  if grep -qE 'HTTP[ /]?403|IP allow list' "$2" 2>/dev/null; then echo forbidden
+  elif [[ "$1" == 0 ]] || grep -qE 'HTTP[ /]?[0-9]{3}|^GraphQL: ' "$2" 2>/dev/null; then echo reached
+  elif [[ "$1" =~ ^($PR_NET_CODES)$ ]] || grep -qE "^curl: \(($PR_NET_CODES)\)" "$2" 2>/dev/null \
+    || grep -qiE 'error connecting to|no such host|could not resolve host|i/o timeout|connection (refused|reset by peer|timed out)|TLS handshake timeout|context deadline exceeded|network is unreachable|no route to host|dial tcp' "$2" 2>/dev/null; then echo network
+  else echo other; fi
+}
+
+# PR URL → {host, repo}(소문자), 모양이 다르면 null
+PR_REF_DEF='def pr_ref: (tostring | capture("^https?://(?:[^/@]*@)?(?<host>[A-Za-z0-9.:-]+)/(?<repo>[^/?#[:space:]]+/[^/?#[:space:]]+)/") | map_values(ascii_downcase)) // null;'
+
+# HM_AUTOFIX_REPOS에 든 프로젝트의 pr_open이 가리키는 {host, repo} 배열. $1=project면 그 프로젝트만
+pr_refs() {
+  local p="" file=""
+  while IFS= read -r p; do
+    [[ -n "$p" && ( -z "${1:-}" || "$p" == "$1" ) ]] || continue
+    file="$(state_file "$p")"
+    [[ ! -s "$file" ]] || jq -c "$PR_REF_DEF"' .signatures[]? | select(.status == "pr_open") | .pr | pr_ref | values' "$file" 2>/dev/null
+  done <<<"$(tr -s ',[:space:]' '\n' <<<"${HM_AUTOFIX_REPOS:-}")" | jq -sc 'unique'
+}
+
+pr_hosts_get() { # 모양이 깨진 파일은 빈 상태로 읽는다
+  local v=""
+  v="$(jq -c '{hosts: ((.hosts? // {}) | if type == "object" then . else {} end
+    | with_entries(select(.value | type == "object") | .value.repos |= (if type == "array" then map(strings) else [] end)))}' "$PR_HOSTS_FILE" 2>/dev/null)"
+  [[ -n "$v" ]] || v='{"hosts":{}}'
+  printf '%s\n' "$v"
+}
+
+# 열린 PR이 더는 가리키지 않는 저장소·호스트를 뺀다. $refs=pr_refs 결과
+PR_HOSTS_PRUNE='.hosts |= with_entries(.key as $h | select(any($refs[]; .host == $h))
+  | .value.repos |= map(. as $r | select(any($refs[]; .host == $h and .repo == $r)))
+  | select(.value.network == true or (.value.repos | length) > 0))'
+
+pr_hosts_update() { # $1=network|forbidden|reached|prune [$2=host] [$3=owner/repo] [$4=이유]
+  local op="$1" host="${2:-}" repo="${3:-}" why="${4:-}" lock="$AF_DIR/.pr-hosts.lock" cur="" next="" refs='[]' rc=0
+  cur="$(pr_hosts_get)"
+  # 지울 표시가 없으면 lock도 잡지 않는다 — 대부분의 조회가 여기서 끝난다.
+  case "$op" in
+    reached) jq -e --arg h "$host" '.hosts | has($h)' <<<"$cur" >/dev/null || return 0 ;;
+    prune) jq -e '.hosts | length > 0' <<<"$cur" >/dev/null || return 0 ;;
+  esac
+  mkdir -p "$AF_DIR" || return 1
+  hm_acquire_lock "$lock" 250 || { printf 'PR 호스트 상태 lock 실패\n' >&2; return 1; }
+  cur="$(pr_hosts_get)"
+  if [[ "$op" == prune ]]; then
+    refs="$(pr_refs)"
+    next="$(jq -c --argjson refs "${refs:-[]}" "$PR_HOSTS_PRUNE" <<<"$cur")"
+  else
+    next="$(jq -c --arg op "$op" --arg h "$host" --arg r "$repo" --arg w "$why" --arg now "$(now_iso)" '
+      .hosts[$h] as $old
+      | (if $op == "reached" then ($old // {network:false, repos:[]}) + {network:false} | .repos -= [$r]
+         else ($old // {since:$now, network:false, repos:[]}) + {network:($op == "network"), reason:$w}
+           | if $op == "forbidden" then .repos = (.repos + [$r] | unique) else . end end) as $new
+      | if $new.network or ($new.repos | length) > 0 then .hosts[$h] = $new else del(.hosts[$h]) end' <<<"$cur")"
+  fi
+  if [[ -n "$next" && "$next" != "$cur" ]]; then
+    if printf '%s\n' "$next" >"$PR_HOSTS_FILE.tmp" && mv "$PR_HOSTS_FILE.tmp" "$PR_HOSTS_FILE"; then
+      # 새 항목 판정과 기록을 같은 lock 안에서 해 겹친 verify도 한 줄만 남긴다.
+      if [[ "$op" != prune ]] && jq -en --arg h "$host" --argjson a "$cur" --argjson b "$next" '($a.hosts | has($h) | not) and ($b.hosts | has($h))' >/dev/null; then
+        append_run "$(jq -cn --arg at "$(now_iso)" --arg h "$host" --arg w "$why" '{at:$at,event:"pr_host_unreachable",host:$h,reason:$w}')"
+      fi
+    else
+      rc=1
+    fi
+  fi
+  hm_release_lock "$lock"
+  return "$rc"
+}
+
+# 이번 실행에서 막힌 것으로 확인한 "<host>"·"<host> <owner/repo>" 줄 목록. 프로젝트를 넘어 이어진다(bash 3.2라 연관 배열을 쓰지 않는다).
+PR_BLOCKED=$'\n'
+pr_blocked() { [[ "$PR_BLOCKED" == *$'\n'"$1"$'\n'* || "$PR_BLOCKED" == *$'\n'"$1 $2"$'\n'* ]]; }
 
 # 실행 기록에 PR까지 남았는데 상태가 attempting에 머문 시그니처를 PR 상태로 되돌린다(상태 기록 실패 복구).
 # 실행 기록의 finished 한 줄을 시그니처 상태로 옮기는 규칙(예전 실행 기반의 결과 분기와 같다 — 이전 전 기록 복구용). 입력: finished 이벤트.
@@ -283,13 +368,30 @@ verify_repo() { # $1=repo json
     status="$(jq -r '.status' <<<"$rec")"
     case "$status" in
       pr_open)
-        local st="" state="" merged_at="" commit="" pr_rc=0 pr_err="" why="" clear_fail=""
+        local st="" state="" merged_at="" commit="" pr_rc=0 pr_err="" why="" clear_fail="" host="" slug="" kind="reached"
+        IFS=$'\t' read -r host slug <<<"$(jq -r "$PR_REF_DEF"' .pr | pr_ref | values | [.host, .repo] | @tsv' <<<"$rec")"
+        [[ -z "$host" ]] || ! pr_blocked "$host" "$slug" || continue
         pr_err="$(mktemp "${TMPDIR:-/tmp}/hm-af-pr-status.XXXXXX")" || pr_err=/dev/null
         st="$(pr_status "$(jq -r '.pr' <<<"$rec")" 2>"$pr_err")" || pr_rc=$?
         if (( pr_rc != 0 )) || ! jq -e '.state | type == "string"' <<<"$st" >/dev/null 2>&1; then
-          # 같은 이유로 이어지는 실패는 실행 기록에 다시 쌓지 않고 횟수·시작 시각만 시그니처 상태에 둔다(#1194).
+          kind="$(pr_failure_kind "$pr_rc" "$pr_err")"
           why="$(pr_status_failure "$pr_rc" "$pr_err")"
           [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+          case "$host:$kind" in
+            :*|*:other) ;;
+            *:reached) pr_hosts_update reached "$host" "$slug" ;;
+            *)
+              # 호스트 불통: 이 시그니처의 기록은 건드리지 않고 이번 실행의 나머지 조회를 건너뛴다(#1311).
+              if [[ "$kind" == network ]]; then PR_BLOCKED="$PR_BLOCKED$host"$'\n'; else PR_BLOCKED="$PR_BLOCKED$host $slug"$'\n'; fi
+              case "$why" in
+                *HTTP*|*curl:*) ;;
+                *) if [[ "$kind" == network ]]; then why="$why · 네트워크 오류"; else why="$why · IP 허용 목록 거부"; fi ;;
+              esac
+              pr_hosts_update "$kind" "$host" "$slug" "$why"
+              continue
+              ;;
+          esac
+          # 같은 이유로 이어지는 실패는 실행 기록에 다시 쌓지 않고 횟수·시작 시각만 시그니처 상태에 둔다(#1194).
           set_sig "$project" "$sig" '{verify_fail_count:(($cur.verify_fail_count // 0) + 1),
             verify_failed_since:($cur.verify_failed_since // $now), verify_fail_reason:$w}' --arg w "$why"
           [[ "$(jq -r '.verify_fail_reason // empty' <<<"$rec")" == "$why" ]] \
@@ -297,6 +399,7 @@ verify_repo() { # $1=repo json
           continue
         fi
         [[ "$pr_err" == /dev/null ]] || rm -f "$pr_err"
+        [[ -z "$host" ]] || pr_hosts_update reached "$host" "$slug"
         # 조회가 다시 성공하면 실패 표시를 지운다. 값이 남아 있을 때만 쓴다 — 복구 때 null로 남긴 키로는 다시 쓰지 않는다.
         clear_fail='{}'
         jq -e '(.verify_fail_count // .verify_failed_since // .verify_fail_reason) != null' <<<"$rec" >/dev/null 2>&1 \
@@ -316,7 +419,15 @@ verify_repo() { # $1=repo json
             log_event "$project" declined "$sig"
             ;;
           *)
-            [[ "$clear_fail" == '{}' ]] || set_sig "$project" "$sig" "$clear_fail"
+            # 리뷰 여부(#1309)는 값이 달라질 때만 쓴다. reviews가 없는 응답이면 모르는 상태로 둔다.
+            local reviewed=""
+            reviewed="$(jq -r --argjson r "$rec" 'if (.reviews | type) != "number" then "" else (.reviews > 0) as $v
+              | if $r.review.pr? == $r.pr and $r.review.reviewed? == $v then "" else ($v | tostring) end end' <<<"$st" 2>/dev/null)"
+            if [[ -n "$reviewed" ]]; then
+              set_sig "$project" "$sig" '{review:{pr:$p, reviewed:$v}} + '"$clear_fail" --arg p "$(jq -r '.pr' <<<"$rec")" --argjson v "$reviewed"
+            elif [[ "$clear_fail" != '{}' ]]; then
+              set_sig "$project" "$sig" "$clear_fail"
+            fi
             ;;
         esac
         ;;
@@ -397,6 +508,7 @@ command_verify() {
   local project="" row=""
   [[ "${1:-}" == "--project" ]] && project="${2:-}"
   while IFS= read -r row; do verify_repo "$row"; done < <(monitored_repos "$project")
+  pr_hosts_update prune
 }
 
 # ── 후보 선정 ─────────────────────────────────────────────────────────────────
@@ -604,8 +716,41 @@ queue_mark() { # $1=project $2=signature $3=state [$4=outcome] [$5=duplicate-of]
   esac
 }
 
+# 수정 PR의 리뷰어(#1309): 개인 설정 HM_AUTOFIX_REVIEWERS_REPOS("<project>=<id>|<id>,…")에 그 저장소 항목이 있으면(비어 있어도) 그것을,
+# 없으면 기준 브랜치 manifest의 autofix.reviewers를 쓴다. 형식이 틀린 항목은 빼고 dropped로 알린다.
+queue_reviewers() { # $1=project $2=root → {reviewers, dropped, source}
+  local manifest=""
+  manifest="$(hm_base_manifest "$2" 2>/dev/null | jq -c '.autofix.reviewers? // null' 2>/dev/null)"
+  jq -cn --arg p "$1" --arg own "${HM_AUTOFIX_REVIEWERS_REPOS:-}" --argjson m "${manifest:-null}" '
+    ([$own | split(",")[] | gsub("^\\s+|\\s+$"; "") | select(startswith($p + "="))] | last) as $e
+    | (if $e != null then {source:"personal", all:($e[($p | length) + 1:] | split("|"))}
+       elif $m != null then {source:"manifest", all:(if ($m | type) == "array" then $m else [$m] end)}
+       else {source:"none", all:[]} end) as $x
+    | [$x.all[] | (if type == "string" then gsub("^\\s+|\\s+$"; "") else {bad:tojson} end) | select(. != "")] as $v
+    | def ok: type == "string" and test("^[A-Za-z0-9._:/@{}][A-Za-z0-9._:/@{}-]*$");
+      {reviewers:(reduce ($v[] | select(ok)) as $i ([]; if index([$i]) then . else . + [$i] end)),
+       dropped:[$v[] | select(ok | not) | if type == "string" then . else .bad end], source:$x.source}'
+}
+
+# 실행이 남긴 PR의 리뷰어 지정 결과를 시그니처에 남긴다. PR 도구의 결과 파일이 없으면 이번 실행은 생성 요청을 보내지 않은 것이라
+# (열린 PR 재사용) 같은 PR의 앞 기록을 그대로 둔다.
+queue_record_reviewers() { # $1=project $2=signature $3=pr $4=plan(queue_reviewers 출력) [$5=결과 파일]
+  local plan="$4" res="null"
+  jq -e '(.reviewers | type) == "array" and (.dropped | type) == "array"' <<<"$plan" >/dev/null 2>&1 || plan=null
+  [[ ! -s "${5:-}" ]] || res="$(jq -c 'select(type == "object" and (.status | IN("requested", "failed")))' "$5" 2>/dev/null)"
+  set_sig "$1" "$2" 'if $res == null and $cur.reviewers.pr? == $u then {} else {reviewers: ({pr:$u, at:$now}
+      + (((($plan.dropped // []) | join(", ")) | if . == "" then null else "형식이 맞지 않아 뺀 리뷰어: " + . end) as $bad
+        | if $res != null then {status:$res.status, requested:[($res.requested // [])[]? | strings], reason:([$res.reason // empty, $bad // empty] | join(" · ") | if . == "" then null else . end)}
+          elif $plan == null then {status:"failed", requested:[], reason:"resolve_failed"}
+          elif $plan.reviewers != [] then {status:"failed", requested:[], reason:"existing_pr"}
+          elif $bad != null then {status:"failed", requested:[], reason:$bad}
+          else {status:"none", requested:[], reason:"not_configured"} end
+        | .reason |= (if . == null then null else .[0:200] end)))} end' \
+    --arg u "$3" --argjson plan "$plan" --argjson res "${res:-null}"
+}
+
 command_queue() {
-  local action="${1:-}" project="" root="" sig="" st="" out="" pr="" file="" since="" run_id="" rdir="" clone="" dup=""
+  local action="${1:-}" project="" root="" sig="" st="" out="" pr="" file="" since="" run_id="" rdir="" clone="" dup="" plan=""
   shift || true
   while (( $# > 0 )); do
     [[ $# -ge 2 ]] || usage
@@ -622,14 +767,19 @@ command_queue() {
       --runner-dir) rdir="$2" ;;
       --clone) clone="$2" ;;
       --duplicate-of) dup="$2" ;;
+      --plan) plan="$2" ;;
       *) usage ;;
     esac
     shift 2
   done
   [[ "$project" =~ ^[^-[:space:]/][^[:space:]/]*$ ]] || { echo "--project가 필요합니다" >&2; exit 2; }
-  [[ "$action" == candidates || "$sig" =~ ^[A-Za-z0-9_-]+:[A-Za-z0-9._:-]+$ ]] || { echo "--signature는 <provider>:<hash>입니다" >&2; exit 2; }
+  [[ "$action" == candidates || "$action" == reviewers || "$sig" =~ ^[A-Za-z0-9_-]+:[A-Za-z0-9._:-]+$ ]] || { echo "--signature는 <provider>:<hash>입니다" >&2; exit 2; }
   case "$action" in
     candidates) [[ -n "$root" ]] || usage; queue_candidates "$project" "$root" ;;
+    reviewers) [[ -n "$root" ]] || usage; queue_reviewers "$project" "$root" ;;
+    record-reviewers)
+      [[ "$pr" =~ ^https?://[^[:space:]]+$ ]] || { echo "--pr는 PR URL입니다" >&2; exit 2; }
+      queue_record_reviewers "$project" "$sig" "$pr" "$plan" "$file" ;;
     fetch) [[ -n "$root" ]] || usage; queue_fetch "$project" "$root" "$sig" ;;
     mark)
       [[ -n "$st" ]] || usage
@@ -742,13 +892,31 @@ command_sweep() {
   return 0
 }
 
+# 리뷰 지연(#1309). 다른 PR에 남긴 기록(reviewers.pr·review.pr가 지금 pr와 다름)은 옛 PR의 것이라 내지 않는다. 확인 전(review 없음)은 지연으로 보지 않는다.
+# 부르는 jq에 $now_e(epoch 초)·$stale(기준 일수, 0이면 알리지 않음)가 있어야 한다.
+REVIEW_VIEW='(. as $r
+  | (if ($r.reviewers | type) == "object" and ($r.pr // "") != "" and $r.reviewers.pr == $r.pr then $r.reviewers else null end) as $rv
+  | (if ($r.review | type) == "object" and ($r.pr // "") != "" and $r.review.pr == $r.pr and ($r.review.reviewed | type) == "boolean" then $r.review.reviewed else null end) as $seen
+  | (if $r.status == "pr_open" and $seen == false
+      then (($r.pr_opened_at // "" | tostring | sub("\\.[0-9]+"; "") | fromdateiso8601?) // null | if . == null then null else ([($now_e - .) / 86400 | floor, 0] | max) end)
+      else null end) as $wait
+  | {pr_opened_at:($r.pr_opened_at // null), reviewers:$rv, pr_reviewed:$seen, review_wait_days:$wait, review_overdue:($wait != null and $stale > 0 and $wait >= $stale)})'
+
 SIG_VIEW='{status, title, attempts, fails, pr, merged_at, deployed_at, verify_until, resolved_at, outcome,
   regressions:((.regressions // []) | length), updated_at,
   count:(.baseline.count // null), link, provider, meta, first_detected_at, launched_at, skipped_at, last_check_at, manual,
   summary, last_log, last_reason, recovered, verify_fail_count, verify_failed_since, verify_fail_reason, runner_run_id:(.runner.run_id // null), followups,
   duplicate_of:(.duplicate_of // null),
   key_rule:(.meta.rule // (if .provider == "datadog" then 1 else null end)),
-  legacy_signature:(if (.meta.legacy_hash // "") == "" then null else "datadog:\(.meta.legacy_hash)" end)}'
+  legacy_signature:(if (.meta.legacy_hash // "") == "" then null else "datadog:\(.meta.legacy_hash)" end)} + '"$REVIEW_VIEW"
+
+# duplicates(#1206): 같은 프로젝트에서 이 시그니처를 duplicate_of로 가리키는 시그니처(역방향 연결).
+state_rows() { # $@=상태 파일 → 시그니처마다 한 줄
+  (( $# > 0 )) || return 0
+  jq -c --argjson now_e "$(date +%s)" --argjson stale "$REVIEW_STALE_DAYS" '.project as $p | (.signatures // {}) as $all | $all | to_entries[] | .key as $k
+    | {project:$p, signature:.key} + (.value | '"$SIG_VIEW"')
+    + {duplicates: [$all | to_entries[] | select((.value.duplicate_of.signature? // "") == $k) | .key]}' "$@" 2>/dev/null
+}
 
 # 상태 파일이 있는 프로젝트는 그 파일을, 상태 파일이 통째로 없는데 실행 기록만 있는 프로젝트는 실행 기록에서 되살린
 # 시그니처를 보여 준다(recovered:"runs" — 다음 검증이 상태 파일에 남긴다). 사람에게 넘긴 에러가 화면에서 빠지지 않게.
@@ -760,21 +928,44 @@ command_status() {
   else
     shopt -s nullglob; files=("$AF_DIR"/*/state.json); shopt -u nullglob
   fi
-  # duplicates(#1206): 같은 프로젝트에서 이 시그니처를 duplicate_of로 가리키는 시그니처(역방향 연결).
-  (( ${#files[@]} == 0 )) || jq -c '.project as $p | (.signatures // {}) as $all | $all | to_entries[] | .key as $k
-    | {project:$p, signature:.key} + (.value | '"$SIG_VIEW"')
-    + {duplicates: [$all | to_entries[] | select((.value.duplicate_of.signature? // "") == $k) | .key]}' \
-    "${files[@]}" 2>/dev/null
+  state_rows ${files[@]+"${files[@]}"}
+  if [[ -s "$PR_HOSTS_FILE" ]]; then
+    # 표시 여부는 verify의 정리와 같은 규칙이고, --project면 그 프로젝트의 열린 PR이 쓰는 호스트만 낸다.
+    pr_hosts_get | jq -c --argjson refs "$(pr_refs)" --argjson mine "$(pr_refs "$project")" "$PR_HOSTS_PRUNE"'
+      | .hosts | to_entries[] | select(.key as $h | any($mine[]; .host == $h))
+      | {kind:"pr_host", host:.key, since:.value.since, reason:.value.reason, message:"PR 호스트에 닿지 않음 (since \(.value.since))"}'
+  fi
   [[ -f "$RUNS_FILE" ]] || return 0
   while IFS= read -r p; do
     [[ -n "$p" && ! -s "$(state_file "$p")" ]] || continue
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
       summary="$(log_summary "$(jq -r '.record.last_log // empty' <<<"$line")")"
-      jq -c --arg p "$p" --arg s "$summary" '{project:$p, signature} + (.record + {updated_at:.record.last_run_at}
+      jq -c --arg p "$p" --arg s "$summary" --argjson now_e "$(date +%s)" --argjson stale "$REVIEW_STALE_DAYS" '{project:$p, signature} + (.record + {updated_at:.record.last_run_at}
         + (if $s == "" then {} else {summary:$s} end) | '"$SIG_VIEW"') + {duplicates: []}' <<<"$line"
     done <<<"$(orphan_records "$p")"
   done <<<"$(if [[ -n "$project" ]]; then printf '%s\n' "$project"; else jq -Rr 'fromjson? | objects | .project // empty' "$RUNS_FILE" | sort -u; fi)"
+}
+
+# 세션 시작 알림(#1309): 리뷰 없이 기준 기간을 넘긴 수정 PR을 한 메시지로 모은다. 로컬 상태만 읽고, 판정(verify)이 도는 대상 저장소만 본다 —
+# 그 밖은 상태가 낡아 이미 병합된 PR을 계속 알릴 수 있다. 새 지연 PR이 생겼거나 마지막 알림 뒤 24시간이 지났을 때만 낸다.
+command_notify() {
+  local marker="$AF_DIR/review-notified.json" files=() rows="" last="null" now_e=0
+  [[ "${HM_AUTOFIX_AUTO:-0}" == "1" ]] && (( REVIEW_STALE_DAYS > 0 )) || return 0
+  shopt -s nullglob; files=("$AF_DIR"/*/state.json); shopt -u nullglob
+  rows="$(state_rows ${files[@]+"${files[@]}"} | jq -sc --arg repos "${HM_AUTOFIX_REPOS:-}" '[$repos | splits("[,[:space:]]+")] as $ok
+    | map(select(.review_overdue and (.project | IN($ok[])) and (.pr | type == "string" and test("^https://[^[:space:]]+$"))))
+    | unique_by(.pr) | sort_by(-.review_wait_days, .pr)' 2>/dev/null)"
+  [[ -n "$rows" && "$rows" != "[]" ]] || return 0
+  now_e="$(date +%s)"
+  [[ ! -s "$marker" ]] || last="$(jq -c 'select(type == "object")' "$marker" 2>/dev/null)"
+  jq -e --argjson last "${last:-null}" --argjson now "$now_e" \
+    '$last == null or ($last.at | type) != "number" or $now - $last.at >= 86400 or (map(.pr) - ($last.prs // []) != [])' <<<"$rows" >/dev/null 2>&1 || return 0
+  jq -c --argjson now "$now_e" '{at:$now, prs:map(.pr)}' <<<"$rows" >"$marker.$$.tmp" 2>/dev/null && mv "$marker.$$.tmp" "$marker" 2>/dev/null || true
+  jq -c --argjson d "$REVIEW_STALE_DAYS" '{systemMessage: ("ai-harness 자동 수정: \($d)일 넘게 리뷰가 없는 수정 PR \(length)건 — 리뷰하거나 닫아 주세요"
+    + (.[0:5] | map("\n- \(.project) \(.pr) · 리뷰 없이 \(.review_wait_days)일째"
+        + ({none:" · 리뷰어 미지정", failed:" · 리뷰어 지정 실패"}[.reviewers.status? // ""] // "")) | join(""))
+    + (if length > 5 then "\n외 \(length - 5)건" else "" end))}' <<<"$rows"
 }
 
 command_track() {
@@ -871,8 +1062,8 @@ case "$command" in
   runs) command_runs "$@" ;;
   migrate) command_migrate "$@" ;;
   queue) command_queue "$@" ;;
-  # 예전 세션 시작 알림(승인·결정 대기)은 이슈 감시 notify가 맡는다. 예전 hook 호출이 깨지지 않게 아무것도 내지 않는다.
-  notify) exit 0 ;;
+  # 승인·결정 대기 알림은 이슈 감시 notify가 맡는다. 여기서는 리뷰 지연만 알린다.
+  notify) command_notify ;;
   configure) command_configure "$@" ;;
   *) usage ;;
 esac
