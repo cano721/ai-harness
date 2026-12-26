@@ -86,6 +86,7 @@ release 3
 runner-statusline 3
 session-start-runs 10
 setup 12
+setup-bitbucket 3
 setup-credentials 12
 setup-design 12
 setup-ga 10

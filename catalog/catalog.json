@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "skills": [
     {
       "name": "datadog",
@@ -117,6 +117,35 @@
         { "key": "default_space", "ask": "기본 스페이스 키", "detect": "접근 가능한 스페이스 목록" },
         { "key": "default_parent", "ask": "새 페이지를 기본으로 둘 상위 페이지 (URL이나 ID)" },
         { "key": "conventions", "ask": "제목 규칙·템플릿·라벨 등 팀 관례" }
+      ]
+    },
+    {
+      "name": "bitbucket",
+      "since": 5,
+      "summary": "Bitbucket Cloud PR 조회·생성·승인·댓글, 브랜치·커밋·파이프라인 조회 (curl, 댓글은 Python 스크립트)",
+      "env": [
+        {
+          "any": ["BITBUCKET_WORKSPACE"], "required": true, "note": "워크스페이스 slug (예: acme)",
+          "issue": { "steps": "저장소 주소 https://bitbucket.org/<워크스페이스>/<저장소>의 <워크스페이스> 부분" }
+        },
+        {
+          "any": ["ATLASSIAN_USER"], "required": true,
+          "issue": { "steps": "Atlassian 계정 이메일" }
+        },
+        {
+          "any": ["BITBUCKET_API_TOKEN"], "required": true, "secret": true,
+          "issue": {
+            "url": "https://id.atlassian.com/manage-profile/security/api-tokens",
+            "steps": "Create API token with scopes → 앱에서 Bitbucket 선택 → scope 선택. Jira·Confluence에 쓰는 scope 없는 토큰과 별개다.",
+            "scopes": "조회: read:repository:bitbucket, read:pullrequest:bitbucket, read:pipeline:bitbucket. PR 생성·승인·댓글까지 하려면 write:pullrequest:bitbucket도"
+          }
+        }
+      ],
+      "profile": [
+        { "key": "default_target", "ask": "PR 대상 브랜치 규칙 (예: 평소 develop, 급한 수정은 main)", "detect": "최근 저장소와 기본 브랜치" },
+        { "key": "reviewers", "ask": "PR에 기본으로 넣을 검토자 (이름과 uuid)" },
+        { "key": "conventions", "ask": "PR 제목·본문 관례" },
+        { "key": "comment_style", "ask": "PR 댓글 글쓰기 규칙 (말투·길이·항목 수). 비우면 스킬의 기본 규칙을 쓴다" }
       ]
     },
     {

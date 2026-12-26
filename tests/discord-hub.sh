@@ -188,7 +188,7 @@ for needle in "## 쓰는 법" "## 이름 규칙" "## 설정" "## 누구 글을 �
 done
 assert_contains "$(<"$ROOT/docs/skills.md")" "| \`discord-hub\` |" "docs/skills.md lists the skill in the catalog table"
 assert_contains "$(cat "$ROOT"/changelog.d/782-*.md "$ROOT/CHANGELOG.md" "$ROOT/changelog/archive.md" 2>/dev/null)" "(#782)" "changelog entry for #782"
-assert_eq "4 4 0" "$(jq -r '"\(.version) \(.skills[] | select(.name == "discord-hub") | "\(.since) \(.env | length)")"' "$ROOT/catalog/catalog.json")" "the catalog lists discord-hub since version 4 with no env keys"
+assert_eq "true 4 0" "$(jq -r '"\(.version >= 4) \(.skills[] | select(.name == "discord-hub") | "\(.since) \(.env | length)")"' "$ROOT/catalog/catalog.json")" "the catalog lists discord-hub since version 4 with no env keys"
 assert_eq "3" "$(jq -r '.skills[] | select(.name == "discord-hub") | .profile | length' "$ROOT/catalog/catalog.json")" "the catalog asks three profile questions"
 pass "discord-hub SKILL.md walks the nine setup steps and the docs carry the rules (D4)"
 

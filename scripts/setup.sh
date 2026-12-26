@@ -723,6 +723,8 @@ http_get() { # url, curl 설정은 stdin → 본문 출력, 실패 시 "HTTP <co
 dd_conf() { printf 'header = "DD-API-KEY: %s"\nheader = "DD-APPLICATION-KEY: %s"\n' "$(first_value DATADOG_API_KEY DD_API_KEY)" "$(first_value DATADOG_APP_KEY DD_APP_KEY)"; }
 dd_base() { printf 'https://api.%s' "$(first_value DATADOG_SITE DD_SITE || echo datadoghq.com)"; }
 atl_conf() { printf 'user = "%s:%s"\n' "$(resolve_value ATLASSIAN_USER)" "$(resolve_value ATLASSIAN_API_TOKEN)"; }
+bb_conf() { printf 'user = "%s:%s"\n' "$(resolve_value ATLASSIAN_USER)" "$(resolve_value BITBUCKET_API_TOKEN)"; }
+bb_base() { printf 'https://api.bitbucket.org/2.0/repositories/%s' "$(resolve_value BITBUCKET_WORKSPACE)"; }
 st_conf() { printf 'header = "Authorization: Bearer %s"\n' "$(resolve_value SENTRY_AUTH_TOKEN)"; }
 st_base() { local u; u="$(resolve_value SENTRY_URL || echo https://sentry.io)"; printf '%s/api/0/organizations/%s' "${u%/}" "$(resolve_value SENTRY_ORG)"; }
 # Langfuse 별칭(#621): 규칙은 lf.py aliases()와 같다. LANGFUSE_PUBLIC_KEY[_CMD][_<S>] 이름을 프로세스 환경·settings.json env·
@@ -886,6 +888,10 @@ check_hint() { # skill, http 오류, [langfuse·ga 별칭] → 원인 안내
     discord-hub:"hub.py failed"*) printf 'hub.py를 실행하지 못함 — python3가 있는지 확인한다' ;;
     discord-hub:*) printf '스킬 본문의 설정 단계를 따른다 — 설치한 스킬의 scripts/hub.py check가 항목별 상태를 보여 준다' ;;
     langfuse:"HTTP 401") printf '키가 틀렸거나 리전(host)이 다름 — 키를 만든 주소가 us.·jp.cloud.langfuse.com이면 LANGFUSE_HOST를 그 주소로 set한다' ;;
+    bitbucket:"HTTP 401") printf 'Bitbucket용으로 scope를 골라 만든 토큰이 아니거나 만료됨 — Create API token with scopes에서 Bitbucket을 골라 새로 만들고 BITBUCKET_API_TOKEN으로 set한다' ;;
+    bitbucket:"HTTP 403") printf '토큰 scope 부족 — read:repository:bitbucket, read:pullrequest:bitbucket' ;;
+    bitbucket:"HTTP 404") printf '워크스페이스가 틀림 — https://bitbucket.org/<워크스페이스>/<저장소>의 <워크스페이스>를 BITBUCKET_WORKSPACE로 set한다' ;;
+    bitbucket:"no repositories") printf '이 계정에 보이는 저장소가 없음 — BITBUCKET_WORKSPACE와 워크스페이스 권한을 확인한다' ;;
     *:"HTTP 401") printf '자격 증명이 틀렸거나 만료됨 — 토큰을 다시 발급해 set으로 넣는다' ;;
     datadog:"HTTP 403") printf 'Application key scope 부족 — user_access_read 등 읽기 scope를 더한다' ;;
     sentry:"HTTP 403") printf '토큰 scope 부족 — org:read, project:read, event:read' ;;
@@ -925,6 +931,12 @@ command_check() {
       if body="$(atl_conf | http_get "$(resolve_value CONFLUENCE_BASE_URL | sed 's:/*$::')/rest/api/user/current" 2>"$STATE_DIR/.err")" \
         && [[ "$(jq -r '.type' <<<"$body" 2>/dev/null)" != anonymous ]]; then who="$(jq -r '.displayName // ""' <<<"$body")"
       else ok=false; err="$(cat "$STATE_DIR/.err" 2>/dev/null)"; [[ -n "$err" ]] || err="HTTP 401"; fi
+      ;;
+    bitbucket) # 권한이 없어도 빈 목록에 200을 주므로, 저장소가 하나라도 보여야 연결로 본다(#1362).
+      if body="$(bb_conf | http_get "$(bb_base)?role=member&pagelen=1" 2>"$STATE_DIR/.err")"; then
+        who="$(jq -r '.values[0].workspace | .name // .slug // ""' <<<"$body" 2>/dev/null || true)"
+        [[ -n "$who" ]] || { ok=false; err="no repositories"; }
+      else ok=false; err="$(cat "$STATE_DIR/.err")"; fi
       ;;
     ga) # 키 파일은 모든 속성이 같이 쓰므로 한 번만 먼저 보고, 통과하면 기본 속성과 별칭마다 확인한다(#655).
       local kf mode alias
@@ -1026,6 +1038,10 @@ command_detect() {
     confluence)
       out="$(atl_conf | http_get "$(resolve_value CONFLUENCE_BASE_URL | sed 's:/*$::')/api/v2/spaces?limit=50&type=global" 2>/dev/null \
         | jq -c '{spaces:[.results[]? | {key, name}]}' 2>/dev/null || echo '{}')"
+      ;;
+    bitbucket)
+      out="$(bb_conf | http_get "$(bb_base)?role=member&sort=-updated_on&pagelen=20" 2>/dev/null \
+        | jq -c '{repos:[.values[]? | {slug, main:(.mainbranch.name // null)}]}' 2>/dev/null || echo '{}')"
       ;;
   esac
   jq -c --arg n "$name" '{name:$n} + .' <<<"$out"
