@@ -121,6 +121,73 @@ if command -v node >/dev/null 2>&1; then
 fi
 pass "qa has no fixed browser command or CDP port"
 
+# --until: 글자가 보이면 고정 대기를 채우지 않고, 진행 중인 API 응답은 마저 받고, 못 찾거나 먼저 보이던 글자는 WAIT: 로 알린다.
+if command -v node >/dev/null 2>&1; then
+  WQ_FAKE="$TEST_TMP/cdp-until/node_modules/playwright-core"; mkdir -p "$WQ_FAKE"
+  cat > "$WQ_FAKE/index.js" <<'JS'
+// 5초를 넘기면 99로 끝난다. --wait 60000을 그대로 기다리면 실패한다.
+setTimeout(() => process.exit(99), 9000).unref();
+const on = {}; const emit = (e, v) => (on[e] || []).forEach(f => f(v));
+const later = ms => new Promise(r => setTimeout(r, ms));
+const api = { resourceType: () => 'fetch', url: () => 'https://api.acme.example.com/v1/late', method: () => 'GET', postData: () => null };
+const act = () => { emit('request', api); later(300).then(() => emit('response', { request: () => api, url: api.url, status: () => 200, text: async () => '{"late":true}' })); };
+const loc = t => ({ first() { return this; }, isVisible: async () => t === '먼저 있던 글자', click: async () => act(),
+  waitFor: async ({ timeout }) => { if (t === '새 글자') return later(50); await later(timeout); throw Object.assign(new Error('t'), { name: 'TimeoutError' }); } });
+const pg = { url: () => 'https://acme.example.com/', on: (e, f) => { (on[e] = on[e] || []).push(f); }, goto: async () => act(), evaluate: async () => '화면 글자', getByText: loc, locator: loc };
+exports.chromium = { connectOverCDP: async () => ({ contexts: () => [{ pages: () => [pg] }], close: async () => {} }) };
+JS
+  wq_cdp() { (cd "$TEST_TMP" && NODE_PATH="$TEST_TMP/cdp-until/node_modules" node "$WQ_CDP" "$@" --cdp-url fake --tab 0 2>&1); }
+  # --until만 보는 시험은 감시를 끈다
+  WQ_RC=0; WQ_OUT="$(wq_cdp goto --url https://acme.example.com/a --wait 60000 --watch 0 --until '새 글자')" || WQ_RC=$?
+  assert_eq 0 "$WQ_RC" "--until ends before the fixed wait"
+  assert_contains "$WQ_OUT" '{"late":true}' "--until still collects a response already in flight"
+  case "$WQ_OUT" in *WAIT:*) fail "--until prints no WAIT line when the text appears" ;; esac
+  WQ_OUT="$(wq_cdp click --target 버튼 --wait 400 --watch 0 --until '없는 글자')"
+  assert_contains "$WQ_OUT" "WAIT: 400ms 안에" "--until reports a text that never appears"
+  assert_contains "$WQ_OUT" "화면 글자" "--until still prints the screen after the cap"
+  WQ_OUT="$(wq_cdp click --target 버튼 --wait 400 --watch 0 --until '먼저 있던 글자')"
+  assert_contains "$WQ_OUT" "동작 전부터 보여서 400ms" "--until falls back to the fixed wait for a text shown before the click"
+  WQ_OUT="$(wq_cdp click --target 버튼 --wait 400)"
+  case "$WQ_OUT" in *WAIT:*) fail "no WAIT line without --until" ;; esac
+  assert_contains "$WQ_OUT" '{"late":true}' "the fixed wait keeps collecting API calls"
+fi
+pass "qa CDP adapter --until ends early, caps the wait, and reports misses"
+
+# 늦은 내용 루프: 결과를 먼저 내고, 뒤늦은 글자와 API를 LATE: 로 알리고, 같은 화면은 다음부터 더 기다린다. 동작은 다시 실행하지 않는다.
+if command -v node >/dev/null 2>&1; then
+  WQ_LATE="$TEST_TMP/cdp-late"; mkdir -p "$WQ_LATE/node_modules/playwright-core" "$WQ_LATE/work"
+  cat > "$WQ_LATE/node_modules/playwright-core/index.js" <<'JS'
+const fs = require('fs'); const S = process.env.FAKE_STATE;
+setTimeout(() => process.exit(99), 15000).unref();
+const on = {}; const emit = (e, v) => (on[e] || []).forEach(f => f(v)); const later = ms => new Promise(r => setTimeout(r, ms));
+const state = () => { try { return JSON.parse(fs.readFileSync(S, 'utf8')); } catch (e) { return { at: 0, runs: 0 }; } };
+const api = { resourceType: () => 'fetch', url: () => 'https://api.acme.example.com/v1/late', method: () => 'GET', postData: () => null };
+const act = async () => { fs.writeFileSync(S, JSON.stringify({ at: Date.now(), runs: state().runs + 1 }));
+  later(1500).then(() => { emit('request', api); return later(100); }).then(() => emit('response', { request: () => api, url: api.url, status: () => 200, text: async () => '{"late":true}' })); };
+const age = () => Date.now() - state().at;
+const loc = () => ({ first() { return this; }, isVisible: async () => false, click: act, waitFor: async () => later(50) });
+const pg = { url: () => 'https://acme.example.com/a', on: (e, f) => { (on[e] = on[e] || []).push(f); }, goto: act, getByText: loc, locator: loc,
+  evaluate: async () => `새 글자\n남은 시간 ${age()}초${age() > 1500 ? '\n늦은 안내' : ''}` };
+exports.chromium = { connectOverCDP: async () => ({ contexts: () => [{ pages: () => [pg] }], close: async () => {} }) };
+JS
+  wq_late() { (cd "$WQ_LATE/work" && FAKE_STATE="$WQ_LATE/state.json" NODE_PATH="$WQ_LATE/node_modules" node "$WQ_CDP" "$@" --cdp-url fake --tab 0 2>&1); }
+  WQ_T0="$(node -p 'Date.now()')"; WQ_OUT="$(wq_late click --target 저장 --until '새 글자')"; WQ_T1="$(node -p 'Date.now()')"
+  [ "$((WQ_T1 - WQ_T0))" -lt 1500 ] || fail "--until hands the result back while the watcher keeps running ($((WQ_T1 - WQ_T0))ms)"
+  case "$WQ_OUT" in *"늦은 안내"*|*LATE:*) fail "--until returns before the late text" ;; esac
+  WQ_OUT="$(wq_late late)"
+  assert_contains "$WQ_OUT" "늦은 안내" "late reports the text that appeared afterwards"
+  assert_contains "$WQ_OUT" '{"late":true}' "late reports the API body that arrived afterwards"
+  case "$WQ_OUT" in *"남은 시간"*) fail "a changing number is not late text" ;; esac
+  WQ_OUT="$(wq_late click --target 저장 --until '새 글자')"
+  assert_contains "$WQ_OUT" "지난번에 늦게 나온 내용이 있어" "the same screen waits longer the next time"
+  assert_contains "$WQ_OUT" "늦은 안내" "the second run already includes the late text"
+  assert_contains "$WQ_OUT" '{"late":true}' "the second run already includes the late API"
+  assert_contains "$(wq_late late)" "LATE: 없음" "nothing is late after learning"
+  if grep -rq '"late":true' "$WQ_LATE/work"; then fail "unmasked responses stay out of the work folder"; fi
+  assert_eq 2 "$(jq -r .runs "$WQ_LATE/state.json")" "the loop never repeats the action itself"
+fi
+pass "qa CDP adapter reports late text and API, learns the wait, and never repeats the action"
+
 # A9: Claude·Codex 양쪽 노출 — frontmatter name, Codex 표시 정보, Codex 매니페스트의 skills 경로.
 assert_file "$WQ_SKILL"
 assert_contains "$(sed -n 1,4p "$WQ_SKILL")" "name: qa" "skill frontmatter names qa"

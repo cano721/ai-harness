@@ -102,9 +102,20 @@ Chromium 계열 브라우저가 CDP를 열어 둔 경우에만 쓰는 선택 경
 ```bash
 node "$ROOT/scripts/qa-web-cdp.js" tabs --work <work>
 node "$ROOT/scripts/qa-web-cdp.js" click --work <work> --tab a --target "승인" --record B13   # 글자 + 부른 API, 기록까지
+node "$ROOT/scripts/qa-web-cdp.js" goto --work <work> --tab a --url <주소> --until "승인 내역"   # 글자가 보이면 바로 넘어감
+node "$ROOT/scripts/qa-web-cdp.js" late --work <work> --tab a                                    # 판정 전에 늦은 글자·API 확인
 node "$ROOT/scripts/qa-web-cdp.js" api --work <work> --tab a --name B14 --method GET --url "https://api.acme-staging.example.com/v1/members"
 node "$ROOT/scripts/qa-web-cdp.js" shot --work <work> --tab a --file B13_목록.png             # 휴대폰·실명 가리고 캡처
 ```
+
+`goto`·`click`·`act`는 기본으로 2~3초를 기다린다. 화면만 확인할 때는 `--until "<글자|css>"`로 그 글자가 보이는 즉시 넘어간다. 동작 뒤에 새로 나오는 글자를 화면 문구 그대로 지정한다. 출력에 `WAIT:` 줄이 있으면 글자를 못 찾았거나 동작 전부터 있던 글자이니, 문구를 고쳐 다시 본다.
+
+`--until`로 넘어간 뒤에도 어댑터가 최대 10초 동안 늦은 글자와 API를 지켜본다.
+
+1. 다음 명령의 출력 맨 앞에 `LATE:` 줄이 있으면 앞 동작의 결과에 더해 다시 판단한다. API 응답까지 함께 나오고 `--record`를 붙였으면 기록도 되므로, 저장·삭제 같은 동작을 다시 실행하지 않는다.
+2. "없다", "안 된다"고 판정하기 전과 저장·오류 응답을 확인할 때는 `late --tab <키>`를 먼저 부른다. `LATE: 없음`이면 그대로 판정한다. 단계마다 부르지 않는다.
+3. `응답을 받지 못함`이 나오면 판정하지 않고 `text`로 다시 확인한다. 끝나지 않는 요청(실시간 연결 등)이면 설정의 `noisePattern`에 넣는다.
+4. 늦은 내용이 있던 화면은 다음부터 그 시간만큼 자동으로 더 기다린다.
 
 어댑터가 모은 요청·응답도 `qa.py record`로 넘어가므로 가림·기록 규칙은 한 곳에만 있다.
 
